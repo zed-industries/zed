@@ -200,7 +200,7 @@ impl WindowTitleNeeds {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WindowTitleContext {
     project_name: String,
     file_name: Option<String>,
@@ -1681,6 +1681,7 @@ pub struct Workspace {
     auto_watch: AutoWatch,
     window_edited: bool,
     last_window_title: Option<String>,
+    placeholder_window_title: Option<WindowTitleContext>,
     /// The `(window_title_format, window_title_separator)` pair last applied to
     /// the window, used to skip title recomputation when unrelated settings
     /// change.
@@ -1778,6 +1779,30 @@ pub enum OpenMode {
 }
 
 impl Workspace {
+    // REVIEW: Local startup and remote connection setup both need a real workspace
+    // for the temporary window so panels and commands can run while the project loads.
+    pub fn new_placeholder(
+        app_state: Arc<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let project = Project::local(
+            app_state.client.clone(),
+            app_state.node_runtime.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            None,
+            project::LocalProjectFlags {
+                init_worktree_trust: false,
+                ..Default::default()
+            },
+            cx,
+        );
+        // The placeholder must not serialize over the saved workspace while it is loading.
+        Self::new(None, project, app_state, window, cx)
+    }
+
     pub fn new(
         workspace_id: Option<WorkspaceId>,
         project: Entity<Project>,
@@ -2183,6 +2208,7 @@ impl Workspace {
             dispatching_keystrokes: Default::default(),
             window_edited: false,
             last_window_title: None,
+            placeholder_window_title: None,
             last_window_title_settings: None,
             dirty_items: Default::default(),
             active_call,
@@ -2377,29 +2403,13 @@ impl Workspace {
                     })?;
                     (window, workspace)
                 } else {
-                    let window_bounds_override = window_bounds_env_override();
-
-                    let (window_bounds, display) = if let Some(bounds) = window_bounds_override {
-                        (Some(WindowBounds::Windowed(bounds)), None)
-                    } else if let Some(workspace) = serialized_workspace.as_ref()
-                        && let Some(display) = workspace.display
-                        && let Some(bounds) = workspace.window_bounds.as_ref()
-                    {
-                        // Reopening an existing workspace - restore its saved bounds
-                        (Some(bounds.0), Some(display))
-                    } else if let Some((display, bounds)) =
-                        persistence::read_default_window_bounds(&kvp)
-                    {
-                        // New or empty workspace - use the last known window bounds
-                        (Some(bounds), Some(display))
-                    } else {
-                        // New window - let GPUI's default_bounds() handle cascading
-                        (None, None)
-                    };
-
-                    // Use the serialized workspace to construct the new window
-                    let mut options = cx.update(|cx| (app_state.build_window_options)(display, cx));
-                    options.window_bounds = window_bounds;
+                    let options = cx.update(|cx| {
+                        workspace_window_options(
+                            serialized_workspace.as_ref().and_then(saved_window_bounds),
+                            &app_state,
+                            cx,
+                        )
+                    });
                     let centered_layout = serialized_workspace
                         .as_ref()
                         .map(|w| w.centered_layout)
@@ -6967,6 +6977,9 @@ impl Workspace {
     }
 
     fn update_window_title(&mut self, window: &mut Window, cx: &mut App) {
+        if self.placeholder_window_title.is_some() && !self.is_empty(cx) {
+            self.placeholder_window_title = None;
+        }
         if !self.owns_window_chrome() {
             return;
         }
@@ -6995,8 +7008,7 @@ impl Workspace {
             self.last_window_title_settings = Some((template.to_string(), separator.to_string()));
         }
         let needs = WindowTitleNeeds::from_template(template);
-        let context =
-            Self::window_title_context(&project, active_project_path.as_ref(), &needs, cx);
+        let context = self.window_title_context(&project, active_project_path.as_ref(), &needs, cx);
         let mut title = render_window_title_format(template, separator, &context);
         // Keep the normal title when a custom template resolves entirely to
         // empty or unknown placeholders.
@@ -7010,7 +7022,7 @@ impl Workspace {
         {
             let needs = WindowTitleNeeds::from_template(default_template);
             let context =
-                Self::window_title_context(&project, active_project_path.as_ref(), &needs, cx);
+                self.window_title_context(&project, active_project_path.as_ref(), &needs, cx);
             title = render_window_title_format(default_template, separator, &context);
         }
 
@@ -7043,12 +7055,34 @@ impl Workspace {
         !self.project.read(cx).is_disconnected(cx) && !self.dirty_items.is_empty()
     }
 
+    pub fn placeholder_project_name(&self) -> Option<&str> {
+        self.placeholder_window_title
+            .as_ref()
+            .map(|context| context.project_name.as_str())
+    }
+
     fn window_title_context(
+        &self,
         project: &Project,
         project_path: Option<&ProjectPath>,
         needs: &WindowTitleNeeds,
         cx: &App,
     ) -> WindowTitleContext {
+        let app_name = if needs.app_name {
+            ReleaseChannel::try_global(cx)
+                .unwrap_or(ReleaseChannel::Stable)
+                .display_name()
+        } else {
+            ""
+        };
+
+        if let Some(context) = &self.placeholder_window_title {
+            return WindowTitleContext {
+                app_name,
+                ..context.clone()
+            };
+        }
+
         let project_name = project_window_title(project, cx);
         let path_style = project.path_style(cx);
 
@@ -7113,13 +7147,7 @@ impl Workspace {
             file_stem,
             remote_name,
             remote_host,
-            app_name: if needs.app_name {
-                ReleaseChannel::try_global(cx)
-                    .unwrap_or(ReleaseChannel::Stable)
-                    .display_name()
-            } else {
-                ""
-            },
+            app_name,
             branch,
         }
     }
@@ -7898,6 +7926,11 @@ impl Workspace {
                 result.log_err();
             }
         })
+    }
+
+    fn is_empty(&self, cx: &App) -> bool {
+        self.items(cx).next().is_none()
+            && self.project.read(cx).visible_worktrees(cx).next().is_none()
     }
 
     pub fn root_paths(&self, cx: &App) -> Vec<Arc<Path>> {
@@ -9783,6 +9816,37 @@ impl Drop for StopRestoringOnDrop {
     }
 }
 
+fn saved_window_bounds(workspace: &SerializedWorkspace) -> Option<(Uuid, WindowBounds)> {
+    Some((workspace.display?, workspace.window_bounds?.0))
+}
+
+fn workspace_window_bounds(
+    saved_bounds: Option<(Uuid, WindowBounds)>,
+    kvp: &db::kvp::KeyValueStore,
+) -> (Option<Uuid>, Option<WindowBounds>) {
+    if let Some(bounds) = window_bounds_env_override() {
+        (None, Some(WindowBounds::Windowed(bounds)))
+    } else {
+        saved_bounds
+            .or_else(|| persistence::read_default_window_bounds(kvp))
+            .map_or((None, None), |(display, bounds)| {
+                (Some(display), Some(bounds))
+            })
+    }
+}
+
+fn workspace_window_options(
+    saved_bounds: Option<(Uuid, WindowBounds)>,
+    app_state: &AppState,
+    cx: &mut App,
+) -> WindowOptions {
+    let (display, bounds) =
+        workspace_window_bounds(saved_bounds, &db::kvp::KeyValueStore::global(cx));
+    let mut options = (app_state.build_window_options)(display, cx);
+    options.window_bounds = bounds;
+    options
+}
+
 fn open_items(
     workspace: &mut Workspace,
     serialized_workspace: Option<SerializedWorkspace>,
@@ -9790,6 +9854,8 @@ fn open_items(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> impl 'static + Future<Output = Result<Vec<Option<Result<Box<dyn ItemHandle>>>>>> + use<> {
+    // REVIEW: A quit during startup can serialize this workspace before its saved panes are
+    // attached. Keep the saved snapshot available to that writer while loading.
     let restoring = serialized_workspace
         .as_ref()
         .filter(|_| workspace.keeps_saved_state_while_restoring)
@@ -10785,111 +10851,160 @@ pub async fn last_session_workspace_locations(
         .log_err()
 }
 
-pub async fn restore_multiworkspace(
-    multi_workspace: SerializedMultiWorkspace,
+// REVIEW: Window creation is synchronous so startup can establish the entire
+// window stack and initial focus before any project starts loading.
+pub fn create_workspace_window(
+    multi_workspace: &SerializedMultiWorkspace,
+    app_state: Arc<AppState>,
+    cx: &mut App,
+) -> anyhow::Result<WindowHandle<MultiWorkspace>> {
+    let session_workspace = &multi_workspace.active_workspace;
+    let (display, bounds, centered_layout) = WorkspaceDb::global(cx)
+        .workspace_window_placement(session_workspace.workspace_id)
+        .log_err()
+        .flatten()
+        .unwrap_or_default();
+    let saved_bounds = display.zip(bounds.map(|bounds| bounds.0));
+    let mut options = workspace_window_options(saved_bounds, &app_state, cx);
+    options.focus = false;
+    options.show = true;
+    let window_handle = cx.open_window(options, |window, cx| {
+        let workspace = cx.new(|cx| {
+            let mut workspace = Workspace::new_placeholder(app_state, window, cx);
+            workspace.centered_layout = centered_layout.unwrap_or_default();
+            let connection_options = match &session_workspace.location {
+                SerializedWorkspaceLocation::Local => None,
+                SerializedWorkspaceLocation::Remote(connection_options) => Some(connection_options),
+            };
+            let project_name = session_workspace
+                .paths
+                .ordered_paths()
+                .map(|path| {
+                    let path_style = match connection_options {
+                        None => PathStyle::local(),
+                        Some(_) if PathStyle::Windows.is_absolute(path) => PathStyle::Windows,
+                        Some(_) => PathStyle::Unix,
+                    };
+                    path_style
+                        .file_name(path)
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                })
+                .join(", ");
+            workspace.placeholder_window_title = Some(WindowTitleContext {
+                project_name: if project_name.is_empty() {
+                    "empty project".to_string()
+                } else {
+                    project_name
+                },
+                remote_name: connection_options.map(|options| options.display_name()),
+                remote_host: connection_options.map(|options| options.host()),
+                ..Default::default()
+            });
+            workspace.update_window_title(window, cx);
+            workspace
+        });
+        cx.new(|cx| {
+            let mut state = multi_workspace.state.clone();
+            state.active_workspace_id = Some(session_workspace.workspace_id);
+            let mut multi_workspace = MultiWorkspace::new(workspace, window, cx);
+            multi_workspace.set_pending_restore(state);
+            multi_workspace
+        })
+    })?;
+    restore_native_window_state(window_handle, session_workspace.workspace_id, cx);
+    Ok(window_handle)
+}
+
+pub async fn restore_local_workspace_in_window(
+    window_handle: WindowHandle<MultiWorkspace>,
+    multi_workspace: &SerializedMultiWorkspace,
     app_state: Arc<AppState>,
     cx: &mut AsyncApp,
-) -> anyhow::Result<WindowHandle<MultiWorkspace>> {
+) -> anyhow::Result<()> {
     let SerializedMultiWorkspace {
         active_workspace,
         state,
     } = multi_workspace;
 
-    let workspace_result = cx
-        .update(|cx| open_saved_workspace(&active_workspace, app_state.clone(), false, cx))
+    let mut workspace_result = cx
+        .update(|cx| {
+            restore_saved_local_workspace(
+                active_workspace,
+                app_state.clone(),
+                Some(window_handle),
+                cx,
+            )
+        })
         .await;
 
-    let window_handle = match workspace_result {
-        Ok(handle) => {
-            restore_native_window_state(handle, active_workspace.workspace_id, cx);
-            handle
-                .update(cx, |_, window, _cx| {
-                    window.activate_window();
+    if let Err(error) = &workspace_result {
+        log::error!("Failed to restore active workspace: {error:#}");
+        for key in &state.project_groups {
+            let key: ProjectGroupKey = key.clone().into();
+            let paths = key.path_list().paths().to_vec();
+            match cx
+                .update(|cx| {
+                    Workspace::new_local(
+                        paths,
+                        app_state.clone(),
+                        Some(window_handle),
+                        None,
+                        None,
+                        OpenMode::Add,
+                        cx,
+                    )
                 })
-                .ok();
-            handle
-        }
-        Err(err) => {
-            log::error!("Failed to restore active workspace: {err:#}");
-
-            let mut fallback_handle = None;
-            for key in &state.project_groups {
-                let key: ProjectGroupKey = key.clone().into();
-                let paths = key.path_list().paths().to_vec();
-                match cx
-                    .update(|cx| {
-                        Workspace::new_local(
-                            paths,
-                            app_state.clone(),
-                            None,
-                            None,
-                            None,
-                            OpenMode::Activate,
-                            cx,
-                        )
-                    })
-                    .await
-                {
-                    Ok(OpenResult { window, .. }) => {
-                        fallback_handle = Some(window);
-                        break;
-                    }
-                    Err(fallback_err) => {
-                        log::error!("Fallback project group also failed: {fallback_err:#}");
-                    }
+                .await
+            {
+                Ok(result) => {
+                    workspace_result = Ok(result);
+                    break;
                 }
+                Err(error) => log::error!("Fallback project group also failed: {error:#}"),
             }
-
-            fallback_handle.ok_or(err)?
         }
-    };
+    }
+    // REVIEW: Make the restored workspace visible only once its content is ready.
+    // Until then the placeholder can accept input and supply the window chrome.
+    let result = workspace_result?;
 
-    apply_restored_multiworkspace_state(window_handle, &state, app_state.fs.clone(), cx).await;
-
-    window_handle
-        .update(cx, |_, window, _cx| {
-            window.activate_window();
-        })
-        .ok();
-
-    Ok(window_handle)
+    window_handle.update(cx, |multi_workspace, window, cx| {
+        multi_workspace.activate(result.workspace, None, window, cx);
+    })
 }
 
 pub fn open_saved_workspace(
     saved: &SessionWorkspace,
     app_state: Arc<AppState>,
-    keeps_saved_state_while_restoring: bool,
     cx: &mut App,
 ) -> impl Future<Output = anyhow::Result<WindowHandle<MultiWorkspace>>> + use<> {
+    restore_saved_local_workspace(saved, app_state, None, cx)
+        .map(|restore_result| restore_result.map(|open_result| open_result.window))
+}
+
+fn restore_saved_local_workspace(
+    saved: &SessionWorkspace,
+    app_state: Arc<AppState>,
+    requesting_window: Option<WindowHandle<MultiWorkspace>>,
+    cx: &mut App,
+) -> Task<anyhow::Result<OpenResult>> {
+    // REVIEW: A window with no folders still has its own saved tabs and drafts.
+    // Use its workspace ID since there is no project path to look up.
     if saved.paths.is_empty() {
-        open_workspace_by_id(
-            saved.workspace_id,
-            app_state,
-            None,
-            keeps_saved_state_while_restoring,
-            cx,
-        )
-        .left_future()
+        open_workspace_by_id(saved.workspace_id, app_state, requesting_window, cx)
     } else {
-        let init = keeps_saved_state_while_restoring.then(|| {
-            Box::new(
-                |workspace: &mut Workspace, _: &mut Window, _: &mut Context<Workspace>| {
-                    workspace.keeps_saved_state_while_restoring = true;
-                },
-            )
-                as Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>
-        });
         Workspace::new_local(
             saved.paths.paths().to_vec(),
             app_state,
+            requesting_window,
             None,
-            None,
-            init,
+            Some(Box::new(|workspace, _, _| {
+                workspace.keeps_saved_state_while_restoring = true;
+            })),
             OpenMode::Add,
             cx,
         )
-        .map(|result| result.map(|result| result.window))
-        .right_future()
     }
 }
 
@@ -10899,93 +11014,73 @@ pub async fn apply_restored_multiworkspace_state(
     fs: Arc<dyn fs::Fs>,
     cx: &mut AsyncApp,
 ) {
-    let MultiWorkspaceState {
-        sidebar_open,
-        project_groups,
-        sidebar_state,
-        ..
-    } = state;
+    // Resolve linked worktree paths to their main repo paths so saved groups still match.
+    let mut resolved_groups = Vec::with_capacity(state.project_groups.len());
 
-    if !project_groups.is_empty() {
-        // Resolve linked worktree paths to their main repo paths so
-        // stale keys from previous sessions get normalized and deduped.
-        let mut resolved_groups: Vec<SerializedProjectGroupState> = Vec::new();
-        for serialized in project_groups.iter().cloned() {
-            let SerializedProjectGroupState { key, expanded } = serialized.into_restored_state();
-            if key.path_list().paths().is_empty() {
-                continue;
-            }
-            let mut resolved_paths = Vec::new();
-            for path in key.path_list().paths() {
-                if key.host().is_none()
-                    && let Some(common_dir) =
-                        project::discover_root_repo_common_dir(path, fs.as_ref()).await
-                    && !project::is_submodule_git_dir(&common_dir)
-                {
-                    let main_path = project::repo_identity_path(&common_dir, PathStyle::local());
-                    resolved_paths.push(main_path.to_path_buf());
-                } else {
-                    resolved_paths.push(path.to_path_buf());
-                }
-            }
-            let resolved =
-                ProjectGroupKey::new(key.host().cloned(), PathList::new(&resolved_paths));
-            if !resolved_groups.iter().any(|g| g.key == resolved) {
-                resolved_groups.push(SerializedProjectGroupState {
-                    key: resolved,
-                    expanded,
-                });
+    for serialized in state.project_groups.iter().cloned() {
+        let SerializedProjectGroupState { key, expanded } = serialized.into_restored_state();
+        if key.path_list().is_empty() {
+            continue;
+        }
+        let mut resolved_paths = Vec::with_capacity(key.path_list().paths().len());
+
+        for path in key.path_list().paths() {
+            if key.host().is_none()
+                && let Some(common_dir) =
+                    project::discover_root_repo_common_dir(path, fs.as_ref()).await
+                && !project::is_submodule_git_dir(&common_dir)
+            {
+                let main_path = project::repo_identity_path(&common_dir, PathStyle::local());
+                resolved_paths.push(main_path.to_path_buf());
+            } else {
+                resolved_paths.push(path.to_path_buf());
             }
         }
 
-        window_handle
-            .update(cx, |multi_workspace, _window, cx| {
+        resolved_groups.push(SerializedProjectGroupState {
+            key: ProjectGroupKey::new(key.host().cloned(), PathList::new(&resolved_paths)),
+            expanded,
+        });
+    }
+
+    window_handle
+        .update(cx, |multi_workspace, window, cx| {
+            if !resolved_groups.is_empty() {
                 multi_workspace.restore_project_groups(resolved_groups, cx);
-            })
-            .ok();
-    }
-
-    if *sidebar_open {
-        window_handle
-            .update(cx, |multi_workspace, _, cx| {
+            }
+            if state.sidebar_open {
                 multi_workspace.restore_open_sidebar(cx);
-            })
-            .ok();
-    }
-
-    if let Some(sidebar_state) = sidebar_state {
-        window_handle
-            .update(cx, |multi_workspace, window, cx| {
+            }
+            if let Some(sidebar_state) = &state.sidebar_state {
                 if let Some(sidebar) = multi_workspace.sidebar() {
                     sidebar.restore_serialized_state(sidebar_state, window, cx);
                 }
                 multi_workspace.serialize(cx);
-            })
-            .ok();
-    }
+            }
+            multi_workspace.finish_restore(cx);
+        })
+        .log_err();
 }
 
 pub fn restore_native_window_state(
     window_handle: WindowHandle<MultiWorkspace>,
     workspace_id: WorkspaceId,
-    cx: &mut AsyncApp,
+    cx: &mut App,
 ) {
     if window_bounds_env_override().is_some() {
         return;
     }
-    let Some((Some(display), Some(native_window_state))) = cx
-        .update(|cx| WorkspaceDb::global(cx))
+    let Some((Some(display), Some(native_window_state))) = WorkspaceDb::global(cx)
         .native_window_state(workspace_id)
         .log_err()
         .flatten()
     else {
         return;
     };
-    let display_connected = cx.update(|cx| {
-        cx.displays()
-            .into_iter()
-            .any(|connected_display| connected_display.uuid().ok() == Some(display))
-    });
+    let display_connected = cx
+        .displays()
+        .into_iter()
+        .any(|connected_display| connected_display.uuid().ok() == Some(display));
     if !display_connected {
         return;
     }
@@ -11690,13 +11785,12 @@ pub struct OpenResult {
 }
 
 /// Opens a workspace by its database ID, used for restoring empty workspaces with unsaved content.
-pub fn open_workspace_by_id(
+fn open_workspace_by_id(
     workspace_id: WorkspaceId,
     app_state: Arc<AppState>,
     requesting_window: Option<WindowHandle<MultiWorkspace>>,
-    keeps_saved_state_while_restoring: bool,
     cx: &mut App,
-) -> Task<anyhow::Result<WindowHandle<MultiWorkspace>>> {
+) -> Task<anyhow::Result<OpenResult>> {
     let project_handle = Project::local(
         app_state.client.clone(),
         app_state.node_runtime.clone(),
@@ -11712,85 +11806,50 @@ pub fn open_workspace_by_id(
     );
 
     let db = WorkspaceDb::global(cx);
-    let kvp = db::kvp::KeyValueStore::global(cx);
     cx.spawn(async move |cx| {
         let serialized_workspace = db
             .workspace_for_id(workspace_id)
             .with_context(|| format!("Workspace {workspace_id:?} not found"))?;
 
-        let centered_layout = serialized_workspace.centered_layout;
+        let build_workspace = |window: &mut Window, cx: &mut Context<Workspace>| {
+            let mut workspace = Workspace::new(
+                Some(workspace_id),
+                project_handle,
+                app_state.clone(),
+                window,
+                cx,
+            );
+            workspace.centered_layout = serialized_workspace.centered_layout;
+            workspace
+        };
 
         let (window, workspace) = if let Some(window) = requesting_window {
             let workspace = window.update(cx, |multi_workspace, window, cx| {
-                let workspace = cx.new(|cx| {
-                    let mut workspace = Workspace::new(
-                        Some(workspace_id),
-                        project_handle.clone(),
-                        app_state.clone(),
-                        window,
-                        cx,
-                    );
-                    workspace.centered_layout = centered_layout;
-                    workspace
-                });
+                let workspace = cx.new(|cx| build_workspace(window, cx));
                 multi_workspace.add(workspace.clone(), &*window, cx);
                 workspace
             })?;
             (window, workspace)
         } else {
-            let window_bounds_override = window_bounds_env_override();
-
-            let (window_bounds, display) = if let Some(bounds) = window_bounds_override {
-                (Some(WindowBounds::Windowed(bounds)), None)
-            } else if let Some(display) = serialized_workspace.display
-                && let Some(bounds) = serialized_workspace.window_bounds.as_ref()
-            {
-                (Some(bounds.0), Some(display))
-            } else if let Some((display, bounds)) = persistence::read_default_window_bounds(&kvp) {
-                (Some(bounds), Some(display))
-            } else {
-                (None, None)
-            };
-
             let options = cx.update(|cx| {
-                let mut options = (app_state.build_window_options)(display, cx);
-                options.window_bounds = window_bounds;
-                options
+                workspace_window_options(saved_window_bounds(&serialized_workspace), &app_state, cx)
             });
-
-            let window = cx.open_window(options, {
-                let app_state = app_state.clone();
-                let project_handle = project_handle.clone();
-                move |window, cx| {
-                    let workspace = cx.new(|cx| {
-                        let mut workspace = Workspace::new(
-                            Some(workspace_id),
-                            project_handle,
-                            app_state,
-                            window,
-                            cx,
-                        );
-                        workspace.centered_layout = centered_layout;
-                        workspace
-                    });
-                    cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
-                }
+            let window = cx.open_window(options, |window, cx| {
+                let workspace = cx.new(|cx| build_workspace(window, cx));
+                cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
             })?;
-
-            let workspace = window.update(cx, |multi_workspace: &mut MultiWorkspace, _, _cx| {
-                multi_workspace.workspace().clone()
-            })?;
-
+            let workspace =
+                window.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())?;
             (window, workspace)
         };
 
         notify_if_database_failed(window, cx);
 
         // Restore items from the serialized workspace
-        window
+        let opened_items = window
             .update(cx, |_, window, cx| {
                 workspace.update(cx, |workspace, cx| {
-                    workspace.keeps_saved_state_while_restoring = keeps_saved_state_while_restoring;
+                    workspace.keeps_saved_state_while_restoring = true;
                     open_items(
                         workspace,
                         Some(serialized_workspace),
@@ -11808,7 +11867,11 @@ pub fn open_workspace_by_id(
             });
         })?;
 
-        Ok(window)
+        Ok(OpenResult {
+            window,
+            workspace,
+            opened_items,
+        })
     })
 }
 
@@ -12061,6 +12124,7 @@ pub fn open_remote_project_with_new_connection(
     delegate: Arc<dyn RemoteClientDelegate>,
     app_state: Arc<AppState>,
     paths: Vec<PathBuf>,
+    focus: bool,
     cx: &mut App,
 ) -> Task<Result<(Option<Entity<Workspace>>, Vec<Option<Box<dyn ItemHandle>>>)>> {
     cx.spawn(async move |cx| {
@@ -12106,6 +12170,7 @@ pub fn open_remote_project_with_new_connection(
             window,
             None,
             None,
+            focus,
             cx,
         )
         .await?;
@@ -12136,6 +12201,7 @@ pub fn open_remote_project_with_existing_connection(
             window,
             provisional_project_group_key,
             source_workspace,
+            true,
             cx,
         )
         .await
@@ -12151,6 +12217,7 @@ async fn open_remote_project_inner(
     window: WindowHandle<MultiWorkspace>,
     provisional_project_group_key: Option<ProjectGroupKey>,
     source_workspace: Option<WeakEntity<Workspace>>,
+    focus: bool,
     cx: &mut AsyncApp,
 ) -> Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)> {
     let mut project_paths_to_open = vec![];
@@ -12176,37 +12243,6 @@ async fn open_remote_project_inner(
         return Err(project_path_errors.pop().context("no paths given")?);
     }
 
-    let workspace = window.update(cx, |multi_workspace, window, cx| {
-        let new_workspace = cx.new(|cx| {
-            let mut workspace = Workspace::new(
-                Some(workspace_id),
-                project.clone(),
-                app_state.clone(),
-                window,
-                cx,
-            );
-            workspace.update_history(cx);
-
-            if let Some(ref serialized) = serialized_workspace {
-                workspace.centered_layout = serialized.centered_layout;
-            }
-
-            workspace
-        });
-
-        if let Some(project_group_key) = provisional_project_group_key.clone() {
-            multi_workspace.activate_provisional_workspace(
-                new_workspace.clone(),
-                project_group_key,
-                window,
-                cx,
-            );
-        } else {
-            multi_workspace.activate(new_workspace.clone(), source_workspace, window, cx);
-        }
-        new_workspace
-    })?;
-
     let db = cx.update(|cx| WorkspaceDb::global(cx));
     let toolchains = db.toolchains(workspace_id).await?;
     for (toolchain, worktree_path, path) in toolchains {
@@ -12230,20 +12266,50 @@ async fn open_remote_project_inner(
             .await;
     }
 
-    let items = window
-        .update(cx, |_, window, cx| {
+    // Quit can save this workspace as soon as it is active,
+    // so attach the saved tabs in the same update.
+    let (workspace, open_items_task) = window.update(cx, |multi_workspace, window, cx| {
+        let new_workspace = cx.new(|cx| {
+            let mut workspace = Workspace::new(Some(workspace_id), project, app_state, window, cx);
+            workspace.keeps_saved_state_while_restoring = multi_workspace.has_pending_restore();
+            workspace.update_history(cx);
+
+            if let Some(ref serialized) = serialized_workspace {
+                workspace.centered_layout = serialized.centered_layout;
+            }
+
+            workspace
+        });
+
+        if let Some(project_group_key) = provisional_project_group_key {
+            multi_workspace.activate_provisional_workspace(
+                new_workspace.clone(),
+                project_group_key,
+                window,
+                cx,
+            );
+        } else {
+            multi_workspace.activate(new_workspace.clone(), source_workspace, window, cx);
+        }
+
+        if focus {
             window.activate_window();
-            workspace.update(cx, |workspace, cx| {
-                open_items(
-                    workspace,
-                    serialized_workspace,
-                    project_paths_to_open,
-                    window,
-                    cx,
-                )
-            })
-        })?
-        .await?;
+        }
+
+        let open_items_task = new_workspace.update(cx, |workspace, cx| {
+            open_items(
+                workspace,
+                serialized_workspace,
+                project_paths_to_open,
+                window,
+                cx,
+            )
+        });
+
+        (new_workspace, open_items_task)
+    })?;
+
+    let items = open_items_task.await?;
 
     if project_path_errors.is_empty()
         && items.iter().all(Option::is_none)
@@ -13044,22 +13110,10 @@ pub fn remote_workspace_position_from_db(
             .context("fetching serialized ssh project")?;
         let serialized_workspace = db.remote_workspace_for_roots(&paths, remote_connection_id);
 
-        let (window_bounds, display) = if let Some(bounds) = window_bounds_env_override() {
-            (Some(WindowBounds::Windowed(bounds)), None)
-        } else {
-            let restorable_bounds = serialized_workspace
-                .as_ref()
-                .and_then(|workspace| {
-                    Some((workspace.display?, workspace.window_bounds.map(|b| b.0)?))
-                })
-                .or_else(|| persistence::read_default_window_bounds(&kvp));
-
-            if let Some((serialized_display, serialized_bounds)) = restorable_bounds {
-                (Some(serialized_bounds), Some(serialized_display))
-            } else {
-                (None, None)
-            }
-        };
+        let (display, window_bounds) = workspace_window_bounds(
+            serialized_workspace.as_ref().and_then(saved_window_bounds),
+            &kvp,
+        );
 
         let centered_layout = serialized_workspace
             .as_ref()

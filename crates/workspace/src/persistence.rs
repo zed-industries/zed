@@ -2551,6 +2551,16 @@ impl WorkspaceDb {
         }
     }
 
+    // REVIEW: Startup needs bounds and layout before creating the native window.
+    // This query avoids reading the serialized panes and items in that first pass.
+    query! {
+        pub(crate) fn workspace_window_placement(workspace_id: WorkspaceId) -> Result<Option<(Option<Uuid>, Option<SerializedWindowBounds>, Option<bool>)>> {
+            SELECT display, window_state, window_x, window_y, window_width, window_height, centered_layout
+            FROM workspaces
+            WHERE workspace_id = ?
+        }
+    }
+
     query! {
         pub(crate) fn native_window_state(workspace_id: WorkspaceId) -> Result<Option<(Option<Uuid>, Option<Vec<u8>>)>> {
             SELECT display, native_window_state
@@ -6680,6 +6690,11 @@ mod tests {
             "flush_serialization should ensure window bounds are persisted to the DB \
              before the process exits."
         );
+        db.set_centered_layout(workspace_id, true).await.unwrap();
+        assert_eq!(
+            db.workspace_window_placement(workspace_id).unwrap(),
+            Some((after.display, after.window_bounds, Some(true)))
+        );
     }
 
     #[gpui::test]
@@ -7533,15 +7548,25 @@ mod tests {
         let app_state =
             multi_workspace.read_with(cx, |mw, cx| mw.workspace().read(cx).app_state().clone());
 
-        let serialized_mw = multi_workspaces.into_iter().next().unwrap();
-        let restored_handle: gpui::WindowHandle<MultiWorkspace> = cx
-            .update(|_, cx| {
-                cx.spawn(async move |mut cx| {
-                    crate::restore_multiworkspace(serialized_mw, app_state, &mut cx).await
-                })
-            })
-            .await
-            .expect("restore_multiworkspace should succeed");
+        let serialized = multi_workspaces.first().expect("saved window should exist");
+        let restored_handle = cx
+            .update(|_, cx| crate::create_workspace_window(serialized, app_state.clone(), cx))
+            .expect("placeholder window should open");
+        crate::restore_local_workspace_in_window(
+            restored_handle,
+            serialized,
+            app_state.clone(),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("saved window should restore");
+        crate::apply_restored_multiworkspace_state(
+            restored_handle,
+            &serialized.state,
+            app_state.fs.clone(),
+            &mut cx.to_async(),
+        )
+        .await;
 
         cx.run_until_parked();
 

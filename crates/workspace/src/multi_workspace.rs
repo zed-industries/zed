@@ -311,6 +311,11 @@ pub struct ProjectGroupState {
     pub expanded: bool,
 }
 
+struct PendingRestoreState {
+    placeholder_id: EntityId,
+    state: MultiWorkspaceState,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RemovalIntent {
     KeepProject,
@@ -331,6 +336,7 @@ pub struct MultiWorkspace {
     window_id: WindowId,
     held: Vec<HeldWorkspace>,
     project_groups: Vec<ProjectGroupState>,
+    pending_restore: Option<PendingRestoreState>,
     /// Source of truth for which workspace is presented in this window, shared
     /// with each member `Workspace` so they can tell whether they own the
     /// platform window's title and edited indicator. This only exists to prevent
@@ -405,6 +411,7 @@ impl MultiWorkspace {
             sidebar_overlay: None,
             pending_bindings_popup: None,
             pending_removal_tasks: Vec::new(),
+            pending_restore: None,
             _serialize_task: None,
             _subscriptions: vec![release_subscription, settings_subscription],
             previous_focus_handle: None,
@@ -895,22 +902,18 @@ impl MultiWorkspace {
         groups: Vec<SerializedProjectGroupState>,
         _cx: &mut Context<Self>,
     ) {
-        let mut restored: Vec<ProjectGroupState> = Vec::new();
-        for SerializedProjectGroupState { key, expanded } in groups {
-            if key.path_list().paths().is_empty() {
-                continue;
-            }
-            if restored.iter().any(|group| group.key == key) {
-                continue;
-            }
-            restored.push(ProjectGroupState { key, expanded });
-        }
-        for existing in std::mem::take(&mut self.project_groups) {
-            if !restored.iter().any(|group| group.key == existing.key) {
-                restored.push(existing);
-            }
-        }
-        self.project_groups = restored;
+        // REVIEW: Saved groups keep their order and expansion state. A group created while the
+        // placeholder was visible still belongs in the sidebar if it has no saved counterpart.
+        let mut seen = collections::HashSet::default();
+        self.project_groups = groups
+            .into_iter()
+            .filter(|group| !group.key.path_list().is_empty())
+            .map(
+                |SerializedProjectGroupState { key, expanded }| ProjectGroupState { key, expanded },
+            )
+            .chain(std::mem::take(&mut self.project_groups))
+            .filter(|group| seen.insert(group.key.clone()))
+            .collect();
     }
 
     pub fn replace_project_group(
@@ -1484,6 +1487,38 @@ impl MultiWorkspace {
         cx.notify();
     }
 
+    pub(crate) fn set_pending_restore(&mut self, state: MultiWorkspaceState) {
+        self.pending_restore = Some(PendingRestoreState {
+            placeholder_id: self.active_workspace_id.get(),
+            state,
+        });
+    }
+
+    pub(crate) fn has_pending_restore(&self) -> bool {
+        self.pending_restore.is_some()
+    }
+
+    pub fn finish_restore(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = &self.pending_restore else {
+            return;
+        };
+        if pending.placeholder_id == self.active_workspace_id.get() {
+            return;
+        }
+        let placeholder_workspace = self
+            .workspaces()
+            .find(|workspace| workspace.entity_id() == pending.placeholder_id)
+            .cloned();
+        if let Some(placeholder_workspace) = placeholder_workspace {
+            let workspace = placeholder_workspace.read(cx);
+            if workspace.database_id().is_none() && workspace.is_empty(cx) {
+                self.detach_workspace(&placeholder_workspace, cx);
+            }
+        }
+        self.pending_restore = None;
+        self.serialize(cx);
+    }
+
     /// Promotes the currently active workspace to persistent if it is
     /// transient, so it is retained across workspace switches even when
     /// the sidebar is closed. No-op if the workspace is already persistent.
@@ -1560,6 +1595,11 @@ impl MultiWorkspace {
     }
 
     pub fn serialize(&mut self, cx: &mut Context<Self>) {
+        // REVIEW: The placeholder has only provisional state. Wait for the saved sidebar and
+        // project groups to be applied before writing the live window state.
+        if self.pending_restore.is_some() {
+            return;
+        }
         self._serialize_task = Some(cx.spawn(async move |this, cx| {
             let Ok(task) = this.update(cx, |this, cx| this.serialize_now(cx)) else {
                 return;
@@ -1569,21 +1609,25 @@ impl MultiWorkspace {
     }
 
     fn serialize_now(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
-        let state = MultiWorkspaceState {
-            active_workspace_id: self.workspace().read(cx).database_id(),
-            project_groups: self
-                .project_groups
-                .iter()
-                .map(|group| {
-                    crate::persistence::model::SerializedProjectGroup::from_group(
-                        &group.key,
-                        group.expanded,
-                    )
-                })
-                .collect::<Vec<_>>(),
-            sidebar_open: self.sidebar_open,
-            sidebar_state: self.sidebar.as_ref().and_then(|s| s.serialized_state(cx)),
-        };
+        let state = self
+            .pending_restore
+            .as_ref()
+            .map(|pending| pending.state.clone())
+            .unwrap_or_else(|| MultiWorkspaceState {
+                active_workspace_id: self.workspace().read(cx).database_id(),
+                project_groups: self
+                    .project_groups
+                    .iter()
+                    .map(|group| {
+                        crate::persistence::model::SerializedProjectGroup::from_group(
+                            &group.key,
+                            group.expanded,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                sidebar_open: self.sidebar_open,
+                sidebar_state: self.sidebar.as_ref().and_then(|s| s.serialized_state(cx)),
+            });
         let window_id = self.window_id;
         let kvp = db::kvp::KeyValueStore::global(cx);
         async move {
@@ -1596,7 +1640,25 @@ impl MultiWorkspace {
     pub fn flush_serialization(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self._serialize_task.take();
         let serialization = self.serialize_now(cx);
-        cx.spawn(async move |_, _| serialization.await)
+        // REVIEW: If the user quits mid-restore, carry the saved workspace forward under the
+        // placeholder's current session and window IDs so the next launch can retry it.
+        let pending_binding = self.pending_restore.as_ref().and_then(|pending| {
+            Some((
+                pending.state.active_workspace_id?,
+                self.workspace().read(cx).session_id(),
+            ))
+        });
+        let db = crate::WorkspaceDb::global(cx);
+        let window_id = self.window_id.as_u64();
+
+        cx.spawn(async move |_, _| {
+            if let Some((workspace_id, session_id)) = pending_binding {
+                db.set_session_binding(workspace_id, session_id, Some(window_id))
+                    .await
+                    .log_err();
+            }
+            serialization.await;
+        })
     }
 
     pub fn flush_pending_serialization(

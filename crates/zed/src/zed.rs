@@ -2935,16 +2935,7 @@ mod tests {
     ) {
         let all_tasks = window
             .update(cx, |multi_workspace, window, cx| {
-                let mut tasks = multi_workspace
-                    .workspaces()
-                    .map(|workspace| {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.flush_serialization(window, cx)
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                tasks.push(multi_workspace.flush_serialization(cx));
-                tasks
+                multi_workspace.flush_pending_serialization(window, cx)
             })
             .unwrap();
 
@@ -7906,6 +7897,221 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_placeholder_windows_have_project_titles(cx: &mut TestAppContext) {
+        use util::path_list::PathList;
+        use workspace::{SerializedWorkspaceLocation, SessionWorkspace, WorkspaceId};
+
+        let app_state = init_test(cx);
+        let app_name = cx.read(|cx| release_channel::ReleaseChannel::global(cx).display_name());
+        let remote = SerializedWorkspaceLocation::Remote(remote::RemoteConnectionOptions::Ssh(
+            remote::SshConnectionOptions {
+                host: "example.com".to_string().into(),
+                nickname: Some("Development".to_string()),
+                ..Default::default()
+            },
+        ));
+        let local = SerializedWorkspaceLocation::Local;
+        let remote_title = "project | Development | example.com";
+        let cases = [
+            (
+                local.clone(),
+                &[path!("/second"), path!("/first")][..],
+                "second, first",
+                "second, first",
+            ),
+            (remote.clone(), &["/srv/project"], "project", remote_title),
+            (
+                remote,
+                &[r"C:\Users\developer\project"],
+                "project",
+                remote_title,
+            ),
+            (local, &[], "empty project", "empty project"),
+        ];
+        let windows = cx.update(|cx| {
+            cases.map(|(location, paths, project_name, formatted_title)| {
+                let session_workspace = SessionWorkspace {
+                    workspace_id: WorkspaceId::from_i64(0),
+                    location,
+                    paths: PathList::new(paths),
+                    window_id: None,
+                };
+                let window = workspace::create_workspace_window(
+                    &workspace::SerializedMultiWorkspace {
+                        active_workspace: session_workspace,
+                        state: Default::default(),
+                    },
+                    app_state.clone(),
+                    cx,
+                )
+                .expect("placeholder window should open");
+                (window, project_name, formatted_title)
+            })
+        });
+
+        for (window, project_name, _) in &windows {
+            let window_cx = &mut VisualTestContext::from_window((*window).into(), cx);
+            assert_eq!(window_cx.window_title().as_deref(), Some(*project_name));
+            window_cx.run_until_parked();
+            assert_eq!(window_cx.window_title().as_deref(), Some(*project_name));
+            window
+                .read_with(window_cx, |multi_workspace, cx| {
+                    let workspace = multi_workspace.workspace().read(cx);
+                    assert_eq!(workspace.placeholder_project_name(), Some(*project_name));
+                    assert!(workspace.root_paths(cx).is_empty());
+                    assert!(workspace.items(cx).next().is_none());
+                })
+                .expect("placeholder window should exist");
+        }
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |settings, cx| {
+                settings.update_user_settings(cx, |settings| {
+                    settings.workspace.window_title_format = Some(
+                        "${projectName}${separator}${remoteName}${separator}${remoteHost}${separator}${appName}"
+                            .to_string(),
+                    );
+                    settings.workspace.window_title_separator = Some(" | ".to_string());
+                });
+            });
+        });
+        cx.run_until_parked();
+        for (window, _, title_prefix) in windows {
+            let window_cx = &mut VisualTestContext::from_window(window.into(), cx);
+            let expected_title = format!("{title_prefix} | {app_name}");
+            assert_eq!(
+                window_cx.window_title().as_deref(),
+                Some(expected_title.as_str())
+            );
+        }
+
+        let (window, _, _) = windows.first().expect("first placeholder should exist");
+        cx.dispatch_action((*window).into(), NewFile);
+        cx.run_until_parked();
+        let window_cx = &mut VisualTestContext::from_window((*window).into(), cx);
+        let expected_title = format!("empty project | {app_name}");
+        assert_eq!(
+            window_cx.window_title().as_deref(),
+            Some(expected_title.as_str())
+        );
+    }
+
+    #[gpui::test]
+    async fn test_session_restore_creates_windows_before_loading_without_refocusing(
+        cx: &mut TestAppContext,
+    ) {
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "startup-a": { "a.txt": "first" },
+                    "startup-b": { "b.txt": "second" }
+                }),
+            )
+            .await;
+        for (path, file) in [
+            (path!("/startup-a"), "a.txt"),
+            (path!("/startup-b"), "b.txt"),
+        ] {
+            open_test_project_window_with_tabs(&app_state, Path::new(path), &[rel_path(file)], cx)
+                .await;
+        }
+        let empty_window = open_test_workspace_paths(Vec::new(), app_state.clone(), cx)
+            .await
+            .window;
+        add_unsaved_buffer(empty_window, "unsaved text", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let created_windows = Rc::new(RefCell::new(Vec::new()));
+        let loaded_workspaces = Rc::new(Cell::new(0));
+        let _observe_windows = cx.update(|cx| {
+            cx.observe_new::<MultiWorkspace>({
+                let created_windows = created_windows.clone();
+                move |_, window, _| {
+                    let window = window.expect("workspace should have a window");
+                    created_windows.borrow_mut().push(
+                        window
+                            .window_handle()
+                            .downcast::<MultiWorkspace>()
+                            .expect("workspace window"),
+                    );
+                }
+            })
+        });
+        let _observe_workspaces = cx.update(|cx| {
+            cx.observe_new::<Workspace>({
+                let created_windows = created_windows.clone();
+                let loaded_workspaces = loaded_workspaces.clone();
+                move |workspace, _, cx| {
+                    if workspace.database_id().is_none() {
+                        return;
+                    }
+                    let windows = created_windows.borrow();
+                    assert_eq!(windows.len(), 3, "all windows must exist before loading");
+                    let first_window = windows.first().expect("first restored window");
+                    let selected_window = windows.last().expect("last restored window");
+                    if loaded_workspaces.get() == 0 {
+                        assert_eq!(cx.active_window(), Some((*first_window).into()));
+                        selected_window
+                            .update(cx, |_, window, _| window.activate_window())
+                            .expect("selected window should exist");
+                    }
+                    assert_eq!(cx.active_window(), Some((*selected_window).into()));
+                    loaded_workspaces.set(loaded_workspaces.get() + 1);
+                }
+            })
+        });
+
+        crate::restore_or_create_workspace(app_state, &mut cx.to_async())
+            .await
+            .expect("session restoration should succeed");
+        cx.run_until_parked();
+
+        assert_eq!(loaded_workspaces.get(), 3);
+        let windows = created_windows.borrow();
+        assert_eq!(
+            cx.read(|cx| cx.active_window()),
+            windows.last().copied().map(Into::into)
+        );
+        let mut titles = Vec::new();
+        for window in windows.iter() {
+            window
+                .read_with(cx, |multi_workspace, cx| {
+                    assert_eq!(multi_workspace.workspaces().count(), 1);
+                    let workspace = multi_workspace.workspace().read(cx);
+                    assert_eq!(workspace.placeholder_project_name(), None);
+                    assert_eq!(workspace.items(cx).count(), 1);
+                    if workspace.root_paths(cx).is_empty() {
+                        let editor = workspace
+                            .active_item(cx)
+                            .and_then(|item| item.downcast::<Editor>())
+                            .expect("untitled editor should be restored");
+                        assert_eq!(editor.read(cx).text(cx), "unsaved text");
+                    }
+                })
+                .expect("restored window should exist");
+            titles.push(
+                VisualTestContext::from_window((*window).into(), cx)
+                    .window_title()
+                    .expect("restored window should have a title"),
+            );
+        }
+        titles.sort();
+        assert_eq!(
+            titles,
+            ["empty project", "startup-a — a.txt", "startup-b — b.txt"]
+        );
+    }
+
+    #[gpui::test]
     async fn test_quit_preserves_focused_workspace_for_restore(cx: &mut TestAppContext) {
         use session::Session;
         use workspace::{OpenMode, Workspace};
@@ -10093,6 +10299,37 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_quitting_with_startup_placeholder_restores_project_on_next_launch(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = save_session_with_a_project_tab(cx).await;
+        let restore = cx.spawn({
+            let app_state = app_state.clone();
+            async move |mut cx| crate::restore_or_create_workspace(app_state, &mut cx).await
+        });
+        run_until_a_window_opens(cx);
+        drop(restore);
+
+        let mut async_cx = cx.to_async();
+        let windows = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<MultiWorkspace>())
+            .collect::<Vec<_>>();
+        assert!(workspace::prepare_windows_to_quit(&windows, &mut async_cx).await);
+        restart_startup_test_session(&app_state, cx).await;
+
+        crate::restore_or_create_workspace(app_state, &mut async_cx)
+            .await
+            .expect("session should restore");
+        cx.run_until_parked();
+        assert_eq!(
+            project_windows(cx),
+            vec![vec![("project file".to_owned(), false)]]
+        );
+    }
+
+    #[gpui::test]
     async fn test_plain_start_does_not_keep_tabs_opened_while_its_window_is_restoring(
         cx: &mut TestAppContext,
     ) {
@@ -10191,7 +10428,7 @@ mod tests {
             .remove(0)
             .active_workspace;
         let opening =
-            cx.update(|cx| workspace::open_saved_workspace(&saved, app_state.clone(), true, cx));
+            cx.update(|cx| workspace::open_saved_workspace(&saved, app_state.clone(), cx));
         run_until_a_window_opens(cx);
         let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
         let is_restoring = |cx: &TestAppContext| {
@@ -10360,15 +10597,7 @@ mod tests {
             flushes.extend(
                 window
                     .update(cx, |multi_workspace, window, cx| {
-                        let mut flushes = multi_workspace
-                            .workspaces()
-                            .map(|workspace| {
-                                workspace.update(cx, |workspace, cx| {
-                                    workspace.flush_serialization(window, cx)
-                                })
-                            })
-                            .collect::<Vec<_>>();
-                        flushes.push(multi_workspace.flush_serialization(cx));
+                        let flushes = multi_workspace.flush_pending_serialization(window, cx);
                         window.remove_window();
                         flushes
                     })
