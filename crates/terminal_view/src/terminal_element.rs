@@ -1306,8 +1306,10 @@ impl Element for TerminalElement {
 
                 let mouse_input_mode = self.terminal_view.read(cx).mouse_input_mode();
                 let (hover_tooltip, hover_match) = self.terminal.update(cx, |terminal, cx| {
-                    terminal.set_size(dimensions);
-                    terminal.sync(mouse_input_mode, window, cx);
+                    // TerminalView already synced queued events before layout.
+                    if terminal.set_size(dimensions) {
+                        terminal.sync(mouse_input_mode, window, cx);
+                    }
 
                     if window.modifiers().secondary(cx)
                         && bounds.contains(&window.mouse_position())
