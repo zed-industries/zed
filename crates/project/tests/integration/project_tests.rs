@@ -394,6 +394,14 @@ async fn test_resolve_abs_file_link_rejects_non_utf8_target(cx: &mut gpui::TestA
     });
 }
 
+/// Lets one EditorConfig polling interval elapse, which finds changes that the
+/// worktree scanner does not report, such as those to links or external files
+fn poll_editorconfigs(cx: &mut TestAppContext) {
+    cx.executor().run_until_parked();
+    cx.executor().advance_clock(fs::fs_watcher::poll_interval());
+    cx.executor().run_until_parked();
+}
+
 #[gpui::test]
 async fn test_editorconfig_support(cx: &mut gpui::TestAppContext) {
     init_test(cx);
@@ -845,9 +853,11 @@ async fn test_external_editorconfig_modification_triggers_refresh(cx: &mut gpui:
         .unwrap();
 
     cx.update(|cx| {
-        let settings = LanguageSettings::for_buffer(&buffer.read(cx), cx);
+        let buffer = buffer.read(cx);
+        let settings = LanguageSettings::for_buffer(buffer, cx);
+        assert_eq!(Some(settings.tab_size), NonZeroU32::new(4));
 
-        // Test initial settings: tab_size = 4 from parent's external .editorconfig
+        let settings = LanguageSettings::for_buffer_snapshot(&buffer.snapshot(), None, cx);
         assert_eq!(Some(settings.tab_size), NonZeroU32::new(4));
     });
 
@@ -858,21 +868,1219 @@ async fn test_external_editorconfig_modification_triggers_refresh(cx: &mut gpui:
     .await
     .unwrap();
 
-    cx.executor().run_until_parked();
-
-    let buffer = project
-        .update(cx, |project, cx| {
-            project.open_buffer((worktree.read(cx).id(), rel_path("file.rs")), cx)
-        })
-        .await
-        .unwrap();
+    poll_editorconfigs(cx);
 
     cx.update(|cx| {
-        let settings = LanguageSettings::for_buffer(&buffer.read(cx), cx);
+        let buffer = buffer.read(cx);
+        let settings = LanguageSettings::for_buffer(buffer, cx);
+        assert_eq!(Some(settings.tab_size), NonZeroU32::new(8));
 
-        // Test settings updated: tab_size = 8
+        let settings = LanguageSettings::for_buffer_snapshot(&buffer.snapshot(), None, cx);
         assert_eq!(Some(settings.tab_size), NonZeroU32::new(8));
     });
+}
+
+async fn write_root_editorconfig(fs: &FakeFs, path: &Path, size: u32, style: &str) {
+    let content = format!("root = true\n[*]\nindent_size = {size}\nindent_style = {style}\n");
+    fs.write(path, content.as_bytes())
+        .await
+        .expect("EditorConfig file is written");
+}
+
+fn set_scan_exclusions(exclusions: Option<SplicingVec>, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_exclusions = exclusions;
+            });
+        });
+    });
+}
+
+struct EditorconfigTest {
+    project: Entity<Project>,
+    worktree: Entity<Worktree>,
+    buffer: Entity<Buffer>,
+}
+
+impl EditorconfigTest {
+    async fn open(fs: &Arc<FakeFs>, root: &str, file: &str, cx: &mut TestAppContext) -> Self {
+        Self::open_worktrees(fs, &[root], file, cx)
+            .await
+            .pop()
+            .expect("one worktree opens")
+    }
+
+    async fn open_worktrees(
+        fs: &Arc<FakeFs>,
+        roots: &[&str],
+        file: &str,
+        cx: &mut TestAppContext,
+    ) -> Vec<Self> {
+        let project = Project::test(fs.clone(), roots.iter().map(Path::new), cx).await;
+        project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+        cx.run_until_parked();
+        let mut tests = Vec::new();
+        for root in roots {
+            let (worktree, _) = project.read_with(cx, |project, cx| {
+                project
+                    .find_worktree(Path::new(root), cx)
+                    .expect("worktree exists")
+            });
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_buffer((worktree.read(cx).id(), rel_path(file)), cx)
+                })
+                .await
+                .expect("buffer opens");
+            tests.push(Self {
+                project: project.clone(),
+                worktree,
+                buffer,
+            });
+        }
+        cx.run_until_parked();
+        tests
+    }
+
+    fn assert_settings(&self, tab_size: u32, hard_tabs: bool, cx: &mut TestAppContext) {
+        self.buffer.read_with(cx, |buffer, cx| {
+            for settings in [
+                LanguageSettings::for_buffer(buffer, cx),
+                LanguageSettings::for_buffer_snapshot(&buffer.snapshot(), None, cx),
+            ] {
+                assert_eq!(settings.tab_size.get(), tab_size);
+                assert_eq!(settings.hard_tabs, hard_tabs);
+            }
+        });
+    }
+
+    fn poll_and_assert(&self, tab_size: u32, hard_tabs: bool, cx: &mut TestAppContext) {
+        poll_editorconfigs(cx);
+        self.assert_settings(tab_size, hard_tabs, cx);
+    }
+}
+
+#[gpui::test]
+async fn test_external_editorconfig_empty_and_deleted_config_refreshes_open_buffer(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/grandparent"),
+        json!({
+            ".editorconfig": "root = true\n[*]\nindent_size = 6\nindent_style = tab\n",
+            "parent": {
+                ".editorconfig": "root = true\n[*]\nindent_size = 2\n",
+                "worktree": {
+                    ".editorconfig": "[*]\n",
+                    "file.rs": "fn main() {}",
+                }
+            }
+        }),
+    )
+    .await;
+
+    let test =
+        EditorconfigTest::open(&fs, path!("/grandparent/parent/worktree"), "file.rs", cx).await;
+    test.assert_settings(2, false, cx);
+
+    let config_path = Path::new(path!("/grandparent/parent/.editorconfig"));
+    fs.write(config_path, b"root = true\n[*]\nindent_size = 10\n")
+        .await
+        .expect("parent config updates");
+    test.poll_and_assert(10, false, cx);
+
+    fs.write(config_path, b"")
+        .await
+        .expect("parent config empties");
+    test.poll_and_assert(6, true, cx);
+
+    fs.write(config_path, b"root = true\n[*]\nindent_size = 8\n")
+        .await
+        .expect("parent config refills");
+    test.poll_and_assert(8, false, cx);
+
+    fs.remove_file(config_path, Default::default())
+        .await
+        .expect("parent config is deleted");
+    test.poll_and_assert(6, true, cx);
+
+    fs.atomic_write(
+        config_path.to_path_buf(),
+        "root = true\n[*]\nindent_size = 2\n".to_owned(),
+    )
+    .await
+    .expect("parent config is recreated");
+    test.poll_and_assert(2, false, cx);
+}
+
+#[gpui::test]
+async fn test_editorconfig_symlink_target_changes_refresh_open_buffer(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/worktree"),
+        json!({
+            ".git": {},
+            ".gitignore": "node_modules/\n",
+            "file.rs": "fn main() {}",
+            "node_modules": {
+                "format-config": {
+                    "editorconfig": "root = true\n[*]\nindent_size = 2\nindent_style = space\n",
+                }
+            }
+        }),
+    )
+    .await;
+    let config_path = Path::new(path!("/worktree/.editorconfig"));
+    let target_path = Path::new(path!("/worktree/node_modules/format-config/editorconfig"));
+    fs.insert_symlink(
+        config_path,
+        PathBuf::from(path!("node_modules/format-config/editorconfig")),
+    )
+    .await;
+
+    let test = EditorconfigTest::open(&fs, path!("/worktree"), "file.rs", cx).await;
+    test.assert_settings(2, false, cx);
+
+    write_root_editorconfig(&fs, target_path, 10, "tab").await;
+    test.poll_and_assert(10, true, cx);
+
+    fs.write(target_path, &[0xff])
+        .await
+        .expect("symlink target becomes invalid UTF-8");
+    test.poll_and_assert(10, true, cx);
+
+    let replacement_path = Path::new(path!("/worktree/node_modules/format-config/replacement"));
+    write_root_editorconfig(&fs, replacement_path, 12, "space").await;
+    fs.rename(
+        replacement_path,
+        target_path,
+        fs::RenameOptions {
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("symlink target is atomically replaced");
+    test.poll_and_assert(12, false, cx);
+
+    fs.remove_file(target_path, Default::default())
+        .await
+        .expect("symlink target is removed");
+    test.poll_and_assert(4, false, cx);
+
+    write_root_editorconfig(&fs, target_path, 6, "tab").await;
+    test.poll_and_assert(6, true, cx);
+
+    fs.remove_file(config_path, Default::default())
+        .await
+        .expect("config symlink is removed");
+    cx.executor().run_until_parked();
+    test.assert_settings(4, false, cx);
+
+    write_root_editorconfig(&fs, target_path, 8, "tab").await;
+    test.poll_and_assert(4, false, cx);
+
+    write_root_editorconfig(&fs, config_path, 14, "space").await;
+    cx.executor().run_until_parked();
+    test.assert_settings(14, false, cx);
+
+    write_root_editorconfig(&fs, target_path, 16, "tab").await;
+    test.poll_and_assert(14, false, cx);
+}
+
+#[gpui::test]
+async fn test_editorconfig_package_symlink_retargeting_refreshes_open_buffer(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/worktree"),
+        json!({
+            ".git": {},
+            ".gitignore": "node_modules/\n",
+            "file.rs": "fn main() {}",
+            "node_modules": {
+                ".store": {
+                    "format-config-v1": {
+                        "editorconfig": "root = true\n[*]\nindent_size = 2\nindent_style = space\n",
+                    },
+                    "format-config-v2": {
+                        "editorconfig": "root = true\n[*]\nindent_size = 6\nindent_style = space\n",
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    let package_path = Path::new(path!("/worktree/node_modules/format-config"));
+    fs.insert_symlink(
+        package_path,
+        PathBuf::from(path!(".store/format-config-v1")),
+    )
+    .await;
+    fs.insert_symlink(
+        path!("/worktree/.editorconfig"),
+        PathBuf::from(path!("node_modules/format-config/editorconfig")),
+    )
+    .await;
+
+    let test = EditorconfigTest::open(&fs, path!("/worktree"), "file.rs", cx).await;
+    test.assert_settings(2, false, cx);
+
+    // The scanner may never see changes inside ignored node_modules.
+    fs.pause_events();
+    fs.insert_symlink(
+        package_path,
+        PathBuf::from(path!(".store/format-config-v2")),
+    )
+    .await;
+    test.poll_and_assert(6, false, cx);
+
+    write_root_editorconfig(
+        &fs,
+        Path::new(path!(
+            "/worktree/node_modules/.store/format-config-v1/editorconfig"
+        )),
+        10,
+        "tab",
+    )
+    .await;
+    test.poll_and_assert(6, false, cx);
+
+    write_root_editorconfig(
+        &fs,
+        Path::new(path!(
+            "/worktree/node_modules/.store/format-config-v2/editorconfig"
+        )),
+        12,
+        "tab",
+    )
+    .await;
+    test.poll_and_assert(12, true, cx);
+
+    fs.remove_dir(
+        Path::new(path!("/worktree/node_modules/.store/format-config-v2")),
+        fs::RemoveOptions {
+            recursive: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("package directory is removed");
+    test.poll_and_assert(4, false, cx);
+
+    fs.insert_tree(
+        path!("/worktree/node_modules/.store/format-config-v2"),
+        json!({
+            "editorconfig": "root = true\n[*]\nindent_size = 8\nindent_style = space\n",
+        }),
+    )
+    .await;
+    test.poll_and_assert(8, false, cx);
+
+    fs.remove_dir(
+        Path::new(path!("/worktree/node_modules")),
+        fs::RemoveOptions {
+            recursive: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("installed packages are removed");
+    test.poll_and_assert(4, false, cx);
+
+    fs.insert_tree(
+        path!("/worktree/node_modules/.store/format-config-v3"),
+        json!({
+            "editorconfig": "root = true\n[*]\nindent_size = 14\nindent_style = tab\n",
+        }),
+    )
+    .await;
+    fs.insert_symlink(
+        package_path,
+        PathBuf::from(path!(".store/format-config-v3")),
+    )
+    .await;
+    test.poll_and_assert(14, true, cx);
+}
+
+#[gpui::test]
+async fn test_editorconfig_dangling_root_symlink_refreshes_open_buffer(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/worktree"),
+        json!({
+            ".git": {},
+            ".gitignore": "node_modules/\n",
+            "file.rs": "fn main() {}",
+        }),
+    )
+    .await;
+    fs.insert_symlink(
+        path!("/worktree/.editorconfig"),
+        PathBuf::from(path!("node_modules/format-config/editorconfig")),
+    )
+    .await;
+
+    let test = EditorconfigTest::open(&fs, path!("/worktree"), "file.rs", cx).await;
+    test.assert_settings(4, false, cx);
+
+    fs.insert_tree(
+        path!("/worktree/node_modules"),
+        json!({
+            "format-config": {
+                "editorconfig": "root = true\n[*]\nindent_size = 2\nindent_style = tab\n",
+            }
+        }),
+    )
+    .await;
+    test.poll_and_assert(2, true, cx);
+
+    write_root_editorconfig(
+        &fs,
+        Path::new(path!("/worktree/node_modules/format-config/editorconfig")),
+        6,
+        "space",
+    )
+    .await;
+    test.poll_and_assert(6, false, cx);
+}
+
+#[gpui::test]
+async fn test_external_editorconfig_dangling_symlink_refreshes_open_buffer(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/parent"),
+        json!({
+            "node_modules": {
+                "format-config": {},
+            },
+            "worktree": {
+                "config": {
+                    "editorconfig": "[*]\ninsert_final_newline = false\n",
+                },
+                "file.rs": "fn main() {}",
+            }
+        }),
+    )
+    .await;
+    let config_path = Path::new(path!("/parent/.editorconfig"));
+    let target_path = Path::new(path!("/parent/node_modules/format-config/editorconfig"));
+    fs.insert_symlink(
+        config_path,
+        PathBuf::from(path!("node_modules/format-config/editorconfig")),
+    )
+    .await;
+    fs.insert_symlink(
+        path!("/parent/worktree/.editorconfig"),
+        PathBuf::from(path!("config/editorconfig")),
+    )
+    .await;
+
+    let test = EditorconfigTest::open(&fs, path!("/parent/worktree"), "file.rs", cx).await;
+    test.assert_settings(4, false, cx);
+
+    fs.write(
+        target_path,
+        b"root = true\n[*]\nindent_size = 2\nindent_style = tab\ninsert_final_newline = true\n",
+    )
+    .await
+    .expect("parent config target is created");
+    test.poll_and_assert(2, true, cx);
+
+    fs.remove_file(target_path, Default::default())
+        .await
+        .expect("parent config target is removed");
+    test.poll_and_assert(4, false, cx);
+
+    fs.write(
+        target_path,
+        b"root = true\n[*]\nindent_size = 10\nindent_style = tab\ninsert_final_newline = true\n",
+    )
+    .await
+    .expect("parent config target is recreated");
+    test.poll_and_assert(10, true, cx);
+
+    fs.remove_file(config_path, Default::default())
+        .await
+        .expect("parent config symlink is removed");
+    test.poll_and_assert(4, false, cx);
+
+    write_root_editorconfig(&fs, target_path, 12, "tab").await;
+    test.poll_and_assert(4, false, cx);
+
+    write_root_editorconfig(&fs, config_path, 14, "space").await;
+    test.poll_and_assert(14, false, cx);
+
+    write_root_editorconfig(&fs, target_path, 16, "tab").await;
+    test.poll_and_assert(14, false, cx);
+}
+
+#[gpui::test]
+async fn test_editorconfig_file_to_external_symlink_refreshes_open_buffer(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/parent"),
+        json!({
+            "config": {
+                "editorconfig": "root = true\n[src/*.rs]\nindent_size = 10\nindent_style = tab\n",
+            },
+            "worktree": {
+                ".editorconfig": "root = true\n[src/*.rs]\nindent_size = 2\nindent_style = space\n",
+                "src": {
+                    "file.rs": "fn main() {}",
+                }
+            }
+        }),
+    )
+    .await;
+    let config_path = Path::new(path!("/parent/worktree/.editorconfig"));
+    let target_path = Path::new(path!("/parent/config/editorconfig"));
+
+    let test = EditorconfigTest::open(&fs, path!("/parent/worktree"), "src/file.rs", cx).await;
+    let worktree_id = test.worktree.read_with(cx, |worktree, _| worktree.id());
+    test.assert_settings(2, false, cx);
+
+    fs.remove_file(config_path, Default::default())
+        .await
+        .expect("regular config is removed");
+    fs.insert_symlink(config_path, PathBuf::from(path!("../config/editorconfig")))
+        .await;
+    cx.executor().run_until_parked();
+    test.assert_settings(10, true, cx);
+
+    fs.write(
+        target_path,
+        b"root = true\n[src/*.rs]\nindent_size = 12\nindent_style = space\n",
+    )
+    .await
+    .expect("target outside the worktree updates");
+    test.poll_and_assert(12, false, cx);
+
+    fs.remove_file(target_path, Default::default())
+        .await
+        .expect("target outside the worktree is removed");
+    test.poll_and_assert(4, false, cx);
+
+    fs.write(
+        target_path,
+        b"root = true\n[src/*.rs]\nindent_size = 6\nindent_style = tab\n",
+    )
+    .await
+    .expect("target outside the worktree is recreated");
+    test.poll_and_assert(6, true, cx);
+
+    let assert_worktree_removed = |cx: &mut TestAppContext| {
+        test.assert_settings(4, false, cx);
+        cx.update(|cx| {
+            assert!(test.project.read(cx).worktrees(cx).next().is_none());
+            let store = cx.global::<SettingsStore>().editorconfig_store.read(cx);
+            let (worktree_ids, _, _) = store.test_state();
+            assert!(!worktree_ids.contains(&worktree_id));
+            assert!(
+                store
+                    .local_editorconfig_settings(worktree_id)
+                    .next()
+                    .is_none()
+            );
+        });
+    };
+    test.project
+        .update(cx, |project, cx| project.remove_worktree(worktree_id, cx));
+    cx.executor().run_until_parked();
+    assert_worktree_removed(cx);
+
+    fs.write(
+        target_path,
+        b"root = true\n[src/*.rs]\nindent_size = 8\nindent_style = tab\n",
+    )
+    .await
+    .expect("target updates after worktree removal");
+    poll_editorconfigs(cx);
+    assert_worktree_removed(cx);
+
+    let watched_paths = fs.watched_paths();
+    fs.remove_file(config_path, Default::default())
+        .await
+        .expect("config symlink is removed after worktree removal");
+    fs.write(
+        config_path,
+        b"root = true\n[src/*.rs]\nindent_size = 14\nindent_style = tab\n",
+    )
+    .await
+    .expect("regular config replaces the symlink after worktree removal");
+    poll_editorconfigs(cx);
+    assert_worktree_removed(cx);
+    assert_eq!(fs.watched_paths(), watched_paths);
+}
+
+#[gpui::test]
+async fn test_editorconfig_scan_exclusion_skips_readable_and_dangling_symlinks(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    set_scan_exclusions(
+        Some(SplicingVec::from(vec!["**/.editorconfig".to_owned()])),
+        cx,
+    );
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/parent"),
+        json!({
+            ".editorconfig": "root = true\n[*]\nindent_size = 10\nindent_style = tab\n",
+            "config": {
+                "readable": "root = true\n[*]\nindent_size = 2\nindent_style = tab\n",
+            },
+            "dangling": {
+                "file.rs": "fn dangling() {}",
+            },
+            "readable": {
+                "file.rs": "fn readable() {}",
+            }
+        }),
+    )
+    .await;
+    fs.insert_symlink(
+        path!("/parent/dangling/.editorconfig"),
+        PathBuf::from(path!("../config/dangling")),
+    )
+    .await;
+    fs.insert_symlink(
+        path!("/parent/readable/.editorconfig"),
+        PathBuf::from(path!("../config/readable")),
+    )
+    .await;
+
+    let tests = EditorconfigTest::open_worktrees(
+        &fs,
+        &[path!("/parent/dangling"), path!("/parent/readable")],
+        "file.rs",
+        cx,
+    )
+    .await;
+    let assert_excluded = |cx: &mut TestAppContext| {
+        for test in &tests {
+            test.worktree.read_with(cx, |worktree, cx| {
+                assert!(worktree.entry_for_path(rel_path(".editorconfig")).is_none());
+                assert!(
+                    cx.global::<SettingsStore>()
+                        .editorconfig_store
+                        .read(cx)
+                        .local_editorconfig_settings(worktree.id())
+                        .next()
+                        .is_none()
+                );
+            });
+            test.assert_settings(4, false, cx);
+        }
+    };
+    assert_excluded(cx);
+
+    write_root_editorconfig(&fs, Path::new(path!("/parent/config/dangling")), 6, "tab").await;
+    poll_editorconfigs(cx);
+    assert_excluded(cx);
+
+    write_root_editorconfig(&fs, Path::new(path!("/parent/config/readable")), 8, "tab").await;
+    poll_editorconfigs(cx);
+    assert_excluded(cx);
+}
+
+#[gpui::test]
+async fn test_editorconfig_scan_exclusion_changes_refresh_open_buffer(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/parent"),
+        json!({
+            ".editorconfig": "[*]\nindent_size = 12\n",
+            "config": {
+                "editorconfig": "root = true\n[*]\nindent_size = 2\nindent_style = tab\n",
+            },
+            "worktree": {
+                "file.rs": "fn main() {}",
+            },
+        }),
+    )
+    .await;
+    let target_path = Path::new(path!("/parent/config/editorconfig"));
+    fs.insert_symlink(
+        path!("/parent/worktree/.editorconfig"),
+        PathBuf::from(path!("../config/editorconfig")),
+    )
+    .await;
+
+    let test = EditorconfigTest::open(&fs, path!("/parent/worktree"), "file.rs", cx).await;
+    test.assert_settings(2, true, cx);
+
+    set_scan_exclusions(
+        Some(SplicingVec::from(vec!["**/.editorconfig".to_owned()])),
+        cx,
+    );
+    cx.executor().run_until_parked();
+    test.assert_settings(4, false, cx);
+
+    write_root_editorconfig(&fs, target_path, 6, "space").await;
+    test.poll_and_assert(4, false, cx);
+
+    set_scan_exclusions(None, cx);
+    cx.executor().run_until_parked();
+    test.assert_settings(6, false, cx);
+
+    set_scan_exclusions(
+        Some(SplicingVec::from(vec!["**/.editorconfig".to_owned()])),
+        cx,
+    );
+    cx.executor().run_until_parked();
+    test.assert_settings(4, false, cx);
+
+    fs.remove_file(target_path, Default::default())
+        .await
+        .expect("excluded config target is removed");
+    set_scan_exclusions(None, cx);
+    cx.executor().run_until_parked();
+    test.assert_settings(12, false, cx);
+
+    write_root_editorconfig(&fs, target_path, 8, "tab").await;
+    test.poll_and_assert(8, true, cx);
+}
+
+#[gpui::test]
+async fn test_nested_editorconfig_changes_refresh_open_buffer(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/worktree"),
+        json!({
+            ".editorconfig": "root = true\n[*]\nindent_size = 2\nindent_style = space\n",
+            "config": {
+                "editorconfig": "[*]\nindent_size = 6\nindent_style = tab\n",
+            },
+            "nested": {
+                ".editorconfig": "[*]\nindent_size = 10\n",
+                "file.rs": "fn main() {}",
+            },
+        }),
+    )
+    .await;
+    let config_path = Path::new(path!("/worktree/nested/.editorconfig"));
+    let target_path = Path::new(path!("/worktree/config/editorconfig"));
+
+    let test = EditorconfigTest::open(&fs, path!("/worktree"), "nested/file.rs", cx).await;
+    test.assert_settings(10, false, cx);
+
+    // Undo the exclusion before the scanner has time to remove the entry.
+    set_scan_exclusions(
+        Some(SplicingVec::from(vec!["**/.editorconfig".to_owned()])),
+        cx,
+    );
+    set_scan_exclusions(None, cx);
+    cx.run_until_parked();
+    test.assert_settings(10, false, cx);
+
+    fs.write(config_path, b"[*]\nindent_size = 12\nindent_style = tab\n")
+        .await
+        .expect("nested config updates");
+    cx.executor().run_until_parked();
+    test.assert_settings(12, true, cx);
+
+    fs.remove_file(config_path, Default::default())
+        .await
+        .expect("nested config is removed");
+    cx.executor().run_until_parked();
+    test.assert_settings(2, false, cx);
+
+    fs.insert_symlink(config_path, PathBuf::from(path!("../config/editorconfig")))
+        .await;
+    cx.executor().run_until_parked();
+    test.assert_settings(6, true, cx);
+
+    fs.write(target_path, b"[*]\nindent_size = 8\nindent_style = space\n")
+        .await
+        .expect("nested config target updates");
+    test.poll_and_assert(8, false, cx);
+}
+
+#[gpui::test]
+async fn test_editorconfig_root_rename_refreshes_open_buffer(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/parent"),
+        json!({
+            ".editorconfig": "[*]\nindent_size = 2\n",
+            "worktree": {
+                ".editorconfig": "[*]\nindent_style = tab\n",
+                "file.rs": "fn main() {}",
+            },
+        }),
+    )
+    .await;
+
+    let test = EditorconfigTest::open(&fs, path!("/parent/worktree"), "file.rs", cx).await;
+    test.assert_settings(2, true, cx);
+
+    // A rename must not expose the default indentation between settings updates.
+    let subscription = cx.update(|cx| {
+        let buffer = test.buffer.clone();
+        cx.observe_global::<SettingsStore>(move |cx| {
+            assert_eq!(
+                LanguageSettings::for_buffer(buffer.read(cx), cx)
+                    .tab_size
+                    .get(),
+                2
+            );
+        })
+    });
+    let (worktree_id, root_entry_id) = test.worktree.read_with(cx, |worktree, _| {
+        (
+            worktree.id(),
+            worktree.root_entry().expect("root entry exists").id,
+        )
+    });
+    test.project
+        .update(cx, |project, cx| {
+            project.rename_entry(root_entry_id, (worktree_id, rel_path("renamed")).into(), cx)
+        })
+        .await
+        .expect("worktree root is renamed");
+    cx.run_until_parked();
+    drop(subscription);
+    test.worktree.read_with(cx, |worktree, _| {
+        assert_eq!(
+            worktree.abs_path().as_ref(),
+            Path::new(path!("/parent/renamed"))
+        );
+    });
+    test.assert_settings(2, true, cx);
+
+    write_root_editorconfig(
+        &fs,
+        Path::new(path!("/parent/renamed/.editorconfig")),
+        8,
+        "space",
+    )
+    .await;
+    cx.executor().run_until_parked();
+    test.assert_settings(8, false, cx);
+
+    write_root_editorconfig(
+        &fs,
+        Path::new(path!("/parent/worktree/.editorconfig")),
+        6,
+        "tab",
+    )
+    .await;
+    test.poll_and_assert(8, false, cx);
+}
+
+#[gpui::test]
+async fn test_editorconfig_root_move_rebinds_dangling_link_and_parent(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/"),
+        json!({
+            ".editorconfig": "[*]\nindent_style = tab\n",
+            "old": {
+                ".editorconfig": "[*]\nindent_size = 6\n",
+                "worktree": { "file.rs": "fn main() {}" },
+            },
+            "new": { ".editorconfig": "[*]\nindent_size = 8\n" },
+        }),
+    )
+    .await;
+    fs.insert_symlink(
+        path!("/old/worktree/.editorconfig"),
+        PathBuf::from(path!("../editorconfig")),
+    )
+    .await;
+
+    let test = EditorconfigTest::open(&fs, path!("/old/worktree"), "file.rs", cx).await;
+    test.assert_settings(6, true, cx);
+    let shared_config = Path::new(path!("/.editorconfig"));
+    fs.remove_file(shared_config, Default::default())
+        .await
+        .expect("shared config is removed");
+    test.poll_and_assert(6, false, cx);
+
+    fs.rename(
+        Path::new(path!("/old/worktree")),
+        Path::new(path!("/new/worktree")),
+        Default::default(),
+    )
+    .await
+    .expect("worktree moves to another parent");
+    cx.executor()
+        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    test.poll_and_assert(8, false, cx);
+
+    fs.write(shared_config, b"[*]\nindent_style = tab\n")
+        .await
+        .expect("shared config is recreated");
+    test.poll_and_assert(8, true, cx);
+
+    write_root_editorconfig(&fs, Path::new(path!("/new/editorconfig")), 2, "tab").await;
+    test.poll_and_assert(2, true, cx);
+}
+
+#[gpui::test]
+async fn test_editorconfig_batches_settings_updates(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let root = Path::new(path!("/worktree"));
+    fs.insert_tree(root, json!({ "0": { "file.rs": "" } }))
+        .await;
+    let write_configs = async |size| {
+        for index in 0..12 {
+            let config = root.join(format!("{index}/.editorconfig"));
+            write_root_editorconfig(&fs, &config, size, "space").await;
+        }
+    };
+    write_configs(2).await;
+    let test = EditorconfigTest::open(&fs, path!("/worktree"), "0/file.rs", cx).await;
+    test.assert_settings(2, false, cx);
+    let notifications = Rc::new(std::cell::Cell::new(0));
+    let _subscription = cx.update(|cx| {
+        let notifications = notifications.clone();
+        cx.observe_global::<SettingsStore>(move |_| notifications.set(notifications.get() + 1))
+    });
+    fs.pause_events();
+    write_configs(6).await;
+    fs.unpause_events_and_flush();
+    cx.run_until_parked();
+    test.assert_settings(6, false, cx);
+    assert_eq!(notifications.get(), 1);
+
+    fs.pause_events();
+    write_configs(8).await;
+    test.poll_and_assert(8, false, cx);
+    assert_eq!(notifications.get(), 2);
+    fs.unpause_events_and_flush();
+    poll_editorconfigs(cx);
+    assert_eq!(notifications.get(), 2);
+}
+
+#[gpui::test]
+async fn test_editorconfig_stops_polling_deleted_directories(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/parent"),
+        json!({
+            ".editorconfig": "[*]\nindent_size = 6\n",
+            "worktree": { "file.rs": "", "nested": { ".editorconfig": "[*]\n" } }
+        }),
+    )
+    .await;
+    let test = EditorconfigTest::open(&fs, path!("/parent/worktree"), "file.rs", cx).await;
+    test.assert_settings(6, false, cx);
+    let watching = |cx: &mut TestAppContext| {
+        test.worktree.read_with(cx, |worktree, cx| {
+            cx.global::<SettingsStore>()
+                .editorconfig_store
+                .read(cx)
+                .watches_local_config(worktree.id(), rel_path("nested").into())
+        })
+    };
+    assert!(watching(cx));
+    fs.remove_dir(
+        Path::new(path!("/parent/worktree/nested")),
+        fs::RemoveOptions {
+            recursive: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("nested directory is removed");
+    poll_editorconfigs(cx);
+    assert!(!watching(cx));
+    test.assert_settings(6, false, cx);
+    write_root_editorconfig(&fs, Path::new(path!("/parent/.editorconfig")), 8, "tab").await;
+    test.poll_and_assert(8, true, cx);
+}
+
+#[gpui::test]
+async fn test_removing_worktree_stops_polling_absent_editorconfig(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/worktree"), json!({ "file.rs": "" }))
+        .await;
+    let test = EditorconfigTest::open(&fs, path!("/worktree"), "file.rs", cx).await;
+    let worktree_id = test.worktree.read_with(cx, |worktree, _| worktree.id());
+    let watching = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            cx.global::<SettingsStore>()
+                .editorconfig_store
+                .read(cx)
+                .watches_local_config(worktree_id, RelPath::empty_arc())
+        })
+    };
+    assert!(watching(cx));
+    test.project
+        .update(cx, |project, cx| project.remove_worktree(worktree_id, cx));
+    cx.run_until_parked();
+    assert!(!watching(cx));
+}
+
+#[gpui::test]
+async fn test_editorconfig_watchers_are_released_with_their_projects(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/parent"),
+        json!({
+            ".editorconfig": "root = true\n[*]\nindent_size = 2\n",
+            "first": {
+                ".editorconfig": "[*]\n",
+                "file.rs": "fn first() {}",
+            },
+            "second": {
+                ".editorconfig": "[*]\n",
+                "file.rs": "fn second() {}",
+            },
+        }),
+    )
+    .await;
+    let release = |cx: &mut TestAppContext| {
+        cx.update(|_| {});
+        cx.executor().run_until_parked();
+        cx.update(|_| {});
+    };
+
+    let first_project = Project::test(fs.clone(), [path!("/parent/first").as_ref()], cx).await;
+    let second_project = Project::test(fs.clone(), [path!("/parent/second").as_ref()], cx).await;
+    let language_registry = second_project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    cx.executor().run_until_parked();
+
+    let (first_worktree, first_worktree_id) = first_project.read_with(cx, |project, cx| {
+        let worktree = project.worktrees(cx).next().expect("first worktree exists");
+        (worktree.downgrade(), worktree.read(cx).id())
+    });
+    let second_worktree_id = second_project.read_with(cx, |project, cx| {
+        let worktree = project
+            .worktrees(cx)
+            .next()
+            .expect("second worktree exists");
+        worktree.read(cx).id()
+    });
+    let buffer = second_project
+        .update(cx, |project, cx| {
+            project.open_buffer((second_worktree_id, rel_path("file.rs")), cx)
+        })
+        .await
+        .expect("buffer opens");
+    cx.executor().run_until_parked();
+
+    let assert_tab_size = |tab_size, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let buffer = buffer.read(cx);
+            for settings in [
+                LanguageSettings::for_buffer(buffer, cx),
+                LanguageSettings::for_buffer_snapshot(&buffer.snapshot(), None, cx),
+            ] {
+                assert_eq!(settings.tab_size.get(), tab_size);
+            }
+        });
+    };
+    // Which root configs are polled, and which external directories
+    let polled_configs = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let store = cx.global::<SettingsStore>().editorconfig_store.read(cx);
+            (
+                [first_worktree_id, second_worktree_id].map(|worktree_id| {
+                    store.watches_local_config(worktree_id, RelPath::empty_arc())
+                }),
+                store.test_state().2,
+            )
+        })
+    };
+    let parent: Arc<Path> = Path::new(path!("/parent")).into();
+    assert_tab_size(2, cx);
+    assert_eq!(polled_configs(cx), ([true, true], vec![parent.clone()]));
+
+    let first_project_handle = first_project.downgrade();
+    drop(first_project);
+    release(cx);
+    assert!(first_project_handle.upgrade().is_none());
+    assert!(first_worktree.upgrade().is_none());
+    assert_eq!(polled_configs(cx), ([false, true], vec![parent]));
+
+    fs.write(
+        Path::new(path!("/parent/.editorconfig")),
+        b"root = true\n[*]\nindent_size = 6\n",
+    )
+    .await
+    .expect("shared parent config updates");
+    poll_editorconfigs(cx);
+    assert_tab_size(6, cx);
+
+    let second_project_handle = second_project.downgrade();
+    drop(buffer);
+    drop(second_project);
+    release(cx);
+    assert!(second_project_handle.upgrade().is_none());
+    assert_eq!(polled_configs(cx), ([false, false], Vec::new()));
+    assert!(!fs.watch_calls().contains(&PathBuf::from(path!("/parent"))));
+}
+
+#[gpui::test]
+async fn test_editorconfig_polling_refreshes_without_scanner_events(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/worktree"),
+        json!({
+            ".editorconfig": "root = true\n[*]\nindent_size = 2\n",
+            "config": {
+                "editorconfig": "[*]\nindent_size = 6\n",
+            },
+            "nested": {
+                "file.rs": "fn main() {}",
+            },
+        }),
+    )
+    .await;
+    let root_config = Path::new(path!("/worktree/.editorconfig"));
+    let nested_config = Path::new(path!("/worktree/nested/.editorconfig"));
+    let target_path = Path::new(path!("/worktree/config/editorconfig"));
+    fs.insert_symlink(
+        nested_config,
+        PathBuf::from(path!("../config/editorconfig")),
+    )
+    .await;
+
+    let test = EditorconfigTest::open(&fs, path!("/worktree"), "nested/file.rs", cx).await;
+    test.assert_settings(6, false, cx);
+
+    // With scanner events held back, only polling can observe these changes
+    fs.pause_events();
+    fs.write(target_path, b"[*]\nindent_size = 8\n")
+        .await
+        .expect("nested config target updates");
+    cx.executor().run_until_parked();
+    test.assert_settings(6, false, cx);
+    test.poll_and_assert(8, false, cx);
+
+    fs.remove_file(nested_config, Default::default())
+        .await
+        .expect("nested config link is removed");
+    test.poll_and_assert(2, false, cx);
+
+    fs.write(root_config, b"root = true\n[*]\nindent_size = 10\n")
+        .await
+        .expect("root config updates");
+    test.poll_and_assert(10, false, cx);
+
+    fs.remove_file(root_config, Default::default())
+        .await
+        .expect("root config is removed");
+    test.poll_and_assert(4, false, cx);
+
+    fs.write(root_config, b"root = true\n[*]\nindent_size = 12\n")
+        .await
+        .expect("root config is recreated");
+    test.poll_and_assert(12, false, cx);
+
+    fs.insert_symlink(
+        nested_config,
+        PathBuf::from(path!("../config/editorconfig")),
+    )
+    .await;
+    test.poll_and_assert(8, false, cx);
+
+    // Scanner events still refresh in-worktree configs without waiting for a poll
+    fs.unpause_events_and_flush();
+    cx.executor().run_until_parked();
+    fs.remove_file(nested_config, Default::default())
+        .await
+        .expect("nested config link is removed");
+    fs.write(nested_config, b"[*]\nindent_size = 14\n")
+        .await
+        .expect("regular nested config replaces the link");
+    cx.executor().run_until_parked();
+    test.assert_settings(14, false, cx);
+}
+
+#[gpui::test]
+async fn test_absent_root_editorconfig_presence_enables_parent_discovery(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/parent"),
+        json!({
+            ".editorconfig": "root = true\n[*]\nindent_size = 6\n",
+            "empty": {
+                "file.rs": "fn empty() {}",
+            },
+            "linked": {
+                "file.rs": "fn linked() {}",
+            },
+            "shared": {},
+        }),
+    )
+    .await;
+
+    let tests = EditorconfigTest::open_worktrees(
+        &fs,
+        &[path!("/parent/empty"), path!("/parent/linked")],
+        "file.rs",
+        cx,
+    )
+    .await;
+    let assert_tab_sizes = |tab_sizes: [u32; 2], cx: &mut TestAppContext| {
+        for (test, tab_size) in tests.iter().zip(tab_sizes) {
+            test.assert_settings(tab_size, false, cx);
+        }
+    };
+    assert_tab_sizes([4, 4], cx);
+
+    // Neither new root config yields settings, but a file or link at the path
+    // enables parent discovery. Events are held back so only polling sees them
+    fs.pause_events();
+    fs.write(Path::new(path!("/parent/empty/.editorconfig")), b"")
+        .await
+        .expect("empty root config is created");
+    fs.insert_symlink(
+        path!("/parent/linked/.editorconfig"),
+        PathBuf::from(path!("../shared/editorconfig")),
+    )
+    .await;
+    poll_editorconfigs(cx);
+    assert_tab_sizes([6, 6], cx);
+
+    fs.write(
+        Path::new(path!("/parent/shared/editorconfig")),
+        b"[*]\nindent_size = 2\n",
+    )
+    .await
+    .expect("link target is created");
+    poll_editorconfigs(cx);
+    assert_tab_sizes([6, 2], cx);
 }
 
 #[gpui::test]
@@ -4712,6 +5920,7 @@ async fn test_removing_worktree_notifies_settings_only_for_local_settings(
     fs.insert_tree(path!("/dir"), json!({ "a.rs": "" })).await;
     fs.insert_tree(path!("/outside"), json!({ "b.rs": "" }))
         .await;
+    fs.insert_tree(path!("/plain"), json!({})).await;
     fs.insert_tree(
         path!("/with_settings"),
         json!({ ".zed": { "settings.json": r#"{ "tab_size": 8 }"# } }),
@@ -4762,6 +5971,15 @@ async fn test_removing_worktree_notifies_settings_only_for_local_settings(
     let _fake_rust_server = fake_rust_servers.next().await.unwrap();
     cx.executor().run_until_parked();
     did_change_count.store(0, atomic::Ordering::Release);
+
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/plain"), true, cx)
+        })
+        .await
+        .expect("plain worktree opens");
+    cx.run_until_parked();
+    assert_eq!(did_change_count.load(atomic::Ordering::Acquire), 0);
 
     let definitions = project
         .update(cx, |project, cx| project.definitions(&rs_buffer, 0, cx))
