@@ -1721,6 +1721,7 @@
       "ctrl-shift-right": ["tabular_data::ExtendSelection", { "direction": "right", "unit": "edge" }],
       "ctrl-shift-home": ["tabular_data::ExtendSelection", { "direction": "up", "unit": "edge" }],
       "ctrl-shift-end": ["tabular_data::ExtendSelection", { "direction": "down", "unit": "edge" }],
+      "ctrl-a": "tabular_data::SelectAll",
       "escape": "tabular_data::ClearSelection",
     },
   },
