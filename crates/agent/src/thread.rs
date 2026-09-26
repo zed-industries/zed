@@ -157,7 +157,7 @@ pub struct SubagentContext {
 /// How one run of a subagent ended.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubagentOutcome {
-    /// The number of entries in the subagent's transcript when the run ended.
+    /// The number of entries in the saved transcript when the run ended.
     pub entry_count: usize,
     pub stop_reason: acp_v2::StopReason,
 }
@@ -786,6 +786,10 @@ pub trait SubagentHandle {
     /// The current number of entries in the thread.
     /// Useful for knowing where the next turn will begin
     fn num_entries(&self, cx: &App) -> usize;
+    /// The live transcript can include entries that won't be replayed after reopening.
+    fn saved_entry_count(&self, cx: &App) -> usize {
+        self.num_entries(cx)
+    }
     /// Runs a turn for a given message and returns both the response and the index of that output message.
     fn send(&self, message: String, cx: &AsyncApp) -> Task<Result<String>>;
 }
@@ -1667,22 +1671,22 @@ impl Thread {
         stream: &ThreadEventStream,
         cx: &mut Context<Self>,
     ) {
-        // A tool call left only with the canceled sentinel produced nothing useful
-        // (the sentinel is model-facing only, and is inserted exactly when a tool
-        // had no real result). Don't replay it into the UI at all.
-        if tool_result.is_some_and(Self::is_canceled_tool_result) {
+        // Saved subagent previews count canceled calls, even when they have no output.
+        let canceled = tool_result.is_some_and(Self::is_canceled_tool_result);
+        if canceled && !self.is_subagent() {
             return;
         }
 
         let tool_call_id = scoped_tool_call_id(owning_message_ix, &tool_use.id);
-        let output = tool_result
-            .as_ref()
-            .and_then(|result| result.output.clone());
-        let replay_content = tool_result.and_then(Self::tool_result_content_for_replay);
+        let visible_result = tool_result.filter(|_| !canceled);
+        let output = visible_result.and_then(|result| result.output.clone());
+        let replay_content = visible_result.and_then(Self::tool_result_content_for_replay);
         let status = tool_result
             .as_ref()
             .map_or(acp_v2::ToolCallStatus::Failed, |result| {
-                if result.is_error {
+                if canceled {
+                    acp_v2::ToolCallStatus::Cancelled
+                } else if result.is_error {
                     acp_v2::ToolCallStatus::Failed
                 } else {
                     acp_v2::ToolCallStatus::Completed
@@ -1708,9 +1712,11 @@ impl Thread {
                 })
         });
 
-        let Some(tool) = tool else {
+        let Some(tool) = tool.filter(|_| !self.is_subagent() || tool_use.input.as_json().is_some())
+        else {
             // Tool not found (e.g., MCP server not connected after restart),
             // but still display the saved result if available.
+            // Subagent previews also need a placeholder for calls rejected before execution.
             stream.send_tool_call(
                 &tool_call_id,
                 &tool_use.name,
@@ -1767,9 +1773,7 @@ impl Thread {
         });
     }
 
-    /// A canceled tool result carries only the model-facing `TOOL_CANCELED_MESSAGE`
-    /// sentinel (inserted exactly when a tool had no real result). It's never
-    /// meaningful to the user, so we detect it to skip replaying the tool call.
+    /// A canceled tool with no result gets a sentinel for the model only.
     fn is_canceled_tool_result(tool_result: &LanguageModelToolResult) -> bool {
         tool_result.is_error
             && matches!(
@@ -2542,6 +2546,24 @@ impl Thread {
             return Task::ready(());
         };
 
+        // Closing the parent or starting the next turn can flush its message before
+        // the tools finish. Keep the child links even if cleanup never completes.
+        let mut sessions = running_turn.event_stream.pending_subagents.take();
+        if !sessions.is_empty()
+            && let Some(message) = &mut self.pending_message
+        {
+            for content in &message.content {
+                if let AgentMessageContent::ToolUse(tool_use) = content
+                    && let Some(info) =
+                        sessions.remove(&scoped_tool_call_id(self.messages.len(), &tool_use.id))
+                {
+                    message
+                        .tool_results
+                        .entry(tool_use.id.clone())
+                        .or_insert_with(|| SpawnAgentTool::cancelled_result(tool_use, info));
+                }
+            }
+        }
         let prompt_id = running_turn.prompt_id.clone();
         let turn_task = running_turn.cancel();
 
@@ -2554,6 +2576,12 @@ impl Thread {
             })
             .ok();
         })
+    }
+
+    pub(crate) fn cancel_and_flush(&mut self, cx: &mut Context<Self>) {
+        // The last save on close or quit can't wait for tools to finish canceling.
+        self.cancel(cx).detach();
+        self.flush_pending_message(cx);
     }
 
     pub(crate) fn request_cancel(&mut self, cx: &mut Context<Self>) -> Task<()> {
@@ -3699,6 +3727,10 @@ impl Thread {
         event_stream.update_tool_call_fields(
             &scoped_tool_call_id(owning_message_ix, &tool_result.tool_use_id),
             |update| {
+                event_stream
+                    .pending_subagents
+                    .borrow_mut()
+                    .remove(&update.tool_call_id);
                 let update = update.status(if tool_result.is_error {
                     acp_v2::ToolCallStatus::Failed
                 } else {
@@ -4715,6 +4747,51 @@ impl Thread {
         self.subagent_context
             .as_ref()
             .map_or(&[], |context| context.outcomes.as_slice())
+    }
+
+    pub(crate) fn saved_subagent_entry_count(&self) -> usize {
+        // Count what replay will show. Live entries can include elicitations,
+        // unsuccessful compactions, and entire turns discarded on refusal.
+        fn count_agent_entries(message: &AgentMessage, in_assistant_message: &mut bool) -> usize {
+            let mut count = 0;
+            for content in &message.content {
+                match content {
+                    AgentMessageContent::Text(_) | AgentMessageContent::Thinking { .. } => {
+                        // ACP merges adjacent text and thoughts into one entry.
+                        if !*in_assistant_message {
+                            count += 1;
+                            *in_assistant_message = true;
+                        }
+                    }
+                    AgentMessageContent::ToolUse(_) => {
+                        count += 1;
+                        *in_assistant_message = false;
+                    }
+                    AgentMessageContent::RedactedThinking(_) => {}
+                }
+            }
+            count
+        }
+
+        let mut count = 0;
+        let mut in_assistant_message = false;
+        for message in &self.messages {
+            match &**message {
+                Message::User(_) | Message::Compaction(_) => {
+                    count += 1;
+                    in_assistant_message = false;
+                }
+                Message::Agent(message) => {
+                    count += count_agent_entries(message, &mut in_assistant_message);
+                }
+                Message::Resume => {}
+            }
+        }
+        // Cancellation can report idle before the final message is flushed.
+        if let Some(message) = &self.pending_message {
+            count += count_agent_entries(message, &mut in_assistant_message);
+        }
+        count
     }
 
     pub fn record_subagent_outcome(&mut self, outcome: SubagentOutcome, cx: &mut Context<Self>) {
@@ -5902,6 +5979,7 @@ pub(crate) fn scoped_tool_call_id(
 struct ThreadEventStream {
     sender: mpsc::UnboundedSender<Result<ThreadEvent>>,
     active_compaction: Rc<RefCell<Option<acp_thread::ContextCompactionId>>>,
+    pending_subagents: Rc<RefCell<HashMap<acp_v2::ToolCallId, acp_thread::SubagentSessionInfo>>>,
 }
 
 impl ThreadEventStream {
@@ -5909,6 +5987,7 @@ impl ThreadEventStream {
         Self {
             sender,
             active_compaction: Rc::default(),
+            pending_subagents: Rc::default(),
         }
     }
 
@@ -6240,6 +6319,13 @@ impl ToolCallEventStream {
     /// The ACP-facing id for this tool call (see [`scoped_tool_call_id`]).
     pub fn tool_call_id(&self) -> &acp_v2::ToolCallId {
         &self.tool_call_id
+    }
+
+    pub(crate) fn record_subagent_session(&self, info: acp_thread::SubagentSessionInfo) {
+        self.stream
+            .pending_subagents
+            .borrow_mut()
+            .insert(self.tool_call_id.clone(), info);
     }
 
     pub fn update_fields(

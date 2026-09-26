@@ -7991,7 +7991,7 @@ pub(crate) mod tests {
                 state.entries,
                 Some(SubagentEntries {
                     start: 2,
-                    end: Some(5),
+                    end: Some(6),
                 }),
                 "{id}"
             );
@@ -8096,11 +8096,107 @@ pub(crate) mod tests {
                 let (_, tool_call) = parent
                     .tool_call(&acp_v2::ToolCallId::new(id))
                     .expect("spawn tool call should exist");
-                SubagentCardState::for_subagent_tool_call(tool_call, Some(subagent.read(cx)), cx)
+                SubagentCardState::for_subagent_tool_call(
+                    tool_call,
+                    &[],
+                    Some(subagent.read(cx)),
+                    cx,
+                )
             });
             let subagent_id = subagent.read_with(cx, |subagent, _| subagent.session_id().clone());
             assert_eq!(state.status, expected, "{id} with {subagent_id}");
         }
+    }
+
+    #[gpui::test]
+    async fn test_subagent_previews_follow_accepted_prompts(cx: &mut TestAppContext) {
+        use super::subagent_card::{SubagentCardState, SubagentStatus};
+
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection: Rc<dyn AgentConnection> = Rc::new(StubAgentConnection::new());
+        let parent = cx.update(|cx| {
+            create_test_acp_thread(None, "parent", connection.clone(), project.clone(), cx)
+        });
+        let child = cx.update(|cx| {
+            create_test_acp_subagent(
+                parent.read(cx).session_id().clone(),
+                "child",
+                connection,
+                project,
+                cx,
+            )
+        });
+        for (id, status, start, end) in [
+            ("withdrawn", acp_v2::ToolCallStatus::Cancelled, 0, None),
+            ("refused", acp_v2::ToolCallStatus::Failed, 0, Some(0)),
+            ("accepted", acp_v2::ToolCallStatus::Completed, 0, Some(0)),
+            ("resumed", acp_v2::ToolCallStatus::Cancelled, 1, None),
+        ] {
+            let info = acp_thread::SubagentSessionInfo {
+                session_id: child.read_with(cx, |child, _| child.session_id().clone()),
+                message_start_index: start,
+                message_end_index: end,
+            };
+            parent
+                .update(cx, |parent, cx| {
+                    parent.upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new(id)
+                            .title("Work")
+                            .status(status)
+                            .meta(acp_v2::Meta::from_iter([(
+                                acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                                json!(info),
+                            )])),
+                        cx,
+                    )
+                })
+                .expect("spawn call");
+        }
+        child
+            .update(cx, |child, cx| {
+                child.push_user_content_block(None, "Accepted task".into(), cx);
+                child.update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
+                    ),
+                    cx,
+                )
+            })
+            .expect("reported outcome");
+        child
+            .update(cx, |child, cx| {
+                // Automatic compaction is saved before the prompt that triggered it.
+                child.upsert_context_compaction_update(
+                    acp_v2::CompactionUpdate::new("compact")
+                        .status(acp_v2::CompactionStatus::Completed),
+                    cx,
+                );
+                child.push_user_content_block(None, "Resume task".into(), cx);
+                child.upsert_assistant_message(
+                    acp_v2::AgentMessage::new("progress").content(vec!["Partial answer".into()]),
+                    cx,
+                )
+            })
+            .expect("resumed subagent work");
+        parent.read_with(cx, |parent, cx| {
+            for (id, status, range) in [
+                ("withdrawn", SubagentStatus::Canceled, 0..0),
+                ("refused", SubagentStatus::Failed, 0..0),
+                ("accepted", SubagentStatus::Completed, 0..1),
+                ("resumed", SubagentStatus::Canceled, 1..4),
+            ] {
+                let (index, call) = parent
+                    .tool_call(&acp_v2::ToolCallId::new(id))
+                    .expect("spawn call");
+                let child = child.read(cx);
+                let later_entries = parent.entries().get(index + 1..).expect("later entries");
+                let card =
+                    SubagentCardState::for_subagent_tool_call(call, later_entries, Some(child), cx);
+                assert_eq!(card.status, status);
+                assert_eq!(card.preview_range(child.entries().len(), 8), range);
+            }
+        });
     }
 
     #[gpui::test]
@@ -8162,22 +8258,25 @@ pub(crate) mod tests {
                 .expect("retry work");
         };
 
-        work("first", cx);
+        subagent.update(cx, |subagent, cx| {
+            subagent.push_user_content_block(None, "First task".into(), cx)
+        });
         report(
             idle(acp_v2::StopReason::Error(
                 acp_v2::ErrorStopReason::new().error(failure.clone()),
             )),
             cx,
         );
-        let session_info = acp_v2::Meta::from_iter([(
-            acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
-            serde_json::to_value(acp_thread::SubagentSessionInfo {
-                session_id: acp_v2::SessionId::new("child"),
-                message_start_index: 0,
-                message_end_index: Some(0),
-            })
-            .expect("subagent session info should serialize"),
-        )]);
+        let session_info = |start, end| {
+            acp_v2::Meta::from_iter([(
+                acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                json!(acp_thread::SubagentSessionInfo {
+                    session_id: acp_v2::SessionId::new("child"),
+                    message_start_index: start,
+                    message_end_index: end,
+                }),
+            )])
+        };
         parent
             .update(cx, |thread, cx| {
                 thread.upsert_wire_tool_call(
@@ -8185,37 +8284,54 @@ pub(crate) mod tests {
                         .title("Explore")
                         .status(acp_v2::ToolCallStatus::Failed)
                         .content(vec!["connection error".into()])
-                        .meta(session_info),
+                        .meta(session_info(0, Some(0))),
+                    cx,
+                )?;
+                thread.upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("withdrawn")
+                        .title("Continue")
+                        .status(acp_v2::ToolCallStatus::Cancelled)
+                        .meta(session_info(1, None)),
                     cx,
                 )
             })
-            .expect("spawn tool call should apply");
-        let card = |cx: &mut TestAppContext| {
+            .expect("spawn and withdrawn resume");
+        let card = |id: &str, cx: &mut TestAppContext| {
             cx.update(|cx| {
-                let (_, tool_call) = parent
-                    .read(cx)
-                    .tool_call(&acp_v2::ToolCallId::new("spawn"))
+                let parent = parent.read(cx);
+                let (index, tool_call) = parent
+                    .tool_call(&acp_v2::ToolCallId::new(id))
                     .expect("spawn tool call should exist");
-                SubagentCardState::for_subagent_tool_call(tool_call, Some(subagent.read(cx)), cx)
+                SubagentCardState::for_subagent_tool_call(
+                    tool_call,
+                    parent.entries().get(index + 1..).expect("later entries"),
+                    Some(subagent.read(cx)),
+                    cx,
+                )
             })
         };
         let assert_card = |status, can_stop, end, cx: &mut TestAppContext| {
-            let card = card(cx);
-            assert_eq!(card.status, status);
-            assert_eq!(card.error, None);
-            assert_eq!(card.can_stop, can_stop);
-            assert_eq!(card.entries, Some(SubagentEntries { start: 0, end }));
+            let original = card("spawn", cx);
+            assert_eq!(original.status, status);
+            assert_eq!(original.error, None);
+            assert_eq!(original.can_stop, can_stop);
+            assert_eq!(original.entries, Some(SubagentEntries { start: 0, end }));
+            let withdrawn = card("withdrawn", cx);
+            assert_eq!(withdrawn.status, SubagentStatus::Canceled);
+            assert!(!withdrawn.can_stop);
+            let count = subagent.read_with(cx, |thread, _| thread.entries().len());
+            assert_eq!(withdrawn.preview_range(count, 8), 1..1);
         };
-        assert_eq!(card(cx).status, SubagentStatus::Failed);
+        assert_eq!(card("spawn", cx).status, SubagentStatus::Failed);
 
         report(
             acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
             cx,
         );
-        assert_card(SubagentStatus::Running, true, Some(0), cx);
+        assert_card(SubagentStatus::Running, true, Some(1), cx);
         retry_work(cx);
         report(idle(acp_v2::StopReason::EndTurn), cx);
-        assert_card(SubagentStatus::Completed, false, Some(1), cx);
+        assert_card(SubagentStatus::Completed, false, Some(2), cx);
 
         // A later message to the subagent starts a run of its own.
         subagent.update(cx, |subagent, cx| {
@@ -8225,7 +8341,7 @@ pub(crate) mod tests {
             acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
             cx,
         );
-        assert_card(SubagentStatus::Completed, false, Some(1), cx);
+        assert_card(SubagentStatus::Completed, false, Some(2), cx);
         work("next", cx);
         report(
             idle(acp_v2::StopReason::Error(
@@ -8233,7 +8349,7 @@ pub(crate) mod tests {
             )),
             cx,
         );
-        assert_card(SubagentStatus::Completed, false, Some(1), cx);
+        assert_card(SubagentStatus::Completed, false, Some(2), cx);
     }
 
     #[gpui::test]
@@ -12636,6 +12752,512 @@ pub(crate) mod tests {
                     assert!(entry_view_state.entry(2).is_none());
                     assert!(entry_view_state.entry(3).is_none());
                 });
+        });
+    }
+
+    #[gpui::test]
+    async fn test_cancelled_tool_call_visibility(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        let calls = [
+            acp_v2::ToolCallUpdate::new("empty")
+                .title("Empty call")
+                .name("read_file"),
+            acp_v2::ToolCallUpdate::new("output")
+                .title("Call with output")
+                .name("read_file")
+                .content(vec!["partial output".into()]),
+            acp_v2::ToolCallUpdate::new("spawn-before-session")
+                .title("Unstarted child")
+                .name("spawn_agent"),
+            acp_v2::ToolCallUpdate::new("spawn-with-session")
+                .title("Retained child")
+                .name("spawn_agent")
+                .meta(acp_v2::Meta::from_iter([(
+                    acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                    json!(acp_thread::SubagentSessionInfo {
+                        session_id: acp_v2::SessionId::new("child"),
+                        message_start_index: 0,
+                        message_end_index: None,
+                    }),
+                )])),
+        ];
+        for call in calls {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .upsert_local_tool_call(call.status(acp_v2::ToolCallStatus::Cancelled), cx)
+                    .expect("cancelled tool call");
+            });
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("tool-call-empty-standalone").is_none());
+        assert!(cx.debug_bounds("tool-call-output-standalone").is_some());
+        assert!(
+            cx.debug_bounds("tool-call-spawn-before-session-standalone")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("tool-call-spawn-with-session-standalone")
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_cancelled_subagent_card_preserves_access(cx: &mut TestAppContext) {
+        assert_cancelled_subagent_access(false, cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_cancelled_subagent_card_preserves_access_after_reopening(
+        cx: &mut TestAppContext,
+    ) {
+        assert_cancelled_subagent_access(true, cx).await;
+    }
+
+    async fn setup_native_subagent_view(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<ConversationView>,
+        agent::NativeAgentConnection,
+        Arc<language_model::fake_provider::FakeLanguageModelProvider>,
+        &mut VisualTestContext,
+    ) {
+        init_test(cx);
+        let fake = cx.update(|cx| {
+            cx.update_flags(true, vec!["subagents".to_string()]);
+            language_model::LanguageModelRegistry::test(cx)
+        });
+        let model = fake.model("thread");
+        let fs = FakeFs::new(cx.executor());
+        let thread_store = cx.new(|cx| ThreadStore::new(cx));
+        let native_agent = cx.update(|cx| {
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            agent::NativeAgent::new(thread_store, agent::Templates::new(), fs, cx)
+        });
+        let connection = agent::NativeAgentConnection(native_agent);
+        let (view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let parent = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        let parent_id = parent.read_with(cx, |thread, _| thread.session_id().clone());
+        cx.update(|_, cx| {
+            connection
+                .thread(&parent_id, cx)
+                .expect("native parent")
+                .update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+        });
+        (view, connection, fake, cx)
+    }
+
+    #[gpui::test]
+    async fn test_cancelled_subagent_previews_survive_interrupted_tool_input_and_compaction(
+        cx: &mut TestAppContext,
+    ) {
+        use super::subagent_card::{SubagentCardState, SubagentStatus};
+        use language_model::{
+            CompletionIntent, LanguageModelCompletionEvent, LanguageModelToolUse,
+            LanguageModelToolUseInput, TokenUsage,
+        };
+
+        let (view, connection, fake, cx) = setup_native_subagent_view(cx).await;
+        let model = fake.model("thread");
+        let parent = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        let mut child_id = None;
+        for (task, compact) in [("First task", true), ("Compact", true), ("Continue", false)] {
+            let send = cx.update(|_, cx| {
+                let mut settings = AgentSettings::get_global(cx).clone();
+                settings.auto_compact.enabled = compact;
+                settings.auto_compact.threshold =
+                    agent_settings::AutoCompactThreshold::Percentage(0.9);
+                AgentSettings::override_global(settings, cx);
+                connection.send_and_wait_for_completion(parent.clone(), vec![task.into()], cx)
+            });
+            cx.run_until_parked();
+            let request = fake
+                .pending_completions_for(&model)
+                .pop()
+                .expect("parent request");
+            let input = json!({"label": task, "message": task, "session_id": child_id});
+            fake.send_event(
+                &model,
+                &request,
+                LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                    id: "child".into(),
+                    name: "spawn_agent".into(),
+                    raw_input: input.to_string(),
+                    input: LanguageModelToolUseInput::Json(input),
+                    is_input_complete: true,
+                    thought_signature: None,
+                }),
+            );
+            fake.end_stream(&model, &request);
+            cx.run_until_parked();
+            let request = fake
+                .pending_completions_for(&model)
+                .pop()
+                .expect("child request");
+            let expected_intent = if compact && child_id.is_some() {
+                CompletionIntent::ThreadContextSummarization
+            } else {
+                CompletionIntent::Subagent
+            };
+            assert_eq!(request.intent, Some(expected_intent));
+            fake.send_text(&model, &request, format!("Progress on {task}"));
+            if child_id.is_none() {
+                child_id = Some(parent.read_with(cx, |thread, cx| {
+                    let child = thread.subagents().next().expect("child");
+                    child.read(cx).session_id().clone()
+                }));
+                fake.send_event(
+                    &model,
+                    &request,
+                    LanguageModelCompletionEvent::UsageUpdate(TokenUsage {
+                        input_tokens: 950_000,
+                        ..TokenUsage::default()
+                    }),
+                );
+                fake.send_event(
+                    &model,
+                    &request,
+                    LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                        id: "rejected".into(),
+                        name: "read_file".into(),
+                        raw_input: "src".into(),
+                        input: LanguageModelToolUseInput::Text("src".into()),
+                        is_input_complete: true,
+                        thought_signature: None,
+                    }),
+                );
+                fake.send_event(
+                    &model,
+                    &request,
+                    LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                        id: "read".into(),
+                        name: "read_file".into(),
+                        raw_input: r#"{"path":"src"#.into(),
+                        input: LanguageModelToolUseInput::Json(json!({"path": "src"})),
+                        is_input_complete: false,
+                        thought_signature: None,
+                    }),
+                );
+            }
+            cx.run_until_parked();
+            parent
+                .update(cx, |thread, cx| thread.cancel(cx))
+                .await
+                .expect("cancel parent");
+            send.await.expect("cancelled turn");
+            cx.run_until_parked();
+            fake.end_stream(&model, &request);
+        }
+
+        let assert_cards = |parent: &AcpThread, child: &AcpThread, next_start, cx: &App| {
+            for (id, range) in [
+                ("1:child", 0..4),
+                ("3:child", 4..next_start),
+                ("5:child", next_start..next_start + 2),
+            ] {
+                let (index, call) = parent
+                    .tool_call(&acp_v2::ToolCallId::new(id))
+                    .expect("spawn call");
+                let card = SubagentCardState::for_subagent_tool_call(
+                    call,
+                    parent.entries().get(index + 1..).expect("later entries"),
+                    Some(child),
+                    cx,
+                );
+                assert_eq!(card.status, SubagentStatus::Canceled);
+                assert_eq!(card.preview_range(child.entries().len(), 8), range);
+                assert!(matches!(
+                    child.subagent_outcome_between(range.start, range.end - 1),
+                    Some(acp_v2::StateUpdate::Idle(idle))
+                        if idle.stop_reason == Some(acp_v2::StopReason::Cancelled)
+                ));
+            }
+            let (_, read) = child
+                .tool_call(&acp_v2::ToolCallId::new("1:read"))
+                .expect("interrupted read");
+            assert_eq!(read.status(), ToolCallStatus::Canceled);
+            assert_eq!(read.kind(), &acp_v2::ToolKind::Read);
+            assert!(read.content().is_empty());
+        };
+        let (parent_id, weak_child) = parent.read_with(cx, |parent, cx| {
+            let child = parent.subagents().next().expect("child");
+            assert_cards(parent, child.read(cx), 6, cx);
+            (parent.session_id().clone(), child.downgrade())
+        });
+        let project = view.read_with(cx, |view, _| view.project.clone());
+        let weak_parent = parent.downgrade();
+        drop(parent);
+        drop(view);
+        release_dropped_entities(cx);
+        assert!(!weak_parent.is_upgradable());
+        assert!(!weak_child.is_upgradable());
+        let reopen = |id, cx: &mut VisualTestContext| {
+            connection
+                .0
+                .update(cx, |agent, cx| agent.open_thread(id, project.clone(), cx))
+        };
+        let parent = reopen(parent_id, cx).await.expect("reopen parent");
+        let child = reopen(child_id.expect("child id"), cx)
+            .await
+            .expect("reopen child");
+        // Both tool entries survive replay, but the partial summary is discarded.
+        cx.read(|cx| assert_cards(parent.read(cx), child.read(cx), 5, cx));
+    }
+
+    async fn assert_cancelled_subagent_access(reopen: bool, cx: &mut TestAppContext) {
+        use language_model::{
+            CompletionIntent, LanguageModelCompletionEvent, LanguageModelToolUse,
+            LanguageModelToolUseInput, MessageContent,
+        };
+
+        let (view, connection, fake, cx) = setup_native_subagent_view(cx).await;
+        let model = fake.model("thread");
+        let parent = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        let parent_id = parent.read_with(cx, |thread, _| thread.session_id().clone());
+        if !reopen {
+            add_to_workspace_with_size(view.clone(), true, cx);
+        }
+
+        let send = cx.update(|_, cx| {
+            connection.send_and_wait_for_completion(
+                parent.clone(),
+                vec!["Start a child".into()],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let request = fake
+            .pending_completions_for(&model)
+            .pop()
+            .expect("parent request");
+        let input = json!({"label": "Child task", "message": "Work on the child task"});
+        fake.send_event(
+            &model,
+            &request,
+            LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                id: "child".into(),
+                name: "spawn_agent".into(),
+                raw_input: input.to_string(),
+                input: LanguageModelToolUseInput::Json(input),
+                is_input_complete: true,
+                thought_signature: None,
+            }),
+        );
+        fake.end_stream(&model, &request);
+        cx.run_until_parked();
+        let (spawn_entry_ix, child_id) = parent.read_with(cx, |thread, _| {
+            let (entry_ix, call) = thread
+                .tool_call(&acp_v2::ToolCallId::new("1:child"))
+                .expect("spawn call");
+            let info = call.subagent_session_info.as_ref().expect("child metadata");
+            (entry_ix, info.session_id.clone())
+        });
+        assert_eq!(spawn_entry_ix, 1);
+        let child = view.read_with(cx, |view, cx| {
+            view.as_connected()
+                .expect("connected parent")
+                .threads
+                .get(&child_id)
+                .expect("loaded child view")
+                .read(cx)
+                .thread
+                .clone()
+        });
+        let request = fake
+            .pending_completions_for(&model)
+            .pop()
+            .expect("child request");
+        assert_eq!(request.intent, Some(CompletionIntent::Subagent));
+        fake.send_text(&model, &request, "Partial child progress");
+        cx.run_until_parked();
+        if !reopen {
+            assert!(cx.debug_bounds("subagent-title-1").is_some());
+        }
+        parent
+            .update(cx, |thread, cx| thread.cancel(cx))
+            .await
+            .expect("cancellation succeeds");
+        send.await.expect("parent cancellation");
+
+        let view = if reopen {
+            let weak_parent = parent.downgrade();
+            let weak_child = child.downgrade();
+            let (server, connection_store, connection_key, workspace, project, thread_store) = view
+                .read_with(cx, |view, _| {
+                    (
+                        view.agent.clone(),
+                        view.connection_store.clone(),
+                        view.connection_key.clone(),
+                        view.workspace.clone(),
+                        view.project.clone(),
+                        view.thread_store.clone(),
+                    )
+                });
+            // Closing before cleanup finishes can race with saving the child link.
+            drop(child);
+            drop(parent);
+            drop(view);
+            release_dropped_entities(cx);
+            assert!(!weak_parent.is_upgradable());
+            assert!(!weak_child.is_upgradable());
+            let view = cx.update(|window, cx| {
+                cx.new(|cx| {
+                    ConversationView::new(
+                        server,
+                        connection_store,
+                        connection_key,
+                        Some(ExistingSession::ById(parent_id.clone())),
+                        None,
+                        None,
+                        None,
+                        None,
+                        workspace,
+                        project,
+                        thread_store,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    )
+                })
+            });
+            add_to_workspace_with_size(view.clone(), true, cx);
+            view
+        } else {
+            view
+        };
+        cx.run_until_parked();
+        assert!(fake.is_stream_closed(&model, &request));
+        fake.end_stream(&model, &request);
+        let parent_view = active_thread(&view, cx);
+        let parent = parent_view.read_with(cx, |view, _| view.thread.clone());
+        parent.read_with(cx, |thread, _| {
+            let call = thread
+                .tool_call_for_subagent(&child_id)
+                .expect("retained child metadata");
+            if !reopen {
+                assert!(matches!(call.status(), ToolCallStatus::Canceled));
+                assert!(call.content().is_empty());
+            }
+        });
+        let child = view.read_with(cx, |view, cx| {
+            view.as_connected()
+                .expect("connected parent")
+                .threads
+                .get(&child_id)
+                .expect("hydrated child view")
+                .read(cx)
+                .thread
+                .clone()
+        });
+        let expected_history =
+            "## User\n\nWork on the child task\n\n## Assistant\n\nPartial child progress\n\n";
+        child.read_with(cx, |thread, cx| {
+            assert_eq!(thread.to_markdown(cx), expected_history)
+        });
+        let header = cx
+            .debug_bounds("subagent-title-1")
+            .expect("cancelled child card remains visible");
+        cx.simulate_click(header.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        parent_view.read_with(cx, |view, cx| {
+            assert!(
+                view.entry_view_state
+                    .read(cx)
+                    .is_tool_call_expanded(&acp_v2::ToolCallId::new("1:child"))
+            );
+        });
+        let fullscreen = cx
+            .debug_bounds("subagent-fullscreen-1")
+            .expect("child history navigation");
+        cx.simulate_click(fullscreen.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        active_thread(&view, cx).read_with(cx, |view, cx| {
+            assert_eq!(view.thread.read(cx).session_id(), &child_id);
+            assert_eq!(view.thread.read(cx).to_markdown(cx), expected_history);
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.navigate_to_thread(parent_id.clone(), window, cx)
+        });
+        let send = cx.update(|_, cx| {
+            connection.send_and_wait_for_completion(
+                parent.clone(),
+                vec!["Continue the child session".into()],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let request = fake
+            .pending_completions_for(&model)
+            .pop()
+            .expect("follow-up request");
+        let result = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|content| match content {
+                MessageContent::ToolResult(result) => Some(result),
+                _ => None,
+            })
+            .expect("model-visible session id");
+        let output: serde_json::Value =
+            serde_json::from_str(&result.text_contents()).expect("spawn result");
+        assert_eq!(output["session_id"], json!(child_id));
+        let input = json!({"label": "Continue child", "message": "Continue your work", "session_id": child_id});
+        fake.send_event(
+            &model,
+            &request,
+            LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                id: "resume-child".into(),
+                name: "spawn_agent".into(),
+                raw_input: input.to_string(),
+                input: LanguageModelToolUseInput::Json(input),
+                is_input_complete: true,
+                thought_signature: None,
+            }),
+        );
+        fake.end_stream(&model, &request);
+        cx.run_until_parked();
+        let request = fake
+            .pending_completions_for(&model)
+            .pop()
+            .expect("resumed child request");
+        assert_eq!(request.intent, Some(CompletionIntent::Subagent));
+        let history = request
+            .messages
+            .iter()
+            .map(|message| message.string_contents())
+            .collect::<Vec<_>>();
+        assert!(history.contains(&"Work on the child task".to_string()));
+        assert!(history.contains(&"Partial child progress".to_string()));
+        assert!(history.contains(&"Continue your work".to_string()));
+        assert_eq!(request.thread_id.as_deref(), Some(child_id.0.as_ref()));
+        fake.send_text(&model, &request, "Resumed child response");
+        fake.end_stream(&model, &request);
+        cx.run_until_parked();
+        let request = fake
+            .pending_completions_for(&model)
+            .pop()
+            .expect("parent response");
+        fake.send_text(&model, &request, "Done");
+        fake.end_stream(&model, &request);
+        send.await.expect("resumed turn");
+        child.read_with(cx, |thread, cx| {
+            assert_eq!(
+                thread.to_markdown(cx),
+                format!("{expected_history}## User\n\nContinue your work\n\n## Assistant\n\nResumed child response\n\n")
+            );
+            let (index, original) = parent
+                .read(cx)
+                .tool_call(&acp_v2::ToolCallId::new("1:child"))
+                .expect("original spawn call");
+            let card = super::subagent_card::SubagentCardState::for_subagent_tool_call(
+                original, parent.read(cx).entries().get(index + 1..).expect("later entries"), Some(thread), cx,
+            );
+            assert_eq!(card.status, super::subagent_card::SubagentStatus::Canceled);
+            assert_eq!(card.preview_range(thread.entries().len(), 8), 0..2);
         });
     }
 
@@ -22944,7 +23566,7 @@ pub(crate) mod tests {
         assert_eq!(
             cards(cx),
             vec![
-                Some((entries(0, Some(1)), SubagentStatus::Running)),
+                Some((entries(0, Some(2)), SubagentStatus::Running)),
                 Some((entries(2, None), SubagentStatus::Running)),
             ],
             "each message covers its part of the subagent, and an earlier one without an \
@@ -22967,8 +23589,8 @@ pub(crate) mod tests {
         assert_eq!(
             cards(cx),
             vec![
-                Some((entries(0, Some(1)), SubagentStatus::Failed)),
-                Some((entries(2, Some(3)), SubagentStatus::Failed)),
+                Some((entries(0, Some(2)), SubagentStatus::Failed)),
+                Some((entries(2, Some(4)), SubagentStatus::Failed)),
                 Some((entries(4, None), SubagentStatus::Running)),
                 None,
             ],

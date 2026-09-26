@@ -5137,10 +5137,21 @@ impl AcpThread {
         let previous = self.foreground_activity();
         let was_in_progress = self.activity.in_progress();
         self.received_session_state = true;
-        if self.subagent_association.is_some() && matches!(state, acp_v2::StateUpdate::Idle(_)) {
+        if self.subagent_association.is_some()
+            && let acp_v2::StateUpdate::Idle(idle) = &state
+        {
             let entry_count = self.entries.len();
-            // Background updates can add entries between two snapshots of the same idle interval.
             match self.subagent_outcomes.last_mut() {
+                // A refused prompt can be truncated back to its starting index.
+                // A retry can leave the count unchanged and still have a prompt.
+                Some(_)
+                    if self.activity.first_entry_index() >= entry_count
+                        && idle.stop_reason == Some(acp_v2::StopReason::Refusal)
+                        && matches!(
+                            self.submissions.transport(),
+                            SubmissionTransport::Receipt(_)
+                        ) => {}
+                // Background updates can add entries between two snapshots of the same idle interval.
                 Some((last_entry_count, last_state))
                     if previous == ForegroundActivity::Idle || *last_entry_count == entry_count =>
                 {
@@ -8260,7 +8271,10 @@ impl AcpThread {
                         .any(|entry| matches!(entry, AgentThreadEntry::ToolCall(call)
                             if call.status() == ToolCallStatus::Completed && call.raw_output.is_some()));
                     if !has_completed_tool_output {
-                        self.truncate_entries(user_message_index, cx);
+                        // A subagent retry reuses the original prompt. Only discard
+                        // entries added since the previous attempt finished.
+                        let previous_end = self.subagent_outcomes.last().map_or(0, |(end, _)| *end);
+                        self.truncate_entries(user_message_index.max(previous_end), cx);
                     }
                 }
             }

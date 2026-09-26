@@ -85,7 +85,7 @@ pub(crate) fn acp_subagent_card(
             subagent,
             entries: Some(SubagentEntries {
                 start,
-                end: next_message_ix.map(|next_message_ix| next_message_ix - 1),
+                end: next_message_ix,
             }),
         });
     }
@@ -197,7 +197,8 @@ pub(crate) struct SubagentCardState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SubagentEntries {
     pub start: usize,
-    /// Inclusive; `None` extends through the latest entry.
+    /// Exclusive so a call canceled before acceptance can cover an empty range.
+    /// `None` extends through the latest entry.
     pub end: Option<usize>,
 }
 
@@ -218,7 +219,7 @@ impl SubagentCardState {
                 .as_ref()
                 .map(|info| SubagentEntries {
                     start: info.message_start_index,
-                    end: info.message_end_index,
+                    end: info.message_end_index.map(|end| end.saturating_add(1)),
                 }),
         }
     }
@@ -233,37 +234,86 @@ impl SubagentCardState {
     /// the retry's entries and shows its state.
     pub(crate) fn for_subagent_tool_call(
         tool_call: &ToolCall,
+        later_parent_entries: &[AgentThreadEntry],
         subagent: Option<&AcpThread>,
         cx: &App,
     ) -> Self {
-        let card = Self::from_tool_call(tool_call, cx);
-        let Some(SubagentEntries {
-            start,
-            end: Some(end),
-        }) = card.entries
-        else {
+        let mut card = Self::from_tool_call(tool_call, cx);
+        let Some(SubagentEntries { start, end }) = card.entries else {
             return card;
         };
         let Some(subagent) = subagent.filter(|subagent| subagent.subagent_association().is_some())
         else {
             return card;
         };
-        let next_run_start = subagent
-            .entries()
+        let entries = subagent.entries();
+        // Replay puts automatic compaction before the prompt that triggered it.
+        // The parent records the start of the run, including that compaction.
+        let prompt_at = |start| {
+            let (index, entry) = entries
+                .iter()
+                .enumerate()
+                .skip(start)
+                .find(|(_, entry)| !matches!(entry, AgentThreadEntry::ContextCompaction(_)))?;
+            matches!(entry, AgentThreadEntry::UserMessage(_)).then_some(index)
+        };
+        let mut later_starts = later_parent_entries.iter().filter_map(|entry| {
+            let AgentThreadEntry::ToolCall(call) = entry else {
+                return None;
+            };
+            let info = call.subagent_session_info.as_ref()?;
+            (&info.session_id == subagent.session_id()).then_some(info.message_start_index)
+        });
+        let end = if card.status.is_failed_or_canceled() {
+            // Withdrawn and refused prompts can leave no entries. A retry of the
+            // previous run or a later call can then reuse the same start.
+            let prompt = prompt_at(start);
+            let start_reused = later_starts
+                .clone()
+                .any(|index| (start..=prompt.unwrap_or(start)).contains(&index));
+            if start_reused || (end.is_none() && prompt.is_none()) {
+                card.entries = Some(SubagentEntries {
+                    start,
+                    end: Some(start),
+                });
+                return card;
+            }
+            // Stopping the parent can cut off the tool's final range update.
+            end.or_else(|| prompt.map(|index| index + 1))
+        } else {
+            end
+        };
+        let Some(end) = end.filter(|end| *end > start) else {
+            return card;
+        };
+        let next_run_start = entries
             .iter()
             .enumerate()
-            .skip(end + 1)
-            .find_map(|(ix, entry)| {
-                matches!(entry, AgentThreadEntry::UserMessage(_)).then_some(ix)
+            .skip(end)
+            .find_map(|(ix, entry)| matches!(entry, AgentThreadEntry::UserMessage(_)).then_some(ix))
+            .map(|prompt| {
+                if !matches!(
+                    entries.get(prompt - 1),
+                    Some(AgentThreadEntry::ContextCompaction(_))
+                ) {
+                    return prompt;
+                }
+                later_starts
+                    .find(|&index| {
+                        (end..prompt).contains(&index) && prompt_at(index) == Some(prompt)
+                    })
+                    .unwrap_or(prompt)
             });
-        let end = next_run_start
-            .unwrap_or(subagent.entries().len())
-            .saturating_sub(1)
-            .max(end);
+        let end = next_run_start.unwrap_or(entries.len()).max(end);
+        card.entries = Some(SubagentEntries {
+            start,
+            end: Some(end),
+        });
         let retry_state = subagent
             .foreground_state()
             .filter(|_| next_run_start.is_none() && subagent.foreground_activity().is_active());
-        let Some(outcome) = retry_state.or_else(|| subagent.subagent_outcome_between(start, end))
+        let Some(outcome) =
+            retry_state.or_else(|| subagent.subagent_outcome_between(start, end - 1))
         else {
             return card;
         };
@@ -275,10 +325,6 @@ impl SubagentCardState {
             status,
             error,
             can_stop: status == SubagentStatus::Running && can_cancel,
-            entries: Some(SubagentEntries {
-                start,
-                end: Some(end),
-            }),
             ..card
         }
     }
@@ -338,7 +384,7 @@ impl SubagentCardState {
                 entries.start
                     ..entries
                         .end
-                        .map(|end| (end + 1).min(total_entries))
+                        .map(|end| end.min(total_entries))
                         .unwrap_or(total_entries)
             }
             None => 0..total_entries,
@@ -502,7 +548,7 @@ mod tests {
     fn fullscreen_opens_a_stopped_card_at_the_start_of_its_part() {
         let part = Some(SubagentEntries {
             start: 4,
-            end: Some(6),
+            end: Some(7),
         });
         assert_eq!(
             card(None, SubagentStatus::Running, part).fullscreen_entry(),
@@ -541,7 +587,7 @@ mod tests {
             SubagentStatus::Completed,
             Some(SubagentEntries {
                 start: 4,
-                end: Some(6),
+                end: Some(7),
             }),
         );
         assert_eq!(finished.preview_range(20, 8), 4..7);
