@@ -37,7 +37,10 @@ mod windows_impl {
         path::Path,
     };
 
-    use crate::{appx, dialog};
+    use crate::{
+        appx, dialog,
+        updater::{DEFERRAL_NOTICE_THRESHOLD, UpdateDeferred},
+    };
     use anyhow::{Context as _, Result, ensure};
 
     #[derive(Debug, PartialEq, Eq)]
@@ -74,7 +77,26 @@ mod windows_impl {
         );
         log::info!("======= Starting Zed update =======");
         let args = parse_args(arguments);
-        dialog::run(app_dir.to_path_buf(), args.launch, args.launch_arguments)
+        let launch = args.launch;
+        match dialog::run(app_dir.to_path_buf(), launch, args.launch_arguments) {
+            Err(error) => {
+                if let Some(attempts) = error
+                    .downcast_ref::<UpdateDeferred>()
+                    .map(|deferred| deferred.attempts)
+                {
+                    log::warn!("Zed update deferred: {error:?}");
+                    // Quit-time updates will be retried on the next exit, so avoid an alarming
+                    // dialog unless repeated deferrals mean the update is unlikely to self-resolve.
+                    if launch || attempts >= DEFERRAL_NOTICE_THRESHOLD {
+                        dialog::show_warning("Zed update postponed", format!("{error:?}"));
+                    }
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            result => result,
+        }
     }
 
     fn init_log(helper_dir: &Path) -> Result<()> {
