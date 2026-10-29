@@ -54,7 +54,7 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
                 display_id,
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title("Debug Filesystem Watching");
                 let view = cx.new(|cx| WatcherDebug::new(app_state, window, cx));
                 window.activate_window();
@@ -62,7 +62,7 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
                 view
             },
         )
-        .log_err();
+        .detach_and_log_err(cx);
     });
 }
 
