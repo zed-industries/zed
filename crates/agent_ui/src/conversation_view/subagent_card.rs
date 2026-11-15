@@ -1,6 +1,6 @@
 use acp_thread::{
-    AcpThread, AgentThreadEntry, MessageIdentity, SessionMessage, SessionMessageSide, ToolCall,
-    ToolCallStatus,
+    AcpThread, AgentThreadEntry, MessageIdentity, SessionMessage, SessionMessageSide, ThreadStatus,
+    ToolCall, ToolCallStatus,
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use gpui::{App, Entity, SharedString};
@@ -226,7 +226,8 @@ impl SubagentCardState {
     /// Builds the card for a subagent tool call. Once the call has finished, a subagent that
     /// recorded an outcome for the call's run (as native subagents do) shows that outcome.
     /// Calls saved before outcomes were recorded, and subagents of agents that don't report
-    /// state, show the tool call's status.
+    /// state, show the tool call's status. A call that started its subagent in the
+    /// background finishes right away, so its card follows the subagent instead.
     ///
     /// Retrying the subagent from its own view continues the call's run past the end recorded
     /// when the call finished, up to the next message sent to the subagent, so the card covers
@@ -237,16 +238,41 @@ impl SubagentCardState {
         cx: &App,
     ) -> Self {
         let card = Self::from_tool_call(tool_call, cx);
-        let Some(SubagentEntries {
-            start,
-            end: Some(end),
-        }) = card.entries
-        else {
+        let Some(SubagentEntries { start, end }) = card.entries else {
             return card;
         };
+        // A background call returns as soon as the subagent starts, so its status says
+        // nothing about the subagent's work.
+        let returned_early = card.status == SubagentStatus::Completed
+            && tool_call
+                .subagent_session_info
+                .as_ref()
+                .is_some_and(|info| info.run_in_background);
+        if end.is_none() && !returned_early {
+            return card;
+        }
         let Some(subagent) = subagent.filter(|subagent| subagent.subagent_association().is_some())
         else {
             return card;
+        };
+        let Some(end) = end else {
+            let (status, error) = match subagent.subagent_outcome_after(start) {
+                Some(outcome) => SubagentStatus::from_reported_state(Some(outcome)),
+                // The call can return before the subagent has received its message.
+                None if subagent.status() == ThreadStatus::Generating
+                    || subagent.entries().len() <= start =>
+                {
+                    (SubagentStatus::Running, None)
+                }
+                // The run left no outcome, as when Zed quit while it was working.
+                None => (SubagentStatus::Unknown, None),
+            };
+            return Self {
+                status,
+                error,
+                can_stop: status == SubagentStatus::Running,
+                ..card
+            };
         };
         let next_run_start = subagent
             .entries()
