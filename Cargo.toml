@@ -1014,9 +1014,9 @@ web-sys = "0.3"
 web-time = "1.1.0"
 webpki-roots = "1.0.10"
 webrtc-sys = "0.3.23"
-# 30.0.2 includes WebGPU transparency (wgpu#10507), but not the Vulkan surface-drop
-# fix (wgpu#10230). Keep that fix and the WebGL resize fix (wgpu#10348) when updating.
-wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "40f4aac8ab1a6c7830f869a4eefd643322a897d5", default-features = false }
+# Includes damage-aware presentation (wgpu#10152), WebGPU transparency (wgpu#10507), the
+# Vulkan surface-drop fix (wgpu#10230) and the WebGL resize fix (wgpu#10348). Keep these when updating.
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "f061efb29a8b28236e0e634c5c0c23a88ff47cae", default-features = false }
 which = "8"
 windows-core = "0.62"
 windows-registry = "0.6.0"
