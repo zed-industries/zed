@@ -552,6 +552,25 @@ fn workspace_path_list(workspace: &Entity<Workspace>, cx: &App) -> PathList {
     PathList::new(&workspace.read(cx).root_paths(cx))
 }
 
+/// The connection state of a remote workspace that cannot currently host a new
+/// thread, or `None` when the workspace is local or its connection is usable.
+fn unavailable_connection_state(
+    workspace: &Entity<Workspace>,
+    cx: &App,
+) -> Option<remote::ConnectionState> {
+    workspace
+        .read(cx)
+        .project()
+        .read(cx)
+        .remote_connection_state(cx)
+        .filter(|state| {
+            matches!(
+                state,
+                remote::ConnectionState::Reconnecting | remote::ConnectionState::Disconnected
+            )
+        })
+}
+
 fn find_workspace_for_thread(
     multi_workspace: &MultiWorkspace,
     thread: &ThreadMetadata,
@@ -1169,6 +1188,15 @@ impl Sidebar {
             return;
         }
 
+        if let Some(remote_client) = project.read(cx).remote_client() {
+            // The "+" menu depends on the connection state, which changes
+            // without any project event being emitted.
+            cx.observe(&remote_client, |this, _, cx| {
+                this.schedule_update_entries(false, cx);
+            })
+            .detach();
+        }
+
         cx.subscribe_in(
             &project,
             window,
@@ -1507,6 +1535,61 @@ impl Sidebar {
             let result = task.await;
             remote_connection::dismiss_connection_modal(&modal_workspace, cx);
             result?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Starts a new entry in `workspace`, first re-establishing its remote
+    /// connection when that was lost. The disconnected workspace keeps showing
+    /// its last known worktrees, so this is where a reconnect is triggered.
+    fn create_new_entry_or_reconnect(
+        &mut self,
+        key: &ProjectGroupKey,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !workspace.read(cx).project().read(cx).is_disconnected(cx) {
+            self.create_new_entry(workspace, window, cx);
+            return;
+        }
+
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let path_list = workspace_path_list(workspace, cx);
+        let host = workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .remote_connection_options(cx)
+            .cloned();
+        let provisional_key = Some(key.clone());
+        let active_workspace = multi_workspace.read(cx).workspace().clone();
+        let modal_workspace = active_workspace.clone();
+
+        let task = multi_workspace.update(cx, |this, cx| {
+            this.find_or_create_workspace(
+                path_list,
+                host,
+                provisional_key,
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            let workspace = result?;
+            this.update_in(cx, |this, window, cx| {
+                this.create_new_entry(&workspace, window, cx);
+            })?;
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
@@ -2722,6 +2805,37 @@ impl Sidebar {
         }
     }
 
+    /// Which workspaces of `key` are offered as places for a new thread.
+    ///
+    /// While a reconnect is in flight a group briefly holds both the old
+    /// disconnected workspace and the one opened to replace it, so workspaces
+    /// without a usable connection are left out whenever a usable one exists.
+    /// When none is usable they are all kept: the last known worktrees stay
+    /// visible, and choosing one reconnects.
+    fn new_thread_workspaces(&self, key: &ProjectGroupKey, cx: &App) -> Vec<Entity<Workspace>> {
+        let all_workspaces = self
+            .multi_workspace
+            .upgrade()
+            .map(|mw| {
+                mw.read(cx)
+                    .workspaces_for_project_group(key, cx)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let usable_workspaces = all_workspaces
+            .iter()
+            .filter(|workspace| unavailable_connection_state(workspace, cx).is_none())
+            .cloned()
+            .collect::<Vec<_>>();
+        if usable_workspaces.is_empty() {
+            all_workspaces
+        } else {
+            usable_workspaces
+        }
+    }
+
     fn render_new_thread_button(
         &self,
         ix: usize,
@@ -2753,16 +2867,7 @@ impl Sidebar {
         .icon_size(IconSize::Small)
         .when(!is_menu_open, |this| this.visible_on_hover(group_name));
 
-        let open_workspaces = self
-            .multi_workspace
-            .upgrade()
-            .map(|mw| {
-                mw.read(cx)
-                    .workspaces_for_project_group(key, cx)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let open_workspaces = self.new_thread_workspaces(key, cx);
 
         if open_workspaces.is_empty() {
             let key = key.clone();
@@ -2876,7 +2981,9 @@ impl Sidebar {
                                     this.update(cx, |sidebar, cx| {
                                         sidebar.set_group_expanded(&key, true, cx);
                                         sidebar.selection = None;
-                                        sidebar.create_new_entry(&workspace, window, cx);
+                                        sidebar.create_new_entry_or_reconnect(
+                                            &key, &workspace, window, cx,
+                                        );
                                     })
                                     .ok();
                                 }

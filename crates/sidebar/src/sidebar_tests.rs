@@ -17905,6 +17905,205 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
     );
 }
 
+#[gpui::test]
+async fn test_new_thread_menu_keeps_disconnected_remote_workspace_until_replaced(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+    server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+    let app_state = cx.update(|cx| {
+        let app_state = workspace::AppState::test(cx);
+        workspace::init(app_state.clone(), cx);
+        app_state
+    });
+
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/project", serde_json::json!({ ".git": {}, "src": {} }))
+        .await;
+    server_fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+
+    let (disconnected_project, _headless, options) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        None,
+        cx,
+        server_cx,
+    )
+    .await;
+    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        MultiWorkspace::test_new(disconnected_project.clone(), window, cx)
+    });
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let disconnected_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let key = disconnected_workspace.read_with(cx, |workspace, cx| workspace.project_group_key(cx));
+
+    let offered_workspaces = |cx: &mut gpui::VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, cx| sidebar.new_thread_workspaces(&key, cx))
+    };
+
+    assert_eq!(
+        offered_workspaces(cx),
+        vec![disconnected_workspace.clone()],
+        "a connected remote workspace is offered"
+    );
+
+    disconnected_project.update(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project is remote")
+            .update(cx, |client, cx| client.force_server_not_running(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        offered_workspaces(cx),
+        vec![disconnected_workspace.clone()],
+        "a disconnected workspace keeps its last known worktrees in the menu so choosing one can reconnect"
+    );
+
+    // Reconnecting opens a second workspace for the same project while the
+    // disconnected one is still in the window.
+    let (reconnected_project, _reconnected_headless, _) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        Some(&options),
+        cx,
+        server_cx,
+    )
+    .await;
+    let reconnected_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        let workspace =
+            cx.new(|cx| workspace::Workspace::test_new(reconnected_project.clone(), window, cx));
+        multi_workspace.add(workspace.clone(), window, cx);
+        workspace
+    });
+    cx.run_until_parked();
+
+    let group_size = multi_workspace.read_with(cx, |mw, cx| {
+        mw.workspaces_for_project_group(&key, cx).count()
+    });
+    assert_eq!(
+        group_size, 2,
+        "the window holds both workspaces during a reconnect"
+    );
+    assert_eq!(
+        offered_workspaces(cx),
+        vec![reconnected_workspace],
+        "only the reconnected workspace should be offered, not the disconnected duplicate"
+    );
+}
+
+#[gpui::test]
+async fn test_opening_disconnected_remote_workspace_replaces_it(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+    server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+    let app_state = cx.update(|cx| {
+        let app_state = workspace::AppState::test(cx);
+        workspace::init(app_state.clone(), cx);
+        app_state
+    });
+
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/project", serde_json::json!({ ".git": {}, "src": {} }))
+        .await;
+    server_fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+
+    let (disconnected_project, _headless, options) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        None,
+        cx,
+        server_cx,
+    )
+    .await;
+    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        MultiWorkspace::test_new(disconnected_project.clone(), window, cx)
+    });
+    let disconnected_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let paths = PathList::new(&[PathBuf::from("/project")]);
+
+    disconnected_project.update(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project is remote")
+            .update(cx, |client, cx| client.force_server_not_running(cx));
+    });
+    cx.run_until_parked();
+
+    // The server comes back: the replacement connection is a fresh session.
+    let (reconnect_options, reconnect_server_session, _) =
+        remote::RemoteClient::fake_server(cx, server_cx);
+    let reconnect_server_executor = server_cx.executor();
+    let _reconnect_headless = server_cx.new(|cx| {
+        remote_server::HeadlessProject::new(
+            remote_server::HeadlessAppState {
+                session: reconnect_server_session,
+                fs: server_fs.clone(),
+                http_client: Arc::new(http_client::BlockedHttpClient),
+                node_runtime: node_runtime::NodeRuntime::unavailable(),
+                languages: Arc::new(language::LanguageRegistry::new(reconnect_server_executor)),
+                extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            cx,
+        )
+    });
+    let reconnected_client = remote::RemoteClient::connect_mock(reconnect_options, cx).await;
+
+    let reconnected_workspace = multi_workspace
+        .update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.find_or_create_workspace(
+                paths,
+                Some(options),
+                None,
+                move |_, _, _| Task::ready(Ok(Some(reconnected_client))),
+                None,
+                workspace::OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("reconnecting should succeed");
+    cx.run_until_parked();
+
+    assert_ne!(
+        reconnected_workspace, disconnected_workspace,
+        "choosing a disconnected workspace must reconnect into a new workspace, not return the dead one"
+    );
+    assert!(
+        !reconnected_workspace.read_with(cx, |workspace, cx| workspace
+            .project()
+            .read(cx)
+            .is_disconnected(cx)),
+        "the replacement workspace must be connected"
+    );
+    let remaining_remote_workspaces = multi_workspace.read_with(cx, |multi_workspace, cx| {
+        multi_workspace
+            .workspaces()
+            .filter(|workspace| workspace.read(cx).project().read(cx).is_remote())
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        remaining_remote_workspaces,
+        vec![reconnected_workspace],
+        "opening a disconnected remote project must replace its workspace instead of keeping both"
+    );
+}
+
 fn set_sidebar_test_panel_alpha(alpha: f32, cx: &mut VisualTestContext) {
     cx.update(|window, cx| {
         let mut theme = cx.theme().as_ref().clone();

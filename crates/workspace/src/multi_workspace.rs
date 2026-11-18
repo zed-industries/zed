@@ -1185,13 +1185,33 @@ impl MultiWorkspace {
             .cloned()
     }
 
+    /// Like [`Self::workspace_for_paths`], but ignores workspaces whose remote
+    /// connection has been lost.
+    fn connected_workspace_for_paths(
+        &self,
+        path_list: &PathList,
+        host: Option<&RemoteConnectionOptions>,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        self.workspaces()
+            .find(|workspace| {
+                let workspace = workspace.read(cx);
+                let project = workspace.project().read(cx);
+                project.remote_connection_options(cx) == host
+                    && !project.is_disconnected(cx)
+                    && PathList::new(&workspace.root_paths(cx)) == *path_list
+            })
+            .cloned()
+    }
+
     /// Finds an existing workspace whose paths match, or creates a new one.
     ///
     /// For local projects (`host` is `None`), this delegates to
     /// [`Self::find_or_create_local_workspace`]. For remote projects, it
-    /// tries an exact path match and, if no existing workspace is found,
+    /// tries an exact path match and, if no connected workspace is found,
     /// calls `connect_remote` to establish a connection and creates a new
-    /// remote workspace.
+    /// remote workspace. A matching workspace whose connection was lost is
+    /// replaced by the newly connected one.
     ///
     /// The `connect_remote` closure is responsible for any user-facing
     /// connection UI (e.g. password prompts). It receives the connection
@@ -1215,10 +1235,11 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        if let Some(workspace) = self.workspace_for_paths(&paths, host.as_ref(), cx) {
+        if let Some(workspace) = self.connected_workspace_for_paths(&paths, host.as_ref(), cx) {
             self.activate(workspace.clone(), source_workspace, window, cx);
             return Task::ready(Ok(workspace));
         }
+        let disconnected_workspace = self.workspace_for_paths(&paths, host.as_ref(), cx);
 
         let Some(connection_options) = host else {
             return self.find_or_create_local_workspace(
@@ -1297,10 +1318,30 @@ impl MultiWorkspace {
             )
             .await?;
 
-            window_handle.update(cx, |multi_workspace, window, cx| {
+            let workspace = window_handle.update(cx, |multi_workspace, window, cx| {
                 multi_workspace.add(workspace.clone(), window, cx);
                 workspace
-            })
+            })?;
+
+            // The disconnected workspace is superseded now that its project is
+            // open again, otherwise it would linger as a duplicate.
+            if let Some(disconnected_workspace) = disconnected_workspace
+                && disconnected_workspace != workspace
+            {
+                window_handle
+                    .update(cx, |multi_workspace, window, cx| {
+                        multi_workspace.remove(
+                            [disconnected_workspace],
+                            RemovalIntent::KeepProject,
+                            window,
+                            cx,
+                        )
+                    })?
+                    .await
+                    .log_err();
+            }
+
+            Ok(workspace)
         })
     }
 
