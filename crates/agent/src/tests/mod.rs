@@ -153,6 +153,22 @@ impl crate::TerminalHandle for FakeTerminalHandle {
         Ok(self.output.clone())
     }
 
+    fn current_output_tail(
+        &self,
+        max_bytes: Option<usize>,
+        _cx: &AsyncApp,
+    ) -> Result<ProcessOutput> {
+        let Some(max_bytes) = max_bytes else {
+            return Ok(self.output.clone());
+        };
+        let tail = acp_thread::tail_at_line_boundary(&self.output.output, max_bytes);
+        Ok(ProcessOutput {
+            output: tail.to_string(),
+            truncated: tail.len() < self.output.output.len(),
+            exit_status: self.output.exit_status.clone(),
+        })
+    }
+
     fn wait_for_exit(&self, _cx: &AsyncApp) -> Result<Shared<Task<acp_v2::TerminalExitStatus>>> {
         Ok(self.wait_for_exit.clone())
     }
@@ -6441,6 +6457,150 @@ async fn test_stop_background_command_kills_it_and_returns_its_output(cx: &mut T
         .await
         .unwrap_err();
     assert!(error.to_string().contains("fake_terminal"), "{error}");
+}
+
+#[gpui::test]
+async fn test_command_output_reads_a_running_background_command(cx: &mut TestAppContext) {
+    use crate::ThreadEnvironment as _;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/test"), json!({})).await;
+    let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+    let store = cx.new(ThreadStore::new);
+    let agent = cx.update(|cx| NativeAgent::new(store, Templates::new(), fs, cx));
+    let connection = Rc::new(NativeAgentConnection(agent.clone()));
+    let acp_thread = cx
+        .update(|cx| connection.new_session(project, PathList::new(&[Path::new("")]), cx))
+        .await
+        .unwrap();
+    let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+    let thread = agent.read_with(cx, |agent, _| {
+        agent.sessions.get(&session_id).unwrap().thread.clone()
+    });
+    let environment = Rc::new(NativeThreadEnvironment {
+        agent: agent.downgrade(),
+        thread: thread.downgrade(),
+        acp_thread: acp_thread.downgrade(),
+    });
+    #[allow(clippy::arc_with_non_send_sync)]
+    let tool = Arc::new(crate::CommandOutputTool::new(environment.clone()));
+    let read_output =
+        |head_lines: Option<usize>, tail_lines: Option<usize>, cx: &mut TestAppContext| {
+            let (event_stream, _rx) = ToolCallEventStream::test();
+            cx.update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(crate::CommandOutputToolInput {
+                        terminal_id: "fake_terminal".to_string(),
+                        head_lines,
+                        tail_lines,
+                    }),
+                    event_stream,
+                    cx,
+                )
+            })
+        };
+
+    let terminal = Rc::new(cx.update(|cx| {
+        FakeTerminalHandle::new_never_exits(cx).with_output(ProcessOutput::new(
+            "compiling a\ncompiling b\ncompiling c",
+            false,
+        ))
+    }));
+    let terminal_id = acp_v2::TerminalId::new("fake_terminal");
+    cx.update(|cx| {
+        environment.register_background_command(
+            terminal_id.clone(),
+            "make".to_string(),
+            terminal.clone() as Rc<dyn crate::TerminalHandle>,
+            cx,
+        )
+    });
+
+    let output = read_output(None, None, cx).await.unwrap();
+    assert!(output.contains("still running"), "{output}");
+    assert!(
+        output.contains("compiling a\ncompiling b\ncompiling c"),
+        "{output}"
+    );
+
+    let output = read_output(None, Some(1), cx).await.unwrap();
+    assert!(output.contains("compiling c"), "{output}");
+    assert!(!output.contains("compiling b"), "{output}");
+
+    // Reading the output leaves the command running.
+    assert!(!terminal.was_killed());
+    thread.read_with(cx, |thread, _| assert!(thread.has_background_work()));
+
+    // Once the command finished, its result is delivered as a message instead.
+    cx.update(|cx| environment.background_command_finished(&terminal_id, cx));
+    let error = read_output(None, None, cx).await.unwrap_err();
+    assert!(error.contains("fake_terminal"), "{error}");
+}
+
+#[gpui::test]
+async fn test_command_output_returns_the_end_of_a_long_output(cx: &mut TestAppContext) {
+    use crate::ThreadEnvironment as _;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/test"), json!({})).await;
+    let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+    let store = cx.new(ThreadStore::new);
+    let agent = cx.update(|cx| NativeAgent::new(store, Templates::new(), fs, cx));
+    let connection = Rc::new(NativeAgentConnection(agent.clone()));
+    let acp_thread = cx
+        .update(|cx| connection.new_session(project, PathList::new(&[Path::new("")]), cx))
+        .await
+        .unwrap();
+    let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+    let thread = agent.read_with(cx, |agent, _| {
+        agent.sessions.get(&session_id).unwrap().thread.clone()
+    });
+    let environment = Rc::new(NativeThreadEnvironment {
+        agent: agent.downgrade(),
+        thread: thread.downgrade(),
+        acp_thread: acp_thread.downgrade(),
+    });
+
+    // Well over the 16 KB the tool returns without `head_lines`/`tail_lines`.
+    let long_output = (0..5000)
+        .map(|ix| format!("line {ix}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let terminal = Rc::new(cx.update(|cx| {
+        FakeTerminalHandle::new_never_exits(cx).with_output(ProcessOutput::new(long_output, false))
+    }));
+    cx.update(|cx| {
+        environment.register_background_command(
+            acp_v2::TerminalId::new("fake_terminal"),
+            "make".to_string(),
+            terminal as Rc<dyn crate::TerminalHandle>,
+            cx,
+        )
+    });
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    let tool = Arc::new(crate::CommandOutputTool::new(environment));
+    let (event_stream, _rx) = ToolCallEventStream::test();
+    let output = cx
+        .update(|cx| {
+            tool.run(
+                ToolInput::resolved(crate::CommandOutputToolInput {
+                    terminal_id: "fake_terminal".to_string(),
+                    head_lines: None,
+                    tail_lines: None,
+                }),
+                event_stream,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert!(output.contains("too long"), "{output}");
+    assert!(output.contains("line 4999"), "{output}");
+    assert!(!output.contains("line 0\n"), "{output}");
+    assert!(output.len() < 17 * 1024, "{}", output.len());
 }
 
 #[gpui::test]

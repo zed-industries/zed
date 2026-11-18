@@ -1318,6 +1318,7 @@
         "tools": {
           "apply_code_action": true,
           "ask_user": false,
+          "command_output": true,
           "copy_path": true,
           "create_directory": true,
           "create_thread": true,

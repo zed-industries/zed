@@ -1,11 +1,12 @@
 use crate::{
-    ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
-    CreateDirectoryTool, CreateThreadTool, DbBackgroundWork, DbLanguageModel, DbThread,
-    DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool,
-    GetCodeActionsTool, GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool,
-    MovePathTool, ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool,
-    StopAgentTool, StopCommandTool, SystemPromptTemplate, Template, Templates, TerminalTool,
-    ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
+    ApplyCodeActionTool, AskUserTool, CodeActionStore, CommandOutputTool, ContextServerRegistry,
+    CopyPathTool, CreateDirectoryTool, CreateThreadTool, DbBackgroundWork, DbLanguageModel,
+    DbThread, DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool, FindPathTool,
+    FindReferencesTool, GetCodeActionsTool, GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool,
+    ListDirectoryTool, MovePathTool, ProjectSnapshot, ReadFileTool, RenameTool,
+    SandboxedTerminalTool, SpawnAgentTool, StopAgentTool, StopCommandTool, SystemPromptTemplate,
+    Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool, WriteFileTool,
+    decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
 use action_log::ActionLog;
@@ -803,6 +804,11 @@ enum SubagentStopRequest {
 pub trait TerminalHandle {
     fn id(&self, cx: &AsyncApp) -> Result<acp_v2::TerminalId>;
     fn current_output(&self, cx: &AsyncApp) -> Result<ProcessOutput>;
+    /// Like `current_output`, but without the terminal's output byte limit,
+    /// which keeps the start of the output. With `max_bytes`, the end is kept
+    /// instead; with `None`, all of it is returned.
+    fn current_output_tail(&self, max_bytes: Option<usize>, cx: &AsyncApp)
+    -> Result<ProcessOutput>;
     fn wait_for_exit(&self, cx: &AsyncApp) -> Result<Shared<Task<acp_v2::TerminalExitStatus>>>;
     fn kill(&self, cx: &AsyncApp) -> Result<()>;
     fn was_stopped_by_user(&self, cx: &AsyncApp) -> Result<bool>;
@@ -904,6 +910,19 @@ pub trait ThreadEnvironment {
     fn background_command_finished(&self, id: &acp_v2::TerminalId, cx: &mut App) -> bool {
         let _ = (id, cx);
         false
+    }
+
+    /// The terminal of a command that this thread left running in the
+    /// background and that is still running, to read what it printed so far.
+    fn background_command_terminal(
+        &self,
+        id: &acp_v2::TerminalId,
+        cx: &mut App,
+    ) -> Result<Rc<dyn TerminalHandle>> {
+        let _ = (id, cx);
+        Err(anyhow::anyhow!(
+            "Background commands are not supported in this environment"
+        ))
     }
 
     /// Kills a command that this thread left running in the background. The
@@ -2471,6 +2490,7 @@ impl Thread {
             self.project.clone(),
             environment.clone(),
         ));
+        self.add_tool(CommandOutputTool::new(environment.clone()));
         self.add_tool(StopCommandTool::new(environment.clone()));
         self.add_tool(WebSearchTool);
 
@@ -4958,6 +4978,18 @@ impl Thread {
             }
             futures::future::join_all(stopping).await;
         })
+    }
+
+    /// The terminal of a background command that is still running. A command
+    /// the agent stopped counts as no longer running.
+    pub(crate) fn background_command_terminal(
+        &self,
+        id: &acp_v2::TerminalId,
+    ) -> Option<Rc<dyn TerminalHandle>> {
+        self.background_commands
+            .iter()
+            .find(|command| &command.id == id && !command.stopped_by_agent)
+            .map(|command| command.terminal.clone())
     }
 
     /// The commands this thread left running in the background, as terminal

@@ -22,7 +22,7 @@ use crate::sandboxing::{
 };
 use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 
-const COMMAND_OUTPUT_LIMIT: u64 = 16 * 1024;
+pub(crate) const COMMAND_OUTPUT_LIMIT: u64 = 16 * 1024;
 
 /// Executes a shell one-liner and returns the combined output.
 ///
@@ -42,7 +42,7 @@ const COMMAND_OUTPUT_LIMIT: u64 = 16 * 1024;
 ///
 /// Remember that each invocation of this tool will spawn a new shell process, so you can't rely on any state from previous invocations.
 ///
-/// Set `run_in_background` to true for a command that takes a while and whose result you do not need before continuing, such as a build, a test suite or a deployment. The call returns right away; keep working on other things, or end your turn. When the command finishes, its output arrives as a new message wrapped in `<background_command_result>`. That message is generated automatically; it is not written by the user. Do not wait for it or poll for it. To stop the command before it finishes, call `stop_command` with the terminal_id that this call returns.
+/// Set `run_in_background` to true for a command that takes a while and whose result you do not need before continuing, such as a build, a test suite or a deployment. The call returns right away; keep working on other things, or end your turn. When the command finishes, its output arrives as a new message wrapped in `<background_command_result>`. That message is generated automatically; it is not written by the user. Do not wait for it or poll it until it finishes. To see what it has printed so far while it runs, call `command_output` with the terminal_id that this call returns. To stop it before it finishes, call `stop_command`.
 ///
 /// The terminal is an interactive pty, so any command that blocks waiting for input will hang the tool until it times out. To avoid this:
 ///
@@ -91,7 +91,7 @@ pub struct TerminalToolInput {
 ///
 /// Remember that each invocation of this tool will spawn a new shell process, so you can't rely on any state from previous invocations.
 ///
-/// Set `run_in_background` to true for a command that takes a while and whose result you do not need before continuing, such as a build, a test suite or a deployment. The call returns right away; keep working on other things, or end your turn. When the command finishes, its output arrives as a new message wrapped in `<background_command_result>`. That message is generated automatically; it is not written by the user. Do not wait for it or poll for it. To stop the command before it finishes, call `stop_command` with the terminal_id that this call returns.
+/// Set `run_in_background` to true for a command that takes a while and whose result you do not need before continuing, such as a build, a test suite or a deployment. The call returns right away; keep working on other things, or end your turn. When the command finishes, its output arrives as a new message wrapped in `<background_command_result>`. That message is generated automatically; it is not written by the user. Do not wait for it or poll it until it finishes. To see what it has printed so far while it runs, call `command_output` with the terminal_id that this call returns. To stop it before it finishes, call `stop_command`.
 ///
 /// The terminal is an interactive pty, so any command that blocks waiting for input will hang the tool until it times out. To avoid this:
 ///
@@ -1024,8 +1024,9 @@ async fn run_terminal_tool(
         });
         let started = format!(
             "The command is running in the background with terminal_id {}. Its output will \
-             be delivered to you as a new message when it finishes. To stop it before that, \
-             use `stop_command`.",
+             be delivered to you as a new message when it finishes. To see what it has \
+             printed so far, use `command_output`. To stop it before that, use \
+             `stop_command`.",
             terminal_id.0
         );
         cx.spawn(async move |cx| {
@@ -1285,18 +1286,21 @@ fn build_network_request(sandbox: &TerminalSandboxInput) -> Result<NetworkReques
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct TerminalOutputSelection {
-    head_lines: Option<usize>,
-    tail_lines: Option<usize>,
+pub(crate) struct TerminalOutputSelection {
+    pub(crate) head_lines: Option<usize>,
+    pub(crate) tail_lines: Option<usize>,
 }
 
 impl TerminalOutputSelection {
-    fn is_enabled(self) -> bool {
+    pub(crate) fn is_enabled(self) -> bool {
         self.head_lines.is_some() || self.tail_lines.is_some()
     }
 }
 
-fn select_terminal_output_lines(output: &str, selection: TerminalOutputSelection) -> String {
+pub(crate) fn select_terminal_output_lines(
+    output: &str,
+    selection: TerminalOutputSelection,
+) -> String {
     match (selection.head_lines, selection.tail_lines) {
         (None, None) => output.to_string(),
         (Some(head_lines), None) => output

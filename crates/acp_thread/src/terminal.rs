@@ -671,6 +671,24 @@ impl Terminal {
         }
     }
 
+    /// What the terminal holds now, ignoring its output byte limit, which keeps
+    /// the start of the output. With `max_bytes`, the end is kept instead,
+    /// starting at a line where possible. With `None`, all of it is returned.
+    pub fn current_output_tail(&self, max_bytes: Option<usize>, cx: &App) -> ProcessOutput {
+        let content = self.terminal.read(cx).get_content();
+        let output = match max_bytes {
+            Some(max_bytes) => {
+                let tail = tail_at_line_boundary(&content, max_bytes);
+                ProcessOutput::new(tail, tail.len() < content.len())
+            }
+            None => ProcessOutput::new(content, false),
+        };
+        match self.output.as_ref() {
+            Some(ended) => output.exit_status(ended.exit_status.clone()),
+            None => output,
+        }
+    }
+
     pub(crate) fn write_display_output(&mut self, data: &[u8], cx: &mut Context<Self>) {
         if self.is_process_backed() {
             return;
@@ -1000,11 +1018,62 @@ pub async fn create_terminal_entity(
         .await
 }
 
+/// The last `max_bytes` of `content` at most, starting after a newline so that
+/// the first line is whole. A single line longer than `max_bytes` is cut
+/// mid-line instead of being dropped.
+pub fn tail_at_line_boundary(content: &str, max_bytes: usize) -> &str {
+    if content.len() <= max_bytes {
+        return content;
+    }
+    let mut start = content.len() - max_bytes;
+    while !content.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &content[start..];
+    match tail.find('\n') {
+        Some(newline) if newline + 1 < tail.len() => &tail[newline + 1..],
+        _ => tail,
+    }
+}
+
 // Disable pagers so agent/terminal commands don't hang behind interactive UIs
 pub(crate) fn disable_pagers_through_env(env: &mut collections::HashMap<String, String>) {
     env.insert("PAGER".into(), "".into());
     // Override user core.pager (e.g. delta) which Git prefers over PAGER
     env.insert("GIT_PAGER".into(), "cat".into());
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::tail_at_line_boundary;
+
+    #[test]
+    fn keeps_short_output_whole() {
+        assert_eq!(tail_at_line_boundary("a\nb\n", 16), "a\nb\n");
+        assert_eq!(tail_at_line_boundary("a\nb\n", 4), "a\nb\n");
+    }
+
+    #[test]
+    fn starts_at_the_next_whole_line() {
+        // The last 8 bytes are "e2\nline3"; the cut line is dropped.
+        assert_eq!(tail_at_line_boundary("line1\nline2\nline3", 8), "line3");
+        assert_eq!(
+            tail_at_line_boundary("line1\nline2\nline3", 12),
+            "line2\nline3"
+        );
+    }
+
+    #[test]
+    fn cuts_a_single_long_line() {
+        assert_eq!(tail_at_line_boundary("0123456789", 4), "6789");
+        assert_eq!(tail_at_line_boundary("0123456789\n", 4), "789\n");
+    }
+
+    #[test]
+    fn does_not_split_a_character() {
+        // "é" is two bytes; a cut inside it moves forward to the next one.
+        assert_eq!(tail_at_line_boundary("éé", 3), "é");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

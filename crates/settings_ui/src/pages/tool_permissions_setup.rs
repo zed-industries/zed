@@ -1427,6 +1427,7 @@ mod tests {
             "create_thread",
             "spawn_agent",
             // Only act on agents and commands that the same thread started.
+            "command_output",
             "stop_agent",
             "stop_command",
         ];

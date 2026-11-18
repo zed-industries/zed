@@ -4045,6 +4045,22 @@ impl ThreadEnvironment for NativeThreadEnvironment {
             .unwrap_or(false)
     }
 
+    fn background_command_terminal(
+        &self,
+        id: &acp_v2::TerminalId,
+        cx: &mut App,
+    ) -> Result<Rc<dyn TerminalHandle>> {
+        self.thread
+            .read_with(cx, |thread, _| thread.background_command_terminal(id))?
+            .ok_or_else(|| {
+                anyhow!(
+                    "No command with terminal_id {} is running in the background. If it \
+                     finished, its result is delivered to you as a message.",
+                    id.0
+                )
+            })
+    }
+
     fn stop_background_command(
         &self,
         id: acp_v2::TerminalId,
@@ -4579,6 +4595,16 @@ impl TerminalHandle for AcpTerminalHandle {
         Ok(self
             .terminal
             .read_with(cx, |term, cx| term.current_output(cx)))
+    }
+
+    fn current_output_tail(
+        &self,
+        max_bytes: Option<usize>,
+        cx: &AsyncApp,
+    ) -> Result<ProcessOutput> {
+        Ok(self
+            .terminal
+            .read_with(cx, |term, cx| term.current_output_tail(max_bytes, cx)))
     }
 
     fn kill(&self, cx: &AsyncApp) -> Result<()> {
