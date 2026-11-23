@@ -3,7 +3,14 @@ use futures::{FutureExt, StreamExt as _, channel::mpsc, future::Shared};
 use language::Buffer;
 use remote::RemoteClient;
 use rpc::proto::{self, REMOTE_SERVER_PROJECT_ID};
-use std::{collections::VecDeque, path::Path, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::VecDeque,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use task::{Shell, shell_to_proto};
 use util::{ResultExt, command::new_command};
 use worktree::Worktree;
@@ -17,10 +24,74 @@ use crate::{
     worktree_store::WorktreeStore,
 };
 
+type EnvironmentTask = Shared<Task<Option<HashMap<String, String>>>>;
+
+const ENVIRONMENT_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
+struct CachedEnvironment {
+    task: EnvironmentTask,
+    retry_at: Rc<Cell<Option<Instant>>>,
+}
+
+#[derive(Default)]
+struct EnvironmentCache(HashMap<(Shell, Arc<Path>), CachedEnvironment>);
+
+impl EnvironmentCache {
+    fn get_or_load<F>(
+        &mut self,
+        shell: &Shell,
+        directory: &Arc<Path>,
+        cx: &mut App,
+        is_retryable: fn(&anyhow::Error) -> bool,
+        load: impl FnOnce(&mut App) -> F,
+    ) -> EnvironmentTask
+    where
+        F: Future<Output = anyhow::Result<HashMap<String, String>>> + 'static,
+    {
+        let key = (shell.clone(), directory.clone());
+        if let Some(entry) = self.0.get(&key)
+            && entry
+                .retry_at
+                .get()
+                .is_none_or(|deadline| cx.background_executor().now() < deadline)
+        {
+            return entry.task.clone();
+        }
+
+        let future = load(cx);
+        let directory = directory.clone();
+        let retry_at = Rc::new(Cell::new(None));
+        let on_failure = retry_at.clone();
+        let task = cx
+            .spawn(async move |cx| match future.await {
+                Ok(environment) => Some(environment),
+                Err(error) => {
+                    if is_retryable(&error) {
+                        let deadline = cx.background_executor().now() + ENVIRONMENT_RETRY_COOLDOWN;
+                        on_failure.set(Some(deadline));
+                    }
+                    log::error!(
+                        "Failed to load shell environment for directory {directory:?}: {error:#}"
+                    );
+                    None
+                }
+            })
+            .shared();
+        self.0.insert(
+            key,
+            CachedEnvironment {
+                task: task.clone(),
+                retry_at,
+            },
+        );
+        task
+    }
+}
+
 pub struct ProjectEnvironment {
     cli_environment: Option<HashMap<String, String>>,
-    local_environments: HashMap<(Shell, Arc<Path>), Shared<Task<Option<HashMap<String, String>>>>>,
-    remote_environments: HashMap<(Shell, Arc<Path>), Shared<Task<Option<HashMap<String, String>>>>>,
+    local_environments: EnvironmentCache,
+    remote_environments: EnvironmentCache,
     environment_error_messages: VecDeque<String>,
     environment_error_messages_tx: mpsc::UnboundedSender<String>,
     worktree_store: WeakEntity<WorktreeStore>,
@@ -208,50 +279,29 @@ impl ProjectEnvironment {
             return Task::ready(Some(cli_environment)).shared();
         }
 
-        self.local_environments
-            .entry((shell.clone(), abs_path.clone()))
-            .or_insert_with(|| {
+        self.local_environments.get_or_load(
+            shell,
+            &abs_path,
+            cx,
+            |error| error.is::<util::shell_env::CaptureTimedOut>(),
+            |cx| {
                 let load_direnv = ProjectSettings::get_global(cx).load_direnv.clone();
-                let shell = shell.clone();
-                let tx = self.environment_error_messages_tx.clone();
-                cx.spawn(async move |cx| {
-                    let mut shell_env = match cx
-                        .background_spawn(load_directory_shell_environment(
-                            shell,
-                            abs_path.clone(),
-                            load_direnv,
-                            tx,
-                        ))
-                        .await
-                    {
-                        Ok(shell_env) => Some(shell_env),
-                        Err(e) => {
-                            log::error!(
-                                "Failed to load shell environment for directory {abs_path:?}: {e:#}"
-                            );
-                            None
-                        }
-                    };
-
-                    if let Some(shell_env) = shell_env.as_mut() {
-                        let path = shell_env
-                            .get("PATH")
-                            .map(|path| path.as_str())
-                            .unwrap_or_default();
-                        log::debug!(
-                            "using project environment variables shell launched in {:?}. PATH={:?}",
-                            abs_path,
-                            path
-                        );
-
-                        set_origin_marker(shell_env, EnvironmentOrigin::WorktreeShell);
-                    }
-
-                    shell_env
-                })
-                .shared()
-            })
-            .clone()
+                let capture = cx.background_spawn(load_directory_shell_environment(
+                    shell.clone(),
+                    abs_path.clone(),
+                    load_direnv,
+                    self.environment_error_messages_tx.clone(),
+                ));
+                let directory = abs_path.clone();
+                async move {
+                    let mut environment = capture.await?;
+                    let path = environment.get("PATH").map(String::as_str).unwrap_or_default();
+                    log::debug!("using project environment variables shell launched in {directory:?}. PATH={path:?}");
+                    set_origin_marker(&mut environment, EnvironmentOrigin::WorktreeShell);
+                    Ok(environment)
+                }
+            },
+        )
     }
 
     pub fn remote_directory_environment(
@@ -265,9 +315,13 @@ impl ProjectEnvironment {
             return Task::ready(Some(HashMap::default())).shared();
         }
 
-        self.remote_environments
-            .entry((shell.clone(), abs_path.clone()))
-            .or_insert_with(|| {
+        // The RPC doesn't distinguish a server-side capture timeout from other failures.
+        self.remote_environments.get_or_load(
+            shell,
+            &abs_path,
+            cx,
+            |_| true,
+            |cx| {
                 let response =
                     remote_client
                         .read(cx)
@@ -277,13 +331,11 @@ impl ProjectEnvironment {
                             shell: Some(shell_to_proto(shell.clone())),
                             directory: abs_path.to_string_lossy().to_string(),
                         });
-                cx.background_spawn(async move {
-                    let environment = response.await.log_err()?;
-                    Some(environment.environment.into_iter().collect())
-                })
-                .shared()
-            })
-            .clone()
+                cx.background_spawn(
+                    async move { Ok(response.await?.environment.into_iter().collect()) },
+                )
+            },
+        )
     }
 
     pub fn peek_environment_error(&self) -> Option<&String> {
@@ -347,10 +399,14 @@ async fn load_directory_shell_environment(
     let (shell, args) = shell.program_and_args();
     let mut envs = util::shell_env::capture(shell.clone(), args, abs_path)
         .await
-        .with_context(|| {
-            tx.unbounded_send("Failed to load environment variables".into())
-                .ok();
-            format!("capturing shell environment with {shell:?}")
+        .map_err(|error| {
+            // Other capture errors can include shell output, which may contain environment values.
+            let message = match error.downcast_ref::<util::shell_env::CaptureTimedOut>() {
+                Some(timed_out) => timed_out.to_string(),
+                None => "Failed to load environment variables".to_string(),
+            };
+            tx.unbounded_send(message).ok();
+            error.context(format!("capturing shell environment with {shell:?}"))
         })?;
 
     if cfg!(target_os = "windows")
@@ -425,4 +481,91 @@ async fn load_direnv_environment(
     }
 
     serde_json::from_str(&output).context("parsing direnv json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    async fn timed_out_environment_is_retried_on_demand_after_cooldown(cx: &mut TestAppContext) {
+        let mut cache = EnvironmentCache::default();
+        let directory: Arc<Path> = Path::new("worktree").into();
+        let (finish, capture) = futures::channel::oneshot::channel();
+        let first = cx.update(|cx| {
+            cache.get_or_load(
+                &Shell::System,
+                &directory,
+                cx,
+                |_| true,
+                |_| async move { capture.await? },
+            )
+        });
+        let cached = |cache: &mut EnvironmentCache, cx: &mut App| {
+            cache.get_or_load(
+                &Shell::System,
+                &directory,
+                cx,
+                |_| true,
+                |_| async { panic!("unexpected environment reload") },
+            )
+        };
+
+        // A long-running attempt is shared; its cooldown starts at failure, not at spawn.
+        cx.executor().advance_clock(ENVIRONMENT_RETRY_COOLDOWN);
+        assert!(first.ptr_eq(&cx.update(|cx| cached(&mut cache, cx))));
+        finish
+            .send(Err(anyhow::anyhow!("capture timed out")))
+            .expect("cache dropped the in-flight capture");
+        assert_eq!(first.await, None);
+        cx.executor()
+            .advance_clock(ENVIRONMENT_RETRY_COOLDOWN - Duration::from_millis(1));
+        assert_eq!(cx.update(|cx| cached(&mut cache, cx)).await, None);
+
+        cx.executor().advance_clock(Duration::from_millis(1));
+        let retry = cx.update(|cx| {
+            cache.get_or_load(
+                &Shell::System,
+                &directory,
+                cx,
+                |_| true,
+                |_| async { Ok(HashMap::default()) },
+            )
+        });
+        assert!(retry.ptr_eq(&cx.update(|cx| cached(&mut cache, cx))));
+        assert_eq!(retry.await, Some(HashMap::default()));
+        cx.executor().advance_clock(ENVIRONMENT_RETRY_COOLDOWN);
+        assert_eq!(
+            cx.update(|cx| cached(&mut cache, cx)).await,
+            Some(HashMap::default())
+        );
+    }
+
+    #[gpui::test]
+    async fn permanent_environment_errors_stay_cached(cx: &mut TestAppContext) {
+        let mut cache = EnvironmentCache::default();
+        let directory: Arc<Path> = Path::new("worktree").into();
+        let first = cx.update(|cx| {
+            cache.get_or_load(
+                &Shell::System,
+                &directory,
+                cx,
+                |_| false,
+                |_| async { bail!("invalid shell") },
+            )
+        });
+        assert_eq!(first.await, None);
+        cx.executor().advance_clock(ENVIRONMENT_RETRY_COOLDOWN);
+        let next = cx.update(|cx| {
+            cache.get_or_load(
+                &Shell::System,
+                &directory,
+                cx,
+                |_| false,
+                |_| async { Ok(HashMap::default()) },
+            )
+        });
+        assert_eq!(next.await, None);
+    }
 }

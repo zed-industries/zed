@@ -438,7 +438,9 @@ pub fn set_pre_exec_to_start_new_session(
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
-            libc::setsid();
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     };

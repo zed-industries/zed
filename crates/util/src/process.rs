@@ -112,8 +112,15 @@ impl Child {
     #[cfg(not(windows))]
     pub fn kill(&mut self) -> Result<()> {
         let pid = self.process.id();
-        unsafe {
-            libc::killpg(pid as i32, libc::SIGKILL);
+        if unsafe { libc::killpg(pid as i32, libc::SIGKILL) } == -1 {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ESRCH) => {}
+                // macOS reports EPERM rather than ESRCH when the only processes left in the
+                // group are zombies, such as the child itself between exiting and being reaped.
+                Some(libc::EPERM) if cfg!(target_os = "macos") => {}
+                _ => return Err(error.into()),
+            }
         }
         Ok(())
     }
@@ -142,6 +149,43 @@ impl Child {
             .as_ref()
             .map(windows_job::JobObject::has_running_processes)
             .transpose()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    #[test]
+    fn test_kill_succeeds_for_exited_unreaped_child() {
+        let mut child = Child::spawn(
+            crate::command::new_std_command("true"),
+            Stdio::null(),
+            Stdio::null(),
+            Stdio::null(),
+        )
+        .expect("failed to spawn child");
+
+        // WNOWAIT waits for the exit but leaves the child as a zombie.
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(
+            waited,
+            0,
+            "waitid failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        child
+            .kill()
+            .expect("killing an exited child should not be an error");
     }
 }
 
