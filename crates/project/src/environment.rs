@@ -26,11 +26,16 @@ use crate::{
 
 type EnvironmentTask = Shared<Task<Option<HashMap<String, String>>>>;
 
-const ENVIRONMENT_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+// Each consecutive retryable failure doubles the cooldown, so a shell that always hangs doesn't
+// stall a caller for the full capture timeout every time the cooldown expires.
+const INITIAL_ENVIRONMENT_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_ENVIRONMENT_RETRY_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
 struct CachedEnvironment {
     task: EnvironmentTask,
     retry_at: Rc<Cell<Option<Instant>>>,
+    /// Applied if `task` fails with a retryable error.
+    cooldown: Duration,
 }
 
 #[derive(Default)]
@@ -49,13 +54,17 @@ impl EnvironmentCache {
         F: Future<Output = anyhow::Result<HashMap<String, String>>> + 'static,
     {
         let key = (shell.clone(), directory.clone());
-        if let Some(entry) = self.0.get(&key)
-            && entry
-                .retry_at
-                .get()
-                .is_none_or(|deadline| cx.background_executor().now() < deadline)
-        {
-            return entry.task.clone();
+        let mut cooldown = INITIAL_ENVIRONMENT_RETRY_COOLDOWN;
+        if let Some(entry) = self.0.get(&key) {
+            match entry.retry_at.get() {
+                Some(deadline) if cx.background_executor().now() >= deadline => {
+                    cooldown = entry
+                        .cooldown
+                        .saturating_mul(2)
+                        .min(MAX_ENVIRONMENT_RETRY_COOLDOWN);
+                }
+                _ => return entry.task.clone(),
+            }
         }
 
         let future = load(cx);
@@ -67,8 +76,7 @@ impl EnvironmentCache {
                 Ok(environment) => Some(environment),
                 Err(error) => {
                     if is_retryable(&error) {
-                        let deadline = cx.background_executor().now() + ENVIRONMENT_RETRY_COOLDOWN;
-                        on_failure.set(Some(deadline));
+                        on_failure.set(Some(cx.background_executor().now() + cooldown));
                     }
                     log::error!(
                         "Failed to load shell environment for directory {directory:?}: {error:#}"
@@ -82,6 +90,7 @@ impl EnvironmentCache {
             CachedEnvironment {
                 task: task.clone(),
                 retry_at,
+                cooldown,
             },
         );
         task
@@ -513,14 +522,15 @@ mod tests {
         };
 
         // A long-running attempt is shared; its cooldown starts at failure, not at spawn.
-        cx.executor().advance_clock(ENVIRONMENT_RETRY_COOLDOWN);
+        cx.executor()
+            .advance_clock(INITIAL_ENVIRONMENT_RETRY_COOLDOWN);
         assert!(first.ptr_eq(&cx.update(|cx| cached(&mut cache, cx))));
         finish
             .send(Err(anyhow::anyhow!("capture timed out")))
             .expect("cache dropped the in-flight capture");
         assert_eq!(first.await, None);
         cx.executor()
-            .advance_clock(ENVIRONMENT_RETRY_COOLDOWN - Duration::from_millis(1));
+            .advance_clock(INITIAL_ENVIRONMENT_RETRY_COOLDOWN - Duration::from_millis(1));
         assert_eq!(cx.update(|cx| cached(&mut cache, cx)).await, None);
 
         cx.executor().advance_clock(Duration::from_millis(1));
@@ -535,11 +545,48 @@ mod tests {
         });
         assert!(retry.ptr_eq(&cx.update(|cx| cached(&mut cache, cx))));
         assert_eq!(retry.await, Some(HashMap::default()));
-        cx.executor().advance_clock(ENVIRONMENT_RETRY_COOLDOWN);
+        cx.executor()
+            .advance_clock(INITIAL_ENVIRONMENT_RETRY_COOLDOWN);
         assert_eq!(
             cx.update(|cx| cached(&mut cache, cx)).await,
             Some(HashMap::default())
         );
+    }
+
+    #[gpui::test]
+    async fn consecutive_retryable_failures_back_off_up_to_a_cap(cx: &mut TestAppContext) {
+        let mut cache = EnvironmentCache::default();
+        let directory: Arc<Path> = Path::new("worktree").into();
+        let attempts = Rc::new(Cell::new(0));
+        let fail = |cache: &mut EnvironmentCache, cx: &mut App| {
+            cache.get_or_load(
+                &Shell::System,
+                &directory,
+                cx,
+                |_| true,
+                |_| {
+                    attempts.set(attempts.get() + 1);
+                    async { bail!("capture timed out") }
+                },
+            )
+        };
+
+        assert_eq!(cx.update(|cx| fail(&mut cache, cx)).await, None);
+        for (failures, seconds) in [30, 60, 120, 240, 480, 600, 600].into_iter().enumerate() {
+            let cooldown = Duration::from_secs(seconds);
+            cx.executor()
+                .advance_clock(cooldown - Duration::from_millis(1));
+            assert_eq!(cx.update(|cx| fail(&mut cache, cx)).await, None);
+            assert_eq!(attempts.get(), failures + 1, "retried before {cooldown:?}");
+
+            cx.executor().advance_clock(Duration::from_millis(1));
+            assert_eq!(cx.update(|cx| fail(&mut cache, cx)).await, None);
+            assert_eq!(
+                attempts.get(),
+                failures + 2,
+                "did not retry after {cooldown:?}"
+            );
+        }
     }
 
     #[gpui::test]
@@ -556,7 +603,8 @@ mod tests {
             )
         });
         assert_eq!(first.await, None);
-        cx.executor().advance_clock(ENVIRONMENT_RETRY_COOLDOWN);
+        cx.executor()
+            .advance_clock(INITIAL_ENVIRONMENT_RETRY_COOLDOWN);
         let next = cx.update(|cx| {
             cache.get_or_load(
                 &Shell::System,
