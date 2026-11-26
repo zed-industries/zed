@@ -5417,7 +5417,10 @@ async fn test_git_blame_for_requested_version(
         ]
     );
     buffer_b.read_with(cx_b, |buffer, _| {
-        assert!(buffer.text().starts_with("later\n"))
+        assert_eq!(
+            buffer.text(),
+            "later\n一行目の日本語\nchanged\n三行目の日本語\n"
+        )
     });
     editor_b.update(cx_b, |editor, cx| {
         let rows = (0..4)

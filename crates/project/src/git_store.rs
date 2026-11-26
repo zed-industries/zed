@@ -11680,7 +11680,7 @@ fn blame_at_head(
         .head_commit
         .as_ref()
         .map(|commit| commit.sha.clone())
-        .filter(|_| !is_untracked && !repo_path.as_unix_str().contains('\n'))
+        .filter(|_| !is_untracked)
     else {
         return Task::ready(Ok(None));
     };
@@ -11701,25 +11701,22 @@ fn blame_at_head(
         else {
             return Ok(None);
         };
-        if is_binary_content(head.text.as_bytes())
-            || [ISO_2022_JP, UTF_16LE, UTF_16BE].contains(&head.encoding)
-        {
+        if [ISO_2022_JP, UTF_16LE, UTF_16BE].contains(&head.encoding) {
             return Ok(None);
         }
         if head.text.is_empty() {
             return Ok(Some(Blame::default()));
         }
-        text::LineEnding::normalize(&mut head.text);
-        let is_unchanged = content.chunks().equals_str(&head.text);
-        if !is_unchanged
-            && backend
-                .has_filter_or_ident_attribute(repo_path.clone())
-                .await
-                .log_err()
-                .unwrap_or(true)
+        if backend
+            .has_filter_or_ident_attribute(repo_path.clone())
+            .await
+            .log_err()
+            .unwrap_or(true)
         {
             return Ok(None);
         }
+        text::LineEnding::normalize(&mut head.text);
+        let is_unchanged = content.chunks().equals_str(&head.text);
 
         let blame = backend
             .blame_at_revision(repo_path.clone(), revision)
@@ -11757,7 +11754,7 @@ fn map_head_blame_through_diff(
                 mapped.push(git::blame::BlameEntry {
                     range: start - head_rows.start + buffer_start
                         ..end - head_rows.start + buffer_start,
-                    ..entry.clone()
+                    ..blame_entry_for_rows(entry, start..end)
                 });
             }
             if entry.range.end > head_rows.end {
@@ -11773,6 +11770,17 @@ fn map_head_blame_through_diff(
     }
     keep_rows(head_row..head_row_count, buffer_row);
     Some(mapped)
+}
+
+fn blame_entry_for_rows(
+    entry: &git::blame::BlameEntry,
+    rows: Range<u32>,
+) -> git::blame::BlameEntry {
+    git::blame::BlameEntry {
+        original_line_number: entry.original_line_number + (rows.start - entry.range.start),
+        range: rows,
+        ..entry.clone()
+    }
 }
 
 #[cfg(test)]
@@ -11892,6 +11900,14 @@ mod tests {
         );
         assert_eq!(map_blame(head, Some("\n"), &blame), Some(vec![]));
         assert_eq!(map_blame(head, Some(""), &blame), Some(vec![]));
+        assert_eq!(
+            map_head_blame_through_diff(head_blame(&[(1, 0..4)]), head, Some("b\nX\nd\n"))
+                .unwrap()
+                .into_iter()
+                .map(|entry| (entry.range, entry.original_line_number))
+                .collect::<Vec<_>>(),
+            [(0..1, 2), (2..3, 4)]
+        );
 
         for buffer_text in [None, Some("a\nB\nc\nd\n")] {
             assert_eq!(map_blame(head, buffer_text, &[(1, 0..5)]), None);
