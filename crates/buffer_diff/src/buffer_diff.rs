@@ -1,4 +1,4 @@
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use imara_diff::{Algorithm, Diff, InternedInput, sources::lines};
 use language::{
     Capability, DiffOptions, Language, LanguageName, LanguageRegistry,
@@ -6,6 +6,7 @@ use language::{
 };
 use rope::Rope;
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     iter,
     ops::{Range, RangeInclusive},
@@ -18,6 +19,17 @@ use text::{
 use util::{ResultExt, debug_panic};
 
 pub const MAX_WORD_DIFF_LINE_COUNT: usize = 5;
+
+#[derive(Clone, Copy)]
+pub struct DiffIgnoreWhitespace(pub bool);
+
+impl Global for DiffIgnoreWhitespace {}
+
+impl DiffIgnoreWhitespace {
+    pub fn enabled(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|setting| setting.0)
+    }
+}
 
 pub struct BufferDiff {
     pub buffer_id: BufferId,
@@ -92,6 +104,7 @@ pub struct BufferDiffSnapshot {
     base_text_exists: bool,
     buffer_snapshot: text::BufferSnapshot,
     secondary_diff: Option<Arc<BufferDiffSnapshot>>,
+    ignore_whitespace: bool,
 }
 
 impl std::fmt::Debug for BufferDiffSnapshot {
@@ -110,6 +123,7 @@ pub struct BufferDiffUpdate {
     base_text: language::BufferSnapshot,
     base_text_exists: bool,
     buffer_snapshot: text::BufferSnapshot,
+    ignore_whitespace: bool,
 }
 
 impl BufferDiffUpdate {
@@ -1215,6 +1229,7 @@ fn compute_hunks(
     diff_base: Option<(Arc<str>, Rope)>,
     buffer: &text::BufferSnapshot,
     diff_options: Option<DiffOptions>,
+    ignore_whitespace: bool,
 ) -> SumTree<InternalDiffHunk> {
     let mut tree = SumTree::new(buffer);
 
@@ -1239,7 +1254,18 @@ fn compute_hunks(
             return tree;
         }
 
-        let input = InternedInput::new(lines(diff_base.as_ref()), lines(buffer_text.as_str()));
+        let (diff_base_input, buffer_input) = if ignore_whitespace {
+            (
+                Cow::Owned(strip_whitespace(&diff_base)),
+                Cow::Owned(strip_whitespace(&buffer_text)),
+            )
+        } else {
+            (
+                Cow::Borrowed(diff_base.as_ref()),
+                Cow::Borrowed(buffer_text.as_str()),
+            )
+        };
+        let input = InternedInput::new(lines(&diff_base_input), lines(&buffer_input));
         let mut diff = Diff::compute(Algorithm::Histogram, &input);
         // Canonicalize the placement of ambiguous hunks (git's slider/indent
         // heuristic). Without this, diffs of the same buffer against different
@@ -1270,6 +1296,17 @@ fn compute_hunks(
 
     tree
 }
+
+fn strip_whitespace(text: &str) -> String {
+    lines(text)
+        .flat_map(|line| {
+            line.chars()
+                .filter(|character| !character.is_whitespace())
+                .chain(iter::once('\n'))
+        })
+        .collect()
+}
+
 struct HunkSink<'a> {
     diff_base_rope: &'a Rope,
     buffer: &'a text::BufferSnapshot,
@@ -1672,6 +1709,7 @@ impl BufferDiff {
             base_text_exists: true,
             buffer_snapshot: buffer.clone(),
             secondary_diff: None,
+            ignore_whitespace: false,
         };
 
         BufferDiff {
@@ -1988,11 +2026,13 @@ impl BufferDiff {
             language.map(|l| l.default_scope()),
             cx,
         );
+        let ignore_whitespace = DiffIgnoreWhitespace::enabled(cx);
         let buffer_snapshot = buffer.clone();
         let base_text_snapshot = base_text_snapshot.clone();
         let base_text_exists = base_text.is_some();
         let unchanged_hunks = self.diff_snapshot.as_ref().and_then(|diff_snapshot| {
             if diff_snapshot.base_text_exists == base_text_exists
+                && diff_snapshot.ignore_whitespace == ignore_whitespace
                 && diff_snapshot.base_text.version() == base_text_snapshot.version()
                 && diff_snapshot.buffer_snapshot.version() == buffer_snapshot.version()
             {
@@ -2010,9 +2050,10 @@ impl BufferDiff {
                     Some((base_text, base_text_snapshot.as_rope().clone())),
                     &buffer,
                     diff_options,
+                    ignore_whitespace,
                 )
             } else {
-                compute_hunks(None, &buffer, diff_options)
+                compute_hunks(None, &buffer, diff_options, ignore_whitespace)
             };
 
             BufferDiffUpdate {
@@ -2020,6 +2061,7 @@ impl BufferDiff {
                 base_text: base_text_snapshot,
                 base_text_exists,
                 buffer_snapshot,
+                ignore_whitespace,
             }
         })
     }
@@ -2038,6 +2080,7 @@ impl BufferDiff {
             base_text: new_base_text,
             base_text_exists: new_base_text_exists,
             buffer_snapshot: new_buffer_snapshot,
+            ignore_whitespace,
         } = update;
         let buffer = &new_buffer_snapshot;
         let old_snapshot = self
@@ -2050,6 +2093,7 @@ impl BufferDiff {
                 base_text_exists: false,
                 buffer_snapshot: new_buffer_snapshot.clone(),
                 secondary_diff: None,
+                ignore_whitespace,
             });
         let mut new_snapshot = BufferDiffSnapshot {
             hunks: new_hunks.clone(),
@@ -2058,6 +2102,7 @@ impl BufferDiff {
             buffer_snapshot: new_buffer_snapshot.clone(),
             pending_hunks: old_snapshot.pending_hunks.clone(),
             secondary_diff: None,
+            ignore_whitespace,
         };
 
         let old_base_text_exists = old_snapshot.base_text_exists;
@@ -2180,6 +2225,33 @@ impl BufferDiff {
         self.set_snapshot_with_secondary(new_state, None, false, cx)
     }
 
+    pub fn recalculate(&self, cx: &mut Context<Self>) -> Task<()> {
+        let secondary_task = self
+            .secondary_diff
+            .clone()
+            .map(|secondary_diff| secondary_diff.update(cx, |diff, cx| diff.recalculate(cx)));
+        let update = self.diff_snapshot.as_ref().map(|diff_snapshot| {
+            self.update_diff(
+                diff_snapshot.buffer_snapshot.clone(),
+                &diff_snapshot.base_text,
+                diff_snapshot.base_text_string().map(Arc::from),
+                cx,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(secondary_task) = secondary_task {
+                secondary_task.await;
+            }
+            if let Some(update) = update {
+                let update = update.await;
+                this.update(cx, |this, cx| {
+                    this.set_snapshot(update, cx);
+                })
+                .log_err();
+            }
+        })
+    }
+
     pub fn base_text(&self, cx: &App) -> language::BufferSnapshot {
         self.base_text_buffer.read(cx).snapshot()
     }
@@ -2206,6 +2278,7 @@ impl BufferDiff {
                 base_text_exists: false,
                 buffer_snapshot: self.buffer_snapshot.clone(),
                 secondary_diff: None,
+                ignore_whitespace: false,
             }
         });
         snapshot.secondary_diff = self.secondary_diff.as_ref().map(|diff| {
@@ -3896,6 +3969,7 @@ mod tests {
             Some((Arc::from(initial_base), Rope::from(initial_base))),
             buffer.snapshot(),
             None,
+            false,
         );
 
         // Insert "XXX\n" after "aaa\n" in the base text.
@@ -3907,6 +3981,7 @@ mod tests {
             Some((new_base_str_1.clone(), Rope::from(new_base_str_1.as_ref()))),
             buffer.snapshot(),
             None,
+            false,
         );
 
         let DiffChanged {
@@ -3956,6 +4031,7 @@ mod tests {
             Some((Arc::from(simple_base), Rope::from(simple_base))),
             buffer_2.snapshot(),
             None,
+            false,
         );
 
         // The base text is edited so "two" becomes "TWO", now matching the buffer.
@@ -3967,6 +4043,7 @@ mod tests {
             Some((new_base_str_2.clone(), Rope::from(new_base_str_2.as_ref()))),
             buffer_2.snapshot(),
             None,
+            false,
         );
 
         let DiffChanged {
@@ -4024,6 +4101,7 @@ mod tests {
             Some((Arc::from(base_3), Rope::from(base_3))),
             buffer_3.snapshot(),
             None,
+            false,
         );
 
         // Change "ddd" to "DDD" in the base text so that hunk disappears,
@@ -4036,6 +4114,7 @@ mod tests {
             Some((new_base_str_3.clone(), Rope::from(new_base_str_3.as_ref()))),
             buffer_3.snapshot(),
             None,
+            false,
         );
 
         let DiffChanged {
@@ -4092,6 +4171,7 @@ mod tests {
             Some((Arc::from(base_4), Rope::from(base_4))),
             buffer_4.snapshot(),
             None,
+            false,
         );
 
         // Edit the buffer: change "delta" to "DELTA" (new modification hunk).
@@ -4114,6 +4194,7 @@ mod tests {
             Some((new_base_str_4.clone(), Rope::from(new_base_str_4.as_ref()))),
             buffer_4.snapshot(),
             None,
+            false,
         );
 
         let DiffChanged {
