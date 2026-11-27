@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus};
+use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus, DiffIgnoreWhitespace};
 use collections::HashMap;
 
 use fs::Fs;
@@ -438,6 +438,7 @@ impl RenderOnce for DiffStyleControls {
         let is_split_set = diff_view_style == DiffViewStyle::Split;
         let is_split_pending = is_split_set && !editor.is_split();
         let min_columns = EditorSettings::get_global(cx).minimum_split_diff_width as u32;
+        let ignore_whitespace = DiffIgnoreWhitespace::enabled(cx);
 
         let split_icon = if is_split_pending {
             IconName::DiffSplitAuto
@@ -514,6 +515,15 @@ impl RenderOnce for DiffStyleControls {
                                 );
                             }
                         }
+                    }),
+            )
+            .child(
+                IconButton::new("diff-ignore-whitespace", IconName::Space)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(ignore_whitespace)
+                    .tooltip(Tooltip::text("Ignore Whitespace"))
+                    .on_click(move |_, _, cx| {
+                        cx.set_global(DiffIgnoreWhitespace(!ignore_whitespace));
                     }),
             )
     }
@@ -650,6 +660,17 @@ impl SplittableEditor {
                     this.toggle_split(&ToggleSplitDiff, window, cx);
                     cx.notify();
                 }
+            }),
+            cx.observe_global::<DiffIgnoreWhitespace>(|this, cx| {
+                let multibuffer = this.rhs_multibuffer.read(cx);
+                let diffs = multibuffer
+                    .all_buffers_iter()
+                    .filter_map(|buffer| multibuffer.diff_for(buffer.read(cx).remote_id()))
+                    .collect::<Vec<_>>();
+                for diff in diffs {
+                    diff.update(cx, |diff, cx| diff.recalculate(cx)).detach();
+                }
+                cx.notify();
             }),
             // Either editor can outlive this one and the other editor. A scroll anchor set by the
             // other side can't be converted once that side's display map is released.
