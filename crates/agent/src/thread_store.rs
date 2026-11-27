@@ -82,11 +82,11 @@ impl ThreadStore {
     /// Returns the fork's session id.
     pub fn fork_thread(
         &mut self,
-        source_id: acp::SessionId,
+        source_id: acp_v2::SessionId,
         folder_paths: PathList,
         cx: &mut Context<Self>,
-    ) -> Task<Result<acp::SessionId>> {
-        let fork_id = acp::SessionId::new(uuid::Uuid::new_v4().to_string());
+    ) -> Task<Result<acp_v2::SessionId>> {
+        let fork_id = acp_v2::SessionId::new(uuid::Uuid::new_v4().to_string());
         let database_future = ThreadsDatabase::connect(cx);
         cx.spawn(async move |this, cx| {
             let database = database_future.await.map_err(|err| anyhow!(err))?;

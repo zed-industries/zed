@@ -1748,10 +1748,10 @@ impl AgentPanel {
     pub fn fork_thread(
         &mut self,
         agent_id: AgentId,
-        session_id: acp::SessionId,
+        session_id: acp_v2::SessionId,
         work_dirs: PathList,
         cx: &mut Context<Self>,
-    ) -> Task<Result<acp::SessionId>> {
+    ) -> Task<Result<acp_v2::SessionId>> {
         let agent = Agent::from(agent_id);
         let agent_label = agent.label();
         let server = agent.server(self.fs.clone(), self.thread_store.clone());

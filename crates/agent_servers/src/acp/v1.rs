@@ -2621,6 +2621,35 @@ mod tests {
     use settings::Settings as _;
 
     #[test]
+    fn session_directories_normalize_single_file_worktree_paths() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_path_buf();
+        let file_path = dir.join("file.txt");
+        std::fs::write(&file_path, "").unwrap();
+        let other_file_path = dir.join("other.txt");
+        std::fs::write(&other_file_path, "").unwrap();
+
+        // A file path as the first entry becomes its parent directory, and
+        // additional entries that normalize to the cwd are deduplicated.
+        let work_dirs = PathList::new(&[file_path.clone(), other_file_path, dir.clone()]);
+        let directories = session_directories_from_work_dirs(&work_dirs, true).unwrap();
+        assert_eq!(directories.cwd, dir);
+        assert_eq!(directories.additional_directories, Vec::<PathBuf>::new());
+
+        // Without additional-directory support, only the cwd is normalized.
+        let work_dirs = PathList::new(&[file_path]);
+        let directories = session_directories_from_work_dirs(&work_dirs, false).unwrap();
+        assert_eq!(directories.cwd, dir);
+        assert_eq!(directories.additional_directories, Vec::<PathBuf>::new());
+
+        // Nonexistent paths (e.g. remote project paths) pass through untouched.
+        let missing = PathBuf::from("/nonexistent/remote/path");
+        let work_dirs = PathList::new(std::slice::from_ref(&missing));
+        let directories = session_directories_from_work_dirs(&work_dirs, true).unwrap();
+        assert_eq!(directories.cwd, missing);
+    }
+
+    #[test]
     fn test_auth_error_mapping_retains_sdk_record_and_description() {
         let original = agent_client_protocol::Error::new(-32000, "Sign in again")
             .data(serde_json::json!({"detail": {"retain": [null, 7]}}));
