@@ -4146,83 +4146,19 @@ impl Sidebar {
     }
 
     fn fork_thread(
-        &mut self,
-        source_session_id: &acp::SessionId,
-        source_thread_id: ThreadId,
+        &self,
+        thread_id: ThreadId,
         thread_workspace: Option<Entity<Workspace>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(source) = ThreadMetadataStore::global(cx)
-            .read(cx)
-            .entry(source_thread_id)
-            .cloned()
-        else {
-            self.show_fork_thread_error("source thread metadata not found", cx);
-            return;
-        };
-        let Some(panel) = thread_workspace
-            .or_else(|| self.active_workspace(cx))
+        let workspace = thread_workspace.or_else(|| self.active_workspace(cx));
+        if let Some(panel) = workspace
+            .as_ref()
             .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
-        else {
-            self.show_fork_thread_error("no agent panel available", cx);
-            return;
-        };
-
-        let fork_task = panel.update(cx, |panel, cx| {
-            panel.fork_thread(
-                source.agent_id.clone(),
-                source_session_id.clone(),
-                source.folder_paths().clone(),
-                cx,
-            )
-        });
-
-        cx.spawn(async move |this, cx| match fork_task.await {
-            Ok(fork_session_id) => {
-                cx.update(|cx| {
-                    ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                        let title_override = agent::forked_thread_title(&source.display_title());
-                        // Give the fork the source's display time so the two
-                        // threads sort next to each other in the sidebar;
-                        // sending a message in the fork bumps it as usual.
-                        let display_time = source.interacted_at.unwrap_or(source.updated_at);
-                        store.save(
-                            ThreadMetadata {
-                                thread_id: ThreadId::new(),
-                                session_id: Some(fork_session_id),
-                                title_override: Some(title_override),
-                                interacted_at: Some(display_time),
-                                ..source
-                            },
-                            cx,
-                        );
-                    });
-                });
-            }
-            Err(error) => {
-                this.update(cx, |this, cx| {
-                    this.show_fork_thread_error(&format!("{error:#}"), cx);
-                })
-                .ok();
-            }
-        })
-        .detach();
-    }
-
-    fn show_fork_thread_error(&self, message: &str, cx: &mut App) {
-        log::error!("Failed to fork thread: {message}");
-        if let Some(workspace) = self.active_workspace(cx) {
-            workspace.update(cx, |workspace, cx| {
-                struct ForkThreadErrorToast;
-                workspace.show_toast(
-                    Toast::new(
-                        NotificationId::unique::<ForkThreadErrorToast>(),
-                        format!("Failed to fork thread: {message}"),
-                    )
-                    .autohide(),
-                    cx,
-                );
-            });
+        {
+            panel.update(cx, |panel, cx| panel.fork_thread_by_id(thread_id, cx));
+        } else {
+            AgentPanel::show_fork_thread_error(workspace, "no agent panel available", cx);
         }
     }
 
@@ -6115,20 +6051,12 @@ impl Sidebar {
         let Some(ListEntry::Thread(thread)) = self.contents.entries.get(ix) else {
             return;
         };
-        // Mirror the context menu's gating: forking needs a non-draft,
-        // non-remote thread.
-        if thread.metadata.remote_connection.is_some() {
-            return;
-        }
-        let Some(session_id) = thread.metadata.session_id.clone() else {
-            return;
-        };
         let thread_id = thread.metadata.thread_id;
         let thread_workspace = match &thread.workspace {
             ThreadEntryWorkspace::Open(workspace) => Some(workspace.clone()),
             ThreadEntryWorkspace::Closed { .. } => None,
         };
-        self.fork_thread(&session_id, thread_id, thread_workspace, cx);
+        self.fork_thread(thread_id, thread_workspace, cx);
     }
 
     fn record_thread_access(&mut self, id: &ThreadId) {
@@ -6929,14 +6857,12 @@ impl Sidebar {
 
                         if can_fork {
                             menu = menu.entry("Fork Thread", None, {
-                                let session_id = session_id.clone();
                                 let sidebar = sidebar.clone();
                                 let thread_workspace = thread_workspace.clone();
                                 move |_window, cx| {
                                     sidebar
                                         .update(cx, |sidebar, cx| {
                                             sidebar.fork_thread(
-                                                &session_id,
                                                 thread_id,
                                                 thread_workspace.clone(),
                                                 cx,

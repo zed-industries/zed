@@ -43,16 +43,19 @@ use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
     normalize_terminal_custom_title, terminal_title_without_prefix,
 };
-use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore, ThreadMetadataStoreEvent};
+use crate::thread_metadata_store::{
+    ThreadId, ThreadMetadata, ThreadMetadataStore, ThreadMetadataStoreEvent,
+};
 use crate::{
     Agent, AgentInitialContent, AgentThreadSource, ExternalSourcePrompt, NewExternalAgentThread,
     NewNativeAgentThreadFromSummary,
 };
 use crate::{
-    AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
-    NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
-    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
+    AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, ForkSelectedThread,
+    LoadThreadFromClipboard, NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown,
+    OpenAgentDiff, RenameSelectedThread, ResetFastModeWarnings, ResetTrialEndUpsell,
+    ResetTrialUpsell, ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu,
+    ToggleOptionsMenu,
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
@@ -1740,6 +1743,71 @@ impl AgentPanel {
 
     pub fn connection_store(&self) -> &Entity<AgentConnectionStore> {
         &self.connection_store
+    }
+
+    pub fn fork_thread_by_id(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let store = ThreadMetadataStore::global(cx);
+        let Some(source) = store.read(cx).entry(thread_id).cloned() else {
+            Self::show_fork_thread_error(
+                self.workspace.upgrade(),
+                "source thread metadata not found",
+                cx,
+            );
+            return;
+        };
+        let Some(session_id) = source.session_id.clone() else {
+            return;
+        };
+        if source.remote_connection.is_some() {
+            return;
+        }
+        let fork_task = self.fork_thread(
+            source.agent_id.clone(),
+            session_id,
+            source.folder_paths().clone(),
+            cx,
+        );
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |_this, cx| match fork_task.await {
+            Ok(fork_session_id) => store.update(cx, |store, cx| {
+                // Keep the fork beside the source until the next interaction.
+                store.save(
+                    ThreadMetadata {
+                        thread_id: ThreadId::new(),
+                        session_id: Some(fork_session_id),
+                        title_override: Some(agent::forked_thread_title(&source.display_title())),
+                        interacted_at: Some(source.interacted_at.unwrap_or(source.updated_at)),
+                        ..source
+                    },
+                    cx,
+                );
+            }),
+            Err(error) => cx.update(|cx| {
+                Self::show_fork_thread_error(workspace.upgrade(), &format!("{error:#}"), cx)
+            }),
+        })
+        .detach();
+    }
+
+    pub fn show_fork_thread_error(
+        workspace: Option<Entity<Workspace>>,
+        message: &str,
+        cx: &mut App,
+    ) {
+        log::error!("Failed to fork thread: {message}");
+        if let Some(workspace) = workspace {
+            workspace.update(cx, |workspace, cx| {
+                struct ForkThreadErrorToast;
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        workspace::notifications::NotificationId::unique::<ForkThreadErrorToast>(),
+                        format!("Failed to fork thread: {message}"),
+                    )
+                    .autohide(),
+                    cx,
+                );
+            });
+        }
     }
 
     /// Creates a new session for the given agent that shares the source
@@ -6780,6 +6848,15 @@ impl Render for AgentPanel {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_configuration(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ForkSelectedThread, _window, cx| {
+                if let Some(thread_id) = this.active_thread_id(cx)
+                    && !this.active_view_is_new_draft(cx)
+                {
+                    this.fork_thread_by_id(thread_id, cx);
+                } else {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(Self::open_active_thread_as_markdown))
             .on_action(cx.listener(Self::manage_skills))
@@ -15181,6 +15258,79 @@ mod tests {
                     .is_thread_only(),
             )
         })
+    }
+
+    #[gpui::test]
+    async fn test_fork_thread_from_composer(cx: &mut TestAppContext) {
+        let (panel, _provider, mut cx) = open_draft(cx).await;
+        let workspace = panel.read_with(&cx, |panel, _| {
+            panel.workspace.upgrade().expect("workspace")
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        let store = cx.update(|_, cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-macos.json",
+                cx,
+            )
+            .expect("macOS keymap should load");
+            cx.bind_keys(bindings);
+            ThreadMetadataStore::global(cx)
+        });
+        let composer = panel.read_with(&cx, |panel, cx| {
+            panel
+                .active_thread_view(cx)
+                .expect("native draft")
+                .read(cx)
+                .message_editor
+                .clone()
+        });
+        cx.focus(&composer);
+        cx.simulate_keystrokes("cmd-d");
+        assert!(store.read_with(&cx, |store, _| {
+            store.entries().all(ThreadMetadata::is_draft)
+        }));
+
+        send_message(&panel, &mut cx);
+        let source = active_thread_id(&panel, &cx);
+        store.update(&mut cx, |store, cx| {
+            assert!(!store.entry(source).expect("source metadata").is_draft());
+            store.set_title_override(source, "Original".into(), cx);
+        });
+        cx.focus(&composer);
+        cx.simulate_keystrokes("cmd-d");
+
+        assert_eq!(active_thread_id(&panel, &cx), source);
+        store.read_with(&cx, |store, _| {
+            let source = store.entry(source).expect("original thread");
+            let mut forks = store
+                .entries()
+                .filter(|entry| !entry.is_draft() && entry.thread_id != source.thread_id);
+            let fork = forks.next().expect("forked thread");
+            assert!(forks.next().is_none());
+            assert_ne!(fork.session_id, source.session_id);
+            assert_eq!(fork.display_title().as_ref(), "Original (fork)");
+            assert_eq!(
+                fork.interacted_at,
+                Some(source.interacted_at.unwrap_or(source.updated_at))
+            );
+        });
+        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let project = workspace.project().clone();
+            let buffer = project.update(cx, |project, cx| {
+                project.create_local_buffer("word word", None, false, cx)
+            });
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            editor
+        });
+        cx.focus(&editor);
+        cx.simulate_keystrokes("cmd-d cmd-d");
+        assert_eq!(
+            editor.read_with(&cx, |editor, _| editor.selections.count()),
+            2
+        );
     }
 
     #[gpui::test]

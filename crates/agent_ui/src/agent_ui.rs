@@ -305,7 +305,7 @@ actions!(
         RemoveSelectedThread,
         /// Renames the currently selected thread.
         RenameSelectedThread,
-        /// Forks the currently selected thread.
+        /// Forks the selected sidebar thread or the active conversation.
         ForkSelectedThread,
         /// Starts a chat conversation with follow-up enabled.
         ChatWithFollow,

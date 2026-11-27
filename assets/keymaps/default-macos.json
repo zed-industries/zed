@@ -640,6 +640,13 @@
     },
   },
   {
+    "context": "AcpThread || (AcpThread > MessageEditor > Editor)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-d": "agent::ForkSelectedThread",
+    },
+  },
+  {
     "context": "Editor && extension == md",
     "use_key_equivalents": true,
     "bindings": {
