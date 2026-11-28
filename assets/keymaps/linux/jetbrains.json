@@ -220,6 +220,12 @@
     },
   },
   {
+    "context": "(GitPanel || DebugPanel) > Editor",
+    "bindings": {
+      "shift-escape": "workspace::CloseActiveDock",
+    },
+  },
+  {
     "context": "Editor && mode == auto_height",
     "bindings": {
       "escape": "editor::Cancel",
