@@ -9426,7 +9426,7 @@ mod tests {
             move |window, cx| BoundsObserver {
                 _subscription: cx.observe_window_bounds(window, move |_, _, cx| {
                     let handle = cx
-                        .open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
+                        .open_window_sync(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
                         .unwrap();
                     opened_window.set(Some(AnyWindowHandle::from(handle)));
                 }),
