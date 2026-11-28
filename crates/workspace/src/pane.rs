@@ -2715,12 +2715,6 @@ impl Pane {
         cx.notify();
     }
 
-    pub fn select_tab_for_compare(&mut self, item_id: EntityId, cx: &mut Context<Self>) {
-        self.selected_tab_ids.clear();
-        self.selected_tab_ids.push(item_id);
-        cx.notify();
-    }
-
     pub fn clear_tab_selection(&mut self, cx: &mut Context<Self>) {
         if !self.selected_tab_ids.is_empty() {
             self.selected_tab_ids.clear();
@@ -3037,9 +3031,6 @@ impl Pane {
                     if event.modifiers().secondary(cx) {
                         if pane.item_abs_path(item_handle.as_ref(), cx).is_some() {
                             pane.toggle_tab_selection(item_id, cx);
-                            if pane.selected_tab_ids.len() == 2 {
-                                pane.compare_selected_tabs(&CompareSelectedTabs, window, cx);
-                            }
                         }
                         return;
                     }
@@ -3258,6 +3249,41 @@ impl Pane {
                         close_pinned: false,
                     };
                     if let Some(pane) = pane.upgrade() {
+                        let has_file_path = single_entry_to_resolve
+                            .and_then(|entry| pane.read(cx).entry_abs_path(entry, cx))
+                            .is_some();
+                        let selected_ids = pane.read(cx).selected_tab_ids.clone();
+                        if selected_ids.len() == 2
+                            && (selected_ids.contains(&item_id) || has_file_path)
+                        {
+                            menu = menu
+                                .entry(
+                                    "Compare with Selected",
+                                    Some(CompareSelectedTabs.boxed_clone()),
+                                    window.handler_for(&pane, |pane, window, cx| {
+                                        pane.compare_selected_tabs(
+                                            &CompareSelectedTabs,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .separator();
+                        } else if selected_ids.len() == 1
+                            && has_file_path
+                            && selected_ids[0] != item_id
+                        {
+                            let first_id = selected_ids[0];
+                            menu = menu
+                                .entry(
+                                    "Compare with Selected",
+                                    None,
+                                    window.handler_for(&pane, move |pane, window, cx| {
+                                        pane.compare_tab_items(first_id, item_id, window, cx);
+                                    }),
+                                )
+                                .separator();
+                        }
                         menu = menu
                             .entry(
                                 "Close",
@@ -3446,53 +3472,6 @@ impl Pane {
                             menu = menu
                                 .separator()
                                 .when_some(entry_abs_path, |menu, abs_path| {
-                                    let selected_ids = pane.read(cx).selected_tab_ids.clone();
-                                    let menu = if selected_ids.len() == 2
-                                        && selected_ids.contains(&item_id)
-                                    {
-                                        menu.entry(
-                                            "Compare Selected Tabs",
-                                            Some(CompareSelectedTabs.boxed_clone()),
-                                            window.handler_for(&pane, |pane, window, cx| {
-                                                pane.compare_selected_tabs(
-                                                    &CompareSelectedTabs,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .separator()
-                                    } else if selected_ids.len() == 1
-                                        && selected_ids[0] != item_id
-                                    {
-                                        let first_id = selected_ids[0];
-                                        menu.entry(
-                                            "Compare with Selected",
-                                            None,
-                                            window.handler_for(&pane, move |pane, window, cx| {
-                                                pane.compare_tab_items(
-                                                    first_id, item_id, window, cx,
-                                                );
-                                            }),
-                                        )
-                                        .entry(
-                                            "Select for Compare",
-                                            None,
-                                            window.handler_for(&pane, move |pane, _, cx| {
-                                                pane.select_tab_for_compare(item_id, cx);
-                                            }),
-                                        )
-                                        .separator()
-                                    } else {
-                                        menu.entry(
-                                            "Select for Compare",
-                                            None,
-                                            window.handler_for(&pane, move |pane, _, cx| {
-                                                pane.select_tab_for_compare(item_id, cx);
-                                            }),
-                                        )
-                                        .separator()
-                                    };
                                     menu.entry(
                                         "Copy Path",
                                         Some(Box::new(zed_actions::workspace::CopyPath)),
@@ -9465,10 +9444,10 @@ mod tests {
             ))
         );
 
-        // Select for Compare -> Compare with Selected flow.
+        // 1 selected tab -> compare_tab_items with another tab flow.
         *compared_files.lock() = None;
         pane.update_in(cx, |pane, window, cx| {
-            pane.select_tab_for_compare(item_b2, cx);
+            pane.toggle_tab_selection(item_b2, cx);
             assert_eq!(pane.selected_tab_ids(), &[item_b2]);
             pane.compare_tab_items(item_b2, item_a, window, cx);
             assert!(pane.selected_tab_ids().is_empty());

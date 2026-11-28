@@ -1794,5 +1794,26 @@ mod view_commit_tests {
                 "Expected FileDiffView tab to open alongside the two files"
             );
         });
+
+        // Repeat compare flow to ensure invoking compare a second time also works.
+        pane.update_in(cx, |pane, window, cx| {
+            pane.toggle_tab_selection(item_a.item_id(), cx);
+            pane.toggle_tab_selection(item_b.item_id(), cx);
+            assert_eq!(
+                pane.selected_tab_ids(),
+                &[item_a.item_id(), item_b.item_id()]
+            );
+            pane.compare_selected_tabs(&workspace::CompareSelectedTabs, window, cx);
+            assert!(pane.selected_tab_ids().is_empty());
+        });
+        cx.run_until_parked();
+
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(
+                pane.items().count(),
+                4,
+                "Expected second FileDiffView tab to open on repeat compare"
+            );
+        });
     }
 }
