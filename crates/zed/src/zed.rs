@@ -5876,18 +5876,18 @@ mod tests {
             "keymaps/default-linux.json",
             "keymaps/linux/emacs.json",
             keystroke,
-            &[context],
+            context,
             cx,
         )
     }
 
-    /// The actions `base_keymap`, layered over `default_keymap`, resolves for `keystroke` in the
-    /// `contexts` stack.
+    /// The actions `base_keymap`, layered over `default_keymap`, resolves for `keystroke` in
+    /// `context_stack`, which lists contexts outermost first, separated by ` > `.
     fn base_keymap_bindings_for(
         default_keymap: &str,
         base_keymap: &str,
         keystroke: &str,
-        contexts: &[&str],
+        context_stack: &str,
         cx: &mut TestAppContext,
     ) -> Vec<String> {
         cx.update(|cx| {
@@ -5903,8 +5903,8 @@ mod tests {
             }
             bindings.extend(base_bindings);
 
-            let contexts = contexts
-                .iter()
+            let contexts = context_stack
+                .split(" > ")
                 .map(|context| gpui::KeyContext::parse(context).unwrap())
                 .collect::<Vec<_>>();
             gpui::Keymap::new(bindings)
@@ -5974,33 +5974,35 @@ mod tests {
         );
     }
 
-    /// The jetbrains keymap's global `"shift-escape": null` matches at the deepest context, so it
-    /// must not hide `workspace::CloseActiveDock` when focus is in an editor inside these panels.
+    /// The jetbrains keymap's `"shift-escape": null` has no context, so it matches at the focused
+    /// element and hides any binding that only matches an ancestor, such as the panel around a
+    /// focused child.
     #[gpui::test]
-    fn test_jetbrains_shift_escape_closes_git_and_debug_panels(cx: &mut TestAppContext) {
+    fn test_jetbrains_shift_escape_closes_active_dock(cx: &mut TestAppContext) {
         init_keymap_test(cx);
 
         for (default_keymap, jetbrains_keymap) in [
             ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json"),
             ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json"),
         ] {
-            for contexts in [
-                ["Workspace", "Dock", "GitPanel"].as_slice(),
-                &["Workspace", "Dock", "GitPanel CommitEditor", "Editor"],
-                &["Workspace", "Dock", "DebugPanel"],
-                &["Workspace", "Dock", "DebugPanel", "Editor"],
+            for context_stack in [
+                "Workspace > Dock > ProjectPanel",
+                "Workspace > Dock > GitPanel",
+                "Workspace > Dock > GitPanel CommitEditor > Editor",
+                "Workspace > Dock > DebugPanel > DebugSessionItem > Pane > DebugConsole > Editor",
+                "Workspace > Dock > DebugPanel > DebugSessionItem > Pane > VariableList",
             ] {
                 let bindings = base_keymap_bindings_for(
                     default_keymap,
                     jetbrains_keymap,
                     "shift-escape",
-                    contexts,
+                    context_stack,
                     cx,
                 );
                 assert_eq!(
-                    bindings.first().map(String::as_str),
-                    Some("workspace::CloseActiveDock"),
-                    "{jetbrains_keymap} in {contexts:?}: {bindings:?}"
+                    bindings,
+                    ["workspace::CloseActiveDock"],
+                    "{jetbrains_keymap} in {context_stack}"
                 );
             }
         }

@@ -210,17 +210,11 @@
     "context": "Dock || Workspace || OutlinePanel || ProjectPanel || CollabPanel",
     "bindings": {
       "escape": "editor::ToggleFocus",
-      "shift-escape": "workspace::CloseActiveDock",
     },
   },
   {
-    "context": "GitPanel || DebugPanel",
-    "bindings": {
-      "shift-escape": "workspace::CloseActiveDock",
-    },
-  },
-  {
-    "context": "(GitPanel || DebugPanel) > Editor",
+    // No context: the `"shift-escape": null` above has none either, so a binding with a context
+    // loses to it whenever a child of that context is focused.
     "bindings": {
       "shift-escape": "workspace::CloseActiveDock",
     },
