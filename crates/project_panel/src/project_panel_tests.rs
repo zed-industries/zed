@@ -11253,6 +11253,71 @@ async fn test_quick_look_uses_the_selected_local_file(cx: &mut TestAppContext) {
     });
 }
 
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn test_quick_look_keybindings(cx: &mut TestAppContext) {
+    init_test_with_editor(cx);
+    cx.update(|cx| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            cx,
+        )
+        .expect("load default macOS keymap");
+        cx.bind_keys(bindings);
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({"folder": {"child.txt": ""}, "file.txt": ""}),
+    )
+    .await;
+    let project = Project::test(fs, [Path::new("/root")], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = window
+        .read_with(cx, |view, _| view.workspace().clone())
+        .expect("workspace");
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.focus_panel::<ProjectPanel>(window, cx);
+        panel
+    });
+    let shortcut = |action: &dyn Action, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            KeyBinding::for_action_in(action, &panel.read(cx).focus_handle(cx), cx)
+                .keyboard_shortcut_text(window, cx)
+        })
+    };
+
+    select_path(&panel, "root/file.txt", cx);
+    assert_eq!(shortcut(&QuickLook, cx).as_deref(), Some("Command-Y"));
+    assert_eq!(shortcut(&Open, cx).as_deref(), Some("Space"));
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "space",
+            QuickLook,
+            Some("ProjectPanel && not_editing && quick_look_available"),
+        )])
+    });
+    assert_eq!(shortcut(&QuickLook, cx).as_deref(), Some("Space"));
+
+    select_path(&panel, "root/folder", cx);
+    assert_eq!(shortcut(&Open, cx).as_deref(), Some("Space"));
+    let collapsed_entries = visible_entries_as_strings(&panel, 0..10, cx);
+    cx.simulate_keystrokes("space");
+    assert!(
+        visible_entries_as_strings(&panel, 0..10, cx)
+            .iter()
+            .any(|entry| entry.trim() == "child.txt")
+    );
+    cx.simulate_keystrokes("space");
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, cx),
+        collapsed_entries
+    );
+}
+
 #[gpui::test]
 async fn test_reveal_in_file_manager_path_falls_back_to_worktree_root(
     cx: &mut gpui::TestAppContext,

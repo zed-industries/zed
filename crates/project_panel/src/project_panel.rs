@@ -1187,14 +1187,10 @@ impl ProjectPanel {
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
-            let can_quick_look = self.quick_look_entry(cx).is_some();
-            let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+            let context_menu = ContextMenu::build(window, cx, |menu, _, cx| {
                 menu.context(self.focus_handle.clone()).map(|menu| {
                     if is_read_only {
-                        menu.when(can_quick_look, |menu| {
-                            menu.action("Quick Look", Box::new(QuickLook))
-                        })
-                        .when(is_markdown, |menu| {
+                        menu.when(is_markdown, |menu| {
                             menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
                         })
                         .when(is_svg, |menu| {
@@ -1216,12 +1212,12 @@ impl ProjectPanel {
                             .when(is_local, |menu| {
                                 menu.action("Open in Default App", Box::new(OpenWithSystem))
                             })
+                            .when(self.quick_look_entry(cx).is_some(), |menu| {
+                                menu.action("Quick Look", Box::new(QuickLook))
+                            })
                             .action("Open in Terminal", Box::new(OpenInTerminal))
                             .when(is_markdown, |menu| {
                                 menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
-                            })
-                            .when(can_quick_look, |menu| {
-                                menu.action("Quick Look", Box::new(QuickLook))
                             })
                             .when(is_svg, |menu| {
                                 menu.action("Open SVG Preview", Box::new(OpenSvgPreview))
@@ -7270,6 +7266,8 @@ impl ProjectPanel {
         };
 
         dispatch_context.add(identifier);
+        // The command palette only displays the highest-priority binding for a key.
+        // Scope the Space override so Open still shows its shortcut on folders.
         if self.quick_look_entry(cx).is_some() {
             dispatch_context.add("quick_look_available");
         }
