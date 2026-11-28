@@ -884,6 +884,7 @@
       "cmd-k down": "pane::SplitDown",
       "cmd-k left": "pane::SplitLeft",
       "cmd-k right": "pane::SplitRight",
+      "alt-d": "pane::CompareSelectedTabs",
     },
   },
   // Bindings that should be unified with bindings for more general actions

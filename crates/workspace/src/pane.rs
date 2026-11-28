@@ -317,8 +317,18 @@ actions!(
         TogglePinTab,
         /// Unpins all tabs in the pane.
         UnpinAllTabs,
+        /// Compares the two selected tabs side-by-side.
+        CompareSelectedTabs,
     ]
 );
+
+/// Action dispatched by [`Pane`] to compare two file-backed tabs side-by-side.
+#[derive(Clone, PartialEq, Action)]
+#[action(no_json, no_register)]
+pub struct CompareTabFiles {
+    pub left: PathBuf,
+    pub right: PathBuf,
+}
 
 const MAX_NAVIGATION_HISTORY_LEN: usize = 1024;
 
@@ -409,6 +419,7 @@ pub struct Pane {
     was_focused: bool,
     active_item_index: usize,
     preview_item_id: Option<EntityId>,
+    selected_tab_ids: Vec<EntityId>,
     last_focus_handle_by_item: HashMap<EntityId, WeakFocusHandle>,
     nav_history: NavHistory,
     toolbar: Entity<Toolbar>,
@@ -577,6 +588,7 @@ impl Pane {
             zoomed: false,
             active_item_index: 0,
             preview_item_id: None,
+            selected_tab_ids: Vec::new(),
             max_tabs,
             use_max_tabs,
             last_focus_handle_by_item: Default::default(),
@@ -2131,8 +2143,10 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         let activate_on_close = &ItemSettings::get_global(cx).activate_on_close;
+        let removed_item_id = self.items[item_index].item_id();
         self.activation_history
-            .retain(|entry| entry.entity_id != self.items[item_index].item_id());
+            .retain(|entry| entry.entity_id != removed_item_id);
+        self.selected_tab_ids.retain(|id| *id != removed_item_id);
 
         if self.is_tab_pinned(item_index) {
             self.pinned_tab_count -= 1;
@@ -2678,6 +2692,82 @@ impl Pane {
         })
     }
 
+    fn item_abs_path(&self, item: &dyn ItemHandle, cx: &App) -> Option<PathBuf> {
+        (item.buffer_kind(cx) == ItemBufferKind::Singleton)
+            .then(|| item.project_entry_ids(cx).first().copied())
+            .flatten()
+            .and_then(|entry| self.entry_abs_path(entry, cx))
+    }
+
+    pub fn selected_tab_ids(&self) -> &[EntityId] {
+        &self.selected_tab_ids
+    }
+
+    pub fn toggle_tab_selection(&mut self, item_id: EntityId, cx: &mut Context<Self>) {
+        if let Some(pos) = self.selected_tab_ids.iter().position(|id| *id == item_id) {
+            self.selected_tab_ids.remove(pos);
+        } else {
+            if self.selected_tab_ids.len() >= 2 {
+                self.selected_tab_ids.remove(0);
+            }
+            self.selected_tab_ids.push(item_id);
+        }
+        cx.notify();
+    }
+
+    pub fn select_tab_for_compare(&mut self, item_id: EntityId, cx: &mut Context<Self>) {
+        self.selected_tab_ids.clear();
+        self.selected_tab_ids.push(item_id);
+        cx.notify();
+    }
+
+    pub fn clear_tab_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_tab_ids.is_empty() {
+            self.selected_tab_ids.clear();
+            cx.notify();
+        }
+    }
+
+    fn compare_tab_items(
+        &mut self,
+        left_id: EntityId,
+        right_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let left_path = self
+            .items
+            .iter()
+            .find(|item| item.item_id() == left_id)
+            .and_then(|item| self.item_abs_path(item.as_ref(), cx));
+        let right_path = self
+            .items
+            .iter()
+            .find(|item| item.item_id() == right_id)
+            .and_then(|item| self.item_abs_path(item.as_ref(), cx));
+        if let (Some(left), Some(right)) = (left_path, right_path) {
+            self.clear_tab_selection(cx);
+            self.focus_handle
+                .dispatch_action(&CompareTabFiles { left, right }, window, cx);
+        }
+    }
+
+    pub fn compare_selected_tabs(
+        &mut self,
+        _: &CompareSelectedTabs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_tab_ids.len() == 2 {
+            self.compare_tab_items(
+                self.selected_tab_ids[0],
+                self.selected_tab_ids[1],
+                window,
+                cx,
+            );
+        }
+    }
+
     pub fn icon_color(selected: bool) -> Color {
         if selected {
             Color::Default
@@ -2862,6 +2952,7 @@ impl Pane {
             .preview_item_id
             .map(|id| id == item.item_id())
             .unwrap_or(false);
+        let is_tab_selected = self.selected_tab_ids.contains(&item.item_id());
 
         let label = item.tab_content(
             TabContentParams {
@@ -2935,6 +3026,13 @@ impl Pane {
             .on_click(cx.listener({
                 let item_handle = item.boxed_clone();
                 move |pane: &mut Self, event: &ClickEvent, window, cx| {
+                    if event.modifiers().secondary(cx) {
+                        if pane.item_abs_path(item_handle.as_ref(), cx).is_some() {
+                            pane.toggle_tab_selection(item_id, cx);
+                        }
+                        return;
+                    }
+                    pane.clear_tab_selection(cx);
                     if event.click_count() > 1 {
                         pane.unpreview_item_if_preview(item_id);
                         let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
@@ -3068,6 +3166,12 @@ impl Pane {
                 h_flex()
                     .id(("pane-tab-content", ix))
                     .gap_1()
+                    .when(is_tab_selected, |this| {
+                        this.bg(cx.theme().colors().element_selected)
+                            .border_b_2()
+                            .border_color(cx.theme().colors().border_focused)
+                            .rounded_xs()
+                    })
                     .children(if let Some(icon) = icon {
                         Some(icon)
                     } else if can_toggle_read_only && !capability.editable() {
@@ -3337,6 +3441,53 @@ impl Pane {
                             menu = menu
                                 .separator()
                                 .when_some(entry_abs_path, |menu, abs_path| {
+                                    let selected_ids = pane.read(cx).selected_tab_ids.clone();
+                                    let menu = if selected_ids.len() == 2
+                                        && selected_ids.contains(&item_id)
+                                    {
+                                        menu.entry(
+                                            "Compare Selected Tabs",
+                                            Some(CompareSelectedTabs.boxed_clone()),
+                                            window.handler_for(&pane, |pane, window, cx| {
+                                                pane.compare_selected_tabs(
+                                                    &CompareSelectedTabs,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .separator()
+                                    } else if selected_ids.len() == 1
+                                        && selected_ids[0] != item_id
+                                    {
+                                        let first_id = selected_ids[0];
+                                        menu.entry(
+                                            "Compare with Selected",
+                                            None,
+                                            window.handler_for(&pane, move |pane, window, cx| {
+                                                pane.compare_tab_items(
+                                                    first_id, item_id, window, cx,
+                                                );
+                                            }),
+                                        )
+                                        .entry(
+                                            "Select for Compare",
+                                            None,
+                                            window.handler_for(&pane, move |pane, _, cx| {
+                                                pane.select_tab_for_compare(item_id, cx);
+                                            }),
+                                        )
+                                        .separator()
+                                    } else {
+                                        menu.entry(
+                                            "Select for Compare",
+                                            None,
+                                            window.handler_for(&pane, move |pane, _, cx| {
+                                                pane.select_tab_for_compare(item_id, cx);
+                                            }),
+                                        )
+                                        .separator()
+                                    };
                                     menu.entry(
                                         "Copy Path",
                                         Some(Box::new(zed_actions::workspace::CopyPath)),
@@ -4504,6 +4655,7 @@ impl Render for Pane {
             .on_action(cx.listener(Self::swap_item_right))
             .on_action(cx.listener(Self::toggle_pin_tab))
             .on_action(cx.listener(Self::unpin_all_tabs))
+            .on_action(cx.listener(Self::compare_selected_tabs))
             .when(PreviewTabsSettings::get_global(cx).enabled, |this| {
                 this.on_action(
                     cx.listener(|pane: &mut Pane, _: &TogglePreviewTab, window, cx| {
@@ -9176,6 +9328,154 @@ mod tests {
             pane.swap_item_right(&Default::default(), window, cx);
         });
         assert_item_labels(&pane, ["A", "C*", "B"], cx);
+    }
+
+    #[gpui::test]
+    async fn test_tab_compare_selection_and_actions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/root"),
+            serde_json::json!({
+                "a.txt": "alpha\n",
+                "b.txt": "beta\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [util::path!("/root").as_ref()], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            crate::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let compared_files = Arc::new(Mutex::new(None::<(PathBuf, PathBuf)>));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let compared_files = compared_files.clone();
+            workspace.register_action(move |_, action: &CompareTabFiles, _, _| {
+                *compared_files.lock() = Some((action.left.clone(), action.right.clone()));
+            });
+            window.refresh();
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        });
+        let entry_a = project
+            .read_with(cx, |project, cx| {
+                project
+                    .entry_for_path(
+                        &ProjectPath {
+                            worktree_id,
+                            path: util::rel_path::rel_path("a.txt").into(),
+                        },
+                        cx,
+                    )
+                    .map(|entry| entry.id)
+            })
+            .unwrap();
+        let entry_b = project
+            .read_with(cx, |project, cx| {
+                project
+                    .entry_for_path(
+                        &ProjectPath {
+                            worktree_id,
+                            path: util::rel_path::rel_path("b.txt").into(),
+                        },
+                        cx,
+                    )
+                    .map(|entry| entry.id)
+            })
+            .unwrap();
+
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let (item_a, item_b) = pane.update_in(cx, |pane, window, cx| {
+            pane.focus_handle(cx).focus(window, cx);
+            let item_a = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(
+                    entry_a.to_proto(),
+                    "a.txt",
+                    cx,
+                )])
+            });
+            let item_b = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(
+                    entry_b.to_proto(),
+                    "b.txt",
+                    cx,
+                )])
+            });
+            pane.add_item(Box::new(item_a.clone()), true, true, None, window, cx);
+            pane.add_item(Box::new(item_b.clone()), true, true, None, window, cx);
+            assert!(pane.item_abs_path(&item_a, cx).is_some());
+            assert!(pane.item_abs_path(&item_b, cx).is_some());
+            (item_a.entity_id(), item_b.entity_id())
+        });
+        cx.run_until_parked();
+
+        // Toggle selection for two tabs, then clear selection.
+        pane.update(cx, |pane, cx| {
+            pane.toggle_tab_selection(item_a, cx);
+            pane.toggle_tab_selection(item_b, cx);
+            assert_eq!(pane.selected_tab_ids(), &[item_a, item_b]);
+
+            pane.clear_tab_selection(cx);
+            assert!(pane.selected_tab_ids().is_empty());
+        });
+
+        // Removing a selected tab drops it from selected_tab_ids.
+        pane.update_in(cx, |pane, window, cx| {
+            pane.toggle_tab_selection(item_a, cx);
+            pane.toggle_tab_selection(item_b, cx);
+            pane.remove_item(item_b, false, false, window, cx);
+            assert_eq!(pane.selected_tab_ids(), &[item_a]);
+        });
+
+        // Re-add item_b, select both, and dispatch CompareSelectedTabs.
+        let item_b2 = pane.update_in(cx, |pane, window, cx| {
+            let item_b2 = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(
+                    entry_b.to_proto(),
+                    "b.txt",
+                    cx,
+                )])
+            });
+            pane.add_item(Box::new(item_b2.clone()), true, true, None, window, cx);
+            pane.toggle_tab_selection(item_b2.entity_id(), cx);
+            assert_eq!(pane.selected_tab_ids(), &[item_a, item_b2.entity_id()]);
+            item_b2.entity_id()
+        });
+        cx.run_until_parked();
+        pane.update_in(cx, |pane, window, cx| {
+            pane.compare_selected_tabs(&CompareSelectedTabs, window, cx);
+            assert!(pane.selected_tab_ids().is_empty());
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *compared_files.lock(),
+            Some((
+                PathBuf::from(util::path!("/root/a.txt")),
+                PathBuf::from(util::path!("/root/b.txt")),
+            ))
+        );
+
+        // Select for Compare -> Compare with Selected flow.
+        *compared_files.lock() = None;
+        pane.update_in(cx, |pane, window, cx| {
+            pane.select_tab_for_compare(item_b2, cx);
+            assert_eq!(pane.selected_tab_ids(), &[item_b2]);
+            pane.compare_tab_items(item_b2, item_a, window, cx);
+            assert!(pane.selected_tab_ids().is_empty());
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *compared_files.lock(),
+            Some((
+                PathBuf::from(util::path!("/root/b.txt")),
+                PathBuf::from(util::path!("/root/a.txt")),
+            ))
+        );
     }
 
     #[gpui::test]

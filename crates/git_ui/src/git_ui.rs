@@ -347,6 +347,19 @@ pub fn init(cx: &mut App) {
                 };
             },
         );
+        workspace.register_action(
+            |workspace, action: &workspace::CompareTabFiles, window, cx| {
+                git_ui_core::file_diff_view::FileDiffView::open(
+                    action.left.clone(),
+                    action.right.clone(),
+                    None,
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+                .detach_and_notify_err(workspace.weak_handle(), window, cx);
+            },
+        );
     })
     .detach();
 }

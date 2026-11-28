@@ -627,7 +627,6 @@ impl SplittableEditor {
             editor.disable_runnables();
             editor.disable_code_lens(cx);
             editor.disable_inline_diagnostics();
-            editor.set_minimap_visibility(crate::MinimapVisibility::Disabled, window, cx);
             editor.set_diff_hunk_renderer(Some(Arc::new(DefaultDiffHunkRenderer)), cx);
             editor
         });
@@ -6626,6 +6625,73 @@ mod tests {
         assert!(
             editor.is_some(),
             "SplittableEditor should be able to act as Editor"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_split_rhs_minimap_respects_settings_and_syncs_scroll(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.minimap.get_or_insert_default().show =
+                        Some(crate::editor_settings::ShowMinimap::Always);
+                });
+            });
+        });
+
+        let buffer = cx.new(|cx| {
+            let text = (0..50)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Buffer::local(text, cx)
+        });
+        let diff = cx.new(|cx| BufferDiff::new(&buffer.read(cx).text_snapshot(), cx));
+        editor.update(cx, |editor, cx| {
+            editor.rhs_multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.push_excerpts(
+                    buffer.clone(),
+                    vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                    0,
+                    diff.clone(),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        let (rhs_editor, lhs_editor) = editor.read_with(cx, |editor, _| {
+            let lhs = editor.lhs.as_ref().expect("should have lhs editor");
+            (editor.rhs_editor.clone(), lhs.editor.clone())
+        });
+
+        rhs_editor.read_with(cx, |rhs, _| {
+            assert!(
+                rhs.minimap().is_some(),
+                "rhs_editor should enable minimap when minimap setting is Always"
+            );
+        });
+        lhs_editor.read_with(cx, |lhs, _| {
+            assert!(
+                lhs.minimap().is_none(),
+                "lhs_editor should keep minimap disabled"
+            );
+        });
+
+        rhs_editor.update_in(cx, |e, window, cx| {
+            e.set_scroll_position(gpui::Point::new(0., 10.), window, cx);
+        });
+        let rhs_pos =
+            rhs_editor.update_in(cx, |e, window, cx| e.snapshot(window, cx).scroll_position());
+        let lhs_pos =
+            lhs_editor.update_in(cx, |e, window, cx| e.snapshot(window, cx).scroll_position());
+        assert_eq!(rhs_pos.y, 10.);
+        assert_eq!(
+            lhs_pos.y, rhs_pos.y,
+            "LHS should stay synced with RHS scroll position"
         );
     }
 }
