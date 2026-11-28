@@ -1055,6 +1055,34 @@ mod test {
     }
 
     #[gpui::test]
+    async fn test_record_replay_without_register(cx: &mut gpui::TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+
+        // Recording a macro without naming a register (q + enter) should
+        // preserve every typed character on replay, like a named register.
+        cx.set_state("ˇhello world", Mode::Normal);
+        cx.simulate_keystrokes("q enter c w var escape q");
+        cx.assert_state("vaˇr world", Mode::Normal);
+        cx.simulate_keystrokes("2 l shift-q");
+        cx.assert_state("var vaˇr", Mode::Normal);
+
+        // Same for tab as the register key.
+        cx.set_state("ˇhello world", Mode::Normal);
+        cx.simulate_keystrokes("q tab c w var escape q");
+        cx.assert_state("vaˇr world", Mode::Normal);
+        cx.simulate_keystrokes("2 l shift-q");
+        cx.assert_state("var vaˇr", Mode::Normal);
+
+        // A normal-mode action between starting the recording and the
+        // first insertion must not lose the first typed character either.
+        cx.set_state("ˇhello world", Mode::Normal);
+        cx.simulate_keystrokes("q enter l l c w var escape q");
+        cx.assert_state("hevaˇr world", Mode::Normal);
+        cx.simulate_keystrokes("2 l shift-q");
+        cx.assert_state("hevar wovaˇr", Mode::Normal);
+    }
+
+    #[gpui::test]
     async fn test_record_replay_count(cx: &mut gpui::TestAppContext) {
         let mut cx = NeovimBackedTestContext::new(cx).await;
 

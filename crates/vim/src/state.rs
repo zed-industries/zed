@@ -967,6 +967,15 @@ impl VimGlobals {
     }
 
     pub fn observe_action(&mut self, action: Box<dyn Action>) {
+        // The register keystroke of `q` is swallowed by `observe_insertion`,
+        // which drops exactly one insertion after recording starts. Tab and
+        // enter reach `record_register` through the `vim::Tab` / `vim::Enter`
+        // actions instead of an editor input event, so they never produce
+        // that insertion and the flag would otherwise swallow the first
+        // character actually typed. An action can only be observed after
+        // the register keystroke's insertion was already delivered, so a
+        // flag that is still set here is stale and must be cleared.
+        self.ignore_current_insertion = false;
         if self.dot_recording {
             self.recording_actions
                 .push(ReplayableAction::Action(action.boxed_clone()));
