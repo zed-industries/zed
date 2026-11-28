@@ -1039,7 +1039,7 @@ impl SshRemoteConnection {
         let dst_path =
             paths::remote_server_dir_relative().join(RelPath::from_unix_str(&binary_name).unwrap());
 
-        let binary_exists_on_server = self
+        let binary_exists_on_server = match self
             .socket
             .run_command(
                 self.ssh_shell_kind,
@@ -1048,7 +1048,19 @@ impl SshRemoteConnection {
                 true,
             )
             .await
-            .is_ok();
+        {
+            Ok(output) => {
+                let matches = server_version_output_matches(&output, release_channel, &version);
+                if !matches {
+                    log::warn!(
+                        "remote server binary at {:?} reported unexpected version output {output:?}, assuming it is missing",
+                        dst_path
+                    );
+                }
+                matches
+            }
+            Err(_) => false,
+        };
 
         #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
         if let Some(remote_server_path) = super::build_remote_server_from_source(
@@ -1762,6 +1774,33 @@ impl SshSocket {
                 });
             }
         }
+    }
+}
+
+/// Whether the output of `<server binary> version` proves the expected
+/// server binary is installed.
+///
+/// The exit status alone is not enough: some SSH servers report status 0
+/// for every command, so a missing binary looks installed. A missing binary
+/// prints nothing to stdout, while an installed server prints its version,
+/// so the output itself has to be checked.
+fn server_version_output_matches(
+    output: &str,
+    release_channel: ReleaseChannel,
+    version: &Version,
+) -> bool {
+    let output = output.trim();
+    if output.is_empty() {
+        return false;
+    }
+    match release_channel {
+        // Stable and preview servers print their package version, which is
+        // the version in the binary name.
+        ReleaseChannel::Stable | ReleaseChannel::Preview => output == version.to_string(),
+        // Nightly and dev servers print a commit id instead, which the
+        // client cannot predict, so any version output proves the binary
+        // exists.
+        ReleaseChannel::Nightly | ReleaseChannel::Dev => true,
     }
 }
 
@@ -2583,6 +2622,58 @@ mod tests {
             assert_eq!(remote_command, "cd; sh -s");
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_server_version_output_matches() {
+        let version = Version::new(1, 30, 2);
+        // A missing binary prints nothing to stdout: the shell reports the
+        // error on stderr, and some SSH servers still report exit status 0,
+        // so empty output must not count as an installed binary.
+        assert!(!server_version_output_matches(
+            "",
+            ReleaseChannel::Stable,
+            &version
+        ));
+        assert!(!server_version_output_matches(
+            "\n",
+            ReleaseChannel::Stable,
+            &version
+        ));
+        // An installed stable server prints its version.
+        assert!(server_version_output_matches(
+            "1.30.2\n",
+            ReleaseChannel::Stable,
+            &version
+        ));
+        // A different version at this path is not the expected binary.
+        assert!(!server_version_output_matches(
+            "1.30.1\n",
+            ReleaseChannel::Stable,
+            &version
+        ));
+        // Nightly and dev servers print a commit id instead of a version
+        // number, so any version output proves the binary exists.
+        assert!(server_version_output_matches(
+            "abc1234\n",
+            ReleaseChannel::Nightly,
+            &version
+        ));
+        assert!(!server_version_output_matches(
+            "",
+            ReleaseChannel::Nightly,
+            &version
+        ));
+        assert!(server_version_output_matches(
+            "abc1234\n",
+            ReleaseChannel::Dev,
+            &version
+        ));
+        assert!(!server_version_output_matches(
+            "",
+            ReleaseChannel::Dev,
+            &version
+        ));
     }
 
     #[cfg(unix)]
