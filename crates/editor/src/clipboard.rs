@@ -381,6 +381,11 @@ impl Editor {
                     } else {
                         selection.end = cmp::min(max_point, Point::new(selection.end.row + 1, 0));
                     }
+                    if selection.is_empty() && selection.start.row > 0 {
+                        let previous_row = selection.start.row - 1;
+                        selection.start =
+                            Point::new(previous_row, buffer.line_len(MultiBufferRow(previous_row)));
+                    }
                     selection.goal = SelectionGoal::None;
                 }
                 if is_first {

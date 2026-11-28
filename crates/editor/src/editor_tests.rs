@@ -10682,6 +10682,56 @@ async fn test_cut_line_ends(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_cut_last_empty_line(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    // Cutting the last empty line removes the preceding newline.
+    cx.set_state(indoc! {"
+        one
+        two
+        ˇ"});
+    cx.update_editor(|e, window, cx| e.cut(&Cut, window, cx));
+    cx.assert_editor_state(indoc! {"
+        one
+        twoˇ"});
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text().as_deref().map(str::to_string)),
+        Some("\n".to_string())
+    );
+
+    // Cutting consecutive trailing empty lines removes each one in sequence.
+    cx.set_state(indoc! {"
+        one
+        two
+        
+        
+        ˇ"});
+    cx.update_editor(|e, window, cx| e.cut(&Cut, window, cx));
+    cx.assert_editor_state(indoc! {"
+        one
+        two
+        
+        ˇ"});
+    cx.update_editor(|e, window, cx| e.cut(&Cut, window, cx));
+    cx.assert_editor_state(indoc! {"
+        one
+        two
+        ˇ"});
+    cx.update_editor(|e, window, cx| e.cut(&Cut, window, cx));
+    cx.assert_editor_state(indoc! {"
+        one
+        twoˇ"});
+
+    // Cutting with no selection on an empty single-line buffer does nothing.
+    cx.set_state("ˇ");
+    cx.update_editor(|e, window, cx| e.cut(&Cut, window, cx));
+    cx.assert_editor_state("ˇ");
+}
+
+#[gpui::test]
 async fn test_kill_ring_cut_accumulates_multi_line_kills(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
