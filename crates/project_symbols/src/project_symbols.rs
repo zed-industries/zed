@@ -36,8 +36,6 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-pub type ProjectSymbols = Entity<Picker<ProjectSymbolsDelegate>>;
-
 pub struct ProjectSymbolsDelegate {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
@@ -162,7 +160,7 @@ impl PickerDelegate for ProjectSymbolsDelegate {
                             return;
                         };
                         editor.change_selections(
-                            SelectionEffects::scroll(Autoscroll::center()),
+                            SelectionEffects::scroll(Autoscroll::center()).unfold(),
                             window,
                             cx,
                             |s| s.select_ranges([anchor..anchor]),
