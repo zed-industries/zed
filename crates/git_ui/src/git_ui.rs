@@ -1776,9 +1776,13 @@ mod view_commit_tests {
             .unwrap();
         cx.run_until_parked();
 
+        // item_b is active; Ctrl+clicking item_a selects both [item_b, item_a].
         pane.update_in(cx, |pane, window, cx| {
             pane.toggle_tab_selection(item_a.item_id(), cx);
-            pane.toggle_tab_selection(item_b.item_id(), cx);
+            assert_eq!(
+                pane.selected_tab_ids(),
+                &[item_b.item_id(), item_a.item_id()]
+            );
             pane.compare_selected_tabs(&workspace::CompareSelectedTabs, window, cx);
             assert!(
                 pane.selected_tab_ids().is_empty(),
@@ -1795,7 +1799,8 @@ mod view_commit_tests {
             );
         });
 
-        // Repeat compare flow to ensure invoking compare a second time also works.
+        // Repeat compare flow when active tab is the diff view (non-file):
+        // Ctrl+clicking item_a and item_b selects [item_a, item_b].
         pane.update_in(cx, |pane, window, cx| {
             pane.toggle_tab_selection(item_a.item_id(), cx);
             pane.toggle_tab_selection(item_b.item_id(), cx);

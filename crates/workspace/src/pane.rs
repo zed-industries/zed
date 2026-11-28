@@ -2707,8 +2707,12 @@ impl Pane {
         if let Some(pos) = self.selected_tab_ids.iter().position(|id| *id == item_id) {
             self.selected_tab_ids.remove(pos);
         } else {
-            if self.selected_tab_ids.len() >= 2 {
-                self.selected_tab_ids.remove(0);
+            if self.selected_tab_ids.is_empty()
+                && let Some(active_item) = self.active_item()
+                && active_item.item_id() != item_id
+                && self.item_abs_path(active_item.as_ref(), cx).is_some()
+            {
+                self.selected_tab_ids.push(active_item.item_id());
             }
             self.selected_tab_ids.push(item_id);
         }
@@ -2759,7 +2763,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selected_tab_ids.len() == 2 {
+        if self.selected_tab_ids.len() >= 2 {
             self.compare_tab_items(
                 self.selected_tab_ids[0],
                 self.selected_tab_ids[1],
@@ -3253,19 +3257,21 @@ impl Pane {
                             .and_then(|entry| pane.read(cx).entry_abs_path(entry, cx))
                             .is_some();
                         let selected_ids = pane.read(cx).selected_tab_ids.clone();
-                        if selected_ids.len() == 2
+                        if selected_ids.len() >= 2
                             && (selected_ids.contains(&item_id) || has_file_path)
                         {
+                            let (left_id, right_id) =
+                                if selected_ids.contains(&item_id) && item_id != selected_ids[0] {
+                                    (selected_ids[0], item_id)
+                                } else {
+                                    (selected_ids[0], selected_ids[1])
+                                };
                             menu = menu
                                 .entry(
                                     "Compare with Selected",
                                     Some(CompareSelectedTabs.boxed_clone()),
-                                    window.handler_for(&pane, |pane, window, cx| {
-                                        pane.compare_selected_tabs(
-                                            &CompareSelectedTabs,
-                                            window,
-                                            cx,
-                                        );
+                                    window.handler_for(&pane, move |pane, window, cx| {
+                                        pane.compare_tab_items(left_id, right_id, window, cx);
                                     }),
                                 )
                                 .separator();
@@ -9398,11 +9404,11 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // Toggle selection for two tabs, then clear selection.
+        // Ctrl+clicking a non-active tab seeds the active tab too (both selected).
         pane.update(cx, |pane, cx| {
+            // item_b is active; toggling item_a selects [item_b, item_a].
             pane.toggle_tab_selection(item_a, cx);
-            pane.toggle_tab_selection(item_b, cx);
-            assert_eq!(pane.selected_tab_ids(), &[item_a, item_b]);
+            assert_eq!(pane.selected_tab_ids(), &[item_b, item_a]);
 
             pane.clear_tab_selection(cx);
             assert!(pane.selected_tab_ids().is_empty());
@@ -9411,7 +9417,7 @@ mod tests {
         // Removing a selected tab drops it from selected_tab_ids.
         pane.update_in(cx, |pane, window, cx| {
             pane.toggle_tab_selection(item_a, cx);
-            pane.toggle_tab_selection(item_b, cx);
+            assert_eq!(pane.selected_tab_ids(), &[item_b, item_a]);
             pane.remove_item(item_b, false, false, window, cx);
             assert_eq!(pane.selected_tab_ids(), &[item_a]);
         });
