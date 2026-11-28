@@ -124,7 +124,7 @@ pub enum Event {
     SettingsChanged(BufferId),
     Reparsed(BufferId),
     Saved,
-    FileHandleChanged,
+    FileHandleChanged(BufferId),
     DirtyChanged,
     DiagnosticsUpdated,
     BufferDiffChanged,
@@ -2077,7 +2077,7 @@ impl MultiBuffer {
             },
             BufferEvent::DirtyChanged => Event::DirtyChanged,
             BufferEvent::Saved => Event::Saved,
-            BufferEvent::FileHandleChanged => Event::FileHandleChanged,
+            BufferEvent::FileHandleChanged => Event::FileHandleChanged(buffer_id),
             BufferEvent::Reloaded => Event::Reloaded,
             BufferEvent::LanguageChanged(has_language) => {
                 Event::LanguageChanged(buffer_id, *has_language)
