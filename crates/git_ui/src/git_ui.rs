@@ -347,17 +347,25 @@ pub fn init(cx: &mut App) {
                 };
             },
         );
+        let open_tab_compare = |workspace: &mut Workspace,
+                                left: std::path::PathBuf,
+                                right: std::path::PathBuf,
+                                window: &mut Window,
+                                cx: &mut Context<Workspace>| {
+            git_ui_core::file_diff_view::FileDiffView::open(
+                left,
+                right,
+                None,
+                workspace.weak_handle(),
+                window,
+                cx,
+            )
+            .detach_and_notify_err(workspace.weak_handle(), window, cx);
+        };
+        workspace.set_compare_files_handler(open_tab_compare);
         workspace.register_action(
-            |workspace, action: &workspace::CompareTabFiles, window, cx| {
-                git_ui_core::file_diff_view::FileDiffView::open(
-                    action.left.clone(),
-                    action.right.clone(),
-                    None,
-                    workspace.weak_handle(),
-                    window,
-                    cx,
-                )
-                .detach_and_notify_err(workspace.weak_handle(), window, cx);
+            move |workspace, action: &workspace::CompareTabFiles, window, cx| {
+                open_tab_compare(workspace, action.left.clone(), action.right.clone(), window, cx);
             },
         );
     })
@@ -1721,5 +1729,70 @@ mod view_commit_tests {
             })
             .expect("fake git state should exist");
         assert_eq!(tagged_commit, Some(selected_commit.to_string()));
+    }
+
+    #[gpui::test]
+    async fn test_compare_tab_files_from_pane(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(crate::init);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root/project"),
+            serde_json::json!({
+                "a.txt": "hello\nworld\n",
+                "b.txt": "hello\nzed\n",
+            }),
+        )
+        .await;
+        let (_project, workspace) = create_test_workspace(fs, cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+
+        let pane = workspace
+            .read_with(cx, |workspace, _| workspace.active_pane().clone())
+            .unwrap();
+        let item_a = workspace
+            .update(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    std::path::PathBuf::from(path!("/root/project/a.txt")),
+                    Default::default(),
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let item_b = workspace
+            .update(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    std::path::PathBuf::from(path!("/root/project/b.txt")),
+                    Default::default(),
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        pane.update_in(cx, |pane, window, cx| {
+            pane.toggle_tab_selection(item_a.item_id(), cx);
+            pane.toggle_tab_selection(item_b.item_id(), cx);
+            pane.compare_selected_tabs(&workspace::CompareSelectedTabs, window, cx);
+            assert!(
+                pane.selected_tab_ids().is_empty(),
+                "selected_tab_ids should be cleared when paths are resolved"
+            );
+        });
+        cx.run_until_parked();
+
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(
+                pane.items().count(),
+                3,
+                "Expected FileDiffView tab to open alongside the two files"
+            );
+        });
     }
 }

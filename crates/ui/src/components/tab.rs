@@ -33,6 +33,7 @@ pub enum TabCloseSide {
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
+    highlighted: bool,
     position: TabPosition,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
@@ -48,12 +49,18 @@ impl Tab {
                 .id(id.clone())
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
+            highlighted: false,
             position: TabPosition::First,
             close_side: TabCloseSide::End,
             start_slot: None,
             end_slot: None,
             children: SmallVec::new(),
         }
+    }
+
+    pub fn highlighted(mut self, highlighted: bool) -> Self {
+        self.highlighted = highlighted;
+        self
     }
 
     pub fn position(mut self, position: TabPosition) -> Self {
@@ -109,19 +116,28 @@ impl ParentElement for Tab {
 impl RenderOnce for Tab {
     #[allow(refining_impl_trait)]
     fn render(self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
-        let (text_color, tab_bg, _tab_hover_bg, _tab_active_bg) = match self.selected {
-            false => (
-                cx.theme().colors().text_muted,
-                cx.theme().colors().tab_inactive_background,
-                cx.theme().colors().ghost_element_hover,
-                cx.theme().colors().ghost_element_active,
-            ),
-            true => (
+        let (text_color, tab_bg, _tab_hover_bg, _tab_active_bg) = if self.highlighted {
+            (
                 cx.theme().colors().text,
-                cx.theme().colors().tab_active_background,
+                cx.theme().colors().ghost_element_selected,
                 cx.theme().colors().element_hover,
                 cx.theme().colors().element_active,
-            ),
+            )
+        } else {
+            match self.selected {
+                false => (
+                    cx.theme().colors().text_muted,
+                    cx.theme().colors().tab_inactive_background,
+                    cx.theme().colors().ghost_element_hover,
+                    cx.theme().colors().ghost_element_active,
+                ),
+                true => (
+                    cx.theme().colors().text,
+                    cx.theme().colors().tab_active_background,
+                    cx.theme().colors().element_hover,
+                    cx.theme().colors().element_active,
+                ),
+            }
         };
 
         let (start_slot, end_slot) = {

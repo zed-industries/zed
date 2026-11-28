@@ -2747,8 +2747,15 @@ impl Pane {
             .and_then(|item| self.item_abs_path(item.as_ref(), cx));
         if let (Some(left), Some(right)) = (left_path, right_path) {
             self.clear_tab_selection(cx);
-            self.focus_handle
-                .dispatch_action(&CompareTabFiles { left, right }, window, cx);
+            let handled = self.workspace.upgrade().is_some_and(|workspace| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.compare_files(left.clone(), right.clone(), window, cx)
+                })
+            });
+            if !handled {
+                self.focus_handle
+                    .dispatch_action(&CompareTabFiles { left, right }, window, cx);
+            }
         }
     }
 
@@ -3023,12 +3030,16 @@ impl Pane {
                 ClosePosition::Right => ui::TabCloseSide::End,
             })
             .toggle_state(is_active)
+            .highlighted(is_tab_selected)
             .on_click(cx.listener({
                 let item_handle = item.boxed_clone();
                 move |pane: &mut Self, event: &ClickEvent, window, cx| {
                     if event.modifiers().secondary(cx) {
                         if pane.item_abs_path(item_handle.as_ref(), cx).is_some() {
                             pane.toggle_tab_selection(item_id, cx);
+                            if pane.selected_tab_ids.len() == 2 {
+                                pane.compare_selected_tabs(&CompareSelectedTabs, window, cx);
+                            }
                         }
                         return;
                     }
@@ -3166,12 +3177,6 @@ impl Pane {
                 h_flex()
                     .id(("pane-tab-content", ix))
                     .gap_1()
-                    .when(is_tab_selected, |this| {
-                        this.bg(cx.theme().colors().element_selected)
-                            .border_b_2()
-                            .border_color(cx.theme().colors().border_focused)
-                            .rounded_xs()
-                    })
                     .children(if let Some(icon) = icon {
                         Some(icon)
                     } else if can_toggle_read_only && !capability.editable() {

@@ -1704,6 +1704,9 @@ pub struct Workspace {
     bounds_save_task_queued: Option<Task<()>>,
     on_prompt_for_new_path: Option<PromptForNewPath>,
     on_prompt_for_open_path: Option<PromptForOpenPath>,
+    on_compare_files: Option<
+        Arc<dyn Fn(&mut Self, PathBuf, PathBuf, &mut Window, &mut Context<Self>)>,
+    >,
     terminal_provider: Option<Box<dyn TerminalProvider>>,
     debugger_provider: Option<Arc<dyn DebuggerProvider>>,
     serializable_items_tx: UnboundedSender<Box<dyn SerializableItemHandle>>,
@@ -2204,6 +2207,7 @@ impl Workspace {
             bounds_save_task_queued: None,
             on_prompt_for_new_path: None,
             on_prompt_for_open_path: None,
+            on_compare_files: None,
             terminal_provider: None,
             debugger_provider: None,
             serializable_items_tx,
@@ -3513,6 +3517,28 @@ impl Workspace {
 
     pub fn set_prompt_for_open_path(&mut self, prompt: PromptForOpenPath) {
         self.on_prompt_for_open_path = Some(prompt)
+    }
+
+    pub fn set_compare_files_handler(
+        &mut self,
+        handler: impl Fn(&mut Self, PathBuf, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.on_compare_files = Some(Arc::new(handler));
+    }
+
+    pub fn compare_files(
+        &mut self,
+        left: PathBuf,
+        right: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(handler) = self.on_compare_files.clone() {
+            handler(self, left, right, window, cx);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_terminal_provider(&mut self, provider: impl TerminalProvider + 'static) {
