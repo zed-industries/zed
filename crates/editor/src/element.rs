@@ -930,7 +930,7 @@ impl EditorElement {
         editor_with_selections.update(cx, |editor, cx| {
             if editor.show_local_selections {
                 let mut layouts = Vec::new();
-                let newest = editor.selections.newest(&editor.display_snapshot(cx));
+                let newest = editor.selections.newest(&snapshot.display_snapshot);
                 for selection in local_selections.iter().cloned() {
                     let is_empty = selection.start == selection.end;
                     let is_newest = selection == newest;
@@ -9052,33 +9052,32 @@ impl Element for EditorElement {
                         );
 
                     // relative rows are based on newest selection, even outside the visible area
-                    let current_selection_head = self.editor.update(cx, |editor, cx| {
-                        (editor.selections.count() != 0).then(|| {
-                            let newest = editor
-                                .selections
-                                .newest::<Point>(&editor.display_snapshot(cx));
+                    let editor = self.editor.read(cx);
+                    let current_selection_head = (editor.selections.count() != 0).then(|| {
+                        let newest = editor
+                            .selections
+                            .newest::<Point>(&snapshot.display_snapshot);
 
-                            SelectionLayout::new(
-                                newest,
-                                editor.selections.line_mode(),
-                                editor.cursor_offset_on_selection,
-                                editor.cursor_shape,
-                                &snapshot,
-                                true,
-                                true,
-                                None,
-                            )
-                            .head
-                            .row()
-                        })
+                        SelectionLayout::new(
+                            newest,
+                            editor.selections.line_mode(),
+                            editor.cursor_offset_on_selection,
+                            editor.cursor_shape,
+                            &snapshot,
+                            true,
+                            true,
+                            None,
+                        )
+                        .head
+                        .row()
                     });
 
-                    let run_indicator_rows = self.editor.update(cx, |editor, cx| {
-                        editor.active_run_indicators(start_row..end_row, window, cx)
+                    let run_indicator_rows = self.editor.read_with(cx, |editor, cx| {
+                        editor.active_run_indicators(start_row..end_row, &snapshot, cx)
                     });
 
-                    let mut breakpoint_rows = self.editor.update(cx, |editor, cx| {
-                        editor.active_breakpoints(start_row..end_row, window, cx)
+                    let mut breakpoint_rows = self.editor.read_with(cx, |editor, cx| {
+                        editor.active_breakpoints(start_row..end_row, &snapshot, cx)
                     });
 
                     for (display_row, (_, bp, state)) in &breakpoint_rows {
