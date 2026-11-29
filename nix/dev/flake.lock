@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "corgi-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794843493,
+        "narHash": "sha256-7u2xDExDg1qdR+OEDH70kU9gn7P/3rFfT1suN1oJb1A=",
+        "owner": "ConradIrwin",
+        "repo": "corgi",
+        "rev": "968df8d21c5ce23e3c4094faac6c0a0bb529358c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ConradIrwin",
+        "ref": "v0.1.107",
+        "repo": "corgi",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1761236834,
@@ -16,8 +33,26 @@
         "type": "github"
       }
     },
+    "nixpkgs-mdbook": {
+      "locked": {
+        "lastModified": 1721153957,
+        "narHash": "sha256-3xc3Tvk+AivI7TKctzgg3Q/4cLeqtarUuWLgTv2rPPM=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "6ecabf9e3f617aeec1a23a27d0080cab066a9d5b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "6ecabf9e3f617aeec1a23a27d0080cab066a9d5b",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
+        "corgi-src": "corgi-src",
+        "nixpkgs-mdbook": "nixpkgs-mdbook",
         "treefmt-nix": "treefmt-nix"
       }
     },

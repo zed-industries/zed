@@ -247,14 +247,7 @@ impl Vim {
                         // our motions assume the current character is after the cursor,
                         // but in (forward) visual mode the current character is just
                         // before the end of the selection.
-
-                        // If the file ends with a newline (which is common) we don't do this.
-                        // so that if you go to the end of such a file you can use "up" to go
-                        // to the previous line and have it work somewhat as expected.
-                        if !selection.reversed
-                            && !selection.is_empty()
-                            && !(selection.end.column() == 0 && selection.end == map.max_point())
-                        {
+                        if !selection.reversed && !selection.is_empty() {
                             current_head = movement::left(map, selection.end)
                         }
 
@@ -278,9 +271,7 @@ impl Vim {
                                 movement::right(map, selection.end)
                             };
 
-                            if !(next_point.column() == 0 && next_point == map.max_point()) {
-                                selection.end = next_point;
-                            }
+                            selection.end = next_point;
                         }
 
                         // vim always ensures the anchor character stays selected.
@@ -353,6 +344,8 @@ impl Vim {
                 tail = movement::saturating_right(map, tail);
                 tail_x = map.x_for_display_point(tail, &text_layout_details);
             }
+            let head_row = head.row();
+            let head_buffer_row = map.start_of_relative_buffer_row(head, 0).row();
             if !is_reversed && !preserve_goal {
                 head = movement::saturating_right(map, head);
                 head_x = map.x_for_display_point(head, &text_layout_details);
@@ -373,7 +366,7 @@ impl Vim {
 
             let mut selections = Vec::new();
             let mut row = tail.row();
-            let going_up = tail.row() > head.row();
+            let going_up = tail.row() > head_row;
             let direction = if going_up { -1 } else { 1 };
 
             loop {
@@ -411,15 +404,21 @@ impl Vim {
                 // `head.row()` might be a `DisplayPoint` mapped to a soft
                 // wrapped line, hence the need for `<=` and `>=` instead of
                 // `==`.
-                if going_up && row <= head.row() || !going_up && row >= head.row() {
+                if going_up && row <= head_row || !going_up && row >= head_row {
                     break;
                 }
 
                 // Find the next or previous buffer row where the `row` should
                 // be moved to, so that wrapped lines are skipped.
-                row = map
+                let next_row = map
                     .start_of_relative_buffer_row(DisplayPoint::new(row, 0), direction)
                     .row();
+                let reached_head = if going_up {
+                    next_row <= head_buffer_row
+                } else {
+                    next_row >= head_buffer_row
+                };
+                row = if reached_head { head_row } else { next_row };
             }
 
             s.select(selections);
@@ -444,7 +443,7 @@ impl Vim {
             self.update_editor(cx, |_, editor, cx| {
                 editor.change_selections(Default::default(), window, cx, |s| {
                     s.move_with(&mut |map, selection| {
-                        let mut mut_selection = selection.clone();
+                        let mut mut_selection = *selection;
 
                         // all our motions assume that the current character is
                         // after the cursor; however in the case of a visual selection
@@ -472,7 +471,7 @@ impl Vim {
                                         && object.always_expands_both_ways()
                                     {
                                         if let Some(range) =
-                                            object.range(map, selection.clone(), around, count)
+                                            object.range(map, *selection, around, count)
                                         {
                                             selection.start = range.start;
                                             selection.end = range.end;
@@ -695,8 +694,9 @@ impl Vim {
                 }
                 editor.delete_selections_with_linked_edits(window, cx);
 
-                // Fixup cursor position after the deletion
-                editor.set_clip_at_line_ends(true, cx);
+                // Fixup cursor position after the deletion. Helix keeps the
+                // cursor on the trailing newline, so only clip in Vim modes.
+                editor.set_clip_at_line_ends(!vim.mode.is_helix(), cx);
                 editor.change_selections(Default::default(), window, cx, |s| {
                     s.move_with(&mut |map, selection| {
                         let mut cursor = selection.head().to_point(map);
@@ -790,7 +790,7 @@ impl Vim {
 
                 let mut edits = Vec::new();
                 for selection in selections.iter() {
-                    let selection = selection.clone();
+                    let selection = *selection;
                     for row_range in
                         movement::split_display_range_by_lines(&display_map, selection.range())
                     {
@@ -945,10 +945,15 @@ impl Vim {
 }
 #[cfg(test)]
 mod test {
+    use std::time::Duration;
+
+    use editor::HighlightKey;
     use indoc::indoc;
+    use settings::Settings as _;
     use workspace::item::Item;
 
     use crate::{
+        VimSettings,
         state::Mode,
         test::{NeovimBackedTestContext, VimTestContext},
     };
@@ -1303,6 +1308,59 @@ mod test {
                     ˇfox jumps over
                     the lazy dog"});
         cx.shared_clipboard().await.assert_eq("fox jumps over\n");
+    }
+
+    #[gpui::test]
+    async fn test_visual_yank_highlight(cx: &mut gpui::TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+        let highlight_duration = Duration::from_millis(
+            cx.read(|cx| VimSettings::get_global(cx).highlight_on_yank_duration),
+        );
+
+        cx.set_state(
+            indoc! {"
+                The ˇquick brown
+                fox jumps over
+                the lazy dog"},
+            Mode::Normal,
+        );
+        cx.simulate_keystrokes("v e y");
+        cx.assert_editor_background_highlights(
+            HighlightKey::HighlightOnYank,
+            indoc! {"
+                The «quickˇ» brown
+                fox jumps over
+                the lazy dog"},
+        );
+        cx.executor().advance_clock(highlight_duration);
+        cx.run_until_parked();
+        cx.assert_editor_background_highlights(
+            HighlightKey::HighlightOnYank,
+            indoc! {"
+                The quick brown
+                fox jumps over
+                the lazy dog"},
+        );
+
+        cx.simulate_keystrokes("V j y");
+        cx.assert_editor_background_highlights(
+            HighlightKey::HighlightOnYank,
+            indoc! {"
+                «The quick brown
+                fox jumps overˇ»
+                the lazy dog"},
+        );
+        cx.executor().advance_clock(highlight_duration);
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("ctrl-v j l y");
+        cx.assert_editor_background_highlights(
+            HighlightKey::HighlightOnYank,
+            indoc! {"
+                «Thˇ»e quick brown
+                «foˇ»x jumps over
+                the lazy dog"},
+        );
     }
 
     #[gpui::test]
@@ -1665,6 +1723,35 @@ mod test {
     }
 
     #[gpui::test]
+    async fn test_visual_block_end_of_document_wrapped_eof(cx: &mut gpui::TestAppContext) {
+        let mut cx = NeovimBackedTestContext::new(cx).await;
+        cx.set_shared_wrap(12).await;
+
+        cx.set_shared_state("123456789012ˇ34\n12345678901234").await;
+        assert_eq!(cx.display_text(), "123456789012\n34\n123456789012\n34");
+        cx.simulate_shared_keystrokes("ctrl-v shift-g").await;
+        cx.shared_state()
+            .await
+            .assert_eq("123456789012«3ˇ»4\n123456789012«3ˇ»4");
+
+        cx.set_shared_state("12345678901ˇ2\n12345678901234").await;
+        cx.simulate_shared_keystrokes("ctrl-v shift-g").await;
+        cx.shared_state()
+            .await
+            .assert_eq("12345678901«2ˇ»\n12345678901«2ˇ»34");
+
+        cx.set_shared_state("12345678901234\n123456789012ˇ34").await;
+        cx.simulate_shared_keystrokes("ctrl-v g g").await;
+        cx.shared_state()
+            .await
+            .assert_eq("123456789012«3ˇ»4\n123456789012«3ˇ»4");
+
+        cx.set_shared_state("ˇ12345678901234").await;
+        cx.simulate_shared_keystrokes("g j ctrl-v k").await;
+        cx.shared_state().await.assert_eq("123456789012«3ˇ»4");
+    }
+
+    #[gpui::test]
     async fn test_visual_object(cx: &mut gpui::TestAppContext) {
         let mut cx = NeovimBackedTestContext::new(cx).await;
 
@@ -1745,6 +1832,17 @@ mod test {
         //     }
         //     "
         // });
+    }
+
+    #[gpui::test]
+    async fn test_visual_move_trailing_newline(cx: &mut gpui::TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+
+        cx.set_state("This is a newlinˇe\n", Mode::Normal);
+        cx.simulate_keystrokes("v");
+        cx.assert_state("This is a newlin«eˇ»\n", Mode::Visual);
+        cx.simulate_keystrokes("l");
+        cx.assert_state("This is a newlin«e\nˇ»", Mode::Visual);
     }
 
     #[gpui::test]

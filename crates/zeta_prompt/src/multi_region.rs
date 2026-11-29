@@ -523,7 +523,7 @@ pub fn extract_editable_region_from_markers(text: &str) -> Option<String> {
 
     let raw = &text[content_start..content_end];
     let result = strip_marker_tags(raw);
-    let result = result.strip_suffix('\n').unwrap_or(&result).to_string();
+    let result = result.trim_suffix('\n').to_string();
     Some(result)
 }
 
@@ -582,8 +582,8 @@ pub fn nearest_marker_number(cursor_offset: Option<usize>, marker_offsets: &[usi
 fn cursor_block_index(cursor_offset: Option<usize>, marker_offsets: &[usize]) -> usize {
     let cursor = cursor_offset.unwrap_or(0);
     marker_offsets
-        .windows(2)
-        .position(|window| cursor >= window[0] && cursor < window[1])
+        .array_windows::<2>()
+        .position(|&[a, b]| cursor >= a && cursor < b)
         .unwrap_or_else(|| marker_offsets.len().saturating_sub(2))
 }
 
@@ -1220,10 +1220,7 @@ hhhhhhhhhh = 8;
             Some(text.len()),
             "offsets: {offsets:?}"
         );
-        assert!(
-            offsets.windows(2).all(|window| window[0] <= window[1]),
-            "offsets must be sorted: {offsets:?}"
-        );
+        assert!(offsets.is_sorted(), "offsets must be sorted: {offsets:?}");
     }
 
     #[test]
@@ -1822,7 +1819,7 @@ If you'd like to contribute, please take a look at the contributing guide.
         )
         .unwrap();
 
-        let core = encoded.strip_suffix("<|end|>").unwrap_or(&encoded);
+        let core = encoded.trim_suffix("<|end|>");
         for marker in collect_relative_marker_tags(core) {
             let tag_start = marker.tag_start;
             assert!(

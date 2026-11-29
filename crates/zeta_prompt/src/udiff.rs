@@ -6,10 +6,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use imara_diff::{
-    Algorithm, Sink, diff,
-    intern::{InternedInput, Interner, Token},
-};
+use imara_diff::{Algorithm, Diff, InternedInput, Interner, Token};
 
 pub fn strip_diff_path_prefix<'a>(diff: &'a str, prefix: &str) -> Cow<'a, str> {
     if prefix.is_empty() {
@@ -39,15 +36,11 @@ pub fn strip_diff_path_prefix<'a>(diff: &'a str, prefix: &str) -> Cow<'a, str> {
     for line in diff.lines() {
         match DiffLine::parse(line) {
             DiffLine::OldPath { path } => {
-                let stripped = path
-                    .strip_prefix(&prefix_with_slash)
-                    .unwrap_or(path.as_ref());
+                let stripped = path.trim_prefix(&prefix_with_slash);
                 result.push_str(&format!("--- a/{}\n", stripped));
             }
             DiffLine::NewPath { path } => {
-                let stripped = path
-                    .strip_prefix(&prefix_with_slash)
-                    .unwrap_or(path.as_ref());
+                let stripped = path.trim_prefix(&prefix_with_slash);
                 result.push_str(&format!("+++ b/{}\n", stripped));
             }
             _ => {
@@ -149,7 +142,7 @@ pub fn find_context_candidates(text: &str, hunk: &mut Hunk) -> Vec<usize> {
         return candidates;
     }
 
-    if hunk.context.ends_with('\n') && !hunk.context.is_empty() {
+    if hunk.context.ends_with('\n') {
         let old_len = hunk.context.len();
         hunk.context.pop();
         let new_len = hunk.context.len();
@@ -216,12 +209,17 @@ pub fn unified_diff_with_context(
     new_start_line: u32,
     context_lines: u32,
 ) -> String {
-    let input = InternedInput::new(old_text, new_text);
-    diff(
-        Algorithm::Histogram,
-        &input,
-        OffsetUnifiedDiffBuilder::new(&input, old_start_line, new_start_line, context_lines),
-    )
+    // The builder appends its own line terminators, so tokenize without them.
+    let mut input = InternedInput::default();
+    input.update_before(old_text.lines());
+    input.update_after(new_text.lines());
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+    let mut builder =
+        OffsetUnifiedDiffBuilder::new(&input, old_start_line, new_start_line, context_lines);
+    for hunk in diff.hunks() {
+        builder.process_change(hunk.before, hunk.after);
+    }
+    builder.finish()
 }
 
 struct OffsetUnifiedDiffBuilder<'a> {
@@ -287,7 +285,7 @@ impl<'a> OffsetUnifiedDiffBuilder<'a> {
             self.after_hunk_len,
         )
         .unwrap();
-        write!(&mut self.dst, "{}", &self.buffer).unwrap();
+        write!(&mut self.dst, "{}", self.buffer).unwrap();
         self.buffer.clear();
         self.before_hunk_len = 0;
         self.after_hunk_len = 0;
@@ -302,9 +300,7 @@ impl<'a> OffsetUnifiedDiffBuilder<'a> {
     }
 }
 
-impl Sink for OffsetUnifiedDiffBuilder<'_> {
-    type Out = String;
-
+impl OffsetUnifiedDiffBuilder<'_> {
     fn process_change(&mut self, before: Range<u32>, after: Range<u32>) {
         if before.start - self.pos > self.context_lines * 2 {
             self.flush();
@@ -325,7 +321,7 @@ impl Sink for OffsetUnifiedDiffBuilder<'_> {
         self.print_tokens(&self.after[after.start as usize..after.end as usize], '+');
     }
 
-    fn finish(mut self) -> Self::Out {
+    fn finish(mut self) -> String {
         self.flush();
         self.dst
     }
@@ -750,7 +746,7 @@ impl<'a> Display for DiffLine<'a> {
 fn parse_header_path<'a>(strip_prefix: &'static str, header: &'a str) -> Cow<'a, str> {
     if !header.contains(['"', '\\']) {
         let path = header.split_ascii_whitespace().next().unwrap_or(header);
-        return Cow::Borrowed(path.strip_prefix(strip_prefix).unwrap_or(path));
+        return Cow::Borrowed(path.trim_prefix(strip_prefix));
     }
 
     let mut path = String::with_capacity(header.len());

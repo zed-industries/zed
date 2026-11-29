@@ -39,7 +39,7 @@ Zed automatically discovers the served models with their context length and tool
 ```json [settings]
 {
   "language_models": {
-    "llama_cpp": {
+    "llama.cpp": {
       "api_url": "http://localhost:8080",
       "auto_discover": false,
       "available_models": [
@@ -63,7 +63,7 @@ Zed uses the context length the server reports (`/props`). Override it for all m
 ```json [settings]
 {
   "language_models": {
-    "llama_cpp": {
+    "llama.cpp": {
       "context_window": 8192
     }
   }
@@ -165,4 +165,4 @@ Edit Prediction has its own provider setup. See [Edit Prediction](./edit-predict
 
 ## Agent Path Boundaries {#agent-path-boundaries}
 
-This page covers local models configured in Zed. External Agents and terminal CLIs may have their own local-model setup; configure those in the agent or CLI.
+This page covers local models configured in Zed. [External Agents](./external-agents.md) and terminal CLIs may have their own local-model setup; configure those in the agent or CLI.

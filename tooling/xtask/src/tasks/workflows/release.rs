@@ -1,4 +1,6 @@
-use gh_workflow::{Event, Expression, Level, Push, Run, Step, Use, Workflow, ctx::Context};
+use gh_workflow::{
+    Event, Expression, Job, Level, Permissions, Push, Run, Step, Use, Workflow, ctx::Context,
+};
 use indoc::formatdoc;
 
 use crate::tasks::workflows::{
@@ -6,8 +8,8 @@ use crate::tasks::workflows::{
     run_tests,
     runners::{self, Arch, Platform},
     steps::{
-        self, DownloadArtifactStep, FluentBuilder, NamedJob, TokenPermissions, dependant_job,
-        named, release_job,
+        self, CommonPermissionSets, DownloadArtifactStep, FluentBuilder, NamedJob,
+        TokenPermissions, dependant_job, named, release_job,
     },
     vars::{self, JobOutput, StepOutput, assets},
 };
@@ -31,11 +33,13 @@ pub(crate) fn release() -> Workflow {
         linux_aarch64: bundle_linux(
             Arch::AARCH64,
             None,
+            true,
             &[&linux_tests, &linux_clippy, &check_scripts],
         ),
         linux_x86_64: bundle_linux(
             Arch::X86_64,
             None,
+            true,
             &[&linux_tests, &linux_clippy, &check_scripts],
         ),
         bwrap_linux_aarch64: build_static_bwrap(
@@ -101,6 +105,7 @@ pub(crate) fn release() -> Workflow {
     named::workflow()
         .on(Event::default().push(Push::default().tags(vec!["v*".to_string()])))
         .concurrency(vars::one_workflow_per_non_main_branch())
+        .with_minimal_permissions()
         .add_env(("CARGO_TERM_COLOR", "always"))
         .add_env(("RUST_BACKTRACE", "1"))
         .add_job(macos_tests.name, macos_tests.job)
@@ -177,6 +182,33 @@ pub(crate) fn create_sentry_release() -> Step<Use> {
     .add_env(("SENTRY_PROJECT", "zed"))
     .add_env(("SENTRY_AUTH_TOKEN", vars::SENTRY_AUTH_TOKEN))
     .add_with(("environment", "production"))
+}
+
+pub(crate) fn publish_snap(
+    arch: Arch,
+    deps: &[&NamedJob],
+    fetch_tarball: impl FnOnce(Job) -> Job,
+) -> NamedJob {
+    fn setup_snapcraft() -> Step<Use> {
+        // Temporary: Use latest/edge until the next stable snapcraft release
+        // ships a fix for snapcraft#6410
+        named::uses(
+            "canonical",
+            "craft-actions/snapcraft/setup",
+            "d2add174925f9bca7b0a826010c8e1ce2a4bbc3d", // v1.0.0
+        )
+        .add_with(("channel", "latest/edge"))
+    }
+
+    NamedJob {
+        name: format!("publish_snap_{arch}"),
+        job: fetch_tarball(release_job(deps).runs_on(arch.linux_snap_builder()))
+            .add_step(setup_snapcraft())
+            .add_step(steps::script("./script/snap-build --publish").add_env((
+                "SNAPCRAFT_STORE_CREDENTIALS",
+                vars::SNAPCRAFT_STORE_CREDENTIALS,
+            ))),
+    }
 }
 
 pub(crate) const COMPLIANCE_REPORT_PATH: &str = "compliance-report-${GITHUB_REF_NAME}.md";
@@ -353,9 +385,14 @@ fn validate_release_assets(deps: &[&NamedJob]) -> NamedJob {
     };
 
     named::job(
-        dependant_job(deps).runs_on(runners::LINUX_SMALL).add_step(
-            named::bash(&validation_script).add_env(("GITHUB_TOKEN", vars::GITHUB_TOKEN)),
-        ),
+        dependant_job(deps)
+            .runs_on(runners::LINUX_SMALL)
+            // The release is still a draft at this point, and draft releases are
+            // only visible to tokens with write access to repository contents.
+            .permissions(Permissions::default().contents(Level::Write))
+            .add_step(
+                named::bash(&validation_script).add_env(("GITHUB_TOKEN", vars::GITHUB_TOKEN)),
+            ),
     )
 }
 
@@ -419,7 +456,10 @@ fn auto_release_preview(deps: &[&NamedJob]) -> (NamedJob, JobOutput) {
         .add_env(("GITHUB_TOKEN", token))
     }
 
-    let (authenticate, token) = steps::authenticate_as_zippy().into();
+    let (authenticate, token) = steps::authenticate_as_zippy()
+        .for_repository(steps::RepositoryTarget::current())
+        .with_permissions([(steps::TokenPermissions::Contents, Level::Write)])
+        .into();
     let auto_release_preview_step = auto_release_preview(&token);
     let release_published = StepOutput::new(&auto_release_preview_step, "release_published");
 
@@ -466,6 +506,7 @@ fn upload_release_assets(deps: &[&NamedJob], bundle: &ReleaseBundleJobs) -> Name
     named::job(
         dependant_job(&deps)
             .runs_on(runners::LINUX_MEDIUM)
+            .permissions(Permissions::default().contents(Level::Write))
             .add_step(download_workflow_artifacts())
             .add_step(steps::script("ls -lR ./artifacts"))
             .add_step(prep_release_artifacts())
@@ -489,6 +530,7 @@ fn create_draft_release() -> NamedJob {
     }
 
     let (authenticate_step, token) = steps::authenticate_as_zippy()
+        .for_repository(steps::RepositoryTarget::current())
         .with_permissions([(TokenPermissions::Contents, Level::Write)])
         .into();
 
