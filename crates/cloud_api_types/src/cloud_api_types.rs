@@ -18,6 +18,7 @@ pub use crate::plan::*;
 pub use crate::timestamp::Timestamp;
 
 pub const ZED_SYSTEM_ID_HEADER_NAME: &str = "x-zed-system-id";
+pub const SYNCED_SETTINGS_KIND_SETTINGS: &str = "settings";
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct GetAuthenticatedUserResponse {
@@ -108,30 +109,26 @@ pub struct SystemSettings {
     pub selected_organization_id: Option<OrganizationId>,
 }
 
+/// The document that the hosts of one settings sync group share.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncedSettings {
-    pub group_id: String,
-    pub document_id: String,
-    pub kind: String,
+    /// Grows by one with every accepted write; a write names the version it was made from.
     pub version: u64,
     pub schema_epoch: u64,
     pub doc: serde_json::Value,
-    pub updated_by_system_id: Option<String>,
-    #[serde(default)]
+    /// JSON pointer of a value to the write that last changed it.
     pub provenance: BTreeMap<String, SyncedSettingsPathProvenance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedSettingsPathProvenance {
     pub version: u64,
-    pub system_id: Option<String>,
+    pub system_id: String,
 }
-
-pub const SYNCED_SETTINGS_KIND_SETTINGS: &str = "settings";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSyncedSettingsResponse {
-    #[serde(default)]
+    /// `None` when this host has not joined a group.
     pub group_id: Option<String>,
     pub synced_settings: Option<SyncedSettings>,
 }
@@ -139,20 +136,18 @@ pub struct GetSyncedSettingsResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateSyncedSettingsBody {
     pub kind: String,
+    /// The group that `doc` was merged for; the write is refused when the host left it.
+    pub group_id: String,
+    /// `None` creates the group's document.
     pub base_version: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_document_id: Option<String>,
     pub schema_epoch: u64,
     pub doc: serde_json::Value,
-    pub expected_group_id: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// JSON pointers, `*` matching any one key, of what the group keeps out of the cloud.
     pub exclusions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateSyncedSettingsResponse {
-    pub group_id: String,
-    pub document_id: String,
     pub version: u64,
 }
 
@@ -162,7 +157,6 @@ pub struct SyncedSettingsHost {
     pub label: String,
     pub group_id: String,
     pub last_synced_at: Option<Timestamp>,
-    pub last_synced_version: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -183,35 +177,47 @@ pub struct JoinSyncedSettingsGroupBody {
     pub group: SyncedSettingsGroupTarget,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JoinSyncedSettingsGroupResponse {
+    pub host: SyncedSettingsHost,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateSyncedSettingsHostBody {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<SyncedSettingsGroupTarget>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateSyncedSettingsHostResponse {
+    pub host: SyncedSettingsHost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedSettingsRevisionSummary {
+    pub version: u64,
+    pub created_at: Timestamp,
+    pub system_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSyncedSettingsHistoryResponse {
+    pub group_id: Option<String>,
+    pub revisions: Vec<SyncedSettingsRevisionSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncedSettingsRevision {
     pub version: u64,
     pub created_at: Timestamp,
-    pub system_id: Option<String>,
+    pub system_id: String,
     pub schema_epoch: u64,
     pub doc: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ListSyncedSettingsHistoryResponse {
-    #[serde(default)]
-    pub group_id: Option<String>,
-    pub revisions: Vec<SyncedSettingsRevision>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SyncedSettingsErasureScope {
-    Group,
-    Account,
+pub struct GetSyncedSettingsRevisionResponse {
+    pub group_id: String,
+    pub revision: SyncedSettingsRevision,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]

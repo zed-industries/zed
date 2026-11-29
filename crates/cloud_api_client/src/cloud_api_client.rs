@@ -2,6 +2,7 @@ mod llm_token;
 mod websocket;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 pub use cloud_api_types::*;
@@ -15,6 +16,9 @@ use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 pub use llm_token::LlmApiToken;
+
+const SYNCED_SETTINGS_PATH: &str = "/client/synced_settings";
+const SYNCED_SETTINGS_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Credentials {
     user_id: u32,
@@ -65,12 +69,6 @@ pub struct CloudApiClient {
     authentication: Authentication,
 }
 
-#[derive(Debug)]
-pub enum UpdateSyncedSettingsResult {
-    Written(UpdateSyncedSettingsResponse),
-    Conflict(GetSyncedSettingsResponse),
-}
-
 impl CloudApiClient {
     pub fn new(http_client: Arc<HttpClientWithUrl>) -> Self {
         Self {
@@ -92,18 +90,18 @@ impl CloudApiClient {
         self.credentials.read().is_some()
     }
 
-    pub fn user_id(&self) -> Option<u32> {
-        self.credentials
-            .read()
-            .as_ref()
-            .map(|credentials| credentials.user_id)
-    }
-
     pub fn set_credentials(&self, user_id: u32, access_token: String) {
         *self.credentials.write() = Some(Credentials {
             user_id,
             access_token,
         });
+    }
+
+    pub fn user_id(&self) -> Option<u32> {
+        self.credentials
+            .read()
+            .as_ref()
+            .map(|credentials| credentials.user_id)
     }
 
     pub fn clear_credentials(&self) {
@@ -187,7 +185,7 @@ impl CloudApiClient {
         body: impl Into<AsyncBody>,
     ) -> Result<T, ClientApiError> {
         let mut response = self
-            .send_authenticated_request(request_builder, body, None)
+            .send_authenticated_request(request_builder, body)
             .await?;
         Self::read_response_json(&mut response).await
     }
@@ -196,7 +194,17 @@ impl CloudApiClient {
         &self,
         request_builder: request::Builder,
         body: impl Into<AsyncBody>,
-        expected_user_id: Option<u32>,
+    ) -> Result<Response<AsyncBody>, ClientApiError> {
+        self.send_request_as(None, request_builder, body).await
+    }
+
+    /// With `user_id`, fails with `NotSignedIn` unless the request goes out with the
+    /// credentials of that account.
+    async fn send_request_as(
+        &self,
+        user_id: Option<u32>,
+        request_builder: request::Builder,
+        body: impl Into<AsyncBody>,
     ) -> Result<Response<AsyncBody>, ClientApiError> {
         let request = if matches!(self.authentication, Authentication::Session) {
             build_request(request_builder, body, None)
@@ -205,9 +213,7 @@ impl CloudApiClient {
             let credentials = self.credentials.read();
             let credentials = credentials
                 .as_ref()
-                .filter(|credentials| {
-                    expected_user_id.is_none_or(|user_id| user_id == credentials.user_id)
-                })
+                .filter(|credentials| user_id.is_none_or(|user_id| user_id == credentials.user_id))
                 .ok_or(ClientApiError::NotSignedIn)?;
             build_request(request_builder, body, Some(credentials))
                 .map_err(ClientApiError::RequestBuildFailed)?
@@ -256,6 +262,204 @@ impl CloudApiClient {
         Ok(body)
     }
 
+    pub async fn get_synced_settings(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        kind: &str,
+    ) -> Result<GetSyncedSettingsResponse, ClientApiError> {
+        let url = self.synced_settings_url(&[], &[("kind", kind)])?;
+        self.send_synced_settings_request(
+            user_id,
+            system_id,
+            Method::GET,
+            url,
+            AsyncBody::default(),
+        )
+        .await
+    }
+
+    pub async fn update_synced_settings(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        body: UpdateSyncedSettingsBody,
+    ) -> Result<UpdateSyncedSettingsResponse, ClientApiError> {
+        let url = self.synced_settings_url(&[], &[])?;
+        self.send_synced_settings_request(user_id, system_id, Method::PUT, url, Json(body))
+            .await
+    }
+
+    /// Erases the documents of one group or, without a group, every group and host of the account.
+    pub async fn erase_synced_settings(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        group_id: Option<&str>,
+    ) -> Result<(), ClientApiError> {
+        let url = match group_id {
+            Some(group_id) => {
+                self.synced_settings_url(&[], &[("scope", "group"), ("group_id", group_id)])?
+            }
+            None => self.synced_settings_url(&[], &[("scope", "account")])?,
+        };
+        self.send_synced_settings_delete(user_id, system_id, url)
+            .await
+    }
+
+    pub async fn list_synced_settings_hosts(
+        &self,
+        user_id: u32,
+        system_id: &str,
+    ) -> Result<ListSyncedSettingsHostsResponse, ClientApiError> {
+        let url = self.synced_settings_url(&["hosts"], &[])?;
+        self.send_synced_settings_request(
+            user_id,
+            system_id,
+            Method::GET,
+            url,
+            AsyncBody::default(),
+        )
+        .await
+    }
+
+    /// Registers this host in a group, or moves it there.
+    pub async fn join_synced_settings_group(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        body: JoinSyncedSettingsGroupBody,
+    ) -> Result<JoinSyncedSettingsGroupResponse, ClientApiError> {
+        let url = self.synced_settings_url(&["hosts", "current"], &[])?;
+        self.send_synced_settings_request(user_id, system_id, Method::PUT, url, Json(body))
+            .await
+    }
+
+    pub async fn update_synced_settings_host(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        host_system_id: &str,
+        body: UpdateSyncedSettingsHostBody,
+    ) -> Result<UpdateSyncedSettingsHostResponse, ClientApiError> {
+        let url = self.synced_settings_url(&["hosts", host_system_id], &[])?;
+        self.send_synced_settings_request(user_id, system_id, Method::PATCH, url, Json(body))
+            .await
+    }
+
+    pub async fn delete_synced_settings_host(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        host_system_id: &str,
+    ) -> Result<(), ClientApiError> {
+        let url = self.synced_settings_url(&["hosts", host_system_id], &[])?;
+        self.send_synced_settings_delete(user_id, system_id, url)
+            .await
+    }
+
+    pub async fn list_synced_settings_history(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        kind: &str,
+    ) -> Result<ListSyncedSettingsHistoryResponse, ClientApiError> {
+        let url = self.synced_settings_url(&["history"], &[("kind", kind)])?;
+        self.send_synced_settings_request(
+            user_id,
+            system_id,
+            Method::GET,
+            url,
+            AsyncBody::default(),
+        )
+        .await
+    }
+
+    pub async fn get_synced_settings_revision(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        kind: &str,
+        version: u64,
+    ) -> Result<GetSyncedSettingsRevisionResponse, ClientApiError> {
+        let version = version.to_string();
+        let url = self.synced_settings_url(&["history", &version], &[("kind", kind)])?;
+        self.send_synced_settings_request(
+            user_id,
+            system_id,
+            Method::GET,
+            url,
+            AsyncBody::default(),
+        )
+        .await
+    }
+
+    fn synced_settings_url(
+        &self,
+        segments: &[&str],
+        query: &[(&str, &str)],
+    ) -> Result<Url, ClientApiError> {
+        let mut url = self
+            .http_client
+            .build_zed_cloud_url(SYNCED_SETTINGS_PATH)
+            .map_err(ClientApiError::RequestBuildFailed)?;
+        url.path_segments_mut()
+            .map_err(|()| ClientApiError::RequestBuildFailed(anyhow!("invalid Zed Cloud URL")))?
+            .extend(segments);
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        Ok(url)
+    }
+
+    async fn send_synced_settings_request<T: DeserializeOwned>(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        method: Method,
+        url: Url,
+        body: impl Into<AsyncBody>,
+    ) -> Result<T, ClientApiError> {
+        let mut response = self
+            .send_synced_settings(user_id, system_id, method, url, body)
+            .await?;
+        Self::read_response_json(&mut response).await
+    }
+
+    async fn send_synced_settings_delete(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        url: Url,
+    ) -> Result<(), ClientApiError> {
+        self.send_synced_settings(
+            user_id,
+            system_id,
+            Method::DELETE,
+            url,
+            AsyncBody::default(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn send_synced_settings(
+        &self,
+        user_id: u32,
+        system_id: &str,
+        method: Method,
+        url: Url,
+        body: impl Into<AsyncBody>,
+    ) -> Result<Response<AsyncBody>, ClientApiError> {
+        let request_builder = Request::builder()
+            .method(method)
+            .uri(url.as_ref())
+            .timeout(SYNCED_SETTINGS_REQUEST_TIMEOUT)
+            .header(ZED_SYSTEM_ID_HEADER_NAME, system_id);
+        self.send_request_as(Some(user_id), request_builder, body)
+            .await
+    }
+
     pub async fn validate_credentials(&self, user_id: u32, access_token: &str) -> Result<bool> {
         let request = build_request(
             Request::builder().method(Method::GET).uri(
@@ -288,242 +492,6 @@ impl CloudApiClient {
         }
     }
 
-    pub async fn get_synced_settings(
-        &self,
-        expected_user_id: u32,
-        system_id: Option<String>,
-        kind: &str,
-    ) -> Result<GetSyncedSettingsResponse, ClientApiError> {
-        let request_builder = Request::builder()
-            .method(Method::GET)
-            .uri(
-                self.http_client
-                    .build_zed_cloud_url_with_query("/client/synced_settings", [("kind", kind)])
-                    .map_err(ClientApiError::RequestBuildFailed)?
-                    .as_ref(),
-            )
-            .when_some(system_id, |builder, system_id| {
-                builder.header(ZED_SYSTEM_ID_HEADER_NAME, system_id)
-            });
-
-        let mut response = self
-            .send_authenticated_request(
-                request_builder,
-                AsyncBody::default(),
-                Some(expected_user_id),
-            )
-            .await?;
-        Self::read_response_json(&mut response).await
-    }
-
-    pub async fn update_synced_settings(
-        &self,
-        expected_user_id: u32,
-        system_id: Option<String>,
-        body: UpdateSyncedSettingsBody,
-    ) -> Result<UpdateSyncedSettingsResult, ClientApiError> {
-        let request_builder = Request::builder()
-            .method(Method::PUT)
-            .uri(
-                self.http_client
-                    .build_zed_cloud_url("/client/synced_settings")
-                    .map_err(ClientApiError::RequestBuildFailed)?
-                    .as_ref(),
-            )
-            .when_some(system_id, |builder, system_id| {
-                builder.header(ZED_SYSTEM_ID_HEADER_NAME, system_id)
-            });
-
-        let response = match self
-            .send_authenticated_request(request_builder, Json(body), Some(expected_user_id))
-            .await
-        {
-            Ok(mut response) => {
-                Self::read_response_json::<UpdateSyncedSettingsResponse>(&mut response).await
-            }
-            Err(error) => Err(error),
-        };
-        match response {
-            Ok(response) => Ok(UpdateSyncedSettingsResult::Written(response)),
-            Err(ClientApiError::ServerError { status, body, .. })
-                if status == StatusCode::CONFLICT =>
-            {
-                let current = serde_json::from_str::<GetSyncedSettingsResponse>(&body)
-                    .map_err(|error| ClientApiError::InvalidResponse(error.into()))?;
-                Ok(UpdateSyncedSettingsResult::Conflict(current))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    pub async fn list_synced_settings_hosts(
-        &self,
-        expected_user_id: u32,
-        system_id: Option<String>,
-    ) -> Result<ListSyncedSettingsHostsResponse, ClientApiError> {
-        let url = self
-            .http_client
-            .build_zed_cloud_url("/client/synced_settings/hosts")
-            .map_err(ClientApiError::RequestBuildFailed)?;
-        self.send_synced_settings_json_request(
-            Method::GET,
-            url,
-            expected_user_id,
-            system_id,
-            AsyncBody::default(),
-        )
-        .await
-    }
-
-    pub async fn join_synced_settings_group(
-        &self,
-        expected_user_id: u32,
-        system_id: Option<String>,
-        body: JoinSyncedSettingsGroupBody,
-    ) -> Result<SyncedSettingsHost, ClientApiError> {
-        let url = self
-            .http_client
-            .build_zed_cloud_url("/client/synced_settings/hosts/current")
-            .map_err(ClientApiError::RequestBuildFailed)?;
-        self.send_synced_settings_json_request(
-            Method::PUT,
-            url,
-            expected_user_id,
-            system_id,
-            Json(body),
-        )
-        .await
-    }
-
-    pub async fn update_synced_settings_host(
-        &self,
-        expected_user_id: u32,
-        system_id: Option<String>,
-        host_system_id: &str,
-        body: UpdateSyncedSettingsHostBody,
-    ) -> Result<SyncedSettingsHost, ClientApiError> {
-        let url = self.synced_settings_host_url(host_system_id)?;
-        self.send_synced_settings_json_request(
-            Method::PATCH,
-            url,
-            expected_user_id,
-            system_id,
-            Json(body),
-        )
-        .await
-    }
-
-    pub async fn delete_synced_settings_host(
-        &self,
-        expected_user_id: u32,
-        system_id: Option<String>,
-        host_system_id: &str,
-    ) -> Result<(), ClientApiError> {
-        let url = self.synced_settings_host_url(host_system_id)?;
-        self.send_synced_settings_request(Method::DELETE, url, expected_user_id, system_id)
-            .await
-    }
-
-    pub async fn list_synced_settings_history(
-        &self,
-        expected_user_id: u32,
-        system_id: Option<String>,
-        kind: &str,
-        limit: u32,
-    ) -> Result<ListSyncedSettingsHistoryResponse, ClientApiError> {
-        let url = self
-            .http_client
-            .build_zed_cloud_url_with_query(
-                "/client/synced_settings/history",
-                [("kind", kind.to_string()), ("limit", limit.to_string())],
-            )
-            .map_err(ClientApiError::RequestBuildFailed)?;
-        self.send_synced_settings_json_request(
-            Method::GET,
-            url,
-            expected_user_id,
-            system_id,
-            AsyncBody::default(),
-        )
-        .await
-    }
-
-    pub async fn erase_synced_settings(
-        &self,
-        expected_user_id: u32,
-        system_id: Option<String>,
-        scope: SyncedSettingsErasureScope,
-        expected_group_id: Option<String>,
-    ) -> Result<(), ClientApiError> {
-        let scope = match scope {
-            SyncedSettingsErasureScope::Group => "group",
-            SyncedSettingsErasureScope::Account => "account",
-        };
-        let mut query = Vec::from([("scope", scope.to_string())]);
-        query.extend(expected_group_id.map(|group_id| ("group_id", group_id)));
-        let url = self
-            .http_client
-            .build_zed_cloud_url_with_query("/client/synced_settings", query)
-            .map_err(ClientApiError::RequestBuildFailed)?;
-        self.send_synced_settings_request(Method::DELETE, url, expected_user_id, system_id)
-            .await
-    }
-
-    fn synced_settings_host_url(&self, host_system_id: &str) -> Result<Url, ClientApiError> {
-        let mut url = self
-            .http_client
-            .build_zed_cloud_url("/client/synced_settings/hosts")
-            .map_err(ClientApiError::RequestBuildFailed)?;
-        url.path_segments_mut()
-            .map_err(|()| {
-                ClientApiError::RequestBuildFailed(anyhow!("Zed Cloud URL cannot be a base"))
-            })?
-            .push(host_system_id);
-        Ok(url)
-    }
-
-    async fn send_synced_settings_json_request<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        url: Url,
-        expected_user_id: u32,
-        system_id: Option<String>,
-        body: impl Into<AsyncBody>,
-    ) -> Result<T, ClientApiError> {
-        let request_builder = Request::builder()
-            .method(method)
-            .uri(url.as_ref())
-            .when_some(system_id, |builder, system_id| {
-                builder.header(ZED_SYSTEM_ID_HEADER_NAME, system_id)
-            });
-        let mut response = self
-            .send_authenticated_request(request_builder, body, Some(expected_user_id))
-            .await?;
-        Self::read_response_json(&mut response).await
-    }
-
-    async fn send_synced_settings_request(
-        &self,
-        method: Method,
-        url: Url,
-        expected_user_id: u32,
-        system_id: Option<String>,
-    ) -> Result<(), ClientApiError> {
-        let request_builder = Request::builder()
-            .method(method)
-            .uri(url.as_ref())
-            .when_some(system_id, |builder, system_id| {
-                builder.header(ZED_SYSTEM_ID_HEADER_NAME, system_id)
-            });
-        self.send_authenticated_request(
-            request_builder,
-            AsyncBody::default(),
-            Some(expected_user_id),
-        )
-        .await?;
-        Ok(())
-    }
-
     pub async fn submit_agent_feedback(&self, body: SubmitAgentThreadFeedbackBody) -> Result<()> {
         let request = Request::builder().method(Method::POST).uri(
             self.http_client
@@ -531,12 +499,8 @@ impl CloudApiClient {
                 .as_ref(),
         );
 
-        self.send_authenticated_request(
-            request,
-            AsyncBody::from(serde_json::to_string(&body)?),
-            None,
-        )
-        .await?;
+        self.send_authenticated_request(request, AsyncBody::from(serde_json::to_string(&body)?))
+            .await?;
         Ok(())
     }
 
@@ -550,12 +514,8 @@ impl CloudApiClient {
                 .as_ref(),
         );
 
-        self.send_authenticated_request(
-            request,
-            AsyncBody::from(serde_json::to_string(&body)?),
-            None,
-        )
-        .await?;
+        self.send_authenticated_request(request, AsyncBody::from(serde_json::to_string(&body)?))
+            .await?;
         Ok(())
     }
 
@@ -569,12 +529,8 @@ impl CloudApiClient {
                 .as_ref(),
         );
 
-        self.send_authenticated_request(
-            request,
-            AsyncBody::from(serde_json::to_string(&body)?),
-            None,
-        )
-        .await?;
+        self.send_authenticated_request(request, AsyncBody::from(serde_json::to_string(&body)?))
+            .await?;
         Ok(())
     }
 }

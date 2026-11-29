@@ -300,11 +300,12 @@ async fn write_keymap_migration(fs: Arc<dyn Fs>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn write_settings_migration(fs: Arc<dyn Fs>) -> Result<()> {
+async fn write_settings_migration(fs: Arc<dyn Fs>) -> Result<()> {
     let old_text = SettingsStore::load_settings(&fs).await?;
     let Ok(Some(new_text)) = migrate_settings(&old_text) else {
         return Ok(());
     };
+    let new_text = settings_sync::keep_exclusions_through_migration(&old_text, new_text)?;
     let settings_path = paths::settings_file().as_path();
     if fs.is_file(settings_path).await {
         fs.atomic_write(paths::settings_backup_file().to_path_buf(), old_text)

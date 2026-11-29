@@ -537,6 +537,41 @@ fn general_page(cx: &App) -> SettingsPage {
         ]
     }
 
+    fn settings_sync_section(cx: &App) -> Vec<SettingsPageItem> {
+        use feature_flags::{FeatureFlagAppExt as _, SettingsSyncFeatureFlag};
+
+        if !cx.has_flag::<SettingsSyncFeatureFlag>() {
+            return Vec::new();
+        }
+        vec![
+            SettingsPageItem::SectionHeader("Settings Sync"),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Settings Sync".into(),
+                description: Some(
+                    "Keep your settings in step across your devices, and see what is synced."
+                        .into(),
+                ),
+                button_text: "Open Settings Sync".into(),
+                on_click: Arc::new(|settings_window, window, cx| {
+                    let Some(original_window) = settings_window.original_window else {
+                        return;
+                    };
+                    original_window
+                        .update(cx, |_workspace, original_window, cx| {
+                            original_window.dispatch_action(
+                                zed_actions::settings_sync::OpenStatus.boxed_clone(),
+                                cx,
+                            );
+                            original_window.activate_window();
+                        })
+                        .ok();
+                    window.remove_window();
+                }),
+                files: USER,
+            }),
+        ]
+    }
+
     SettingsPage {
         title: "General",
         items: concat_sections!(
@@ -548,6 +583,7 @@ fn general_page(cx: &App) -> SettingsPage {
             privacy_section(),
             auto_update_section(),
             extensions_section(),
+            settings_sync_section(cx),
         )
         .into(),
     }

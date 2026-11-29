@@ -3095,14 +3095,4 @@
       "enabled": false,
     },
   },
-  // Opt-in sync of settings.json across this account's machines via Zed Cloud.
-  "settings_sync": {
-    // Whether settings sync is enabled on this device. Device-local:
-    // enabling on one machine never flips it on another.
-    "enabled": false,
-    // JSON pointers of settings that each device keeps for itself and never uploads, for example "/buffer_font_size" or "/lsp/*/initialization_options".
-    // `*` matches one key and `**` matches any number of keys.
-    // Merged with the built-in exclusions for environment variables, headers, OAuth clients, API keys, proxies, server URLs, audio devices and remote connections.
-    "exclude": [],
-  },
 }

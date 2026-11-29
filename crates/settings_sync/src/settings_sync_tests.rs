@@ -1,3803 +1,3436 @@
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use cloud_api_client::ClientApiError;
+use anyhow::Result;
+use cloud_api_client::{ClientApiError, SyncedSettings, SyncedSettingsGroupTarget};
 use feature_flags::FeatureFlagAppExt as _;
-use fs::{FakeFs, Fs as _};
+use fs::{FakeFs, FileLockKind, Fs as _, RemoveOptions};
 use futures::FutureExt as _;
-use futures::channel::oneshot;
-use gpui::{AppContext as _, Entity, TestAppContext};
+use gpui::{AppContext as _, Entity, TestAppContext, UpdateGlobal as _};
 use http_client::StatusCode;
-use parking_lot::Mutex;
-use rand::rngs::StdRng;
-use rand::{Rng as _, SeedableRng as _};
-use serde_json::json;
+use indoc::indoc;
+use serde_json::{Value, json};
 use settings::SettingsStore;
 
 use crate::classifier::DocumentClassifier;
+use crate::document::{
+    BUILT_IN_SETTINGS_EXCLUSIONS, DocumentSpec, FirstSyncChoice, FirstSyncPreview, Plan, PlanError,
+    PlanInput, SCHEMA_EPOCH_BUMPS, SyncBase, SyncPlan, keep_exclusions_through_migration, plan,
+    restored_text, reverted_text,
+};
 use crate::engine::{
-    ConflictBatch, FirstSyncChoice, FirstSyncPreview, MAX_PUSH_ATTEMPTS, PauseReason,
-    PendingDecision, SYNC_DEBOUNCE, SettingsSyncEngine, SettingsSyncEvent, SyncActivity, SyncState,
-    SyncedDocument, load_state,
+    BACKUPS_LOCK_TIMEOUT, EraseScope, MAX_PUSH_ATTEMPTS, PendingDecision, RECONCILE_INTERVAL,
+    RETRY_INITIAL_DELAY, SYNC_DEBOUNCE, SettingsSyncEngine, StopReason, SyncConflict, SyncState,
+    SyncStatus, load_state,
 };
 use crate::merge::{
-    BUILT_IN_EXCLUSIONS, ExclusionPattern, ExclusionSet, PathMap, apply_ops_to_text,
-    apply_target_to_text, diff_paths, flatten_doc, merge_three_way, unflatten,
+    Conflict, Exclusions, Node, apply_to_text, canonical, diff, get_in, merge, parse_document,
+    set_in, target, view,
 };
 use crate::server::{
-    FAKE_ACCOUNT_ID, FakeSettingsSyncBackend, FakeSettingsSyncServer, SyncNotImplementedError,
-    map_server_error,
+    FakeSettingsSyncBackend, FakeSettingsSyncServer, ServerError, SettingsSyncServer as _,
 };
-use crate::strategy::SettingsJsonStrategy;
 use crate::sync_path::SyncPath;
 
 #[test]
-fn test_flatten_descends_into_schema_containers() {
-    let classifier = DocumentClassifier::for_user_settings();
-    let doc = json!({
-        "buffer_font_size": 15,
-        "macos": { "buffer_font_size": 16 },
-        "windows": { "buffer_font_size": 14 },
-        "languages": { "Rust": { "tab_size": 4 } },
-        "profiles": { "Presenting": { "settings": { "buffer_font_size": 22 } } },
-        "preview": { "telemetry": { "metrics": false } },
-        "log": { "client": "warn" },
-    });
-    let paths = flatten_doc(&classifier, &doc);
-    let flattened = paths
-        .iter()
-        .map(|(path, value)| (path.to_string(), value.clone()))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        flattened,
-        vec![
-            ("/buffer_font_size".to_string(), json!(15)),
-            ("/languages/Rust/tab_size".to_string(), json!(4)),
-            ("/log/client".to_string(), json!("warn")),
-            ("/macos/buffer_font_size".to_string(), json!(16)),
-            ("/preview/telemetry/metrics".to_string(), json!(false)),
-            (
-                "/profiles/Presenting/settings/buffer_font_size".to_string(),
-                json!(22)
-            ),
-            ("/windows/buffer_font_size".to_string(), json!(14)),
-        ]
-    );
-}
-
-#[test]
-fn test_flatten_keeps_enum_objects_atomic() {
-    let classifier = DocumentClassifier::for_user_settings();
-    let doc = json!({
-        "languages": {
-            "Rust": {
-                "formatter": { "external": { "command": "rustfmt", "arguments": [] } }
-            }
-        }
-    });
-    let paths = flatten_doc(&classifier, &doc);
-    assert_eq!(
-        paths.get(&SyncPath::from_segments(["languages", "Rust", "formatter"])),
-        Some(&json!({ "external": { "command": "rustfmt", "arguments": [] } }))
-    );
-
-    let doc = json!({
-        "agent": {
-            "default_model": { "provider": "anthropic", "model": "m1" },
-            "profiles": { "review": { "name": "Review", "tools": { "terminal": true } } }
-        }
-    });
-    let paths = flatten_doc(&classifier, &doc);
-    assert_eq!(
+fn test_view_holds_only_what_syncs() {
+    let spec = test_spec();
+    let cases = [
         (
-            paths.get(&SyncPath::from_segments(["agent", "default_model"])),
-            paths.get(&SyncPath::from_segments(["agent", "profiles", "review"])),
+            "null members, empty containers and the device switch are not synced",
+            json!({
+                "theme": null,
+                "terminal": {},
+                "languages": { "Rust": { "tab_size": null } },
+                "settings_sync": { "enabled": true },
+                "font_size": 15.0,
+            }),
+            json!([]),
+            json!({ "font_size": 15 }),
         ),
         (
-            Some(&json!({ "provider": "anthropic", "model": "m1" })),
-            Some(&json!({ "name": "Review", "tools": { "terminal": true } })),
-        )
-    );
-}
-
-#[test]
-fn test_flatten_keeps_unknown_keys_atomic() {
-    let classifier = DocumentClassifier::for_user_settings();
-    let doc = json!({
-        "some_future_setting": { "nested": { "a": 1 } },
-    });
-    let paths = flatten_doc(&classifier, &doc);
-    assert_eq!(
-        paths.get(&SyncPath::from_segments(["some_future_setting"])),
-        Some(&json!({ "nested": { "a": 1 } }))
-    );
-}
-
-#[test]
-fn test_flatten_arrays_are_leaves() {
-    let classifier = DocumentClassifier::for_user_settings();
-    let doc = json!({
-        "ui_font_fallbacks": ["Menlo", "Monaco"],
-    });
-    let paths = flatten_doc(&classifier, &doc);
-    assert_eq!(
-        paths.get(&SyncPath::from_segments(["ui_font_fallbacks"])),
-        Some(&json!(["Menlo", "Monaco"]))
-    );
-}
-
-#[test]
-fn test_unflatten_round_trip() {
-    let classifier = DocumentClassifier::for_user_settings();
-    let doc = json!({
-        "buffer_font_size": 15,
-        "macos": { "buffer_font_size": 16 },
-        "languages": { "Rust": { "tab_size": 4 } },
-    });
-    let paths = flatten_doc(&classifier, &doc);
-    assert_eq!(unflatten(&paths), doc);
-}
-
-#[test]
-fn test_merge_three_way_table() {
-    let base = path_map(&[
-        ("/a", json!(1)),
-        ("/b", json!(1)),
-        ("/c", json!(1)),
-        ("/d", json!(1)),
-        ("/e", json!(1)),
-        ("/f", json!(1)),
-        ("/g", json!(1)),
-    ]);
-    let local = path_map(&[
-        ("/a", json!(1)),
-        ("/b", json!(2)),
-        ("/c", json!(1)),
-        ("/d", json!(3)),
-        ("/e", json!(4)),
-        ("/g", json!(2)),
-        ("/h", json!(9)),
-    ]);
-    let remote = path_map(&[
-        ("/a", json!(1)),
-        ("/b", json!(1)),
-        ("/c", json!(2)),
-        ("/d", json!(3)),
-        ("/e", json!(5)),
-        ("/f", json!(1)),
-        ("/i", json!(8)),
-    ]);
-
-    let merge = merge_three_way(&base, &local, &remote);
-
-    assert_eq!(
-        merge.merged,
-        path_map(&[
-            ("/a", json!(1)),
-            ("/b", json!(2)),
-            ("/c", json!(2)),
-            ("/d", json!(3)),
-            ("/e", json!(5)),
-            ("/h", json!(9)),
-            ("/i", json!(8)),
-        ])
-    );
-    let conflict_paths = merge
-        .conflicts
-        .iter()
-        .map(|conflict| conflict.path.to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(conflict_paths, vec!["/e".to_string(), "/g".to_string()]);
-}
-
-#[test]
-fn test_merge_delete_vs_change_conflicts() {
-    let base = path_map(&[("/a", json!(1)), ("/b", json!(1))]);
-    let local = path_map(&[("/b", json!(2))]);
-    let remote = path_map(&[("/a", json!(2))]);
-
-    let merge = merge_three_way(&base, &local, &remote);
-
-    assert_eq!(merge.merged, path_map(&[("/a", json!(2))]));
-    let conflict_paths = merge
-        .conflicts
-        .iter()
-        .map(|conflict| conflict.path.to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(conflict_paths, vec!["/a".to_string(), "/b".to_string()]);
-}
-
-#[test]
-fn test_merge_no_base_unions_disjoint_paths() {
-    let local = path_map(&[("/a", json!(1)), ("/shared", json!("local"))]);
-    let remote = path_map(&[("/b", json!(2)), ("/shared", json!("remote"))]);
-
-    let merge = merge_three_way(&PathMap::default(), &local, &remote);
-
-    assert_eq!(
-        merge.merged,
-        path_map(&[
-            ("/a", json!(1)),
-            ("/b", json!(2)),
-            ("/shared", json!("remote")),
-        ])
-    );
-    assert_eq!(merge.conflicts.len(), 1);
-    assert_eq!(merge.conflicts[0].path.to_string(), "/shared");
-}
-
-#[test]
-fn test_merge_is_idempotent_when_idle() {
-    let doc = path_map(&[("/a", json!(1)), ("/b", json!({"x": 2}))]);
-    let merge = merge_three_way(&doc, &doc, &doc);
-    assert_eq!(merge.merged, doc);
-    assert_eq!(merge.conflicts, Vec::new());
-}
-
-#[test]
-fn test_merge_three_way_randomized_properties() {
-    let path_pool = ["/a", "/b", "/c", "/d/x", "/d/y", "/e/f/g", "/h", "/i"];
-    let value_pool = [
-        json!(1),
-        json!(2),
-        json!("x"),
-        json!(true),
-        json!(null),
-        json!({ "k": 1 }),
-        json!([1, 2]),
+            "an exclusion covers its subtree and leaves siblings",
+            json!({ "terminal": { "env": { "TOKEN": "secret" }, "font_size": 12.5 }, "theme": "One" }),
+            json!(["/theme"]),
+            json!({ "terminal": { "font_size": 12.5 }, "settings_sync": { "exclude": ["/theme"] } }),
+        ),
+        (
+            "an exclusion splits an atomic value, a wildcard matches one key",
+            json!({ "servers": {
+                "a": { "command": "run", "env": { "KEY": "secret" }, "args": [1.0, null] },
+                "env": { "command": "env" },
+            } }),
+            json!([]),
+            json!({ "servers": { "a": { "command": "run", "args": [1, null] }, "env": { "command": "env" } } }),
+        ),
+        (
+            "a pointer into a list keeps the whole list, one into a scalar keeps nothing",
+            json!({ "unknown": { "list": ["a", "b"], "scalar": 1, "a/b": { "~c": 1, "d": 2 } } }),
+            json!([
+                "/unknown/list/0",
+                "/unknown/scalar/unit",
+                "/unknown/a~1b/~0c",
+                "/unknown/list/0"
+            ]),
+            json!({
+                "unknown": { "scalar": 1, "a/b": { "d": 2 } },
+                "settings_sync": { "exclude": ["/unknown/a~1b/~0c", "/unknown/list/0", "/unknown/scalar/unit"] },
+            }),
+        ),
+        (
+            "values that the schema does not describe are leaves, null members inside go",
+            json!({ "unknown": { "nested": {}, "gone": null, "float": 0.30000000000000004 } }),
+            json!([]),
+            json!({ "unknown": { "nested": {}, "float": 0.3 } }),
+        ),
     ];
-
-    for seed in 0..512 {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let base = random_path_map(&mut rng, &path_pool, &value_pool);
-        let local = mutated_path_map(&mut rng, &base, &path_pool, &value_pool);
-        let remote = mutated_path_map(&mut rng, &base, &path_pool, &value_pool);
-
-        let merge = merge_three_way(&base, &local, &remote);
-        for pointer in path_pool {
-            let path = SyncPath::parse(pointer).unwrap();
-            let base_value = base.get(&path);
-            let local_value = local.get(&path);
-            let remote_value = remote.get(&path);
-            let merged_value = merge.merged.get(&path);
-            let conflicted = merge.conflicts.iter().any(|conflict| conflict.path == path);
-
-            let expect_conflict = local_value != base_value
-                && remote_value != base_value
-                && local_value != remote_value;
-            assert_eq!(conflicted, expect_conflict, "seed {seed}, path {pointer}");
-            if local_value == remote_value {
-                assert_eq!(merged_value, local_value, "seed {seed}, path {pointer}");
-            } else if local_value == base_value {
-                assert_eq!(merged_value, remote_value, "seed {seed}, path {pointer}");
-            } else if remote_value == base_value {
-                assert_eq!(merged_value, local_value, "seed {seed}, path {pointer}");
-            } else {
-                assert_eq!(merged_value, remote_value, "seed {seed}, path {pointer}");
-            }
+    for (name, mut document, exclude, expected) in cases {
+        if exclude != json!([]) {
+            document["settings_sync"] = json!({ "exclude": exclude });
         }
-
-        let idle = merge_three_way(&merge.merged, &merge.merged, &merge.merged);
-        assert_eq!(idle.merged, merge.merged, "seed {seed}");
-        assert_eq!(idle.conflicts, Vec::new(), "seed {seed}");
-
-        let remote_after_race = mutated_path_map(&mut rng, &remote, &path_pool, &value_pool);
-        let retry = merge_three_way(&base, &merge.merged, &remote_after_race);
-        for pointer in path_pool {
-            let path = SyncPath::parse(pointer).unwrap();
-            let retry_value = retry.merged.get(&path);
-            let merged_value = merge.merged.get(&path);
-            let race_value = remote_after_race.get(&path);
-            assert!(
-                retry_value == merged_value || retry_value == race_value,
-                "seed {seed}, path {pointer}: retry produced {retry_value:?}, \
-                 expected {merged_value:?} or {race_value:?}"
-            );
-            if merged_value == base.get(&path) {
-                assert_eq!(retry_value, race_value, "seed {seed}, path {pointer}");
-            }
-        }
+        let exclusions = spec.exclusions(Some(&exclude));
+        let root = Node::root(&spec.classifier, &exclusions);
+        assert_eq!(view(&root, &document), expected, "{name}");
     }
 }
 
 #[test]
-fn test_exclusions_strip_subtrees() {
-    let mut exclusions = ExclusionSet::built_in();
-    exclusions.insert(ExclusionPattern::parse("/macos/buffer_font_size").unwrap());
-
-    let mut paths = path_map(&[
-        ("/buffer_font_size", json!(15)),
-        ("/proxy", json!("socks5h://localhost:1080")),
-        ("/ssh_connections", json!([{ "host": "example" }])),
-        ("/audio/experimental.input_audio_device", json!("mic")),
-        ("/macos/buffer_font_size", json!(16)),
-        ("/macos/proxy", json!("socks5h://mac:1080")),
-        ("/settings_sync/enabled", json!(true)),
-        ("/settings_sync/exclude", json!(["/macos/buffer_font_size"])),
-    ]);
-    exclusions.strip(&mut paths);
-
-    assert_eq!(
-        paths,
-        path_map(&[
-            ("/buffer_font_size", json!(15)),
-            ("/settings_sync/exclude", json!(["/macos/buffer_font_size"])),
-        ])
-    );
-}
-
-#[test]
-fn test_exclusions_strip_ancestor_of_excluded_subpath() {
-    let mut exclusions = ExclusionSet::default();
-    exclusions.insert(ExclusionPattern::from_segments([
-        "audio",
-        "experimental.input_audio_device",
-    ]));
-
-    let local = path_map(&[
-        (
-            "/audio",
-            json!({
-                "experimental.input_audio_device": "mic",
-                "experimental.control_input_volume": true
-            }),
-        ),
-        ("/theme", json!("One Dark")),
-    ]);
-    let mut paths = local.clone();
-    exclusions.strip(&mut paths);
-    assert_eq!(
-        paths,
-        path_map(&[
-            (
-                "/audio",
-                json!({ "experimental.control_input_volume": true })
-            ),
-            ("/theme", json!("One Dark")),
-        ])
-    );
-
-    let merged = path_map(&[
-        (
-            "/audio",
-            json!({ "experimental.control_input_volume": false }),
-        ),
-        ("/theme", json!("One Light")),
-    ]);
-    assert_eq!(
-        exclusions.restore(&local, &merged),
-        path_map(&[
-            (
-                "/audio",
-                json!({
-                    "experimental.input_audio_device": "mic",
-                    "experimental.control_input_volume": false
-                }),
-            ),
-            ("/theme", json!("One Light")),
-        ])
-    );
-}
-
-#[test]
-fn test_exclusions_from_synced_list() {
-    let mut exclusions = ExclusionSet::built_in();
-    exclusions.extend_from_doc(&json!({
-        "settings_sync": { "exclude": ["/experimental_thing", "/languages/Rust"] },
-        "macos": { "settings_sync": { "exclude": ["/from_macos"] } },
-        "profiles": {
-            "Work": { "settings": { "settings_sync": { "exclude": ["/from_profile"] } } }
-        },
-    }));
-
-    let excluded = [
-        "/experimental_thing",
-        "/languages/Rust/tab_size",
-        "/languages/Go/tab_size",
-        "/from_macos",
-        "/from_profile",
-        "/language_models/lmstudio/api_key",
-        "/language_models/openai/custom_headers",
-        "/language_models/openai_compatible/local/custom_headers",
-        "/language_models/openai/api_url",
-    ]
-    .map(|pointer| exclusions.is_excluded(&SyncPath::parse(pointer).unwrap()));
-    assert_eq!(
-        excluded,
-        [true, true, false, true, true, true, true, true, false]
-    );
-}
-
-#[test]
-fn test_wildcard_exclusions() {
-    let exclusions = ExclusionSet::built_in();
-
-    assert_eq!(
-        exclusions.is_excluded(&SyncPath::parse("/lsp/rust-analyzer/binary/env").unwrap()),
-        true
-    );
-    assert_eq!(
-        exclusions
-            .is_excluded(&SyncPath::parse("/lsp/rust-analyzer/initialization_options").unwrap()),
-        false
-    );
-    assert_eq!(
-        exclusions.is_excluded(&SyncPath::parse("/terminal/env").unwrap()),
-        true
-    );
-    assert_eq!(
-        exclusions.is_excluded(&SyncPath::parse("/terminal/font_size").unwrap()),
-        false
-    );
-
-    let mut paths = path_map(&[
-        (
-            "/context_servers/some-mcp",
-            json!({ "source": "custom", "command": "server", "env": { "API_KEY": "secret" } }),
-        ),
-        ("/dap/lldb/env", json!({ "TOKEN": "secret" })),
-        (
-            "/agent_servers/custom-agent/env",
-            json!({ "KEY": "secret" }),
-        ),
-        ("/theme", json!("One Dark")),
-    ]);
-    exclusions.strip(&mut paths);
-    assert_eq!(
-        paths,
-        path_map(&[
-            (
-                "/context_servers/some-mcp",
-                json!({ "source": "custom", "command": "server" }),
-            ),
-            ("/theme", json!("One Dark")),
-        ])
-    );
-}
-
-#[test]
-fn test_built_in_exclusions_cover_profiles() {
-    let exclusions = ExclusionSet::built_in();
-
-    assert_eq!(
-        exclusions.is_excluded(&SyncPath::parse("/profiles/Work/settings/proxy").unwrap()),
-        true
-    );
-    assert_eq!(
-        exclusions
-            .is_excluded(&SyncPath::parse("/profiles/Work/settings/ssh_connections").unwrap()),
-        true
-    );
-    assert_eq!(
-        exclusions.is_excluded(&SyncPath::parse("/profiles/Work/settings/terminal/env").unwrap()),
-        true
-    );
-    assert_eq!(
-        exclusions.is_excluded(
-            &SyncPath::parse("/profiles/Work/settings/lsp/rust-analyzer/binary/env").unwrap()
-        ),
-        true
-    );
-    assert_eq!(
-        exclusions
-            .is_excluded(&SyncPath::parse("/profiles/Work/settings/buffer_font_size").unwrap()),
-        false
-    );
-    assert_eq!(
-        exclusions.is_excluded(&SyncPath::parse("/profiles/Work/base").unwrap()),
-        false
-    );
-}
-
-#[test]
-fn test_built_in_exclusions_redact_legacy_context_server_secrets() {
-    let classifier = DocumentClassifier::for_user_settings();
-    let text = r#"{
-        "context_servers": {
-            "escaped": {
-                "comm\u0061nd": { "path": "server", "args": ["--flag"], "env": { "TOKEN": "SECRET" } }
+fn test_canonical_numbers_survive_json_round_trips() {
+    let spec = test_spec();
+    let exclusions = Exclusions::default();
+    let root = Node::root(&spec.classifier, &exclusions);
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for round in 0..200_000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let float = match round % 3 {
+            0 => f64::from_bits(state),
+            1 => (state % 1_000_000_007) as f64 / 1e7,
+            _ => {
+                ((state >> 11) as f64 / (1u64 << 53) as f64) * 10f64.powi((state % 60) as i32 - 30)
             }
-        },
-        "macos": {
-            "context_servers": {
-                "legacy": {
-                    "command": { "path": "server", "env": { "TOKEN": "SECRET" } }
-                }
-            }
+        };
+        if !float.is_finite() {
+            continue;
         }
-    }"#;
-    let doc = settings_json::parse_json_with_comments::<serde_json::Value>(text).unwrap();
-    let mut paths = flatten_doc(&classifier, &doc);
-    ExclusionSet::built_in().strip(&mut paths);
-
-    assert_eq!(
-        unflatten(&paths),
-        json!({
-            "context_servers": {
-                "escaped": { "command": { "path": "server", "args": ["--flag"] } }
-            },
-            "macos": {
-                "context_servers": {
-                    "legacy": { "command": { "path": "server" } }
-                }
-            }
-        })
-    );
+        let uploaded = view(&root, &json!({ "font_size": float }));
+        let text = serde_json::to_string(&uploaded).unwrap();
+        let read_by_serde_json = serde_json::from_str::<Value>(&text).unwrap();
+        let read_as_settings = parse_document(&text).unwrap();
+        assert_eq!(
+            (
+                canonical(&read_by_serde_json),
+                view(&root, &read_by_serde_json),
+                view(&root, &read_as_settings)
+            ),
+            (uploaded.clone(), uploaded.clone(), uploaded),
+            "{float:e}"
+        );
+    }
 }
 
 #[test]
-fn test_any_depth_exclusions_redact_only_arrays_holding_a_match() {
-    let mut exclusions = ExclusionSet::default();
-    exclusions.extend_from_pointers(["/**/**/env"]);
-    let local = path_map(&[
-        ("/file_scan_exclusions", json!(["**/.git"])),
-        ("/terminal/env", json!({ "TOKEN": "SECRET" })),
+fn test_three_way_merge_rules() {
+    let spec = test_spec();
+    let exclusions = spec.exclusions(None);
+    let root = Node::root(&spec.classifier, &exclusions);
+    let cases = [
         (
-            "/terminal/shell",
-            json!({ "program": "fish", "env": { "A": "B" } }),
+            "each side's own change is kept, an equal change of both is no conflict",
+            json!({ "theme": "One", "font_size": 14, "languages": { "Rust": { "tab_size": 4 } } }),
+            json!({ "theme": "Two", "font_size": 16, "languages": { "Rust": { "tab_size": 4 } } }),
+            json!({ "theme": "One", "font_size": 16, "languages": { "Rust": { "tab_size": 2 } } }),
+            json!({ "theme": "Two", "font_size": 16, "languages": { "Rust": { "tab_size": 2 } } }),
+            Vec::new(),
         ),
         (
-            "/lsp/x/initialization_options",
-            json!({ "servers": [{ "env": { "TOKEN": "SECRET" } }], "public": 1 }),
+            "a deletion of one side wins over an unchanged value, both deletions agree",
+            json!({ "theme": "One", "font_size": 14, "terminal": { "shell": "zsh" } }),
+            json!({ "font_size": 14 }),
+            json!({ "theme": "One", "terminal": { "shell": "zsh" } }),
+            json!({}),
+            Vec::new(),
         ),
-    ]);
-    let mut paths = local.clone();
-    exclusions.strip(&mut paths);
-
-    assert_eq!(
-        (paths.clone(), exclusions.pointers()),
         (
-            path_map(&[
-                ("/file_scan_exclusions", json!(["**/.git"])),
-                ("/terminal/shell", json!({ "program": "fish" })),
-                ("/lsp/x/initialization_options", json!({ "public": 1 })),
+            "different changes and change against deletion conflict, the remote side wins",
+            json!({ "theme": "One", "font_size": 14, "terminal": { "shell": "zsh" } }),
+            json!({ "theme": "Two", "terminal": { "shell": "zsh" } }),
+            json!({ "theme": "Three", "font_size": 16 }),
+            json!({ "theme": "Three", "font_size": 16 }),
+            Vec::from([
+                ("/theme", Some(json!("Two")), Some(json!("Three"))),
+                ("/font_size", None, Some(json!(16))),
             ]),
-            Vec::from(["/**/env".to_string()])
-        )
+        ),
+        (
+            "platform blocks are owned by their authors",
+            json!({ "font_size": 14, "macos": { "theme": "One Dark" }, "windows": { "theme": "One Light" } }),
+            json!({ "font_size": 16, "macos": { "theme": "One Dark" }, "windows": { "theme": "One Light" } }),
+            json!({ "font_size": 14, "macos": { "theme": "One Dark" }, "windows": { "theme": "Solarized" } }),
+            json!({ "font_size": 16, "macos": { "theme": "One Dark" }, "windows": { "theme": "Solarized" } }),
+            Vec::new(),
+        ),
+        (
+            "a renamed map key is a deletion and an addition, an edit under the old key conflicts",
+            json!({ "languages": { "Rust": { "tab_size": 4 } } }),
+            json!({ "languages": { "Rust": { "tab_size": 8 } } }),
+            json!({ "languages": { "Ruby": { "tab_size": 4 } } }),
+            json!({ "languages": { "Ruby": { "tab_size": 4 } } }),
+            Vec::from([("/languages/Rust/tab_size", Some(json!(8)), None)]),
+        ),
+        (
+            "an atomic value merges as a whole, unless an exclusion splits it",
+            json!({ "tools": { "a": { "command": "one", "args": [] } }, "servers": { "a": { "command": "one", "args": [] } } }),
+            json!({ "tools": { "a": { "command": "two", "args": [] } }, "servers": { "a": { "command": "two", "args": [] } } }),
+            json!({ "tools": { "a": { "command": "one", "args": ["-v"] } }, "servers": { "a": { "command": "one", "args": ["-v"] } } }),
+            json!({ "tools": { "a": { "command": "one", "args": ["-v"] } }, "servers": { "a": { "command": "two", "args": ["-v"] } } }),
+            Vec::from([(
+                "/tools/a",
+                Some(json!({ "command": "two", "args": [] })),
+                Some(json!({ "command": "one", "args": ["-v"] })),
+            )]),
+        ),
+        (
+            "a scalar in place of a container is one value",
+            json!({ "terminal": { "shell": "zsh" } }),
+            json!({ "terminal": { "shell": "zsh", "font_size": 12 } }),
+            json!({ "terminal": "broken" }),
+            json!({ "terminal": "broken" }),
+            Vec::from([(
+                "/terminal",
+                Some(json!({ "shell": "zsh", "font_size": 12 })),
+                Some(json!("broken")),
+            )]),
+        ),
+    ];
+    for (name, base, local, remote, expected, expected_conflicts) in cases {
+        let (merged, conflicts) = merge(&root, Some(&base), &local, Some(&remote));
+        let expected_conflicts = expected_conflicts
+            .into_iter()
+            .map(|(path, local, remote)| conflict(path, local, remote))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            (merged, conflicts),
+            (expected, expected_conflicts),
+            "{name}"
+        );
+    }
+
+    let local = json!({ "theme": "One", "languages": { "Rust": { "tab_size": 4 } } });
+    let remote = json!({ "theme": "Two", "languages": { "Go": { "tab_size": 8 } } });
+    assert_eq!(
+        merge(&root, None, &local, Some(&remote)),
+        (
+            json!({ "theme": "Two", "languages": { "Rust": { "tab_size": 4 }, "Go": { "tab_size": 8 } } }),
+            Vec::from([conflict("/theme", Some(json!("One")), Some(json!("Two")))]),
+        ),
+        "without a base, disjoint paths unite and the remote side wins the rest"
     );
-    assert_eq!(exclusions.restore(&local, &paths), local);
 }
 
 #[test]
-fn test_changing_built_in_exclusions_requires_schema_epoch_bump() {
-    let rendered = BUILT_IN_EXCLUSIONS
-        .iter()
-        .map(|segments| format!("/{}", segments.join("/")))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        rendered,
-        vec![
-            "/settings_sync/enabled",
-            "/proxy",
-            "/edit_predictions/copilot/proxy",
-            "/edit_predictions/copilot/proxy_no_verify",
-            "/server_url",
-            "/credentials_url",
-            "/ssh_connections",
-            "/wsl_connections",
-            "/dev_container_connections",
-            "/audio/experimental.input_audio_device",
-            "/audio/experimental.output_audio_device",
-            "/terminal/env",
-            "/lsp/*/binary/env",
-            "/dap/*/env",
-            "/context_servers/*/**/env",
-            "/context_servers/*/headers",
-            "/context_servers/*/oauth",
-            "/agent_servers/*/env",
-            "/language_models/lmstudio/api_key",
-            "/language_models/*/custom_headers",
-            "/language_models/*/*/custom_headers",
-        ]
-    );
-    assert_eq!(crate::NON_MIGRATION_SCHEMA_EPOCH_BUMPS, 7);
+fn test_exclude_list_merges_as_a_set() {
+    let spec = test_spec();
+    let exclusions = spec.exclusions(None);
+    let root = Node::root(&spec.classifier, &exclusions);
+    let list = |entries: Value| json!({ "settings_sync": { "exclude": entries } });
+    let cases = [
+        (
+            "additions of both sides stay",
+            Some(list(json!(["/a"]))),
+            list(json!(["/local", "/a"])),
+            list(json!(["/remote", "/a"])),
+            list(json!(["/a", "/local", "/remote"])),
+        ),
+        (
+            "a removal by either side wins",
+            Some(list(json!(["/a", "/b", "/c"]))),
+            list(json!(["/a", "/c"])),
+            list(json!(["/a", "/b"])),
+            list(json!(["/a"])),
+        ),
+        (
+            "an emptied list is no list",
+            Some(list(json!(["/a", "/b"]))),
+            list(json!(["/a"])),
+            list(json!(["/b"])),
+            json!({}),
+        ),
+        (
+            "an empty list and no list are the same",
+            None,
+            list(json!([])),
+            json!({}),
+            json!({}),
+        ),
+        (
+            "without a base the lists unite",
+            None,
+            list(json!(["/local"])),
+            list(json!(["/remote"])),
+            list(json!(["/local", "/remote"])),
+        ),
+    ];
+    for (name, base, local, remote, expected) in cases {
+        let (local, remote) = (view(&root, &local), view(&root, &remote));
+        assert_eq!(
+            [
+                merge(&root, base.as_ref(), &local, Some(&remote)),
+                merge(&root, base.as_ref(), &remote, Some(&local)),
+            ],
+            [(expected.clone(), Vec::new()), (expected, Vec::new())],
+            "{name}: every device arrives at one list"
+        );
+    }
 }
 
 #[test]
-fn test_exclusions_cover_arrays_carriers_and_replaced_parents() {
-    let classifier = DocumentClassifier::for_user_settings();
-    let flatten = |doc: serde_json::Value| flatten_doc(&classifier, &doc);
-    let mut exclusions = ExclusionSet::built_in();
-    exclusions.extend_from_pointers([
-        "/context_servers/x/args/0",
-        "/some_future_setting/nested/token",
-        "/settings_sync/exclude",
-        "/settings_sync",
-    ]);
+fn test_apply_edits_only_what_changed() {
+    let spec = test_spec();
+    let text = indoc! {r#"
+        // My settings
+        {
+          "theme": "One", // kept by the cloud
+          "font_size": 15.0,
+          "terminal": {
+            // secrets stay here
+            "env": { "TOKEN": "secret" },
+            "shell": "zsh"
+          },
+          "languages": {
+            "Rust": {
+              // the last synced key of this block
+              "tab_size": 4
+            }
+          },
+          "servers": {
+            "private": { "command": "run", "env": { "KEY": "secret" } }
+          },
+          "unused": null
+        }
+    "#};
+    let document = parse_document(text).unwrap();
+    let exclusions = spec.exclusions(None);
+    let root = Node::root(&spec.classifier, &exclusions);
     assert_eq!(
-        exclusions.is_excluded(&SyncPath::parse("/settings_sync/exclude").unwrap()),
-        false
+        target(&root, &document, &view(&root, &document)),
+        document,
+        "a document is the target of its own view"
     );
-    assert_eq!(
-        exclusions.is_excluded(&SyncPath::parse("/theme").unwrap()),
-        false
-    );
-    let mut everything = ExclusionSet::default();
-    everything.extend_from_pointers(["/"]);
-    let mut everything_upload = flatten(json!({
-        "theme": "One Dark",
-        "settings_sync": { "exclude": ["/"] },
-        "macos": { "theme": "One Light", "settings_sync": { "exclude": ["/x"] } },
-    }));
-    everything.strip(&mut everything_upload);
-    assert_eq!(
-        unflatten(&everything_upload),
-        json!({ "settings_sync": { "exclude": ["/"] } })
-    );
-    assert_eq!(everything.pointers(), vec!["/".to_string()]);
 
-    let local = flatten(json!({
-        "context_servers": { "x": { "command": "server", "args": ["SECRET"] } },
-        "terminal": { "font_size": 14, "env": { "TOKEN": "LOCAL" } },
-        "some_future_setting": { "nested": { "token": "LOCAL" }, "public": 1 },
-        "settings_sync": { "exclude": ["/settings_sync/exclude"] },
-    }));
-    let mut upload = local.clone();
-    exclusions.strip(&mut upload);
+    let desired = json!({
+        "theme": "Two",
+        "font_size": 15,
+        "terminal": "broken",
+        "servers": { "private": { "command": "walk" }, "other": { "command": "new" } },
+        "macos": { "font_size": 16 },
+    });
+    let target_document = target(&root, &document, &desired);
+    let new_text = apply_to_text(text, &document, &target_document).unwrap();
+    let without_trailing_spaces = new_text
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert_eq!(
-        unflatten(&upload),
+        without_trailing_spaces,
+        indoc! {r#"
+            // My settings
+            {
+              "macos": {
+                "font_size": 16
+              },
+              "theme": "Two", // kept by the cloud
+              "font_size": 15.0,
+              "terminal": {
+                // secrets stay here
+                "env": { "TOKEN": "secret" },
+                "shell": "zsh"
+              },
+              "languages": {
+                "Rust": {
+                  // the last synced key of this block
+
+                }
+              },
+              "servers": {
+                "other": {
+                  "command": "new"
+                },
+                "private": { "command": "walk", "env": { "KEY": "secret" } }
+              },
+              "unused": null
+            }"#}
+    );
+    assert_eq!(
+        view(&root, &target_document),
         json!({
-            "context_servers": { "x": { "command": "server" } },
-            "terminal": { "font_size": 14 },
-            "some_future_setting": { "public": 1 },
-            "settings_sync": { "exclude": ["/settings_sync/exclude"] },
-        })
+            "theme": "Two",
+            "font_size": 15,
+            "terminal": { "shell": "zsh" },
+            "servers": { "private": { "command": "walk" }, "other": { "command": "new" } },
+            "macos": { "font_size": 16 },
+        }),
+        "a value that is no object does not replace one that holds excluded settings"
     );
 
-    let merged = flatten(json!({
-        "context_servers": { "x": { "command": "other" } },
-        "terminal": {},
-        "some_future_setting": { "public": 2 },
-    }));
+    let text = r#"{ "unknown": { "kept": null, "value": 1 } }"#;
+    let document = parse_document(text).unwrap();
+    let target_document = target(&root, &document, &json!({ "unknown": { "value": 2 } }));
     assert_eq!(
-        exclusions.restore(&local, &merged),
-        flatten(json!({
-            "context_servers": { "x": { "command": "other", "args": ["SECRET"] } },
-            "terminal": { "env": { "TOKEN": "LOCAL" } },
-            "some_future_setting": { "nested": { "token": "LOCAL" }, "public": 2 },
-        }))
+        apply_to_text(text, &document, &target_document).unwrap(),
+        r#"{ "unknown": { "kept": null, "value": 2 } }"#,
+        "a null member, which sync does not see, stays where it is"
     );
 
+    let empty_text = "";
+    let empty = parse_document(empty_text).unwrap();
+    let target_document = target(&root, &empty, &json!({ "theme": "Two" }));
+    let new_text = apply_to_text(empty_text, &empty, &target_document).unwrap();
     assert_eq!(
-        exclusions.restore(&local, &PathMap::new()),
-        flatten(json!({ "terminal": { "env": { "TOKEN": "LOCAL" } } }))
-    );
-    assert_eq!(
-        exclusions.restore(
-            &flatten(json!({ "some_future_setting": { "nested": { "token": "LOCAL" } } })),
-            &PathMap::new(),
-        ),
-        flatten(json!({ "some_future_setting": { "nested": { "token": "LOCAL" } } }))
-    );
-    assert_eq!(
-        exclusions.restore(
-            &flatten(json!({ "some_future_setting": { "nested": { "token": null } } })),
-            &flatten(json!({ "some_future_setting": { "public": 2 } })),
-        ),
-        flatten(json!({
-            "some_future_setting": { "nested": { "token": null }, "public": 2 }
-        }))
-    );
-
-    let merged = flatten(json!({ "some_future_setting": 3 }));
-    let restored = exclusions.restore(&local, &merged);
-    assert_eq!(
-        restored,
-        flatten(json!({
-            "terminal": { "env": { "TOKEN": "LOCAL" } },
-            "some_future_setting": 3,
-        }))
-    );
-    let mut next_upload = restored;
-    exclusions.strip(&mut next_upload);
-    assert_eq!(next_upload, merged);
-    assert_eq!(
-        exclusions.restore_reporting_drops(&local, &merged).1,
-        vec![SyncPath::parse("/some_future_setting").unwrap()]
-    );
-    let mut two_parts = ExclusionSet::default();
-    two_parts.extend_from_pointers([
-        "/some_future_setting/nested/token",
-        "/some_future_setting/flag/x",
-    ]);
-    assert_eq!(
-        two_parts.restore_reporting_drops(
-            &flatten(json!({
-                "some_future_setting": { "nested": { "token": "LOCAL" }, "flag": { "x": 1 } }
-            })),
-            &flatten(json!({ "some_future_setting": { "nested": {}, "flag": 5 } })),
-        ),
-        (
-            flatten(json!({
-                "some_future_setting": { "nested": { "token": "LOCAL" }, "flag": 5 }
-            })),
-            vec![SyncPath::parse("/some_future_setting").unwrap()]
-        )
-    );
-    let mut empty_segments = ExclusionSet::default();
-    empty_segments.extend_from_pointers(["//"]);
-    assert_eq!(empty_segments.pointers(), vec!["//".to_string()]);
-    assert_eq!(
-        exclusions.restore_reporting_drops(
-            &flatten(json!({ "some_future_setting": { "nested": { "token": "LOCAL" } } })),
-            &flatten(json!({ "some_future_setting": { "nested": {} } })),
-        ),
-        (
-            flatten(json!({ "some_future_setting": { "nested": { "token": "LOCAL" } } })),
-            Vec::new()
-        )
+        parse_document(&new_text).unwrap(),
+        json!({ "theme": "Two" })
     );
 }
 
 #[test]
-fn test_merge_resolves_structural_conflicts_for_the_remote() {
-    let local = path_map(&[("/telemetry/metrics", json!(false)), ("/ab", json!(1))]);
-    let remote = path_map(&[("/telemetry", json!(null))]);
-    let merge = merge_three_way(&PathMap::default(), &local, &remote);
+fn test_parse_document_refuses_what_an_edit_cannot_respect() {
+    let errors = [
+        r#"{ "theme": "One", "theme": "Two" }"#,
+        r#"{ "terminal": { "shell": "zsh", "shell": "fish" } }"#,
+        r#"["theme"]"#,
+        r#"{ "theme": "#,
+    ]
+    .map(|text| parse_document(text).is_err());
+    assert_eq!(errors, [true; 4]);
     assert_eq!(
-        merge.merged,
-        path_map(&[("/telemetry", json!(null)), ("/ab", json!(1))])
-    );
-    let conflicts = merge
-        .conflicts
-        .iter()
-        .map(|conflict| (conflict.path.to_string(), conflict.local.clone()))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        conflicts,
-        vec![("/telemetry/metrics".to_string(), Some(json!(false)))]
+        parse_document("// only a comment\n{ \"theme\": \"One\", /* trailing */ }").unwrap(),
+        json!({ "theme": "One" })
     );
 
-    let merge = merge_three_way(&PathMap::default(), &remote, &local);
-    assert_eq!(
-        merge.merged,
-        path_map(&[("/telemetry/metrics", json!(false)), ("/ab", json!(1))])
+    // The editing function takes a key like `#1` for a place in a list, and leaves
+    // `"macos": null` behind when it also removes a number written with `e+`.
+    let edits = [
+        (
+            r#"{ "languages": { "Rust": { "tab_size": 4 } } }"#,
+            json!({ "languages": { "Rust": { "tab_size": 4 }, "#1": { "tab_size": 2 } } }),
+        ),
+        (r#"{"font_size":1e+29,"macos":7}"#, json!({})),
+    ]
+    .map(|(text, target)| {
+        let document = parse_document(text).unwrap();
+        apply_to_text(text, &document, &target).map_err(|error| error.to_string())
+    });
+    let refused = || {
+        Err(String::from(
+            "the edited settings do not hold the expected values",
+        ))
+    };
+    assert_eq!(edits, [refused(), refused()]);
+}
+
+#[test]
+fn test_first_sync_previews_exactly_what_each_choice_does() {
+    let spec = test_spec();
+    let local_text = indoc! {r#"
+        {
+          "theme": "Local",
+          "terminal": { "font_size": 14, "env": { "SECRET": "keep-local" } },
+          "settings_sync": { "enabled": true, "exclude": ["/font_size"] },
+          "font_size": 15
+        }
+    "#};
+    let remote = synced(
+        3,
+        spec.schema_epoch,
+        json!({ "theme": "Cloud", "terminal": null }),
     );
-    assert_eq!(
-        merge
-            .conflicts
+    let Plan::Choose(preview) = plan(input(&spec, local_text, None, Some(&remote), None)).unwrap()
+    else {
+        panic!("differing sides need a choice");
+    };
+    let changes = |choice: FirstSyncChoice| {
+        let option = preview
+            .options
             .iter()
-            .map(|conflict| conflict.path.to_string())
-            .collect::<Vec<_>>(),
-        vec!["/telemetry".to_string()]
-    );
-
-    let local = path_map(&[("/profiles/Work", json!({}))]);
-    let remote = path_map(&[("/profiles/Work/settings/tab_size", json!(4))]);
-    let merge = merge_three_way(&PathMap::default(), &local, &remote);
-    assert_eq!(merge.merged, remote);
-    assert_eq!(merge.conflicts, Vec::new());
-
-    let base = path_map(&[
-        ("/telemetry/diagnostics", json!(false)),
-        ("/telemetry/metrics", json!(false)),
-    ]);
-    let local = path_map(&[("/telemetry", json!(null))]);
-    let remote = path_map(&[
-        ("/telemetry/diagnostics", json!(false)),
-        ("/telemetry/metrics", json!(true)),
-    ]);
-    assert_eq!(merge_three_way(&base, &local, &remote).merged, remote);
-}
-
-#[test]
-fn test_exclusion_lists_merge_as_sets() {
-    let exclude = |items: &[&str]| path_map(&[("/settings_sync/exclude", json!(items))]);
-    let base = exclude(&["/a", "/b"]);
-    let local = exclude(&["/a", "/b", "/local"]);
-    let remote = exclude(&["/b", "/remote"]);
-    let merge = merge_three_way(&base, &local, &remote);
-    assert_eq!(merge.merged, exclude(&["/b", "/remote", "/local"]));
-    let pushed = merge_three_way(&PathMap::new(), &exclude(&["/y"]), &exclude(&["/x"])).merged;
-    assert_eq!(pushed, exclude(&["/x", "/y"]));
-    assert_eq!(
-        merge_three_way(&exclude(&["/x"]), &exclude(&["/x"]), &pushed).merged,
-        pushed
-    );
-    assert_eq!(merge.conflicts, Vec::new());
-
-    let merge = merge_three_way(&base, &PathMap::new(), &base);
-    assert_eq!(merge.merged, PathMap::new());
-}
-
-#[test]
-fn test_flatten_merges_pattern_property_maps_and_keeps_empty_containers() {
-    let classifier = DocumentClassifier::for_user_settings();
-    let flatten = |doc: serde_json::Value| flatten_doc(&classifier, &doc);
-    let base = flatten(json!({ "buffer_font_features": { "liga": true, "calt": true } }));
-    let local = flatten(json!({ "buffer_font_features": { "liga": false, "calt": true } }));
-    let remote = flatten(json!({ "buffer_font_features": { "liga": true, "calt": false } }));
-    let merge = merge_three_way(&base, &local, &remote);
-    assert_eq!(
-        unflatten(&merge.merged),
-        json!({ "buffer_font_features": { "liga": false, "calt": false } })
-    );
-    assert_eq!(merge.conflicts, Vec::new());
-
-    let doc = json!({ "profiles": { "Work": {} }, "languages": {} });
-    assert_eq!(
-        flatten(doc.clone()),
-        path_map(&[("/languages", json!({})), ("/profiles/Work", json!({}))])
-    );
-    assert_eq!(unflatten(&flatten(doc.clone())), doc);
-}
-
-#[test]
-fn test_apply_target_edits_literal_keys_prunes_and_verifies() {
-    let classifier = DocumentClassifier::for_user_settings();
-    let apply = |text: &str, target: serde_json::Value| {
-        let current = flatten_doc(
-            &classifier,
-            &settings_json::parse_json_with_comments::<serde_json::Value>(text).unwrap(),
-        );
-        apply_target_to_text(
-            &classifier,
-            text,
-            &current,
-            &flatten_doc(&classifier, &target),
+            .find(|option| option.choice == choice)
+            .unwrap();
+        let describe = |changes: &[crate::Change]| {
+            changes
+                .iter()
+                .map(|change| (change.path.to_string(), change.after.clone()))
+                .collect::<Vec<_>>()
+        };
+        (
+            describe(&option.local_changes),
+            describe(&option.cloud_changes),
         )
-        .map(|text| settings_json::parse_json_with_comments::<serde_json::Value>(&text).unwrap())
     };
-
+    let exclude = Some(json!(["/font_size"]));
     assert_eq!(
-        apply(
-            r#"{ "theme": "One Dark", "profiles": { "Work": { "settings": { "tab_size": 4 } } } }"#,
-            json!({ "theme": "One Dark" }),
-        )
-        .unwrap(),
-        json!({ "theme": "One Dark" })
-    );
-    let with_hash_profile = json!({
-        "profiles": {
-            "Work": { "settings": { "tab_size": 4 } },
-            "#0": { "settings": { "tab_size": 8 } }
-        }
-    });
-    assert_eq!(
-        apply(
-            r#"{ "profiles": { "Work": { "settings": { "tab_size": 4 } } } }"#,
-            with_hash_profile.clone(),
-        )
-        .unwrap(),
-        with_hash_profile
-    );
-    assert_eq!(
-        apply(
-            r#"{ "tab_size": 2, "tab_size": 4 }"#,
-            json!({ "tab_size": 8 })
-        )
-        .unwrap_err()
-        .to_string(),
-        "applying synced settings produced unexpected values at /tab_size"
-    );
-
-    let text = r#"{ "theme": { /* retained */ "mode": "system", "light": "One Light", "dark": "One Dark", "old": 1 } }"#;
-    let current = flatten_doc(
-        &classifier,
-        &settings_json::parse_json_with_comments::<serde_json::Value>(text).unwrap(),
-    );
-    let target = flatten_doc(
-        &classifier,
-        &json!({ "theme": { "mode": "dark", "light": "One Light", "dark": "One Dark" } }),
-    );
-    assert_eq!(
-        apply_target_to_text(&classifier, text, &current, &target).unwrap(),
-        r#"{ "theme": { /* retained */ "mode": "dark", "light": "One Light", "dark": "One Dark" } }"#
+        [
+            changes(FirstSyncChoice::Merge),
+            changes(FirstSyncChoice::KeepCloud),
+            changes(FirstSyncChoice::KeepLocal),
+        ],
+        [
+            (
+                Vec::from([(String::from("/theme"), Some(json!("Cloud")))]),
+                Vec::from([
+                    (String::from("/terminal/font_size"), Some(json!(14))),
+                    (String::from("/settings_sync/exclude"), exclude.clone()),
+                ]),
+            ),
+            (
+                Vec::from([
+                    (String::from("/theme"), Some(json!("Cloud"))),
+                    (String::from("/terminal/font_size"), None),
+                ]),
+                Vec::from([(String::from("/settings_sync/exclude"), exclude.clone())]),
+            ),
+            (
+                Vec::new(),
+                Vec::from([
+                    (String::from("/theme"), Some(json!("Local"))),
+                    (String::from("/terminal/font_size"), Some(json!(14))),
+                    (String::from("/settings_sync/exclude"), exclude),
+                ]),
+            ),
+        ]
     );
 
+    let approved = (preview.clone(), FirstSyncChoice::KeepCloud);
+    let kept_cloud = sync_plan(plan(input(
+        &spec,
+        local_text,
+        None,
+        Some(&remote),
+        Some(&approved),
+    )));
     assert_eq!(
-        apply(
-            r#"{ "future": { "nested": { "option": 1 } } }"#,
-            json!({ "future": { "nested": {} } }),
-        )
-        .unwrap(),
-        json!({ "future": { "nested": {} } })
-    );
-    assert_eq!(
-        apply("{\n  /*\n  // */\n  \"a\": 1\n}", json!({ "a": 1, "b": 2 })).unwrap(),
-        json!({ "a": 1, "b": 2 })
-    );
-}
-
-#[test]
-fn test_apply_target_keeps_comments_of_empty_containers() {
-    let classifier = DocumentClassifier::for_user_settings();
-    let apply = |text: &str, target: serde_json::Value| {
-        let current = flatten_doc(
-            &classifier,
-            &settings_json::parse_json_with_comments::<serde_json::Value>(text).unwrap(),
-        );
-        apply_target_to_text(
-            &classifier,
-            text,
-            &current,
-            &flatten_doc(&classifier, &target),
-        )
-        .unwrap()
-    };
-
-    assert_eq!(
-        apply(
-            "{\n  \"telemetry\": {\n    // KEEP\n  }\n}",
-            json!({ "telemetry": { "metrics": false } }),
+        (
+            kept_cloud.merged,
+            kept_cloud.upload,
+            kept_cloud.new_local_text.as_deref()
         ),
-        "{\n  \"telemetry\": {\n    // KEEP\n    \"metrics\": false\n  }\n}"
-    );
-    assert_eq!(
-        apply(
-            "{\n  \"telemetry\": {\n    // KEEP\n    \"metrics\": false\n  }\n}",
-            json!({ "telemetry": {} }),
+        (
+            json!({ "theme": "Cloud", "settings_sync": { "exclude": ["/font_size"] } }),
+            true,
+            Some(indoc! {r#"
+                {
+                  "theme": "Cloud",
+                  "terminal": { "env": { "SECRET": "keep-local" } },
+                  "settings_sync": { "enabled": true, "exclude": ["/font_size"] },
+                  "font_size": 15
+                }
+            "#}),
         ),
-        "{\n  \"telemetry\": {\n    // KEEP\n    \n  }\n}"
+        "Keep Cloud uploads only what its preview lists, excluded values stay"
     );
-}
 
-#[test]
-fn test_first_sync_replacements_keep_both_exclusion_lists() {
-    let preview = FirstSyncPreview {
-        account_id: FAKE_ACCOUNT_ID,
-        group_id: "group".to_string(),
-        remote_document_id: Some("document".to_string()),
-        remote_version: Some(1),
-        local: path_map(&[
-            ("/settings_sync/exclude", json!(["/local_secret"])),
-            ("/tab_size", json!(4)),
-        ]),
-        remote: path_map(&[
-            ("/settings_sync/exclude", json!(["/remote_secret"])),
-            ("/tab_size", json!(8)),
-        ]),
-    };
-    let exclusions = json!(["/remote_secret", "/local_secret"]);
+    let changed_remote = synced(4, spec.schema_epoch, json!({ "theme": "Newer" }));
+    let stale = plan(input(
+        &spec,
+        local_text,
+        None,
+        Some(&changed_remote),
+        Some(&approved),
+    ));
+    assert!(
+        matches!(stale, Ok(Plan::Choose(fresh)) if fresh != preview),
+        "an approval does not carry over to another preview"
+    );
+
+    let same = synced(
+        1,
+        spec.schema_epoch,
+        json!({ "theme": "Local", "terminal": { "font_size": 14 }, "settings_sync": { "exclude": ["/font_size"] } }),
+    );
+    let adopted = sync_plan(plan(input(&spec, local_text, None, Some(&same), None)));
+    assert_eq!((adopted.upload, adopted.new_local_text), (false, None));
+
+    let empty_list = r#"{ "theme": "One", "settings_sync": { "enabled": true, "exclude": [] } }"#;
+    let cloud = synced(1, spec.schema_epoch, json!({ "theme": "One" }));
+    let adopted = sync_plan(plan(input(&spec, empty_list, None, Some(&cloud), None)));
     assert_eq!(
-        preview.merge(FirstSyncChoice::ReplaceLocal).merged,
-        path_map(&[
-            ("/settings_sync/exclude", exclusions.clone()),
-            ("/tab_size", json!(8))
-        ])
+        (adopted.upload, adopted.new_local_text),
+        (false, None),
+        "an empty exclude list is no difference to ask about"
     );
+
+    let first = sync_plan(plan(input(&spec, local_text, None, None, None)));
     assert_eq!(
-        preview.merge(FirstSyncChoice::ReplaceRemote).merged,
-        path_map(&[
-            ("/settings_sync/exclude", exclusions),
-            ("/tab_size", json!(4))
-        ])
-    );
-}
-
-#[test]
-fn test_apply_ops_preserves_comments_and_formatting() {
-    let text = indoc::indoc! {r#"
-        {
-            // The font size everywhere.
-            "buffer_font_size": 15,
-            "macos": {
-                // Bigger on the laptop.
-                "buffer_font_size": 16
-            },
-            // Solarized forever.
-            "theme": "Solarized Dark"
-        }
-    "#};
-
-    let current = path_map(&[
-        ("/buffer_font_size", json!(15)),
-        ("/macos/buffer_font_size", json!(16)),
-        ("/theme", json!("Solarized Dark")),
-    ]);
-    let target = path_map(&[
-        ("/buffer_font_size", json!(17)),
-        ("/macos/buffer_font_size", json!(16)),
-        ("/theme", json!("Solarized Dark")),
-        ("/languages/Rust/tab_size", json!(4)),
-    ]);
-
-    let new_text = apply_ops_to_text(text, &diff_paths(&current, &target));
-
-    pretty_assertions::assert_eq!(
-        new_text,
-        indoc::indoc! {r#"
-            {
-                "languages": {
-                    "Rust": {
-                        "tab_size": 4
-                    }
-                },
-                // The font size everywhere.
-                "buffer_font_size": 17,
-                "macos": {
-                    // Bigger on the laptop.
-                    "buffer_font_size": 16
-                },
-                // Solarized forever.
-                "theme": "Solarized Dark"
-            }
-        "#}
-    );
-}
-
-#[test]
-fn test_apply_ops_on_empty_text() {
-    let target = path_map(&[
-        ("/buffer_font_size", json!(15)),
-        ("/languages/Rust/tab_size", json!(4)),
-    ]);
-    let new_text = apply_ops_to_text("", &diff_paths(&PathMap::default(), &target));
-    let value = settings_json::parse_json_with_comments::<serde_json::Value>(&new_text).unwrap();
-    assert_eq!(
-        value,
-        json!({ "buffer_font_size": 15, "languages": { "Rust": { "tab_size": 4 } } })
-    );
-}
-
-#[test]
-fn test_apply_ops_deletes_keys() {
-    let text = indoc::indoc! {r#"
-        {
-            "buffer_font_size": 15,
-            "macos": {
-                "buffer_font_size": 16
-            }
-        }
-    "#};
-
-    let current = path_map(&[
-        ("/buffer_font_size", json!(15)),
-        ("/macos/buffer_font_size", json!(16)),
-    ]);
-    let target = path_map(&[("/buffer_font_size", json!(15))]);
-
-    let new_text = apply_ops_to_text(text, &diff_paths(&current, &target));
-    let value = settings_json::parse_json_with_comments::<serde_json::Value>(&new_text).unwrap();
-    assert_eq!(value, json!({ "buffer_font_size": 15, "macos": {} }));
-}
-
-#[gpui::test]
-async fn test_newer_state_file_format_starts_fresh(cx: &mut TestAppContext) {
-    let fs = FakeFs::new(cx.background_executor.clone());
-    fs.insert_tree(
-        "/dir",
-        json!({
-            "state.json": r#"{ "format_version": 999, "group_id": "g", "base": null }"#
-        }),
-    )
-    .await;
-    assert_eq!(
-        load_state(fs.as_ref(), Path::new("/dir/state.json")).await,
-        SyncState::default()
+        (first.upload, first.merged, first.new_local_text),
+        (
+            true,
+            json!({ "theme": "Local", "terminal": { "font_size": 14 }, "settings_sync": { "exclude": ["/font_size"] } }),
+            None
+        ),
+        "a group without settings takes the local ones"
     );
 
-    fs.insert_file("/dir/state.json", b"not json".to_vec())
-        .await;
-    assert_eq!(
-        load_state(fs.as_ref(), Path::new("/dir/state.json")).await,
-        SyncState::default()
-    );
-}
-
-#[gpui::test]
-async fn test_two_devices_converge_and_preserve_comments(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device_a = make_device(
-        &server,
-        "a",
-        indoc::indoc! {r#"
-            {
-                // The font size everywhere.
-                "buffer_font_size": 15,
-                "settings_sync": {
-                    "enabled": true
-                }
-            }
-        "#},
-        cx,
-    )
-    .await;
-    settle(cx);
-
-    let doc = server.doc().unwrap();
-    assert_eq!(doc.version, 1);
-    assert_eq!(doc.doc, json!({ "buffer_font_size": 15 }));
-
-    let device_b = make_device(
-        &server,
-        "b",
-        indoc::indoc! {r#"
-            {
-                // Solarized forever.
-                "theme": "Solarized Dark"
-            }
-        "#},
-        cx,
-    )
-    .await;
-    settle(cx);
-
-    let doc = server.doc().unwrap();
-    assert_eq!(doc.version, 2);
-    assert_eq!(
-        doc.doc,
-        json!({
-            "buffer_font_size": 15,
-            "theme": "Solarized Dark"
-        })
-    );
-
-    pretty_assertions::assert_eq!(
-        device_b.settings_text(cx).await,
-        indoc::indoc! {r#"
-            {
-                "buffer_font_size": 15,
-                // Solarized forever.
-                "theme": "Solarized Dark"
-            }
-        "#}
-    );
-
-    sync(&device_a, cx);
-    pretty_assertions::assert_eq!(
-        device_a.settings_text(cx).await,
-        indoc::indoc! {r#"
-            {
-                "theme": "Solarized Dark",
-                // The font size everywhere.
-                "buffer_font_size": 15,
-                "settings_sync": {
-                    "enabled": true
-                }
-            }
-        "#}
-    );
-    assert_eq!(server.doc().unwrap().version, 2);
-
-    let push_count = server.push_count();
-    sync(&device_a, cx);
-    sync(&device_b, cx);
-    assert_eq!(server.push_count(), push_count);
-    assert_eq!(server.doc().unwrap().version, 2);
-}
-
-#[gpui::test]
-async fn test_cas_race_converges_losslessly(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device_a = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    assert_eq!(server.doc().unwrap().version, 1);
-
-    device_a
-        .fs
-        .insert_file(
-            &device_a.settings_path,
-            br#"{ "buffer_font_size": 16 }"#.to_vec(),
-        )
-        .await;
-
-    let mut racing_doc = server.doc().unwrap();
-    racing_doc.version += 1;
-    racing_doc.doc = json!({ "buffer_font_size": 15, "theme": "One Dark" });
-    server.queue_racing_doc(racing_doc);
-
-    sync(&device_a, cx);
-    cx.executor().advance_clock(Duration::from_secs(5));
-    cx.run_until_parked();
-
-    let doc = server.doc().unwrap();
-    assert_eq!(doc.version, 3);
-    assert_eq!(
-        doc.doc,
-        json!({ "buffer_font_size": 16, "theme": "One Dark" })
-    );
-    assert_eq!(server.conflict_count(), 1);
-    assert_eq!(
-        device_a.settings_json(cx).await,
-        json!({ "buffer_font_size": 16, "theme": "One Dark" })
-    );
-}
-
-#[gpui::test]
-async fn test_mid_cycle_edit_defers_base_and_keeps_remote_changes(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    assert_eq!(server.doc().unwrap().version, 1);
-
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "buffer_font_size": 15, "theme": "One Dark" });
-    server.set_doc(remote);
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 16 }"#.to_vec(),
-        )
-        .await;
-    let release_push = server.gate_next_push();
-    settle(cx);
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 16, "tab_size": 8 }"#.to_vec(),
-        )
-        .await;
-    cx.run_until_parked();
-    release_push.send(()).unwrap();
-    settle(cx);
-    settle(cx);
-    cx.executor().advance_clock(Duration::from_secs(5));
-    cx.run_until_parked();
-
-    let doc = server.doc().unwrap();
-    assert_eq!(
-        doc.doc,
-        json!({ "buffer_font_size": 16, "theme": "One Dark", "tab_size": 8 })
-    );
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 16, "theme": "One Dark", "tab_size": 8 })
-    );
-}
-
-#[gpui::test]
-async fn test_stale_in_memory_state_defers_to_newer_disk_state(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let fs = FakeFs::new(cx.background_executor.clone());
-    fs.insert_tree(
-        "/shared",
-        json!({ "settings.json": r#"{ "buffer_font_size": 15 }"# }),
-    )
-    .await;
-    let settings_path = PathBuf::from("/shared/settings.json");
-    let state_path = PathBuf::from("/shared/sync_state.json");
-    let process_a = make_device_with(
-        server.clone(),
-        fs.clone(),
-        settings_path.clone(),
-        state_path.clone(),
-        cx,
-    )
-    .await;
-    let process_b = make_device_with(
-        server.clone(),
-        fs.clone(),
-        settings_path.clone(),
-        state_path.clone(),
-        cx,
-    )
-    .await;
-    settle(cx);
-    settle(cx);
-    assert_eq!(server.doc().unwrap().version, 1);
-
-    process_b.engine.update(cx, |engine, _| engine.pause());
-    fs.insert_file(&settings_path, br#"{ "buffer_font_size": 16 }"#.to_vec())
-        .await;
-    settle(cx);
-    settle(cx);
-    assert_eq!(server.doc().unwrap().version, 2);
-
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "buffer_font_size": 17 });
-    server.set_doc(remote);
-
-    let events_b = subscribe_to_events(&process_b.engine, cx);
-    process_b.engine.update(cx, |engine, cx| engine.unpause(cx));
-    settle(cx);
-    settle(cx);
-
-    assert_eq!(
-        process_a.settings_json(cx).await,
-        json!({ "buffer_font_size": 17 })
-    );
-    assert_eq!(server.doc().unwrap().version, 3);
-    let conflict_event_count = events_b
-        .lock()
-        .iter()
-        .filter(|event| matches!(event, SettingsSyncEvent::ConflictsResolved(_)))
-        .count();
-    assert_eq!(conflict_event_count, 0);
-}
-
-#[gpui::test]
-async fn test_groups_are_isolated(cx: &mut TestAppContext) {
-    init_test(cx);
-    let backend = Arc::new(FakeSettingsSyncBackend::default());
-    let server_work = FakeSettingsSyncServer::in_group(backend.clone(), "work");
-    let server_home = FakeSettingsSyncServer::in_group(backend.clone(), "home");
-
-    let device_work = make_device(&server_work, "work", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    let device_home = make_device(&server_home, "home", r#"{ "theme": "One Dark" }"#, cx).await;
-    settle(cx);
-
-    assert_eq!(
-        server_work.doc().unwrap().doc,
-        json!({ "buffer_font_size": 15 })
-    );
-    assert_eq!(
-        server_home.doc().unwrap().doc,
-        json!({ "theme": "One Dark" })
-    );
-    assert_eq!(
-        device_work.settings_json(cx).await,
-        json!({ "buffer_font_size": 15 })
-    );
-    assert_eq!(
-        device_home.settings_json(cx).await,
-        json!({ "theme": "One Dark" })
-    );
-
-    let fetch_count = server_work.fetch_count();
-    device_work.engine.update(cx, |engine, cx| {
-        engine.handle_remote_changed(
-            "work",
-            cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS,
-            1,
-            "document-1",
-            cx,
-        )
-    });
-    settle(cx);
-    assert_eq!(server_work.fetch_count(), fetch_count);
-
-    device_work.engine.update(cx, |engine, cx| {
-        engine.handle_remote_changed(
-            "work",
-            cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS,
-            1,
-            "recreated-document",
-            cx,
-        )
-    });
-    settle(cx);
-    assert_eq!(server_work.fetch_count(), fetch_count + 1);
-
-    let fetch_count = server_work.fetch_count();
-    device_work.engine.update(cx, |engine, cx| {
-        engine.handle_remote_changed(
-            "home",
-            cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS,
-            99,
-            "document-1",
-            cx,
-        )
-    });
-    settle(cx);
-    assert_eq!(server_work.fetch_count(), fetch_count);
-
-    device_work.engine.update(cx, |engine, cx| {
-        engine.handle_remote_changed(
-            "work",
-            cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS,
-            99,
-            "document-1",
-            cx,
-        )
-    });
-    settle(cx);
-    assert_eq!(server_work.fetch_count(), fetch_count + 1);
-}
-
-#[gpui::test]
-async fn test_excluded_paths_never_upload_and_get_redacted(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    server.set_doc(cloud_api_client::SyncedSettings {
-        group_id: "fake-group".to_string(),
-        document_id: "seeded-document".to_string(),
-        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
-        version: 7,
-        schema_epoch: crate::settings_schema_epoch(),
-        doc: json!({
-            "proxy": "socks5h://leaked:1080",
-            "theme": "One Dark"
-        }),
-        updated_by_system_id: None,
-        provenance: BTreeMap::new(),
-    });
-
-    let device = make_device(
-        &server,
-        "a",
-        indoc::indoc! {r#"
-            {
-                "proxy": "socks5h://localhost:1080",
-                "ssh_connections": [{ "host": "secret-box" }],
-                "audio": { "experimental.input_audio_device": "mic" },
-                "buffer_font_size": 15,
-                "settings_sync": {
-                    "enabled": true,
-                    "exclude": ["/buffer_line_height"]
-                },
-                "buffer_line_height": "comfortable"
-            }
-        "#},
-        cx,
-    )
-    .await;
-    settle(cx);
-
-    let doc = server.doc().unwrap();
-    assert_eq!(doc.version, 8);
-    assert_eq!(
-        doc.doc,
-        json!({
-            "buffer_font_size": 15,
-            "theme": "One Dark",
-            "settings_sync": {
-                "exclude": ["/buffer_line_height"]
-            }
-        })
-    );
-
-    let local = device.settings_json(cx).await;
-    assert_eq!(local.get("proxy"), Some(&json!("socks5h://localhost:1080")));
-    assert_eq!(
-        local.get("ssh_connections"),
-        Some(&json!([{ "host": "secret-box" }]))
-    );
-    assert_eq!(local.get("theme"), Some(&json!("One Dark")));
-}
-
-#[gpui::test]
-async fn test_exclusions_from_every_settings_scope(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let settings = json!({
-        "ui_font_size": 20,
-        "buffer_font_size": 15,
-        "macos": { "settings_sync": { "exclude": ["/ui_font_size"] } },
-    });
-    let device = make_device(&server, "a", &settings.to_string(), cx).await;
-    settle(cx);
-
-    let doc = server.doc().unwrap();
-    assert_eq!(
-        doc.doc,
-        json!({
-            "buffer_font_size": 15,
-            "macos": { "settings_sync": { "exclude": ["/ui_font_size"] } },
-        })
-    );
-    assert_eq!(device.settings_json(cx).await, settings);
-}
-
-#[gpui::test]
-async fn test_only_the_root_setting_enables_sync(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    assert_eq!(server.push_count(), 1);
-
-    cx.update(|cx| {
-        SettingsStore::update(cx, |store, cx| {
-            store
-                .set_user_settings(
-                    &json!({
-                        "settings_sync": { "enabled": false },
-                        "macos": { "settings_sync": { "enabled": true } },
-                        "linux": { "settings_sync": { "enabled": true } },
-                        "windows": { "settings_sync": { "enabled": true } },
-                        "profiles": { "Work": { "settings": { "settings_sync": { "enabled": true } } } },
-                    })
-                    .to_string(),
-                    cx,
-                )
-                .result()
-                .unwrap();
-        });
-    });
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 16 }"#.to_vec(),
-        )
-        .await;
-    settle(cx);
-
-    assert_eq!(
-        device
-            .engine
-            .read_with(cx, |engine, cx| engine.activity(cx)),
-        SyncActivity::Off
-    );
-    assert_eq!(server.push_count(), 1);
-}
-
-#[gpui::test]
-async fn test_synced_writes_queue_behind_settings_file_writes(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(
-        &server,
-        "a",
-        r#"{ "buffer_font_size": 15, "tab_size": 4 }"#,
-        cx,
-    )
-    .await;
-    settle(cx);
-
-    let (release_tx, release_rx) = oneshot::channel::<()>();
-    cx.update(|cx| {
-        let fs = device.fs.clone();
-        let settings_path = device.settings_path.clone();
-        cx.global::<SettingsStore>()
-            .enqueue_settings_file_job(move |_| {
-                async move {
-                    let text = fs.load(&settings_path).await?;
-                    release_rx.await.ok();
-                    fs.atomic_write(
-                        settings_path,
-                        text.replace("\"tab_size\": 4", "\"tab_size\": 8"),
-                    )
-                    .await
-                }
-                .boxed_local()
-            });
-    });
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "buffer_font_size": 16, "tab_size": 4 });
-    server.set_doc(remote);
-    sync(&device, cx);
-    release_tx.send(()).unwrap();
-    settle(cx);
-    settle(cx);
-
-    let expected = json!({ "buffer_font_size": 16, "tab_size": 8 });
-    assert_eq!(device.settings_json(cx).await, expected);
-    assert_eq!(server.doc().unwrap().doc, expected);
-}
-
-#[gpui::test]
-async fn test_history_restores_only_into_its_own_group(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 16 }"#.to_vec(),
-        )
-        .await;
-    settle(cx);
-
-    let history = device
-        .engine
-        .update(cx, |engine, cx| engine.list_history(cx))
-        .await
-        .unwrap();
-    assert_eq!(
-        (history.account_id, history.group_id.as_deref()),
-        (FAKE_ACCOUNT_ID, Some("fake-group"))
-    );
-    let first_revision = history.revisions.last().unwrap().clone();
-    let restore = |group_id: &str, cx: &mut TestAppContext| {
-        device.engine.update(cx, |engine, cx| {
-            engine.restore_revision(
-                first_revision.clone(),
-                FAKE_ACCOUNT_ID,
-                group_id.to_string(),
-                cx,
-            )
-        })
-    };
-    let rejection = "this history belongs to another account or sync group, not restoring it";
-    assert_eq!(
-        restore("another-group", cx).await.unwrap_err().to_string(),
-        rejection
-    );
-    let newer_revision = cloud_api_client::SyncedSettingsRevision {
-        schema_epoch: crate::settings_schema_epoch() + 1,
-        ..first_revision.clone()
-    };
-    let newer_restore = device.engine.update(cx, |engine, cx| {
-        engine.restore_revision(
-            newer_revision,
-            FAKE_ACCOUNT_ID,
-            "fake-group".to_string(),
-            cx,
-        )
-    });
-    assert_eq!(
-        newer_restore.await.unwrap_err().to_string(),
-        format!(
-            "version {} was saved by a newer version of Zed, update Zed to restore it",
-            first_revision.version
-        )
-    );
-
-    drop(restore("fake-group", cx));
-    settle(cx);
-    settle(cx);
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 15 })
-    );
-    assert_eq!(server.doc().unwrap().doc, json!({ "buffer_font_size": 15 }));
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 18 }"#.to_vec(),
-        )
-        .await;
-    settle(cx);
-    cx.update(|cx| {
-        SettingsStore::update(cx, |store, cx| {
-            store.update_user_settings(cx, |content| {
-                content.settings_sync.get_or_insert_default().enabled = Some(false);
-            });
-        });
-    });
-    server.set_account(Some(FAKE_ACCOUNT_ID + 1), Some("other-group"));
-    sync(&device, cx);
-    assert_eq!(
-        restore("fake-group", cx).await.unwrap_err().to_string(),
-        rejection
-    );
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 18 })
-    );
-}
-
-#[gpui::test]
-async fn test_conflict_remote_wins_and_emits_event(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    assert_eq!(server.doc().unwrap().version, 1);
-
-    let events = subscribe_to_events(&device.engine, cx);
-
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "buffer_font_size": 16 });
-    server.set_doc(remote);
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 17 }"#.to_vec(),
-        )
-        .await;
-    sync(&device, cx);
-
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 16 })
-    );
-    assert_eq!(server.doc().unwrap().version, 2);
-
-    let conflicts = first_conflict_batch(&events).conflicts;
-    assert_eq!(conflicts.len(), 1);
-    assert_eq!(conflicts[0].path.to_string(), "/buffer_font_size");
-    assert_eq!(conflicts[0].local, Some(json!(17)));
-    assert_eq!(conflicts[0].remote, Some(json!(16)));
-}
-
-#[gpui::test]
-async fn test_conflicts_report_original_local_values(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device = make_device(
-        &server,
-        "a",
-        r#"{ "buffer_font_size": 15, "theme": "A" }"#,
-        cx,
-    )
-    .await;
-    settle(cx);
-    assert_eq!(server.doc().unwrap().version, 1);
-
-    let events = subscribe_to_events(&device.engine, cx);
-
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "buffer_font_size": 18, "theme": "B" });
-    server.set_doc(remote.clone());
-
-    let mut racing = remote;
-    racing.version += 1;
-    racing.doc = json!({ "buffer_font_size": 19, "theme": "C" });
-    server.queue_racing_doc(racing);
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 16, "theme": "A", "tab_size": 8 }"#.to_vec(),
-        )
-        .await;
-    sync(&device, cx);
-    cx.executor().advance_clock(Duration::from_secs(5));
-    cx.run_until_parked();
-
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 19, "theme": "C", "tab_size": 8 })
-    );
-    assert_eq!(
-        server.doc().unwrap().doc,
-        json!({ "buffer_font_size": 19, "theme": "C", "tab_size": 8 })
-    );
-
-    let conflicts = first_conflict_batch(&events).conflicts;
-    assert_eq!(conflicts.len(), 1);
-    assert_eq!(conflicts[0].path.to_string(), "/buffer_font_size");
-    assert_eq!(conflicts[0].local, Some(json!(16)));
-    assert_eq!(conflicts[0].remote, Some(json!(19)));
-}
-
-#[gpui::test]
-async fn test_revert_conflicts_round_trip(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-
-    let events = subscribe_to_events(&device.engine, cx);
-
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "buffer_font_size": 16 });
-    server.set_doc(remote);
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 17 }"#.to_vec(),
-        )
-        .await;
-    sync(&device, cx);
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 16 })
-    );
-
-    let batch = first_conflict_batch(&events);
-    device.engine.update(cx, |engine, cx| {
-        engine.revert_conflicts(batch, cx).detach();
-    });
-    settle(cx);
-    settle(cx);
-
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 17 })
-    );
-    let doc = server.doc().unwrap();
-    assert_eq!(doc.version, 3);
-    assert_eq!(doc.doc, json!({ "buffer_font_size": 17 }));
-
-    assert_eq!(
-        device
-            .engine
-            .read_with(cx, |engine, _| engine.recent_conflicts().cloned()),
-        None
-    );
-    let stale_revert = device.engine.update(cx, |engine, cx| {
-        engine.revert_conflicts(first_conflict_batch(&events), cx)
-    });
-    assert_eq!(
-        stale_revert.await.unwrap_err().to_string(),
-        "/buffer_font_size changed since the conflict, not reverting it"
-    );
-
-    let foreign_batch = ConflictBatch {
-        group_id: "another-group".to_string(),
-        ..first_conflict_batch(&events)
-    };
-    let foreign_revert = device
-        .engine
-        .update(cx, |engine, cx| engine.revert_conflicts(foreign_batch, cx));
-    assert_eq!(
-        foreign_revert.await.unwrap_err().to_string(),
-        "these conflicts belong to another account or sync group, not reverting them"
-    );
-}
-
-#[gpui::test]
-async fn test_pauses_after_repeated_push_conflicts(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    server.set_always_conflict(true);
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    let events = subscribe_to_events(&device.engine, cx);
-    settle(cx);
-    cx.executor().advance_clock(Duration::from_secs(10));
-    cx.run_until_parked();
-
-    assert_eq!(server.push_count(), MAX_PUSH_ATTEMPTS);
-    assert_eq!(
-        device.engine.read_with(cx, |engine, _| engine.is_paused()),
-        true
-    );
-    let paused_event_count = events
-        .lock()
-        .iter()
-        .filter(|event| {
-            matches!(
-                event,
-                SettingsSyncEvent::Paused(PauseReason::RepeatedConflicts)
-            )
-        })
-        .count();
-    assert_eq!(paused_event_count, 1);
-
-    server.set_always_conflict(false);
-    device.engine.update(cx, |engine, cx| engine.unpause(cx));
-    settle(cx);
-
-    assert_eq!(
-        device.engine.read_with(cx, |engine, _| engine.is_paused()),
-        false
-    );
-    let doc = server.doc().unwrap();
-    assert_eq!(doc.version, 1);
-    assert_eq!(doc.doc, json!({ "buffer_font_size": 15 }));
-}
-
-#[gpui::test]
-async fn test_below_epoch_client_neither_pulls_nor_pushes(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    server.set_doc(cloud_api_client::SyncedSettings {
-        group_id: "fake-group".to_string(),
-        document_id: "seeded-document".to_string(),
-        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
+    let base_of_a_gone_document = SyncBase {
         version: 3,
-        schema_epoch: crate::settings_schema_epoch() + 1,
-        doc: json!({ "theme": "One Dark" }),
-        updated_by_system_id: None,
-        provenance: BTreeMap::new(),
-    });
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    let events = subscribe_to_events(&device.engine, cx);
-    settle(cx);
-
-    assert_eq!(server.push_count(), 0);
-    assert_eq!(server.doc().unwrap().version, 3);
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 15 })
-    );
-    let update_required_events = events
-        .lock()
-        .iter()
-        .filter(|event| matches!(event, SettingsSyncEvent::UpdateRequired))
-        .count();
-    assert_eq!(update_required_events, 1);
-
-    sync(&device, cx);
-    assert_eq!(server.push_count(), 0);
-}
-
-#[gpui::test]
-async fn test_disable_mid_cycle_skips_push(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    assert_eq!(server.push_count(), 1);
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 16 }"#.to_vec(),
-        )
-        .await;
-    let release_fetch = server.gate_next_fetch();
-    settle(cx);
-
-    cx.update(|cx| {
-        SettingsStore::update(cx, |store, cx| {
-            store.update_user_settings(cx, |content| {
-                content.settings_sync = Some(settings::SettingsSyncContent {
-                    enabled: Some(false),
-                    exclude: None,
-                });
-            });
-        });
-    });
-    release_fetch.send(()).unwrap();
-    settle(cx);
-    settle(cx);
-
-    assert_eq!(server.push_count(), 1);
-    assert_eq!(server.doc().unwrap().doc, json!({ "buffer_font_size": 15 }));
-}
-
-#[gpui::test]
-async fn test_unimplemented_cloud_skips_cycles_until_available(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    server.set_unimplemented(true);
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    let events = subscribe_to_events(&device.engine, cx);
-    settle(cx);
-    sync(&device, cx);
-
-    assert_eq!(server.doc(), None);
-    assert_eq!(server.fetch_count(), 0);
-    assert_eq!(server.push_count(), 0);
-    assert_eq!(sync_failed_count(&events), 0);
-    assert_eq!(
-        device
-            .engine
-            .read_with(cx, |engine, cx| engine.activity(cx)),
-        SyncActivity::FeatureUnavailable
-    );
-
-    server.set_unimplemented(false);
-    sync(&device, cx);
-
-    let doc = server.doc().unwrap();
-    assert_eq!(doc.version, 1);
-    assert_eq!(doc.doc, json!({ "buffer_font_size": 15 }));
-}
-
-#[gpui::test]
-async fn test_malformed_local_json_skips_cycle(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 "#, cx).await;
-    let events = subscribe_to_events(&device.engine, cx);
-    settle(cx);
-
-    assert_eq!(server.doc(), None);
-    assert_eq!(server.push_count(), 0);
-    assert_eq!(sync_failed_count(&events), 0);
-    assert_eq!(
-        device
-            .engine
-            .read_with(cx, |engine, _| engine.status().last_error.is_some()),
-        true
-    );
-    assert_eq!(
-        device.fs.load(&device.settings_path).await.unwrap(),
-        r#"{ "buffer_font_size": 15 "#
-    );
-}
-
-#[gpui::test]
-async fn test_cas_retry_keeps_a_concurrent_revert(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    assert_eq!(server.doc().unwrap().version, 1);
-
-    let mut remote = server.doc().unwrap();
-    remote.version = 2;
-    remote.doc = json!({ "buffer_font_size": 16 });
-    server.set_doc(remote.clone());
-    let mut reverted = remote;
-    reverted.version = 3;
-    reverted.doc = json!({ "buffer_font_size": 15 });
-    server.queue_racing_doc(reverted);
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 15, "tab_size": 8 }"#.to_vec(),
-        )
-        .await;
-    sync(&device, cx);
-    cx.executor().advance_clock(Duration::from_secs(5));
-    cx.run_until_parked();
-
-    let doc = server.doc().unwrap();
-    assert_eq!(doc.version, 4);
-    assert_eq!(doc.doc, json!({ "buffer_font_size": 15, "tab_size": 8 }));
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 15, "tab_size": 8 })
-    );
-}
-
-#[gpui::test]
-async fn test_newer_epoch_seen_on_retry_stops_pushing(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    let events = subscribe_to_events(&device.engine, cx);
-    settle(cx);
-    assert_eq!(server.push_count(), 1);
-
-    let mut racing_doc = server.doc().unwrap();
-    racing_doc.version = 2;
-    racing_doc.schema_epoch = crate::settings_schema_epoch() + 1;
-    racing_doc.doc = json!({ "buffer_font_size": 15, "theme": "One Dark" });
-    server.queue_racing_doc(racing_doc.clone());
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 15, "tab_size": 8 }"#.to_vec(),
-        )
-        .await;
-    sync(&device, cx);
-    cx.executor().advance_clock(Duration::from_secs(5));
-    cx.run_until_parked();
-
-    assert_eq!(server.push_count(), 2);
-    assert_eq!(server.doc(), Some(racing_doc));
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 15, "tab_size": 8 })
-    );
-    let update_required_events = events
-        .lock()
-        .iter()
-        .filter(|event| matches!(event, SettingsSyncEvent::UpdateRequired))
-        .count();
-    assert_eq!(update_required_events, 1);
-}
-
-#[gpui::test]
-async fn test_moving_to_another_group_drops_the_stale_base(cx: &mut TestAppContext) {
-    init_test(cx);
-    let backend = Arc::new(FakeSettingsSyncBackend::default());
-    let work = FakeSettingsSyncServer::in_group(backend.clone(), "work");
-    let home = FakeSettingsSyncServer::in_group(backend, "home");
-    home.set_doc(cloud_api_client::SyncedSettings {
-        group_id: "home".to_string(),
-        document_id: "seeded-document".to_string(),
-        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
-        version: 1,
-        schema_epoch: crate::settings_schema_epoch(),
-        doc: json!({ "buffer_font_size": 20 }),
-        updated_by_system_id: None,
-        provenance: BTreeMap::new(),
-    });
-
-    let device = make_device(
-        &work,
-        "a",
-        r#"{ "buffer_font_size": 15, "theme": "One Dark" }"#,
-        cx,
-    )
-    .await;
-    settle(cx);
-    assert_eq!(
-        work.doc().unwrap().doc,
-        json!({ "buffer_font_size": 15, "theme": "One Dark" })
-    );
-
-    let TestDevice {
-        fs,
-        engine,
-        settings_path,
-    } = device;
-    drop(engine);
-    cx.run_until_parked();
-    let moved = make_device_with(
-        home.clone(),
-        fs,
-        settings_path,
-        PathBuf::from("/a/sync_state.json"),
-        cx,
-    )
-    .await;
-    settle(cx);
-    assert_eq!(
-        moved
-            .engine
-            .read_with(cx, |engine, _| engine.pending_decision().cloned()),
-        Some(PendingDecision::Consent)
-    );
-    assert_eq!(home.doc().unwrap().doc, json!({ "buffer_font_size": 20 }));
-
-    moved
-        .engine
-        .update(cx, |engine, cx| engine.accept_consent(cx))
-        .await
-        .unwrap();
-    settle(cx);
-    assert_eq!(
-        home.doc().unwrap().doc,
-        json!({ "buffer_font_size": 20, "theme": "One Dark" })
-    );
-    assert_eq!(
-        moved.settings_json(cx).await,
-        json!({ "buffer_font_size": 20, "theme": "One Dark" })
-    );
-}
-
-#[gpui::test]
-async fn test_feature_flag_arriving_later_starts_syncing(cx: &mut TestAppContext) {
-    init_test(cx);
-    set_settings_sync_flag_override("off", cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let _device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    assert_eq!(server.doc(), None);
-
-    set_settings_sync_flag_override("on", cx);
-    settle(cx);
-    assert_eq!(
-        server.doc().map(|doc| doc.doc),
-        Some(json!({ "buffer_font_size": 15 }))
-    );
-}
-
-#[gpui::test]
-async fn test_legacy_settings_wait_for_the_user_to_migrate(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let legacy_text = r#"{
-            "settings_sync": { "exclude": ["/profiles/Work/tab_size", "/context_servers/private/command/args"] },
-            "context_servers": {
-                "private": {
-                    "command": {
-                        "path": "server",
-                        "args": ["--token=SECRET"]
-                    }
-                }
-            },
-            "profiles": { "Work": { "terminal": { "env": { "TOKEN": "secret" } }, "tab_size": 8, "buffer_font_size": 20 } }
-        }"#;
-
-    let device = make_device(&server, "a", legacy_text, cx).await;
-    let events = subscribe_to_events(&device.engine, cx);
-    settle(cx);
-
-    assert_eq!(server.push_count(), 0);
-    assert_eq!(device.settings_text(cx).await, legacy_text);
-    let migration_required_events = events
-        .lock()
-        .iter()
-        .filter(|event| matches!(event, SettingsSyncEvent::MigrationRequired))
-        .count();
-    assert_eq!(migration_required_events, 1);
-    assert_eq!(sync_failed_count(&events), 0);
-
-    let migrated_text = migrator::migrate_settings(legacy_text).unwrap().unwrap();
-    device
-        .fs
-        .insert_file(&device.settings_path, migrated_text.into_bytes())
-        .await;
-    settle(cx);
-
-    let exclusions = json!([
-        "/profiles/Work/tab_size",
-        "/context_servers/private/command/args",
-        "/context_servers/private/args",
-        "/profiles/Work/settings/tab_size"
-    ]);
-    assert_eq!(
-        server.doc().unwrap().doc,
-        json!({
-            "settings_sync": { "exclude": exclusions },
-            "context_servers": { "private": { "command": "server" } },
-            "profiles": { "Work": { "settings": { "buffer_font_size": 20 } } }
-        })
-    );
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({
-            "settings_sync": { "exclude": exclusions },
-            "context_servers": { "private": { "command": "server", "args": ["--token=SECRET"] } },
-            "profiles": {
-                "Work": {
-                    "settings": {
-                        "terminal": { "env": { "TOKEN": "secret" } },
-                        "tab_size": 8,
-                        "buffer_font_size": 20
-                    }
-                }
-            }
-        })
-    );
-}
-
-#[gpui::test]
-async fn test_account_switch_mid_cycle_never_crosses_accounts(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    assert_eq!(server.push_count(), 1);
-
-    let other_account_doc = cloud_api_client::SyncedSettings {
-        group_id: "other-group".to_string(),
-        document_id: "seeded-document".to_string(),
-        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
-        version: 1,
-        schema_epoch: crate::settings_schema_epoch(),
-        doc: json!({ "theme": "Other Account" }),
-        updated_by_system_id: None,
-        provenance: BTreeMap::new(),
+        schema_epoch: spec.schema_epoch,
+        doc: json!({ "theme": "Gone", "tab_size": 2 }),
     };
-    server.set_doc(other_account_doc.clone());
-    let mut first_account_doc = server.doc().unwrap();
-    first_account_doc.version += 1;
-    first_account_doc.doc = json!({ "buffer_font_size": 15, "theme": "First Account" });
-    server.set_doc(first_account_doc);
-
-    let release_fetch = server.gate_next_fetch();
-    sync(&device, cx);
-    server.set_account(Some(FAKE_ACCOUNT_ID + 1), Some("other-group"));
-    release_fetch.send(()).unwrap();
-    settle(cx);
-
-    assert_eq!(server.push_count(), 1);
-    assert_eq!(server.doc(), Some(other_account_doc));
+    let first = sync_plan(plan(input(
+        &spec,
+        local_text,
+        Some(&base_of_a_gone_document),
+        None,
+        None,
+    )));
     assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 15 })
-    );
-
-    sync(&device, cx);
-    assert_eq!(server.push_count(), 1);
-    assert_eq!(
-        device
-            .engine
-            .read_with(cx, |engine, _| engine.pending_decision().cloned()),
-        Some(PendingDecision::Consent)
+        (first.upload, first.new_local_text),
+        (true, None),
+        "a base without the cloud document it was merged with deletes nothing"
     );
 }
 
-#[gpui::test]
-async fn test_exclusion_added_mid_cycle_blocks_the_stale_upload(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
+#[test]
+fn test_plan_handles_exclusions_before_anything_else() {
+    let spec = test_spec();
+    let base = SyncBase {
+        version: 1,
+        schema_epoch: spec.schema_epoch,
+        doc: json!({ "theme": "One", "font_size": 14 }),
+    };
 
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 15, "theme": "Private" }"#.to_vec(),
-        )
-        .await;
-    let release_fetch = server.gate_next_fetch();
-    settle(cx);
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 15, "theme": "Private", "settings_sync": { "exclude": ["/theme"] } }"#
-                .to_vec(),
-        )
-        .await;
-    release_fetch.send(()).unwrap();
-    settle(cx);
-    settle(cx);
-
-    let uploaded_docs = crate::SettingsSyncServer::list_history(
-        server.as_ref(),
-        FAKE_ACCOUNT_ID,
-        cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS,
-        u32::MAX,
-    )
-    .await
-    .unwrap()
-    .revisions
-    .into_iter()
-    .map(|revision| revision.doc)
-    .collect::<Vec<_>>();
+    let local_text = r#"{ "theme": "Mine", "font_size": 14 }"#;
+    let remote = synced(
+        2,
+        spec.schema_epoch,
+        json!({ "font_size": 14, "settings_sync": { "exclude": ["/theme"] } }),
+    );
+    let pulled = sync_plan(plan(input(
+        &spec,
+        local_text,
+        Some(&base),
+        Some(&remote),
+        None,
+    )));
     assert_eq!(
-        uploaded_docs,
-        vec![
-            json!({ "buffer_font_size": 15, "settings_sync": { "exclude": ["/theme"] } }),
-            json!({ "buffer_font_size": 15 }),
+        (
+            pulled.merged,
+            pulled.upload,
+            pulled.conflicts,
+            parse_document(&pulled.new_local_text.unwrap()).unwrap()
+        ),
+        (
+            json!({ "font_size": 14, "settings_sync": { "exclude": ["/theme"] } }),
+            false,
+            Vec::new(),
+            json!({ "theme": "Mine", "font_size": 14, "settings_sync": { "exclude": ["/theme"] } }),
+        ),
+        "an exclusion that another device added keeps the local value and its edit at home"
+    );
+
+    let local_text =
+        r#"{ "theme": "One", "font_size": 14, "settings_sync": { "exclude": ["/theme"] } }"#;
+    let remote = synced(1, spec.schema_epoch, base.doc.clone());
+    let pushed = sync_plan(plan(input(
+        &spec,
+        local_text,
+        Some(&base),
+        Some(&remote),
+        None,
+    )));
+    assert_eq!(
+        (pushed.merged, pushed.upload, pushed.new_local_text),
+        (
+            json!({ "font_size": 14, "settings_sync": { "exclude": ["/theme"] } }),
+            true,
+            None,
+        ),
+        "a new exclusion takes the value out of the cloud with the same push"
+    );
+    assert_eq!(
+        pushed
+            .exclusions
+            .iter()
+            .filter(
+                |pointer| ["/theme", "/terminal/env", "/servers/*/env"].contains(&pointer.as_str())
+            )
+            .count(),
+        3
+    );
+
+    let local_text = r#"{ "terminal": { "shell": "zsh", "env": { "TOKEN": "secret" } } }"#;
+    let base = SyncBase {
+        version: 1,
+        schema_epoch: spec.schema_epoch,
+        doc: json!({ "terminal": { "shell": "bash" } }),
+    };
+    let remote = synced(2, spec.schema_epoch, json!({ "terminal": "broken" }));
+    let kept = sync_plan(plan(input(
+        &spec,
+        local_text,
+        Some(&base),
+        Some(&remote),
+        None,
+    )));
+    assert_eq!(
+        (
+            kept.merged,
+            kept.upload,
+            kept.new_local_text,
+            kept.conflicts
+        ),
+        (
+            json!({ "terminal": { "shell": "zsh" } }),
+            true,
+            None,
+            Vec::new()
+        ),
+        "a value without room for this device's excluded settings is replaced in the cloud"
+    );
+
+    let typos = ["proxy", "/theme/", ""];
+    let covers_the_exclude_list = [
+        "/*",
+        "/settings_sync",
+        "/settings_sync/*",
+        "/settings_sync/exclude",
+        "/settings_sync/exclude/0",
+        "/*/*/env",
+    ];
+    for entry in typos.into_iter().chain(covers_the_exclude_list) {
+        let local_text = json!({ "settings_sync": { "exclude": [entry] } }).to_string();
+        assert_eq!(
+            plan_error(plan(input(&spec, &local_text, None, None, None))),
+            not_a_pointer(entry)
+        );
+    }
+    let foreign = synced(
+        1,
+        spec.schema_epoch,
+        json!({ "theme": "One", "settings_sync": { "exclude": ["/*"] } }),
+    );
+    assert_eq!(
+        plan_error(plan(input(&spec, "{}", None, Some(&foreign), None))),
+        format!("the synced settings of this group: {}", not_a_pointer("/*")),
+        "an exclusion from the cloud that this Zed cannot apply stops it before any upload"
+    );
+    let unloadable_spec = DocumentSpec {
+        is_loadable: |text| !text.contains("unloadable"),
+        ..test_spec()
+    };
+    let unloadable = synced(2, spec.schema_epoch, json!({ "theme": "unloadable" }));
+    let base = SyncBase {
+        version: 1,
+        schema_epoch: spec.schema_epoch,
+        doc: json!({ "theme": "One" }),
+    };
+    assert_eq!(
+        plan_error(plan(input(
+            &unloadable_spec,
+            r#"{ "theme": "One" }"#,
+            Some(&base),
+            Some(&unloadable),
+            None
+        ))),
+        "the synced settings hold a value that this Zed cannot load, \
+         correct that value or update this Zed",
+        "a value that would make Zed drop the whole settings file is not written"
+    );
+    assert_eq!(
+        restored_text(
+            &unloadable_spec,
+            r#"{ "theme": "One" }"#,
+            spec.schema_epoch,
+            &unloadable.doc
+        )
+        .map_err(|error| error.to_string()),
+        Err(String::from(
+            "the synced settings hold a value that this Zed cannot load, \
+             correct that value or update this Zed"
+        )),
+        "nor is it restored from the history"
+    );
+    let from_the_cloud = json!(covers_the_exclude_list);
+    assert_eq!(
+        spec.exclusions(Some(&from_the_cloud)).pointers(),
+        spec.exclusions(None).pointers(),
+        "such entries exclude nothing when another client put them into the list"
+    );
+}
+
+#[test]
+fn test_plan_across_schema_epochs() {
+    let spec = DocumentSpec {
+        schema_epoch: 2,
+        migrate: rename_colour_to_theme,
+        ..test_spec()
+    };
+    let base = SyncBase {
+        version: 1,
+        schema_epoch: 1,
+        doc: json!({ "colour": "One", "font_size": 14 }),
+    };
+    let remote = synced(2, 1, json!({ "colour": "Three", "font_size": 16 }));
+    let local_text = r#"{ "theme": "One", "font_size": 14 }"#;
+    let migrated = sync_plan(plan(input(
+        &spec,
+        local_text,
+        Some(&base),
+        Some(&remote),
+        None,
+    )));
+    assert_eq!(
+        (migrated.merged, migrated.upload, migrated.conflicts),
+        (
+            json!({ "theme": "Three", "font_size": 16 }),
+            true,
+            Vec::new()
+        ),
+        "older documents are migrated before they are merged"
+    );
+
+    let renaming_in_the_text = DocumentSpec {
+        schema_epoch: 2,
+        migrate: |text| {
+            let renamed = text.replace("\"colour\"", "\"theme\"");
+            Ok((renamed != text).then_some(renamed))
+        },
+        ..test_spec()
+    };
+    let both_names = synced(2, 1, json!({ "colour": "Old", "theme": "New" }));
+    let adopted = sync_plan(plan(input(
+        &renaming_in_the_text,
+        r#"{ "theme": "New" }"#,
+        None,
+        Some(&both_names),
+        None,
+    )));
+    assert_eq!(
+        (adopted.merged, adopted.conflicts),
+        (json!({ "theme": "New" }), Vec::new()),
+        "a migration that meets the new name next to the old one is read as Zed reads it"
+    );
+    let same_in_another_order = SyncBase {
+        version: 1,
+        schema_epoch: 1,
+        doc: json!({ "theme": "New", "colour": "Old" }),
+    };
+    let unchanged = sync_plan(plan(input(
+        &renaming_in_the_text,
+        r#"{ "theme": "Mine" }"#,
+        Some(&same_in_another_order),
+        Some(&both_names),
+        None,
+    )));
+    assert_eq!(
+        (unchanged.merged, unchanged.conflicts),
+        (json!({ "theme": "Mine" }), Vec::new()),
+        "which name wins does not depend on the order of a document's keys"
+    );
+
+    let newer = synced(3, 3, json!({ "theme": "One" }));
+    assert_eq!(
+        plan_error(plan(input(
+            &spec,
+            local_text,
+            Some(&base),
+            Some(&newer),
+            None
+        ))),
+        PlanError::UpdateRequired.to_string()
+    );
+    assert_eq!(
+        plan_error(plan(input(
+            &spec,
+            r#"{ "colour": "One" }"#,
+            None,
+            None,
+            None
+        ))),
+        PlanError::MigrationRequired.to_string()
+    );
+}
+
+#[test]
+fn test_reverted_and_restored_text() {
+    let spec = test_spec();
+    let text = indoc! {r#"
+        {
+          "theme": "Cloud",
+          "terminal": { "env": { "TOKEN": "secret" }, "shell": "zsh" },
+          "settings_sync": { "enabled": true, "exclude": ["/font_size"] },
+          "font_size": 15
+        }
+    "#};
+    let theme_conflict = conflict("/theme", Some(json!("Mine")), Some(json!("Cloud")));
+    assert_eq!(
+        reverted_text(&spec, text, &theme_conflict)
+            .unwrap()
+            .as_deref(),
+        Some(text.replace("Cloud", "Mine").as_str())
+    );
+    let shell_conflict = conflict("/terminal/shell", None, Some(json!("zsh")));
+    assert_eq!(
+        reverted_text(&spec, text, &shell_conflict)
+            .unwrap()
+            .as_deref(),
+        Some(text.replace(r#", "shell": "zsh""#, "").as_str())
+    );
+    let outdated = conflict("/theme", Some(json!("Mine")), Some(json!("Older")));
+    assert_eq!(reverted_text(&spec, text, &outdated).unwrap(), None);
+
+    let revision = json!({ "theme": "Old", "macos": { "theme": "Old" }, "font_size": 9, "settings_sync": { "exclude": ["/theme_fallback"] } });
+    assert_eq!(
+        parse_document(&restored_text(&spec, text, spec.schema_epoch, &revision).unwrap()).unwrap(),
+        json!({
+            "theme": "Old",
+            "terminal": { "env": { "TOKEN": "secret" } },
+            "settings_sync": { "enabled": true, "exclude": ["/font_size", "/theme_fallback"] },
+            "font_size": 15,
+            "macos": { "theme": "Old" },
+        }),
+        "a restore keeps excluded values and every exclusion"
+    );
+    assert_eq!(
+        restored_text(&spec, text, spec.schema_epoch + 1, &revision)
+            .map_err(|error| error.to_string()),
+        Err(PlanError::UpdateRequired.to_string())
+    );
+}
+
+#[test]
+fn test_exclusions_follow_values_through_a_migration() {
+    let original = indoc! {r#"
+        {
+          // kept at home
+          "settings_sync": { "exclude": ["/assistant/enabled"] },
+          "assistant": { "enabled": false }
+        }
+    "#};
+    let migrated = migrator::migrate_settings(original).unwrap().unwrap();
+    let extended = keep_exclusions_through_migration(original, migrated).unwrap();
+    assert_eq!(
+        extended,
+        indoc! {r#"
+            {
+              // kept at home
+              "settings_sync": { "exclude": [
+                  "/assistant/enabled",
+                  "/agent/enabled"
+                ] },
+              "agent": { "enabled": false }
+            }
+        "#}
+    );
+
+    let unrelated = original.replace("/assistant/enabled", "/theme");
+    let migrated = migrator::migrate_settings(&unrelated).unwrap().unwrap();
+    assert_eq!(
+        keep_exclusions_through_migration(&unrelated, migrated.clone()).unwrap(),
+        migrated
+    );
+}
+
+#[test]
+fn test_built_in_exclusions_change_only_with_the_schema_epoch() {
+    let pointers = BUILT_IN_SETTINGS_EXCLUSIONS
+        .iter()
+        .map(|pattern| SyncPath::from_segments(pattern.iter().copied()).to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (SCHEMA_EPOCH_BUMPS, pointers.join(" ")),
+        (
+            0,
+            String::from(
+                "/settings_sync/enabled /proxy /edit_predictions/copilot/proxy \
+                 /edit_predictions/copilot/proxy_no_verify /server_url /credentials_url \
+                 /ssh_connections /wsl_connections /dev_container_connections \
+                 /audio/experimental.input_audio_device /audio/experimental.output_audio_device \
+                 /terminal/env /lsp/*/binary/env /dap/*/env /context_servers/*/env \
+                 /context_servers/*/command/env /context_servers/*/headers \
+                 /context_servers/*/oauth /context_servers/*/settings /agent_servers/*/env \
+                 /agent/sandbox_permissions /agent/tool_permissions \
+                 /language_models/*/api_key /language_models/*/custom_headers \
+                 /language_models/openai_compatible/*/custom_headers \
+                 /language_models/anthropic_compatible/*/custom_headers"
+            )
+        ),
+        "a Zed with other built-in exclusions must not share a schema epoch with this one: \
+         raise SCHEMA_EPOCH_BUMPS together with the list"
+    );
+    let spec = DocumentSpec::user_settings();
+    assert_eq!(
+        (
+            spec.exclusions(None).pointers().len(),
+            spec.schema_epoch >= 39
+        ),
+        (pointers.len() * 9, true),
+        "the list applies at the root and in 3 platform, 4 release channel and all profile \
+         blocks, and the schema epoch never goes down: raise SCHEMA_EPOCH_BUMPS when one of \
+         these blocks is added or a migration is removed"
+    );
+}
+
+#[test]
+fn test_cloud_errors_map_to_what_the_engine_does_next() {
+    let error = |status: u16, body: &str| {
+        let error = ClientApiError::ServerError {
+            status: StatusCode::from_u16(status).unwrap(),
+            body: body.to_string(),
+            host: String::from("cloud"),
+        };
+        match ServerError::from(error) {
+            ServerError::Conflict => "merge again",
+            ServerError::GroupChanged => "read the group again",
+            ServerError::TooLarge => "stop: too large",
+            ServerError::Unavailable => "feature off",
+            ServerError::Rejected(_) => "stop: rejected",
+            ServerError::Other(_) => "retry later",
+        }
+    };
+    let coded = |code: &str| json!({ "code": code, "message": "" }).to_string();
+    assert_eq!(
+        [
+            error(409, &coded("settings_sync_conflict")),
+            error(409, &coded("settings_sync_busy")),
+            error(409, &coded("settings_sync_group_changed")),
+            error(413, &coded("settings_sync_document_too_large")),
+            error(413, "Request body too large"),
+            error(404, "Not Found"),
+            error(404, &coded("settings_sync_revision_not_found")),
+            error(422, &coded("settings_sync_too_many_hosts")),
+            error(400, &coded("settings_sync_invalid_request")),
+            error(429, &coded("settings_sync_rate_limited")),
+            error(500, "Internal Server Error"),
+            error(401, "Unauthorized"),
+        ],
+        [
+            "merge again",
+            "merge again",
+            "read the group again",
+            "stop: too large",
+            "stop: too large",
+            "feature off",
+            "stop: rejected",
+            "stop: rejected",
+            "stop: rejected",
+            "retry later",
+            "retry later",
+            "retry later",
         ]
     );
 }
 
-#[gpui::test]
-async fn test_decisions_gate_every_upload(cx: &mut TestAppContext) {
-    init_test(cx);
-    let backend = Arc::new(FakeSettingsSyncBackend::default());
-    let existing = FakeSettingsSyncServer::in_group(backend.clone(), "home");
-    existing.set_doc(cloud_api_client::SyncedSettings {
-        group_id: "home".to_string(),
-        document_id: "seeded-document".to_string(),
-        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
-        version: 1,
-        schema_epoch: crate::settings_schema_epoch(),
-        doc: json!({ "theme": "Home", "buffer_font_size": 20 }),
-        updated_by_system_id: None,
-        provenance: BTreeMap::new(),
+#[test]
+fn test_user_settings_schema_keys_and_excludes_as_intended() {
+    let spec = DocumentSpec::user_settings();
+    let exclusions = spec.exclusions(None);
+    let root = Node::root(&spec.classifier, &exclusions);
+    let settings = json!({
+        "buffer_font_size": 15,
+        "macos": { "buffer_font_size": 16, "proxy": "http://mac" },
+        "languages": { "Rust": { "tab_size": 4 } },
+        "buffer_font_features": { "calt": false },
+        "profiles": { "Presenting": { "settings": { "buffer_font_size": 22, "terminal": { "env": { "A": "b" } } } } },
+        "proxy": "http://user:password@host",
+        "ssh_connections": [{ "host": "example.com" }],
+        "terminal": { "env": { "TOKEN": "secret" }, "font_size": 12 },
+        "lsp": { "gopls": { "binary": { "path": "gopls", "env": { "GOFLAGS": "-mod=mod" } } } },
+        "context_servers": { "private": { "command": "server", "args": ["--fast"], "env": { "KEY": "secret" } } },
+        "language_models": {
+            "openai": { "api_url": "https://example.com", "available_models": [{ "name": "model" }], "custom_headers": { "X": "secret" } },
+            "openai_compatible": { "Custom": { "api_url": "https://example.com", "custom_headers": { "X": "secret" } } },
+            "lmstudio": { "api_key": "secret" },
+        },
+        "settings_sync": { "enabled": true },
     });
-    let server = FakeSettingsSyncServer::unregistered(backend);
-    let fs = FakeFs::new(cx.background_executor.clone());
-    fs.insert_tree("/new", json!({ "settings.json": "{}" }))
-        .await;
-    let device = make_bare_device(
-        server.clone(),
-        fs,
-        PathBuf::from("/new/settings.json"),
-        PathBuf::from("/new/sync_state.json"),
-        cx,
+    let synced = view(&root, &settings);
+    assert_eq!(
+        synced,
+        json!({
+            "buffer_font_size": 15,
+            "macos": { "buffer_font_size": 16 },
+            "languages": { "Rust": { "tab_size": 4 } },
+            "buffer_font_features": { "calt": false },
+            "profiles": { "Presenting": { "settings": { "buffer_font_size": 22 } } },
+            "terminal": { "font_size": 12 },
+            "lsp": { "gopls": { "binary": { "path": "gopls" } } },
+            "context_servers": { "private": { "command": "server", "args": ["--fast"] } },
+            "language_models": {
+                "openai": { "api_url": "https://example.com", "available_models": [{ "name": "model" }] },
+                "openai_compatible": { "Custom": { "api_url": "https://example.com" } },
+            },
+        })
     );
-    let pending = |cx: &mut TestAppContext| {
-        device
-            .engine
-            .read_with(cx, |engine, _| engine.pending_decision().cloned())
-    };
-    settle(cx);
-    assert_eq!(pending(cx), Some(PendingDecision::Consent));
-    assert_eq!(server.fetch_count(), 0);
+    let paths = diff(&root, &json!({}), &synced)
+        .into_iter()
+        .map(|change| change.path.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "/buffer_font_size",
+            "/macos/buffer_font_size",
+            "/languages/Rust/tab_size",
+            "/buffer_font_features/calt",
+            "/profiles/Presenting/settings/buffer_font_size",
+            "/terminal/font_size",
+            "/lsp/gopls/binary/path",
+            "/context_servers/private/command",
+            "/context_servers/private/args",
+            "/language_models/openai/api_url",
+            "/language_models/openai/available_models",
+            "/language_models/openai_compatible/Custom/api_url",
+        ]
+    );
 
-    device
+    let mut secret_paths = Vec::new();
+    collect_secret_paths(
+        spec.classifier.root_schema(),
+        spec.classifier.root_schema(),
+        Vec::new(),
+        &mut secret_paths,
+    );
+    let uncovered = secret_paths
+        .iter()
+        .filter(|path| {
+            let mut probe = json!("secret");
+            for key in path.iter().rev() {
+                probe = json!({ key.as_str(): probe });
+            }
+            view(&root, &probe) != json!({})
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (secret_paths.len() > 10, uncovered),
+        (true, Vec::<&Vec<String>>::new()),
+        "every header, key and environment setting of the schema is a built-in exclusion"
+    );
+}
+
+#[test]
+fn test_devices_converge_and_keep_every_edit() {
+    let spec = test_spec();
+    let keys = [
+        "theme",
+        "font_size",
+        "terminal/shell",
+        "terminal/font_size",
+        "languages/Rust/tab_size",
+        "languages/Go/tab_size",
+        "servers/a",
+        "macos/theme",
+    ];
+    for seed in 0..300_u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut cloud = None::<SyncedSettings>;
+        let mut devices = (0..3)
+            .map(|index| SimulatedDevice {
+                text: format!(r#"{{ "terminal": {{ "env": {{ "DEVICE": "{index}" }} }} }}"#),
+                base: None,
+            })
+            .collect::<Vec<_>>();
+        let mut edits = BTreeMap::<&str, (BTreeSet<usize>, Option<Value>)>::new();
+
+        for step in 0..40 {
+            let device_index = random.below(devices.len());
+            if random.below(8) == 0 {
+                devices[device_index].edit_exclude_list(&mut random);
+            } else if random.below(3) == 0 {
+                let key = keys[random.below(keys.len())];
+                let value = (random.below(4) > 0).then(|| match key {
+                    "servers/a" => json!({ "command": format!("{seed}-{step}") }),
+                    _ => json!(format!("{seed}-{step}")),
+                });
+                devices[device_index].edit(key, value.clone());
+                let edit = edits.entry(key).or_default();
+                edit.0.insert(device_index);
+                edit.1 = value;
+            } else {
+                let loses_race = random.below(4) == 0;
+                devices[device_index].sync(&spec, &mut cloud, loses_race);
+            }
+        }
+        for _ in 0..3 {
+            for device in &mut devices {
+                device.sync(&spec, &mut cloud, false);
+            }
+        }
+
+        let exclusions = spec.exclusions(None);
+        let root = Node::root(&spec.classifier, &exclusions);
+        let cloud = cloud.unwrap();
+        let views = devices
+            .iter()
+            .map(|device| view(&root, &parse_document(&device.text).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            views,
+            vec![cloud.doc.clone(); 3],
+            "seed {seed}: devices diverged"
+        );
+        for (key, (editors, last_value)) in edits {
+            if editors.len() == 1 {
+                let path = key.split('/').collect::<Vec<_>>();
+                assert_eq!(
+                    get_in(&cloud.doc, &path),
+                    last_value.as_ref(),
+                    "seed {seed}: the only editor of {key} lost its edit"
+                );
+            }
+        }
+        for (index, device) in devices.iter().enumerate() {
+            let document = parse_document(&device.text).unwrap();
+            assert_eq!(
+                document["terminal"]["env"],
+                json!({ "DEVICE": index.to_string() }),
+                "seed {seed}: an excluded value changed"
+            );
+            let idle = device.plan(&spec, Some(&cloud));
+            assert_eq!(
+                (idle.upload, idle.new_local_text, idle.conflicts),
+                (false, None, Vec::new()),
+                "seed {seed}: an idle sync changed something"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_two_devices_enable_merge_and_converge(
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let laptop_settings = r#"{
+  // laptop
+  "theme": "One",
+  "tab_size": 2,
+  "proxy": "http://laptop",
+  "settings_sync": { "enabled": true }
+}"#;
+    let laptop = TestDevice::new(&backend, "laptop", laptop_settings, cx_a).await;
+    laptop.settle(cx_a);
+    assert_eq!(laptop.decision(cx_a), Some(FIRST_CONSENT));
+    assert_eq!(
+        backend.fetch_count(),
+        0,
+        "nothing is asked of the cloud before the consent"
+    );
+
+    laptop.accept_consent(cx_a).await;
+    assert_eq!(laptop.decision(cx_a), Some(PendingDecision::JoinGroup));
+    laptop.join(SyncedSettingsGroupTarget::New, cx_a).await;
+    assert_eq!(laptop.status(cx_a), SyncStatus::Synced);
+    let group_id = backend.hosts()[0].group_id.clone();
+    assert_eq!(
+        backend
+            .document(&group_id)
+            .map(|document| (document.version, document.doc)),
+        Some((1, json!({ "theme": "One", "tab_size": 2 })))
+    );
+
+    let desktop_settings = r#"{
+  "theme": "Two",
+  "vim_mode": true,
+  "proxy": "http://desktop",
+  "settings_sync": { "enabled": true }
+}"#;
+    let desktop = TestDevice::new(&backend, "desktop", desktop_settings, cx_b).await;
+    desktop.accept_consent(cx_b).await;
+    assert_eq!(desktop.decision(cx_b), Some(PendingDecision::JoinGroup));
+    let hosts = desktop
         .engine
-        .update(cx, |engine, cx| engine.accept_consent(cx))
+        .update(cx_b, |engine, cx| engine.list_hosts(cx))
         .await
         .unwrap();
-    settle(cx);
-    let Some(PendingDecision::JoinGroup { account_id, hosts }) = pending(cx) else {
-        panic!("expected a group choice, got {:?}", pending(cx));
-    };
-    assert_eq!(account_id, FAKE_ACCOUNT_ID);
     assert_eq!(
         hosts
             .iter()
-            .map(|host| host.group_id.as_str())
+            .map(|host| host.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["home"]
+        ["laptop"]
     );
-
-    device
-        .engine
-        .update(cx, |engine, cx| {
-            engine.join_group(
-                FAKE_ACCOUNT_ID,
-                cloud_api_client::SyncedSettingsGroupTarget::Existing {
-                    group_id: "home".to_string(),
-                },
-                "laptop".to_string(),
-                cx,
-            )
-        })
-        .await
-        .unwrap();
-    settle(cx);
-    let Some(PendingDecision::FirstSync(preview)) = pending(cx) else {
-        panic!("expected a first sync choice, got {:?}", pending(cx));
-    };
-    assert_eq!(
-        preview.local_changes(FirstSyncChoice::ReplaceLocal),
-        diff_paths(
-            &PathMap::new(),
-            &path_map(&[("/buffer_font_size", json!(20)), ("/theme", json!("Home"))]),
-        )
-    );
-    assert_eq!(
-        preview.remote_changes(FirstSyncChoice::ReplaceRemote),
-        diff_paths(
-            &path_map(&[("/buffer_font_size", json!(20)), ("/theme", json!("Home"))]),
-            &PathMap::new(),
-        )
-    );
-    assert_eq!(server.push_count(), 0);
-
-    device.engine.update(cx, |engine, cx| {
-        engine.choose_first_sync(preview.clone(), FirstSyncChoice::ReplaceRemote, cx)
-    });
-    settle(cx);
-    assert_eq!(pending(cx), None);
-    assert_eq!(server.doc().unwrap().doc, json!({}));
-    assert_eq!(device.settings_json(cx).await, json!({}));
-
-    let stale_erase = device.engine.update(cx, |engine, cx| {
-        engine.erase_cloud_data(
-            cloud_api_client::SyncedSettingsErasureScope::Group,
-            FAKE_ACCOUNT_ID,
-            Some("work".to_string()),
-            cx,
-        )
-    });
-    assert_eq!(
-        stale_erase.await.unwrap_err().to_string(),
-        "this device moved to another sync group"
-    );
-    assert_eq!(server.doc().unwrap().doc, json!({}));
-
-    device
-        .engine
-        .update(cx, |engine, cx| {
-            engine.erase_cloud_data(
-                cloud_api_client::SyncedSettingsErasureScope::Group,
-                FAKE_ACCOUNT_ID,
-                Some("home".to_string()),
-                cx,
-            )
-        })
-        .await
-        .unwrap();
-    assert_eq!(server.doc(), None);
-    assert_eq!(
-        device
-            .engine
-            .read_with(cx, |engine, _| engine.state().map(|state| state.consented)),
-        Some(false)
-    );
-}
-
-#[gpui::test]
-async fn test_erased_cloud_copy_is_not_reuploaded_without_consent(cx: &mut TestAppContext) {
-    init_test(cx);
-    let backend = Arc::new(FakeSettingsSyncBackend::default());
-    let device_server = FakeSettingsSyncServer::in_group(backend.clone(), "home");
-    let other_server = FakeSettingsSyncServer::in_group(backend, "home");
-
-    let device = make_device(&device_server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    assert_eq!(device_server.push_count(), 1);
-
-    let account_id = FAKE_ACCOUNT_ID;
-    crate::SettingsSyncServer::erase(
-        other_server.as_ref(),
-        account_id,
-        cloud_api_client::SyncedSettingsErasureScope::Group,
-        Some("home".to_string()),
-    )
-    .await
-    .unwrap();
-    sync(&device, cx);
-
-    assert_eq!(device_server.doc(), None);
-    assert_eq!(device_server.push_count(), 1);
-    assert_eq!(
-        device
-            .engine
-            .read_with(cx, |engine, _| engine.pending_decision().cloned()),
-        Some(PendingDecision::Consent)
-    );
-}
-
-#[gpui::test]
-async fn test_group_erase_fences_an_in_flight_initial_upload(cx: &mut TestAppContext) {
-    init_test(cx);
-    let backend = Arc::new(FakeSettingsSyncBackend::default());
-    let device_server = FakeSettingsSyncServer::in_group(backend.clone(), "home");
-    let other_server = FakeSettingsSyncServer::in_group(backend, "home");
-
-    let release_push = device_server.gate_next_push();
-    let device = make_device(&device_server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    crate::SettingsSyncServer::erase(
-        other_server.as_ref(),
-        FAKE_ACCOUNT_ID,
-        cloud_api_client::SyncedSettingsErasureScope::Group,
-        Some("home".to_string()),
-    )
-    .await
-    .unwrap();
-    release_push.send(()).unwrap();
-    settle(cx);
-    settle(cx);
-
-    assert_eq!(device_server.doc(), None);
-    assert_eq!(
-        device
-            .engine
-            .read_with(cx, |engine, _| engine.pending_decision().cloned()),
-        Some(PendingDecision::Consent)
-    );
-}
-
-#[gpui::test]
-async fn test_group_move_discards_an_old_group_apply(cx: &mut TestAppContext) {
-    init_test(cx);
-    let backend = Arc::new(FakeSettingsSyncBackend::default());
-    let server = FakeSettingsSyncServer::in_group(backend.clone(), "home");
-    let work = FakeSettingsSyncServer::in_group(backend, "work");
-    work.set_doc(cloud_api_client::SyncedSettings {
-        group_id: "work".to_string(),
-        document_id: "work-document".to_string(),
-        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
-        version: 1,
-        schema_epoch: crate::settings_schema_epoch(),
-        doc: json!({ "buffer_font_size": 20 }),
-        updated_by_system_id: None,
-        provenance: BTreeMap::new(),
-    });
-    let fs = FakeFs::new(cx.background_executor.clone());
-    fs.insert_tree(
-        "/a",
-        json!({ "settings.json": r#"{ "buffer_font_size": 15 }"# }),
-    )
-    .await;
-    let device = make_consented_device(
-        server.clone(),
-        fs,
-        PathBuf::from("/a/settings.json"),
-        PathBuf::from("/a/sync_state.json"),
-        cx,
-    )
-    .await;
-    settle(cx);
-    let Some(PendingDecision::FirstSync(upload_preview)) = device
-        .engine
-        .read_with(cx, |engine, _| engine.pending_decision().cloned())
-    else {
-        panic!("expected an upload preview for the empty group");
-    };
-    device.engine.update(cx, |engine, cx| {
-        engine.choose_first_sync(upload_preview, FirstSyncChoice::ReplaceRemote, cx)
-    });
-    settle(cx);
-    assert_eq!(server.push_count(), 1);
-
-    let (release_tx, release_rx) = oneshot::channel::<()>();
-    cx.update(|cx| {
-        cx.global::<SettingsStore>()
-            .enqueue_settings_file_job(move |_| {
-                async move {
-                    release_rx.await.ok();
-                    anyhow::Ok(())
-                }
-                .boxed_local()
-            });
-    });
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "buffer_font_size": 16 });
-    server.set_doc(remote);
-    sync(&device, cx);
-    device
-        .engine
-        .update(cx, |engine, cx| {
-            engine.join_group(
-                FAKE_ACCOUNT_ID,
-                cloud_api_client::SyncedSettingsGroupTarget::Existing {
-                    group_id: "work".to_string(),
-                },
-                "a".to_string(),
-                cx,
-            )
-        })
-        .await
-        .unwrap();
-    release_tx.send(()).unwrap();
-    settle(cx);
-    settle(cx);
-
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({ "buffer_font_size": 15 })
-    );
-    let Some(PendingDecision::FirstSync(preview)) = device
-        .engine
-        .read_with(cx, |engine, _| engine.pending_decision().cloned())
-    else {
-        panic!("expected a first sync choice for the new group");
-    };
-    assert_eq!(
-        (preview.group_id.as_str(), preview.local),
-        ("work", path_map(&[("/buffer_font_size", json!(15))]))
-    );
-}
-
-#[gpui::test]
-async fn test_state_commit_never_overwrites_a_newer_state_from_another_process(
-    cx: &mut TestAppContext,
-) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    let state_path = PathBuf::from("/a/sync_state.json");
-
-    let release_push = server.gate_next_push();
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 16 }"#.to_vec(),
+    desktop
+        .join(
+            SyncedSettingsGroupTarget::Existing {
+                group_id: group_id.clone(),
+            },
+            cx_b,
         )
         .await;
-    settle(cx);
-    let other_process_text = serde_json::to_string_pretty(&SyncState {
-        format_version: 1,
-        user_id: Some(FAKE_ACCOUNT_ID),
-        consented: true,
-        group_id: Some("fake-group".to_string()),
-        base: None,
-    })
-    .unwrap();
-    device
-        .fs
-        .insert_file(&state_path, other_process_text.clone().into_bytes())
-        .await;
-    release_push.send(()).unwrap();
-    cx.run_until_parked();
-
-    assert_eq!(server.push_count(), 2);
-    assert_eq!(
-        device.fs.load(&state_path).await.unwrap(),
-        other_process_text
-    );
-}
-
-#[gpui::test]
-async fn test_first_upload_to_an_empty_group_waits_for_the_preview(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let fs = FakeFs::new(cx.background_executor.clone());
-    fs.insert_tree(
-        "/a",
-        json!({ "settings.json": r#"{ "buffer_font_size": 15 }"# }),
-    )
-    .await;
-    let device = make_consented_device(
-        server.clone(),
-        fs,
-        PathBuf::from("/a/settings.json"),
-        PathBuf::from("/a/sync_state.json"),
-        cx,
-    )
-    .await;
-    settle(cx);
-    let Some(PendingDecision::FirstSync(preview)) = device
-        .engine
-        .read_with(cx, |engine, _| engine.pending_decision().cloned())
-    else {
-        panic!("expected an upload preview for the empty group");
+    let Some(PendingDecision::FirstSync(preview)) = desktop.decision(cx_b) else {
+        panic!("differing settings are combined only after a choice");
     };
+    assert_eq!(
+        desktop.settings().await,
+        parse_document(desktop_settings).unwrap()
+    );
+    assert_eq!(
+        backend.pushes().len(),
+        1,
+        "nothing is uploaded before the choice"
+    );
+
+    desktop.engine.update(cx_b, |engine, cx| {
+        engine.choose_first_sync(preview, crate::FirstSyncChoice::Merge, cx)
+    });
+    desktop.settle(cx_b);
     assert_eq!(
         (
-            server.push_count(),
-            preview.remote_version,
-            preview.choices()
+            desktop.settings().await,
+            backend.document(&group_id).map(|document| document.doc)
         ),
-        (0, None, Vec::from([FirstSyncChoice::ReplaceRemote]))
+        (
+            json!({
+                "theme": "One",
+                "vim_mode": true,
+                "proxy": "http://desktop",
+                "settings_sync": { "enabled": true },
+                "tab_size": 2,
+            }),
+            Some(json!({ "theme": "One", "tab_size": 2, "vim_mode": true })),
+        )
+    );
+    let conflicts = desktop
+        .engine
+        .read_with(cx_b, |engine, _| engine.conflicts().to_vec());
+    assert_eq!(
+        conflicts,
+        [SyncConflict {
+            conflict: conflict("/theme", Some(json!("Two")), Some(json!("One"))),
+            changed_by: Some(String::from("laptop")),
+        }]
     );
 
-    device.engine.update(cx, |engine, cx| {
-        engine.choose_first_sync(preview, FirstSyncChoice::ReplaceRemote, cx)
-    });
-    settle(cx);
-    assert_eq!(server.doc().unwrap().doc, json!({ "buffer_font_size": 15 }));
+    let fetches = backend.fetch_count();
+    laptop.remote_changed("another group", 9, cx_a);
+    laptop.remote_changed(&group_id, 1, cx_a);
+    laptop.settle(cx_a);
+    assert_eq!(
+        backend.fetch_count(),
+        fetches,
+        "other groups and known versions are ignored"
+    );
+    laptop.remote_changed(&group_id, 2, cx_a);
+    laptop.settle(cx_a);
+    assert_eq!(
+        laptop.settings_text().await,
+        r#"{
+  // laptop
+  "vim_mode": true,
+  "theme": "One",
+  "tab_size": 2,
+  "proxy": "http://laptop",
+  "settings_sync": { "enabled": true }
+}"#
+    );
+    assert_eq!(
+        backend.fetch_count(),
+        fetches + 1,
+        "the engine's own write of the settings file starts no further cycle"
+    );
+
+    desktop
+        .engine
+        .update(cx_b, |engine, cx| {
+            engine.revert_conflict(conflicts[0].clone(), cx)
+        })
+        .await
+        .unwrap();
+    desktop.settle(cx_b);
+    laptop.remote_changed(&group_id, 3, cx_a);
+    laptop.settle(cx_a);
+    assert_eq!(
+        (
+            laptop.settings().await["theme"].clone(),
+            backend
+                .document(&group_id)
+                .map(|document| document.doc["theme"].clone()),
+            desktop
+                .engine
+                .read_with(cx_b, |engine, _| engine.conflicts().len()),
+        ),
+        (json!("Two"), Some(json!("Two")), 0),
+        "a reverted conflict is a local edit and syncs like one"
+    );
 }
 
 #[gpui::test]
-async fn test_host_actions_are_bound_to_the_displayed_account(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    let system_id = crate::SettingsSyncServer::system_id(server.as_ref()).unwrap();
+async fn test_racing_writes_are_merged_and_contention_stops(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One", "tab_size": 2 }"#, cx).await;
+    let group_id = backend.hosts()[0].group_id.clone();
 
-    server.set_account(Some(FAKE_ACCOUNT_ID + 1), Some("fake-group"));
-    let rename = device.engine.update(cx, |engine, cx| {
-        engine.update_host(
-            FAKE_ACCOUNT_ID,
-            system_id.clone(),
-            cloud_api_client::UpdateSyncedSettingsHostBody {
-                label: Some("renamed".to_string()),
-                group: None,
+    backend.before_next_push({
+        let group_id = group_id.clone();
+        move |backend| {
+            backend.write(
+                &group_id,
+                "other",
+                json!({ "theme": "One", "tab_size": 2, "vim_mode": true }),
+            );
+        }
+    });
+    device.write_settings(
+        r#"{ "theme": "Mine", "tab_size": 2, "settings_sync": { "enabled": true } }"#,
+        cx,
+    );
+    device.settle(cx);
+    assert_eq!(
+        (
+            backend
+                .document(&group_id)
+                .map(|document| (document.version, document.doc)),
+            device.settings().await,
+            device.status(cx),
+        ),
+        (
+            Some((
+                3,
+                json!({ "theme": "Mine", "tab_size": 2, "vim_mode": true })
+            )),
+            json!({ "vim_mode": true, "theme": "Mine", "tab_size": 2, "settings_sync": { "enabled": true } }),
+            SyncStatus::Synced,
+        ),
+        "the loser of a race merges with the winner's document and writes again"
+    );
+
+    fn keep_racing(backend: &FakeSettingsSyncBackend, group_id: String, rounds: u32) {
+        if rounds == 0 {
+            return;
+        }
+        backend.before_next_push(move |backend| {
+            let mut document = backend.document(&group_id).unwrap();
+            document.doc["tab_size"] = json!(document.version);
+            backend.write(&group_id, "other", document.doc);
+            keep_racing(backend, group_id, rounds - 1);
+        });
+    }
+    keep_racing(&backend, group_id.clone(), MAX_PUSH_ATTEMPTS);
+    device.write_settings(
+        r#"{ "vim_mode": true, "theme": "Again", "tab_size": 2, "settings_sync": { "enabled": true } }"#,
+        cx,
+    );
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.status(cx),
+            device.settings().await["tab_size"].clone()
+        ),
+        (SyncStatus::Stopped(StopReason::Contended), json!(2)),
+        "a device that keeps losing the race stops and changes nothing"
+    );
+
+    device.engine.update(cx, |engine, _| engine.refresh());
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.status(cx),
+            backend
+                .document(&group_id)
+                .map(|document| document.doc["theme"].clone())
+        ),
+        (SyncStatus::Synced, Some(json!("Again")))
+    );
+}
+
+#[gpui::test]
+async fn test_settings_file_edit_during_a_cycle_is_not_overwritten(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let group_id = backend.hosts()[0].group_id.clone();
+    backend.write(
+        &group_id,
+        "other",
+        json!({ "theme": "One", "vim_mode": true }),
+    );
+
+    backend.before_next_push({
+        let fs = device.fs.clone();
+        move |_| {
+            let edited = r#"{ "theme": "One", "tab_size": 2, "preferred_line_length": 100, "settings_sync": { "enabled": true } }"#;
+            fs.insert_file(paths::settings_file(), edited.as_bytes().to_vec())
+                .now_or_never()
+                .unwrap();
+        }
+    });
+    device.write_settings(
+        r#"{ "theme": "One", "tab_size": 2, "settings_sync": { "enabled": true } }"#,
+        cx,
+    );
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.settings().await,
+            backend.document(&group_id).map(|document| document.doc)
+        ),
+        (
+            json!({
+                "vim_mode": true,
+                "theme": "One",
+                "tab_size": 2,
+                "preferred_line_length": 100,
+                "settings_sync": { "enabled": true },
+            }),
+            Some(
+                json!({ "theme": "One", "vim_mode": true, "tab_size": 2, "preferred_line_length": 100 })
+            ),
+        )
+    );
+    assert_eq!(
+        device.backups().await,
+        Vec::from([String::from(
+            r#"{ "theme": "One", "tab_size": 2, "preferred_line_length": 100, "settings_sync": { "enabled": true } }"#
+        )]),
+        "what sync replaces is kept, and the write that was refused left no backup"
+    );
+
+    let pushes = backend.pushes().len();
+    backend.after_next_fetch({
+        let fs = device.fs.clone();
+        move || {
+            fs.insert_file(paths::settings_file(), b"{ \"theme\": \"Mine\" }".to_vec())
+                .now_or_never()
+                .unwrap();
+        }
+    });
+    device.write_settings(
+        r#"{ "theme": "Mine", "settings_sync": { "enabled": true } }"#,
+        cx,
+    );
+    device.settle(cx);
+    assert_eq!(
+        (device.status(cx), backend.pushes().len()),
+        (SyncStatus::Off, pushes),
+        "nothing is uploaded once the switch is off, also when a cycle is under way"
+    );
+}
+
+#[gpui::test]
+async fn test_lost_cloud_copy_or_group_asks_before_uploading_again(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let other = FakeSettingsSyncServer::new(backend.clone(), "other");
+    let other_identity = crate::server::SettingsSyncServer::identity(other.as_ref()).unwrap();
+    let group_id = backend.hosts()[0].group_id.clone();
+    let join = |group: SyncedSettingsGroupTarget| {
+        crate::server::SettingsSyncServer::join_group(
+            other.as_ref(),
+            &other_identity,
+            String::from("other"),
+            group,
+        )
+    };
+    join(SyncedSettingsGroupTarget::Existing {
+        group_id: group_id.clone(),
+    })
+    .await
+    .unwrap();
+
+    crate::server::SettingsSyncServer::erase(other.as_ref(), &other_identity, Some(&group_id))
+        .await
+        .unwrap();
+    let group_id = backend.hosts()[0].group_id.clone();
+    backend.write(&group_id, "other", json!({ "theme": "Uploaded again" }));
+    device
+        .engine
+        .update(cx, |engine, cx| engine.handle_remote_invalidated(cx));
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.decision(cx),
+            device.settings().await["theme"].clone(),
+            backend.pushes().len()
+        ),
+        (Some(CONSENT_AFTER_REMOVAL), json!("One"), 1),
+        "after an erasure nothing is merged or uploaded without a new consent"
+    );
+    assert_eq!(
+        device
+            .engine
+            .read_with(cx, |engine, _| engine.last_sync().cloned()),
+        None,
+        "and the device is not in sync with a group anymore"
+    );
+    device.accept_consent(cx).await;
+    assert!(
+        matches!(device.decision(cx), Some(PendingDecision::FirstSync(_))),
+        "what another device uploaded since is compared like a first sync"
+    );
+
+    let other_group = join(SyncedSettingsGroupTarget::New).await.unwrap().group_id;
+    backend.write(&other_group, "other", json!({ "theme": "Other" }));
+    device
+        .join(
+            SyncedSettingsGroupTarget::Existing {
+                group_id: other_group.clone(),
             },
             cx,
         )
-    });
-    let remove = device.engine.update(cx, |engine, cx| {
-        engine.remove_host(FAKE_ACCOUNT_ID, system_id.clone(), cx)
-    });
-    let rejection = "signed into another account, not changing settings sync";
-    assert_eq!(rename.await.unwrap_err().to_string(), rejection);
-    assert_eq!(remove.await.unwrap_err().to_string(), rejection);
+        .await;
+    assert!(
+        matches!(device.decision(cx), Some(PendingDecision::FirstSync(_))),
+        "a move to another group combines the settings like a first sync"
+    );
+    assert_eq!(
+        (
+            device.settings().await["theme"].clone(),
+            backend.document(&group_id)
+        ),
+        (json!("One"), None),
+        "the group that lost its last device is gone"
+    );
 
-    let hosts = device
+    crate::server::SettingsSyncServer::erase(other.as_ref(), &other_identity, Some(&other_group))
+        .await
+        .unwrap();
+    device
         .engine
-        .update(cx, |engine, cx| engine.list_hosts(cx))
+        .update(cx, |engine, cx| engine.handle_remote_invalidated(cx));
+    device.settle(cx);
+    assert_eq!(
+        (device.decision(cx), backend.pushes().len()),
+        (Some(CONSENT_AFTER_REMOVAL), 1),
+        "a device that waits for its first sync does not fill an erased group either"
+    );
+    device.accept_consent(cx).await;
+
+    crate::server::SettingsSyncServer::remove_host(other.as_ref(), &other_identity, "device")
+        .await
+        .unwrap();
+    device
+        .engine
+        .update(cx, |engine, cx| engine.handle_remote_invalidated(cx));
+    device.settle(cx);
+    assert_eq!(device.decision(cx), Some(CONSENT_AFTER_REMOVAL));
+}
+
+#[gpui::test]
+async fn test_what_stops_sync_and_what_it_retries(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let group_id = backend.hosts()[0].group_id.clone();
+    let enabled =
+        |settings: &str| format!(r#"{{ {settings}, "settings_sync": {{ "enabled": true }} }}"#);
+    let pushes = backend.pushes().len();
+    let state = load_state(device.fs.as_ref(), &device.state_dir).await;
+
+    let invalid_texts = [
+        r#"{ "theme": "Two", "theme": "Three", "settings_sync": { "enabled": true } }"#.to_string(),
+        r#"{ "theme": "Two", "settings_sync": { "enabled": true }"#.to_string(),
+        enabled(r#""theme": "Two", "auto_install_extensions": { "html": "yes" }"#),
+        enabled(r#""theme": "Two", "assistant": { "enabled": true }"#),
+    ];
+    let expected = [
+        |status: SyncStatus| matches!(status, SyncStatus::Stopped(StopReason::InvalidSettings(_))),
+        |status: SyncStatus| {
+            matches!(
+                status,
+                SyncStatus::Stopped(StopReason::UnreadableSettings(_))
+            )
+        },
+        |status: SyncStatus| {
+            matches!(
+                status,
+                SyncStatus::Stopped(StopReason::UnreadableSettings(_))
+            )
+        },
+        |status: SyncStatus| status == SyncStatus::Stopped(StopReason::MigrationRequired),
+    ];
+    for (text, is_expected) in invalid_texts.iter().zip(expected) {
+        device.write_settings(text, cx);
+        device.settle(cx);
+        assert_eq!(
+            (
+                is_expected(device.status(cx)),
+                backend.pushes().len(),
+                device.settings_text().await,
+                load_state(device.fs.as_ref(), &device.state_dir).await
+            ),
+            (true, pushes, text.clone(), state.clone()),
+            "a settings file that cannot be synced is not uploaded, not touched, and stays in sync"
+        );
+    }
+
+    backend.fail_next_requests(["the cloud is down"]);
+    device.write_settings(&enabled(r#""theme": "Two""#), cx);
+    device.settle(cx);
+    assert_eq!(
+        (device.status(cx), backend.pushes().len()),
+        (SyncStatus::Failed("the cloud is down".into()), pushes)
+    );
+    cx.executor().advance_clock(RETRY_INITIAL_DELAY);
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.status(cx),
+            backend.document(&group_id).map(|document| document.doc)
+        ),
+        (SyncStatus::Synced, Some(json!({ "theme": "Two" })))
+    );
+
+    backend.write(&group_id, "other", json!({ "theme": "Newer" }));
+    backend.set_schema_epoch(&group_id, DocumentSpec::user_settings().schema_epoch + 1);
+    device.remote_changed(&group_id, 3, cx);
+    device.settle(cx);
+    assert_eq!(
+        (device.status(cx), device.settings().await["theme"].clone()),
+        (
+            SyncStatus::Stopped(StopReason::UpdateRequired),
+            json!("Two")
+        ),
+        "settings of a newer Zed are not applied"
+    );
+    backend.set_schema_epoch(&group_id, DocumentSpec::user_settings().schema_epoch);
+    cx.executor().advance_clock(RECONCILE_INTERVAL);
+    device.settle(cx);
+    assert_eq!(
+        (device.status(cx), device.settings().await["theme"].clone()),
+        (SyncStatus::Synced, json!("Newer")),
+        "a missed change is picked up by the periodic sync"
+    );
+
+    let state = load_state(device.fs.as_ref(), &device.state_dir).await;
+    let newer_zed_was_here = SyncState {
+        schema_epoch: state.schema_epoch + 1,
+        ..state.clone()
+    };
+    device.store_state(&newer_zed_was_here);
+    let pushes = backend.pushes().len();
+    device.write_settings(&enabled(r#""theme": "Migrated""#), cx);
+    device.settle(cx);
+    assert_eq!(
+        (device.status(cx), backend.pushes().len()),
+        (SyncStatus::Stopped(StopReason::UpdateRequired), pushes),
+        "what a newer Zed did to the shared settings file is not uploaded as an edit"
+    );
+    device.store_state(&state);
+    device.write_settings(&enabled(r#""theme": "Newer""#), cx);
+    device.settle(cx);
+    assert_eq!(device.status(cx), SyncStatus::Synced);
+
+    let pushes = backend.pushes().len();
+    let state = load_state(device.fs.as_ref(), &device.state_dir).await;
+    let mut ahead = state.clone();
+    if let Some(base) = &mut ahead.base {
+        base.version += 1;
+    }
+    device.store_state(&ahead);
+    device.write_settings(&enabled(r#""theme": "Local""#), cx);
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.status(cx),
+            device.settings().await["theme"].clone(),
+            backend.pushes().len()
+        ),
+        (
+            SyncStatus::Failed(
+                "the cloud answered with an older version of the synced settings".into()
+            ),
+            json!("Local"),
+            pushes
+        ),
+        "an answer that is older than what this device merged before is not merged"
+    );
+    device.store_state(&state);
+
+    let too_large = enabled(&format!(r#""theme": "{}""#, "x".repeat(1 << 20)));
+    device.write_settings(&too_large, cx);
+    device.settle(cx);
+    assert_eq!(
+        (device.status(cx), backend.pushes().len()),
+        (SyncStatus::Stopped(StopReason::TooLarge), pushes)
+    );
+    device.write_settings(&enabled(r#""theme": "Local""#), cx);
+    device.settle(cx);
+    assert_eq!(device.status(cx), SyncStatus::Synced);
+
+    backend.set_unavailable(true);
+    device.engine.update(cx, |engine, _| engine.refresh());
+    device.settle(cx);
+    assert_eq!(device.status(cx), SyncStatus::Unavailable);
+    backend.set_unavailable(false);
+
+    device.server.sign_out();
+    device.engine.update(cx, |engine, _| engine.refresh());
+    device.settle(cx);
+    assert_eq!(device.status(cx), SyncStatus::SignedOut);
+
+    device.write_settings(r#"{ "theme": "Off" }"#, cx);
+    device.settle(cx);
+    assert_eq!(device.status(cx), SyncStatus::Off);
+}
+
+#[gpui::test]
+async fn test_turning_sync_on_again_asks_and_compares_like_a_first_sync(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One", "tab_size": 2 }"#, cx).await;
+    let group_id = backend.hosts()[0].group_id.clone();
+    let schema_epoch = DocumentSpec::user_settings().schema_epoch;
+    let no_sync = SyncState {
+        account_id: Some(1),
+        schema_epoch,
+        ..SyncState::default()
+    };
+
+    device.write_settings(r#"{ "theme": "One", "tab_size": 2 }"#, cx);
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.status(cx),
+            load_state(device.fs.as_ref(), &device.state_dir).await
+        ),
+        (SyncStatus::Off, no_sync.clone())
+    );
+    backend.write(
+        &group_id,
+        "other",
+        json!({ "theme": "Remote", "tab_size": 2 }),
+    );
+
+    device.write_settings(
+        r#"{ "theme": "One", "settings_sync": { "enabled": true } }"#,
+        cx,
+    );
+    device.settle(cx);
+    assert_eq!(device.decision(cx), Some(FIRST_CONSENT));
+    device.accept_consent(cx).await;
+    let Some(PendingDecision::FirstSync(preview)) = device.decision(cx) else {
+        panic!("what changed while sync was off is not taken for an edit");
+    };
+    assert_eq!(backend.pushes().len(), 1);
+
+    device.engine.update(cx, |engine, cx| {
+        engine.choose_first_sync(preview, FirstSyncChoice::KeepCloud, cx)
+    });
+    device.settle(cx);
+    assert_eq!(
+        (device.status(cx), device.settings().await),
+        (
+            SyncStatus::Synced,
+            json!({ "theme": "Remote", "settings_sync": { "enabled": true }, "tab_size": 2 }),
+        )
+    );
+
+    device
+        .fs
+        .remove_file(paths::settings_file(), fs::RemoveOptions::default())
+        .await
+        .unwrap();
+    device.engine.update(cx, |engine, _| engine.refresh());
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.status(cx),
+            backend.pushes().len(),
+            load_state(device.fs.as_ref(), &device.state_dir).await
+        ),
+        (SyncStatus::Off, 1, no_sync),
+        "a deleted settings file is not an edit that removes every setting"
+    );
+
+    device
+        .fs
+        .insert_file(paths::settings_file(), Vec::new())
+        .await;
+    device.engine.update(cx, |engine, _| engine.refresh());
+    device.settle(cx);
+    assert_eq!(
+        (device.status(cx), backend.pushes().len()),
+        (SyncStatus::Off, 1),
+        "neither is an emptied one, which the settings store has not read yet"
+    );
+}
+
+#[gpui::test]
+async fn test_without_the_feature_flag_only_the_switch_is_read(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let synced = load_state(device.fs.as_ref(), &device.state_dir).await;
+    let fetch_count = backend.fetch_count();
+
+    device.write_settings(
+        r#"{
+            "theme": "Two",
+            "feature_flags": { "settings-sync": "off" },
+            "settings_sync": { "enabled": true }
+        }"#,
+        cx,
+    );
+    device.settle(cx);
+    device.write_settings(
+        r#"{
+            "theme": "Two",
+            "theme": "Two",
+            "feature_flags": { "settings-sync": "off" },
+            "settings_sync": { "enabled": true }
+        }"#,
+        cx,
+    );
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.status(cx),
+            backend.fetch_count(),
+            load_state(device.fs.as_ref(), &device.state_dir).await,
+        ),
+        (SyncStatus::Off, fetch_count, synced),
+        "nothing is requested or reported, and the device stays ready to sync"
+    );
+
+    device.write_settings(
+        r#"{ "theme": "Two", "feature_flags": { "settings-sync": "off" } }"#,
+        cx,
+    );
+    device.settle(cx);
+    device.write_settings(
+        r#"{ "theme": "Two", "settings_sync": { "enabled": true } }"#,
+        cx,
+    );
+    device.settle(cx);
+    assert_eq!(
+        (device.decision(cx), backend.fetch_count()),
+        (Some(FIRST_CONSENT), fetch_count),
+        "the switch that went off ended the sync of this device"
+    );
+}
+
+#[gpui::test]
+async fn test_settings_that_zed_rejects_do_not_fail_the_sync(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let group_id = backend.hosts()[0].group_id.clone();
+    backend.write(&group_id, "other", json!({ "theme": "Theirs" }));
+
+    device.write_settings(
+        r#"{ "theme": "Mine", "vim_mode": "yes", "settings_sync": { "enabled": true } }"#,
+        cx,
+    );
+    device.settle(cx);
+    let conflicts = device
+        .engine
+        .read_with(cx, |engine, _| engine.conflicts().to_vec());
+    assert_eq!(
+        (device.status(cx), device.settings().await, conflicts),
+        (
+            SyncStatus::Synced,
+            json!({ "theme": "Theirs", "vim_mode": "yes", "settings_sync": { "enabled": true } }),
+            Vec::from([SyncConflict {
+                conflict: conflict("/theme", Some(json!("Mine")), Some(json!("Theirs"))),
+                changed_by: None,
+            }]),
+        ),
+        "the write happened, although Zed reports an error for the value it cannot read"
+    );
+}
+
+#[gpui::test]
+async fn test_restore_a_revision_and_erase_the_cloud_copy(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(
+        &backend,
+        r#"{ "theme": "One", "proxy": "http://mine" }"#,
+        cx,
+    )
+    .await;
+    let group_id = backend.hosts()[0].group_id.clone();
+    let edited =
+        r#"{ "theme": "Two", "proxy": "http://mine", "settings_sync": { "enabled": true } }"#;
+    device.write_settings(edited, cx);
+    device.settle(cx);
+
+    let history = device
+        .engine
+        .update(cx, |engine, cx| engine.list_history(cx))
         .await
         .unwrap();
     assert_eq!(
         (
-            hosts.account_id,
-            hosts
-                .hosts
+            history.group_id.as_ref(),
+            history
+                .revisions
                 .iter()
-                .map(|host| (host.system_id.as_str(), host.label.as_str()))
+                .map(|revision| revision.version)
                 .collect::<Vec<_>>()
         ),
+        (Some(&group_id), Vec::from([2, 1]))
+    );
+    device
+        .engine
+        .update(cx, |engine, cx| {
+            engine.restore_revision(group_id.clone(), 1, cx)
+        })
+        .await
+        .unwrap();
+    device.settle(cx);
+    assert_eq!(
         (
-            FAKE_ACCOUNT_ID + 1,
-            Vec::from([(system_id.as_str(), system_id.as_str())])
+            device.settings().await,
+            backend
+                .document(&group_id)
+                .map(|document| (document.version, document.doc)),
+            device.backups().await,
+        ),
+        (
+            json!({ "theme": "One", "proxy": "http://mine", "settings_sync": { "enabled": true } }),
+            Some((3, json!({ "theme": "One" }))),
+            Vec::from([edited.to_string()]),
         )
     );
-}
 
-#[gpui::test]
-async fn test_unverifiable_apply_pauses_without_writing(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
+    device
+        .engine
+        .update(cx, |engine, cx| {
+            engine.erase_cloud_data(EraseScope::Group, cx)
+        })
+        .await
+        .unwrap();
+    device.settle(cx);
+    assert_eq!(
+        (
+            backend.document(&group_id),
+            device.settings().await["settings_sync"]["enabled"].clone(),
+            device.status(cx),
+            load_state(device.fs.as_ref(), &device.state_dir).await,
+        ),
+        (
+            None,
+            json!(false),
+            SyncStatus::Off,
+            SyncState {
+                account_id: Some(1),
+                schema_epoch: DocumentSpec::user_settings().schema_epoch,
+                ..SyncState::default()
+            }
+        )
+    );
 
-    let device = make_device(&server, "a", r#"{ "tab_size": 4 }"#, cx).await;
-    settle(cx);
-    let events = subscribe_to_events(&device.engine, cx);
+    backend.write(
+        &backend.hosts()[0].group_id,
+        "other",
+        json!({ "theme": "Three" }),
+    );
+    let group_id = backend.hosts()[0].group_id.clone();
+    device
+        .engine
+        .update(cx, |engine, cx| {
+            engine.restore_revision(group_id.clone(), 1, cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        device.settings().await["theme"],
+        json!("Three"),
+        "the history can be restored from while sync is off"
+    );
 
-    let duplicated = r#"{ "tab_size": 2, "tab_size": 4 }"#;
+    let backups = device.backups().await;
     device
         .fs
-        .insert_file(&device.settings_path, duplicated.as_bytes().to_vec())
-        .await;
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "tab_size": 8 });
-    server.set_doc(remote);
-    sync(&device, cx);
-
-    assert_eq!(device.settings_text(cx).await, duplicated);
+        .remove_file(paths::settings_file(), RemoveOptions::default())
+        .await
+        .unwrap();
+    device
+        .engine
+        .update(cx, |engine, cx| engine.restore_revision(group_id, 1, cx))
+        .await
+        .unwrap();
     assert_eq!(
-        device.engine.read_with(cx, |engine, _| engine.is_paused()),
-        true
+        (
+            device.settings().await["theme"].clone(),
+            device.backups().await
+        ),
+        (json!("Three"), backups),
+        "also into a settings file that does not exist, of which there is nothing to keep"
     );
-    let paused_events = events
-        .lock()
-        .iter()
-        .filter_map(|event| match event {
-            SettingsSyncEvent::Paused(reason) => Some(*reason),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(paused_events, vec![PauseReason::ApplyFailed]);
 }
 
 #[gpui::test]
-async fn test_first_sync_approval_is_bound_to_the_previewed_snapshot(cx: &mut TestAppContext) {
-    init_test(cx);
+async fn test_own_upload_is_not_a_conflict_when_its_cycle_did_not_finish(cx: &mut TestAppContext) {
     let backend = Arc::new(FakeSettingsSyncBackend::default());
-    let other_device = FakeSettingsSyncServer::in_group(backend.clone(), "home");
-    other_device.set_doc(cloud_api_client::SyncedSettings {
-        group_id: "home".to_string(),
-        document_id: "seeded-document".to_string(),
-        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
-        version: 1,
-        schema_epoch: crate::settings_schema_epoch(),
-        doc: json!({ "buffer_font_size": 18 }),
-        updated_by_system_id: None,
-        provenance: BTreeMap::new(),
-    });
-    let server = FakeSettingsSyncServer::in_group(backend, "home");
-    let fs = FakeFs::new(cx.background_executor.clone());
-    fs.insert_tree(
-        "/a",
-        json!({ "settings.json": r#"{ "buffer_font_size": 14 }"# }),
-    )
-    .await;
-    let device = make_consented_device(
-        server.clone(),
-        fs,
-        PathBuf::from("/a/settings.json"),
-        PathBuf::from("/a/sync_state.json"),
-        cx,
-    )
-    .await;
-    let pending_preview = |cx: &mut TestAppContext| match device
-        .engine
-        .read_with(cx, |engine, _| engine.pending_decision().cloned())
-    {
-        Some(PendingDecision::FirstSync(preview)) => preview,
-        other => panic!("expected a first sync preview, got {other:?}"),
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let group_id = backend.hosts()[0].group_id.clone();
+    let enabled =
+        |settings: &str| format!(r#"{{ {settings}, "settings_sync": {{ "enabled": true }} }}"#);
+    let synced_theme = |cx: &mut TestAppContext| {
+        let conflicts = device
+            .engine
+            .read_with(cx, |engine, _| engine.conflicts().len());
+        let cloud_theme = backend
+            .document(&group_id)
+            .map(|document| document.doc["theme"].clone());
+        (cloud_theme, conflicts)
     };
-    settle(cx);
-    let shown_preview = pending_preview(cx);
 
-    let release_fetch = server.gate_next_fetch();
-    device.engine.update(cx, |engine, cx| {
-        engine.choose_first_sync(shown_preview.clone(), FirstSyncChoice::ReplaceRemote, cx)
-    });
-    cx.run_until_parked();
-    let mut remote = other_device.doc().unwrap();
-    remote.version = 2;
-    remote.doc = json!({ "buffer_font_size": 18, "tab_size": 8 });
-    other_device.set_doc(remote);
-    release_fetch.send(()).unwrap();
-    settle(cx);
-
-    assert_eq!(server.push_count(), 0);
+    backend.lose_next_push_answer();
+    device.write_settings(&enabled(r#""theme": "Two""#), cx);
+    device.settle(cx);
     assert_eq!(
-        server.doc().unwrap().doc,
-        json!({ "buffer_font_size": 18, "tab_size": 8 })
-    );
-    let fresh_preview = pending_preview(cx);
-    assert_eq!(fresh_preview.remote_version, Some(2));
-    assert_eq!(
-        fresh_preview.remote_changes(FirstSyncChoice::ReplaceRemote),
-        diff_paths(
-            &path_map(&[("/buffer_font_size", json!(18)), ("/tab_size", json!(8))]),
-            &path_map(&[("/buffer_font_size", json!(14))]),
+        (device.status(cx), synced_theme(cx)),
+        (
+            SyncStatus::Failed("the connection was lost".into()),
+            (Some(json!("Two")), 0)
         )
     );
+    device.write_settings(&enabled(r#""theme": "Three""#), cx);
+    cx.executor().advance_clock(RETRY_INITIAL_DELAY);
+    device.settle(cx);
+    assert_eq!(
+        (device.settings().await["theme"].clone(), synced_theme(cx)),
+        (json!("Three"), (Some(json!("Three")), 0)),
+        "the newer value wins over the value that this device uploaded without an answer"
+    );
 
-    device.engine.update(cx, |engine, cx| {
-        engine.choose_first_sync(fresh_preview, FirstSyncChoice::ReplaceRemote, cx)
+    // Another device adds a setting, and this device's settings are saved again, with the
+    // edit taken back, while its cycle uploads the edit and before it writes the addition.
+    backend.write(
+        &group_id,
+        "other",
+        json!({ "theme": "Three", "vim_mode": true }),
+    );
+    backend.before_next_push({
+        let (fs, taken_back) = (device.fs.clone(), enabled(r#""theme": "Three""#));
+        move |_| {
+            fs.insert_file(paths::settings_file(), taken_back.into_bytes())
+                .now_or_never()
+                .unwrap();
+        }
     });
-    settle(cx);
-    assert_eq!(server.doc().unwrap().doc, json!({ "buffer_font_size": 14 }));
+    device.write_settings(&enabled(r#""theme": "Four""#), cx);
+    device.settle(cx);
+    assert_eq!(
+        (device.settings().await, synced_theme(cx)),
+        (
+            json!({ "vim_mode": true, "theme": "Three", "settings_sync": { "enabled": true } }),
+            (Some(json!("Three")), 0)
+        ),
+        "the edit that was taken back during the cycle stays taken back"
+    );
+
+    // The other device excludes a setting; this device excludes another one in the same
+    // cycle whose answer is lost.
+    let excluding = |list: Value| json!({ "theme": "Three", "vim_mode": true, "settings_sync": { "exclude": list } });
+    backend.write(&group_id, "other", excluding(json!(["/ui_font_size"])));
+    backend.lose_next_push_answer();
+    device.write_settings(
+        r#"{ "vim_mode": true, "theme": "Three", "settings_sync": { "enabled": true, "exclude": ["/tab_size"] } }"#,
+        cx,
+    );
+    device.settle(cx);
+    cx.executor().advance_clock(RETRY_INITIAL_DELAY);
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.status(cx),
+            backend.document(&group_id).map(|document| document.doc)
+        ),
+        (
+            SyncStatus::Synced,
+            Some(excluding(json!(["/tab_size", "/ui_font_size"])))
+        ),
+        "the other device's exclusion survives the upload that this device did not see end"
+    );
+
+    // This device deletes a setting, and the deletion is taken back while the cycle uploads
+    // it. A deletion leaves no provenance in the cloud.
+    let with_vim_mode = device.settings_text().await;
+    let mut doc = excluding(json!(["/tab_size", "/ui_font_size"]));
+    doc["font_size"] = json!(12);
+    backend.write(&group_id, "other", doc);
+    backend.before_next_push({
+        let (fs, taken_back) = (device.fs.clone(), with_vim_mode.clone());
+        move |_| {
+            fs.insert_file(paths::settings_file(), taken_back.into_bytes())
+                .now_or_never()
+                .unwrap();
+        }
+    });
+    device.write_settings(&with_vim_mode.replace(r#""vim_mode": true, "#, ""), cx);
+    device.settle(cx);
+    let cloud = backend.document(&group_id).map(|document| document.doc);
+    assert_eq!(
+        (
+            device.settings().await["vim_mode"].clone(),
+            cloud.map(|cloud| (cloud["vim_mode"].clone(), cloud["font_size"].clone())),
+        ),
+        (json!(true), Some((json!(true), json!(12)))),
+        "the deletion that was taken back during the cycle stays taken back"
+    );
+
+    // Another Zed that syncs under this system id, as a second settings file of this machine
+    // does, writes the version that this device's upload would have made.
+    let mut theirs = backend.document(&group_id).unwrap().doc;
+    theirs["preferred_line_length"] = json!(90);
+    backend.before_next_push({
+        let group_id = group_id.clone();
+        move |backend| {
+            backend.write(&group_id, "device", theirs);
+        }
+    });
+    let edited = device
+        .settings_text()
+        .await
+        .replace(r#""theme": "Three""#, r#""theme": "Five""#);
+    device.write_settings(&edited, cx);
+    device.settle(cx);
+    let cloud = backend.document(&group_id).map(|document| document.doc);
+    assert_eq!(
+        (
+            device.settings().await["theme"].clone(),
+            cloud.map(|cloud| (
+                cloud["theme"].clone(),
+                cloud["preferred_line_length"].clone()
+            )),
+            synced_theme(cx).1,
+        ),
+        (json!("Five"), Some((json!("Five"), json!(90))), 0),
+        "a version that another Zed wrote is not taken for the upload of this one"
+    );
+
+    // The answer is lost, another device writes on top of the upload, and this device
+    // edits the uploaded setting again before it syncs.
+    backend.lose_next_push_answer();
+    let edited = device
+        .settings_text()
+        .await
+        .replace(r#""theme": "Five""#, r#""theme": "Six""#);
+    device.write_settings(&edited, cx);
+    device.settle(cx);
+    let mut theirs = backend.document(&group_id).unwrap().doc;
+    theirs["preferred_line_length"] = json!(95);
+    backend.write(&group_id, "other", theirs);
+    device.write_settings(
+        &edited.replace(r#""theme": "Six""#, r#""theme": "Seven""#),
+        cx,
+    );
+    cx.executor().advance_clock(RETRY_INITIAL_DELAY);
+    device.settle(cx);
+    let cloud = backend.document(&group_id).map(|document| document.doc);
+    assert_eq!(
+        (
+            device.settings().await["theme"].clone(),
+            cloud.map(|cloud| (
+                cloud["theme"].clone(),
+                cloud["preferred_line_length"].clone()
+            )),
+            synced_theme(cx).1,
+        ),
+        (json!("Seven"), Some((json!("Seven"), json!(95))), 0),
+        "the upload is found in the history when it is no longer the newest version"
+    );
 }
 
 #[gpui::test]
-async fn test_erasure_is_detected_mid_cycle_and_across_recreation(cx: &mut TestAppContext) {
-    init_test(cx);
+async fn test_first_sync_choice_that_is_taken_back_is_not_carried_out(cx: &mut TestAppContext) {
+    for choice in [FirstSyncChoice::KeepLocal, FirstSyncChoice::KeepCloud] {
+        let backend = Arc::new(FakeSettingsSyncBackend::default());
+        let group_id = backend.write_as_new_host("other", json!({ "theme": "Cloud" }));
+        let settings = r#"{ "theme": "Local", "settings_sync": { "enabled": true } }"#;
+        let device = TestDevice::new(&backend, "device", settings, cx).await;
+        device.accept_consent(cx).await;
+        device
+            .join(
+                SyncedSettingsGroupTarget::Existing {
+                    group_id: group_id.clone(),
+                },
+                cx,
+            )
+            .await;
+        let Some(PendingDecision::FirstSync(preview)) = device.decision(cx) else {
+            panic!("differing settings are combined only after a choice");
+        };
+
+        let fetches = backend.fetch_count();
+        device.engine.update(cx, |engine, cx| {
+            engine.choose_first_sync(preview.clone(), choice, cx)
+        });
+        // The cycle of the choice has its answer from the cloud, and has done nothing yet.
+        while backend.fetch_count() == fetches {
+            assert!(cx.executor().tick(), "the cycle asks the cloud");
+        }
+        device.engine.update(cx, |engine, cx| {
+            engine.select_first_sync_choice(FirstSyncChoice::Merge, cx)
+        });
+        device.settle(cx);
+        assert_eq!(
+            (
+                backend.pushes().len(),
+                device.settings_text().await.as_str(),
+                device.decision(cx)
+            ),
+            (
+                0,
+                settings,
+                Some(PendingDecision::FirstSync(preview.clone()))
+            ),
+            "{choice:?} is neither uploaded nor written"
+        );
+
+        // A choice that is given while a cycle runs is for the next one.
+        let fetches = backend.fetch_count();
+        device.engine.update(cx, |engine, _| engine.refresh());
+        while backend.fetch_count() == fetches {
+            assert!(cx.executor().tick(), "the cycle asks the cloud");
+        }
+        device.engine.update(cx, |engine, cx| {
+            engine.choose_first_sync(preview, choice, cx)
+        });
+        device.settle(cx);
+        let cloud_theme = backend
+            .document(&group_id)
+            .map(|document| document.doc["theme"].clone());
+        let kept_theme = match choice {
+            FirstSyncChoice::KeepLocal => json!("Local"),
+            _ => json!("Cloud"),
+        };
+        assert_eq!(
+            (
+                device.status(cx),
+                device.settings().await["theme"].clone(),
+                cloud_theme
+            ),
+            (SyncStatus::Synced, kept_theme.clone(), Some(kept_theme)),
+            "{choice:?} is carried out"
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_first_sync_is_carried_out_as_selected(cx: &mut TestAppContext) {
     let backend = Arc::new(FakeSettingsSyncBackend::default());
-    let server_a = FakeSettingsSyncServer::in_group(backend.clone(), "home");
-    let server_b = FakeSettingsSyncServer::in_group(backend, "home");
-    let device_a = make_device(&server_a, "a", r#"{ "buffer_font_size": 14 }"#, cx).await;
-    settle(cx);
-    let device_b = make_device(&server_b, "b", r#"{ "buffer_font_size": 14 }"#, cx).await;
-    settle(cx);
-    assert_eq!(server_a.push_count(), 1);
-    let pending = |device: &TestDevice, cx: &mut TestAppContext| {
+    let group_id = backend.write_as_new_host("other", json!({ "theme": "Cloud" }));
+    let settings =
+        r#"{ "theme": "Local", "vim_mode": true, "settings_sync": { "enabled": true } }"#;
+    let device = TestDevice::new(&backend, "device", settings, cx).await;
+    device.accept_consent(cx).await;
+    device
+        .join(
+            SyncedSettingsGroupTarget::Existing {
+                group_id: group_id.clone(),
+            },
+            cx,
+        )
+        .await;
+    let select = |choice, cx: &mut TestAppContext| {
         device
             .engine
-            .read_with(cx, |engine, _| engine.pending_decision().cloned())
+            .update(cx, |engine, cx| engine.select_first_sync_choice(choice, cx))
+    };
+    let apply = |cx: &mut TestAppContext| {
+        let Some(PendingDecision::FirstSync(preview)) = device.decision(cx) else {
+            panic!("differing settings are combined only after a choice");
+        };
+        device.engine.update(cx, |engine, cx| {
+            let choice = engine.first_sync_choice();
+            engine.choose_first_sync(preview, choice, cx)
+        });
+    };
+    let selected = |cx: &mut TestAppContext| {
+        device
+            .engine
+            .read_with(cx, |engine, _| engine.first_sync_choice())
+    };
+    let cloud_theme = || {
+        backend
+            .document(&group_id)
+            .map(|document| document.doc["theme"].clone())
+    };
+    let is_approved = |cx: &mut TestAppContext| {
+        device
+            .engine
+            .read_with(cx, |engine, _| engine.is_first_sync_approved())
     };
 
-    let edited = r#"{ "buffer_font_size": 14, "theme": "One Dark" }"#;
-    device_a
-        .fs
-        .insert_file(&device_a.settings_path, edited.as_bytes().to_vec())
-        .await;
-    let release_push = server_a.gate_next_push();
-    settle(cx);
-    crate::SettingsSyncServer::erase(
-        server_b.as_ref(),
-        FAKE_ACCOUNT_ID,
-        cloud_api_client::SyncedSettingsErasureScope::Group,
-        Some("home".to_string()),
-    )
-    .await
-    .unwrap();
-    release_push.send(()).unwrap();
-    settle(cx);
-    cx.executor().advance_clock(Duration::from_secs(5));
-    cx.run_until_parked();
-
-    assert_eq!(server_a.doc(), None);
-    assert_eq!(pending(&device_a, cx), Some(PendingDecision::Consent));
-    assert_eq!(device_a.settings_text(cx).await, edited);
-
-    crate::SettingsSyncServer::push(
-        server_a.as_ref(),
-        FAKE_ACCOUNT_ID,
-        cloud_api_client::UpdateSyncedSettingsBody {
-            kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
-            base_version: None,
-            base_document_id: None,
-            schema_epoch: crate::settings_schema_epoch(),
-            doc: json!({ "theme": "Recreated" }),
-            expected_group_id: server_a.group_id().unwrap(),
-            exclusions: Vec::new(),
-        },
-    )
-    .await
-    .unwrap();
-    let recreated = server_b.doc().unwrap();
-    assert_eq!(recreated.version, 1);
-    sync(&device_b, cx);
-
-    assert_eq!(server_b.doc(), Some(recreated));
-    assert_eq!(pending(&device_b, cx), Some(PendingDecision::Consent));
+    let Some(PendingDecision::FirstSync(preview)) = device.decision(cx) else {
+        panic!("differing settings are combined only after a choice");
+    };
+    backend.fail_next_requests(["the cloud is down"]);
+    device.engine.update(cx, |engine, cx| {
+        engine.choose_first_sync(preview, FirstSyncChoice::KeepLocal, cx)
+    });
+    device.settle(cx);
+    let version = backend.write(&group_id, "other", json!({ "theme": "Cloud 2" }));
+    device.remote_changed(&group_id, version, cx);
+    device.settle(cx);
     assert_eq!(
-        device_b.settings_json(cx).await,
-        json!({ "buffer_font_size": 14 })
+        (selected(cx), cloud_theme(), is_approved(cx)),
+        (FirstSyncChoice::KeepLocal, Some(json!("Cloud 2")), false),
+        "what is selected is what was last carried out, and it stays when the other side \
+         changes, without being carried out on what was not shown, now or later"
+    );
+
+    backend.fail_next_requests(["the cloud is down"]);
+    apply(cx);
+    device.settle(cx);
+    select(FirstSyncChoice::KeepCloud, cx);
+    let after_the_selection = (is_approved(cx), device.status(cx));
+    cx.executor().advance_clock(RECONCILE_INTERVAL);
+    device.settle(cx);
+    assert_eq!(
+        (cloud_theme(), after_the_selection, selected(cx)),
+        (
+            Some(json!("Cloud 2")),
+            (false, SyncStatus::Failed("the cloud is down".into())),
+            FirstSyncChoice::KeepCloud
+        ),
+        "what was tried without success is not tried again after another choice is selected, \
+         and the failure of the last sync stays what it is"
+    );
+
+    backend.set_unavailable(true);
+    apply(cx);
+    device.settle(cx);
+    backend.set_unavailable(false);
+    cx.executor().advance_clock(RECONCILE_INTERVAL);
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.settings().await["theme"].clone(),
+            matches!(device.decision(cx), Some(PendingDecision::FirstSync(_))),
+            selected(cx)
+        ),
+        (json!("Local"), true, FirstSyncChoice::Merge),
+        "a choice is not carried out after its question went away: it is asked again"
+    );
+
+    select(FirstSyncChoice::KeepCloud, cx);
+    apply(cx);
+    device.write_settings(
+        &settings.replace(
+            r#""vim_mode": true, "#,
+            r#""vim_mode": true, "vim_mode": true, "#,
+        ),
+        cx,
+    );
+    device.settle(cx);
+    let is_paused = matches!(device.status(cx), SyncStatus::Stopped(_));
+    device.write_settings(settings, cx);
+    cx.executor().advance_clock(RECONCILE_INTERVAL);
+    device.settle(cx);
+    assert_eq!(
+        (
+            is_paused,
+            device.settings().await["theme"].clone(),
+            matches!(device.decision(cx), Some(PendingDecision::FirstSync(_))),
+            selected(cx)
+        ),
+        (true, json!("Local"), true, FirstSyncChoice::Merge),
+        "the same after a sync that ended paused"
+    );
+
+    select(FirstSyncChoice::KeepCloud, cx);
+    backend.fail_next_requests(["the cloud is down"]);
+    apply(cx);
+    device.settle(cx);
+    select(FirstSyncChoice::KeepCloud, cx);
+    cx.executor().advance_clock(RETRY_INITIAL_DELAY);
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.status(cx),
+            device.settings().await["theme"].clone(),
+            cloud_theme()
+        ),
+        (SyncStatus::Synced, json!("Cloud 2"), Some(json!("Cloud 2"))),
+        "selecting what is selected keeps the retry"
+    );
+
+    device.write_settings(r#"{ "theme": "Local again" }"#, cx);
+    device.settle(cx);
+    device.write_settings(
+        r#"{ "theme": "Local again", "settings_sync": { "enabled": true } }"#,
+        cx,
+    );
+    device.settle(cx);
+    device.accept_consent(cx).await;
+    assert_eq!(
+        (
+            matches!(device.decision(cx), Some(PendingDecision::FirstSync(_))),
+            selected(cx)
+        ),
+        (true, FirstSyncChoice::Merge),
+        "a selection ends with its question"
+    );
+
+    select(FirstSyncChoice::KeepLocal, cx);
+    let other_group = backend.write_as_new_host("elsewhere", json!({ "theme": "Elsewhere" }));
+    device
+        .join(
+            SyncedSettingsGroupTarget::Existing {
+                group_id: other_group.clone(),
+            },
+            cx,
+        )
+        .await;
+    let asked_group = match device.decision(cx) {
+        Some(PendingDecision::FirstSync(preview)) => Some(preview.group_id.clone()),
+        _ => None,
+    };
+    assert_eq!(
+        (asked_group, selected(cx)),
+        (Some(other_group), FirstSyncChoice::Merge),
+        "and is not for the question of another group"
     );
 }
 
 #[gpui::test]
-async fn test_upgraded_client_publishes_its_schema_epoch_only_with_a_real_change(
+async fn test_accepted_consent_is_not_asked_again_by_a_cycle_that_began_before(
     cx: &mut TestAppContext,
 ) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let older_epoch = crate::settings_schema_epoch() - 1;
-    server.set_doc(cloud_api_client::SyncedSettings {
-        group_id: "fake-group".to_string(),
-        document_id: "seeded-document".to_string(),
-        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
-        version: 7,
-        schema_epoch: older_epoch,
-        doc: json!({ "copilot": { "enterprise_uri": "https://enterprise.example" } }),
-        updated_by_system_id: None,
-        provenance: BTreeMap::new(),
-    });
+    for ticks_before_the_answer in 0..40 {
+        let backend = Arc::new(FakeSettingsSyncBackend::default());
+        let settings = r#"{ "theme": "One", "settings_sync": { "enabled": true } }"#;
+        let device = TestDevice::new(&backend, "device", settings, cx).await;
+        device.engine.update(cx, |engine, _| engine.refresh());
+        for _ in 0..ticks_before_the_answer {
+            cx.executor().tick();
+        }
 
-    let device = make_device(
-        &server,
-        "a",
-        r#"{ "copilot": { "enterprise_uri": "https://enterprise.example" } }"#,
-        cx,
-    )
-    .await;
-    settle(cx);
-    let doc = server.doc().unwrap();
-    assert_eq!((doc.version, doc.schema_epoch), (7, older_epoch));
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "copilot": { "enterprise_uri": "https://enterprise.example" }, "buffer_font_size": 15 }"#
-                .to_vec(),
-        )
-        .await;
-    settle(cx);
-
-    let doc = server.doc().unwrap();
-    assert_eq!(
-        (doc.version, doc.schema_epoch, doc.doc),
-        (
-            8,
-            crate::settings_schema_epoch(),
-            json!({
-                "copilot": { "enterprise_uri": "https://enterprise.example" },
-                "buffer_font_size": 15
-            })
-        )
-    );
+        let accepted = device
+            .engine
+            .update(cx, |engine, cx| engine.accept_consent(cx));
+        let mut is_asked_again = false;
+        while cx.executor().tick() {
+            is_asked_again |= device.decision(cx) == Some(FIRST_CONSENT);
+        }
+        accepted.await.unwrap();
+        device.settle(cx);
+        assert_eq!(
+            (is_asked_again, device.decision(cx)),
+            (false, Some(PendingDecision::JoinGroup)),
+            "{ticks_before_the_answer} steps into the cycle"
+        );
+    }
 }
 
 #[gpui::test]
-async fn test_edit_during_a_successful_push_is_kept(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "buffer_font_size": 15, "theme": "One Dark" });
-    server.set_doc(remote);
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 16 }"#.to_vec(),
-        )
-        .await;
-    let release_push = server.gate_next_push();
-    settle(cx);
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 18 }"#.to_vec(),
-        )
-        .await;
-    cx.run_until_parked();
-    release_push.send(()).unwrap();
-    settle(cx);
-    settle(cx);
-
-    let expected = json!({ "buffer_font_size": 18, "theme": "One Dark" });
-    assert_eq!(server.doc().unwrap().doc, expected);
-    assert_eq!(device.settings_json(cx).await, expected);
-}
-
-#[gpui::test]
-async fn test_removing_an_exclusion_uploads_the_value(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(
-        &server,
-        "a",
-        r#"{ "buffer_font_size": 15, "settings_sync": { "exclude": ["/buffer_font_size"] } }"#,
-        cx,
-    )
-    .await;
-    settle(cx);
-    assert_eq!(
-        server.doc().unwrap().doc,
-        json!({ "settings_sync": { "exclude": ["/buffer_font_size"] } })
-    );
-
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 15, "settings_sync": { "exclude": [] } }"#.to_vec(),
-        )
-        .await;
-    settle(cx);
-    settle(cx);
-
-    assert_eq!(
-        server.doc().unwrap().doc,
-        json!({ "buffer_font_size": 15, "settings_sync": { "exclude": [] } })
-    );
-}
-
-#[gpui::test]
-async fn test_removing_an_exclusion_reaches_devices_that_still_exclude_it(cx: &mut TestAppContext) {
-    init_test(cx);
+async fn test_text_that_a_skipped_cycle_read_first_is_still_synced(cx: &mut TestAppContext) {
     let backend = Arc::new(FakeSettingsSyncBackend::default());
-    let server_a = FakeSettingsSyncServer::in_group(backend.clone(), "group");
-    let server_b = FakeSettingsSyncServer::in_group(backend, "group");
-    let device_a = make_device(
-        &server_a,
-        "a",
-        r#"{ "buffer_font_size": 15, "settings_sync": { "exclude": ["/buffer_font_size"] } }"#,
-        cx,
-    )
-    .await;
-    settle(cx);
-    let device_b = make_device(
-        &server_b,
-        "b",
-        r#"{ "buffer_font_size": 12, "settings_sync": { "exclude": ["/buffer_font_size"] } }"#,
-        cx,
-    )
-    .await;
-    let events_b = subscribe_to_events(&device_b.engine, cx);
-    settle(cx);
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let group_id = backend.hosts()[0].group_id.clone();
 
-    device_a
+    // The message about this device's own upload arrives, and the file is saved again
+    // before the settings store has heard of the save.
+    let edited = r#"{ "theme": "Two", "settings_sync": { "enabled": true } }"#;
+    device
         .fs
-        .insert_file(
-            &device_a.settings_path,
-            br#"{ "buffer_font_size": 15, "settings_sync": { "exclude": [] } }"#.to_vec(),
-        )
-        .await;
-    sync(&device_a, cx);
-    sync(&device_b, cx);
-    sync(&device_a, cx);
-
-    let expected = json!({ "buffer_font_size": 15, "settings_sync": { "exclude": [] } });
+        .insert_file(paths::settings_file(), edited.as_bytes().to_vec())
+        .now_or_never()
+        .unwrap();
+    device.remote_changed(&group_id, 1, cx);
+    device.settle(cx);
+    device.load_settings_into_store(edited, cx);
+    device.settle(cx);
     assert_eq!(
-        (
-            device_a.settings_json(cx).await,
-            device_b.settings_json(cx).await,
-            server_a.doc().unwrap().doc,
-        ),
-        (expected.clone(), expected.clone(), expected)
-    );
-    let conflict = first_conflict_batch(&events_b).conflicts.remove(0);
-    assert_eq!(
-        (conflict.path.to_string(), conflict.local, conflict.remote),
-        (
-            "/buffer_font_size".to_string(),
-            Some(json!(12)),
-            Some(json!(15))
-        )
+        backend.document(&group_id).map(|document| document.doc),
+        Some(json!({ "theme": "Two" }))
     );
 }
 
 #[gpui::test]
-async fn test_a_dismissed_first_sync_choice_is_announced_only_once(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    server.set_doc(cloud_api_client::SyncedSettings {
-        group_id: "fake-group".to_string(),
-        document_id: "seeded-document".to_string(),
-        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
-        version: 1,
-        schema_epoch: crate::settings_schema_epoch(),
-        doc: json!({ "theme": "One Dark" }),
-        updated_by_system_id: None,
-        provenance: BTreeMap::new(),
+async fn test_settings_file_with_a_mistake_is_reported_while_its_switch_is_on(
+    cx: &mut TestAppContext,
+) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let mistake = r#"{ "settings_sync": { "enabled": true, "exclude": ["proxy"] } }"#;
+    let device = TestDevice::new(&backend, "device", mistake, cx).await;
+    let problem = "settings_sync.exclude holds \"proxy\", which is not a JSON pointer such as \
+                   \"/proxy\", or covers the exclude list itself";
+    assert_eq!(
+        (
+            device.status(cx),
+            device.decision(cx),
+            backend.fetch_count()
+        ),
+        (
+            SyncStatus::Stopped(StopReason::InvalidSettings(problem.into())),
+            None,
+            0
+        ),
+        "a device that has not synced yet says what keeps it from starting"
+    );
+
+    device.write_settings(&mistake.replace("true", "false"), cx);
+    device.settle(cx);
+    assert_eq!(
+        device.status(cx),
+        SyncStatus::Off,
+        "with the switch off the mistake is not sync's business"
+    );
+}
+
+#[gpui::test]
+async fn test_sync_state_of_another_account_is_not_used(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let state = load_state(device.fs.as_ref(), &device.state_dir).await;
+    device.store_state(&SyncState {
+        account_id: Some(2),
+        ..state
     });
-    let fs = FakeFs::new(cx.background_executor.clone());
-    fs.insert_tree(
-        "/a",
-        json!({ "settings.json": r#"{ "buffer_font_size": 15 }"# }),
-    )
-    .await;
-    let device = make_consented_device(
-        server.clone(),
-        fs,
-        PathBuf::from("/a/settings.json"),
-        PathBuf::from("/a/sync_state.json"),
+    let requests = (backend.fetch_count(), backend.pushes().len());
+
+    device.write_settings(
+        r#"{ "theme": "Two", "settings_sync": { "enabled": true } }"#,
         cx,
-    )
-    .await;
-    let events = subscribe_to_events(&device.engine, cx);
-    let announcements = |events: &Mutex<Vec<SettingsSyncEvent>>| {
-        events
-            .lock()
-            .iter()
-            .filter(|event| matches!(event, SettingsSyncEvent::DecisionRequired))
-            .count()
-    };
-    settle(cx);
-    assert_eq!(announcements(&events), 1);
+    );
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.decision(cx),
+            (backend.fetch_count(), backend.pushes().len())
+        ),
+        (Some(FIRST_CONSENT), requests),
+        "the account that is signed in now has not agreed to anything"
+    );
+    device.accept_consent(cx).await;
+    assert!(
+        matches!(device.decision(cx), Some(PendingDecision::FirstSync(_))),
+        "the other account's base says nothing about this account's settings"
+    );
+}
 
+#[gpui::test]
+async fn test_first_sync_asks_again_when_its_upload_did_not_finish(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let group_id = backend.write_as_new_host("other", json!({ "theme": "Cloud" }));
+    let settings =
+        r#"{ "theme": "Local", "vim_mode": true, "settings_sync": { "enabled": true } }"#;
+    let device = TestDevice::new(&backend, "device", settings, cx).await;
+    device.accept_consent(cx).await;
     device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 16 }"#.to_vec(),
-        )
+        .join(SyncedSettingsGroupTarget::Existing { group_id }, cx)
         .await;
-    settle(cx);
-    let Some(PendingDecision::FirstSync(preview)) = device
-        .engine
-        .read_with(cx, |engine, _| engine.pending_decision().cloned())
-    else {
-        panic!("expected a first sync choice");
+    let Some(PendingDecision::FirstSync(preview)) = device.decision(cx) else {
+        panic!("differing settings are combined only after a choice");
     };
-    assert_eq!(announcements(&events), 1);
 
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 17 }"#.to_vec(),
-        )
-        .await;
+    backend.lose_next_push_answer();
     device.engine.update(cx, |engine, cx| {
         engine.choose_first_sync(preview, FirstSyncChoice::Merge, cx)
     });
-    settle(cx);
-    assert_eq!((announcements(&events), server.push_count()), (2, 0));
+    device.settle(cx);
+    cx.executor().advance_clock(RETRY_INITIAL_DELAY);
+    device.settle(cx);
+    assert_eq!(
+        (
+            matches!(device.decision(cx), Some(PendingDecision::FirstSync(_))),
+            device.settings_text().await.as_str()
+        ),
+        (true, settings),
+        "without a base nothing is combined before the user has seen what changes"
+    );
 }
 
 #[gpui::test]
-async fn test_consent_completes_after_the_caller_drops_its_task(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::unregistered(Arc::new(FakeSettingsSyncBackend::default()));
-    let fs = FakeFs::new(cx.background_executor.clone());
-    fs.insert_tree(
-        "/a",
-        json!({ "settings.json": r#"{ "buffer_font_size": 15 }"# }),
-    )
-    .await;
-    let device = make_bare_device(
-        server,
-        fs.clone(),
-        PathBuf::from("/a/settings.json"),
-        PathBuf::from("/a/sync_state.json"),
-        cx,
-    );
-    settle(cx);
-    assert_eq!(
-        device
-            .engine
-            .read_with(cx, |engine, _| engine.pending_decision().cloned()),
-        Some(PendingDecision::Consent)
-    );
+async fn test_newer_zed_marks_the_settings_file_also_when_it_does_not_sync(
+    cx: &mut TestAppContext,
+) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let state = load_state(device.fs.as_ref(), &device.state_dir).await;
+    device.store_state(&SyncState {
+        schema_epoch: state.schema_epoch - 1,
+        ..state.clone()
+    });
 
-    drop(
-        device
-            .engine
-            .update(cx, |engine, cx| engine.accept_consent(cx)),
-    );
-    settle(cx);
-
-    assert_eq!(
-        load_state(fs.as_ref(), Path::new("/a/sync_state.json")).await,
-        SyncState {
-            format_version: 1,
-            user_id: Some(FAKE_ACCOUNT_ID),
-            consented: true,
-            group_id: None,
-            base: None,
-        }
-    );
-    assert_eq!(
-        device
-            .engine
-            .read_with(cx, |engine, _| engine.pending_decision().cloned()),
-        Some(PendingDecision::JoinGroup {
-            account_id: FAKE_ACCOUNT_ID,
-            hosts: Vec::new(),
+    let signed_out = FakeSettingsSyncServer::new(backend.clone(), "device");
+    signed_out.sign_out();
+    let _newer_zed = cx.update(|cx| {
+        cx.new(|cx| {
+            SettingsSyncEngine::new(signed_out, device.fs.clone(), device.state_dir.clone(), cx)
         })
-    );
-}
-
-#[test]
-fn test_cloud_errors_carry_the_server_message() {
-    let server_error = |status, body: &str| ClientApiError::ServerError {
-        host: "cloud.zed.dev".to_string(),
-        status,
-        body: body.to_string(),
-    };
-
-    let typed = map_server_error(server_error(
-        StatusCode::NOT_FOUND,
-        r#"{"code":"settings_sync_group_not_found","message":"The settings sync group was not found.","url":null}"#,
-    ));
+    });
+    cx.run_until_parked();
     assert_eq!(
-        format!("{typed:#}"),
-        "The settings sync group was not found.: cloud.zed.dev returned 404 Not Found"
-    );
-
-    let unserved = map_server_error(server_error(StatusCode::NOT_FOUND, "Not Found"));
-    assert_eq!(
-        unserved
-            .downcast_ref::<SyncNotImplementedError>()
-            .map(ToString::to_string),
-        Some(SyncNotImplementedError.to_string())
-    );
-
-    let untyped = map_server_error(server_error(StatusCode::BAD_GATEWAY, "upstream"));
-    assert_eq!(
-        format!("{untyped:#}"),
-        "cloud.zed.dev returned 502 Bad Gateway"
+        load_state(device.fs.as_ref(), &device.state_dir).await,
+        state,
+        "an older Zed that shares the file finds the newer schema epoch and stops"
     );
 }
 
 #[gpui::test]
-async fn test_restoring_an_older_version_keeps_newer_exclusions(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{
-                "buffer_font_size": 16,
-                "some_future_setting": { "token": "secret" },
-                "settings_sync": { "exclude": ["/some_future_setting"] }
-            }"#
-            .to_vec(),
-        )
-        .await;
-    settle(cx);
-    let history = device
-        .engine
-        .update(cx, |engine, cx| engine.list_history(cx))
-        .await
-        .unwrap();
-    let first_revision = history.revisions.last().unwrap().clone();
-
-    device
-        .engine
-        .update(cx, |engine, cx| {
-            engine.restore_revision(
-                first_revision,
-                FAKE_ACCOUNT_ID,
-                "fake-group".to_string(),
+async fn test_two_engines_share_one_settings_file(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let stable = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let preview = cx.update(|cx| {
+        cx.new(|cx| {
+            SettingsSyncEngine::new(
+                stable.server.clone(),
+                stable.fs.clone(),
+                stable.state_dir.clone(),
                 cx,
             )
         })
-        .await
-        .unwrap();
-    settle(cx);
-    settle(cx);
-
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({
-            "buffer_font_size": 15,
-            "some_future_setting": { "token": "secret" },
-            "settings_sync": { "exclude": ["/some_future_setting"] }
-        })
-    );
-    assert_eq!(
-        server.doc().unwrap().doc,
-        json!({
-            "buffer_font_size": 15,
-            "settings_sync": { "exclude": ["/some_future_setting"] }
-        })
-    );
-}
-
-#[gpui::test]
-async fn test_a_device_that_leaves_its_group_asks_for_consent_again(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-
-    server.set_account(Some(FAKE_ACCOUNT_ID), None);
-    sync(&device, cx);
-
-    assert_eq!(
-        device.engine.read_with(cx, |engine, _| {
-            (
-                engine.pending_decision().cloned(),
-                engine
-                    .state()
-                    .map(|state| (state.consented, state.group_id.clone())),
-            )
-        }),
-        (
-            Some(PendingDecision::Consent),
-            Some((false, Some("fake-group".to_string())))
-        )
-    );
-}
-
-#[gpui::test]
-async fn test_a_device_removed_during_its_push_asks_for_consent_again(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-
-    let release_push = server.gate_next_push();
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 16 }"#.to_vec(),
-        )
-        .await;
-    settle(cx);
-    server.set_account(Some(FAKE_ACCOUNT_ID), None);
-    release_push.send(()).unwrap();
-    settle(cx);
-    settle(cx);
-
-    assert_eq!(
-        device.engine.read_with(cx, |engine, _| {
-            (
-                engine.pending_decision().cloned(),
-                engine
-                    .state()
-                    .map(|state| (state.consented, state.group_id.clone())),
-            )
-        }),
-        (
-            Some(PendingDecision::Consent),
-            Some((false, Some("fake-group".to_string())))
-        )
-    );
-}
-
-#[gpui::test]
-async fn test_an_unreadable_settings_file_is_not_synced_as_empty(cx: &mut TestAppContext) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    server.set_doc(cloud_api_client::SyncedSettings {
-        group_id: "fake-group".to_string(),
-        document_id: "seeded-document".to_string(),
-        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
-        version: 1,
-        schema_epoch: crate::settings_schema_epoch(),
-        doc: json!({ "theme": "One Dark" }),
-        updated_by_system_id: None,
-        provenance: BTreeMap::new(),
     });
-    let fs = FakeFs::new(cx.background_executor.clone());
-    fs.insert_tree("/a", json!({})).await;
-    fs.insert_file("/a/settings.json", vec![0xff, 0xfe]).await;
-    let device = make_consented_device(
-        server.clone(),
-        fs,
-        PathBuf::from("/a/settings.json"),
-        PathBuf::from("/a/sync_state.json"),
+    stable.settle(cx);
+    let group_id = backend.hosts()[0].group_id.clone();
+
+    stable.write_settings(
+        r#"{ "theme": "Two", "settings_sync": { "enabled": true } }"#,
         cx,
-    )
-    .await;
-    settle(cx);
-
+    );
+    stable.settle(cx);
+    backend.write(
+        &group_id,
+        "other",
+        json!({ "theme": "Two", "vim_mode": true }),
+    );
+    for engine in [&stable.engine, &preview] {
+        engine.update(cx, |engine, _| {
+            engine.handle_remote_changed(&group_id, "settings", 3)
+        });
+    }
+    stable.settle(cx);
     assert_eq!(
-        device.engine.read_with(cx, |engine, _| {
-            (
-                engine.pending_decision().cloned(),
-                engine.status().last_error.clone(),
-            )
-        }),
         (
-            None,
-            Some(
-                "reading the settings file: invalid utf-8 sequence of 1 bytes from index 0"
-                    .to_string()
-            )
-        )
+            backend
+                .document(&group_id)
+                .map(|document| (document.version, document.doc)),
+            stable.settings().await,
+            stable.status(cx),
+            preview.read_with(cx, |engine, _| engine.status().clone()),
+            load_state(stable.fs.as_ref(), &stable.state_dir)
+                .await
+                .base
+                .map(|base| base.version),
+        ),
+        (
+            Some((3, json!({ "theme": "Two", "vim_mode": true }))),
+            json!({ "vim_mode": true, "theme": "Two", "settings_sync": { "enabled": true } }),
+            SyncStatus::Synced,
+            SyncStatus::Synced,
+            Some(3),
+        ),
+        "two release channels on one settings file write each change once"
+    );
+    assert_eq!(
+        stable.backups().await,
+        Vec::from([String::from(
+            r#"{ "theme": "Two", "settings_sync": { "enabled": true } }"#
+        )]),
+        "and keep one backup of what the one write replaced"
     );
 }
 
 #[gpui::test]
-async fn test_restoring_a_version_that_drops_local_excluded_parts_is_refused(
-    cx: &mut TestAppContext,
-) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(&server, "a", r#"{ "theme": "Ayu Dark" }"#, cx).await;
-    settle(cx);
-    let local_text = r#"{
-        "theme": { "mode": "dark", "light": "One Light", "dark": "One Dark" },
-        "settings_sync": { "exclude": ["/theme/mode"] }
-    }"#;
-    device
+async fn test_sync_state_is_written_only_when_it_changes(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    // A number that JSON does not read back as it wrote it.
+    let device = TestDevice::synced(&backend, r#"{ "a_number": 7.0189991333099e-10 }"#, cx).await;
+    let state_file = device.state_dir.join("state.json");
+    let written = device
         .fs
-        .insert_file(&device.settings_path, local_text.as_bytes().to_vec())
-        .await;
-    settle(cx);
-    let history = device
-        .engine
-        .update(cx, |engine, cx| engine.list_history(cx))
+        .metadata(&state_file)
         .await
-        .unwrap();
-    let first_revision = history.revisions.last().unwrap().clone();
+        .unwrap()
+        .unwrap()
+        .mtime;
+    let fetch_count = backend.fetch_count();
 
-    let restore = device.engine.update(cx, |engine, cx| {
-        engine.restore_revision(
-            first_revision.clone(),
-            FAKE_ACCOUNT_ID,
-            "fake-group".to_string(),
-            cx,
-        )
-    });
-
+    device.engine.update(cx, |engine, _| engine.refresh());
+    device.settle(cx);
     assert_eq!(
-        restore.await.unwrap_err().to_string(),
+        (
+            backend.fetch_count(),
+            device
+                .fs
+                .metadata(&state_file)
+                .await
+                .unwrap()
+                .unwrap()
+                .mtime
+        ),
+        (fetch_count + 1, written)
+    );
+
+    // An upload of that number whose answer is lost is still recognized.
+    let group_id = backend.hosts()[0].group_id.clone();
+    let edit = |theme: &str| {
         format!(
-            "version {} replaces /theme, which holds settings excluded on this device, not restoring it",
-            first_revision.version
+            r#"{{ "a_number": 7.0189991333099e-10, "theme": "{theme}", "settings_sync": {{ "enabled": true }} }}"#
         )
-    );
-    assert_eq!(device.settings_text(cx).await, local_text);
-}
-
-#[gpui::test]
-async fn test_a_conflict_is_recorded_when_the_local_write_has_to_be_retried(
-    cx: &mut TestAppContext,
-) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(&server, "a", r#"{ "buffer_font_size": 15 }"#, cx).await;
-    settle(cx);
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "buffer_font_size": 16 });
-    server.set_doc(remote);
-
-    let release_fetch = server.gate_next_fetch();
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 17 }"#.to_vec(),
-        )
-        .await;
-    settle(cx);
-    device
-        .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "buffer_font_size": 17, "theme": "One Dark" }"#.to_vec(),
-        )
-        .await;
-    release_fetch.send(()).unwrap();
-    settle(cx);
-    settle(cx);
-
+    };
+    backend.lose_next_push_answer();
+    device.write_settings(&edit("One"), cx);
+    device.settle(cx);
+    device.write_settings(&edit("Two"), cx);
+    cx.executor().advance_clock(RETRY_INITIAL_DELAY);
+    device.settle(cx);
     assert_eq!(
-        device.engine.read_with(cx, |engine, _| {
-            engine.recent_conflicts().map(|batch| {
-                batch
-                    .conflicts
-                    .iter()
-                    .map(|conflict| {
-                        (
-                            conflict.path.to_string(),
-                            conflict.local.clone(),
-                            conflict.remote.clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-        }),
-        Some(vec![(
-            "/buffer_font_size".to_string(),
-            Some(json!(17)),
-            Some(json!(16))
-        )])
+        (
+            backend
+                .document(&group_id)
+                .map(|document| document.doc["theme"].clone()),
+            device
+                .engine
+                .read_with(cx, |engine, _| engine.conflicts().len())
+        ),
+        (Some(json!("Two")), 0)
     );
 }
 
-#[gpui::test]
-async fn test_using_mine_keeps_values_excluded_inside_the_reverted_setting(
+#[gpui::test(iterations = 30)]
+async fn test_backups_hold_what_the_last_writes_replaced(
     cx: &mut TestAppContext,
+    other_zed_cx: &mut TestAppContext,
 ) {
-    init_test(cx);
-    let server = FakeSettingsSyncServer::new();
-    let device = make_device(
-        &server,
-        "a",
-        r#"{ "context_servers": { "x": { "command": "server", "args": ["a"], "env": { "TOKEN": "secret" } } } }"#,
-        cx,
-    )
-    .await;
-    settle(cx);
-    let mut remote = server.doc().unwrap();
-    remote.version += 1;
-    remote.doc = json!({ "context_servers": { "x": { "command": "server", "args": ["c"] } } });
-    server.set_doc(remote);
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let group_id = backend.hosts()[0].group_id.clone();
+    let backups_dir = device.state_dir.join("backups");
+    device.fs.create_dir(&backups_dir).await.unwrap();
     device
         .fs
-        .insert_file(
-            &device.settings_path,
-            br#"{ "context_servers": { "x": { "command": "server", "args": ["b"], "env": { "TOKEN": "secret" } } } }"#
-                .to_vec(),
-        )
+        .insert_file(backups_dir.join("my own copy.json"), b"mine".to_vec())
         .await;
-    settle(cx);
-    let batch = device
-        .engine
-        .read_with(cx, |engine, _| engine.recent_conflicts().cloned())
-        .unwrap();
-
-    device
-        .engine
-        .update(cx, |engine, cx| engine.revert_conflicts(batch, cx))
-        .await
-        .unwrap();
-    settle(cx);
-
-    assert_eq!(
-        device.settings_json(cx).await,
-        json!({
-            "context_servers": {
-                "x": { "command": "server", "args": ["b"], "env": { "TOKEN": "secret" } }
-            }
-        })
-    );
-}
-
-fn init_test(cx: &mut TestAppContext) {
-    cx.update(|cx| {
+    // Another Zed on the same settings file and sync state, as Preview is next to Stable.
+    other_zed_cx.update(|cx| {
         let store = SettingsStore::test(cx);
         cx.set_global(store);
-        cx.update_flags(false, vec!["settings-sync".to_string()]);
-        SettingsStore::update(cx, |store, cx| {
-            store.update_user_settings(cx, |content| {
-                content.settings_sync = Some(settings::SettingsSyncContent {
-                    enabled: Some(true),
-                    exclude: None,
-                });
-            });
-        });
+        cx.set_staff(true);
     });
+    let other_zed = other_zed_cx.update(|cx| {
+        cx.new(|cx| {
+            SettingsSyncEngine::new(
+                device.server.clone(),
+                device.fs.clone(),
+                device.state_dir.clone(),
+                cx,
+            )
+        })
+    });
+
+    // A Zed that ended between its copy and its write left the copy.
+    device
+        .fs
+        .insert_file(
+            backups_dir.join("settings.0.json"),
+            device.settings_text().await.into_bytes(),
+        )
+        .await;
+
+    let mut replaced = Vec::new();
+    for tab_size in 1..=4 {
+        let text = device.settings_text().await;
+        other_zed_cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(&text, cx).result().ok();
+            })
+        });
+        device.settle(cx);
+        replaced.push(text);
+        let version = backend.write(
+            &group_id,
+            "other",
+            json!({ "theme": "One", "tab_size": tab_size }),
+        );
+        device.remote_changed(&group_id, version, cx);
+        other_zed.update(other_zed_cx, |engine, _| {
+            engine.handle_remote_changed(&group_id, "settings", version)
+        });
+        device.settle(cx);
+        let mut newest_first = replaced.clone();
+        newest_first.reverse();
+        newest_first.truncate(3);
+        assert_eq!(
+            device.backups().await,
+            newest_first,
+            "one backup for each of the {tab_size} writes, the newest three stay"
+        );
+    }
+    replaced.reverse();
+    replaced.truncate(3);
+    assert_eq!(
+        device
+            .fs
+            .load(&backups_dir.join("my own copy.json"))
+            .await
+            .ok(),
+        Some(String::from("mine")),
+        "no other file is touched"
+    );
+
+    // A Zed that ended after it moved the older backups, before it wrote the newest.
+    let newest_backup = backups_dir.join("settings.0.json");
+    device
+        .fs
+        .remove_file(&newest_backup, RemoveOptions::default())
+        .await
+        .unwrap();
+    replaced[0] = device.settings_text().await;
+    let version = backend.write(&group_id, "other", json!({ "theme": "Two" }));
+    device.remote_changed(&group_id, version, cx);
+    device.settle(cx);
+    assert_eq!(
+        device.backups().await,
+        replaced,
+        "no backup goes while a slot is free"
+    );
+
+    device
+        .fs
+        .remove_file(&newest_backup, RemoveOptions::default())
+        .await
+        .unwrap();
+    device.fs.create_dir(&newest_backup).await.unwrap();
+    let text = device.settings_text().await;
+    let version = backend.write(&group_id, "other", json!({ "theme": "Three" }));
+    device.remote_changed(&group_id, version, cx);
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.settings_text().await,
+            matches!(device.status(cx), SyncStatus::Failed(_))
+        ),
+        (text, true),
+        "a write does not happen without a backup of what it replaces"
+    );
 }
 
-fn set_settings_sync_flag_override(value: &str, cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        SettingsStore::update(cx, |store, cx| {
-            store.update_user_settings(cx, |content| {
-                content.feature_flags = Some(settings::FeatureFlagsMap(
-                    [("settings-sync".to_string(), value.to_string())]
-                        .into_iter()
-                        .collect(),
-                ));
-            });
-        });
-    });
+#[gpui::test]
+async fn test_number_that_changes_on_its_way_through_the_cloud_does_not_stop_sync(
+    cx: &mut TestAppContext,
+) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    // The three reads of a document between two devices give this number another 15th digit.
+    let device = TestDevice::synced(&backend, r#"{ "a_number": 9.8098e-19 }"#, cx).await;
+    let pushes = backend.pushes().len();
+    for _ in 0..3 {
+        cx.executor().advance_clock(RECONCILE_INTERVAL);
+        device.settle(cx);
+    }
+    assert_eq!(
+        (
+            device.status(cx),
+            backend.pushes().len() - pushes,
+            device.backups().await.len()
+        ),
+        (SyncStatus::Synced, 0, 1),
+        "the device takes the number as the cloud holds it, once, and uploads nothing for it"
+    );
 }
+
+#[gpui::test]
+async fn test_settings_write_waits_for_another_zed_only_so_long(cx: &mut TestAppContext) {
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let group_id = backend.hosts()[0].group_id.clone();
+    let backups_dir = device.state_dir.join("backups");
+    device.fs.create_dir(&backups_dir).await.unwrap();
+    // Another Zed that hangs in the middle of its write.
+    let lock = device
+        .fs
+        .lock_file(&backups_dir.join("lock"), FileLockKind::Exclusive)
+        .await
+        .unwrap();
+
+    let version = backend.write(&group_id, "other", json!({ "theme": "Two" }));
+    device.remote_changed(&group_id, version, cx);
+    cx.executor().advance_clock(SYNC_DEBOUNCE);
+    cx.run_until_parked();
+    let fetches = backend.fetch_count();
+    cx.executor().advance_clock(BACKUPS_LOCK_TIMEOUT);
+    cx.run_until_parked();
+    assert_eq!(
+        (
+            device.status(cx),
+            device.settings().await["theme"].clone(),
+            backend.fetch_count() - fetches
+        ),
+        (
+            SyncStatus::Failed(
+                "writing synced settings: another Zed is writing the settings file".into()
+            ),
+            json!("One"),
+            0
+        ),
+        "the cycle fails, and is tried again as any failed one, instead of starting over"
+    );
+
+    drop(lock);
+    cx.executor().advance_clock(RETRY_INITIAL_DELAY);
+    device.settle(cx);
+    assert_eq!(
+        (device.status(cx), device.settings().await["theme"].clone()),
+        (SyncStatus::Synced, json!("Two"))
+    );
+}
+
+#[gpui::test]
+async fn test_lost_upload_is_looked_up_in_the_history_of_its_group(cx: &mut TestAppContext) {
+    let enabled =
+        |settings: &str| format!(r#"{{ {settings}, "settings_sync": {{ "enabled": true }} }}"#);
+    // The cloud keeps 20 versions: after 19 newer ones the upload is still among them.
+    for (newer_versions, theme_that_wins, conflicts) in [(19, "Three", 0), (20, "Two", 1)] {
+        let backend = Arc::new(FakeSettingsSyncBackend::default());
+        let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+        let group_id = backend.hosts()[0].group_id.clone();
+        backend.lose_next_push_answer();
+        device.write_settings(&enabled(r#""theme": "Two""#), cx);
+        device.settle(cx);
+        for tab_size in 1..=newer_versions {
+            backend.write(
+                &group_id,
+                "other",
+                json!({ "theme": "Two", "tab_size": tab_size }),
+            );
+        }
+        device.write_settings(&enabled(r#""theme": "Three""#), cx);
+        cx.executor().advance_clock(RETRY_INITIAL_DELAY);
+        device.settle(cx);
+        assert_eq!(
+            (
+                device.settings().await["theme"].clone(),
+                backend
+                    .document(&group_id)
+                    .map(|document| document.doc["theme"].clone()),
+                device
+                    .engine
+                    .read_with(cx, |engine, _| engine.conflicts().len())
+            ),
+            (
+                json!(theme_that_wins),
+                Some(json!(theme_that_wins)),
+                conflicts
+            ),
+            "{newer_versions} newer versions"
+        );
+    }
+
+    // The device is moved to another group, which has a version of that number too,
+    // between the two requests of the cycle that looks its upload up.
+    let backend = Arc::new(FakeSettingsSyncBackend::default());
+    let device = TestDevice::synced(&backend, r#"{ "theme": "One" }"#, cx).await;
+    let group_id = backend.hosts()[0].group_id.clone();
+    let other_group = backend.write_as_new_host("elsewhere", json!({ "theme": "Elsewhere" }));
+    backend.write(&other_group, "elsewhere", json!({ "theme": "Elsewhere 2" }));
+    backend.lose_next_push_answer();
+    device.write_settings(&enabled(r#""theme": "Two""#), cx);
+    device.settle(cx);
+    backend.write(&group_id, "other", json!({ "theme": "Two", "tab_size": 1 }));
+    let edited = enabled(r#""theme": "Three""#);
+    device.write_settings(&edited, cx);
+    let pushes = backend.pushes().len();
+    backend.after_next_fetch({
+        let (server, group_id) = (device.server.clone(), other_group);
+        move || {
+            let identity = server.identity().unwrap();
+            server
+                .join_group(
+                    &identity,
+                    String::from("device"),
+                    SyncedSettingsGroupTarget::Existing { group_id },
+                )
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+        }
+    });
+    cx.executor().advance_clock(RETRY_INITIAL_DELAY);
+    device.settle(cx);
+    assert_eq!(
+        (
+            device.settings_text().await,
+            backend.pushes().len() - pushes,
+            device.decision(cx)
+        ),
+        (edited, 0, Some(CONSENT_AFTER_REMOVAL)),
+        "a version of another group is not taken for the upload"
+    );
+}
+
+const FIRST_CONSENT: PendingDecision = PendingDecision::Consent {
+    cloud_copy_removed: false,
+};
+const CONSENT_AFTER_REMOVAL: PendingDecision = PendingDecision::Consent {
+    cloud_copy_removed: true,
+};
 
 struct TestDevice {
     fs: Arc<FakeFs>,
+    server: Arc<FakeSettingsSyncServer>,
     engine: Entity<SettingsSyncEngine>,
-    settings_path: PathBuf,
+    state_dir: PathBuf,
 }
 
 impl TestDevice {
-    async fn settings_text(&self, _cx: &mut TestAppContext) -> String {
-        self.fs.load(&self.settings_path).await.unwrap()
-    }
-
-    async fn settings_json(&self, cx: &mut TestAppContext) -> serde_json::Value {
-        settings_json::parse_json_with_comments(&self.settings_text(cx).await).unwrap()
-    }
-}
-
-async fn make_device(
-    server: &Arc<FakeSettingsSyncServer>,
-    name: &str,
-    settings_text: &str,
-    cx: &mut TestAppContext,
-) -> TestDevice {
-    let fs = FakeFs::new(cx.background_executor.clone());
-    let root = PathBuf::from(format!("/{name}"));
-    fs.insert_tree(&root, json!({ "settings.json": settings_text }))
-        .await;
-    make_device_with(
-        server.clone(),
-        fs,
-        root.join("settings.json"),
-        root.join("sync_state.json"),
-        cx,
-    )
-    .await
-}
-
-async fn make_device_with(
-    server: Arc<FakeSettingsSyncServer>,
-    fs: Arc<FakeFs>,
-    settings_path: PathBuf,
-    state_path: PathBuf,
-    cx: &mut TestAppContext,
-) -> TestDevice {
-    let device = make_consented_device(server, fs, settings_path, state_path, cx).await;
-    cx.update(|cx| {
-        cx.subscribe(&device.engine, |engine, event: &SettingsSyncEvent, cx| {
-            if let SettingsSyncEvent::DecisionRequired = event
-                && let Some(PendingDecision::FirstSync(preview)) =
-                    engine.read(cx).pending_decision().cloned()
-            {
-                engine.update(cx, |engine, cx| {
-                    engine.choose_first_sync(preview, FirstSyncChoice::Merge, cx)
-                });
-            }
-        })
-        .detach();
-    });
-    device
-}
-
-async fn make_consented_device(
-    server: Arc<FakeSettingsSyncServer>,
-    fs: Arc<FakeFs>,
-    settings_path: PathBuf,
-    state_path: PathBuf,
-    cx: &mut TestAppContext,
-) -> TestDevice {
-    if !fs.is_file(&state_path).await {
-        let state = SyncState {
-            format_version: 1,
-            user_id: Some(FAKE_ACCOUNT_ID),
-            consented: true,
-            group_id: None,
-            base: None,
-        };
-        fs.insert_file(&state_path, serde_json::to_vec(&state).unwrap())
-            .await;
-    }
-    make_bare_device(server, fs, settings_path, state_path, cx)
-}
-
-fn make_bare_device(
-    server: Arc<FakeSettingsSyncServer>,
-    fs: Arc<FakeFs>,
-    settings_path: PathBuf,
-    state_path: PathBuf,
-    cx: &mut TestAppContext,
-) -> TestDevice {
-    let engine = cx.new(|cx| {
-        SettingsSyncEngine::new(
-            server,
-            fs.clone(),
-            SyncedDocument {
-                kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS,
-                file_path: settings_path.clone(),
-                build_strategy: SettingsJsonStrategy::user_settings,
-            },
-            state_path,
-            cx,
+    async fn new(
+        backend: &Arc<FakeSettingsSyncBackend>,
+        system_id: &str,
+        settings_text: &str,
+        cx: &mut TestAppContext,
+    ) -> Self {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            cx.set_staff(true);
+        });
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            paths::config_dir(),
+            json!({ "settings.json": settings_text }),
         )
-    });
-    TestDevice {
-        fs,
-        engine,
-        settings_path,
+        .await;
+        let server = FakeSettingsSyncServer::new(backend.clone(), system_id);
+        let state_dir = PathBuf::from("/settings_sync_state");
+        let engine =
+            cx.update(|cx| crate::init_test(server.clone(), fs.clone(), state_dir.clone(), cx));
+        let device = Self {
+            fs,
+            server,
+            engine,
+            state_dir,
+        };
+        device.load_settings_into_store(settings_text, cx);
+        device.settle(cx);
+        device
     }
-}
 
-fn sync(device: &TestDevice, cx: &mut TestAppContext) {
-    device
-        .engine
-        .update(cx, |engine, cx| engine.schedule_sync(cx));
-    settle(cx);
-}
+    /// A device named "device" that is alone in a new group and holds `settings` plus the switch.
+    async fn synced(
+        backend: &Arc<FakeSettingsSyncBackend>,
+        settings: &str,
+        cx: &mut TestAppContext,
+    ) -> Self {
+        let mut document = parse_document(settings).unwrap();
+        document["settings_sync"] = json!({ "enabled": true });
+        let text = serde_json::to_string(&document).unwrap();
+        let device = Self::new(backend, "device", &text, cx).await;
+        device.accept_consent(cx).await;
+        device.join(SyncedSettingsGroupTarget::New, cx).await;
+        assert_eq!(device.status(cx), SyncStatus::Synced);
+        device
+    }
 
-fn settle(cx: &mut TestAppContext) {
-    cx.run_until_parked();
-    cx.executor().advance_clock(SYNC_DEBOUNCE);
-    cx.run_until_parked();
-}
-
-fn subscribe_to_events(
-    engine: &Entity<SettingsSyncEngine>,
-    cx: &mut TestAppContext,
-) -> Arc<Mutex<Vec<SettingsSyncEvent>>> {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    cx.update(|cx| {
-        cx.subscribe(engine, {
-            let events = events.clone();
-            move |_, event: &SettingsSyncEvent, _| events.lock().push(event.clone())
-        })
-        .detach();
-    });
-    events
-}
-
-fn first_conflict_batch(events: &Mutex<Vec<SettingsSyncEvent>>) -> ConflictBatch {
-    events
-        .lock()
-        .iter()
-        .find_map(|event| match event {
-            SettingsSyncEvent::ConflictsResolved(batch) => Some(batch.clone()),
-            _ => None,
-        })
-        .unwrap()
-}
-
-fn sync_failed_count(events: &Mutex<Vec<SettingsSyncEvent>>) -> usize {
-    events
-        .lock()
-        .iter()
-        .filter(|event| matches!(event, SettingsSyncEvent::SyncFailed(_)))
-        .count()
-}
-
-fn path_map(entries: &[(&str, serde_json::Value)]) -> PathMap {
-    entries
-        .iter()
-        .map(|(pointer, value)| (SyncPath::parse(pointer).unwrap(), value.clone()))
-        .collect()
-}
-
-fn random_path_map(
-    rng: &mut StdRng,
-    path_pool: &[&str],
-    value_pool: &[serde_json::Value],
-) -> PathMap {
-    let mut paths = PathMap::new();
-    for pointer in path_pool {
-        if rng.random_bool(0.5) {
-            paths.insert(
-                SyncPath::parse(pointer).unwrap(),
-                random_value(rng, value_pool),
-            );
+    fn settle(&self, cx: &mut TestAppContext) {
+        for _ in 0..2 * MAX_PUSH_ATTEMPTS {
+            cx.executor().advance_clock(SYNC_DEBOUNCE);
+            cx.run_until_parked();
         }
     }
-    paths
+
+    async fn accept_consent(&self, cx: &mut TestAppContext) {
+        self.engine
+            .update(cx, |engine, cx| engine.accept_consent(cx))
+            .await
+            .unwrap();
+        self.settle(cx);
+    }
+
+    async fn join(&self, group: SyncedSettingsGroupTarget, cx: &mut TestAppContext) {
+        let label = self
+            .engine
+            .read_with(cx, |engine, _| engine.system_id())
+            .unwrap();
+        self.engine
+            .update(cx, |engine, cx| engine.join_group(group, label, cx))
+            .await
+            .unwrap();
+        self.settle(cx);
+    }
+
+    fn remote_changed(&self, group_id: &str, version: u64, cx: &mut TestAppContext) {
+        self.engine.update(cx, |engine, _| {
+            engine.handle_remote_changed(group_id, "settings", version)
+        });
+    }
+
+    /// What the watcher of the settings file does after a save.
+    fn write_settings(&self, text: &str, cx: &mut TestAppContext) {
+        self.fs
+            .insert_file(paths::settings_file(), text.as_bytes().to_vec())
+            .now_or_never()
+            .unwrap();
+        self.load_settings_into_store(text, cx);
+    }
+
+    fn load_settings_into_store(&self, text: &str, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(text, cx).result().ok();
+            })
+        });
+    }
+
+    async fn settings_text(&self) -> String {
+        self.fs.load(paths::settings_file()).await.unwrap()
+    }
+
+    /// The texts of the backups, newest first.
+    async fn backups(&self) -> Vec<String> {
+        let mut texts = Vec::new();
+        for slot in 0..4 {
+            let backup = self.state_dir.join(format!("backups/settings.{slot}.json"));
+            texts.extend(self.fs.load(&backup).await.ok());
+        }
+        texts
+    }
+
+    async fn settings(&self) -> Value {
+        parse_document(&self.settings_text().await).unwrap()
+    }
+
+    fn store_state(&self, state: &SyncState) {
+        self.fs
+            .insert_file(
+                self.state_dir.join("state.json"),
+                serde_json::to_vec(state).unwrap(),
+            )
+            .now_or_never()
+            .unwrap();
+    }
+
+    fn status(&self, cx: &mut TestAppContext) -> SyncStatus {
+        self.engine
+            .read_with(cx, |engine, _| engine.status().clone())
+    }
+
+    fn decision(&self, cx: &mut TestAppContext) -> Option<PendingDecision> {
+        self.engine
+            .read_with(cx, |engine, _| engine.pending_decision().cloned())
+    }
 }
 
-fn mutated_path_map(
-    rng: &mut StdRng,
-    base: &PathMap,
-    path_pool: &[&str],
-    value_pool: &[serde_json::Value],
-) -> PathMap {
-    let mut paths = base.clone();
-    for pointer in path_pool {
-        let path = SyncPath::parse(pointer).unwrap();
-        match rng.random_range(0..10) {
-            0..6 => {}
-            6..9 => {
-                paths.insert(path, random_value(rng, value_pool));
+struct SimulatedDevice {
+    text: String,
+    base: Option<SyncBase>,
+}
+
+impl SimulatedDevice {
+    fn edit(&mut self, key: &str, value: Option<Value>) {
+        let document = parse_document(&self.text).unwrap();
+        let mut edited = document.clone();
+        set_in(&mut edited, &key.split('/').collect::<Vec<_>>(), value);
+        self.text = apply_to_text(&self.text, &document, &edited).unwrap();
+    }
+
+    /// Adds or removes one entry, at a place of the list that differs between devices.
+    fn edit_exclude_list(&mut self, random: &mut Random) {
+        let document = parse_document(&self.text).unwrap();
+        let mut entries = get_in(&document, &["settings_sync", "exclude"])
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let entry = json!(format!("/unused_{}", random.below(4)));
+        match entries.iter().position(|other| *other == entry) {
+            Some(position) => {
+                entries.remove(position);
             }
-            _ => {
-                paths.remove(&path);
+            None => entries.insert(random.below(entries.len() + 1), entry),
+        }
+        self.edit("settings_sync/exclude", Some(Value::Array(entries)));
+    }
+
+    fn plan(&self, spec: &DocumentSpec, cloud: Option<&SyncedSettings>) -> SyncPlan {
+        let preview = match plan(input(spec, &self.text, self.base.as_ref(), cloud, None)).unwrap()
+        {
+            Plan::Sync(plan) => return plan,
+            Plan::Choose(preview) => preview,
+        };
+        let approved = (preview, FirstSyncChoice::Merge);
+        sync_plan(plan(input(
+            spec,
+            &self.text,
+            self.base.as_ref(),
+            cloud,
+            Some(&approved),
+        )))
+    }
+
+    /// One cycle of the engine. A device that loses the race for the write changes nothing.
+    fn sync(&mut self, spec: &DocumentSpec, cloud: &mut Option<SyncedSettings>, loses_race: bool) {
+        let fetched = cloud.clone();
+        let planned = self.plan(spec, fetched.as_ref());
+        if planned.upload && loses_race {
+            return;
+        }
+        let version = match (&fetched, planned.upload) {
+            (fetched, true) => {
+                let version = fetched.as_ref().map_or(0, |fetched| fetched.version) + 1;
+                *cloud = Some(synced(version, spec.schema_epoch, planned.merged.clone()));
+                version
             }
+            (Some(fetched), false) => fetched.version,
+            (None, false) => unreachable!("a group without settings takes the local ones"),
+        };
+        if let Some(new_text) = planned.new_local_text {
+            self.text = new_text;
+        }
+        self.base = Some(SyncBase {
+            version,
+            schema_epoch: spec.schema_epoch,
+            doc: planned.merged,
+        });
+    }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % bound as u64) as usize
+    }
+}
+
+fn test_spec() -> DocumentSpec {
+    let block = json!({ "properties": { "theme": {}, "font_size": {} } });
+    DocumentSpec {
+        schema_epoch: 1,
+        classifier: DocumentClassifier::new(json!({
+            "properties": {
+                "theme": { "type": "string" },
+                "font_size": { "type": "number" },
+                "terminal": { "properties": {
+                    "font_size": {},
+                    "shell": {},
+                    "env": { "additionalProperties": { "type": "string" } },
+                } },
+                "languages": { "additionalProperties": { "properties": { "tab_size": {} } } },
+                "servers": { "additionalProperties": {
+                    "required": ["command"],
+                    "properties": { "command": {}, "args": {}, "env": {} },
+                } },
+                "tools": { "additionalProperties": {
+                    "required": ["command"],
+                    "properties": { "command": {}, "args": {} },
+                } },
+                "settings_sync": { "properties": { "enabled": {}, "exclude": {} } },
+                "macos": block,
+                "windows": block,
+            }
+        })),
+        built_in_exclusions: Exclusions::from_patterns([
+            Vec::from(["settings_sync", "enabled"]),
+            Vec::from(["terminal", "env"]),
+            Vec::from(["servers", "*", "env"]),
+        ]),
+        migrate: |_| Ok(None),
+        is_loadable: |_| true,
+    }
+}
+
+fn rename_colour_to_theme(text: &str) -> Result<Option<String>> {
+    let mut document = parse_document(text)?;
+    let Some(colour) = document
+        .as_object_mut()
+        .and_then(|object| object.remove("colour"))
+    else {
+        return Ok(None);
+    };
+    document["theme"] = colour;
+    Ok(Some(serde_json::to_string(&document)?))
+}
+
+fn input<'a>(
+    spec: &'a DocumentSpec,
+    local_text: &'a str,
+    base: Option<&'a SyncBase>,
+    remote: Option<&'a SyncedSettings>,
+    approved: Option<&'a (Arc<FirstSyncPreview>, FirstSyncChoice)>,
+) -> PlanInput<'a> {
+    PlanInput {
+        spec,
+        group_id: "group",
+        local_text,
+        base,
+        remote,
+        approved,
+    }
+}
+
+fn plan_error(planned: Result<Plan, PlanError>) -> String {
+    match planned {
+        Ok(_) => panic!("expected a refusal"),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn not_a_pointer(entry: &str) -> String {
+    format!(
+        "settings_sync.exclude holds {}, which is not a JSON pointer such as \"/proxy\", \
+         or covers the exclude list itself",
+        json!(entry)
+    )
+}
+
+fn sync_plan(planned: Result<Plan, PlanError>) -> SyncPlan {
+    match planned {
+        Ok(Plan::Sync(plan)) => plan,
+        Ok(Plan::Choose(_)) => panic!("expected a sync, got a choice"),
+        Err(error) => panic!("expected a sync, got {error}"),
+    }
+}
+
+fn synced(version: u64, schema_epoch: u64, doc: Value) -> SyncedSettings {
+    SyncedSettings {
+        version,
+        schema_epoch,
+        doc,
+        provenance: BTreeMap::new(),
+    }
+}
+
+fn conflict(pointer: &str, local: Option<Value>, remote: Option<Value>) -> Conflict {
+    Conflict {
+        path: SyncPath::parse(pointer).unwrap(),
+        local,
+        remote,
+    }
+}
+
+fn collect_secret_paths(
+    root: &Value,
+    schema: &Value,
+    path: Vec<String>,
+    found: &mut Vec<Vec<String>>,
+) {
+    const SECRET_KEYS: [&str; 4] = ["env", "custom_headers", "api_key", "headers"];
+    if path.len() > 6 {
+        return;
+    }
+    let mut schema = schema;
+    while let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let Some(definition) = root.pointer(reference.trim_start_matches('#')) else {
+            return;
+        };
+        schema = definition;
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        for branch in schema
+            .get(keyword)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            collect_secret_paths(root, branch, path.clone(), found);
         }
     }
-    paths
+    let properties = schema.get("properties").and_then(Value::as_object);
+    for (key, child) in properties.into_iter().flatten() {
+        let child_path = path
+            .iter()
+            .cloned()
+            .chain([key.clone()])
+            .collect::<Vec<_>>();
+        if SECRET_KEYS.contains(&key.as_str()) {
+            found.push(child_path);
+        } else {
+            collect_secret_paths(root, child, child_path, found);
+        }
+    }
+    if let Some(additional) = schema
+        .get("additionalProperties")
+        .filter(|value| value.is_object())
+    {
+        let child_path = path.iter().cloned().chain([String::from("any")]).collect();
+        collect_secret_paths(root, additional, child_path, found);
+    }
 }
 
-fn random_value(rng: &mut StdRng, value_pool: &[serde_json::Value]) -> serde_json::Value {
-    value_pool[rng.random_range(0..value_pool.len())].clone()
-}
+include!("/private/tmp/claude-501/-Users-someonetoignore-work-zed-zed--delta-worktrees-3jw3p49yh6am-zed/b02a74e4-1ce1-43a1-ba5b-547db3ba8af5/scratchpad/review-r10-core/review_tests_1.rs");

@@ -1,62 +1,42 @@
 mod classifier;
+mod document;
 mod engine;
 mod merge;
 mod server;
-mod strategy;
 mod sync_path;
 
 #[cfg(test)]
 mod settings_sync_tests;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Result;
 use client::Client;
 use cloud_api_client::websocket_protocol::MessageToClient;
 use fs::Fs;
 use futures::StreamExt as _;
-use gpui::{App, AppContext as _, Entity, Global};
+use gpui::{App, AppContext as _, Entity, Global, Task};
 use settings::SettingsStore;
+use sha2::{Digest as _, Sha256};
 
-pub use classifier::{ContainerView, DocumentClassifier};
+pub use cloud_api_client::{
+    ListSyncedSettingsHistoryResponse, SyncedSettingsGroupTarget, SyncedSettingsHost,
+};
+pub use document::{FirstSyncChoice, FirstSyncPreview, keep_exclusions_through_migration};
 pub use engine::{
-    ConflictBatch, FirstSyncChoice, FirstSyncPreview, HISTORY_LIMIT, PauseReason, PendingDecision,
-    SettingsSyncEngine, SettingsSyncEvent, SettingsSyncStatus, SyncActivity, SyncBase, SyncState,
-    SyncedDocument, SyncedSettingsHistory, SyncedSettingsHosts,
+    EraseScope, PendingDecision, SettingsSyncEngine, SettingsSyncEvent, StopReason, SyncConflict,
+    SyncStatus,
 };
-pub use merge::{
-    Conflict, ExclusionPattern, ExclusionSet, PathMap, SyncOp, ThreeWayMerge, apply_ops_to_text,
-    apply_target_to_text, diff_paths, flatten_doc, merge_three_way, unflatten, value_at_path,
-};
-pub use server::{
-    CloudSettingsSyncServer, FetchResult, PushResult, SettingsSyncServer, SyncNotImplementedError,
-};
+pub use merge::{Change, Conflict};
 #[cfg(any(test, feature = "test-support"))]
-pub use server::{FAKE_ACCOUNT_ID, FakeSettingsSyncBackend, FakeSettingsSyncServer};
-pub use strategy::{SettingsJsonStrategy, SyncStrategy};
-pub use sync_path::SyncPath;
+pub use server::{FakeSettingsSyncBackend, FakeSettingsSyncServer};
 
-const NON_MIGRATION_SCHEMA_EPOCH_BUMPS: u64 = 7;
 const MAX_HOST_LABEL_CHARS: usize = 128;
 
-pub fn settings_schema_epoch() -> u64 {
-    migrator::settings_migrations_count() as u64 + NON_MIGRATION_SCHEMA_EPOCH_BUMPS
-}
-
-struct GlobalSettingsSyncEngine(Entity<SettingsSyncEngine>);
-
-impl Global for GlobalSettingsSyncEngine {}
-
 pub fn init(client: &Arc<Client>, fs: Arc<dyn Fs>, cx: &mut App) {
-    let server = Arc::new(CloudSettingsSyncServer::new(client.clone()));
-    let engine = cx.new(|cx| {
-        SettingsSyncEngine::new(
-            server,
-            fs,
-            SyncedDocument::user_settings(),
-            paths::settings_sync_dir().join("state.json"),
-            cx,
-        )
-    });
+    let server = Arc::new(server::CloudSettingsSyncServer::new(client.clone()));
+    let engine = cx.new(|cx| SettingsSyncEngine::new(server, fs, state_dir(), cx));
 
     client.add_message_to_client_handler({
         let engine = engine.downgrade();
@@ -65,11 +45,10 @@ pub fn init(client: &Arc<Client>, fs: Arc<dyn Fs>, cx: &mut App) {
                 group_id,
                 kind,
                 version,
-                document_id,
             } => {
                 engine
-                    .update(cx, |engine, cx| {
-                        engine.handle_remote_changed(group_id, kind, *version, document_id, cx)
+                    .update(cx, |engine, _| {
+                        engine.handle_remote_changed(group_id, kind, *version)
                     })
                     .ok();
             }
@@ -84,62 +63,112 @@ pub fn init(client: &Arc<Client>, fs: Arc<dyn Fs>, cx: &mut App) {
         }
     });
 
-    let mut cloud_connection_id = client.cloud_connection_id();
-    cx.spawn({
+    let mut changes = futures::stream::select(
+        client.cloud_connection_id().map(|_| None),
+        client
+            .status()
+            .map(|status| Some((status.is_connected(), status.is_signed_out()))),
+    );
+    let refresh_on_reconnect = cx.spawn({
         let engine = engine.downgrade();
         async move |cx| {
-            while let Some(connection_id) = cloud_connection_id.next().await {
-                if connection_id > 0
-                    && engine
-                        .update(cx, |engine, cx| engine.schedule_sync(cx))
-                        .is_err()
-                {
+            let mut last_status = None;
+            while let Some(change) = changes.next().await {
+                // The steps of a reconnect, which can repeat for hours, are no reason to sync:
+                // only a new connection, a sign-in and a sign-out are.
+                if change.is_some() && change == last_status {
+                    continue;
+                }
+                last_status = change.or(last_status);
+                if engine.update(cx, |engine, _| engine.refresh()).is_err() {
                     break;
                 }
             }
         }
-    })
-    .detach();
+    });
 
-    let mut was_enabled = sync_enabled(cx);
-    cx.observe_global::<SettingsStore>({
-        let engine = engine.downgrade();
-        move |cx| {
-            let enabled = sync_enabled(cx);
-            if enabled != was_enabled {
-                was_enabled = enabled;
-                engine
-                    .update(cx, |engine, cx| {
-                        if enabled {
-                            engine.unpause(cx);
-                        } else {
-                            engine.clear_pending_decision(cx);
-                        }
-                    })
-                    .ok();
-            }
-        }
-    })
-    .detach();
+    cx.set_global(GlobalSettingsSyncEngine {
+        engine,
+        _refresh_on_reconnect: refresh_on_reconnect,
+    });
+}
 
-    cx.set_global(GlobalSettingsSyncEngine(engine));
+#[cfg(any(test, feature = "test-support"))]
+pub fn init_test(
+    server: Arc<FakeSettingsSyncServer>,
+    fs: Arc<dyn Fs>,
+    state_dir: PathBuf,
+    cx: &mut App,
+) -> Entity<SettingsSyncEngine> {
+    let engine = cx.new(|cx| SettingsSyncEngine::new(server, fs, state_dir, cx));
+    cx.set_global(GlobalSettingsSyncEngine {
+        engine: engine.clone(),
+        _refresh_on_reconnect: Task::ready(()),
+    });
+    engine
 }
 
 pub fn engine(cx: &App) -> Option<Entity<SettingsSyncEngine>> {
     cx.try_global::<GlobalSettingsSyncEngine>()
-        .map(|global| global.0.clone())
+        .map(|global| global.engine.clone())
+}
+
+pub(crate) fn set_sync_enabled(enabled: bool, fs: Arc<dyn Fs>, cx: &App) -> Task<Result<()>> {
+    cx.spawn(async move |cx| {
+        let switch = [merge::SETTINGS_SYNC_KEY, merge::ENABLED_KEY];
+        let edit = move |text: &str| {
+            let new_text = merge::with_value_at(text, &switch, serde_json::Value::Bool(enabled))?;
+            Ok(Some(new_text))
+        };
+        engine::edit_settings_file(&fs, edit, cx).await?;
+        Ok(())
+    })
+}
+
+/// The JSON pointers, `*` standing for any one key, of the settings that never sync.
+/// They apply at the root of the settings and inside every platform, release channel and
+/// profile block.
+pub fn built_in_exclusions() -> Vec<String> {
+    document::BUILT_IN_SETTINGS_EXCLUSIONS
+        .iter()
+        .map(|pattern| sync_path::SyncPath::from_segments(pattern.iter().copied()).to_string())
+        .collect()
+}
+
+pub fn exclude_list(cx: &App) -> Vec<String> {
+    cx.try_global::<SettingsStore>()
+        .and_then(|store| store.raw_user_settings())
+        .and_then(|settings| settings.settings_sync.as_ref()?.exclude.clone())
+        .unwrap_or_default()
 }
 
 pub fn default_host_label() -> String {
     sysinfo::System::host_name()
-        .map(|name| name.trim().chars().take(MAX_HOST_LABEL_CHARS).collect::<String>())
+        .map(|name| {
+            name.trim()
+                .chars()
+                .take(MAX_HOST_LABEL_CHARS)
+                .collect::<String>()
+        })
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "This device".to_string())
+        .unwrap_or_else(|| String::from("Unnamed device"))
 }
 
-pub(crate) fn sync_enabled(cx: &App) -> bool {
-    cx.global::<SettingsStore>()
-        .raw_user_settings()
-        .and_then(|settings| settings.content.settings_sync.as_ref()?.enabled)
-        .unwrap_or(false)
+struct GlobalSettingsSyncEngine {
+    engine: Entity<SettingsSyncEngine>,
+    _refresh_on_reconnect: Task<()>,
+}
+
+impl Global for GlobalSettingsSyncEngine {}
+
+/// The sync state belongs to one settings file: release channels that share the file share
+/// the state, and another config directory gets its own.
+fn state_dir() -> PathBuf {
+    let settings_path = paths::settings_file().as_os_str().as_encoded_bytes();
+    let digest = Sha256::digest(settings_path);
+    let name = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    paths::data_dir().join("settings_sync").join(name)
 }
