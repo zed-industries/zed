@@ -4379,6 +4379,18 @@ mod tests {
         git_command(path, ["init", "-b", "main"]);
     }
 
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::disallowed_methods)]
+    fn git_lfs_available() -> bool {
+        std::process::Command::new("git")
+            .args(["lfs", "version"])
+            .env("GIT_CONFIG_GLOBAL", "")
+            .env("GIT_CONFIG_SYSTEM", "")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
     fn clone_remote_repository_with_main_and_feature(temp_dir: &Path) -> (PathBuf, PathBuf) {
         let remote_directory = temp_dir.join("remote.git");
         let seed_directory = temp_dir.join("seed");
@@ -5840,6 +5852,88 @@ mod tests {
 
         let message = git_command_output(repo_dir.path(), ["log", "-1", "--pretty=%B"]);
         assert_eq!(message, "Commit without verification");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    async fn test_untrusted_commit_with_lfs_file_creates_no_hook_directory(
+        cx: &mut TestAppContext,
+    ) {
+        if !git_lfs_available() {
+            eprintln!("skipping test: `git lfs` is not installed");
+            return;
+        }
+
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        git_command(repo_dir.path(), ["lfs", "install", "--local"]);
+
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        fs::write(
+            repo_dir.path().join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+
+        let hooks_dir = repo_dir.path().join(".git").join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        fs::write(hooks_dir.join("pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+
+        fs::write(repo_dir.path().join("file.bin"), "binary contents").unwrap();
+        repo.stage_paths(
+            vec![repo_path(".gitattributes"), repo_path("file.bin")],
+            Arc::new(HashMap::default()),
+        )
+        .await
+        .unwrap();
+
+        let staged = git_command_output(repo_dir.path(), ["cat-file", "-p", ":file.bin"]);
+        assert!(
+            staged.starts_with("version https://git-lfs.github.com/spec/v1"),
+            "file.bin should be stored as a Git LFS pointer"
+        );
+
+        repo.commit(
+            "Commit in untrusted repo with LFS file".into(),
+            None,
+            CommitOptions::default(),
+            AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {}),
+            Arc::new(test_commit_envs()),
+        )
+        .await
+        .expect("untrusted commit with an LFS file should succeed");
+
+        assert!(
+            !repo_dir.path().join("dev").exists(),
+            "Git LFS should not create a hook directory in the worktree"
+        );
+
+        repo.set_trusted(true);
+
+        fs::write(repo_dir.path().join("file.bin"), "changed binary contents").unwrap();
+        repo.stage_paths(vec![repo_path("file.bin")], Arc::new(HashMap::default()))
+            .await
+            .unwrap();
+
+        repo.commit(
+            "Commit blocked by hook".into(),
+            None,
+            CommitOptions::default(),
+            AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {}),
+            Arc::new(test_commit_envs()),
+        )
+        .await
+        .expect_err("failing pre-commit hook should abort the commit in a trusted repo");
     }
 
     #[gpui::test]
