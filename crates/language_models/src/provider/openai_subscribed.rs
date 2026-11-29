@@ -234,6 +234,7 @@ impl Render for ConfigurationView {
             let model_catalog_error = state.model_catalog_error();
 
             let state_entity = self.state.clone();
+            let retry_provider_state = self.state.clone();
 
             return v_flex()
                 .gap_2()
@@ -256,7 +257,17 @@ impl Render for ConfigurationView {
                                     .color(Color::Error)
                                     .size(IconSize::Small),
                             )
-                            .child(Label::new(error).color(Color::Muted)),
+                            .child(Label::new(error).color(Color::Muted))
+                            .child(
+                                Button::new("retry-model-catalog", "Retry")
+                                    .style(ButtonStyle::Subtle)
+                                    .size(ButtonSize::Compact)
+                                    .on_click(move |_, _window, cx| {
+                                        retry_provider_state.update(cx, |state, cx| {
+                                            state.retry_model_catalog(cx).detach_and_log_err(cx);
+                                        });
+                                    }),
+                            ),
                     )
                 })
                 .into_any_element();

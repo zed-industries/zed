@@ -372,6 +372,22 @@ impl State {
         })
     }
 
+    /// Starts a fresh catalog refresh with the existing sign-in.
+    ///
+    /// Used by the Retry button in the provider settings when the automatic
+    /// retries are exhausted: it starts a new refresh with a full retry
+    /// budget instead of waiting for the next sign-in. A refresh that is
+    /// still running is superseded by the new one.
+    pub fn retry_model_catalog(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), Arc<anyhow::Error>>> {
+        if !self.is_authenticated() {
+            return Task::ready(Ok(()));
+        }
+        self.refresh_model_catalog(cx)
+    }
+
     fn reset_model_catalog(&mut self) {
         self.model_catalog_generation = self.model_catalog_generation.wrapping_add(1);
         self.available_models = ChatGptModel::all();
@@ -1464,7 +1480,7 @@ mod tests {
     use parking_lot::Mutex;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[gpui::test]
     async fn test_concurrent_refresh_deduplicates(cx: &mut TestAppContext) {
@@ -2103,6 +2119,177 @@ mod tests {
                     .model_catalog_error()
                     .is_some_and(|error| error.contains("backend unavailable"))
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_model_catalog_stays_stuck_after_retries_exhausted(cx: &mut TestAppContext) {
+        let dns_down = Arc::new(AtomicBool::new(true));
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let dns_down = dns_down.clone();
+            let request_count = request_count.clone();
+            move |_| {
+                let dns_down = dns_down.clone();
+                let request_count = request_count.clone();
+                async move {
+                    request_count.fetch_add(1, Ordering::SeqCst);
+                    if dns_down.load(Ordering::SeqCst) {
+                        return Err(anyhow!(
+                            "failed to lookup address information: temporary failure in name resolution"
+                        ));
+                    }
+                    Ok(http_client::Response::builder().status(200).body(
+                        http_client::AsyncBody::from(
+                            serde_json::json!({
+                                "models": [{
+                                    "slug": "gpt-recovered-model",
+                                    "display_name": "Recovered Model",
+                                    "default_reasoning_level": "medium",
+                                    "supported_reasoning_levels": [],
+                                    "visibility": "list",
+                                    "priority": 0,
+                                    "additional_speed_tiers": [],
+                                    "service_tiers": [],
+                                    "context_window": 128_000,
+                                    "max_context_window": null,
+                                    "input_modalities": ["text"]
+                                }]
+                            })
+                            .to_string(),
+                        ),
+                    )?)
+                }
+            }
+        });
+        let state = make_state(http_client, Some(make_fresh_credentials()), cx);
+
+        let refresh_task = state.update(cx, |state, cx| state.refresh_model_catalog(cx));
+        cx.run_until_parked();
+        for _ in 0..MODEL_CATALOG_RETRY_MAX_ATTEMPTS {
+            cx.executor().advance_clock(Duration::from_secs(60));
+            cx.run_until_parked();
+        }
+        refresh_task.await.expect_err("model discovery should fail");
+
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            1 + MODEL_CATALOG_RETRY_MAX_ATTEMPTS as usize,
+            "a transient failure should be retried up to the cap"
+        );
+
+        // DNS recovers, but nothing fetches the catalog again: the picker
+        // stays on the built-in models until the next sign-in.
+        dns_down.store(false, Ordering::SeqCst);
+        cx.executor().advance_clock(Duration::from_secs(120));
+        cx.run_until_parked();
+
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            1 + MODEL_CATALOG_RETRY_MAX_ATTEMPTS as usize,
+            "no further catalog request should happen once the retries are exhausted"
+        );
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert!(state.model_catalog_error().is_some());
+            assert_eq!(
+                state.available_models().first().map(ChatGptModel::id),
+                Some("gpt-5.6-sol")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_model_catalog_retry_refreshes_after_retries_exhausted(cx: &mut TestAppContext) {
+        let dns_down = Arc::new(AtomicBool::new(true));
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let token_request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let dns_down = dns_down.clone();
+            let request_count = request_count.clone();
+            let token_request_count = token_request_count.clone();
+            move |request| {
+                let dns_down = dns_down.clone();
+                let request_count = request_count.clone();
+                let token_request_count = token_request_count.clone();
+                async move {
+                    if request.uri().to_string().starts_with(OPENAI_TOKEN_URL) {
+                        token_request_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    request_count.fetch_add(1, Ordering::SeqCst);
+                    if dns_down.load(Ordering::SeqCst) {
+                        return Err(anyhow!(
+                            "failed to lookup address information: temporary failure in name resolution"
+                        ));
+                    }
+                    Ok(http_client::Response::builder().status(200).body(
+                        http_client::AsyncBody::from(
+                            serde_json::json!({
+                                "models": [{
+                                    "slug": "gpt-recovered-model",
+                                    "display_name": "Recovered Model",
+                                    "default_reasoning_level": "medium",
+                                    "supported_reasoning_levels": [],
+                                    "visibility": "list",
+                                    "priority": 0,
+                                    "additional_speed_tiers": [],
+                                    "service_tiers": [],
+                                    "context_window": 128_000,
+                                    "max_context_window": null,
+                                    "input_modalities": ["text"]
+                                }]
+                            })
+                            .to_string(),
+                        ),
+                    )?)
+                }
+            }
+        });
+        let state = make_state(http_client, Some(make_fresh_credentials()), cx);
+
+        let refresh_task = state.update(cx, |state, cx| state.refresh_model_catalog(cx));
+        cx.run_until_parked();
+        for _ in 0..MODEL_CATALOG_RETRY_MAX_ATTEMPTS {
+            cx.executor().advance_clock(Duration::from_secs(60));
+            cx.run_until_parked();
+        }
+        refresh_task.await.expect_err("model discovery should fail");
+        dns_down.store(false, Ordering::SeqCst);
+        cx.executor().advance_clock(Duration::from_secs(120));
+        cx.run_until_parked();
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            1 + MODEL_CATALOG_RETRY_MAX_ATTEMPTS as usize,
+            "no further catalog request should happen once the retries are exhausted"
+        );
+
+        // A manual retry starts a fresh refresh with the existing sign-in.
+        state
+            .update(cx, |state, cx| state.retry_model_catalog(cx))
+            .await
+            .expect("manual catalog retry should succeed once the endpoint is reachable again");
+
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            2 + MODEL_CATALOG_RETRY_MAX_ATTEMPTS as usize,
+            "the manual retry should fetch the catalog once more"
+        );
+        assert_eq!(
+            token_request_count.load(Ordering::SeqCst),
+            0,
+            "the manual retry should reuse the existing sign-in, not refresh the token"
+        );
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert_eq!(
+                state
+                    .available_models()
+                    .iter()
+                    .map(ChatGptModel::id)
+                    .collect::<Vec<_>>(),
+                ["gpt-recovered-model"]
+            );
+            assert!(state.model_catalog_error().is_none());
         });
     }
 
