@@ -1,0 +1,39 @@
+{
+    "version": "1.32.0-yolo",
+    "description": "Zed is a high-performance, multiplayer code editor (YOLO mode build).",
+    "homepage": "https://github.com/MANICX100/zed/tree/yolo-mode",
+    "license": "GPL-3.0-or-later, Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/MANICX100/zed/releases/download/v1.32.0-yolo/zed-windows-x86_64.zip",
+            "hash": "11f810ecdf612fa1caeb6e4b29b102c2669ac31c4e4d433557ffac4714daa4f7"
+        }
+    },
+    "bin": [
+        [
+            "bin\\zed.exe",
+            "zed"
+        ],
+        [
+            "bin\\zed.exe",
+            "zed-yolo"
+        ]
+    ],
+    "shortcuts": [
+        [
+            "Zed.exe",
+            "Zed (YOLO Mode)"
+        ]
+    ],
+    "checkver": {
+        "url": "https://github.com/MANICX100/zed/releases",
+        "regex": "/releases/tag/v([\\d.]+(?:-[\\w.-]+)?)"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/MANICX100/zed/releases/download/v$version/zed-windows-x86_64.zip"
+            }
+        }
+    }
+}
