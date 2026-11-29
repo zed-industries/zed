@@ -13,6 +13,10 @@ pub struct SettingsSyncFeatureFlag;
 impl FeatureFlag for SettingsSyncFeatureFlag {
     const NAME: &'static str = "settings-sync";
     type Value = PresenceFlag;
+
+    fn enabled_for_staff() -> bool {
+        false
+    }
 }
 register_feature_flag!(SettingsSyncFeatureFlag);
 

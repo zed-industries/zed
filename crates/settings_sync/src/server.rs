@@ -1,83 +1,81 @@
 use std::sync::Arc;
 
-use anyhow::Result;
 use async_trait::async_trait;
 use client::Client;
 use cloud_api_client::{
-    ClientApiError, GetSyncedSettingsResponse, JoinSyncedSettingsGroupBody,
-    ListSyncedSettingsHistoryResponse, SyncedSettings, SyncedSettingsErasureScope,
-    SyncedSettingsHost, UpdateSyncedSettingsBody, UpdateSyncedSettingsHostBody,
-    UpdateSyncedSettingsResult,
+    ClientApiError, GetSyncedSettingsResponse, GetSyncedSettingsRevisionResponse,
+    JoinSyncedSettingsGroupBody, ListSyncedSettingsHistoryResponse, SYNCED_SETTINGS_KIND_SETTINGS,
+    SyncedSettingsGroupTarget, SyncedSettingsHost, UpdateSyncedSettingsBody,
+    UpdateSyncedSettingsHostBody,
 };
 use http_client::StatusCode;
 use serde::Deserialize;
 
-#[derive(Debug)]
-pub struct SyncNotImplementedError;
+#[cfg(any(test, feature = "test-support"))]
+pub use fake::{FakeSettingsSyncBackend, FakeSettingsSyncServer};
 
-impl std::fmt::Display for SyncNotImplementedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Zed Cloud does not serve settings sync for this account")
-    }
+/// Who a request is made for. A request never goes out for another account than the one
+/// its cycle started with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub account_id: u32,
+    pub system_id: String,
 }
 
-impl std::error::Error for SyncNotImplementedError {}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct FetchResult {
-    pub group_id: Option<String>,
-    pub document: Option<SyncedSettings>,
-}
-
-#[derive(Debug)]
-pub enum PushResult {
-    Written {
-        version: u64,
-        group_id: String,
-        document_id: String,
-    },
-    Conflict {
-        group_id: Option<String>,
-        current: Option<SyncedSettings>,
-    },
-    NotRegistered,
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    #[error("another device changed the synced settings first")]
+    Conflict,
+    #[error("this device is not in that sync group anymore")]
+    GroupChanged,
+    #[error("another change of your synced settings was under way")]
+    Busy,
+    #[error("the settings are too large to sync")]
+    TooLarge,
+    #[error("settings sync is not available for this account")]
+    Unavailable,
+    /// The cloud refused the request, and will refuse it again.
+    #[error("{0}")]
+    Rejected(String),
+    /// The request may succeed later.
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
 }
 
 #[async_trait]
 pub trait SettingsSyncServer: Send + Sync {
-    fn account_id(&self) -> Option<u64>;
-    fn system_id(&self) -> Option<String>;
-    async fn fetch(&self, account_id: u64, kind: &str) -> Result<FetchResult>;
-    async fn push(&self, account_id: u64, body: UpdateSyncedSettingsBody) -> Result<PushResult>;
-    async fn list_hosts(&self, account_id: u64) -> Result<Vec<SyncedSettingsHost>>;
+    fn identity(&self) -> Option<Identity>;
+    async fn fetch(&self, identity: &Identity) -> Result<GetSyncedSettingsResponse, ServerError>;
+    async fn push(
+        &self,
+        identity: &Identity,
+        body: UpdateSyncedSettingsBody,
+    ) -> Result<u64, ServerError>;
+    async fn erase(&self, identity: &Identity, group_id: Option<&str>) -> Result<(), ServerError>;
+    async fn list_hosts(&self, identity: &Identity)
+    -> Result<Vec<SyncedSettingsHost>, ServerError>;
     async fn join_group(
         &self,
-        account_id: u64,
-        body: JoinSyncedSettingsGroupBody,
-    ) -> Result<SyncedSettingsHost>;
-    async fn update_host(
+        identity: &Identity,
+        from_group_id: Option<String>,
+        label: String,
+        group: SyncedSettingsGroupTarget,
+    ) -> Result<SyncedSettingsHost, ServerError>;
+    async fn rename_host(&self, identity: &Identity, label: String) -> Result<(), ServerError>;
+    async fn remove_host(
         &self,
-        account_id: u64,
+        identity: &Identity,
         host_system_id: &str,
-        body: UpdateSyncedSettingsHostBody,
-    ) -> Result<SyncedSettingsHost>;
-    async fn delete_host(&self, account_id: u64, host_system_id: &str) -> Result<()>;
+    ) -> Result<(), ServerError>;
     async fn list_history(
         &self,
-        account_id: u64,
-        kind: &str,
-        limit: u32,
-    ) -> Result<ListSyncedSettingsHistoryResponse>;
-    async fn erase(
+        identity: &Identity,
+    ) -> Result<ListSyncedSettingsHistoryResponse, ServerError>;
+    async fn get_revision(
         &self,
-        account_id: u64,
-        scope: SyncedSettingsErasureScope,
-        expected_group_id: Option<String>,
-    ) -> Result<()>;
-
-    fn is_ready(&self) -> bool {
-        self.account_id().is_some() && self.system_id().is_some()
-    }
+        identity: &Identity,
+        version: u64,
+    ) -> Result<GetSyncedSettingsRevisionResponse, ServerError>;
 }
 
 pub struct CloudSettingsSyncServer {
@@ -92,191 +90,192 @@ impl CloudSettingsSyncServer {
 
 #[async_trait]
 impl SettingsSyncServer for CloudSettingsSyncServer {
-    fn account_id(&self) -> Option<u64> {
-        self.client.cloud_client().user_id().map(u64::from)
-    }
-
-    fn system_id(&self) -> Option<String> {
-        self.client
-            .telemetry()
-            .system_id()
-            .map(|system_id| system_id.to_string())
-    }
-
-    async fn fetch(&self, account_id: u64, kind: &str) -> Result<FetchResult> {
-        let response = self
-            .client
-            .cloud_client()
-            .get_synced_settings(cloud_user_id(account_id)?, self.system_id(), kind)
-            .await
-            .map_err(map_server_error)?;
-        Ok(FetchResult {
-            group_id: response.group_id,
-            document: response.synced_settings,
+    fn identity(&self) -> Option<Identity> {
+        Some(Identity {
+            account_id: self.client.cloud_client().user_id()?,
+            system_id: self.client.telemetry().system_id()?.to_string(),
         })
     }
 
-    async fn push(&self, account_id: u64, body: UpdateSyncedSettingsBody) -> Result<PushResult> {
-        let result = self
+    async fn fetch(&self, identity: &Identity) -> Result<GetSyncedSettingsResponse, ServerError> {
+        Ok(self
             .client
             .cloud_client()
-            .update_synced_settings(cloud_user_id(account_id)?, self.system_id(), body)
-            .await;
-        Ok(match result {
-            Ok(UpdateSyncedSettingsResult::Written(response)) => PushResult::Written {
-                version: response.version,
-                group_id: response.group_id,
-                document_id: response.document_id,
-            },
-            Ok(UpdateSyncedSettingsResult::Conflict(GetSyncedSettingsResponse {
-                group_id,
-                synced_settings,
-            })) => PushResult::Conflict {
-                group_id,
-                current: synced_settings,
-            },
-            Err(ClientApiError::ServerError { status, .. })
-                if status == StatusCode::PRECONDITION_FAILED =>
-            {
-                PushResult::NotRegistered
-            }
-            Err(error) => return Err(map_server_error(error)),
-        })
+            .get_synced_settings(
+                identity.account_id,
+                &identity.system_id,
+                SYNCED_SETTINGS_KIND_SETTINGS,
+            )
+            .await?)
     }
 
-    async fn list_hosts(&self, account_id: u64) -> Result<Vec<SyncedSettingsHost>> {
-        let response = self
+    async fn push(
+        &self,
+        identity: &Identity,
+        body: UpdateSyncedSettingsBody,
+    ) -> Result<u64, ServerError> {
+        Ok(self
             .client
             .cloud_client()
-            .list_synced_settings_hosts(cloud_user_id(account_id)?, self.system_id())
-            .await
-            .map_err(map_server_error)?;
-        Ok(response.hosts)
+            .update_synced_settings(identity.account_id, &identity.system_id, body)
+            .await?
+            .version)
+    }
+
+    async fn erase(&self, identity: &Identity, group_id: Option<&str>) -> Result<(), ServerError> {
+        Ok(self
+            .client
+            .cloud_client()
+            .erase_synced_settings(identity.account_id, &identity.system_id, group_id)
+            .await?)
+    }
+
+    async fn list_hosts(
+        &self,
+        identity: &Identity,
+    ) -> Result<Vec<SyncedSettingsHost>, ServerError> {
+        Ok(self
+            .client
+            .cloud_client()
+            .list_synced_settings_hosts(identity.account_id, &identity.system_id)
+            .await?
+            .hosts)
     }
 
     async fn join_group(
         &self,
-        account_id: u64,
-        body: JoinSyncedSettingsGroupBody,
-    ) -> Result<SyncedSettingsHost> {
+        identity: &Identity,
+        from_group_id: Option<String>,
+        label: String,
+        group: SyncedSettingsGroupTarget,
+    ) -> Result<SyncedSettingsHost, ServerError> {
         Ok(self
             .client
             .cloud_client()
-            .join_synced_settings_group(cloud_user_id(account_id)?, self.system_id(), body)
-            .await
-            .map_err(map_server_error)?)
+            .join_synced_settings_group(
+                identity.account_id,
+                &identity.system_id,
+                JoinSyncedSettingsGroupBody {
+                    from_group_id,
+                    label,
+                    group,
+                },
+            )
+            .await?
+            .host)
     }
 
-    async fn update_host(
-        &self,
-        account_id: u64,
-        host_system_id: &str,
-        body: UpdateSyncedSettingsHostBody,
-    ) -> Result<SyncedSettingsHost> {
-        Ok(self
-            .client
+    async fn rename_host(&self, identity: &Identity, label: String) -> Result<(), ServerError> {
+        self.client
             .cloud_client()
             .update_synced_settings_host(
-                cloud_user_id(account_id)?,
-                self.system_id(),
-                host_system_id,
-                body,
+                identity.account_id,
+                &identity.system_id,
+                &identity.system_id,
+                UpdateSyncedSettingsHostBody { label },
             )
-            .await
-            .map_err(map_server_error)?)
+            .await?;
+        Ok(())
     }
 
-    async fn delete_host(&self, account_id: u64, host_system_id: &str) -> Result<()> {
+    async fn remove_host(
+        &self,
+        identity: &Identity,
+        host_system_id: &str,
+    ) -> Result<(), ServerError> {
         Ok(self
             .client
             .cloud_client()
-            .delete_synced_settings_host(
-                cloud_user_id(account_id)?,
-                self.system_id(),
-                host_system_id,
-            )
-            .await
-            .map_err(map_server_error)?)
+            .delete_synced_settings_host(identity.account_id, &identity.system_id, host_system_id)
+            .await?)
     }
 
     async fn list_history(
         &self,
-        account_id: u64,
-        kind: &str,
-        limit: u32,
-    ) -> Result<ListSyncedSettingsHistoryResponse> {
+        identity: &Identity,
+    ) -> Result<ListSyncedSettingsHistoryResponse, ServerError> {
         Ok(self
             .client
             .cloud_client()
-            .list_synced_settings_history(cloud_user_id(account_id)?, self.system_id(), kind, limit)
-            .await
-            .map_err(map_server_error)?)
+            .list_synced_settings_history(
+                identity.account_id,
+                &identity.system_id,
+                SYNCED_SETTINGS_KIND_SETTINGS,
+            )
+            .await?)
     }
 
-    async fn erase(
+    async fn get_revision(
         &self,
-        account_id: u64,
-        scope: SyncedSettingsErasureScope,
-        expected_group_id: Option<String>,
-    ) -> Result<()> {
-        match self
+        identity: &Identity,
+        version: u64,
+    ) -> Result<GetSyncedSettingsRevisionResponse, ServerError> {
+        Ok(self
             .client
             .cloud_client()
-            .erase_synced_settings(
-                cloud_user_id(account_id)?,
-                self.system_id(),
-                scope,
-                expected_group_id,
+            .get_synced_settings_revision(
+                identity.account_id,
+                &identity.system_id,
+                SYNCED_SETTINGS_KIND_SETTINGS,
+                version,
             )
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(ClientApiError::ServerError { status, .. }) if status == StatusCode::CONFLICT => {
-                Err(anyhow::anyhow!(
-                    "this device moved to another sync group, review the sync status and try again"
-                ))
+            .await?)
+    }
+}
+
+impl From<ClientApiError> for ServerError {
+    fn from(error: ClientApiError) -> Self {
+        let ClientApiError::ServerError { status, body, .. } = &error else {
+            return Self::Other(error.into());
+        };
+        let response = serde_json::from_str::<ErrorResponse>(body).ok();
+        match (*status, response) {
+            (StatusCode::PAYLOAD_TOO_LARGE, _) => Self::TooLarge,
+            (StatusCode::CONFLICT, Some(response))
+                if response.code == "settings_sync_group_changed" =>
+            {
+                Self::GroupChanged
             }
-            Err(error) => Err(map_server_error(error)),
+            (StatusCode::CONFLICT, Some(response)) if response.code == "settings_sync_busy" => {
+                Self::Busy
+            }
+            (StatusCode::CONFLICT, _) => Self::Conflict,
+            // The cloud answers with a bare 404 while the feature is off for the account.
+            (StatusCode::NOT_FOUND, None) => Self::Unavailable,
+            (status, Some(response))
+                if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS =>
+            {
+                Self::Rejected(response.message)
+            }
+            _ => Self::Other(error.into()),
         }
     }
 }
 
-fn cloud_user_id(account_id: u64) -> Result<u32> {
-    Ok(u32::try_from(account_id)?)
-}
-
 #[derive(Deserialize)]
-struct ServerErrorResponse {
+struct ErrorResponse {
+    code: String,
     message: String,
 }
-
-pub(crate) fn map_server_error(error: ClientApiError) -> anyhow::Error {
-    let ClientApiError::ServerError { status, body, .. } = &error else {
-        return anyhow::Error::from(error);
-    };
-    match serde_json::from_str::<ServerErrorResponse>(body) {
-        Ok(response) => anyhow::Error::from(error).context(response.message),
-        Err(_) if *status == StatusCode::NOT_FOUND => anyhow::Error::new(SyncNotImplementedError),
-        Err(_) => anyhow::Error::from(error),
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub use fake::{FAKE_ACCOUNT_ID, FakeSettingsSyncBackend, FakeSettingsSyncServer};
 
 #[cfg(any(test, feature = "test-support"))]
 mod fake {
     use std::collections::{BTreeMap, HashMap};
 
-    use anyhow::anyhow;
-    use chrono::{DateTime, Utc};
-    use cloud_api_client::{SyncedSettingsGroupTarget, SyncedSettingsRevision, Timestamp};
-    use futures::channel::oneshot;
+    use cloud_api_client::{
+        SyncedSettings, SyncedSettingsPathProvenance, SyncedSettingsRevision,
+        SyncedSettingsRevisionSummary, SyncedSettingsUpload, Timestamp,
+    };
     use parking_lot::Mutex;
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+    use serde_json::Value;
 
     use super::*;
+    use crate::sync_path::SyncPath;
 
-    pub const FAKE_ACCOUNT_ID: u64 = 1;
+    const FAKE_ACCOUNT_ID: u32 = 1;
+    const KEPT_REVISIONS: u64 = 20;
 
     #[derive(Default)]
     pub struct FakeSettingsSyncBackend {
@@ -285,413 +284,549 @@ mod fake {
 
     #[derive(Default)]
     struct BackendState {
-        docs: HashMap<String, SyncedSettings>,
-        revisions: HashMap<String, Vec<SyncedSettingsRevision>>,
         hosts: Vec<SyncedSettingsHost>,
-        racing_docs: HashMap<String, SyncedSettings>,
-        rotated_groups: HashMap<String, String>,
-        next_group: usize,
-        next_document: usize,
+        documents: HashMap<String, FakeDocument>,
+        group_count: usize,
+        unavailable: bool,
+        failures: Vec<&'static str>,
+        before_push: Option<Box<dyn FnOnce(&FakeSettingsSyncBackend) + Send>>,
+        after_fetch: Option<Box<dyn FnOnce() + Send>>,
+        loses_next_push_answer: bool,
+        busy_push_count: usize,
+        held_push: Option<futures::channel::oneshot::Receiver<()>>,
+        pushes: Vec<UpdateSyncedSettingsBody>,
         fetch_count: usize,
-        push_count: usize,
-        conflict_count: usize,
-        always_conflict: bool,
-        unimplemented: bool,
-        fetch_gate: Option<oneshot::Receiver<()>>,
-        push_gate: Option<oneshot::Receiver<()>>,
+        last_uploads: HashMap<String, SyncedSettingsUpload>,
+    }
+
+    struct FakeDocument {
+        head: SyncedSettings,
+        revisions: Vec<SyncedSettingsRevision>,
+    }
+
+    impl FakeSettingsSyncBackend {
+        pub fn document(&self, group_id: &str) -> Option<SyncedSettings> {
+            let state = self.state.lock();
+            Some(state.documents.get(group_id)?.head.clone())
+        }
+
+        pub fn hosts(&self) -> Vec<SyncedSettingsHost> {
+            self.state.lock().hosts.clone()
+        }
+
+        pub fn pushes(&self) -> Vec<UpdateSyncedSettingsBody> {
+            self.state.lock().pushes.clone()
+        }
+
+        pub fn fetch_count(&self) -> usize {
+            self.state.lock().fetch_count
+        }
+
+        pub fn set_unavailable(&self, unavailable: bool) {
+            self.state.lock().unavailable = unavailable;
+        }
+
+        pub fn fail_next_requests(&self, messages: impl IntoIterator<Item = &'static str>) {
+            self.state.lock().failures.extend(messages);
+        }
+
+        /// Takes the next push, and fails to tell its sender.
+        pub fn lose_next_push_answer(&self) {
+            self.state.lock().loses_next_push_answer = true;
+        }
+
+        /// Answers the next pushes as the cloud does while another change of the account runs.
+        pub fn answer_next_pushes_as_busy(&self, count: usize) {
+            self.state.lock().busy_push_count = count;
+        }
+
+        /// Keeps the next push from being looked at until what this returns is dropped.
+        pub fn hold_next_push(&self) -> futures::channel::oneshot::Sender<()> {
+            let (release, held) = futures::channel::oneshot::channel();
+            self.state.lock().held_push = Some(held);
+            release
+        }
+
+        /// Runs `race` when the next push arrives, before the push is looked at.
+        pub fn before_next_push(&self, race: impl FnOnce(&Self) + Send + 'static) {
+            self.state.lock().before_push = Some(Box::new(race));
+        }
+
+        /// Runs `race` when the next fetch is answered, before its sender has the answer.
+        pub fn after_next_fetch(&self, race: impl FnOnce() + Send + 'static) {
+            self.state.lock().after_fetch = Some(Box::new(race));
+        }
+
+        pub fn write_as_new_host(&self, system_id: &str, doc: Value) -> String {
+            let group_id = {
+                let mut state = self.state.lock();
+                state.group_count += 1;
+                let group_id = format!("group-{}", state.group_count);
+                state.hosts.push(SyncedSettingsHost {
+                    system_id: system_id.to_string(),
+                    label: system_id.to_string(),
+                    group_id: group_id.clone(),
+                    last_synced_at: None,
+                });
+                group_id
+            };
+            self.write(&group_id, system_id, doc);
+            group_id
+        }
+
+        pub fn write(&self, group_id: &str, system_id: &str, doc: Value) -> u64 {
+            let mut state = self.state.lock();
+            let base_version = state
+                .documents
+                .get(group_id)
+                .map(|document| document.head.version);
+            state
+                .commit(
+                    system_id,
+                    UpdateSyncedSettingsBody {
+                        kind: cloud_api_client::SYNCED_SETTINGS_KIND_SETTINGS.to_string(),
+                        group_id: group_id.to_string(),
+                        base_version,
+                        schema_epoch: crate::document::DocumentSpec::user_settings().schema_epoch,
+                        doc,
+                        exclusions: Vec::new(),
+                        upload_id: None,
+                    },
+                )
+                .expect("a write at the current version is accepted")
+        }
+
+        pub fn set_schema_epoch(&self, group_id: &str, schema_epoch: u64) {
+            if let Some(document) = self.state.lock().documents.get_mut(group_id) {
+                document.head.schema_epoch = schema_epoch;
+            }
+        }
+
+        fn request<T>(
+            &self,
+            identity: &Identity,
+            respond: impl FnOnce(&mut BackendState) -> Result<T, ServerError>,
+        ) -> Result<T, ServerError> {
+            self.request_as(identity, true, respond)
+        }
+
+        /// Like the cloud, which erases without the feature flag.
+        fn request_as<T>(
+            &self,
+            identity: &Identity,
+            needs_flag: bool,
+            respond: impl FnOnce(&mut BackendState) -> Result<T, ServerError>,
+        ) -> Result<T, ServerError> {
+            let mut state = self.state.lock();
+            if identity.account_id != FAKE_ACCOUNT_ID {
+                return Err(ServerError::Other(anyhow::anyhow!("not signed in")));
+            }
+            if needs_flag && state.unavailable {
+                return Err(ServerError::Unavailable);
+            }
+            if !state.failures.is_empty() {
+                return Err(ServerError::Other(anyhow::anyhow!(
+                    state.failures.remove(0)
+                )));
+            }
+            respond(&mut state)
+        }
+    }
+
+    impl BackendState {
+        fn group_of(&self, system_id: &str) -> Option<String> {
+            let host = self.hosts.iter().find(|host| host.system_id == system_id)?;
+            Some(host.group_id.clone())
+        }
+
+        fn remove_groups_without_hosts(&mut self) {
+            let hosts = &self.hosts;
+            self.documents
+                .retain(|group_id, _| hosts.iter().any(|host| host.group_id == *group_id));
+        }
+
+        fn commit(
+            &mut self,
+            system_id: &str,
+            body: UpdateSyncedSettingsBody,
+        ) -> Result<u64, ServerError> {
+            let mut body = through_json(&body)?;
+            crate::merge::strip_as_the_cloud_does(&mut body.doc, &body.exclusions);
+            let document = self.documents.get_mut(&body.group_id);
+            let head_version = document.as_ref().map(|document| document.head.version);
+            if head_version != body.base_version {
+                return Err(ServerError::Conflict);
+            }
+            let version = head_version.unwrap_or(0) + 1;
+            if let Some(id) = body.upload_id.clone() {
+                self.last_uploads
+                    .insert(system_id.to_string(), SyncedSettingsUpload { id, version });
+            }
+            let mut provenance = BTreeMap::new();
+            record_provenance(
+                document.as_ref().map(|document| &document.head),
+                document.as_ref().map(|document| &document.head.doc),
+                &body.doc,
+                &mut Vec::new(),
+                &SyncedSettingsPathProvenance {
+                    version,
+                    system_id: system_id.to_string(),
+                },
+                &mut provenance,
+            );
+            let head = SyncedSettings {
+                version,
+                schema_epoch: body.schema_epoch,
+                doc: body.doc.clone(),
+                provenance,
+            };
+            let revision = SyncedSettingsRevision {
+                version,
+                created_at: Timestamp(Default::default()),
+                system_id: system_id.to_string(),
+                schema_epoch: body.schema_epoch,
+                doc: body.doc,
+            };
+            match document {
+                Some(document) => {
+                    document.head = head;
+                    document.revisions.push(revision);
+                    document
+                        .revisions
+                        .retain(|revision| revision.version + KEPT_REVISIONS > version);
+                }
+                None => {
+                    self.documents.insert(
+                        body.group_id,
+                        FakeDocument {
+                            head,
+                            revisions: Vec::from([revision]),
+                        },
+                    );
+                }
+            }
+            Ok(version)
+        }
+    }
+
+    /// Like the cloud: every value that exists names the write that last changed it, and
+    /// an object names the write that last removed a value from it.
+    fn record_provenance<'a>(
+        previous_head: Option<&SyncedSettings>,
+        previous: Option<&Value>,
+        current: &'a Value,
+        path: &mut Vec<&'a str>,
+        change: &SyncedSettingsPathProvenance,
+        provenance: &mut BTreeMap<String, SyncedSettingsPathProvenance>,
+    ) {
+        let pointer = SyncPath::from_segments(path.iter().copied()).to_string();
+        let recorded = previous_head.and_then(|head| head.provenance.get(&pointer));
+        let entry = match (current, previous) {
+            (Value::Object(object), _) if !object.is_empty() || path.is_empty() => {
+                for (key, value) in object {
+                    path.push(key);
+                    let previous = previous.and_then(|previous| previous.get(key));
+                    record_provenance(previous_head, previous, value, path, change, provenance);
+                    path.pop();
+                }
+                match previous.and_then(Value::as_object) {
+                    Some(previous) if previous.keys().any(|key| !object.contains_key(key)) => {
+                        Some(change)
+                    }
+                    Some(_) => recorded,
+                    None => None,
+                }
+            }
+            (current, Some(previous)) if previous == current => recorded,
+            _ => Some(change),
+        };
+        if let Some(entry) = entry {
+            provenance.insert(pointer, entry.clone());
+        }
     }
 
     pub struct FakeSettingsSyncServer {
         backend: Arc<FakeSettingsSyncBackend>,
-        system_id: String,
-        account_id: Mutex<Option<u64>>,
-        groups_by_account: Mutex<HashMap<u64, Option<String>>>,
+        identity: Mutex<Option<Identity>>,
     }
 
     impl FakeSettingsSyncServer {
-        pub fn new() -> Arc<Self> {
-            Self::in_group(Arc::new(FakeSettingsSyncBackend::default()), "fake-group")
-        }
-
-        pub fn in_group(backend: Arc<FakeSettingsSyncBackend>, group_id: &str) -> Arc<Self> {
-            Self::with_group(backend, Some(group_id))
-        }
-
-        pub fn unregistered(backend: Arc<FakeSettingsSyncBackend>) -> Arc<Self> {
-            Self::with_group(backend, None)
-        }
-
-        fn with_group(backend: Arc<FakeSettingsSyncBackend>, group_id: Option<&str>) -> Arc<Self> {
-            let system_id = format!("system-{}", backend.state.lock().hosts.len());
-            if let Some(group_id) = group_id {
-                backend.state.lock().hosts.push(SyncedSettingsHost {
-                    system_id: system_id.clone(),
-                    label: system_id.clone(),
-                    group_id: group_id.to_string(),
-                    last_synced_at: None,
-                    last_synced_version: None,
-                });
-            }
+        pub fn new(backend: Arc<FakeSettingsSyncBackend>, system_id: &str) -> Arc<Self> {
             Arc::new(Self {
                 backend,
-                system_id,
-                account_id: Mutex::new(Some(FAKE_ACCOUNT_ID)),
-                groups_by_account: Mutex::new(HashMap::from_iter([(
-                    FAKE_ACCOUNT_ID,
-                    group_id.map(ToString::to_string),
-                )])),
+                identity: Mutex::new(Some(Identity {
+                    account_id: FAKE_ACCOUNT_ID,
+                    system_id: system_id.to_string(),
+                })),
             })
         }
 
+        pub fn sign_out(&self) {
+            *self.identity.lock() = None;
+        }
+
         pub fn group_id(&self) -> Option<String> {
-            let account_id = (*self.account_id.lock())?;
-            self.account_group(account_id)
+            let system_id = self.identity.lock().as_ref()?.system_id.clone();
+            self.backend.state.lock().group_of(&system_id)
         }
 
-        pub fn doc(&self) -> Option<SyncedSettings> {
-            let group_id = self.group_id()?;
-            self.backend.state.lock().docs.get(&group_id).cloned()
-        }
-
-        pub fn set_doc(&self, doc: SyncedSettings) {
-            self.backend
-                .state
-                .lock()
-                .docs
-                .insert(doc.group_id.clone(), doc);
-        }
-
-        pub fn set_account(&self, account_id: Option<u64>, group_id: Option<&str>) {
-            *self.account_id.lock() = account_id;
-            if let Some(account_id) = account_id {
-                self.groups_by_account
-                    .lock()
-                    .insert(account_id, group_id.map(ToString::to_string));
+        /// Signs in as the first account, which the backend serves, or as another one.
+        pub fn sign_in_as_account(&self, number: u32) {
+            if let Some(identity) = self.identity.lock().as_mut() {
+                identity.account_id = FAKE_ACCOUNT_ID + number - 1;
             }
-        }
-
-        pub fn fetch_count(&self) -> usize {
-            self.backend.state.lock().fetch_count
-        }
-
-        pub fn push_count(&self) -> usize {
-            self.backend.state.lock().push_count
-        }
-
-        pub fn conflict_count(&self) -> usize {
-            self.backend.state.lock().conflict_count
-        }
-
-        pub fn queue_racing_doc(&self, doc: SyncedSettings) {
-            self.backend
-                .state
-                .lock()
-                .racing_docs
-                .insert(doc.group_id.clone(), doc);
-        }
-
-        pub fn set_always_conflict(&self, always_conflict: bool) {
-            self.backend.state.lock().always_conflict = always_conflict;
-        }
-
-        pub fn set_unimplemented(&self, unimplemented: bool) {
-            self.backend.state.lock().unimplemented = unimplemented;
-        }
-
-        pub fn gate_next_fetch(&self) -> oneshot::Sender<()> {
-            let (tx, rx) = oneshot::channel();
-            self.backend.state.lock().fetch_gate = Some(rx);
-            tx
-        }
-
-        pub fn gate_next_push(&self) -> oneshot::Sender<()> {
-            let (tx, rx) = oneshot::channel();
-            self.backend.state.lock().push_gate = Some(rx);
-            tx
-        }
-
-        fn check_account(&self, account_id: u64) -> Result<()> {
-            if *self.account_id.lock() == Some(account_id) {
-                Ok(())
-            } else {
-                Err(anyhow::Error::from(ClientApiError::NotSignedIn))
-            }
-        }
-
-        fn account_group(&self, account_id: u64) -> Option<String> {
-            let mut group_id = self
-                .groups_by_account
-                .lock()
-                .get(&account_id)
-                .cloned()
-                .flatten()?;
-            let state = self.backend.state.lock();
-            while let Some(rotated) = state.rotated_groups.get(&group_id) {
-                group_id = rotated.clone();
-            }
-            Some(group_id)
-        }
-
-        fn set_account_group(&self, account_id: u64, group_id: Option<String>) {
-            self.groups_by_account.lock().insert(account_id, group_id);
         }
     }
 
     #[async_trait]
     impl SettingsSyncServer for FakeSettingsSyncServer {
-        fn account_id(&self) -> Option<u64> {
-            *self.account_id.lock()
+        fn identity(&self) -> Option<Identity> {
+            self.identity.lock().clone()
         }
 
-        fn system_id(&self) -> Option<String> {
-            Some(self.system_id.clone())
-        }
-
-        async fn fetch(&self, account_id: u64, kind: &str) -> Result<FetchResult> {
-            self.check_account(account_id)?;
-            let group_id = self.account_group(account_id);
-            let gate = self.backend.state.lock().fetch_gate.take();
-            if let Some(gate) = gate {
-                gate.await.ok();
+        async fn fetch(
+            &self,
+            identity: &Identity,
+        ) -> Result<GetSyncedSettingsResponse, ServerError> {
+            let response = self.backend.request(identity, |state| {
+                state.fetch_count += 1;
+                let group_id = state.group_of(&identity.system_id);
+                let synced_settings = group_id
+                    .as_ref()
+                    .and_then(|group_id| state.documents.get(group_id))
+                    .map(|document| document.head.clone());
+                through_json(&GetSyncedSettingsResponse {
+                    group_id,
+                    synced_settings,
+                    last_upload: state.last_uploads.get(&identity.system_id).cloned(),
+                })
+            });
+            let race = self.backend.state.lock().after_fetch.take();
+            if let Some(race) = race {
+                race();
             }
-            let mut state = self.backend.state.lock();
-            if state.unimplemented {
-                return Err(anyhow::Error::new(SyncNotImplementedError));
-            }
-            state.fetch_count += 1;
-            let document = group_id
-                .as_ref()
-                .and_then(|group_id| state.docs.get(group_id))
-                .filter(|synced_settings| synced_settings.kind == kind)
-                .cloned();
-            Ok(FetchResult { group_id, document })
+            response
         }
 
         async fn push(
             &self,
-            account_id: u64,
+            identity: &Identity,
             body: UpdateSyncedSettingsBody,
-        ) -> Result<PushResult> {
-            self.check_account(account_id)?;
-            let gate = self.backend.state.lock().push_gate.take();
-            if let Some(gate) = gate {
-                gate.await.ok();
-            }
-            let group_id = self.account_group(account_id);
-            let mut state = self.backend.state.lock();
-            if state.unimplemented {
-                return Err(anyhow::Error::new(SyncNotImplementedError));
-            }
-            state.push_count += 1;
-            let Some(group_id) = group_id else {
-                return Ok(PushResult::NotRegistered);
+        ) -> Result<u64, ServerError> {
+            let (held, is_busy) = {
+                let mut state = self.backend.state.lock();
+                let is_busy = state.busy_push_count > 0;
+                state.busy_push_count = state.busy_push_count.saturating_sub(1);
+                (state.held_push.take(), is_busy)
             };
-            if state.always_conflict || body.expected_group_id != group_id {
-                state.conflict_count += 1;
-                return Ok(PushResult::Conflict {
-                    current: state.docs.get(&group_id).cloned(),
-                    group_id: Some(group_id),
-                });
+            if let Some(held) = held {
+                held.await.ok();
             }
-            if let Some(racing_doc) = state.racing_docs.remove(&group_id) {
-                state.docs.insert(group_id.clone(), racing_doc);
+            if is_busy {
+                return Err(ServerError::Busy);
             }
-            let current = state
-                .docs
-                .get(&group_id)
-                .filter(|synced_settings| synced_settings.kind == body.kind)
-                .map(|synced_settings| {
-                    (synced_settings.version, synced_settings.document_id.clone())
-                });
-            let base = body.base_version.zip(body.base_document_id.clone());
-            let base_is_consistent = body.base_version.is_some() == body.base_document_id.is_some();
-            if !base_is_consistent || base != current {
-                state.conflict_count += 1;
-                return Ok(PushResult::Conflict {
-                    current: state.docs.get(&group_id).cloned(),
-                    group_id: Some(group_id),
-                });
+            let race = self.backend.state.lock().before_push.take();
+            if let Some(race) = race {
+                race(&self.backend);
             }
-            let (version, document_id) = match current {
-                Some((version, document_id)) => (version + 1, document_id),
-                None => {
-                    state.next_document += 1;
-                    (1, format!("document-{}", state.next_document))
+            self.backend.request(identity, |state| {
+                if body.exclusions.iter().any(|pointer| pointer.contains('\0')) {
+                    return Err(ServerError::Rejected(String::from(
+                        "The list of excluded settings must hold JSON pointers without NUL \
+                         characters.",
+                    )));
                 }
-            };
-            state
-                .revisions
-                .entry(group_id.clone())
-                .or_default()
-                .push(SyncedSettingsRevision {
-                    version,
-                    created_at: Timestamp(DateTime::<Utc>::UNIX_EPOCH),
-                    system_id: Some(self.system_id.clone()),
-                    schema_epoch: body.schema_epoch,
-                    doc: body.doc.clone(),
-                });
-            state.docs.insert(
-                group_id.clone(),
-                SyncedSettings {
-                    group_id: group_id.clone(),
-                    document_id: document_id.clone(),
-                    kind: body.kind,
-                    version,
-                    schema_epoch: body.schema_epoch,
-                    doc: body.doc,
-                    updated_by_system_id: Some(self.system_id.clone()),
-                    provenance: BTreeMap::new(),
-                },
-            );
-            Ok(PushResult::Written {
-                version,
-                group_id,
-                document_id,
-            })
-        }
-
-        async fn list_hosts(&self, account_id: u64) -> Result<Vec<SyncedSettingsHost>> {
-            self.check_account(account_id)?;
-            Ok(self.backend.state.lock().hosts.clone())
-        }
-
-        async fn join_group(
-            &self,
-            account_id: u64,
-            body: JoinSyncedSettingsGroupBody,
-        ) -> Result<SyncedSettingsHost> {
-            self.check_account(account_id)?;
-            let mut state = self.backend.state.lock();
-            let group_id = match body.group {
-                SyncedSettingsGroupTarget::Existing { group_id } => group_id,
-                SyncedSettingsGroupTarget::New => {
-                    state.next_group += 1;
-                    format!("group-{}", state.next_group)
+                if state.group_of(&identity.system_id).as_ref() != Some(&body.group_id) {
+                    return Err(ServerError::GroupChanged);
                 }
-            };
-            state.hosts.retain(|host| host.system_id != self.system_id);
-            let host = SyncedSettingsHost {
-                system_id: self.system_id.clone(),
-                label: body.label,
-                group_id: group_id.clone(),
-                last_synced_at: None,
-                last_synced_version: None,
-            };
-            state.hosts.push(host.clone());
-            drop(state);
-            self.set_account_group(account_id, Some(group_id));
-            Ok(host)
-        }
-
-        async fn update_host(
-            &self,
-            account_id: u64,
-            host_system_id: &str,
-            body: UpdateSyncedSettingsHostBody,
-        ) -> Result<SyncedSettingsHost> {
-            self.check_account(account_id)?;
-            let mut state = self.backend.state.lock();
-            let host = state
-                .hosts
-                .iter_mut()
-                .find(|host| host.system_id == host_system_id)
-                .ok_or_else(|| anyhow!("unknown host {host_system_id}"))?;
-            if let Some(label) = body.label {
-                host.label = label;
-            }
-            if let Some(SyncedSettingsGroupTarget::Existing { group_id }) = body.group {
-                host.group_id = group_id;
-            }
-            let host = host.clone();
-            drop(state);
-            if host_system_id == self.system_id {
-                self.set_account_group(account_id, Some(host.group_id.clone()));
-            }
-            Ok(host)
-        }
-
-        async fn delete_host(&self, account_id: u64, host_system_id: &str) -> Result<()> {
-            self.check_account(account_id)?;
-            self.backend
-                .state
-                .lock()
-                .hosts
-                .retain(|host| host.system_id != host_system_id);
-            if host_system_id == self.system_id {
-                self.set_account_group(account_id, None);
-            }
-            Ok(())
-        }
-
-        async fn list_history(
-            &self,
-            account_id: u64,
-            kind: &str,
-            limit: u32,
-        ) -> Result<ListSyncedSettingsHistoryResponse> {
-            self.check_account(account_id)?;
-            let group_id = self.account_group(account_id);
-            let state = self.backend.state.lock();
-            let revisions = group_id
-                .as_ref()
-                .filter(|group_id| {
-                    state
-                        .docs
-                        .get(*group_id)
-                        .is_none_or(|synced_settings| synced_settings.kind == kind)
-                })
-                .and_then(|group_id| state.revisions.get(group_id))
-                .map(|revisions| {
-                    revisions
-                        .iter()
-                        .rev()
-                        .take(limit as usize)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            Ok(ListSyncedSettingsHistoryResponse {
-                group_id,
-                revisions,
+                state.pushes.push(body.clone());
+                let version = state.commit(&identity.system_id, body)?;
+                if std::mem::take(&mut state.loses_next_push_answer) {
+                    return Err(ServerError::Other(anyhow::anyhow!(
+                        "the connection was lost"
+                    )));
+                }
+                Ok(version)
             })
         }
 
         async fn erase(
             &self,
-            account_id: u64,
-            scope: SyncedSettingsErasureScope,
-            expected_group_id: Option<String>,
-        ) -> Result<()> {
-            self.check_account(account_id)?;
-            let group_id = self.account_group(account_id);
-            let mut state = self.backend.state.lock();
-            match scope {
-                SyncedSettingsErasureScope::Group => {
-                    let Some(group_id) =
-                        group_id.filter(|group_id| expected_group_id.as_ref() == Some(group_id))
-                    else {
-                        return Err(anyhow!("this device moved to another sync group"));
-                    };
-                    state.docs.remove(&group_id);
-                    state.revisions.remove(&group_id);
-                    state.next_group += 1;
-                    let rotated_group_id = format!("group-{}", state.next_group);
-                    for host in &mut state.hosts {
-                        if host.group_id == group_id {
-                            host.group_id = rotated_group_id.clone();
-                        }
-                    }
-                    state.rotated_groups.insert(group_id, rotated_group_id);
-                }
-                SyncedSettingsErasureScope::Account => {
-                    state.docs.clear();
-                    state.revisions.clear();
+            identity: &Identity,
+            group_id: Option<&str>,
+        ) -> Result<(), ServerError> {
+            self.backend.request_as(identity, false, |state| {
+                let Some(group_id) = group_id else {
                     state.hosts.clear();
-                    drop(state);
-                    self.set_account_group(account_id, None);
+                    state.documents.clear();
+                    state.last_uploads.clear();
+                    return Ok(());
+                };
+                if state.group_of(&identity.system_id).as_deref() != Some(group_id) {
+                    // Like the cloud: an erasure that is asked for again succeeds.
+                    let exists = state.hosts.iter().any(|host| host.group_id == group_id);
+                    return if exists {
+                        Err(ServerError::GroupChanged)
+                    } else {
+                        Ok(())
+                    };
                 }
-            }
-            Ok(())
+                // Like the cloud: the hosts go to a new group, so that a write that was
+                // merged from the erased document is refused.
+                state.group_count += 1;
+                let new_group_id = format!("group-{}", state.group_count);
+                for host in &mut state.hosts {
+                    if host.group_id == group_id {
+                        host.group_id = new_group_id.clone();
+                    }
+                }
+                state.documents.remove(group_id);
+                Ok(())
+            })
         }
+
+        async fn list_hosts(
+            &self,
+            identity: &Identity,
+        ) -> Result<Vec<SyncedSettingsHost>, ServerError> {
+            self.backend
+                .request(identity, |state| Ok(state.hosts.clone()))
+        }
+
+        async fn join_group(
+            &self,
+            identity: &Identity,
+            from_group_id: Option<String>,
+            label: String,
+            group: SyncedSettingsGroupTarget,
+        ) -> Result<SyncedSettingsHost, ServerError> {
+            self.backend.request(identity, |state| {
+                if state.group_of(&identity.system_id) != from_group_id {
+                    return Err(ServerError::GroupChanged);
+                }
+                let group_id = match group {
+                    SyncedSettingsGroupTarget::Existing { group_id } => {
+                        if !state.hosts.iter().any(|host| host.group_id == group_id) {
+                            return Err(ServerError::Rejected(String::from(
+                                "The settings sync group was not found.",
+                            )));
+                        }
+                        group_id
+                    }
+                    SyncedSettingsGroupTarget::New => {
+                        state.group_count += 1;
+                        format!("group-{}", state.group_count)
+                    }
+                };
+                state
+                    .hosts
+                    .retain(|host| host.system_id != identity.system_id);
+                let host = SyncedSettingsHost {
+                    system_id: identity.system_id.clone(),
+                    label,
+                    group_id,
+                    last_synced_at: None,
+                };
+                state.hosts.push(host.clone());
+                state.remove_groups_without_hosts();
+                Ok(host)
+            })
+        }
+
+        async fn rename_host(&self, identity: &Identity, label: String) -> Result<(), ServerError> {
+            self.backend.request(identity, |state| {
+                let host = state
+                    .hosts
+                    .iter_mut()
+                    .find(|host| host.system_id == identity.system_id)
+                    .ok_or_else(|| {
+                        ServerError::Rejected(String::from(
+                            "The settings sync device was not found.",
+                        ))
+                    })?;
+                host.label = label;
+                Ok(())
+            })
+        }
+
+        async fn remove_host(
+            &self,
+            identity: &Identity,
+            host_system_id: &str,
+        ) -> Result<(), ServerError> {
+            self.backend.request(identity, |state| {
+                if !state
+                    .hosts
+                    .iter()
+                    .any(|host| host.system_id == host_system_id)
+                {
+                    return Err(ServerError::Rejected(String::from(
+                        "The settings sync device was not found.",
+                    )));
+                }
+                state.hosts.retain(|host| host.system_id != host_system_id);
+                state.last_uploads.remove(host_system_id);
+                state.remove_groups_without_hosts();
+                Ok(())
+            })
+        }
+
+        async fn list_history(
+            &self,
+            identity: &Identity,
+        ) -> Result<ListSyncedSettingsHistoryResponse, ServerError> {
+            self.backend.request(identity, |state| {
+                let group_id = state.group_of(&identity.system_id);
+                let revisions = group_id
+                    .as_ref()
+                    .and_then(|group_id| state.documents.get(group_id))
+                    .into_iter()
+                    .flat_map(|document| document.revisions.iter().rev())
+                    .map(|revision| SyncedSettingsRevisionSummary {
+                        version: revision.version,
+                        created_at: revision.created_at,
+                        system_id: revision.system_id.clone(),
+                    })
+                    .collect();
+                Ok(ListSyncedSettingsHistoryResponse {
+                    group_id,
+                    revisions,
+                })
+            })
+        }
+
+        async fn get_revision(
+            &self,
+            identity: &Identity,
+            version: u64,
+        ) -> Result<GetSyncedSettingsRevisionResponse, ServerError> {
+            self.backend.request(identity, |state| {
+                let not_found = || {
+                    ServerError::Rejected(String::from(
+                        "The synced settings revision was not found.",
+                    ))
+                };
+                let group_id = state.group_of(&identity.system_id).ok_or_else(not_found)?;
+                let revision = state
+                    .documents
+                    .get(&group_id)
+                    .and_then(|document| {
+                        document
+                            .revisions
+                            .iter()
+                            .find(|revision| revision.version == version)
+                    })
+                    .ok_or_else(not_found)?
+                    .clone();
+                through_json(&GetSyncedSettingsRevisionResponse { group_id, revision })
+            })
+        }
+    }
+
+    /// As JSON text and back, as on the wire.
+    fn through_json<T: Serialize + DeserializeOwned>(value: &T) -> Result<T, ServerError> {
+        let text =
+            serde_json::to_string(value).map_err(|error| ServerError::Other(error.into()))?;
+        serde_json::from_str(&text).map_err(|error| ServerError::Other(error.into()))
     }
 }

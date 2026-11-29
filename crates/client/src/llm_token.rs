@@ -134,8 +134,7 @@ impl RefreshLlmTokenListener {
             }
             MessageToClient::NotificationsUpdated
             | MessageToClient::SettingsUpdated
-            | MessageToClient::SyncedSettingsChanged { .. }
-            | MessageToClient::SyncedSettingsInvalidated => {}
+            | MessageToClient::SyncedSettingsChanged { .. } => {}
         }
     }
 }

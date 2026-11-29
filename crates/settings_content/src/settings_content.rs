@@ -336,25 +336,30 @@ pub struct SettingsContent {
     /// Settings for developer-oriented instrumentation tools (profilers,
     /// tracers, etc.) that can be toggled at runtime.
     pub instrumentation: Option<InstrumentationSettingsContent>,
-
-    pub settings_sync: Option<SettingsSyncContent>,
 }
 
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
 pub struct SettingsSyncContent {
-    /// Whether settings sync is enabled on this device. Device-local:
-    /// `/settings_sync/enabled` ships in the built-in exclusion set, so
-    /// enabling on one machine can never flip it on another — consent
-    /// stays per-device by construction.
+    /// Whether settings sync is enabled on this device.
+    /// This switch itself never syncs: each device is turned on separately.
+    ///
+    /// Default: false
     pub enabled: Option<bool>,
-    /// JSON pointers of settings that each device keeps for itself and never uploads, for example "/buffer_font_size" or "/lsp/*/initialization_options".
-    /// `*` matches one key and `**` matches any number of keys.
-    /// Merged with the built-in exclusions for environment variables, headers, OAuth clients, API keys, proxies, server URLs, audio devices and remote connections.
-    #[schemars(extend("items" = {
-        "type": "string",
-        "pattern": "^/$|^/?[^/\\s]([^/]*[^/\\s])?(/[^/\\s]([^/]*[^/\\s])?)*$"
-    }))]
+    /// JSON pointers of settings that stay on this device and are never uploaded, for
+    /// example "/buffer_font_size" or "/lsp/gopls/settings". A pointer covers everything
+    /// below it. It cannot reach into a value that Zed reads whole, such as a list, an agent
+    /// or context server, or a language server's options: name that value instead. `*`
+    /// stands for any one entry of a map, such as a language or a profile. Settings that
+    /// describe one machine or grant permissions (proxies, the server and credentials URLs,
+    /// remote connections, audio devices, the terminal's environment, agent permissions and the
+    /// trust in all worktrees) are always excluded, and so is every language server binary,
+    /// debug adapter, context or agent server and model provider that holds credentials or
+    /// grants (environment variables, headers, OAuth data, extension settings, API keys, an
+    /// agent's default mode or config options).
+    ///
+    /// Default: []
+    #[schemars(extend("items" = { "type": "string", "pattern": "^/" }))]
     pub exclude: Option<Vec<String>>,
 }
 
@@ -433,14 +438,14 @@ fallible_options::flattened_deserialize!(SettingsContent {
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
-        instrumentation, settings_sync,
+        instrumentation,
     },
     defaults: {},
 });
 
 fallible_options::flattened_deserialize!(UserSettingsContent {
     sections: { content, release_channel_overrides, platform_overrides },
-    options: {},
+    options: { settings_sync },
     defaults: { profiles },
 });
 
@@ -532,6 +537,9 @@ pub struct UserSettingsContent {
 
     #[serde(default)]
     pub profiles: IndexMap<String, SettingsProfile>,
+
+    /// Sync of this settings file across the machines of your Zed account.
+    pub settings_sync: Option<SettingsSyncContent>,
 }
 
 pub struct ExtensionsSettingsContent {

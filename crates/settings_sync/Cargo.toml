@@ -13,12 +13,11 @@ path = "src/settings_sync.rs"
 doctest = false
 
 [features]
-test-support = ["gpui/test-support", "fs/test-support"]
+test-support = ["dep:parking_lot"]
 
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
 client.workspace = true
 cloud_api_client.workspace = true
 feature_flags.workspace = true
@@ -28,21 +27,27 @@ gpui.workspace = true
 http_client.workspace = true
 log.workspace = true
 migrator.workspace = true
-parking_lot.workspace = true
+parking_lot = { workspace = true, optional = true }
 paths.workspace = true
 rand.workspace = true
-regex.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
 settings_content.workspace = true
 settings_json = { workspace = true, features = ["editing"] }
+sha2.workspace = true
 sysinfo.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+client = { workspace = true, features = ["test-support"] }
+clock = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+http_client = { workspace = true, features = ["test-support"] }
 indoc.workspace = true
-pretty_assertions.workspace = true
+parking_lot.workspace = true
+release_channel.workspace = true
 settings = { workspace = true, features = ["test-support"] }

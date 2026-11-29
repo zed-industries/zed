@@ -24,6 +24,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 yawc.workspace = true
 
+[dev-dependencies]
+http_client = { workspace = true, features = ["test-support"] }
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 async-lock.workspace = true
 

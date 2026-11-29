@@ -197,9 +197,9 @@ members = [
     "crates/settings",
     "crates/settings_content",
     "crates/settings_json",
-    "crates/settings_sync",
     "crates/settings_macros",
     "crates/settings_profile_selector",
+    "crates/settings_sync",
     "crates/settings_ui",
     "crates/shell_command_parser",
     "crates/sidebar",
@@ -476,9 +476,9 @@ session = { path = "crates/session" }
 settings = { path = "crates/settings" }
 settings_content = { path = "crates/settings_content" }
 settings_json = { path = "crates/settings_json", default-features = false }
-settings_sync = { path = "crates/settings_sync" }
 settings_macros = { path = "crates/settings_macros" }
 settings_profile_selector = { path = "crates/settings_profile_selector" }
+settings_sync = { path = "crates/settings_sync" }
 settings_ui = { path = "crates/settings_ui" }
 shell_command_parser = { path = "crates/shell_command_parser" }
 sidebar = { path = "crates/sidebar" }
@@ -908,8 +908,13 @@ sea-orm = { version = "=1.1.10", default-features = false }
 seccompiler = "0.5"
 semver = { version = "1.0", features = ["serde"] }
 serde = { version = "1.0", features = ["rc"] }
-serde_json = { version = "1.0.144", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1.0.144", features = [
+    "float_roundtrip",
+    "preserve_order",
+    "raw_value",
+] }
 serde_json_lenient = { version = "0.2", features = [
+    "float_roundtrip",
     "preserve_order",
     "raw_value",
 ] }

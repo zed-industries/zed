@@ -668,7 +668,6 @@ fn main() {
         watcher_debug::init(app_state.clone(), cx);
         auto_update::init(client.clone(), cx);
         settings_sync::init(&client, fs.clone(), cx);
-        zed::settings_sync_notifications::init(cx);
         dap_adapters::init(cx);
         auto_update_ui::init(cx);
         reliability::init(client.clone(), app_state.workspace_store.clone(), cx);
@@ -688,6 +687,7 @@ fn main() {
             cx.background_executor().clone(),
         );
         command_palette::init(cx);
+        zed::settings_sync_ui::init(cx);
         let copilot_chat_configuration = copilot_chat::CopilotChatConfiguration {
             enterprise_uri: settings::CopilotSettings::get_global(cx)
                 .enterprise_uri

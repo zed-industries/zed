@@ -991,3 +991,15 @@ pub mod git_panel {
         ]
     );
 }
+
+pub mod settings_sync {
+    use gpui::actions;
+
+    actions!(
+        settings_sync,
+        [
+            /// Opens the settings sync status, with its devices, history and choices.
+            OpenStatus
+        ]
+    );
+}

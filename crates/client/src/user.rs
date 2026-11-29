@@ -893,8 +893,7 @@ impl UserStore {
             MessageToClient::UserUpdated => {}
             MessageToClient::NotificationsUpdated
             | MessageToClient::SettingsUpdated
-            | MessageToClient::SyncedSettingsChanged { .. }
-            | MessageToClient::SyncedSettingsInvalidated => return,
+            | MessageToClient::SyncedSettingsChanged { .. } => return,
         }
 
         cx.spawn(async move |cx| {

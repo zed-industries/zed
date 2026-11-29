@@ -69,6 +69,18 @@ pub fn update_value_in_json_text<'a>(
     }
 }
 
+/// tree-sitter-json reads no number whose exponent has a `+` sign, and leaves an error in
+/// the tree where the pair of such a number is. A digit in place of the sign keeps every
+/// offset, and changes nothing where the text is a string or a comment.
+#[cfg(feature = "editing")]
+fn parse_text(parser: &mut tree_sitter::Parser, text: &str) -> Option<tree_sitter::Tree> {
+    if text.contains("e+") || text.contains("E+") {
+        parser.parse(text.replace("e+", "e0").replace("E+", "E0"), None)
+    } else {
+        parser.parse(text, None)
+    }
+}
+
 #[cfg(feature = "editing")]
 pub fn find_value_range_in_json_text<T: AsRef<str>>(
     text: &str,
@@ -78,7 +90,7 @@ pub fn find_value_range_in_json_text<T: AsRef<str>>(
     parser
         .set_language(&tree_sitter_json::LANGUAGE.into())
         .ok()?;
-    let syntax_tree = parser.parse(text, None)?;
+    let syntax_tree = parse_text(&mut parser, text)?;
     let mut node = syntax_tree.root_node();
     if node.kind() == TS_DOCUMENT_KIND {
         let mut cursor = node.walk();
@@ -100,45 +112,6 @@ pub fn find_value_range_in_json_text<T: AsRef<str>>(
     Some(node.byte_range())
 }
 
-#[cfg(feature = "editing")]
-fn insertion_point_before_line_comments(
-    syntax_tree: &tree_sitter::Tree,
-    text: &str,
-    key_start: usize,
-) -> usize {
-    let mut point = key_start;
-    loop {
-        let before = &text[..point];
-        let line_start = before.rfind('\n').map(|ix| ix + 1).unwrap_or(0);
-        if !before[line_start..].trim().is_empty() {
-            break;
-        }
-        if line_start == 0 {
-            break;
-        }
-        let previous_line_start = before[..line_start - 1]
-            .rfind('\n')
-            .map(|ix| ix + 1)
-            .unwrap_or(0);
-        let previous_line = &before[previous_line_start..line_start - 1];
-        let indent_len = previous_line.len() - previous_line.trim_start().len();
-        let comment_start = previous_line_start + indent_len;
-        let starts_line_comment = previous_line.trim_start().starts_with("//")
-            && syntax_tree
-                .root_node()
-                .descendant_for_byte_range(comment_start, comment_start + 2)
-                .is_some_and(|node| {
-                    node.kind() == TS_COMMENT_KIND && node.start_byte() == comment_start
-                });
-        if starts_line_comment {
-            point = comment_start;
-        } else {
-            break;
-        }
-    }
-    point
-}
-
 /// * `replace_key` - When an exact key match according to `key_path` is found, replace the key with `replace_key` if `Some`.
 #[cfg(feature = "editing")]
 pub fn replace_value_in_json_text<T: AsRef<str>>(
@@ -147,28 +120,6 @@ pub fn replace_value_in_json_text<T: AsRef<str>>(
     tab_size: usize,
     new_value: Option<&Value>,
     replace_key: Option<&str>,
-) -> (Range<usize>, String) {
-    replace_value_in_json_text_inner(text, key_path, tab_size, new_value, replace_key, true)
-}
-
-#[cfg(feature = "editing")]
-pub fn replace_object_value_in_json_text<T: AsRef<str>>(
-    text: &str,
-    key_path: &[T],
-    tab_size: usize,
-    new_value: Option<&Value>,
-) -> (Range<usize>, String) {
-    replace_value_in_json_text_inner(text, key_path, tab_size, new_value, None, false)
-}
-
-#[cfg(feature = "editing")]
-fn replace_value_in_json_text_inner<T: AsRef<str>>(
-    text: &str,
-    key_path: &[T],
-    tab_size: usize,
-    new_value: Option<&Value>,
-    replace_key: Option<&str>,
-    array_indices: bool,
 ) -> (Range<usize>, String) {
     static PAIR_QUERY: LazyLock<Query> = LazyLock::new(|| {
         Query::new(
@@ -182,7 +133,7 @@ fn replace_value_in_json_text_inner<T: AsRef<str>>(
     parser
         .set_language(&tree_sitter_json::LANGUAGE.into())
         .unwrap();
-    let syntax_tree = parser.parse(text, None).unwrap();
+    let syntax_tree = parse_text(&mut parser, text).unwrap();
 
     let mut cursor = tree_sitter::QueryCursor::new();
 
@@ -218,10 +169,12 @@ fn replace_value_in_json_text_inner<T: AsRef<str>>(
         let found_key = text
             .get(key_range.clone())
             .zip(key_path.get(depth))
-            .is_some_and(|(key_text, key_path_value)| {
-                serde_json::from_str::<String>(key_text)
-                    .is_ok_and(|key| key == key_path_value.as_ref())
-            });
+            .and_then(|(key_text, key_path_value)| {
+                serde_json::to_string(key_path_value.as_ref())
+                    .ok()
+                    .map(|serialized_key| key_text == serialized_key)
+            })
+            .unwrap_or(false);
 
         if found_key {
             matched_key_start = Some(key_range.start);
@@ -234,17 +187,15 @@ fn replace_value_in_json_text_inner<T: AsRef<str>>(
                 break;
             }
 
-            if array_indices
-                && let Some(array_replacement) = handle_possible_array_value(
-                    &mat.captures()[0].node,
-                    &mat.captures()[1].node,
-                    text,
-                    &key_path[depth..],
-                    new_value,
-                    replace_key,
-                    tab_size,
-                )
-            {
+            if let Some(array_replacement) = handle_possible_array_value(
+                &mat.captures()[0].node,
+                &mat.captures()[1].node,
+                text,
+                &key_path[depth..],
+                new_value,
+                replace_key,
+                tab_size,
+            ) {
                 return array_replacement;
             }
 
@@ -276,12 +227,7 @@ fn replace_value_in_json_text_inner<T: AsRef<str>>(
             let mut removed_comma = false;
             // Look backward for a preceding comma first
             let preceding_text = text.get(0..removal_start).unwrap_or("");
-            if let Some(comma_pos) = preceding_text.rfind(',')
-                && syntax_tree
-                    .root_node()
-                    .descendant_for_byte_range(comma_pos, comma_pos + 1)
-                    .is_none_or(|node| node.kind() != TS_COMMENT_KIND)
-            {
+            if let Some(comma_pos) = preceding_text.rfind(',') {
                 // Check if there are only whitespace characters between the comma and our key
                 let between_comma_and_key = text.get(comma_pos + 1..removal_start).unwrap_or("");
                 if between_comma_and_key.trim().is_empty() {
@@ -289,47 +235,35 @@ fn replace_value_in_json_text_inner<T: AsRef<str>>(
                     removed_comma = true;
                 }
             }
-            let mut replacement = String::new();
             if let Some(remaining_text) = text.get(existing_value_range.end..)
                 && !removed_comma
             {
-                let mut kept_comments = Vec::<&str>::new();
-                let mut offset = 0;
-                while let Some(ch) = remaining_text[offset..].chars().next() {
+                let mut chars = remaining_text.char_indices();
+                while let Some((offset, ch)) = chars.next() {
                     if ch == ',' {
-                        offset += 1;
-                        offset += remaining_text[offset..].len()
-                            - remaining_text[offset..].trim_start().len();
-                        removal_end = existing_value_range.end + offset;
-                        for comment in kept_comments.iter().copied() {
-                            replacement.push_str(comment);
-                            replacement.push(if comment.starts_with("//") { '\n' } else { ' ' });
+                        removal_end = existing_value_range.end + offset + 1;
+                        // Also consume whitespace after the comma
+                        for (_, next_ch) in chars.by_ref() {
+                            if next_ch.is_whitespace() {
+                                removal_end += next_ch.len_utf8();
+                            } else {
+                                break;
+                            }
                         }
                         break;
-                    } else if ch.is_whitespace() {
-                        offset += ch.len_utf8();
-                    } else if let Some(comment_len) = json_comment_len(&remaining_text[offset..]) {
-                        kept_comments.push(&remaining_text[offset..offset + comment_len]);
-                        offset += comment_len;
-                    } else {
+                    } else if !ch.is_whitespace() {
                         break;
                     }
                 }
             }
-            (removal_start..removal_end, replacement)
+            (removal_start..removal_end, String::new())
         }
     } else {
         if let Some(first_key_start) = first_key_start {
-            let insertion_point =
-                insertion_point_before_line_comments(&syntax_tree, text, first_key_start);
-            let line_start = text[..insertion_point]
-                .rfind('\n')
-                .map_or(0, |newline| newline + 1);
             // We have key paths, construct the sub objects
             let new_key = serde_json::to_string(key_path[depth].as_ref()).unwrap();
             // We don't have the key, construct the nested objects
-            let new_value =
-                construct_json_value(&key_path[(depth + 1)..], new_value, array_indices);
+            let new_value = construct_json_value(&key_path[(depth + 1)..], new_value);
 
             let mut row = 0;
             let mut column = 0;
@@ -349,13 +283,8 @@ fn replace_value_in_json_text_inner<T: AsRef<str>>(
                 // depth is 0 based, but division needs to be 1 based.
                 let new_val = to_pretty_json(&new_value, column / (depth + 1), column);
                 let space = ' ';
-                if text[line_start..insertion_point].trim().is_empty() {
-                    let content = format!("{space:width$}{new_key}: {new_val},\n", width = column);
-                    (line_start..line_start, content)
-                } else {
-                    let content = format!("{new_key}: {new_val},\n{space:width$}", width = column);
-                    (first_key_start..first_key_start, content)
-                }
+                let content = format!("{new_key}: {new_val},\n{space:width$}", width = column);
+                (first_key_start..first_key_start, content)
             } else {
                 let new_val = serde_json::to_string(&new_value).unwrap();
                 let mut content = format!("{new_key}: {new_val},");
@@ -364,30 +293,31 @@ fn replace_value_in_json_text_inner<T: AsRef<str>>(
             }
         } else {
             // We don't have the key, construct the nested objects
-            let new_value = construct_json_value(&key_path[depth..], new_value, array_indices);
+            let new_value = construct_json_value(&key_path[depth..], new_value);
             let indent_prefix_len = tab_size * depth;
             let mut new_val = to_pretty_json(&new_value, tab_size, indent_prefix_len);
             if depth == 0 {
                 new_val.push('\n');
             }
             // best effort to keep comments with best effort indentation
-            let replace_text = &text[existing_value_range.clone()];
-            let kept_comments = json_comment_ranges(replace_text)
-                .into_iter()
-                .map(|comment_range| {
-                    let line_start = replace_text[..comment_range.start]
+            let mut replace_text = &text[existing_value_range.clone()];
+            while let Some(comment_start) = replace_text.rfind("//") {
+                if let Some(comment_end) = replace_text[comment_start..].find('\n') {
+                    let mut comment_with_indent_start = replace_text[..comment_start]
                         .rfind('\n')
-                        .filter(|line_start| {
-                            replace_text[*line_start..comment_range.start]
-                                .trim()
-                                .is_empty()
-                        })
-                        .unwrap_or(comment_range.start);
-                    &replace_text[line_start..comment_range.end]
-                })
-                .collect::<String>();
-            if new_val.starts_with('{') {
-                new_val.insert_str(1, &kept_comments);
+                        .unwrap_or(comment_start);
+                    if !replace_text[comment_with_indent_start..comment_start]
+                        .trim()
+                        .is_empty()
+                    {
+                        comment_with_indent_start = comment_start;
+                    }
+                    new_val.insert_str(
+                        1,
+                        &replace_text[comment_with_indent_start..comment_start + comment_end],
+                    );
+                }
+                replace_text = &replace_text[..comment_start];
             }
 
             (existing_value_range, new_val)
@@ -396,61 +326,14 @@ fn replace_value_in_json_text_inner<T: AsRef<str>>(
 }
 
 #[cfg(feature = "editing")]
-fn json_comment_len(text: &str) -> Option<usize> {
-    if text.starts_with("//") {
-        Some(text.find('\n').unwrap_or(text.len()))
-    } else if let Some(rest) = text.strip_prefix("/*") {
-        rest.find("*/").map(|end| end + 4)
-    } else {
-        None
-    }
-}
-
-#[cfg(feature = "editing")]
-fn json_comment_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut offset = 0;
-    let mut in_string = false;
-    while let Some(ch) = text[offset..].chars().next() {
-        if in_string {
-            match ch {
-                '\\' => {
-                    offset += 1;
-                    if let Some(escaped) = text[offset..].chars().next() {
-                        offset += escaped.len_utf8();
-                    }
-                    continue;
-                }
-                '"' => in_string = false,
-                _ => {}
-            }
-            offset += ch.len_utf8();
-        } else if ch == '"' {
-            in_string = true;
-            offset += 1;
-        } else if let Some(comment_len) = json_comment_len(&text[offset..]) {
-            if text[offset..].starts_with("//") && offset + comment_len == text.len() {
-                break;
-            }
-            ranges.push(offset..offset + comment_len);
-            offset += comment_len;
-        } else {
-            offset += ch.len_utf8();
-        }
-    }
-    ranges
-}
-
-#[cfg(feature = "editing")]
 fn construct_json_value(
     key_path: &[impl AsRef<str>],
     new_value: Option<&serde_json::Value>,
-    array_indices: bool,
 ) -> serde_json::Value {
     let mut new_value =
         serde_json::to_value(new_value.unwrap_or(&serde_json::Value::Null)).unwrap();
     for key in key_path.iter().rev() {
-        if array_indices && parse_index_key(key.as_ref()).is_some() {
+        if parse_index_key(key.as_ref()).is_some() {
             new_value = serde_json::json!([new_value]);
         } else {
             new_value = serde_json::json!({ key.as_ref().to_string(): new_value });
@@ -563,7 +446,7 @@ pub fn replace_top_level_array_value_in_json_text(
 
     while cursor.node().kind() != TS_ARRAY_KIND {
         if !cursor.goto_next_sibling() {
-            let json_value = construct_json_value(key_path, new_value, true);
+            let json_value = construct_json_value(key_path, new_value);
             let json_value = serde_json::json!([json_value]);
             return (0..text.len(), to_pretty_json(&json_value, tab_size, 0));
         }
@@ -1386,6 +1269,34 @@ mod tests {
               "a":1,
                     "b"  :  "spaced"  ,
                 "c":   3
+            }"#
+            .unindent(),
+        );
+
+        check_object_replace(
+            r#"{
+                "a": 1e+20,
+                "b": 2E+3
+            }"#
+            .unindent(),
+            &["a"],
+            Some(json!(3)),
+            r#"{
+                "a": 3,
+                "b": 2E+3
+            }"#
+            .unindent(),
+        );
+        check_object_replace(
+            r#"{
+                "a": 1e+20,
+                "b": 2E+3
+            }"#
+            .unindent(),
+            &["b"],
+            None,
+            r#"{
+                "a": 1e+20
             }"#
             .unindent(),
         );
@@ -2780,194 +2691,6 @@ mod tests {
     }
 
     #[test]
-    fn object_value_edits_match_decoded_literal_keys() {
-        #[track_caller]
-        fn check(input: &str, key_path: &[&str], value: Option<Value>, expected: Value) {
-            let (range, replacement) =
-                replace_object_value_in_json_text(input, key_path, 4, value.as_ref());
-            let mut text = input.to_string();
-            text.replace_range(range, &replacement);
-            let parsed = parse_json_with_comments::<Value>(&text).unwrap();
-            pretty_assertions::assert_eq!(parsed, expected, "edited text: {text}");
-        }
-
-        check(
-            r#"{"profiles":{"Work":{"settings":{"languages":{"C":{"tab_size":4}}}}}}"#,
-            &["profiles", "Work", "settings", "languages", "C", "tab_size"],
-            Some(json!(8)),
-            json!({"profiles":{"Work":{"settings":{"languages":{"C":{"tab_size":8}}}}}}),
-        );
-        check(
-            r#"{"a\/b":1}"#,
-            &["a/b"],
-            Some(json!(2)),
-            json!({ "a/b": 2 }),
-        );
-        check(r#"{"a\/b":1, "c": 3}"#, &["a/b"], None, json!({ "c": 3 }));
-        check(
-            r#"{"profiles":{"Work":{"settings":{"tab_size":4}}}}"#,
-            &["profiles", "#0", "settings", "tab_size"],
-            Some(json!(8)),
-            json!({
-                "profiles": {
-                    "#0": { "settings": { "tab_size": 8 } },
-                    "Work": { "settings": { "tab_size": 4 } }
-                }
-            }),
-        );
-        check(
-            "{}",
-            &["profiles", "#1", "settings"],
-            Some(json!({})),
-            json!({ "profiles": { "#1": { "settings": {} } } }),
-        );
-    }
-
-    #[test]
-    fn edits_keep_block_comments() {
-        #[track_caller]
-        fn check(input: &str, key_path: &[&str], value: Option<Value>, expected: &str) {
-            let (range, replacement) =
-                replace_value_in_json_text(input, key_path, 4, value.as_ref(), None);
-            let mut text = input.to_string();
-            text.replace_range(range, &replacement);
-            pretty_assertions::assert_eq!(text, expected);
-            parse_json_with_comments::<Value>(&text).unwrap();
-        }
-
-        check(
-            r#"{"tab_size":4 /* retained */, "theme":"x"}"#,
-            &["tab_size"],
-            None,
-            r#"{/* retained */ "theme":"x"}"#,
-        );
-        check(
-            "{\n    \"tab_size\": 4 // retained\n    , \"theme\": \"x\"\n}",
-            &["tab_size"],
-            None,
-            "{\n    // retained\n\"theme\": \"x\"\n}",
-        );
-        check(
-            "{/* retained */}",
-            &["tab_size"],
-            Some(json!(4)),
-            "{/* retained */\n    \"tab_size\": 4\n}\n",
-        );
-        check(
-            "{\n    // line\n    /* block */\n}",
-            &["tab_size"],
-            Some(json!(4)),
-            "{\n    // line\n    /* block */\n    \"tab_size\": 4\n}\n",
-        );
-        check(
-            "{\n    \"tab_size\": 4,\n    // keep,\n    \"ui_font_size\": 16, \"buffer_font_size\": 15\n}",
-            &["ui_font_size"],
-            None,
-            "{\n    \"tab_size\": 4,\n    // keep,\n    \"buffer_font_size\": 15\n}",
-        );
-    }
-
-    #[test]
-    fn object_insert_before_attached_line_comments() {
-        #[track_caller]
-        fn check_insert(input: String, key_path: &[&str], value: Value, expected: String) {
-            let result = replace_value_in_json_text(&input, key_path, 4, Some(&value), None);
-            let mut result_str = input;
-            result_str.replace_range(result.0, &result.1);
-            pretty_assertions::assert_eq!(expected, result_str);
-        }
-        check_insert(
-            r#"{
-                // Describes a.
-                "a": 1
-            }"#
-            .unindent(),
-            &["c"],
-            json!(3),
-            r#"{
-                "c": 3,
-                // Describes a.
-                "a": 1
-            }"#
-            .unindent(),
-        );
-        check_insert(
-            r#"{
-                // First comment line.
-                // Second comment line.
-                "a": 1
-            }"#
-            .unindent(),
-            &["c"],
-            json!(3),
-            r#"{
-                "c": 3,
-                // First comment line.
-                // Second comment line.
-                "a": 1
-            }"#
-            .unindent(),
-        );
-        check_insert(
-            r#"{
-                // Detached comment.
-
-                "a": 1
-            }"#
-            .unindent(),
-            &["c"],
-            json!(3),
-            r#"{
-                // Detached comment.
-
-                "c": 3,
-                "a": 1
-            }"#
-            .unindent(),
-        );
-        check_insert(
-            r#"{
-                "outer": {
-                    // Describes a.
-                    "a": 1
-                }
-            }"#
-            .unindent(),
-            &["outer", "c"],
-            json!(3),
-            r#"{
-                "outer": {
-                    "c": 3,
-                    // Describes a.
-                    "a": 1
-                }
-            }"#
-            .unindent(),
-        );
-        check_insert(
-            "{\n  // Describes a.\n    \"a\": 1\n}".to_string(),
-            &["c"],
-            json!(3),
-            "{\n    \"c\": 3,\n  // Describes a.\n    \"a\": 1\n}".to_string(),
-        );
-        check_insert(
-            r#"{
-                // Schriftgröße überall — 字体大小 🎨
-                "a": 1
-            }"#
-            .unindent(),
-            &["c"],
-            json!(3),
-            r#"{
-                "c": 3,
-                // Schriftgröße überall — 字体大小 🎨
-                "a": 1
-            }"#
-            .unindent(),
-        );
-    }
-
-    #[test]
     fn test_infer_json_indent_size() {
         let json_2_spaces = r#"{
   "key1": "value1",
@@ -3074,6 +2797,13 @@ mod tests {
         assert_eq!(
             find_value_range_in_json_text("", &["edit_predictions"]),
             None
+        );
+
+        let with_exponents = r#"{ "a": 1e+20, "b": { "c": 2E+3 } }"#;
+        assert_eq!(
+            find_value_range_in_json_text(with_exponents, &["b", "c"])
+                .map(|range| &with_exponents[range]),
+            Some("2E+3")
         );
         assert_eq!(
             find_value_range_in_json_text(r#"{"a": 1}"#, &["a", "b"]),
