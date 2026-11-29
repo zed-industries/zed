@@ -1,9 +1,10 @@
 use acp_thread::{
     AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessage, AssistantMessageChunk,
-    AuthRequired, ElicitationEntryId, ElicitationStatus, ElicitationStore, ForegroundActivity,
-    LoadError, MaxOutputTokensError, MentionUri, PermissionOptionChoice, PermissionOptions,
-    PermissionPattern, PermissionRequest, PermissionRequestId, ProtocolErrorInfo, RetryStatus,
-    SelectedPermissionOutcome, ThreadStatus, ToolCall, ToolCallContent, ToolCallStatus,
+    AuthRequired, Elicitation, ElicitationEntryId, ElicitationStatus, ElicitationStore,
+    ForegroundActivity, LoadError, MaxOutputTokensError, MentionUri, PermissionOptionChoice,
+    PermissionOptions, PermissionPattern, PermissionRequest, PermissionRequestId,
+    ProtocolErrorInfo, RetryStatus, SelectedPermissionOutcome, ThreadStatus, ToolCall,
+    ToolCallContent, ToolCallStatus,
 };
 use acp_thread::{AgentConnection, Plan, PlanContent};
 use action_log::{ActionLog, ActionLogTelemetry, DiffStats};
@@ -318,6 +319,14 @@ impl Conversation {
         for request in thread_state.pending_permission_requests() {
             self.add_permission_request(&session_id, &request.id);
         }
+        let pending_elicitations: Vec<_> = thread_state
+            .pending_elicitations()
+            .map(|elicitation| elicitation.id.clone())
+            .collect();
+        if !pending_elicitations.is_empty() {
+            self.elicitation_requests
+                .insert(session_id.clone(), pending_elicitations);
+        }
 
         let subscription = cx.subscribe(&thread, {
             let session_id = session_id.clone();
@@ -343,6 +352,7 @@ impl Conversation {
                             .entry(session_id.clone())
                             .or_default()
                             .push(id.clone());
+                        cx.notify();
                     }
                     AcpThreadEvent::ElicitationResponded(id) => {
                         if let Some(elicitations) = this.elicitation_requests.get_mut(&session_id) {
@@ -351,6 +361,7 @@ impl Conversation {
                                 this.elicitation_requests.shift_remove(&session_id);
                             }
                         }
+                        cx.notify();
                     }
                     AcpThreadEvent::NewEntry
                     | AcpThreadEvent::ActivityConfirmedIdle
@@ -560,6 +571,21 @@ impl Conversation {
                     .count()
             })
             .unwrap_or(0)
+    }
+
+    fn pending_session_elicitations<'a>(
+        &'a self,
+        thread: &'a AcpThread,
+    ) -> impl Iterator<Item = (usize, &'a Elicitation)> + 'a {
+        self.elicitation_requests
+            .get(thread.session_id())
+            .into_iter()
+            .flatten()
+            .filter_map(|id| thread.elicitation(id))
+            .filter(|(_, elicitation)| {
+                matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                    && should_render_elicitation(elicitation)
+            })
     }
 
     pub fn respond_to_elicitation(
@@ -8205,6 +8231,116 @@ pub(crate) mod tests {
             1,
             "dropping the thread views after a thread exit should close the ACP session"
         );
+    }
+
+    #[gpui::test]
+    async fn test_subagent_elicitation_is_visible_and_submittable_in_parent(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let root_view = active_thread(&conversation_view, cx);
+        let root = root_view.read_with(cx, |view, _| view.thread.clone());
+        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
+        let child_session_id = acp_v2::SessionId::new("child");
+        let child = conversation_view.update(cx, |view, cx| {
+            create_test_acp_thread(
+                Some(root_session_id),
+                child_session_id.0.as_ref(),
+                Rc::new(connection),
+                view.project.clone(),
+                cx,
+            )
+        });
+        root.update(cx, |thread, cx| {
+            thread.register_subagent(child.clone(), cx);
+            let mut spawn = acp_v1::ToolCall::new("spawn-child", "Running child")
+                .name("spawn_agent")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::InProgress);
+            spawn.meta = Some(acp_v1::Meta::from_iter([(
+                acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                serde_json::to_value(acp_thread::SubagentSessionInfo {
+                    session_id: child_session_id.clone(),
+                    message_start_index: 0,
+                    message_end_index: None,
+                })
+                .expect("subagent session info should serialize"),
+            )]));
+            thread
+                .handle_session_update(acp_v1::SessionUpdate::ToolCall(spawn), cx)
+                .expect("running subagent tool should be accepted");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("subagent-waiting-for-input-0").is_none());
+        assert!(cx.debug_bounds("elicitation-accept-0").is_none());
+
+        let _parent_approval =
+            request_test_tool_authorization(&root, "parent-approval", "allow", cx);
+        for index in 0..40 {
+            root.update(cx, |thread, cx| {
+                thread
+                    .upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new(format!("filler-{index}"))
+                            .title("Completed work")
+                            .status(acp_v2::ToolCallStatus::Completed),
+                        cx,
+                    )
+                    .expect("filler tool call");
+            });
+        }
+        let last_entry = root.read_with(cx, |thread, _| thread.entries().len() - 1);
+        let (elicitation_id, response) = child.update(cx, |thread, cx| {
+            thread
+                .request_elicitation_with_id(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(child_session_id),
+                            acp_v2::ElicitationSchema::new().property(
+                                "answer",
+                                acp_v2::StringPropertySchema::new().default_value("continue"),
+                                true,
+                            ),
+                        ),
+                        "How should I proceed?",
+                    ),
+                    cx,
+                )
+                .expect("form should be accepted")
+        });
+        cx.run_until_parked();
+        root_view.update(cx, |view, cx| view.scroll_to_entry(last_entry, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("main-agent-awaiting-permission").is_some());
+        let shortcut = cx
+            .debug_bounds("subagent-awaiting-input-0")
+            .expect("the child shortcut should coexist with the floating parent approval");
+        cx.simulate_click(shortcut.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("subagent-waiting-for-input-0").is_some());
+        let submit = cx
+            .debug_bounds("elicitation-accept-0")
+            .expect("the collapsed subagent card should show Submit");
+        cx.simulate_click(submit.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert_eq!(active_thread(&conversation_view, cx), root_view);
+        assert!(cx.debug_bounds("subagent-waiting-for-input-0").is_none());
+        assert!(cx.debug_bounds("elicitation-accept-0").is_none());
+        child.read_with(cx, |thread, _| {
+            let (_, elicitation) = thread.elicitation(&elicitation_id).expect("child question");
+            assert!(matches!(elicitation.status, ElicitationStatus::Accepted));
+        });
+        let acp_v2::ElicitationAction::Accept(accept) = response.await.action else {
+            panic!("the subagent should receive the chosen answer");
+        };
+        assert!(matches!(
+            accept.content.as_ref().and_then(|content| content.get("answer")),
+            Some(acp_v2::ElicitationContentValue::String(answer)) if answer == "continue"
+        ));
     }
 
     #[gpui::test]
