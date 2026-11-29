@@ -4005,14 +4005,14 @@ chmod +x ./install.sh
             .expect("to be found");
         let feature_dockerfile = test_dependencies.fs.load(feature_dockerfile).await.unwrap();
 
-        assert!(
-            feature_dockerfile.contains(",relabel=private"),
-            "Podman builds must include relabel=private on bind mounts to allow \
-             access under SELinux enforcement; got:\n{feature_dockerfile}"
-        );
-        assert!(
-            feature_dockerfile.contains("target=/tmp/build-features-src/"),
-            "mount target path should still be /tmp/build-features-src/"
+        assert_eq!(
+            feature_dockerfile
+                .lines()
+                .filter(|line| line.starts_with("RUN --mount="))
+                .collect::<Vec<_>>(),
+            [
+                r"RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./docker-in-docker_0,target=/tmp/build-features-src/docker-in-docker_0,Z \"
+            ]
         );
     }
 
