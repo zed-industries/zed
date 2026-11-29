@@ -1795,8 +1795,16 @@ fn server_version_output_matches(
     }
     match release_channel {
         // Stable and preview servers print their package version, which is
-        // the version in the binary name.
-        ReleaseChannel::Stable | ReleaseChannel::Preview => output == version.to_string(),
+        // the version in the binary name. `AppVersion::load` adds build
+        // metadata such as `+stable` to the expected version, so strip the
+        // prerelease and build metadata the way auto update does before
+        // comparing.
+        ReleaseChannel::Stable | ReleaseChannel::Preview => {
+            let mut version = version.clone();
+            version.pre = semver::Prerelease::EMPTY;
+            version.build = semver::BuildMetadata::EMPTY;
+            output == version.to_string()
+        }
         // Nightly and dev servers print a commit id instead, which the
         // client cannot predict, so any version output proves the binary
         // exists.
@@ -2627,6 +2635,10 @@ mod tests {
     #[test]
     fn test_server_version_output_matches() {
         let version = Version::new(1, 30, 2);
+        // Versions as produced by `AppVersion::load`, carrying the build
+        // metadata of the release channel.
+        let stable_version = Version::parse("1.30.2+stable").unwrap();
+        let preview_version = Version::parse("1.30.2+preview.123.abcdef0").unwrap();
         // A missing binary prints nothing to stdout: the shell reports the
         // error on stderr, and some SSH servers still report exit status 0,
         // so empty output must not count as an installed binary.
@@ -2646,11 +2658,40 @@ mod tests {
             ReleaseChannel::Stable,
             &version
         ));
+        // An installed stable or preview server prints only its package
+        // version, without the build metadata `AppVersion::load` adds.
+        assert!(server_version_output_matches(
+            "1.30.2\n",
+            ReleaseChannel::Stable,
+            &stable_version
+        ));
+        assert!(server_version_output_matches(
+            "1.30.2\n",
+            ReleaseChannel::Preview,
+            &preview_version
+        ));
+        // The server never prints the build metadata, so output carrying it
+        // is not a match.
+        assert!(!server_version_output_matches(
+            "1.30.2+stable\n",
+            ReleaseChannel::Stable,
+            &stable_version
+        ));
         // A different version at this path is not the expected binary.
         assert!(!server_version_output_matches(
             "1.30.1\n",
             ReleaseChannel::Stable,
             &version
+        ));
+        assert!(!server_version_output_matches(
+            "1.30.1\n",
+            ReleaseChannel::Stable,
+            &stable_version
+        ));
+        assert!(!server_version_output_matches(
+            "1.30.1\n",
+            ReleaseChannel::Preview,
+            &preview_version
         ));
         // Nightly and dev servers print a commit id instead of a version
         // number, so any version output proves the binary exists.
