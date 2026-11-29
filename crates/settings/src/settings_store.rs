@@ -278,6 +278,7 @@ pub trait AnySettingValue: 'static + Send + Sync {
     fn all_local_values(&self) -> Vec<(WorktreeId, Arc<RelPath>, &dyn Any)>;
     fn set_global_value(&mut self, value: Box<dyn Any>);
     fn set_local_value(&mut self, root_id: WorktreeId, path: Arc<RelPath>, value: Box<dyn Any>);
+    fn clear_local_value(&mut self, root_id: WorktreeId, path: &RelPath);
     fn clear_local_values(&mut self, root_id: WorktreeId);
     fn has_local_values(&self, root_id: WorktreeId) -> bool;
 }
@@ -1101,7 +1102,12 @@ impl SettingsStore {
                     .remove(&(root_id, directory_path.clone()))
                     .is_some();
                 self.file_errors
-                    .remove(&SettingsFile::Project((root_id, directory_path)));
+                    .remove(&SettingsFile::Project((root_id, directory_path.clone())));
+                if zed_settings_changed {
+                    for setting_value in self.setting_values.values_mut() {
+                        setting_value.clear_local_value(root_id, &directory_path);
+                    }
+                }
             }
             (
                 LocalSettingsPath::InWorktree(directory_path),
@@ -1690,6 +1696,18 @@ impl<T: Settings> AnySettingValue for SettingValue<T> {
         }
     }
 
+    fn clear_local_value(&mut self, root_id: WorktreeId, path: &RelPath) {
+        if let Some(ix) = self
+            .local_values
+            .iter()
+            .position(|(worktree_id, local_path, _)| {
+                *worktree_id == root_id && local_path.as_ref() == path
+            })
+        {
+            self.local_values.remove(ix);
+        }
+    }
+
     fn clear_local_values(&mut self, root_id: WorktreeId) {
         self.local_values
             .retain(|(worktree_id, _, _)| *worktree_id != root_id);
@@ -1992,6 +2010,56 @@ mod tests {
                 path: rel_path("root2/something")
             })),
             &AutoUpdateSetting { auto_update: false }
+        );
+    }
+
+    #[gpui::test]
+    fn test_removed_local_settings_stop_applying(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &default_settings());
+        store.register_setting::<DefaultLanguageSettings>();
+
+        let worktree_id = WorktreeId::from_usize(1);
+        let settings_path = LocalSettingsPath::InWorktree(rel_path("project").into());
+        store
+            .set_local_settings(
+                worktree_id,
+                settings_path.clone(),
+                LocalSettingsKind::Settings,
+                Some(r#"{ "tab_size": 2 }"#),
+                cx,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.get::<DefaultLanguageSettings>(Some(SettingsLocation {
+                worktree_id,
+                path: rel_path("project/src/main.rs"),
+            })),
+            &DefaultLanguageSettings {
+                tab_size: 2.try_into().unwrap(),
+                preferred_line_length: 80,
+            }
+        );
+
+        store
+            .set_local_settings(
+                worktree_id,
+                settings_path,
+                LocalSettingsKind::Settings,
+                None,
+                cx,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.get::<DefaultLanguageSettings>(Some(SettingsLocation {
+                worktree_id,
+                path: rel_path("project/src/main.rs"),
+            })),
+            &DefaultLanguageSettings {
+                tab_size: 4.try_into().unwrap(),
+                preferred_line_length: 80,
+            }
         );
     }
 
