@@ -84,7 +84,7 @@ enum SignInState {
 pub struct State {
     credentials: Option<CodexCredentials>,
     sign_in_state: SignInState,
-    refresh_task: Option<Shared<Task<Result<CodexCredentials, Arc<anyhow::Error>>>>>,
+    refresh_task: Option<Shared<Task<Result<CodexCredentials, Arc<FreshCredentialsError>>>>>,
     load_task: Option<Shared<Task<Result<(), Arc<anyhow::Error>>>>>,
     credentials_provider: Arc<dyn CredentialsProvider>,
     http_client: Arc<dyn HttpClient>,
@@ -108,6 +108,49 @@ impl std::fmt::Display for RefreshError {
             RefreshError::Fatal(e) => write!(f, "{e}"),
             RefreshError::Transient(e) => write!(f, "{e}"),
         }
+    }
+}
+
+/// Error from loading fresh credentials, preserving whether a token
+/// refresh failure is fatal or transient, so callers that retry can
+/// tell a revoked refresh token apart from a failure that may heal.
+#[derive(Debug)]
+enum FreshCredentialsError {
+    Fatal(anyhow::Error),
+    Transient(anyhow::Error),
+    NoApiKey,
+}
+
+impl From<FreshCredentialsError> for LanguageModelCompletionError {
+    fn from(error: FreshCredentialsError) -> Self {
+        match error {
+            FreshCredentialsError::Fatal(error) | FreshCredentialsError::Transient(error) => {
+                LanguageModelCompletionError::Other(error)
+            }
+            FreshCredentialsError::NoApiKey => LanguageModelCompletionError::NoApiKey {
+                provider: PROVIDER_NAME,
+            },
+        }
+    }
+}
+
+/// Converts a shared refresh-task error into an owned error.
+///
+/// The shared task hands each waiter its own `Arc`, so unwrapping only
+/// works when this is the last waiter; otherwise the error is rebuilt
+/// from its message, with `{:#}` keeping the full context chain.
+fn fresh_credentials_error(error: Arc<FreshCredentialsError>) -> FreshCredentialsError {
+    match Arc::try_unwrap(error) {
+        Ok(error) => error,
+        Err(error) => match &*error {
+            FreshCredentialsError::Fatal(error) => {
+                FreshCredentialsError::Fatal(anyhow!("{error:#}"))
+            }
+            FreshCredentialsError::Transient(error) => {
+                FreshCredentialsError::Transient(anyhow!("{error:#}"))
+            }
+            FreshCredentialsError::NoApiKey => FreshCredentialsError::NoApiKey,
+        },
     }
 }
 
@@ -965,14 +1008,12 @@ async fn get_fresh_credentials(
     state: &WeakEntity<State>,
     http_client: &Arc<dyn HttpClient>,
     cx: &mut AsyncApp,
-) -> Result<CodexCredentials, LanguageModelCompletionError> {
+) -> Result<CodexCredentials, FreshCredentialsError> {
     let (creds, existing_task) = state
         .read_with(&*cx, |s, _| (s.credentials.clone(), s.refresh_task.clone()))
-        .map_err(LanguageModelCompletionError::Other)?;
+        .map_err(FreshCredentialsError::Transient)?;
 
-    let creds = creds.ok_or(LanguageModelCompletionError::NoApiKey {
-        provider: PROVIDER_NAME,
-    })?;
+    let creds = creds.ok_or(FreshCredentialsError::NoApiKey)?;
 
     if !creds.is_expired() {
         return Ok(creds);
@@ -980,9 +1021,7 @@ async fn get_fresh_credentials(
 
     // If another caller is already refreshing, await their result.
     if let Some(shared_task) = existing_task {
-        return shared_task
-            .await
-            .map_err(|e| LanguageModelCompletionError::Other(anyhow::anyhow!("{e}")));
+        return shared_task.await.map_err(fresh_credentials_error);
     }
 
     // We are the first caller to notice expiry — spawn the refresh task.
@@ -993,7 +1032,7 @@ async fn get_fresh_credentials(
     // Capture the generation so we can detect sign-outs that happened during refresh.
     let generation = state
         .read_with(&*cx, |s, _| s.auth_generation)
-        .map_err(LanguageModelCompletionError::Other)?;
+        .map_err(FreshCredentialsError::Transient)?;
 
     let shared_task = cx
         .spawn(async move |cx| {
@@ -1001,39 +1040,41 @@ async fn get_fresh_credentials(
 
             match result {
                 Ok(refreshed) => {
-                    let persist_result: Result<CodexCredentials, Arc<anyhow::Error>> = async {
-                        // Check if auth_generation changed (sign-out during refresh).
-                        let current_generation = state_clone
-                            .read_with(&*cx, |s, _| s.auth_generation)
-                            .map_err(|e| Arc::new(e))?;
-                        if current_generation != generation {
-                            return Err(Arc::new(anyhow!(
-                                "Sign-out occurred during token refresh"
-                            )));
+                    let persist_result: Result<CodexCredentials, Arc<FreshCredentialsError>> =
+                        async {
+                            // Check if auth_generation changed (sign-out during refresh).
+                            let current_generation = state_clone
+                                .read_with(&*cx, |s, _| s.auth_generation)
+                                .map_err(|e| Arc::new(FreshCredentialsError::Transient(e)))?;
+                            if current_generation != generation {
+                                return Err(Arc::new(FreshCredentialsError::Transient(anyhow!(
+                                    "Sign-out occurred during token refresh"
+                                ))));
+                            }
+
+                            let credentials_provider = state_clone
+                                .read_with(&*cx, |s, _| s.credentials_provider.clone())
+                                .map_err(|e| Arc::new(FreshCredentialsError::Transient(e)))?;
+
+                            let json = serde_json::to_vec(&refreshed).map_err(|e| {
+                                Arc::new(FreshCredentialsError::Transient(e.into()))
+                            })?;
+
+                            credentials_provider
+                                .write_credentials(CREDENTIALS_KEY, "Bearer", &json, &*cx)
+                                .await
+                                .map_err(|e| Arc::new(FreshCredentialsError::Transient(e)))?;
+
+                            state_clone
+                                .update(cx, |s, _| {
+                                    s.credentials = Some(refreshed.clone());
+                                    s.refresh_task = None;
+                                })
+                                .map_err(|e| Arc::new(FreshCredentialsError::Transient(e)))?;
+
+                            Ok(refreshed)
                         }
-
-                        let credentials_provider = state_clone
-                            .read_with(&*cx, |s, _| s.credentials_provider.clone())
-                            .map_err(|e| Arc::new(e))?;
-
-                        let json =
-                            serde_json::to_vec(&refreshed).map_err(|e| Arc::new(e.into()))?;
-
-                        credentials_provider
-                            .write_credentials(CREDENTIALS_KEY, "Bearer", &json, &*cx)
-                            .await
-                            .map_err(|e| Arc::new(e))?;
-
-                        state_clone
-                            .update(cx, |s, _| {
-                                s.credentials = Some(refreshed.clone());
-                                s.refresh_task = None;
-                            })
-                            .map_err(|e| Arc::new(e))?;
-
-                        Ok(refreshed)
-                    }
-                    .await;
+                        .await;
 
                     // Clear refresh_task on failure too.
                     if persist_result.is_err() {
@@ -1067,7 +1108,7 @@ async fn get_fresh_credentials(
                             .await
                             .log_err();
                     }
-                    Err(Arc::new(e))
+                    Err(Arc::new(FreshCredentialsError::Fatal(e)))
                 }
                 Err(RefreshError::Transient(e)) => {
                     log::warn!("ChatGPT subscription token refresh failed transiently: {e:?}");
@@ -1076,7 +1117,7 @@ async fn get_fresh_credentials(
                             s.refresh_task = None;
                         })
                         .ok();
-                    Err(Arc::new(e))
+                    Err(Arc::new(FreshCredentialsError::Transient(e)))
                 }
             }
         })
@@ -1087,11 +1128,9 @@ async fn get_fresh_credentials(
         .update(cx, |s, _| {
             s.refresh_task = Some(shared_task.clone());
         })
-        .map_err(LanguageModelCompletionError::Other)?;
+        .map_err(FreshCredentialsError::Transient)?;
 
-    shared_task
-        .await
-        .map_err(|e| LanguageModelCompletionError::Other(anyhow::anyhow!("{e}")))
+    shared_task.await.map_err(fresh_credentials_error)
 }
 
 #[derive(Deserialize)]
@@ -1267,7 +1306,13 @@ async fn fetch_model_catalog(
 ) -> Result<Vec<ChatGptModel>, CatalogRefreshError> {
     let credentials = get_fresh_credentials(state, http_client, cx)
         .await
-        .map_err(|error| CatalogRefreshError::Transient(anyhow!("{error}")))?;
+        .map_err(|error| match error {
+            FreshCredentialsError::Fatal(error) => CatalogRefreshError::Fatal(error),
+            FreshCredentialsError::Transient(error) => CatalogRefreshError::Transient(error),
+            FreshCredentialsError::NoApiKey => CatalogRefreshError::Fatal(anyhow!(
+                "ChatGPT subscription credentials are not available"
+            )),
+        })?;
     let request = list_models(http_client.as_ref(), &credentials, client_version);
     let timeout = cx
         .background_executor()
@@ -1524,10 +1569,7 @@ mod tests {
             .spawn(async move |mut cx| get_fresh_credentials(&weak, &http_clone, &mut cx).await)
             .await;
 
-        assert!(matches!(
-            result,
-            Err(LanguageModelCompletionError::NoApiKey { .. })
-        ));
+        assert!(matches!(result, Err(FreshCredentialsError::NoApiKey)));
     }
 
     #[gpui::test]
@@ -2164,6 +2206,81 @@ mod tests {
             1,
             "a rejected catalog request should not be retried"
         );
+
+        // A revoked refresh token must fail the refresh at once, with no
+        // retry timer and no further token endpoint request.
+        let token_request_count = Arc::new(AtomicUsize::new(0));
+        let catalog_request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let token_request_count = token_request_count.clone();
+            let catalog_request_count = catalog_request_count.clone();
+            move |request| {
+                let token_request_count = token_request_count.clone();
+                let catalog_request_count = catalog_request_count.clone();
+                async move {
+                    if request.uri().to_string().starts_with(OPENAI_TOKEN_URL) {
+                        token_request_count.fetch_add(1, Ordering::SeqCst);
+                        Ok(http_client::Response::builder()
+                            .status(401)
+                            .body(http_client::AsyncBody::from(r#"{"error":"invalid_grant"}"#))?)
+                    } else {
+                        catalog_request_count.fetch_add(1, Ordering::SeqCst);
+                        Ok(http_client::Response::builder().status(200).body(
+                            http_client::AsyncBody::from(
+                                serde_json::json!({
+                                    "models": [{
+                                        "slug": "gpt-5.6-luna",
+                                        "display_name": "GPT-5.6 Luna",
+                                        "default_reasoning_level": "medium",
+                                        "supported_reasoning_levels": [],
+                                        "visibility": "list",
+                                        "priority": 0,
+                                        "additional_speed_tiers": [],
+                                        "service_tiers": [],
+                                        "context_window": 372_000,
+                                        "max_context_window": null,
+                                        "input_modalities": ["text"]
+                                    }]
+                                })
+                                .to_string(),
+                            ),
+                        )?)
+                    }
+                }
+            }
+        });
+        let state = make_state(http_client, Some(make_expired_credentials()), cx);
+
+        let refresh_task = state.update(cx, |state, cx| state.refresh_model_catalog(cx));
+        let refresh_failed = Arc::new(Mutex::new(None));
+        let refresh_failed_clone = refresh_failed.clone();
+        cx.spawn(async move |_| {
+            *refresh_failed_clone.lock() = Some(refresh_task.await.is_err());
+        })
+        .detach();
+        cx.run_until_parked();
+
+        assert_eq!(
+            *refresh_failed.lock(),
+            Some(true),
+            "a revoked refresh token should fail the catalog refresh at once"
+        );
+        assert_eq!(
+            token_request_count.load(Ordering::SeqCst),
+            1,
+            "the token endpoint should be hit exactly once"
+        );
+        assert_eq!(
+            catalog_request_count.load(Ordering::SeqCst),
+            0,
+            "the catalog should not be requested once the refresh token is rejected"
+        );
+        cx.read(|cx| {
+            assert!(
+                !state.read(cx).is_authenticated(),
+                "credentials should be cleared on a fatal refresh failure"
+            );
+        });
     }
 
     #[gpui::test]
