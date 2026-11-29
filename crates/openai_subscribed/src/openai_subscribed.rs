@@ -51,6 +51,13 @@ const MODEL_CATALOG_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The authenticated catalog can take tens of seconds to respond, so the request
 /// keeps running in the background well past [`MODEL_CATALOG_WAIT_TIMEOUT`].
 const MODEL_CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Delay before the first retry of a failed catalog refresh, doubled after
+/// each failed attempt up to [`MODEL_CATALOG_RETRY_MAX_DELAY`].
+const MODEL_CATALOG_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
+/// Longest delay between catalog refresh retries.
+const MODEL_CATALOG_RETRY_MAX_DELAY: Duration = Duration::from_secs(32);
+/// How many times a failed catalog refresh is retried before giving up.
+const MODEL_CATALOG_RETRY_MAX_ATTEMPTS: u32 = 5;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct CodexCredentials {
@@ -100,6 +107,25 @@ impl std::fmt::Display for RefreshError {
         match self {
             RefreshError::Fatal(e) => write!(f, "{e}"),
             RefreshError::Transient(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Whether a failed model catalog fetch is worth retrying.
+///
+/// Transport errors, 5xx responses, rate limiting, and timeouts are
+/// transient: the network or the backend may recover on its own. Other
+/// failures, such as a rejected token or an unparsable response, will not
+/// be fixed by trying again.
+enum CatalogRefreshError {
+    Transient(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+impl CatalogRefreshError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            CatalogRefreshError::Transient(error) | CatalogRefreshError::Fatal(error) => error,
         }
     }
 }
@@ -240,6 +266,13 @@ impl State {
         self.load_task.clone()
     }
 
+    /// Refreshes the account model catalog, retrying transient failures in
+    /// the background with capped backoff.
+    ///
+    /// A failed startup fetch no longer leaves the picker on the built-in
+    /// models until the next sign-in: the refresh keeps trying while the
+    /// endpoint is unreachable, and stops once it succeeds, once a newer
+    /// refresh supersedes it, or once the user signs out.
     fn refresh_model_catalog(
         &mut self,
         cx: &mut Context<Self>,
@@ -250,45 +283,47 @@ impl State {
         let client_version = self.client_version.clone();
 
         cx.spawn(async move |this, cx| {
-            let result = async {
-                let credentials = get_fresh_credentials(&this, &http_client, cx)
-                    .await
-                    .map_err(|error| anyhow!("{error}"))?;
-                let request =
-                    list_models(http_client.as_ref(), &credentials, client_version.as_ref());
-                let timeout = cx
-                    .background_executor()
-                    .timer(MODEL_CATALOG_REQUEST_TIMEOUT);
-                futures::select! {
-                    result = request.fuse() => result,
-                    () = timeout.fuse() => Err(anyhow!(
-                        "ChatGPT models request timed out after {MODEL_CATALOG_REQUEST_TIMEOUT:?}"
-                    )),
-                }
-            }
-            .await;
-
-            match result {
-                Ok(models) => this
-                    .update(cx, |state, cx| {
-                        if state.model_catalog_generation == model_catalog_generation {
-                            state.available_models = models;
-                            state.last_model_catalog_error = None;
-                            cx.notify();
+            let mut attempt = 0;
+            loop {
+                match fetch_model_catalog(&this, &http_client, &client_version, cx).await {
+                    Ok(models) => {
+                        return this
+                            .update(cx, |state, cx| {
+                                if state.model_catalog_generation == model_catalog_generation {
+                                    state.available_models = models;
+                                    state.last_model_catalog_error = None;
+                                    cx.notify();
+                                }
+                            })
+                            .map_err(Arc::new);
+                    }
+                    Err(error) => {
+                        let is_transient = matches!(error, CatalogRefreshError::Transient(_));
+                        let error = Arc::new(error.into_error());
+                        this.update(cx, |state, cx| {
+                            if state.model_catalog_generation == model_catalog_generation {
+                                state.last_model_catalog_error =
+                                    Some(format!("Failed to load models: {error:#}").into());
+                                cx.notify();
+                            }
+                        })
+                        .map_err(Arc::new)?;
+                        if !is_transient || attempt >= MODEL_CATALOG_RETRY_MAX_ATTEMPTS {
+                            return Err(error);
                         }
-                    })
-                    .map_err(Arc::new),
-                Err(error) => {
-                    let error = Arc::new(error);
-                    this.update(cx, |state, cx| {
-                        if state.model_catalog_generation == model_catalog_generation {
-                            state.last_model_catalog_error =
-                                Some(format!("Failed to load models: {error:#}").into());
-                            cx.notify();
+                        let delay = model_catalog_retry_delay(attempt);
+                        attempt += 1;
+                        cx.background_executor().timer(delay).await;
+                        let Ok(still_current) = this.update(cx, |state, _| {
+                            state.model_catalog_generation == model_catalog_generation
+                                && state.is_authenticated()
+                        }) else {
+                            return Ok(());
+                        };
+                        if !still_current {
+                            return Ok(());
                         }
-                    })
-                    .map_err(Arc::new)?;
-                    Err(error)
+                    }
                 }
             }
         })
@@ -691,7 +726,7 @@ async fn list_models(
     http_client: &dyn HttpClient,
     credentials: &CodexCredentials,
     client_version: &str,
-) -> Result<Vec<ChatGptModel>> {
+) -> Result<Vec<ChatGptModel>, CatalogRefreshError> {
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("client_version", client_version)
         .finish();
@@ -707,31 +742,44 @@ async fn list_models(
         )
         .extra_headers(&extra_headers)
         .body(AsyncBody::default())
-        .context("failed to build ChatGPT models request")?;
-    let mut response = http_client
-        .send(request)
-        .await
-        .context("failed to request ChatGPT models")?;
+        .map_err(|error| {
+            CatalogRefreshError::Fatal(
+                anyhow!(error).context("failed to build ChatGPT models request"),
+            )
+        })?;
+    let mut response = http_client.send(request).await.map_err(|error| {
+        CatalogRefreshError::Transient(error.context("failed to request ChatGPT models"))
+    })?;
     let status = response.status();
     let mut body = String::new();
     smol::io::AsyncReadExt::read_to_string(response.body_mut(), &mut body)
         .await
-        .context("failed to read ChatGPT models response")?;
+        .map_err(|error| {
+            CatalogRefreshError::Transient(
+                anyhow!(error).context("failed to read ChatGPT models response"),
+            )
+        })?;
     if !status.is_success() {
-        return Err(anyhow!(
-            "ChatGPT models request failed (HTTP {status}): {body}"
-        ));
+        let error = anyhow!("ChatGPT models request failed (HTTP {status}): {body}");
+        if status.is_server_error() || status == http_client::StatusCode::TOO_MANY_REQUESTS {
+            return Err(CatalogRefreshError::Transient(error));
+        }
+        return Err(CatalogRefreshError::Fatal(error));
     }
 
     let mut models = serde_json::from_str::<ModelsResponse>(&body)
-        .context("failed to parse ChatGPT models response")?
+        .map_err(|error| {
+            CatalogRefreshError::Fatal(
+                anyhow!(error).context("failed to parse ChatGPT models response"),
+            )
+        })?
         .models;
     models.retain(|model| model.visibility == ModelVisibility::List);
     models.sort_by_key(|model| model.priority);
     if models.is_empty() {
-        return Err(anyhow!(
+        return Err(CatalogRefreshError::Fatal(anyhow!(
             "ChatGPT models response did not contain any picker-visible models"
-        ));
+        )));
     }
     Ok(models.into_iter().map(ChatGptModel::from).collect())
 }
@@ -1208,6 +1256,36 @@ fn log_model_catalog_error(result: Result<(), Arc<anyhow::Error>>) {
     if let Err(error) = result {
         log::warn!("Failed to refresh ChatGPT models: {error:#}");
     }
+}
+
+/// Fetches the account model catalog once, using fresh credentials.
+async fn fetch_model_catalog(
+    state: &WeakEntity<State>,
+    http_client: &Arc<dyn HttpClient>,
+    client_version: &str,
+    cx: &mut AsyncApp,
+) -> Result<Vec<ChatGptModel>, CatalogRefreshError> {
+    let credentials = get_fresh_credentials(state, http_client, cx)
+        .await
+        .map_err(|error| CatalogRefreshError::Transient(anyhow!("{error}")))?;
+    let request = list_models(http_client.as_ref(), &credentials, client_version);
+    let timeout = cx
+        .background_executor()
+        .timer(MODEL_CATALOG_REQUEST_TIMEOUT);
+    futures::select! {
+        result = request.fuse() => result,
+        () = timeout.fuse() => Err(CatalogRefreshError::Transient(anyhow!(
+            "ChatGPT models request timed out after {MODEL_CATALOG_REQUEST_TIMEOUT:?}"
+        ))),
+    }
+}
+
+/// Delay before retrying a failed catalog fetch, doubling after each
+/// failed attempt up to [`MODEL_CATALOG_RETRY_MAX_DELAY`].
+fn model_catalog_retry_delay(attempt: u32) -> Duration {
+    MODEL_CATALOG_RETRY_BASE_DELAY
+        .saturating_mul(2u32.saturating_pow(attempt))
+        .min(MODEL_CATALOG_RETRY_MAX_DELAY)
 }
 
 async fn refresh_token(
@@ -1931,10 +2009,18 @@ mod tests {
 
     #[gpui::test]
     async fn test_model_catalog_failure_preserves_fallback_models(cx: &mut TestAppContext) {
-        let http_client = FakeHttpClient::create(|_| async move {
-            Ok(http_client::Response::builder()
-                .status(500)
-                .body(http_client::AsyncBody::from("backend unavailable"))?)
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let request_count = request_count.clone();
+            move |_| {
+                let request_count = request_count.clone();
+                async move {
+                    request_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(http_client::Response::builder()
+                        .status(500)
+                        .body(http_client::AsyncBody::from("backend unavailable"))?)
+                }
+            }
         });
         let state = make_state(http_client, Some(make_fresh_credentials()), cx);
         let fallback_model_ids = cx.read(|cx| {
@@ -1947,10 +2033,19 @@ mod tests {
                 .collect::<Vec<_>>()
         });
 
-        state
-            .update(cx, |state, cx| state.refresh_model_catalog(cx))
-            .await
-            .expect_err("model discovery should fail");
+        let refresh_task = state.update(cx, |state, cx| state.refresh_model_catalog(cx));
+        cx.run_until_parked();
+        for _ in 0..MODEL_CATALOG_RETRY_MAX_ATTEMPTS {
+            cx.executor().advance_clock(Duration::from_secs(60));
+            cx.run_until_parked();
+        }
+        refresh_task.await.expect_err("model discovery should fail");
+
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            1 + MODEL_CATALOG_RETRY_MAX_ATTEMPTS as usize,
+            "a transient failure should be retried up to the cap"
+        );
 
         cx.read(|cx| {
             let state = state.read(cx);
@@ -1970,6 +2065,108 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_model_catalog_retries_after_transient_failure(cx: &mut TestAppContext) {
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let request_count = request_count.clone();
+            move |_| {
+                let request_count = request_count.clone();
+                async move {
+                    if request_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(anyhow!(
+                            "failed to lookup address information: temporary failure in name resolution"
+                        ));
+                    }
+                    Ok(http_client::Response::builder().status(200).body(
+                        http_client::AsyncBody::from(
+                            serde_json::json!({
+                                "models": [{
+                                    "slug": "gpt-recovered-model",
+                                    "display_name": "Recovered Model",
+                                    "default_reasoning_level": "medium",
+                                    "supported_reasoning_levels": [],
+                                    "visibility": "list",
+                                    "priority": 0,
+                                    "additional_speed_tiers": [],
+                                    "service_tiers": [],
+                                    "context_window": 128_000,
+                                    "max_context_window": null,
+                                    "input_modalities": ["text"]
+                                }]
+                            })
+                            .to_string(),
+                        ),
+                    )?)
+                }
+            }
+        });
+        let state = make_state(http_client, Some(make_fresh_credentials()), cx);
+
+        let refresh_task = state.update(cx, |state, cx| state.refresh_model_catalog(cx));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert!(
+                state.model_catalog_error().is_some(),
+                "the failed first attempt should be reported"
+            );
+        });
+
+        cx.executor().advance_clock(MODEL_CATALOG_RETRY_BASE_DELAY);
+        cx.run_until_parked();
+        refresh_task
+            .await
+            .expect("model discovery should succeed once the endpoint is reachable again");
+
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert_eq!(
+                state
+                    .available_models()
+                    .iter()
+                    .map(ChatGptModel::id)
+                    .collect::<Vec<_>>(),
+                ["gpt-recovered-model"]
+            );
+            assert!(state.model_catalog_error().is_none());
+        });
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            2,
+            "the catalog should be fetched again after the transient failure"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_model_catalog_fatal_failure_does_not_retry(cx: &mut TestAppContext) {
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let request_count = request_count.clone();
+            move |_| {
+                let request_count = request_count.clone();
+                async move {
+                    request_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(http_client::Response::builder()
+                        .status(401)
+                        .body(http_client::AsyncBody::from("invalid token"))?)
+                }
+            }
+        });
+        let state = make_state(http_client, Some(make_fresh_credentials()), cx);
+
+        state
+            .update(cx, |state, cx| state.refresh_model_catalog(cx))
+            .await
+            .expect_err("model discovery should fail on an unauthorized response");
+
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            1,
+            "a rejected catalog request should not be retried"
+        );
+    }
+
+    #[gpui::test]
     async fn test_model_catalog_request_times_out(cx: &mut TestAppContext) {
         let http_client = FakeHttpClient::create(|_| {
             futures::future::pending::<Result<http_client::Response<AsyncBody>>>()
@@ -1978,8 +2175,11 @@ mod tests {
 
         let refresh_task = state.update(cx, |state, cx| state.refresh_model_catalog(cx));
         cx.run_until_parked();
-        cx.executor().advance_clock(MODEL_CATALOG_REQUEST_TIMEOUT);
-        cx.run_until_parked();
+        for _ in 0..=MODEL_CATALOG_RETRY_MAX_ATTEMPTS {
+            cx.executor()
+                .advance_clock(MODEL_CATALOG_REQUEST_TIMEOUT + Duration::from_secs(60));
+            cx.run_until_parked();
+        }
 
         let error = refresh_task
             .await
