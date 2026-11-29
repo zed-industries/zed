@@ -3334,10 +3334,13 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn command_to_shell_string(command: &Command) -> String {
-    let mut command_parts = vec![command.get_program().display().to_string()];
-    command_parts.extend(command.get_args().map(|arg| arg.display().to_string()));
-    command_parts.join(" ")
+pub(crate) fn command_to_shell_string(command: &Command) -> String {
+    // Single-quote each token so the embedded command keeps its original argv
+    std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|arg| shell_single_quote(&arg.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn post_start_marker_script(started_at: &str, script_commands: HashMap<String, Command>) -> String {
@@ -3464,6 +3467,8 @@ mod test {
     use serde_json_lenient::Value;
     use util::{command::Command, paths::SanitizedPath};
 
+    #[cfg(not(target_os = "windows"))]
+    use crate::devcontainer_json::LifecycleScript;
     use crate::{
         DevContainerConfig, DevContainerContext,
         command_json::CommandRunner,
@@ -4069,7 +4074,7 @@ mod test {
         assert!(post_start_script.contains("marker=\"$marker_directory/.postStartCommandMarker\""));
         assert!(!post_start_script.contains("/tmp/zed-devcontainer"));
         assert!(post_start_script.contains(
-            "echo post-start\ncommand_status=$?\n[ \"$command_status\" -eq 0 ] || exit \"$command_status\""
+            "'echo post-start'\ncommand_status=$?\n[ \"$command_status\" -eq 0 ] || exit \"$command_status\""
         ));
         assert!(
             post_start_script.find("echo post-start").unwrap()
@@ -4086,6 +4091,34 @@ mod test {
                 .get_args()
                 .collect::<Vec<_>>(),
             vec![OsStr::new("-c"), OsStr::new("echo post-attach")]
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn post_start_marker_script_preserves_quoted_string_arguments() {
+        let lifecycle_script = serde_json_lenient::from_str::<LifecycleScript>(
+            r#""printf '%s\\n' 'store --file ~/.git-credentials' \"it's quoted\" ''""#,
+        )
+        .unwrap();
+        let script = super::post_start_marker_script(
+            "2026-06-23T10:00:00Z",
+            lifecycle_script.script_commands(),
+        );
+        let home_directory = temporary_home_directory("post-start-quoted-arguments");
+
+        let output = run_shell_script(&script, &home_directory);
+        std_fs::remove_dir_all(home_directory).expect("temporary home should be removed");
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "store --file ~/.git-credentials\nit's quoted\n\n"
         );
     }
 
