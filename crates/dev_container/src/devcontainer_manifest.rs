@@ -59,6 +59,7 @@ struct DevContainerManifest {
     config_directory: PathBuf,
     file_name: String,
     root_image: Option<DockerInspect>,
+    dockerfile_image_user: Option<String>,
     features_build_info: Option<FeaturesBuildInfo>,
     features: Vec<FeatureManifest>,
 }
@@ -105,6 +106,7 @@ impl DevContainerManifest {
             config_directory: devcontainer_directory.to_path_buf(),
             file_name: file_name.to_string(),
             root_image: None,
+            dockerfile_image_user: None,
             features_build_info: None,
             features: Vec::new(),
         })
@@ -328,13 +330,20 @@ impl DevContainerManifest {
     /// - The image sourced in the docker-compose main service, if one is specified
     /// - The image sourced in the docker-compose main service dockerfile, if one is specified
     /// If no such image is available, return an error
-    async fn get_base_image_from_config(&self) -> Result<String, DevContainerError> {
-        match self.dev_container().build_type() {
+    async fn get_base_image_from_config(&mut self) -> Result<String, DevContainerError> {
+        let build_type = self.dev_container().build_type();
+        match build_type {
             DevContainerBuildType::Image(image) => {
+                self.dockerfile_image_user = None;
                 return Ok(image);
             }
             DevContainerBuildType::Dockerfile(build) => {
+                // Expand once and derive both the base image and the final USER
+                // from the same content. A second expansion here costs an extra
+                // `docker compose config` per build for compose projects.
                 let dockerfile_contents = self.expanded_dockerfile_content().await?;
+                self.dockerfile_image_user =
+                    image_user_from_dockerfile(&dockerfile_contents, &build.target);
                 return image_from_dockerfile(dockerfile_contents, &build.target).ok_or_else(
                     || {
                         log::error!("Unable to find base image in Dockerfile");
@@ -344,24 +353,25 @@ impl DevContainerManifest {
             }
             DevContainerBuildType::DockerCompose => {
                 let docker_compose_manifest = self.docker_compose_manifest().await?;
-                let (_, main_service) = find_primary_service(&docker_compose_manifest, &self)?;
+                let (_, main_service) = find_primary_service(&docker_compose_manifest, self)?;
 
-                if let Some(_) = main_service
+                if main_service
                     .build
                     .as_ref()
                     .and_then(|b| b.dockerfile.as_ref())
+                    .is_some()
                 {
+                    let target = main_service.build.as_ref().and_then(|b| b.target.clone());
                     let dockerfile_contents = self.expanded_dockerfile_content().await?;
-                    return image_from_dockerfile(
-                        dockerfile_contents,
-                        &main_service.build.as_ref().and_then(|b| b.target.clone()),
-                    )
-                    .ok_or_else(|| {
+                    self.dockerfile_image_user =
+                        image_user_from_dockerfile(&dockerfile_contents, &target);
+                    return image_from_dockerfile(dockerfile_contents, &target).ok_or_else(|| {
                         log::error!("Unable to find base image in Dockerfile");
                         DevContainerError::DevContainerParseFailed
                     });
                 }
                 if let Some(image) = &main_service.image {
+                    self.dockerfile_image_user = None;
                     return Ok(image.to_string());
                 }
 
@@ -373,6 +383,23 @@ impl DevContainerManifest {
                 return Err(DevContainerError::NotInValidProject);
             }
         }
+    }
+
+    /// The user the features image should be left running as. A Dockerfile's
+    /// target stage takes precedence over the base image it was built from,
+    /// because `FROM base AS final`-style Dockerfiles commonly set their own
+    /// `USER` that the base image does not have.
+    fn features_image_user(&self) -> String {
+        self.dockerfile_image_user
+            .clone()
+            .filter(|user| !user.is_empty())
+            .or_else(|| {
+                self.root_image
+                    .as_ref()
+                    .and_then(|docker_image| docker_image.config.image_user.clone())
+                    .filter(|user| !user.is_empty())
+            })
+            .unwrap_or_else(|| "root".to_string())
     }
 
     async fn copy_local_feature(
@@ -429,17 +456,39 @@ impl DevContainerManifest {
     }
 
     async fn download_feature_and_dockerfile_resources(&mut self) -> Result<(), DevContainerError> {
-        let dev_container = match &self.config {
-            ConfigStatus::Deserialized(_) => {
-                log::error!(
-                    "Dev container has not yet been parsed for variable expansion. Cannot yet download resources"
-                );
-                return Err(DevContainerError::DevContainerParseFailed);
-            }
-            ConfigStatus::VariableParsed(dev_container) => dev_container,
-        };
+        if !matches!(&self.config, ConfigStatus::VariableParsed(_)) {
+            log::error!(
+                "Dev container has not yet been parsed for variable expansion. Cannot yet download resources"
+            );
+            return Err(DevContainerError::DevContainerParseFailed);
+        }
+        // `get_base_image_from_config` needs `&mut self` to cache the resolved
+        // Dockerfile user, so re-acquire the config reference afterwards.
         let root_image_tag = self.get_base_image_from_config().await?;
+        let dev_container = match &self.config {
+            ConfigStatus::VariableParsed(dev_container) => dev_container,
+            ConfigStatus::Deserialized(_) => unreachable!(),
+        };
         let root_image = self.docker_client.inspect(&root_image_tag).await?;
+
+        // The reference CLI resolves one effective user (`findUserStatement`
+        // || Config.User || 'root') and feeds it to both the features image and
+        // the containerUser/remoteUser fallbacks. An empty Config.User means
+        // "unset" on older Docker APIs, so it must not shadow that fallback.
+        let image_user = self
+            .dockerfile_image_user
+            .clone()
+            .filter(|user| !user.is_empty())
+            .or_else(|| {
+                root_image
+                    .config
+                    .image_user
+                    .clone()
+                    .filter(|user| !user.is_empty())
+            })
+            .unwrap_or_else(|| "root".to_string());
+        let mut user_context_image = root_image.clone();
+        user_context_image.config.image_user = Some(image_user.clone());
 
         let temp_base = std::env::temp_dir().join("devcontainer-zed");
         let timestamp = std::time::SystemTime::now()
@@ -479,8 +528,8 @@ impl DevContainerManifest {
             None => &HashMap::new(),
         };
 
-        let container_user = get_container_user_from_config(&root_image, self)?;
-        let remote_user = get_remote_user_from_config(&root_image, self)?;
+        let container_user = get_container_user_from_config(&user_context_image, self)?;
+        let remote_user = get_remote_user_from_config(&user_context_image, self)?;
 
         let builtin_env_content = format!(
             "_CONTAINER_USER={}\n_REMOTE_USER={}\n",
@@ -1109,7 +1158,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                         "_DEV_CONTAINERS_BASE_IMAGE".to_string(),
                         "dev_container_auto_added_stage_label".to_string(),
                     ),
-                    ("_DEV_CONTAINERS_IMAGE_USER".to_string(), "root".to_string()),
+                    (
+                        "_DEV_CONTAINERS_IMAGE_USER".to_string(),
+                        self.features_image_user(),
+                    ),
                 ])
             } else {
                 HashMap::from([
@@ -1118,7 +1170,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                         "_DEV_CONTAINERS_BASE_IMAGE".to_string(),
                         "dev_container_auto_added_stage_label".to_string(),
                     ),
-                    ("_DEV_CONTAINERS_IMAGE_USER".to_string(), "root".to_string()),
+                    (
+                        "_DEV_CONTAINERS_IMAGE_USER".to_string(),
+                        self.features_image_user(),
+                    ),
                 ])
             };
 
@@ -1217,13 +1272,19 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                 let build_args = if !supports_buildkit {
                     HashMap::from([
                         ("_DEV_CONTAINERS_BASE_IMAGE".to_string(), image.clone()),
-                        ("_DEV_CONTAINERS_IMAGE_USER".to_string(), "root".to_string()),
+                        (
+                            "_DEV_CONTAINERS_IMAGE_USER".to_string(),
+                            self.features_image_user(),
+                        ),
                     ])
                 } else {
                     HashMap::from([
                         ("BUILDKIT_INLINE_CACHE".to_string(), "1".to_string()),
                         ("_DEV_CONTAINERS_BASE_IMAGE".to_string(), image.clone()),
-                        ("_DEV_CONTAINERS_IMAGE_USER".to_string(), "root".to_string()),
+                        (
+                            "_DEV_CONTAINERS_IMAGE_USER".to_string(),
+                            self.features_image_user(),
+                        ),
                     ])
                 };
 
@@ -1932,15 +1993,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             ]);
         }
 
+        let image_user = self.features_image_user();
         command.args([
             "--build-arg",
-            &format!(
-                "_DEV_CONTAINERS_IMAGE_USER={}",
-                self.root_image
-                    .as_ref()
-                    .and_then(|docker_image| docker_image.config.image_user.as_ref())
-                    .unwrap_or(&"root".to_string())
-            ),
+            &format!("_DEV_CONTAINERS_IMAGE_USER={}", image_user),
         ]);
 
         command.args([
@@ -3231,6 +3287,77 @@ fn image_from_dockerfile(dockerfile_contents: String, target: &Option<String>) -
     }
 }
 
+/// Returns the user a Dockerfile's selected stage ends up running as: the
+/// last `USER` instruction in that stage, walking back through parent stages
+/// (`FROM base AS final`) when a stage sets none. A `USER` that still contains
+/// a variable after build-arg expansion is returned as `None` so the caller
+/// falls back to the base image's user; taking an earlier literal instead
+/// would regress Dockerfiles such as `USER root` followed by `USER ${NB_UID}`.
+/// `USER` lines inside a `\`-continued instruction are ignored.
+fn image_user_from_dockerfile(
+    dockerfile_contents: &str,
+    target: &Option<String>,
+) -> Option<String> {
+    struct Stage<'a> {
+        image: &'a str,
+        alias: Option<&'a str>,
+        user: Option<&'a str>,
+    }
+
+    let mut stages: Vec<Stage> = Vec::new();
+    let mut continued = false;
+    for line in dockerfile_contents.lines() {
+        if !continued {
+            if let Some(parsed) = parse_from_line(line) {
+                stages.push(Stage {
+                    image: parsed.image,
+                    alias: parsed.alias,
+                    user: None,
+                });
+            } else {
+                let mut tokens = line.split_whitespace();
+                if let Some(keyword) = tokens.next() {
+                    if keyword.eq_ignore_ascii_case("USER") {
+                        if let Some(user) = tokens.next() {
+                            if !user.starts_with('#') {
+                                if let Some(stage) = stages.last_mut() {
+                                    stage.user = Some(user);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        continued = line.trim_end().ends_with('\\');
+    }
+
+    let start_index = match target {
+        Some(target) => stages.iter().rposition(|stage| {
+            stage
+                .alias
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(target))
+        })?,
+        None => stages.len().checked_sub(1)?,
+    };
+
+    // Walk back through parent stages (`FROM base AS final`) when a stage
+    // does not set its own user, mirroring `image_from_dockerfile`'s
+    // resolution of the base image.
+    let mut index = start_index;
+    loop {
+        let stage = stages.get(index)?;
+        if let Some(user) = stage.user {
+            return (!user.contains('$')).then(|| user.to_string());
+        }
+        index = stages[..index].iter().rposition(|previous| {
+            previous
+                .alias
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(stage.image))
+        })?;
+    }
+}
+
 fn get_remote_user_from_config(
     docker_config: &DockerInspect,
     devcontainer: &DevContainerManifest,
@@ -3473,7 +3600,8 @@ mod test {
             ConfigStatus, DevContainerManifest, DockerBuildResources, DockerComposeResources,
             DockerInspect, dockerfile_inject_alias, escape_compose_interpolation,
             extract_feature_id, find_primary_service, get_remote_user_from_config,
-            image_from_dockerfile, is_local_feature_ref, resolve_compose_dockerfile,
+            image_from_dockerfile, image_user_from_dockerfile, is_local_feature_ref,
+            resolve_compose_dockerfile,
         },
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
@@ -4729,7 +4857,7 @@ RUN mkdir -p /tmp/dev-container-features
 COPY --from=dev_containers_feature_content_normalize /tmp/build-features/ /tmp/dev-container-features
 
 RUN \
-echo "_CONTAINER_USER_HOME=$( (command -v getent >/dev/null 2>&1 && getent passwd 'root' || grep -E '^root|^[^:]*:[^:]*:root:' /etc/passwd || true) | cut -d: -f6)" >> /tmp/dev-container-features/devcontainer-features.builtin.env && \
+echo "_CONTAINER_USER_HOME=$( (command -v getent >/dev/null 2>&1 && getent passwd 'node' || grep -E '^node|^[^:]*:[^:]*:node:' /etc/passwd || true) | cut -d: -f6)" >> /tmp/dev-container-features/devcontainer-features.builtin.env && \
 echo "_REMOTE_USER_HOME=$( (command -v getent >/dev/null 2>&1 && getent passwd 'node' || grep -E '^node|^[^:]*:[^:]*:node:' /etc/passwd || true) | cut -d: -f6)" >> /tmp/dev-container-features/devcontainer-features.builtin.env
 
 
@@ -6466,7 +6594,7 @@ RUN mkdir -p /tmp/dev-container-features
 COPY --from=dev_containers_feature_content_normalize /tmp/build-features/ /tmp/dev-container-features
 
 RUN \
-echo "_CONTAINER_USER_HOME=$( (command -v getent >/dev/null 2>&1 && getent passwd 'root' || grep -E '^root|^[^:]*:[^:]*:root:' /etc/passwd || true) | cut -d: -f6)" >> /tmp/dev-container-features/devcontainer-features.builtin.env && \
+echo "_CONTAINER_USER_HOME=$( (command -v getent >/dev/null 2>&1 && getent passwd 'node' || grep -E '^node|^[^:]*:[^:]*:node:' /etc/passwd || true) | cut -d: -f6)" >> /tmp/dev-container-features/devcontainer-features.builtin.env && \
 echo "_REMOTE_USER_HOME=$( (command -v getent >/dev/null 2>&1 && getent passwd 'node' || grep -E '^node|^[^:]*:[^:]*:node:' /etc/passwd || true) | cut -d: -f6)" >> /tmp/dev-container-features/devcontainer-features.builtin.env
 
 
@@ -7086,6 +7214,299 @@ FROM ${IMAGE} AS production
         assert_eq!(
             image_from_dockerfile(dockerfile, &Some("final".to_string())),
             Some("scratch".to_string())
+        );
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_last_stage() {
+        let dockerfile = "FROM ubuntu:24.04\nRUN useradd esp\nUSER esp\nWORKDIR /home/esp";
+        assert_eq!(
+            image_user_from_dockerfile(dockerfile, &None),
+            Some("esp".to_string())
+        );
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_target_stage() {
+        let dockerfile =
+            "FROM ubuntu:24.04 AS base\nUSER baseuser\nFROM base AS final\nUSER finaluser";
+        assert_eq!(
+            image_user_from_dockerfile(dockerfile, &Some("final".to_string())),
+            Some("finaluser".to_string())
+        );
+        assert_eq!(
+            image_user_from_dockerfile(dockerfile, &Some("base".to_string())),
+            Some("baseuser".to_string())
+        );
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_skips_non_literal_users() {
+        let dockerfile = "FROM ubuntu:24.04\nARG UNAME\nUSER ${UNAME}\nUSER $ROOT";
+        assert_eq!(image_user_from_dockerfile(dockerfile, &None), None);
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_unresolved_variable_falls_back() {
+        // A literal USER must not win over a later variable-based one: on a
+        // base with ENV NB_UID=1000 the container runs as 1000, not root.
+        let dockerfile = "FROM ubuntu:24.04\nUSER root\nUSER ${NB_UID}";
+        assert_eq!(image_user_from_dockerfile(dockerfile, &None), None);
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_inherits_parent_stage() {
+        let dockerfile = "FROM ubuntu:24.04 AS base\nUSER esp\nFROM base AS final";
+        assert_eq!(
+            image_user_from_dockerfile(dockerfile, &None),
+            Some("esp".to_string())
+        );
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_child_stage_overrides_parent() {
+        let dockerfile = "FROM ubuntu:24.04 AS base\nUSER esp\nFROM base AS final\nUSER root";
+        assert_eq!(
+            image_user_from_dockerfile(dockerfile, &None),
+            Some("root".to_string())
+        );
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_case_insensitive_instruction() {
+        let dockerfile = "FROM ubuntu:24.04\nuser esp";
+        assert_eq!(
+            image_user_from_dockerfile(dockerfile, &None),
+            Some("esp".to_string())
+        );
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_preserves_group() {
+        let dockerfile = "FROM ubuntu:24.04\nUSER esp:dialout";
+        assert_eq!(
+            image_user_from_dockerfile(dockerfile, &None),
+            Some("esp:dialout".to_string())
+        );
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_ignores_commented_user() {
+        let dockerfile = "FROM ubuntu:24.04\n# USER esp";
+        assert_eq!(image_user_from_dockerfile(dockerfile, &None), None);
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_ignores_continued_instruction_body() {
+        let dockerfile = "FROM ubuntu:24.04\nRUN echo one \\\nUSER esp";
+        assert_eq!(image_user_from_dockerfile(dockerfile, &None), None);
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_missing_target() {
+        let dockerfile = "FROM ubuntu:24.04 AS base\nUSER esp";
+        assert_eq!(
+            image_user_from_dockerfile(dockerfile, &Some("nonexistent".to_string())),
+            None
+        );
+    }
+
+    #[test]
+    fn test_image_user_from_dockerfile_no_user() {
+        let dockerfile = "FROM ubuntu:24.04\nRUN echo hello";
+        assert_eq!(image_user_from_dockerfile(dockerfile, &None), None);
+    }
+
+    #[gpui::test]
+    async fn test_dockerfile_user_is_used_for_features_image(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        env_logger::try_init().ok();
+        let given_devcontainer_contents = r#"
+            {
+              "name": "cli-${devcontainerId}",
+              "build": {
+                "dockerfile": "Dockerfile",
+              },
+            }
+            "#;
+
+        let (test_dependencies, mut devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, given_devcontainer_contents)
+                .await
+                .unwrap();
+
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/Dockerfile"),
+                r#"
+FROM mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm
+RUN useradd -ms /bin/bash esp
+USER esp
+WORKDIR /home/esp
+                "#
+                .trim()
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest
+            .download_feature_and_dockerfile_resources()
+            .await
+            .unwrap();
+
+        // The Dockerfile's `USER esp` wins over the base image's `root`.
+        assert_eq!(devcontainer_manifest.features_image_user(), "esp");
+
+        let command = devcontainer_manifest.create_docker_build().unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args.iter()
+                .find_map(|arg| arg.strip_prefix("_DEV_CONTAINERS_IMAGE_USER=")),
+            Some("esp")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dockerfile_user_is_used_for_compose_features_image(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        env_logger::try_init().ok();
+        let given_devcontainer_contents = r#"
+            {
+              "name": "compose-${devcontainerId}",
+              "dockerComposeFile": "docker-compose.yml",
+              "service": "app",
+            }
+            "#;
+
+        let (test_dependencies, mut devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, given_devcontainer_contents)
+                .await
+                .unwrap();
+
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/docker-compose.yml"),
+                r#"
+services:
+    app:
+        build:
+            context: .
+            dockerfile: Dockerfile
+                "#
+                .trim()
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/Dockerfile"),
+                r#"
+FROM mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm
+RUN useradd -ms /bin/bash esp
+USER esp
+                "#
+                .trim()
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest
+            .download_feature_and_dockerfile_resources()
+            .await
+            .unwrap();
+
+        // Compose services built from a Dockerfile must resolve its `USER` too.
+        assert_eq!(devcontainer_manifest.features_image_user(), "esp");
+    }
+
+    #[gpui::test]
+    async fn test_compose_build_override_uses_dockerfile_user(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        env_logger::try_init().ok();
+        let given_devcontainer_contents = r#"
+            {
+              "name": "Rust and PostgreSQL",
+              "dockerComposeFile": "docker-compose.yml",
+              "service": "app",
+              "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}"
+            }
+            "#;
+
+        let (test_dependencies, mut devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, given_devcontainer_contents)
+                .await
+                .unwrap();
+
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/docker-compose.yml"),
+                r#"
+services:
+    app:
+        build:
+            context: .
+            dockerfile: Dockerfile
+        command: sleep infinity
+                "#
+                .trim()
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/Dockerfile"),
+                r#"
+FROM mcr.microsoft.com/devcontainers/rust:2-1-bookworm
+RUN useradd -ms /bin/bash esp
+USER esp
+                "#
+                .trim()
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let build_override = test_dependencies
+            .fs
+            .files()
+            .iter()
+            .find(|f| {
+                f.file_name()
+                    .is_some_and(|s| s.display().to_string() == "docker_compose_build.json")
+            })
+            .expect("docker_compose_build.json should be written")
+            .clone();
+        let build_override = test_dependencies.fs.load(&build_override).await.unwrap();
+        let build_config: DockerComposeConfig =
+            serde_json_lenient::from_str(&build_override).unwrap();
+        let args = build_config
+            .services
+            .get("app")
+            .and_then(|service| service.build.as_ref())
+            .and_then(|build| build.args.as_ref())
+            .expect("build override should have args");
+        assert_eq!(
+            args.get("_DEV_CONTAINERS_IMAGE_USER").map(String::as_str),
+            Some("esp")
         );
     }
 
