@@ -1,0 +1,78 @@
+name: Build Windows client (FreeBSD remote support)
+
+# Manual-only workflow: builds zed.exe on a GitHub-hosted Windows runner so the
+# client can connect to a FreeBSD host over SSH. Not part of upstream CI.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-windows-freebsd-remote-client
+  cancel-in-progress: true
+
+jobs:
+  build-windows-x86_64:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      CARGO_INCREMENTAL: "0"
+      # The upstream release profile uses thin LTO with codegen-units = 1, which
+      # takes hours on a 4 vCPU runner. Trade binary size for build time here.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+      CARGO_NET_RETRY: "10"
+      # Pin the version string to the v1.30.2 commit so the build is reproducible
+      # and matches the FreeBSD package's remote server version.
+      ZED_COMMIT_SHA: "610ea4b8de1c6e887f03563f067278002f41256e"
+    steps:
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          Get-PSDrive C | Select-Object Used, Free | Format-List
+          foreach ($path in @(
+            "$env:ProgramFiles\Android",
+            "$env:ProgramFiles\dotnet",
+            "$env:ProgramFiles\Microsoft\jdk*",
+            "C:\hostedtoolcache\windows\Java_*",
+            "C:\hostedtoolcache\windows\node"
+          )) {
+            if (Test-Path $path) {
+              Write-Host "removing $path"
+              Remove-Item -Path $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-PSDrive C | Select-Object Used, Free | Format-List
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          rustup show
+          cargo --version
+          git rev-parse HEAD
+
+      - name: Build zed.exe
+        shell: pwsh
+        run: cargo build --locked --release --package zed
+
+      - name: Report remote server file name
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path crates/zed/Cargo.toml -Pattern '^version = "(.+)"' -List).Matches.Groups[1].Value
+          Write-Host "Zed version: $version+stable.$env:ZED_COMMIT_SHA"
+          Write-Host "FreeBSD remote server file name:"
+          Write-Host "  ~/.zed_server/zed-remote-server-stable-$version+stable.$env:ZED_COMMIT_SHA"
+
+      - name: Show artifact
+        shell: pwsh
+        run: Get-Item target/release/zed.exe | Format-List Name, Length, LastWriteTime
+
+      - name: Upload zed.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-windows-x86_64-freebsd-remote
+          path: target/release/zed.exe
+          if-no-files-found: error
+          compression-level: 0
