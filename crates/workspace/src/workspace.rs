@@ -12647,9 +12647,6 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
         }
     }
 
-    struct GlobalResizeEdge(ResizeEdge);
-    impl Global for GlobalResizeEdge {}
-
     div()
         .id("window-backdrop")
         .bg(transparent_black())
@@ -12669,24 +12666,7 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
                     div.pr(theme::CLIENT_SIDE_DECORATION_SHADOW)
                 })
                 .when(is_resizable, |div| {
-                    div.on_mouse_move(move |e, window, cx| {
-                        let size = window.window_bounds().get_bounds().size;
-                        let pos = e.position;
-
-                        let new_edge =
-                            resize_edge(pos, theme::CLIENT_SIDE_DECORATION_SHADOW, size, tiling);
-
-                        let edge = cx.try_global::<GlobalResizeEdge>();
-                        if new_edge != edge.map(|edge| edge.0) {
-                            window
-                                .window_handle()
-                                .update(cx, |workspace, _, cx| {
-                                    cx.notify(workspace.entity_id());
-                                })
-                                .ok();
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Left, move |e, window, _| {
+                    div.on_mouse_down(MouseButton::Left, move |e, window, _| {
                         let size = window.window_bounds().get_bounds().size;
                         let pos = e.position;
 
@@ -12749,40 +12729,25 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
         .map(|div| match decorations {
             Decorations::Server => div,
             Decorations::Client { tiling, .. } if is_resizable => div.child(
+                // Cursor requests are resolved against hitboxes on every mouse move, so each
+                // resize region needs its own hitbox. Choosing one from the pointer position at
+                // paint time leaves the cursor stale until the next frame, because moving the
+                // pointer within the window does not necessarily invalidate it.
                 canvas(
-                    |_bounds, window, _| {
-                        window.insert_hitbox(
-                            Bounds::new(
-                                point(px(0.0), px(0.0)),
-                                window.window_bounds().get_bounds().size,
-                            ),
-                            HitboxBehavior::Normal,
-                        )
-                    },
-                    move |_bounds, hitbox, window, cx| {
-                        let mouse = window.mouse_position();
+                    move |_bounds, window, _| {
                         let size = window.window_bounds().get_bounds().size;
-                        let Some(edge) =
-                            resize_edge(mouse, theme::CLIENT_SIDE_DECORATION_SHADOW, size, tiling)
-                        else {
-                            return;
-                        };
-                        cx.set_global(GlobalResizeEdge(edge));
-                        window.set_cursor_style(
-                            match edge {
-                                ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
-                                ResizeEdge::Left | ResizeEdge::Right => {
-                                    CursorStyle::ResizeLeftRight
-                                }
-                                ResizeEdge::TopLeft | ResizeEdge::BottomRight => {
-                                    CursorStyle::ResizeUpLeftDownRight
-                                }
-                                ResizeEdge::TopRight | ResizeEdge::BottomLeft => {
-                                    CursorStyle::ResizeUpRightDownLeft
-                                }
-                            },
-                            &hitbox,
-                        );
+                        resize_edge_regions(size, theme::CLIENT_SIDE_DECORATION_SHADOW, tiling)
+                            .into_iter()
+                            .map(|(bounds, cursor)| {
+                                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                                (hitbox, cursor)
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    |_bounds, resize_hitboxes, window, _| {
+                        for (hitbox, cursor) in resize_hitboxes {
+                            window.set_cursor_style(cursor, &hitbox);
+                        }
                     },
                 )
                 .size_full()
@@ -12846,14 +12811,89 @@ fn resize_edge(
 
     if !tiling.top && pos.y < shadow_size {
         Some(ResizeEdge::Top)
-    } else if !tiling.bottom && pos.y > window_size.height - shadow_size {
+    } else if !tiling.bottom && pos.y >= window_size.height - shadow_size {
         Some(ResizeEdge::Bottom)
     } else if !tiling.left && pos.x < shadow_size {
         Some(ResizeEdge::Left)
-    } else if !tiling.right && pos.x > window_size.width - shadow_size {
+    } else if !tiling.right && pos.x >= window_size.width - shadow_size {
         Some(ResizeEdge::Right)
     } else {
         None
+    }
+}
+
+fn resize_edge_cursor(edge: ResizeEdge) -> CursorStyle {
+    match edge {
+        ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+        ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+    }
+}
+
+/// The window regions in which [`resize_edge`] starts a resize, paired with the cursor to show
+/// while the pointer is inside them.
+///
+/// Corners come after edges so that they take precedence where the regions overlap.
+fn resize_edge_regions(
+    window_size: Size<Pixels>,
+    shadow_size: Pixels,
+    tiling: Tiling,
+) -> Vec<(Bounds<Pixels>, CursorStyle)> {
+    let mut regions = Vec::with_capacity(8);
+    for (edge, enabled) in [
+        (ResizeEdge::Top, !tiling.top),
+        (ResizeEdge::Bottom, !tiling.bottom),
+        (ResizeEdge::Left, !tiling.left),
+        (ResizeEdge::Right, !tiling.right),
+        (ResizeEdge::TopLeft, !tiling.top),
+        (ResizeEdge::TopRight, !tiling.top),
+        (ResizeEdge::BottomLeft, !tiling.bottom),
+        (ResizeEdge::BottomRight, !tiling.bottom),
+    ] {
+        if enabled {
+            regions.push((
+                resize_edge_bounds(edge, window_size, shadow_size),
+                resize_edge_cursor(edge),
+            ));
+        }
+    }
+    regions
+}
+
+fn resize_edge_bounds(
+    edge: ResizeEdge,
+    window_size: Size<Pixels>,
+    shadow_size: Pixels,
+) -> Bounds<Pixels> {
+    let corner_size = size(shadow_size * 1.5, shadow_size * 1.5);
+    match edge {
+        ResizeEdge::Top => Bounds::new(Point::default(), size(window_size.width, shadow_size)),
+        ResizeEdge::Bottom => Bounds::new(
+            point(px(0.), window_size.height - shadow_size),
+            size(window_size.width, shadow_size),
+        ),
+        ResizeEdge::Left => Bounds::new(Point::default(), size(shadow_size, window_size.height)),
+        ResizeEdge::Right => Bounds::new(
+            point(window_size.width - shadow_size, px(0.)),
+            size(shadow_size, window_size.height),
+        ),
+        ResizeEdge::TopLeft => Bounds::new(Point::default(), corner_size),
+        ResizeEdge::TopRight => Bounds::new(
+            point(window_size.width - corner_size.width, px(0.)),
+            corner_size,
+        ),
+        ResizeEdge::BottomLeft => Bounds::new(
+            point(px(0.), window_size.height - corner_size.height),
+            corner_size,
+        ),
+        ResizeEdge::BottomRight => Bounds::new(
+            point(
+                window_size.width - corner_size.width,
+                window_size.height - corner_size.height,
+            ),
+            corner_size,
+        ),
     }
 }
 
@@ -13180,6 +13220,111 @@ mod tests {
     use settings::{SettingsStore, SplicingVec};
     use util::path;
     use util::rel_path::rel_path;
+
+    #[test]
+    fn test_resize_edge_regions_match_resize_drag_area() {
+        let shadow_size = theme::CLIENT_SIDE_DECORATION_SHADOW;
+        let tilings = [
+            Tiling::default(),
+            Tiling {
+                top: true,
+                ..Default::default()
+            },
+            Tiling {
+                left: true,
+                ..Default::default()
+            },
+            Tiling {
+                bottom: true,
+                ..Default::default()
+            },
+            Tiling {
+                right: true,
+                ..Default::default()
+            },
+            Tiling {
+                top: true,
+                bottom: true,
+                ..Default::default()
+            },
+            Tiling::tiled(),
+        ];
+        let mut cases = Vec::new();
+
+        // Sample the borders of a regular window at the resize boundaries.
+        let window_size = size(px(800.), px(600.));
+        let mut positions = Vec::new();
+        for x in [
+            0., 1., 5., 9., 9.5, 10., 14.5, 15., 16., 400., 784.5, 785., 789.5, 790., 795., 799.5,
+        ] {
+            for y in [
+                0., 1., 5., 9., 9.5, 10., 14.5, 15., 16., 300., 584.5, 585., 589.5, 590., 595.,
+                599.5,
+            ] {
+                positions.push(point(px(x), px(y)));
+            }
+        }
+        cases.push((window_size, positions));
+
+        // Exhaustively cover a window small enough for the corners to dominate the borders.
+        let window_size = size(px(60.), px(60.));
+        let mut positions = Vec::new();
+        for x in 0..120 {
+            for y in 0..120 {
+                positions.push(point(px(x as f32 / 2.), px(y as f32 / 2.)));
+            }
+        }
+        cases.push((window_size, positions));
+
+        for (window_size, positions) in cases {
+            for tiling in tilings {
+                let regions = resize_edge_regions(window_size, shadow_size, tiling);
+                for position in &positions {
+                    let expected = resize_edge(*position, shadow_size, window_size, tiling)
+                        .map(resize_edge_cursor);
+                    let actual = regions
+                        .iter()
+                        .rev()
+                        .find(|(bounds, _)| bounds.contains(position))
+                        .map(|(_, cursor)| *cursor);
+                    assert_eq!(
+                        actual, expected,
+                        "cursor region should match the resize area at {position:?} of {window_size:?} with {tiling:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_resize_edge_includes_bottom_and_right_boundaries() {
+        let window_size = size(px(800.), px(600.));
+        let shadow_size = theme::CLIENT_SIDE_DECORATION_SHADOW;
+        let tiling = Tiling::default();
+
+        assert_eq!(
+            resize_edge(point(px(400.), px(0.)), shadow_size, window_size, tiling),
+            Some(ResizeEdge::Top)
+        );
+        assert_eq!(
+            resize_edge(
+                point(px(400.), window_size.height - shadow_size),
+                shadow_size,
+                window_size,
+                tiling
+            ),
+            Some(ResizeEdge::Bottom)
+        );
+        assert_eq!(
+            resize_edge(
+                point(window_size.width - shadow_size, px(300.)),
+                shadow_size,
+                window_size,
+                tiling
+            ),
+            Some(ResizeEdge::Right)
+        );
+    }
 
     #[test]
     fn test_render_window_title_format_omits_empty_segments() {
