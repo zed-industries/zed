@@ -3467,6 +3467,8 @@ mod test {
     use serde_json_lenient::Value;
     use util::{command::Command, paths::SanitizedPath};
 
+    #[cfg(not(target_os = "windows"))]
+    use crate::devcontainer_json::LifecycleScript;
     use crate::{
         DevContainerConfig, DevContainerContext,
         command_json::CommandRunner,
@@ -4089,6 +4091,34 @@ mod test {
                 .get_args()
                 .collect::<Vec<_>>(),
             vec![OsStr::new("-c"), OsStr::new("echo post-attach")]
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn post_start_marker_script_preserves_quoted_string_arguments() {
+        let lifecycle_script = serde_json_lenient::from_str::<LifecycleScript>(
+            r#""printf '%s\\n' 'store --file ~/.git-credentials' \"it's quoted\" ''""#,
+        )
+        .unwrap();
+        let script = super::post_start_marker_script(
+            "2026-06-23T10:00:00Z",
+            lifecycle_script.script_commands(),
+        );
+        let home_directory = temporary_home_directory("post-start-quoted-arguments");
+
+        let output = run_shell_script(&script, &home_directory);
+        std_fs::remove_dir_all(home_directory).expect("temporary home should be removed");
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "store --file ~/.git-credentials\nit's quoted\n\n"
         );
     }
 
