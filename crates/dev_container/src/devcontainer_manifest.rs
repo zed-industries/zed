@@ -710,12 +710,14 @@ impl DevContainerManifest {
         let update_remote_user_uid = self.dev_container().update_remote_user_uid.unwrap_or(true);
         #[cfg(target_os = "windows")]
         let update_remote_user_uid = false;
+        let use_podman = self.docker_client.docker_cli() == "podman";
         let feature_layers: String = self
             .features
             .iter()
             .map(|manifest| {
                 manifest.generate_dockerfile_feature_layer(
                     use_buildkit,
+                    use_podman,
                     FEATURES_CONTAINER_TEMP_DEST_FOLDER,
                 )
             })
@@ -3493,6 +3495,8 @@ mod test {
     use serde_json_lenient::Value;
     use util::{command::Command, paths::SanitizedPath};
 
+    #[cfg(not(target_os = "windows"))]
+    use crate::devcontainer_json::LifecycleScript;
     use crate::{
         DevContainerConfig, DevContainerContext,
         command_json::CommandRunner,
@@ -4234,6 +4238,31 @@ mod test {
                 1
             );
         }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn lifecycle_command_preserves_quoted_string_arguments() {
+        let lifecycle_script = serde_json_lenient::from_str::<LifecycleScript>(
+            r#""printf '%s\\n' 'store --file ~/.git-credentials' \"it's quoted\" ''""#,
+        )
+        .unwrap();
+        let mut command = lifecycle_script
+            .script_commands()
+            .remove("default")
+            .unwrap();
+        let output = gpui::block_on(command.output()).unwrap();
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "store --file ~/.git-credentials\nit's quoted\n\n"
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -5004,6 +5033,59 @@ chmod +x ./install.sh
                     ),
                 ])
         }))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_spawns_devcontainer_with_dockerfile_features_and_podman(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        env_logger::try_init().ok();
+        let given_devcontainer_contents = r#"
+            {
+              "name": "cli-podman-selinux-test",
+              "image": "test_image:latest",
+              "features": {
+                "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+              },
+            }
+            "#;
+
+        let mut fake_docker = FakeDocker::new();
+        fake_docker.set_podman(true);
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(fake_docker),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            given_devcontainer_contents,
+        )
+        .await
+        .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let files = test_dependencies.fs.files();
+        let feature_dockerfile = files
+            .iter()
+            .find(|f| {
+                f.file_name()
+                    .is_some_and(|s| s.display().to_string() == "Dockerfile.extended")
+            })
+            .expect("to be found");
+        let feature_dockerfile = test_dependencies.fs.load(feature_dockerfile).await.unwrap();
+
+        assert_eq!(
+            feature_dockerfile
+                .lines()
+                .filter(|line| line.starts_with("RUN --mount="))
+                .collect::<Vec<_>>(),
+            [
+                r"RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./docker-in-docker_0,target=/tmp/build-features-src/docker-in-docker_0,Z \"
+            ]
+        );
     }
 
     // updateRemoteUserUID is treated as false in Windows, so this test will fail
