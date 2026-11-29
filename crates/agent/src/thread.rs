@@ -4967,7 +4967,7 @@ impl Thread {
                 None
             },
             compact_at_tokens: None,
-            max_output_tokens: None,
+            max_output_tokens: compaction_output_token_limit(model.max_output_tokens()),
         };
 
         request.messages.push(LanguageModelRequestMessage {
@@ -5157,6 +5157,19 @@ fn compaction_input_capacity(
     combined_limit.map_or(input_limit, |combined| {
         input_limit.min(combined.saturating_sub(output_limit.unwrap_or(0)))
     })
+}
+
+/// Compaction only needs a summary, so cap its completion budget to leave room
+/// for the replayed conversation even when the thread is near the limit.
+const COMPACTION_MAX_OUTPUT_TOKENS: u64 = 8_192;
+
+fn compaction_output_token_limit(model_max_output: Option<u64>) -> Option<u64> {
+    Some(
+        model_max_output
+            .unwrap_or(COMPACTION_MAX_OUTPUT_TOKENS)
+            .min(COMPACTION_MAX_OUTPUT_TOKENS)
+            .max(1),
+    )
 }
 
 fn auto_compact_threshold_token_count(
@@ -7629,6 +7642,20 @@ mod tests {
             compaction_input_capacity(128_000, Some(128_000), None),
             128_000
         );
+    }
+
+    #[test]
+    fn compaction_output_limit_leaves_room_for_the_replayed_prompt() {
+        assert_eq!(
+            compaction_output_token_limit(Some(384_000)),
+            Some(COMPACTION_MAX_OUTPUT_TOKENS)
+        );
+        assert_eq!(
+            compaction_output_token_limit(None),
+            Some(COMPACTION_MAX_OUTPUT_TOKENS)
+        );
+        assert_eq!(compaction_output_token_limit(Some(1_024)), Some(1_024));
+        assert_eq!(compaction_output_token_limit(Some(0)), Some(1));
     }
 
     async fn setup_thread_for_test(
