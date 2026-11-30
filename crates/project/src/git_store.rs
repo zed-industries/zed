@@ -395,6 +395,7 @@ pub struct CommitDiff {
 #[derive(Debug)]
 pub struct CommitFile {
     pub path: RepoPath,
+    pub old_path: Option<RepoPath>,
     pub old_text: Option<String>,
     pub new_text: Option<String>,
     pub is_binary: bool,
@@ -402,11 +403,19 @@ pub struct CommitFile {
 
 impl CommitFile {
     pub fn status(&self) -> CommitFileStatus {
+        if self.old_path.is_some() {
+            return CommitFileStatus::Renamed;
+        }
         match (&self.old_text, &self.new_text) {
             (None, Some(_)) => CommitFileStatus::Added,
             (Some(_), None) => CommitFileStatus::Deleted,
             _ => CommitFileStatus::Modified,
         }
+    }
+
+    /// Whether this file is at `path`, or was renamed away from it.
+    pub fn touches_path(&self, path: &RepoPath) -> bool {
+        &self.path == path || self.old_path.as_ref() == Some(path)
     }
 }
 
@@ -417,6 +426,7 @@ fn decode_commit_diff(diff: git::repository::CommitDiff) -> CommitDiff {
         .map(|file| {
             let git::repository::CommitFile {
                 path,
+                old_path,
                 old_content,
                 new_content,
                 mut is_binary,
@@ -425,6 +435,7 @@ fn decode_commit_diff(diff: git::repository::CommitDiff) -> CommitDiff {
             if is_binary {
                 return CommitFile {
                     path,
+                    old_path,
                     old_text: old_content.map(|_| String::new()),
                     new_text: new_content.map(|_| String::new()),
                     is_binary,
@@ -453,6 +464,7 @@ fn decode_commit_diff(diff: git::repository::CommitDiff) -> CommitDiff {
 
             CommitFile {
                 path,
+                old_path,
                 old_text,
                 new_text,
                 is_binary,
@@ -4614,6 +4626,9 @@ impl GitStore {
                 .into_iter()
                 .map(|file| proto::CommitFile {
                     path: file.path.as_unix_str().to_owned(),
+                    old_path: file
+                        .old_path
+                        .map(|old_path| old_path.as_unix_str().to_owned()),
                     old_text: file.old_text,
                     new_text: file.new_text,
                     is_binary: file.is_binary,
@@ -7432,6 +7447,11 @@ impl Repository {
                             .map(|file| {
                                 Ok(CommitFile {
                                     path: RepoPath::from_proto(&file.path)?,
+                                    old_path: file
+                                        .old_path
+                                        .as_deref()
+                                        .map(RepoPath::from_proto)
+                                        .transpose()?,
                                     old_text: file.old_text,
                                     new_text: file.new_text,
                                     is_binary: file.is_binary,

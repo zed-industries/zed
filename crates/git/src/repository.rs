@@ -533,11 +533,14 @@ pub enum CommitFileStatus {
     Added,
     Modified,
     Deleted,
+    Renamed,
 }
 
 #[derive(Debug)]
 pub struct CommitFile {
     pub path: RepoPath,
+    /// The path the file was renamed from, if the commit renamed it.
+    pub old_path: Option<RepoPath>,
     pub old_content: Option<Vec<u8>>,
     pub new_content: Option<Vec<u8>>,
     pub is_binary: bool,
@@ -545,6 +548,9 @@ pub struct CommitFile {
 
 impl CommitFile {
     pub fn status(&self) -> CommitFileStatus {
+        if self.old_path.is_some() {
+            return CommitFileStatus::Renamed;
+        }
         match (&self.old_content, &self.new_content) {
             (None, Some(_)) => CommitFileStatus::Added,
             (Some(_), None) => CommitFileStatus::Deleted,
@@ -1451,7 +1457,7 @@ impl GitRepository for RealGitRepository {
                     "show",
                     "--format=",
                     "-z",
-                    "--no-renames",
+                    "--find-renames",
                     "--raw",
                     "--no-abbrev",
                     "--first-parent",
@@ -1496,11 +1502,14 @@ impl GitRepository for RealGitRepository {
             let mut newline = [b'\0'];
             for change in changes {
                 let change = change?;
-                let path = change.path;
                 // git-show outputs `/`-delimited paths even on Windows.
-                let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
+                let Some(rel_path) = RelPath::from_unix_str(change.path).log_err() else {
                     continue;
                 };
+                let old_path = change
+                    .old_path
+                    .and_then(|old_path| RelPath::from_unix_str(old_path).log_err())
+                    .map(|old_path| RepoPath(Arc::from(old_path)));
 
                 let objects = [change.new_object, change.old_object];
                 let mut has_blobs = false;
@@ -1529,6 +1538,7 @@ impl GitRepository for RealGitRepository {
 
                 files.push(CommitFile {
                     path: RepoPath(Arc::from(rel_path)),
+                    old_path,
                     old_content,
                     new_content,
                     is_binary,
@@ -4714,6 +4724,53 @@ mod tests {
             assert_eq!(object.is_binary, expected_binary);
             assert_eq!(object.content, bytes);
         }
+    }
+
+    #[gpui::test]
+    async fn test_load_commit_with_renamed_file(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        let contents = (1..=20).map(|line| format!("{line}\n")).collect::<String>();
+        fs::write(repo_dir.path().join("old.txt"), &contents).expect("failed to write old.txt");
+        git_command(repo_dir.path(), ["add", "old.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+        git_command(repo_dir.path(), ["mv", "old.txt", "new.txt"]);
+        fs::write(repo_dir.path().join("new.txt"), format!("{contents}21\n"))
+            .expect("failed to write new.txt");
+        git_command(repo_dir.path(), ["commit", "-am", "rename"]);
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+        let commit_diff = repository
+            .load_commit("HEAD".to_string(), false, cx.to_async())
+            .await
+            .expect("failed to load renaming commit");
+
+        let [file] = commit_diff.files.as_slice() else {
+            panic!(
+                "expected a single renamed file, got {:?}",
+                commit_diff.files
+            );
+        };
+        assert_eq!(file.path.as_unix_str(), "new.txt");
+        assert_eq!(
+            file.old_path.as_ref().map(|path| path.as_unix_str()),
+            Some("old.txt")
+        );
+        assert_eq!(file.old_content.as_deref(), Some(contents.as_bytes()));
+        assert_eq!(
+            file.new_content.as_deref(),
+            Some(format!("{contents}21\n").as_bytes())
+        );
+        assert_eq!(file.status(), CommitFileStatus::Renamed);
     }
 
     #[gpui::test]
