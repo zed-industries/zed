@@ -1301,10 +1301,9 @@ impl Element for TerminalElement {
                         };
                         let scale_factor = window.scale_factor();
                         let line_height_pixels = px(line_height);
-                        let line_height_device_px =
-                            (f32::from(line_height_pixels) * scale_factor)
-                                .round()
-                                .max(1.0) as i32;
+                        let line_height_device_px = (f32::from(line_height_pixels) * scale_factor)
+                            .round()
+                            .max(1.0) as i32;
                         line_height = line_height_device_px as f32 / scale_factor.max(1.0);
                         let available_height_device_px =
                             (f32::from(available_height) * scale_factor)
