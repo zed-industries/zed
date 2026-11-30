@@ -19782,7 +19782,6 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "serde_json",
- "serde_json_lenient",
  "shlex 2.0.1",
  "smol",
  "tempfile",

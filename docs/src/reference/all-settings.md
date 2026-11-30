@@ -6310,7 +6310,6 @@ Kernels you pick in the UI and matching Python environments take precedence over
 
 - `output_max_height_lines`: Maximum visible output lines before scrolling, or `0` for no height limit.
 
-The default settings file also lists `output_max_width_columns`, but Zed ignores it.
 Image output width follows `max_columns`.
 
 ## Text Rendering Mode {#text-rendering-mode}
