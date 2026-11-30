@@ -22,7 +22,6 @@ screen-capture = ["gpui/screen-capture", "scap"]
 accesskit.workspace = true
 accesskit_windows.workspace = true
 anyhow.workspace = true
-collections.workspace = true
 dunce.workspace = true
 etagere.workspace = true
 futures.workspace = true

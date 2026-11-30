@@ -28,7 +28,6 @@ accesskit.workspace = true
 accesskit_macos.workspace = true
 anyhow.workspace = true
 block2.workspace = true
-collections.workspace = true
 core-foundation.workspace = true
 core-foundation-sys.workspace = true
 core-graphics.workspace = true
