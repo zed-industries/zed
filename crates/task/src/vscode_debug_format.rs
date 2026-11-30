@@ -3,10 +3,10 @@ use serde::Deserialize;
 use util::ResultExt as _;
 
 use crate::{
-    DebugScenario, DebugTaskFile, EnvVariableReplacer, TcpArgumentsTemplate, VariableName,
+    BuildTaskDefinition, DebugScenario, DebugTaskFile, EnvVariableReplacer, TcpArgumentsTemplate,
+    VariableName,
 };
 
-// TODO support preLaunchTask linkage with other tasks
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct VsCodeDebugTaskDefinition {
@@ -21,6 +21,19 @@ struct VsCodeDebugTaskDefinition {
 impl VsCodeDebugTaskDefinition {
     fn try_to_zed(mut self, replacer: &EnvVariableReplacer) -> anyhow::Result<DebugScenario> {
         let label = replacer.replace(&self.name);
+        let build = if let Some(attributes) = self.other_attributes.as_object_mut()
+            && let Some(task_label) = attributes
+                .get("preLaunchTask")
+                .and_then(|task| task.as_str())
+            && !task_label.is_empty()
+            && !task_label.contains("${")
+        {
+            let build = BuildTaskDefinition::ByName(task_label.into());
+            attributes.remove("preLaunchTask");
+            Some(build)
+        } else {
+            None
+        };
         let mut config = replacer.replace_value(self.other_attributes);
         let adapter = task_type_to_adapter_name(&self.r#type);
         if let Some(config) = config.as_object_mut()
@@ -33,7 +46,7 @@ impl VsCodeDebugTaskDefinition {
         }
         let definition = DebugScenario {
             label: label.into(),
-            build: None,
+            build,
             adapter: adapter.into(),
             tcp_connection: self.port.map(|port| TcpArgumentsTemplate {
                 port: Some(port),
@@ -100,7 +113,7 @@ fn task_type_to_adapter_name(task_type: &str) -> String {
 mod tests {
     use serde_json::json;
 
-    use crate::{DebugScenario, DebugTaskFile, VariableName};
+    use crate::{BuildTaskDefinition, DebugScenario, DebugTaskFile, VariableName};
 
     use super::VsCodeDebugTaskFile;
 
@@ -124,6 +137,72 @@ mod tests {
                         },
                         "port": 17
                     },
+                    {
+                        "name": "Debug after build",
+                        "request": "launch",
+                        "type": "node",
+                        "program": "${workspaceFolder}/xyz.js",
+                        "preLaunchTask": "  build  "
+                    },
+                ]
+            }
+        "#;
+        let parsed: VsCodeDebugTaskFile =
+            serde_json_lenient::from_str(raw).expect("deserializing launch.json");
+        let zed = DebugTaskFile::try_from(parsed).expect("converting to Zed debug templates");
+        pretty_assertions::assert_eq!(
+            zed,
+            DebugTaskFile(vec![
+                DebugScenario {
+                    label: "Debug my JS app".into(),
+                    adapter: "JavaScript".into(),
+                    config: json!({
+                        "request": "launch",
+                        "program": "${ZED_WORKTREE_ROOT}/xyz.js",
+                        "showDevDebugOutput": false,
+                        "stopOnEntry": true,
+                        "args": [
+                            "--foo",
+                            "${ZED_WORKTREE_ROOT}/thing",
+                        ],
+                        "cwd": "${ZED_WORKTREE_ROOT}/${FOO}/sub",
+                        "env": {
+                            "X": "Y",
+                        },
+                        "type": "node",
+                        "port": 17,
+                    }),
+                    tcp_connection: None,
+                    build: None
+                },
+                DebugScenario {
+                    label: "Debug after build".into(),
+                    adapter: "JavaScript".into(),
+                    config: json!({
+                        "request": "launch",
+                        "program": "${ZED_WORKTREE_ROOT}/xyz.js",
+                        "type": "node",
+                    }),
+                    tcp_connection: None,
+                    build: Some(BuildTaskDefinition::ByName("  build  ".into())),
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn test_node_launch_with_pre_launch_task() {
+        let raw = r#"
+            {
+                "version": "0.2.0",
+                "configurations": [
+                    {
+                        "type": "node",
+                        "request": "launch",
+                        "name": "Run",
+                        "program": "${workspaceFolder}/app.js",
+                        "preLaunchTask": "build"
+                    }
                 ]
             }
         "#;
@@ -133,28 +212,70 @@ mod tests {
         pretty_assertions::assert_eq!(
             zed,
             DebugTaskFile(vec![DebugScenario {
-                label: "Debug my JS app".into(),
+                label: "Run".into(),
                 adapter: "JavaScript".into(),
                 config: json!({
-                    "request": "launch",
-                    "program": "${ZED_WORKTREE_ROOT}/xyz.js",
-                    "showDevDebugOutput": false,
-                    "stopOnEntry": true,
-                    "args": [
-                        "--foo",
-                        "${ZED_WORKTREE_ROOT}/thing",
-                    ],
-                    "cwd": "${ZED_WORKTREE_ROOT}/${FOO}/sub",
-                    "env": {
-                        "X": "Y",
-                    },
                     "type": "node",
-                    "port": 17,
+                    "request": "launch",
+                    "program": "${ZED_WORKTREE_ROOT}/app.js",
                 }),
                 tcp_connection: None,
-                build: None
+                build: Some(BuildTaskDefinition::ByName("build".into())),
             }])
         );
+    }
+
+    #[test]
+    fn test_forwarding_unsupported_pre_launch_tasks() {
+        for (input, expected) in [
+            (json!(""), json!("")),
+            (json!("${defaultBuildTask}"), json!("${defaultBuildTask}")),
+            (
+                json!("build ${workspaceFolder}"),
+                json!("build ${ZED_WORKTREE_ROOT}"),
+            ),
+            (
+                json!({"type": "npm", "script": "build"}),
+                json!({"type": "npm", "script": "build"}),
+            ),
+            (
+                json!(["${workspaceFolder}"]),
+                json!(["${ZED_WORKTREE_ROOT}"]),
+            ),
+            (json!(42), json!(42)),
+            (json!(false), json!(false)),
+            (json!(null), json!(null)),
+        ] {
+            let raw = format!(
+                r#"{{
+                    "configurations": [
+                        {{
+                            "name": "Run",
+                            "type": "node",
+                            "request": "launch",
+                            "preLaunchTask": {input}
+                        }}
+                    ]
+                }}"#
+            );
+            let parsed: VsCodeDebugTaskFile =
+                serde_json_lenient::from_str(&raw).expect("deserializing launch.json");
+            let zed = DebugTaskFile::try_from(parsed).expect("converting to Zed debug templates");
+            pretty_assertions::assert_eq!(
+                zed,
+                DebugTaskFile(vec![DebugScenario {
+                    label: "Run".into(),
+                    adapter: "JavaScript".into(),
+                    config: json!({
+                        "type": "node",
+                        "request": "launch",
+                        "preLaunchTask": expected,
+                    }),
+                    tcp_connection: None,
+                    build: None,
+                }])
+            );
+        }
     }
 
     #[test]
