@@ -9704,8 +9704,8 @@ impl ThreadView {
                     .when(tool_failed || command_failed, |card| card.border_dashed())
                     .border_color(border_color)
                     .rounded_md()
-                    .overflow_hidden()
             })
+            .overflow_hidden()
             .map(|this| {
                 let terminal_content = || {
                     div()
