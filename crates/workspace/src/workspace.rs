@@ -12737,10 +12737,9 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
                     move |_bounds, window, _| {
                         let size = window.window_bounds().get_bounds().size;
                         resize_edge_regions(size, theme::CLIENT_SIDE_DECORATION_SHADOW, tiling)
-                            .into_iter()
-                            .map(|(bounds, cursor)| {
+                            .map(|(bounds, edge)| {
                                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-                                (hitbox, cursor)
+                                (hitbox, resize_edge_cursor(edge))
                             })
                             .collect::<Vec<_>>()
                     },
@@ -12771,55 +12770,9 @@ fn resize_edge(
     window_size: Size<Pixels>,
     tiling: Tiling,
 ) -> Option<ResizeEdge> {
-    let bounds = Bounds::new(Point::default(), window_size).inset(shadow_size * 1.5);
-    if bounds.contains(&pos) {
-        return None;
-    }
-
-    let corner_size = size(shadow_size * 1.5, shadow_size * 1.5);
-    let top_left_bounds = Bounds::new(Point::new(px(0.), px(0.)), corner_size);
-    if !tiling.top && top_left_bounds.contains(&pos) {
-        return Some(ResizeEdge::TopLeft);
-    }
-
-    let top_right_bounds = Bounds::new(
-        Point::new(window_size.width - corner_size.width, px(0.)),
-        corner_size,
-    );
-    if !tiling.top && top_right_bounds.contains(&pos) {
-        return Some(ResizeEdge::TopRight);
-    }
-
-    let bottom_left_bounds = Bounds::new(
-        Point::new(px(0.), window_size.height - corner_size.height),
-        corner_size,
-    );
-    if !tiling.bottom && bottom_left_bounds.contains(&pos) {
-        return Some(ResizeEdge::BottomLeft);
-    }
-
-    let bottom_right_bounds = Bounds::new(
-        Point::new(
-            window_size.width - corner_size.width,
-            window_size.height - corner_size.height,
-        ),
-        corner_size,
-    );
-    if !tiling.bottom && bottom_right_bounds.contains(&pos) {
-        return Some(ResizeEdge::BottomRight);
-    }
-
-    if !tiling.top && pos.y < shadow_size {
-        Some(ResizeEdge::Top)
-    } else if !tiling.bottom && pos.y >= window_size.height - shadow_size {
-        Some(ResizeEdge::Bottom)
-    } else if !tiling.left && pos.x < shadow_size {
-        Some(ResizeEdge::Left)
-    } else if !tiling.right && pos.x >= window_size.width - shadow_size {
-        Some(ResizeEdge::Right)
-    } else {
-        None
-    }
+    resize_edge_regions(window_size, shadow_size, tiling)
+        .rfind(|(bounds, _)| bounds.contains(&pos))
+        .map(|(_, edge)| edge)
 }
 
 fn resize_edge_cursor(edge: ResizeEdge) -> CursorStyle {
@@ -12831,17 +12784,13 @@ fn resize_edge_cursor(edge: ResizeEdge) -> CursorStyle {
     }
 }
 
-/// The window regions in which [`resize_edge`] starts a resize, paired with the cursor to show
-/// while the pointer is inside them.
-///
-/// Corners come after edges so that they take precedence where the regions overlap.
+/// Regions are in hitbox registration order: the last match wins for both hover and drag.
 fn resize_edge_regions(
     window_size: Size<Pixels>,
     shadow_size: Pixels,
     tiling: Tiling,
-) -> Vec<(Bounds<Pixels>, CursorStyle)> {
-    let mut regions = Vec::with_capacity(8);
-    for (edge, enabled) in [
+) -> impl DoubleEndedIterator<Item = (Bounds<Pixels>, ResizeEdge)> {
+    [
         (ResizeEdge::Top, !tiling.top),
         (ResizeEdge::Bottom, !tiling.bottom),
         (ResizeEdge::Left, !tiling.left),
@@ -12850,15 +12799,10 @@ fn resize_edge_regions(
         (ResizeEdge::TopRight, !tiling.top),
         (ResizeEdge::BottomLeft, !tiling.bottom),
         (ResizeEdge::BottomRight, !tiling.bottom),
-    ] {
-        if enabled {
-            regions.push((
-                resize_edge_bounds(edge, window_size, shadow_size),
-                resize_edge_cursor(edge),
-            ));
-        }
-    }
-    regions
+    ]
+    .into_iter()
+    .filter(|(_, enabled)| *enabled)
+    .map(move |(edge, _)| (resize_edge_bounds(edge, window_size, shadow_size), edge))
 }
 
 fn resize_edge_bounds(
@@ -13222,77 +13166,31 @@ mod tests {
     use util::rel_path::rel_path;
 
     #[test]
-    fn test_resize_edge_regions_match_resize_drag_area() {
+    fn test_resize_edge_corners_and_tiling() {
         let shadow_size = theme::CLIENT_SIDE_DECORATION_SHADOW;
-        let tilings = [
-            Tiling::default(),
-            Tiling {
-                top: true,
-                ..Default::default()
-            },
-            Tiling {
-                left: true,
-                ..Default::default()
-            },
-            Tiling {
-                bottom: true,
-                ..Default::default()
-            },
-            Tiling {
-                right: true,
-                ..Default::default()
-            },
-            Tiling {
-                top: true,
-                bottom: true,
-                ..Default::default()
-            },
-            Tiling::tiled(),
-        ];
-        let mut cases = Vec::new();
-
-        // Sample the borders of a regular window at the resize boundaries.
-        let window_size = size(px(800.), px(600.));
-        let mut positions = Vec::new();
-        for x in [
-            0., 1., 5., 9., 9.5, 10., 14.5, 15., 16., 400., 784.5, 785., 789.5, 790., 795., 799.5,
-        ] {
-            for y in [
-                0., 1., 5., 9., 9.5, 10., 14.5, 15., 16., 300., 584.5, 585., 589.5, 590., 595.,
-                599.5,
-            ] {
-                positions.push(point(px(x), px(y)));
-            }
-        }
-        cases.push((window_size, positions));
-
-        // Exhaustively cover a window small enough for the corners to dominate the borders.
         let window_size = size(px(60.), px(60.));
-        let mut positions = Vec::new();
-        for x in 0..120 {
-            for y in 0..120 {
-                positions.push(point(px(x as f32 / 2.), px(y as f32 / 2.)));
-            }
-        }
-        cases.push((window_size, positions));
-
-        for (window_size, positions) in cases {
-            for tiling in tilings {
-                let regions = resize_edge_regions(window_size, shadow_size, tiling);
-                for position in &positions {
-                    let expected = resize_edge(*position, shadow_size, window_size, tiling)
-                        .map(resize_edge_cursor);
-                    let actual = regions
-                        .iter()
-                        .rev()
-                        .find(|(bounds, _)| bounds.contains(position))
-                        .map(|(_, cursor)| *cursor);
-                    assert_eq!(
-                        actual, expected,
-                        "cursor region should match the resize area at {position:?} of {window_size:?} with {tiling:?}"
-                    );
-                }
-            }
+        let untiled = Tiling::default();
+        let tiled_top = Tiling {
+            top: true,
+            ..untiled
+        };
+        for (x, y, tiling, expected) in [
+            (5., 5., untiled, Some(ResizeEdge::TopLeft)),
+            (14.5, 14.5, untiled, Some(ResizeEdge::TopLeft)),
+            (15., 5., untiled, Some(ResizeEdge::Top)),
+            (15., 15., untiled, None),
+            (55., 5., untiled, Some(ResizeEdge::TopRight)),
+            (5., 55., untiled, Some(ResizeEdge::BottomLeft)),
+            (55., 55., untiled, Some(ResizeEdge::BottomRight)),
+            (5., 5., tiled_top, Some(ResizeEdge::Left)),
+            (30., 5., tiled_top, None),
+            (55., 55., Tiling::tiled(), None),
+        ] {
+            assert_eq!(
+                resize_edge(point(px(x), px(y)), shadow_size, window_size, tiling),
+                expected,
+                "resize edge at ({x}, {y}) with {tiling:?}"
+            );
         }
     }
 
