@@ -185,7 +185,6 @@ scheduler = { workspace = true, features = ["test-support"] }
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 http_client = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
-reqwest_client = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2.workspace = true
