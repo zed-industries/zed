@@ -1,11 +1,11 @@
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
-    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, Focusable, Render, Task,
+    Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, Focusable, Render, Task,
     WeakEntity, Window,
 };
-use picker::{Picker, PickerDelegate};
+use picker::{Picker, PickerDelegate, TogglePreview};
 use settings::{ActiveSettingsProfileName, SettingsStore};
-use ui::{Button, Color, HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
+use ui::{Button, Color, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, prelude::*};
 use workspace::{DismissDecision, ModalView, Workspace};
 
 pub fn init(cx: &mut App) {
@@ -34,8 +34,7 @@ pub struct SettingsProfileSelector {
 impl ModalView for SettingsProfileSelector {
     fn on_before_dismiss(&mut self, _: &mut Window, cx: &mut Context<Self>) -> DismissDecision {
         self.picker.update(cx, |picker, cx| {
-            picker.delegate.live_preview = false;
-            picker.delegate.restore_preview(cx);
+            picker.delegate.preview.disable(cx);
         });
         DismissDecision::Dismiss(true)
     }
@@ -50,8 +49,14 @@ impl Focusable for SettingsProfileSelector {
 }
 
 impl Render for SettingsProfileSelector {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        v_flex().child(self.picker.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .capture_action(cx.listener(|this, _: &picker::TogglePreview, _, cx| {
+                this.picker.update(cx, |picker, cx| {
+                    picker.delegate.toggle_preview(cx);
+                });
+            }))
+            .child(self.picker.clone())
     }
 }
 
@@ -69,16 +74,21 @@ impl SettingsProfileSelector {
 
 pub struct SettingsProfileSelectorDelegate {
     matches: Vec<StringMatch>,
-    profile_names: Vec<Option<String>>,
+    profile_names: Vec<SettingsProfile>,
     selected_index: usize,
-    live_preview: bool,
-    preview: Option<ProfilePreview>,
+    preview: ProfilePreview,
     selector: WeakEntity<SettingsProfileSelector>,
 }
 
+#[derive(Default)]
 struct ProfilePreview {
-    previous: Option<String>,
-    applied: Option<String>,
+    enabled: bool,
+    change: Option<ProfilePreviewChange>,
+}
+
+struct ProfilePreviewChange {
+    previous: SettingsProfile,
+    applied: SettingsProfile,
 }
 
 impl SettingsProfileSelectorDelegate {
@@ -88,11 +98,11 @@ impl SettingsProfileSelectorDelegate {
         cx: &mut Context<SettingsProfileSelector>,
     ) -> Self {
         let settings_store = cx.global::<SettingsStore>();
-        let mut profile_names: Vec<Option<String>> = settings_store
+        let mut profile_names: Vec<SettingsProfile> = settings_store
             .configured_settings_profiles()
-            .map(|s| Some(s.to_string()))
+            .map(|name| SettingsProfile::Named(name.to_string()))
             .collect();
-        profile_names.insert(0, None);
+        profile_names.insert(0, SettingsProfile::Disabled);
 
         let matches = profile_names
             .iter()
@@ -113,8 +123,7 @@ impl SettingsProfileSelectorDelegate {
             matches,
             profile_names,
             selected_index: 0,
-            live_preview: false,
-            preview: None,
+            preview: ProfilePreview::default(),
             selector,
         };
 
@@ -133,18 +142,51 @@ impl SettingsProfileSelectorDelegate {
             .unwrap_or(self.selected_index);
     }
 
-    fn selected_profile_name(&self) -> Option<&Option<String>> {
+    fn selected_profile_name(&self) -> Option<&SettingsProfile> {
         let selected_match = self.matches.get(self.selected_index)?;
         self.profile_names.get(selected_match.candidate_id)
     }
 
-    fn active_profile(cx: &App) -> Option<String> {
-        cx.try_global::<ActiveSettingsProfileName>()
-            .map(|name| name.0.clone())
+    fn update_preview(&mut self, cx: &mut App) {
+        let profile = self.selected_profile_name().cloned();
+        self.preview.update(profile, cx);
     }
 
-    fn apply_profile(profile: Option<String>, cx: &mut App) {
-        if let Some(profile) = profile {
+    fn toggle_preview(&mut self, cx: &mut Context<Picker<Self>>) {
+        let profile = self.selected_profile_name().cloned();
+        self.preview.toggle(profile, cx);
+        cx.notify();
+    }
+}
+
+impl ProfilePreview {
+    fn toggle(&mut self, profile: Option<SettingsProfile>, cx: &mut App) {
+        if self.enabled {
+            self.disable(cx);
+        } else {
+            self.enabled = true;
+            self.update(profile, cx);
+        }
+    }
+
+    fn disable(&mut self, cx: &mut App) {
+        self.enabled = false;
+        self.restore_preview(cx);
+    }
+
+    fn confirm(&mut self, profile: SettingsProfile, cx: &mut App) {
+        self.change = None;
+        Self::apply_profile(profile, cx);
+    }
+
+    fn active_profile(cx: &App) -> SettingsProfile {
+        cx.try_global::<ActiveSettingsProfileName>()
+            .map(|name| SettingsProfile::Named(name.0.clone()))
+            .unwrap_or(SettingsProfile::Disabled)
+    }
+
+    fn apply_profile(profile: SettingsProfile, cx: &mut App) {
+        if let SettingsProfile::Named(profile) = profile {
             cx.set_global(ActiveSettingsProfileName(profile));
         } else if cx.has_global::<ActiveSettingsProfileName>() {
             cx.remove_global::<ActiveSettingsProfileName>();
@@ -152,38 +194,38 @@ impl SettingsProfileSelectorDelegate {
     }
 
     fn restore_preview(&mut self, cx: &mut App) {
-        if let Some(preview) = self.preview.take()
+        if let Some(preview) = self.change.take()
             && Self::active_profile(cx) == preview.applied
         {
             Self::apply_profile(preview.previous, cx);
         }
     }
 
-    fn update_preview(&mut self, cx: &mut App) {
-        if !self.live_preview {
+    fn update(&mut self, profile: Option<SettingsProfile>, cx: &mut App) {
+        if !self.enabled {
             return;
         }
-        let Some(profile) = self.selected_profile_name().cloned() else {
+        let Some(profile) = profile else {
             self.restore_preview(cx);
             return;
         };
         let active = Self::active_profile(cx);
         if profile == active {
             if self
-                .preview
+                .change
                 .as_ref()
                 .is_some_and(|preview| preview.applied != active)
             {
-                self.preview = None;
+                self.change = None;
             }
             return;
         }
-        let previous = match self.preview.take() {
+        let previous = match self.change.take() {
             Some(preview) if preview.applied == active => preview.previous,
             _ => active,
         };
         Self::apply_profile(profile.clone(), cx);
-        self.preview = Some(ProfilePreview {
+        self.change = Some(ProfilePreviewChange {
             previous,
             applied: profile,
         });
@@ -279,8 +321,7 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         let Some(profile_name) = self.selected_profile_name().cloned() else {
             return;
         };
-        self.preview = None;
-        Self::apply_profile(profile_name, cx);
+        self.preview.confirm(profile_name, cx);
         self.selector
             .update(cx, |_, cx| {
                 cx.emit(DismissEvent);
@@ -304,22 +345,14 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
                 .border_t_1()
                 .border_color(cx.theme().colors().border_variant)
                 .child(
-                    div()
-                        .debug_selector(|| "settings-profile-live-preview".into())
-                        .child(
-                            Button::new("settings-profile-live-preview", "Live Preview")
-                                .when(self.live_preview, |button| button.color(Color::Accent))
-                                .on_click(cx.listener(|picker, _, _, cx| {
-                                    let delegate = &mut picker.delegate;
-                                    delegate.live_preview = !delegate.live_preview;
-                                    if delegate.live_preview {
-                                        delegate.update_preview(cx);
-                                    } else {
-                                        delegate.restore_preview(cx);
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
+                    Button::new("settings-profile-preview", "Preview")
+                        .when(self.preview.enabled, |button| button.color(Color::Accent))
+                        .key_binding(
+                            KeyBinding::for_action(&TogglePreview, cx).size(rems_from_px(12_f32)),
+                        )
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(picker::TogglePreview.boxed_clone(), cx);
+                        }),
                 )
                 .into_any_element(),
         )
@@ -340,20 +373,31 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
-                .child(
-                    div()
-                        .debug_selector(|| format!("settings-profile-row-{ix}"))
-                        .child(HighlightedLabel::new(
-                            display_name(profile_name),
-                            mat.positions.clone(),
-                        )),
-                ),
+                .child(HighlightedLabel::new(
+                    display_name(profile_name),
+                    mat.positions.clone(),
+                )),
         )
     }
 }
 
-fn display_name(profile_name: &Option<String>) -> String {
-    profile_name.clone().unwrap_or("Disabled".into())
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SettingsProfile {
+    Disabled,
+    Named(String),
+}
+
+impl SettingsProfile {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Disabled => None,
+            Self::Named(name) => Some(name),
+        }
+    }
+}
+
+fn display_name(profile: &SettingsProfile) -> String {
+    profile.name().unwrap_or("Disabled").to_owned()
 }
 
 #[cfg(test)]
@@ -448,7 +492,10 @@ mod tests {
 
         picker.read_with(cx, |picker, cx| {
             assert_eq!(picker.delegate.matches.len(), 3);
-            assert_eq!(picker.delegate.matches[0].string, display_name(&None));
+            assert_eq!(
+                picker.delegate.matches[0].string,
+                display_name(&SettingsProfile::Disabled)
+            );
             assert_eq!(
                 picker.delegate.matches[1].string,
                 classroom_and_streaming_profile_name
@@ -521,35 +568,33 @@ mod tests {
         });
     }
 
-    #[cfg(debug_assertions)]
     #[gpui::test]
-    async fn test_settings_profile_selector_mouse_controls(cx: &mut TestAppContext) {
-        let (workspace, cx) =
-            init_test(json!({"profiles": {"Preview": {"settings": {}}}}), cx).await;
+    async fn test_settings_profile_selector_preview(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(
+            json!({
+                "profiles": {
+                    "Preview": {
+                        "settings": {}
+                    }
+                }
+            }),
+            cx,
+        )
+        .await;
         let assert_active = |cx: &mut VisualTestContext, expected| {
             cx.update(|_, cx| {
-                assert_eq!(
-                    SettingsProfileSelectorDelegate::active_profile(cx).as_deref(),
-                    expected
-                );
+                assert_eq!(ProfilePreview::active_profile(cx).name(), expected);
             });
-        };
-        let click_preview = |cx: &mut VisualTestContext| {
-            cx.run_until_parked();
-            let button = cx
-                .debug_bounds("settings-profile-live-preview")
-                .expect("preview button bounds");
-            cx.simulate_click(button.center(), gpui::Modifiers::none());
         };
 
         cx.dispatch_action(settings_profile_selector::Toggle);
         cx.dispatch_action(SelectNext);
         assert_active(cx, None);
-        click_preview(cx);
+        cx.dispatch_action(picker::TogglePreview);
         assert_active(cx, Some("Preview"));
-        click_preview(cx);
+        cx.dispatch_action(picker::TogglePreview);
         assert_active(cx, None);
-        click_preview(cx);
+        cx.dispatch_action(picker::TogglePreview);
         assert_active(cx, Some("Preview"));
         cx.run_until_parked();
         cx.simulate_click(gpui::point(px(5.), px(200.)), gpui::Modifiers::none());
@@ -563,48 +608,113 @@ mod tests {
         });
 
         cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.run_until_parked();
-        let row = cx
-            .debug_bounds("settings-profile-row-1")
-            .expect("profile row bounds");
-        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(Confirm);
         assert_active(cx, Some("Preview"));
+
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        let picker = active_settings_profile_picker(&workspace, cx);
+        cx.dispatch_action(picker::TogglePreview);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("Disabled", window, cx);
+        });
+        cx.run_until_parked();
+        assert_active(cx, None);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("no matching profile", window, cx);
+        });
+        cx.run_until_parked();
+        assert_active(cx, Some("Preview"));
+        cx.dispatch_action(Cancel);
+        assert_active(cx, Some("Preview"));
+    }
+
+    #[gpui::test]
+    async fn test_preview_keybindings(cx: &mut TestAppContext) {
+        let (_, cx) = init_test(
+            json!({
+                "profiles": {
+                    "Preview": {
+                        "settings": {}
+                    }
+                }
+            }),
+            cx,
+        )
+        .await;
+
+        for (keymap, keystroke) in [
+            ("keymaps/specific-overrides-macos.json", "cmd-alt-p"),
+            ("keymaps/specific-overrides.json", "ctrl-alt-p"),
+        ] {
+            cx.update(|_, cx| {
+                cx.clear_key_bindings();
+                let bindings = settings::KeymapFile::load_asset_allow_partial_failure(keymap, cx)
+                    .expect("preview keymap should load");
+                cx.bind_keys(bindings);
+            });
+            cx.dispatch_action(settings_profile_selector::Toggle);
+            cx.dispatch_action(SelectNext);
+            cx.simulate_keystrokes(keystroke);
+            cx.update(|_, cx| {
+                assert_eq!(ProfilePreview::active_profile(cx).name(), Some("Preview"));
+            });
+            cx.simulate_keystrokes(keystroke);
+            cx.update(|_, cx| {
+                assert_eq!(
+                    ProfilePreview::active_profile(cx),
+                    SettingsProfile::Disabled
+                );
+            });
+            cx.dispatch_action(Cancel);
+        }
     }
 
     #[gpui::test]
     async fn test_preview_rollback_on_dismiss(cx: &mut TestAppContext) {
         let (workspace, cx) = init_test(
-            json!({"profiles": {"Preview": {"settings": {}}, "External": {"settings": {}}}}),
+            json!({
+                "profiles": {
+                    "Preview": {
+                        "settings": {}
+                    },
+                    "External": {
+                        "settings": {}
+                    }
+                }
+            }),
             cx,
         )
         .await;
 
-        for (external_change, confirm, expected) in [
-            (false, false, None),
-            (true, false, Some("External")),
-            (false, true, Some("Preview")),
+        enum Dismissal {
+            Toggle,
+            CancelAfterExternalChange,
+            Confirm,
+        }
+
+        for (dismissal, expected) in [
+            (Dismissal::Toggle, None),
+            (Dismissal::CancelAfterExternalChange, Some("External")),
+            (Dismissal::Confirm, Some("Preview")),
         ] {
-            cx.update(|_, cx| SettingsProfileSelectorDelegate::apply_profile(None, cx));
+            cx.update(|_, cx| ProfilePreview::apply_profile(SettingsProfile::Disabled, cx));
             cx.dispatch_action(settings_profile_selector::Toggle);
-            let picker = active_settings_profile_picker(&workspace, cx);
-            picker.update(cx, |picker, _| picker.delegate.live_preview = true);
+            cx.dispatch_action(picker::TogglePreview);
             cx.dispatch_action(SelectNext);
             cx.update(|_, cx| {
-                assert_eq!(
-                    SettingsProfileSelectorDelegate::active_profile(cx).as_deref(),
-                    Some("Preview")
-                );
-                if external_change {
-                    cx.set_global(ActiveSettingsProfileName("External".into()));
-                }
+                assert_eq!(ProfilePreview::active_profile(cx).name(), Some("Preview"));
             });
 
-            if confirm {
-                cx.dispatch_action(Confirm);
-            } else if external_change {
-                cx.dispatch_action(Cancel);
-            } else {
-                cx.dispatch_action(settings_profile_selector::Toggle);
+            match dismissal {
+                Dismissal::Toggle => cx.dispatch_action(settings_profile_selector::Toggle),
+                Dismissal::CancelAfterExternalChange => {
+                    cx.update(|_, cx| {
+                        cx.set_global(ActiveSettingsProfileName("External".into()));
+                    });
+                    cx.dispatch_action(Cancel);
+                }
+                Dismissal::Confirm => cx.dispatch_action(Confirm),
             }
 
             workspace.read_with(cx, |workspace, cx| {
@@ -613,10 +723,7 @@ mod tests {
                         .active_modal::<SettingsProfileSelector>(cx)
                         .is_none()
                 );
-                assert_eq!(
-                    SettingsProfileSelectorDelegate::active_profile(cx).as_deref(),
-                    expected
-                );
+                assert_eq!(ProfilePreview::active_profile(cx).name(), expected);
             });
         }
     }
@@ -651,7 +758,7 @@ mod tests {
                 picker
                     .delegate
                     .selected_profile_name()
-                    .and_then(Option::as_deref),
+                    .and_then(SettingsProfile::name),
                 Some("Explicit User")
             );
         });
@@ -670,7 +777,7 @@ mod tests {
                 picker
                     .delegate
                     .selected_profile_name()
-                    .and_then(Option::as_deref),
+                    .and_then(SettingsProfile::name),
                 Some("Implicit User")
             );
         });
@@ -714,7 +821,7 @@ mod tests {
                 picker
                     .delegate
                     .selected_profile_name()
-                    .and_then(Option::as_deref),
+                    .and_then(SettingsProfile::name),
                 Some("Clean Slate")
             );
         });
@@ -735,7 +842,7 @@ mod tests {
                 picker
                     .delegate
                     .selected_profile_name()
-                    .and_then(Option::as_deref),
+                    .and_then(SettingsProfile::name),
                 Some("Custom on Defaults")
             );
         });
@@ -773,7 +880,10 @@ mod tests {
 
         picker.read_with(cx, |picker, _| {
             assert_eq!(picker.delegate.matches.len(), 11);
-            assert_eq!(picker.delegate.matches[0].string, display_name(&None));
+            assert_eq!(
+                picker.delegate.matches[0].string,
+                display_name(&SettingsProfile::Disabled)
+            );
             assert_eq!(picker.delegate.matches[1].string, "z");
             assert_eq!(picker.delegate.matches[2].string, "e");
             assert_eq!(picker.delegate.matches[3].string, "d");
