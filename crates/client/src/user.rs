@@ -802,6 +802,10 @@ impl UserStore {
     /// decided by plan rather than by the usage limit Cloud reports, because Cloud may still
     /// report a nonzero Free allowance while it denies requests.
     pub fn edit_predictions_excluded_from_plan(&self) -> bool {
+        self.is_on_free_plan()
+    }
+
+    pub fn is_on_free_plan(&self) -> bool {
         self.plan() == Some(Plan::ZedFree)
     }
 
