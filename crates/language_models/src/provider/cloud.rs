@@ -843,7 +843,9 @@ mod tests {
         let (client, user_store, provider) = cx.update(init_test);
         // Let the user store process the initial signed-out status, which clears organizations.
         cx.executor().run_until_parked();
-        client.cloud_client().set_credentials(TEST_USER_ID as u32, "token".into());
+        client
+            .cloud_client()
+            .set_credentials(TEST_USER_ID as u32, "token".into());
 
         let llm_token_requests = Arc::new(AtomicUsize::new(0));
         client.http_client().as_fake().replace_handler({
