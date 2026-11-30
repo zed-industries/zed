@@ -9696,6 +9696,37 @@ impl ThreadView {
         })
         .command_slot(command_element);
 
+        let terminal_content = terminal_view.filter(|_| is_expanded).map(|terminal_view| {
+            let element = if terminal_view
+                .read(cx)
+                .content_mode(window, cx)
+                .is_scrollable()
+            {
+                div()
+                    .h(rems(18. + TERMINAL_CONTENT_TOP_PADDING))
+                    .child(terminal_view)
+                    .into_any_element()
+            } else {
+                terminal_view.into_any_element()
+            };
+
+            div()
+                .border_t_1()
+                .when(tool_failed || command_failed, |card| card.border_dashed())
+                .border_color(border_color)
+                .rounded_b_md()
+                .text_ui_sm(cx)
+                .h_full()
+                .child(
+                    div()
+                        .on_action(cx.listener(|_this, _: &NewTerminal, window, cx| {
+                            window.dispatch_action(NewThread.boxed_clone(), cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(element),
+                )
+        });
+
         v_flex()
             .when(layout == ToolCallLayout::Standalone, |this| {
                 this.my_1p5()
@@ -9707,38 +9738,6 @@ impl ThreadView {
             })
             .overflow_hidden()
             .map(|this| {
-                let terminal_content = || {
-                    div()
-                        .border_t_1()
-                        .when(tool_failed || command_failed, |card| card.border_dashed())
-                        .border_color(border_color)
-                        .rounded_b_md()
-                        .text_ui_sm(cx)
-                        .h_full()
-                        .children(terminal_view.clone().map(|terminal_view| {
-                            let element = if terminal_view
-                                .read(cx)
-                                .content_mode(window, cx)
-                                .is_scrollable()
-                            {
-                                div()
-                                    .h(rems(18. + TERMINAL_CONTENT_TOP_PADDING))
-                                    .child(terminal_view)
-                                    .into_any_element()
-                            } else {
-                                terminal_view.into_any_element()
-                            };
-
-                            div()
-                                .on_action(cx.listener(|_this, _: &NewTerminal, window, cx| {
-                                    window.dispatch_action(NewThread.boxed_clone(), cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(element)
-                                .into_any_element()
-                        }))
-                };
-
                 // In the floating row, the header (which shows the full
                 // command) scrolls together with the output, so neither can
                 // push the permission buttons out of view.
@@ -9750,15 +9749,10 @@ impl ThreadView {
                             .max_h_40()
                             .overflow_y_scroll()
                             .child(header)
-                            .when(is_expanded && terminal_view.is_some(), |this| {
-                                this.child(terminal_content())
-                            }),
+                            .children(terminal_content),
                     )
                 } else {
-                    this.child(header)
-                        .when(is_expanded && terminal_view.is_some(), |this| {
-                            this.child(terminal_content())
-                        })
+                    this.child(header).children(terminal_content)
                 }
             })
             .when_some(permission_request, |this, request| {
