@@ -6,7 +6,7 @@ use crate::{
     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-    Hsla, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke,
+    Hsla, ImageId, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke,
     KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite,
     MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
@@ -20,6 +20,12 @@ use crate::{
     WindowOptions, WindowParams, WindowTextSystem, point, prelude::*, profiler, px, rems, size,
     transparent_black,
 };
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static LAST_DROPPED_IMAGE_FRAME: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
 
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
@@ -4479,6 +4485,23 @@ impl Window {
             content_mask,
             image_buffer,
         });
+    }
+
+    /// Removes a single frame of an image from the sprite atlas.
+    ///
+    /// Animated images upload one atlas tile per frame. Dropping individual
+    /// frames lets the animation keep a bounded working set instead of
+    /// retaining every frame it has ever played.
+    pub fn drop_image_frame(&mut self, image_id: ImageId, frame_index: usize) {
+        #[cfg(test)]
+        LAST_DROPPED_IMAGE_FRAME.with(|cell| cell.set(Some((image_id.0, frame_index))));
+        self.sprite_atlas.remove(
+            &RenderImageParams {
+                image_id,
+                frame_index,
+            }
+            .into(),
+        );
     }
 
     /// Removes an image from the sprite atlas.

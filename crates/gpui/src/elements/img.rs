@@ -249,9 +249,15 @@ impl DerefMut for Stateful<Img> {
     }
 }
 
+/// How many animation frames to keep in the sprite atlas at once. Animated
+/// images upload one atlas tile per frame; without a bound, a long GIF retains
+/// every frame it has played and keeps allocating new atlas textures.
+const ANIMATION_FRAME_CACHE: usize = 8;
+
 /// The image state between frames
 struct ImgState {
     frame_index: usize,
+    previous_frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
 }
@@ -290,6 +296,7 @@ impl Element for Img {
             let mut state = state.map(|state| {
                 state.unwrap_or(ImgState {
                     frame_index: 0,
+                    previous_frame_index: 0,
                     last_frame_time: None,
                     started_loading: None,
                 })
@@ -341,6 +348,20 @@ impl Element for Img {
                                 } else {
                                     state.last_frame_time = None;
                                 }
+                                // Keep only a small window of frames in the
+                                // atlas. Removing a tile is safe even if
+                                // another view is painting the same image:
+                                // paint_image re-uploads it on demand.
+                                if state.previous_frame_index != state.frame_index
+                                    && frame_count > ANIMATION_FRAME_CACHE
+                                {
+                                    let evicted = (state.frame_index + frame_count
+                                        - ANIMATION_FRAME_CACHE)
+                                        % frame_count;
+                                    window.drop_image_frame(data.id, evicted);
+                                }
+                                state.previous_frame_index = state.frame_index;
+
                                 state.started_loading = None;
                                 frame_index = state.frame_index;
                             }
@@ -788,7 +809,7 @@ impl From<image::ImageError> for ImageCacheError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ParentElement as _, TestAppContext, canvas, div, point, px, size};
+    use crate::{IntoElement, ParentElement as _, TestAppContext, canvas, div, point, px, size};
     use image::{Frame, ImageBuffer, Rgba};
 
     const TEST_IMG_ID: &str = "test-img";
@@ -907,6 +928,67 @@ mod tests {
             )
         });
         assert_eq!(corner_radius, Some(expected_corner_radius));
+    }
+
+    #[gpui::test]
+    fn animated_image_evicts_old_frame_atlas_entries(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image(64);
+        crate::window::LAST_DROPPED_IMAGE_FRAME.with(|cell| cell.set(None));
+
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .id(TEST_IMG_ID)
+                .into_any_element()
+        });
+        // Seed the frame index during paint; the next draw sees the new frame.
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .child(img(ImageSource::Render(image.clone())).id(TEST_IMG_ID))
+                .child(seed_frame_index(ANIMATION_FRAME_CACHE))
+                .into_any_element()
+        });
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .id(TEST_IMG_ID)
+                .into_any_element()
+        });
+
+        assert_eq!(
+            crate::window::LAST_DROPPED_IMAGE_FRAME.with(|cell| cell.get()),
+            Some((image.id.0, 0)),
+            "a frame that fell out of the cache window should be dropped"
+        );
+    }
+
+    #[gpui::test]
+    fn short_animation_keeps_all_frame_atlas_entries(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image(4);
+        crate::window::LAST_DROPPED_IMAGE_FRAME.with(|cell| cell.set(None));
+
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .id(TEST_IMG_ID)
+                .into_any_element()
+        });
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .child(img(ImageSource::Render(image.clone())).id(TEST_IMG_ID))
+                .child(seed_frame_index(2))
+                .into_any_element()
+        });
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .id(TEST_IMG_ID)
+                .into_any_element()
+        });
+
+        assert_eq!(
+            crate::window::LAST_DROPPED_IMAGE_FRAME.with(|cell| cell.get()),
+            None,
+            "an animation smaller than the cache window must not evict frames"
+        );
     }
 
     #[gpui::test]
