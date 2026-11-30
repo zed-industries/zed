@@ -233,9 +233,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let workspace_handle = workspace.clone();
-        let terminal_subscriptions =
-            subscribe_for_terminal_events(&terminal, workspace, window, cx);
+        let terminal_subscriptions = subscribe_for_terminal_events(&terminal, window, cx);
 
         let focus_handle = cx.focus_handle();
         let focus_in = cx.on_focus_in(&focus_handle, window, |terminal_view, window, cx| {
@@ -274,7 +272,7 @@ impl TerminalView {
 
         Self {
             terminal,
-            workspace: workspace_handle,
+            workspace,
             project,
             has_bell: false,
             focus_handle,
@@ -1163,8 +1161,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<TerminalView>,
     ) {
-        self._terminal_subscriptions =
-            subscribe_for_terminal_events(&terminal, self.workspace.clone(), window, cx);
+        self._terminal_subscriptions = subscribe_for_terminal_events(&terminal, window, cx);
         self.terminal = terminal;
     }
 
@@ -1199,7 +1196,6 @@ fn terminal_rerun_override(task: &TaskId) -> zed_actions::Rerun {
 
 fn subscribe_for_terminal_events(
     terminal: &Entity<Terminal>,
-    workspace: WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut Context<TerminalView>,
 ) -> Vec<Subscription> {
@@ -1298,7 +1294,7 @@ fn subscribe_for_terminal_events(
                             {
                                 terminal_view.hover = None;
                                 terminal_view.hover_tooltip_update = hover_path_like_target(
-                                    &workspace,
+                                    &terminal_view.workspace,
                                     hovered_word.clone(),
                                     path_like_target,
                                     cx,
@@ -1316,13 +1312,15 @@ fn subscribe_for_terminal_events(
 
                 Event::Open(maybe_navigation_target) => match maybe_navigation_target {
                     MaybeNavigationTarget::Url(url) => cx.open_url(url),
-                    MaybeNavigationTarget::PathLike(path_like_target) => open_path_like_target(
-                        &workspace,
-                        terminal_view,
-                        path_like_target,
-                        window,
-                        cx,
-                    ),
+                    MaybeNavigationTarget::PathLike(path_like_target) => {
+                        open_path_like_target(
+                            &terminal_view.workspace.clone(),
+                            terminal_view,
+                            path_like_target,
+                            window,
+                            cx,
+                        );
+                    }
                 },
                 Event::BreadcrumbsChanged => cx.emit(ItemEvent::UpdateBreadcrumbs),
                 Event::CloseTerminal => cx.emit(ItemEvent::CloseItem),
@@ -1958,6 +1956,11 @@ impl Item for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // REVIEW: A terminal moved out of a startup placeholder keeps its subscriptions.
+        // Link events resolve against these handles after the move.
+        self.workspace = workspace.weak_handle();
+        self.project = workspace.project().downgrade();
+
         if self.terminal().read(cx).task().is_none() {
             if let Some((new_id, old_id)) = workspace.database_id().zip(self.workspace_id) {
                 log::debug!(

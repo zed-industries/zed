@@ -1469,7 +1469,11 @@ impl MultiWorkspace {
             .map_or(0, |max| max + 1);
         self.held[displayed].activated_at = Some(stamp);
 
-        if !should_retain_workspaces && !old_active_was_retained {
+        // The placeholder's dock items need to survive until the restored panels are ready.
+        if !should_retain_workspaces
+            && !old_active_was_retained
+            && !self.is_restore_placeholder(&old_active_workspace)
+        {
             self.detach_workspace(&old_active_workspace, cx);
         }
 
@@ -1498,23 +1502,49 @@ impl MultiWorkspace {
         self.pending_restore.is_some()
     }
 
-    pub fn finish_restore(&mut self, cx: &mut Context<Self>) {
-        let Some(pending) = &self.pending_restore else {
-            return;
-        };
-        if pending.placeholder_id == self.active_workspace_id.get() {
+    fn is_restore_placeholder(&self, workspace: &Entity<Workspace>) -> bool {
+        self.pending_restore
+            .as_ref()
+            .is_some_and(|pending| pending.placeholder_id == workspace.entity_id())
+    }
+
+    fn inactive_restore_placeholder(&self) -> Option<&Entity<Workspace>> {
+        self.workspaces().find(|workspace| {
+            *workspace != self.workspace() && self.is_restore_placeholder(workspace)
+        })
+    }
+
+    pub(super) fn panels_task_for_restore(
+        &self,
+        cx: &App,
+    ) -> Option<futures::future::Shared<Task<()>>> {
+        let placeholder = self.inactive_restore_placeholder()?;
+        if placeholder.read(cx).has_dock_items(cx) {
+            self.workspace().read(cx).panels_task()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn finish_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_restore.is_none() || self.is_restore_placeholder(self.workspace()) {
             return;
         }
-        let placeholder_workspace = self
-            .workspaces()
-            .find(|workspace| workspace.entity_id() == pending.placeholder_id)
-            .cloned();
-        if let Some(placeholder_workspace) = placeholder_workspace {
-            let workspace = placeholder_workspace.read(cx);
-            if workspace.database_id().is_none() && workspace.is_empty(cx) {
-                self.detach_workspace(&placeholder_workspace, cx);
+
+        if let Some(placeholder) = self.inactive_restore_placeholder().cloned() {
+            // REVIEW: Even an "empty" workspace can have live dock items, since is_empty
+            // only checks center panes and visible worktrees.
+            self.workspace().update(cx, |workspace, cx| {
+                workspace.restore_placeholder_dock_items(&placeholder, window, cx);
+            });
+            let state = placeholder.read(cx);
+            if (state.database_id().is_none() && state.is_empty(cx))
+                || (!self.multi_workspace_enabled(cx) && !self.is_workspace_retained(&placeholder))
+            {
+                self.detach_workspace(&placeholder, cx);
             }
         }
+
         self.pending_restore = None;
         self.serialize(cx);
     }
@@ -1542,7 +1572,7 @@ impl MultiWorkspace {
 
         let displayed_workspace = self.workspace().clone();
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
-            if workspace != displayed_workspace {
+            if workspace != displayed_workspace && !self.is_restore_placeholder(&workspace) {
                 self.detach_workspace(&workspace, cx);
             }
         }

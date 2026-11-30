@@ -85,6 +85,11 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn pane(&self) -> Option<Entity<Pane>> {
         None
     }
+    // REVIEW: pane() gives the destination for a new item. Restoration needs
+    // every source pane so it can also recover terminals in inactive splits.
+    fn item_panes(&self) -> Vec<Entity<Pane>> {
+        self.pane().into_iter().collect()
+    }
     fn remote_id() -> Option<proto::PanelId> {
         None
     }
@@ -112,6 +117,9 @@ pub trait PanelHandle: Send + Sync {
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App);
     fn remote_id(&self) -> Option<proto::PanelId>;
     fn pane(&self, cx: &App) -> Option<Entity<Pane>>;
+    fn item_panes(&self, cx: &App) -> Vec<Entity<Pane>> {
+        self.pane(cx).into_iter().collect()
+    }
     fn default_size(&self, window: &Window, cx: &App) -> Pixels;
     fn min_size(&self, window: &Window, cx: &App) -> Option<Pixels>;
     fn initial_size_state(&self, window: &Window, cx: &App) -> PanelSizeState;
@@ -189,6 +197,10 @@ where
 
     fn pane(&self, cx: &App) -> Option<Entity<Pane>> {
         self.read(cx).pane()
+    }
+
+    fn item_panes(&self, cx: &App) -> Vec<Entity<Pane>> {
+        self.read(cx).item_panes()
     }
 
     fn remote_id(&self) -> Option<PanelId> {
@@ -917,6 +929,10 @@ impl Dock {
 
     pub fn panels_len(&self) -> usize {
         self.panel_entries.len()
+    }
+
+    pub(crate) fn panels(&self) -> impl Iterator<Item = &dyn PanelHandle> {
+        self.panel_entries.iter().map(|entry| entry.panel.as_ref())
     }
 
     pub fn activate_panel(&mut self, panel_ix: usize, window: &mut Window, cx: &mut Context<Self>) {

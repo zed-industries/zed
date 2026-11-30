@@ -771,7 +771,9 @@ fn show_software_emulation_warning_if_needed(
     }
 }
 
-fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<anyhow::Result<()>> {
+// REVIEW: Callers await readiness, which includes finishing dock restoration.
+// Each panel can fail independently and reports its own error.
+fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<()> {
     cx.spawn_in(window, async move |workspace_handle, cx| {
         let project_panel = ProjectPanel::load(workspace_handle.clone(), cx.clone());
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
@@ -806,11 +808,9 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
         );
 
-        workspace_handle.update(cx, |workspace, cx| {
-            workspace.finish_dock_restoration(cx);
-        })?;
-
-        anyhow::Ok(())
+        workspace_handle
+            .update(cx, |workspace, cx| workspace.finish_dock_restoration(cx))
+            .log_err();
     })
 }
 

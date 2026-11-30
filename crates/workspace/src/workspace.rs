@@ -1715,7 +1715,7 @@ pub struct Workspace {
     removing: bool,
     open_in_dev_container: bool,
     _dev_container_task: Option<Task<Result<()>>>,
-    _panels_task: Option<Task<Result<()>>>,
+    panels_task: Option<Shared<Task<()>>>,
     sidebar_focus_handle: Option<FocusHandle>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
     /// Shared with the parent `MultiWorkspace` and any sibling workspaces: holds
@@ -2200,7 +2200,7 @@ impl Workspace {
             left_dock,
             bottom_dock,
             right_dock,
-            _panels_task: None,
+            panels_task: None,
             project: project.clone(),
             follower_states: Default::default(),
             last_leaders_by_pane: Default::default(),
@@ -2563,6 +2563,58 @@ impl Workspace {
 
     pub fn all_docks(&self) -> [&Entity<Dock>; 3] {
         [&self.left_dock, &self.bottom_dock, &self.right_dock]
+    }
+
+    pub(crate) fn dock_panels<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a dyn PanelHandle> {
+        self.all_docks()
+            .into_iter()
+            .flat_map(|dock| dock.read(cx).panels())
+    }
+
+    pub(crate) fn has_dock_items(&self, cx: &App) -> bool {
+        self.dock_panels(cx).any(|panel| {
+            panel
+                .item_panes(cx)
+                .iter()
+                .any(|pane| pane.read(cx).items_len() > 0)
+        })
+    }
+
+    pub(crate) fn restore_placeholder_dock_items(
+        &mut self,
+        placeholder: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut dock_items = Vec::new();
+        for panel in placeholder.read(cx).dock_panels(cx) {
+            for pane in panel.item_panes(cx) {
+                dock_items.extend(
+                    pane.read(cx)
+                        .items()
+                        .map(|item| (pane.clone(), panel.persistent_name(), item.boxed_clone())),
+                );
+            }
+        }
+        for (source, panel_name, item) in dock_items {
+            source.update(cx, |pane, cx| {
+                pane.remove_item(item.item_id(), false, false, window, cx);
+            });
+            // REVIEW: Keep the live item accessible in the center if its panel is unavailable
+            // in the restored workspace.
+            let pane = self
+                .dock_panels(cx)
+                .find(|panel| panel.persistent_name() == panel_name)
+                .and_then(|panel| panel.pane(cx))
+                .unwrap_or_else(|| self.active_pane.clone());
+            pane.update(cx, |pane, cx| {
+                let index = pane.items_len();
+                pane.add_item_inner(item, false, false, index == 0, Some(index), window, cx);
+            });
+        }
     }
 
     pub fn capture_dock_state(&self, _window: &Window, cx: &App) -> DockStructure {
@@ -2991,12 +3043,17 @@ impl Workspace {
         self.restoring_workspace.set(restoring);
     }
 
-    pub fn set_panels_task(&mut self, task: Task<Result<()>>) {
-        self._panels_task = Some(task);
+    pub fn set_panels_task(&mut self, task: Task<()>) {
+        // REVIEW: A caller opening a panel must be able to await initialization
+        // while startup also waits to hand off live dock items.
+        self.panels_task = Some(task.shared());
     }
 
-    pub fn take_panels_task(&mut self) -> Option<Task<Result<()>>> {
-        self._panels_task.take()
+    pub fn panels_task(&self) -> Option<Shared<Task<()>>> {
+        self.panels_task
+            .as_ref()
+            .filter(|task| task.peek().is_none())
+            .cloned()
     }
 
     pub fn user_store(&self) -> &Entity<UserStore> {
@@ -11057,9 +11114,28 @@ pub async fn apply_restored_multiworkspace_state(
                 }
                 multi_workspace.serialize(cx);
             }
-            multi_workspace.finish_restore(cx);
         })
         .log_err();
+
+    finish_workspace_restore(window_handle, cx).await.log_err();
+}
+
+pub async fn finish_workspace_restore(
+    window_handle: WindowHandle<MultiWorkspace>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    // REVIEW: Recheck the destination after each wait because the active workspace can change
+    // while its panels initialize. Finish in the same update that sees them ready.
+    while let Some(panels_task) = window_handle.update(cx, |multi_workspace, window, cx| {
+        let panels_task = multi_workspace.panels_task_for_restore(cx);
+        if panels_task.is_none() {
+            multi_workspace.finish_restore(window, cx);
+        }
+        panels_task
+    })? {
+        panels_task.await;
+    }
+    Ok(())
 }
 
 pub fn restore_native_window_state(

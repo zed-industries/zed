@@ -1544,13 +1544,13 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                     let multi_workspace =
                         workspace::get_any_active_multi_workspace(app_state, cx.clone()).await?;
 
-                    let panels_task = multi_workspace.update(cx, |multi_workspace, _, cx| {
-                        multi_workspace
-                            .workspace()
-                            .update(cx, |workspace, _| workspace.take_panels_task())
+                    // REVIEW: The deep link needs the agent panel to exist before
+                    // sending its prompt. Startup can be awaiting this same task.
+                    let panels_task = multi_workspace.read_with(cx, |multi_workspace, cx| {
+                        multi_workspace.workspace().read(cx).panels_task()
                     })?;
                     if let Some(task) = panels_task {
-                        task.await.log_err();
+                        task.await;
                     }
 
                     multi_workspace.update(cx, |multi_workspace, window, cx| {
@@ -2034,9 +2034,13 @@ pub(crate) async fn restore_or_create_workspace(
                     .and_then(|result| {
                         window.update(cx, |multi_workspace, window, cx| {
                             multi_workspace.activate(result.workspace, None, window, cx);
-                            multi_workspace.finish_restore(cx);
                         })
                     });
+
+                let fallback = match fallback {
+                    Ok(()) => workspace::finish_workspace_restore(window, cx).await,
+                    Err(error) => Err(error),
+                };
 
                 if let Err(error) = fallback {
                     if window.read_with(cx, |_, _| ()).is_ok() {

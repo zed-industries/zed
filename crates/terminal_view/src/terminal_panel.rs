@@ -1821,6 +1821,12 @@ impl Panel for TerminalPanel {
         Some(self.active_pane.clone())
     }
 
+    // REVIEW: A terminal still owns its shell when its split is inactive.
+    // Expose all splits so replacing the placeholder preserves those shells too.
+    fn item_panes(&self) -> Vec<Entity<Pane>> {
+        self.panes().into_iter().cloned().collect()
+    }
+
     fn activation_priority(&self) -> u32 {
         2
     }
@@ -2222,6 +2228,125 @@ mod tests {
             .read_kvp(&serialization_key)
             .unwrap();
         assert_eq!(serialized_state, None);
+    }
+
+    #[gpui::test]
+    async fn test_session_restore_preserves_terminals_in_placeholder_dock(cx: &mut TestAppContext) {
+        init_test(cx);
+        let app_state = cx.update(workspace::AppState::test);
+        let path = util::path!("/restored-project");
+
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path, serde_json::json!({}))
+            .await;
+
+        let saved = workspace::SerializedMultiWorkspace {
+            active_workspace: workspace::SessionWorkspace {
+                workspace_id: WorkspaceId::from_i64(0),
+                location: workspace::SerializedWorkspaceLocation::Local,
+                paths: workspace::PathList::new(&[path]),
+                window_id: None,
+            },
+            state: Default::default(),
+        };
+
+        let window_handle = cx
+            .update(|cx| workspace::create_workspace_window(&saved, app_state.clone(), cx))
+            .unwrap();
+
+        let terminal_id = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                assert!(multi_workspace.multi_workspace_enabled(cx));
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let clean_tab = cx.new(workspace::item::test::TestItem::new);
+                    workspace.add_item_to_active_pane(Box::new(clean_tab), None, false, window, cx);
+                    let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                    let terminal_id = panel.update(cx, |panel, cx| {
+                        let project = workspace.project().clone();
+                        let pane = new_terminal_pane(
+                            workspace.weak_handle(),
+                            project.clone(),
+                            false,
+                            window,
+                            cx,
+                        );
+                        panel
+                            .center
+                            .split(&panel.active_pane, &pane, SplitDirection::Right);
+                        let terminal = cx.new(|cx| {
+                            terminal::TerminalBuilder::new_display_only(
+                                Default::default(),
+                                terminal::terminal_settings::AlternateScroll::On,
+                                None,
+                                0,
+                                cx.background_executor(),
+                                util::paths::PathStyle::local(),
+                            )
+                            .subscribe(cx)
+                        });
+                        let view = cx.new(|cx| {
+                            TerminalView::new(
+                                terminal,
+                                workspace.weak_handle(),
+                                workspace.database_id(),
+                                project.downgrade(),
+                                window,
+                                cx,
+                            )
+                        });
+                        let terminal_id = view.entity_id();
+                        pane.update(cx, |pane, cx| {
+                            pane.add_item(Box::new(view), false, false, None, window, cx);
+                        });
+                        terminal_id
+                    });
+                    workspace.add_panel(panel, window, cx);
+                    terminal_id
+                })
+            })
+            .unwrap();
+
+        workspace::restore_local_workspace_in_window(
+            window_handle,
+            &saved,
+            app_state,
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+
+        let other_waiter = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let panels_task = cx.spawn_in(window, async move |workspace, cx| {
+                        workspace
+                            .update_in(cx, |workspace, window, cx| {
+                                let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                                workspace.add_panel(panel, window, cx);
+                            })
+                            .log_err();
+                    });
+                    workspace.set_panels_task(panels_task);
+                    workspace.panels_task().unwrap()
+                })
+            })
+            .unwrap();
+
+        workspace::finish_workspace_restore(window_handle, &mut cx.to_async())
+            .await
+            .unwrap();
+        assert!(other_waiter.peek().is_some());
+
+        window_handle
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(multi_workspace.workspaces().count(), 2);
+                let panel = multi_workspace.panel::<TerminalPanel>(cx).unwrap();
+                let pane = panel.read(cx).active_pane.read(cx);
+                assert_eq!(pane.active_item().unwrap().item_id(), terminal_id);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
