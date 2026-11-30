@@ -1367,13 +1367,7 @@ impl SettingsObserver {
                                             .with_context(|| {
                                                 format!("parsing VSCode tasks, file {abs_path:?}")
                                             })?;
-                                    let zed_tasks = TaskTemplates::try_from(vscode_tasks)
-                                        .with_context(|| {
-                                            format!(
-                                        "converting VSCode tasks into Zed ones, file {abs_path:?}"
-                                    )
-                                        })?;
-                                    serde_json::to_string(&zed_tasks).with_context(|| {
+                                    TaskTemplates::serialize_vscode_file(vscode_tasks).with_context(|| {
                                         format!(
                                             "serializing Zed tasks into JSON, file {abs_path:?}"
                                         )
