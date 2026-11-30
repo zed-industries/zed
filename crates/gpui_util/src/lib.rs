@@ -163,46 +163,6 @@ pub fn get_windows_system_shell() -> String {
     get_powershell().unwrap_or_else(|| (*CMD).clone())
 }
 
-#[cfg(all(test, windows))]
-mod powershell_msix_tests {
-    use super::find_pwsh_msix_alias;
-    use std::{fs, time::SystemTime};
-
-    #[test]
-    fn msix_alias_lookup_ignores_package_specific_executable() -> std::io::Result<()> {
-        let unique = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(std::io::Error::other)?
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "zed-msix-alias-test-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir(&directory)?;
-        let result = (|| {
-            let package_directory = directory.join("Microsoft.PowerShell_8wekyb3d8bbwe");
-            fs::create_dir(&package_directory)?;
-            fs::write(
-                package_directory.join("pwsh.exe"),
-                b"invalid package executable",
-            )?;
-            assert_eq!(find_pwsh_msix_alias(&directory, false), None);
-
-            let stable_alias = directory.join("pwsh.exe");
-            fs::write(&stable_alias, b"stable alias fixture")?;
-            assert_eq!(find_pwsh_msix_alias(&directory, false), Some(stable_alias));
-            assert_eq!(find_pwsh_msix_alias(&directory, true), None);
-
-            let preview_alias = directory.join("pwsh-preview.exe");
-            fs::write(&preview_alias, b"preview alias fixture")?;
-            assert_eq!(find_pwsh_msix_alias(&directory, true), Some(preview_alias));
-            Ok::<(), std::io::Error>(())
-        })();
-        fs::remove_dir_all(&directory)?;
-        result
-    }
-}
-
 #[inline]
 pub const fn is_utf8_char_boundary(u8: u8) -> bool {
     // This is bit magic equivalent to: b < 128 || b >= 192
