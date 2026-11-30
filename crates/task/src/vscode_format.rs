@@ -159,6 +159,10 @@ pub struct VsCodeTaskFile {
 }
 
 impl VsCodeTaskFile {
+    pub fn into_zed_tasks_json(self) -> serde_json::Result<String> {
+        serde_json::to_string(&self.into_zed_tasks().collect::<Vec<_>>())
+    }
+
     fn into_zed_tasks(self) -> impl Iterator<Item = ConvertedVsCodeTask> {
         let replacer = EnvVariableReplacer::new(HashMap::from_iter([
             (
@@ -178,12 +182,6 @@ impl VsCodeTaskFile {
                 .log_err()
                 .flatten()
         })
-    }
-}
-
-impl TaskTemplates {
-    pub fn serialize_vscode_file(file: VsCodeTaskFile) -> serde_json::Result<String> {
-        serde_json::to_string(&file.into_zed_tasks().collect::<Vec<_>>())
     }
 }
 
@@ -559,7 +557,7 @@ mod tests {
             let templates =
                 TaskTemplates::try_from(serde_json_lenient::from_str::<VsCodeTaskFile>(&file)?)?;
             let serialized =
-                TaskTemplates::serialize_vscode_file(serde_json_lenient::from_str(&file)?)?;
+                serde_json_lenient::from_str::<VsCodeTaskFile>(&file)?.into_zed_tasks_json()?;
             let [row] = serde_json::from_str::<[serde_json::Value; 1]>(&serialized)?;
 
             assert_eq!(
@@ -581,7 +579,7 @@ mod tests {
         let templates =
             TaskTemplates::try_from(serde_json_lenient::from_str::<VsCodeTaskFile>(NPM_TASKS)?)?;
         let serialized =
-            TaskTemplates::serialize_vscode_file(serde_json_lenient::from_str(NPM_TASKS)?)?;
+            serde_json_lenient::from_str::<VsCodeTaskFile>(NPM_TASKS)?.into_zed_tasks_json()?;
 
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&serialized)?,
