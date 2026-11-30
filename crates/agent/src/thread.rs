@@ -442,6 +442,7 @@ impl UserMessage {
                             revision,
                             path,
                             line_range,
+                            ..
                         } => {
                             write!(
                                 &mut selection_context,
