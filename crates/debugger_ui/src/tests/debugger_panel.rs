@@ -925,7 +925,7 @@ async fn test_shutdown_parent_session_if_all_children_are_shutdown(
 }
 
 #[gpui::test]
-async fn test_browser_session_survives_last_target_terminating(cx: &mut TestAppContext) {
+async fn test_parent_session_can_survive_last_child_terminating(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(path!("/project"), json!({"index.html": ""}))
@@ -938,8 +938,8 @@ async fn test_browser_session_survives_last_target_terminating(cx: &mut TestAppC
         cx,
         DebugTaskDefinition {
             adapter: "fake-adapter".into(),
-            label: "Chrome".into(),
-            config: json!({"request": "launch", "type": "pwa-chrome"}),
+            label: "Parent".into(),
+            config: json!({"request": "launch", "keepSessionOnLastChildExit": true}),
             tcp_connection: None,
         },
         |_| {},
@@ -950,7 +950,7 @@ async fn test_browser_session_survives_last_target_terminating(cx: &mut TestAppC
 
     let _subscription = project::debugger::test::intercept_debug_sessions(cx, |_| {});
     let target_request = StartDebuggingRequestArguments {
-        configuration: json!({"type": "pwa-chrome"}),
+        configuration: json!({}),
         request: StartDebuggingRequestArgumentsRequest::Launch,
     };
     parent_client
