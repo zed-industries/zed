@@ -104,7 +104,7 @@ pub(crate) mod debug;
 
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
 use accesskit::{Action, NodeId, TreeUpdate};
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{HashMap, HashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
 use std::sync::{
@@ -146,9 +146,9 @@ pub(crate) struct A11y {
     /// determine whether we should actually send the finished [`TreeUpdate`].
     active_this_frame: bool,
     pub(crate) nodes: A11yNodeBuilder,
-    pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
-    pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
-    pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    pub(crate) focus_ids: HashMap<NodeId, FocusId>,
+    pub(crate) node_bounds: HashMap<NodeId, Bounds<Pixels>>,
+    pub(crate) action_listeners: HashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -160,7 +160,7 @@ pub(crate) struct A11y {
     debug: debug::A11yDebug,
     /// Maps a view's [`EntityId`] to its `Render` type name
     #[cfg(debug_assertions)]
-    pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
+    pub(crate) view_type_names: HashMap<EntityId, &'static str>,
 }
 
 impl A11y {
@@ -174,14 +174,14 @@ impl A11y {
             active_flag,
             active_this_frame: false,
             nodes: A11yNodeBuilder::new(),
-            focus_ids: FxHashMap::default(),
-            node_bounds: FxHashMap::default(),
-            action_listeners: FxHashMap::default(),
+            focus_ids: HashMap::default(),
+            node_bounds: HashMap::default(),
+            action_listeners: HashMap::default(),
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
             #[cfg(debug_assertions)]
-            view_type_names: FxHashMap::default(),
+            view_type_names: HashMap::default(),
         }
     }
 
@@ -374,7 +374,7 @@ pub(crate) struct A11yNodeBuilder {
     /// This is the exact type required by accesskit, so we can't just make it a
     /// `HashMap<NodeId, Node>` to remove the need for `seen_ids`
     all_nodes: Vec<(NodeId, accesskit::Node)>,
-    seen_ids: FxHashSet<NodeId>,
+    seen_ids: HashSet<NodeId>,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
     focus: Option<NodeId>,
@@ -384,7 +384,7 @@ pub(crate) struct A11yNodeBuilder {
     /// focused.
     active_descendant: Option<NodeId>,
     #[cfg(debug_assertions)]
-    node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
+    node_info: HashMap<NodeId, debug::NodeDebugInfo>,
 }
 
 impl A11yNodeBuilder {
@@ -393,11 +393,11 @@ impl A11yNodeBuilder {
             ids_stack: SmallVec::new(),
             nodes_stack: SmallVec::new(),
             all_nodes: Vec::new(),
-            seen_ids: FxHashSet::default(),
+            seen_ids: HashSet::default(),
             focus: None,
             active_descendant: None,
             #[cfg(debug_assertions)]
-            node_info: FxHashMap::default(),
+            node_info: HashMap::default(),
         }
     }
 
@@ -589,7 +589,7 @@ impl A11yNodeBuilder {
     /// Accesskit panics on invalid [`TreeUpdate`]s. This function defensively
     /// checks invariants that accesskit panics on, and tries to fix them.
     fn repair_tree_update(mut update: TreeUpdate) -> TreeUpdate {
-        let node_ids: FxHashSet<NodeId> = update.nodes.iter().map(|(id, _)| *id).collect();
+        let node_ids: HashSet<NodeId> = update.nodes.iter().map(|(id, _)| *id).collect();
 
         // Focus must point to a node in the tree.
         if !node_ids.contains(&update.focus) {

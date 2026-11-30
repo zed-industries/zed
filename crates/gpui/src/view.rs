@@ -6,7 +6,7 @@ use crate::{
 };
 use crate::{Empty, Window};
 use anyhow::Result;
-use gpui_util::collections::FxHashSet;
+use gpui_util::collections::HashSet;
 use refineable::Refineable;
 use std::mem;
 use std::{
@@ -318,7 +318,7 @@ struct ViewElementState {
     cache_key: ViewElementCacheKey,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
-    accessed_entities: FxHashSet<EntityId>,
+    accessed_entities: HashSet<EntityId>,
 }
 
 struct ViewElementCacheKey {

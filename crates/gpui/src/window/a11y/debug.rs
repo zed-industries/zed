@@ -6,7 +6,7 @@
 //! we capture extra info.
 
 use accesskit::{Action, NodeId, TreeUpdate};
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::HashMap;
 
 use crate::{Pixels, SharedString, Size};
 
@@ -64,7 +64,7 @@ pub(crate) struct A11yDebug {
     /// Metadata about the most recently captured frame.
     last_frame: Option<CapturedFrame>,
     #[cfg(debug_assertions)]
-    last_node_info: FxHashMap<NodeId, NodeDebugInfo>,
+    last_node_info: HashMap<NodeId, NodeDebugInfo>,
 }
 
 impl A11yDebug {
@@ -92,7 +92,7 @@ impl A11yDebug {
     }
 
     #[cfg(debug_assertions)]
-    pub(crate) fn capture_node_info(&mut self, node_info: &FxHashMap<NodeId, NodeDebugInfo>) {
+    pub(crate) fn capture_node_info(&mut self, node_info: &HashMap<NodeId, NodeDebugInfo>) {
         self.last_node_info = node_info.clone();
     }
 
@@ -101,7 +101,7 @@ impl A11yDebug {
     pub(crate) fn to_json(&self) -> Option<String> {
         let update = self.last_tree_update.as_ref()?;
 
-        let mut ephemeral: FxHashMap<NodeId, String> = FxHashMap::default();
+        let mut ephemeral: HashMap<NodeId, String> = HashMap::default();
         for (index, (id, _)) in update.nodes.iter().enumerate() {
             ephemeral.insert(*id, ephemeral_id(index));
         }
@@ -174,7 +174,7 @@ struct NodeProvenance<'a> {
 fn node_to_json(
     id: NodeId,
     node: &accesskit::Node,
-    ephemeral: &FxHashMap<NodeId, String>,
+    ephemeral: &HashMap<NodeId, String>,
     provenance: &NodeProvenance,
 ) -> serde_json::Value {
     use serde_json::json;

@@ -7757,6 +7757,7 @@ dependencies = [
  "console_error_panic_hook",
  "futures 0.3.34",
  "gpui",
+ "gpui_util",
  "gpui_wgpu",
  "http_client",
  "js-sys",

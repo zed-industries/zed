@@ -50,7 +50,7 @@ use anyhow::bail;
 use anyhow::{Context as _, Result};
 use async_task::Runnable;
 use futures::channel::oneshot;
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::HashMap;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
@@ -1913,14 +1913,14 @@ pub trait AtlasBackend {
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    tiles_by_key: HashMap<AtlasKey, AtlasTile>,
     pub backend: Backend,
 }
 
 impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
-            tiles_by_key: FxHashMap::default(),
+            tiles_by_key: HashMap::default(),
             backend,
         }
     }
@@ -3921,7 +3921,7 @@ mod frame_signal_tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use gpui_util::collections::HashSet;
 
     #[test]
     fn test_refresh_interval_from_hz() {

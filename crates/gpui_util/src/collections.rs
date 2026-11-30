@@ -1,10 +1,7 @@
 use crate::TypeIdHashBuilder;
-use std::{
-    any::TypeId,
-    collections::{HashMap, HashSet},
-};
+use std::{any::TypeId, collections};
 
-pub use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
+pub use rustc_hash::{FxBuildHasher, FxHashMap as HashMap, FxHashSet as HashSet, FxHasher};
 
-pub type TypeIdHashMap<V> = HashMap<TypeId, V, TypeIdHashBuilder>;
-pub type TypeIdHashSet = HashSet<TypeId, TypeIdHashBuilder>;
+pub type TypeIdHashMap<V> = collections::HashMap<TypeId, V, TypeIdHashBuilder>;
+pub type TypeIdHashSet = collections::HashSet<TypeId, TypeIdHashBuilder>;

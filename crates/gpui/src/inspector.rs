@@ -22,7 +22,7 @@ pub use conditional::*;
 mod conditional {
     use super::*;
     use crate::{AnyElement, App, Context, Empty, IntoElement, Render, Window};
-    use gpui_util::collections::{FxHashMap, TypeIdHashMap};
+    use gpui_util::collections::{HashMap, TypeIdHashMap};
     use std::{
         any::{Any, TypeId},
         collections::hash_map::Entry,
@@ -213,7 +213,7 @@ mod conditional {
     #[derive(Default)]
     pub(crate) struct InspectorElementRegistry {
         factories_by_type_id:
-            FxHashMap<TypeId, Box<dyn Fn(&mut Window, &mut App) -> InspectorElementRenderer>>,
+            HashMap<TypeId, Box<dyn Fn(&mut Window, &mut App) -> InspectorElementRenderer>>,
     }
 
     impl InspectorElementRegistry {

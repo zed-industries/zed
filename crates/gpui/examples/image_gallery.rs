@@ -9,9 +9,10 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, hash, image_cache, img,
     prelude::*, px, rgb, size,
 };
+use gpui_util::collections::HashMap;
 #[cfg(not(target_family = "wasm"))]
 use reqwest_client::ReqwestClient;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 const IMAGES_IN_GALLERY: usize = 30;
 
@@ -186,7 +187,7 @@ impl SimpleLruCache {
         Self {
             max_items,
             usages: Vec::with_capacity(max_items),
-            cache: HashMap::with_capacity(max_items),
+            cache: HashMap::with_capacity_and_hasher(max_items, Default::default()),
         }
     }
 }

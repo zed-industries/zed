@@ -12,7 +12,7 @@ use gpui::{
 };
 use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
-use gpui_util::{ResultExt, collections::FxHashSet, maybe};
+use gpui_util::{ResultExt, collections::HashSet, maybe};
 use raw_window_handle as rwh;
 use x11rb::{
     connection::Connection,
@@ -257,7 +257,7 @@ pub struct Callbacks {
 
 pub struct X11WindowState {
     parent: Option<X11WindowStatePtr>,
-    children: FxHashSet<xproto::Window>,
+    children: HashSet<xproto::Window>,
     client: X11ClientStatePtr,
     executor: ForegroundExecutor,
     atoms: XcbAtoms,
@@ -831,7 +831,7 @@ impl X11WindowState {
 
             Ok(Self {
                 parent,
-                children: FxHashSet::default(),
+                children: HashSet::default(),
                 client,
                 executor,
                 display,

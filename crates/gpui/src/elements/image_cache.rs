@@ -5,9 +5,10 @@ use crate::{
 };
 
 use crate::asset_cache::CachedLoad;
+use gpui_util::collections::HashMap;
 use refineable::Refineable;
 use smallvec::SmallVec;
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 
 /// An image cache element, all its child img elements will use the cache specified by this element.
 /// Note that this could as simple as passing an `Entity<T: ImageCache>`
@@ -225,9 +226,9 @@ impl RetainAllImageCache {
     /// Create a new image cache.
     #[inline]
     pub fn new(cx: &mut App) -> Entity<Self> {
-        let e = cx.new(|_cx| RetainAllImageCache(HashMap::new()));
+        let e = cx.new(|_cx| RetainAllImageCache(HashMap::default()));
         cx.observe_release(&e, |image_cache, cx| {
-            for (_, item) in std::mem::replace(&mut image_cache.0, HashMap::new()) {
+            for (_, item) in std::mem::take(&mut image_cache.0) {
                 if let Some(Ok(image)) = item.get() {
                     cx.drop_image(image, None);
                 }
@@ -256,7 +257,7 @@ impl RetainAllImageCache {
 
     /// Clear the image cache.
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
-        for (_, item) in std::mem::replace(&mut self.0, HashMap::new()) {
+        for (_, item) in std::mem::take(&mut self.0) {
             if let Some(Ok(image)) = item.get() {
                 cx.drop_image(image, Some(window));
             }

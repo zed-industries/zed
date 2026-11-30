@@ -1,5 +1,5 @@
 use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{HashMap, HashSet};
 use itertools::Itertools;
 use smallvec::SmallVec;
 use std::{
@@ -477,8 +477,8 @@ impl WrappedLineLayout {
 /// Moves the layouts in `unused` that are held outside the cache into `cache`, and drops
 /// the rest. The two never share a key, so only the smaller map's entries are moved.
 fn keep_held_layouts<V>(
-    cache: &mut FxHashMap<Arc<CacheKey>, Arc<V>>,
-    unused: &mut FxHashMap<Arc<CacheKey>, Arc<V>>,
+    cache: &mut HashMap<Arc<CacheKey>, Arc<V>>,
+    unused: &mut HashMap<Arc<CacheKey>, Arc<V>>,
 ) {
     unused.retain(|_, layout| Arc::strong_count(layout) > 1);
     if unused.len() > cache.len() {
@@ -499,7 +499,7 @@ pub(crate) struct LineLayoutCache {
 
 #[derive(Default)]
 struct WrapScratch {
-    glyph_indices: FxHashSet<usize>,
+    glyph_indices: HashSet<usize>,
     break_indices: Vec<usize>,
 }
 
@@ -511,8 +511,8 @@ struct LineLayoutCacheState {
 
 #[derive(Default)]
 struct FrameCache {
-    lines: FxHashMap<Arc<CacheKey>, Arc<LineLayout>>,
-    wrapped_lines: FxHashMap<Arc<CacheKey>, Arc<WrappedLineLayout>>,
+    lines: HashMap<Arc<CacheKey>, Arc<LineLayout>>,
+    wrapped_lines: HashMap<Arc<CacheKey>, Arc<WrappedLineLayout>>,
     used_lines: Vec<Arc<CacheKey>>,
     used_wrapped_lines: Vec<Arc<CacheKey>>,
 }

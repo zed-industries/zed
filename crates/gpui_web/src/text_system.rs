@@ -8,9 +8,10 @@ use gpui::{
     MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
     SUBPIXEL_VARIANTS_Y, ShapedGlyph, Size, TextRenderingMode, point, px, size,
 };
+use gpui_util::collections::HashMap;
 use gpui_wgpu::CosmicTextSystem;
 use parking_lot::RwLock;
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{borrow::Cow, sync::Arc};
 
 // Cosmic's font IDs index its loaded-font vector. Keep browser IDs in a disjoint namespace.
 const CANVAS_FONT_BIT: usize = 1 << (usize::BITS - 1);

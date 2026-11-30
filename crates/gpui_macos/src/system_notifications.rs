@@ -9,8 +9,8 @@
 //! A single worker owns the center so those waits never block the UI, while
 //! preserving the order of posting and dismissing notifications.
 
+use gpui_util::collections::HashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::{Sender, channel};
 
@@ -173,7 +173,7 @@ impl NotificationCenter {
     fn new() -> Self {
         Self {
             center: UNUserNotificationCenter::currentNotificationCenter(),
-            categories: HashMap::new(),
+            categories: HashMap::default(),
             authorization_requested: false,
         }
     }

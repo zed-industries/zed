@@ -19,7 +19,7 @@ use calloop::{
 };
 use calloop_wayland_source::WaylandSource;
 use filedescriptor::Pipe;
-use gpui_util::{ResultExt as _, collections::FxHashMap};
+use gpui_util::{ResultExt as _, collections::HashMap};
 use http_client::Url;
 use smallvec::SmallVec;
 use wayland_backend::client::ObjectId;
@@ -375,15 +375,15 @@ pub(crate) struct WaylandClientState {
     composing: bool,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
-    windows: FxHashMap<ObjectId, WaylandWindowStatePtr>,
+    windows: HashMap<ObjectId, WaylandWindowStatePtr>,
     // Output to scale mapping
-    outputs: FxHashMap<ObjectId, Output>,
+    outputs: HashMap<ObjectId, Output>,
     // Kept after each `done`, since outputs only resend the properties that
     // changed before the next one.
-    in_progress_outputs: FxHashMap<ObjectId, InProgressOutput>,
-    wl_outputs: FxHashMap<ObjectId, wl_output::WlOutput>,
+    in_progress_outputs: HashMap<ObjectId, InProgressOutput>,
+    wl_outputs: HashMap<ObjectId, wl_output::WlOutput>,
     // Registry global names of the outputs, for `global_remove`.
-    output_globals: FxHashMap<u32, ObjectId>,
+    output_globals: HashMap<u32, ObjectId>,
     keyboard_layout: LinuxKeyboardLayout,
     keymap_state: Option<xkb::State>,
     compose_state: Option<xkb::compose::State>,
@@ -1000,10 +1000,10 @@ impl WaylandConnection {
 
         let mut seat: Option<wl_seat::WlSeat> = None;
         #[allow(clippy::mutable_key_type)]
-        let mut in_progress_outputs = FxHashMap::default();
+        let mut in_progress_outputs = HashMap::default();
         #[allow(clippy::mutable_key_type)]
-        let mut wl_outputs: FxHashMap<ObjectId, wl_output::WlOutput> = FxHashMap::default();
-        let mut output_globals: FxHashMap<u32, ObjectId> = FxHashMap::default();
+        let mut wl_outputs: HashMap<ObjectId, wl_output::WlOutput> = HashMap::default();
+        let mut output_globals: HashMap<u32, ObjectId> = HashMap::default();
         globals.contents().with_list(|list| -> anyhow::Result<()> {
             for global in list {
                 match &global.interface[..] {
@@ -1079,11 +1079,11 @@ impl WaylandConnection {
             ime_pre_edit: None,
             composing: false,
             last_ime_cursor_rectangle: None,
-            outputs: FxHashMap::default(),
+            outputs: HashMap::default(),
             in_progress_outputs,
             output_globals,
             wl_outputs,
-            windows: FxHashMap::default(),
+            windows: HashMap::default(),
             common,
             keyboard_layout: LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
             keymap_state: None,

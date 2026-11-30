@@ -21,7 +21,7 @@ use core::fmt;
 use derive_more::{Add, Deref, FromStr, Sub};
 use gpui_util::{
     canonical_float_bits,
-    collections::{FxHashMap, FxHashSet},
+    collections::{HashMap, HashSet},
 };
 use itertools::Itertools;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
@@ -110,7 +110,7 @@ pub trait MissingGlyphSink: Send + Sync {
 
 #[derive(Default)]
 struct MissingGlyphState {
-    reported: FxHashSet<MissingGlyph>,
+    reported: HashSet<MissingGlyph>,
     reported_order: VecDeque<MissingGlyph>,
     generation: usize,
 }
@@ -233,10 +233,10 @@ impl Drop for MissingGlyphReceiver {
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
-    font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
-    font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
-    raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
-    wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
+    font_ids_by_font: RwLock<HashMap<Font, CachedFont>>,
+    font_metrics: RwLock<HashMap<FontId, FontMetrics>>,
+    raster_bounds: RwLock<HashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
+    wrapper_pool: Mutex<HashMap<FontIdWithSize, Vec<CharWidthCache>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
     font_generation: Arc<AtomicUsize>,
     missing_glyph_reporter: Arc<MissingGlyphReporter>,

@@ -12,8 +12,9 @@
 //! preceding each boundary into a [`FrameSnapshot`]. The sealer does not infer
 //! boundaries from elapsed time or from incidental event kinds such as draws.
 
+use gpui_util::collections::HashMap;
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::sync::{
     Arc,
@@ -491,7 +492,7 @@ impl ForegroundJournalWriter {
             foreground_runnables,
             publisher,
             turn_depth: 0,
-            windows: HashMap::new(),
+            windows: HashMap::default(),
             power: PowerState::Awake,
             power_changed_at: None,
             read_suspended_time: system_suspended_time,

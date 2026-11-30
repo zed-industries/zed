@@ -35,7 +35,7 @@ use derive_more::{Deref, DerefMut};
 use futures::channel::oneshot;
 use gpui_util::{
     ResultExt,
-    collections::{FxHashMap, FxHashSet},
+    collections::{HashMap, HashSet},
     measure, post_inc,
 };
 use itertools::FoldWhile::{Continue, Done};
@@ -133,7 +133,7 @@ struct WindowInvalidatorInner {
     pub window_id: WindowId,
     pub dirty: bool,
     pub draw_phase: DrawPhase,
-    pub dirty_views: FxHashSet<EntityId>,
+    pub dirty_views: HashSet<EntityId>,
     pub update_count: usize,
     #[cfg(feature = "profiler")]
     pub frame_dirty: FrameDirtyAccumulator,
@@ -165,7 +165,7 @@ impl WindowInvalidator {
                 window_id,
                 dirty: true,
                 draw_phase: DrawPhase::None,
-                dirty_views: FxHashSet::default(),
+                dirty_views: HashSet::default(),
                 update_count: 0,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
@@ -267,11 +267,11 @@ impl WindowInvalidator {
         mem::take(&mut self.inner.borrow_mut().frame_dirty)
     }
 
-    pub fn take_views(&self) -> FxHashSet<EntityId> {
+    pub fn take_views(&self) -> HashSet<EntityId> {
         mem::take(&mut self.inner.borrow_mut().dirty_views)
     }
 
-    pub fn replace_views(&self, views: FxHashSet<EntityId>) {
+    pub fn replace_views(&self, views: HashSet<EntityId>) {
         self.inner.borrow_mut().dirty_views = views;
     }
 
@@ -1047,13 +1047,13 @@ pub(crate) struct DeferredDraw {
     paint_range: Range<PaintIndex>,
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
-    accessed_entities: FxHashSet<EntityId>,
+    accessed_entities: HashSet<EntityId>,
 }
 
 pub(crate) struct Frame {
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
-    pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
+    pub(crate) element_states: HashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
@@ -1065,13 +1065,13 @@ pub(crate) struct Frame {
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    pub(crate) debug_bounds: HashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_records: Vec<(String, Bounds<Pixels>)>,
     #[cfg(any(feature = "inspector", debug_assertions))]
-    pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
+    pub(crate) next_inspector_instance_ids: HashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
-    pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
+    pub(crate) inspector_hitboxes: HashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
 }
 
@@ -1109,7 +1109,7 @@ impl Frame {
         Frame {
             focus: None,
             window_active: false,
-            element_states: FxHashMap::default(),
+            element_states: HashMap::default(),
             accessed_element_states: Vec::new(),
             mouse_listeners: Vec::new(),
             dispatch_tree,
@@ -1122,15 +1122,15 @@ impl Frame {
             cursor_styles: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
-            debug_bounds: FxHashMap::default(),
+            debug_bounds: HashMap::default(),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_records: Vec::new(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
-            next_inspector_instance_ids: FxHashMap::default(),
+            next_inspector_instance_ids: HashMap::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
-            inspector_hitboxes: FxHashMap::default(),
+            inspector_hitboxes: HashMap::default(),
             tab_stops: TabStopMap::default(),
         }
     }
@@ -1272,7 +1272,7 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
-    pub(crate) dirty_views: FxHashSet<EntityId>,
+    pub(crate) dirty_views: HashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2471,7 +2471,7 @@ impl Window {
             next_native_view_id: 0,
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
-            dirty_views: FxHashSet::default(),
+            dirty_views: HashSet::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -4979,7 +4979,7 @@ impl Window {
             absolute_offset,
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
-            accessed_entities: FxHashSet::default(),
+            accessed_entities: HashSet::default(),
         });
     }
 
@@ -7751,10 +7751,10 @@ impl Window {
         self.inspector = match self.inspector {
             None => Some(cx.new(|_| Inspector::new())),
             Some(_) => {
-                self.rendered_frame.next_inspector_instance_ids = FxHashMap::default();
-                self.rendered_frame.inspector_hitboxes = FxHashMap::default();
-                self.next_frame.next_inspector_instance_ids = FxHashMap::default();
-                self.next_frame.inspector_hitboxes = FxHashMap::default();
+                self.rendered_frame.next_inspector_instance_ids = HashMap::default();
+                self.rendered_frame.inspector_hitboxes = HashMap::default();
+                self.next_frame.next_inspector_instance_ids = HashMap::default();
+                self.next_frame.inspector_hitboxes = HashMap::default();
                 None
             }
         };

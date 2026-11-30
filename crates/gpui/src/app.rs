@@ -30,7 +30,7 @@ pub use context::*;
 pub use entity_map::*;
 use gpui_util::{
     ResultExt,
-    collections::{FxHashMap, FxHashSet, TypeIdHashMap, TypeIdHashSet},
+    collections::{HashMap, HashSet, TypeIdHashMap, TypeIdHashSet},
     debug_panic,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -427,7 +427,7 @@ impl DisplayState {
     }
 }
 
-fn read_displays(platform: &dyn Platform) -> FxHashMap<DisplayId, DisplayState> {
+fn read_displays(platform: &dyn Platform) -> HashMap<DisplayId, DisplayState> {
     platform
         .displays()
         .into_iter()
@@ -443,8 +443,8 @@ fn read_displays(platform: &dyn Platform) -> FxHashMap<DisplayId, DisplayState> 
 
 /// The events that turn one snapshot of the connected displays into the next.
 fn display_events(
-    previous: &FxHashMap<DisplayId, DisplayState>,
-    current: &FxHashMap<DisplayId, DisplayState>,
+    previous: &HashMap<DisplayId, DisplayState>,
+    current: &HashMap<DisplayId, DisplayState>,
 ) -> Vec<DisplayEvent> {
     let removed = previous
         .keys()
@@ -578,7 +578,7 @@ impl SystemWindowTab {
 #[derive(Default)]
 pub struct SystemWindowTabController {
     visible: Option<bool>,
-    tab_groups: FxHashMap<usize, Vec<SystemWindowTab>>,
+    tab_groups: HashMap<usize, Vec<SystemWindowTab>>,
 }
 
 impl Global for SystemWindowTabController {}
@@ -588,7 +588,7 @@ impl SystemWindowTabController {
     pub fn new() -> Self {
         Self {
             visible: None,
-            tab_groups: FxHashMap::default(),
+            tab_groups: HashMap::default(),
         }
     }
 
@@ -598,7 +598,7 @@ impl SystemWindowTabController {
     }
 
     /// Get all tab groups.
-    pub fn tab_groups(&self) -> &FxHashMap<usize, Vec<SystemWindowTab>> {
+    pub fn tab_groups(&self) -> &HashMap<usize, Vec<SystemWindowTab>> {
         &self.tab_groups
     }
 
@@ -902,7 +902,7 @@ pub struct App {
     pub(crate) entities: EntityMap,
     pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
-    pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
+    pub(crate) window_handles: HashMap<WindowId, AnyWindowHandle>,
     pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
@@ -922,7 +922,7 @@ pub struct App {
     pub(crate) display_observers: SingleSubscriberSet<DisplayHandler>,
     /// The connected displays, as of the platform's last display change
     /// notification.
-    displays: FxHashMap<DisplayId, DisplayState>,
+    displays: HashMap<DisplayId, DisplayState>,
     pub(crate) system_sleep_observers: SingleSubscriberSet<Handler>,
     pub(crate) system_wake_observers: SingleSubscriberSet<Handler>,
     app_lifecycle_observers: SingleSubscriberSet<AppLifecycleHandler>,
@@ -951,13 +951,13 @@ pub struct App {
     pub(crate) globals_by_type: TypeIdHashMap<Box<dyn Any>>,
 
     // assets
-    pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
+    pub(crate) loading_assets: HashMap<(TypeId, u64), Box<dyn Any>>,
     asset_source: Arc<dyn AssetSource>,
     pub(crate) svg_renderer: SvgRenderer,
     http_client: Arc<dyn HttpClient>,
 
     // below is plain data, the drop order is insignificant here
-    pub(crate) pending_notifications: FxHashSet<EntityId>,
+    pub(crate) pending_notifications: HashSet<EntityId>,
     pub(crate) pending_global_notifications: TypeIdHashSet,
     pub(crate) restart_path: Option<PathBuf>,
     pub(crate) restart_arguments: Vec<OsString>,
@@ -965,9 +965,9 @@ pub struct App {
     pub(crate) propagate_event: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     pub(crate) window_invalidators_by_entity:
-        FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
-    pub(crate) tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
-    pub(crate) current_window_by_entity: FxHashMap<EntityId, WindowId>,
+        HashMap<EntityId, HashMap<WindowId, WindowInvalidator>>,
+    pub(crate) tracked_entities: HashMap<WindowId, HashSet<EntityId>>,
+    pub(crate) current_window_by_entity: HashMap<EntityId, WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1055,19 +1055,19 @@ impl App {
                 new_entity_observers: SubscriberSet::new(),
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
-                window_handles: FxHashMap::default(),
+                window_handles: HashMap::default(),
                 focus_handles: Arc::new(RwLock::new(FocusMap::default())),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
                 keyboard_layout,
                 keyboard_mapper,
                 global_action_listeners: Default::default(),
                 pending_effects: VecDeque::new(),
-                pending_notifications: FxHashSet::default(),
+                pending_notifications: HashSet::default(),
                 pending_global_notifications: Default::default(),
                 observers: SubscriberSet::new(),
-                tracked_entities: FxHashMap::default(),
-                window_invalidators_by_entity: FxHashMap::default(),
-                current_window_by_entity: FxHashMap::default(),
+                tracked_entities: HashMap::default(),
+                window_invalidators_by_entity: HashMap::default(),
+                current_window_by_entity: HashMap::default(),
                 event_listeners: SubscriberSet::new(),
                 release_listeners: SubscriberSet::new(),
                 keystroke_observers: SingleSubscriberSet::new(),
@@ -1514,7 +1514,7 @@ impl App {
     pub(crate) fn detect_accessed_entities<R>(
         &mut self,
         callback: impl FnOnce(&mut App) -> R,
-    ) -> (R, FxHashSet<EntityId>) {
+    ) -> (R, HashSet<EntityId>) {
         self.entities.push_access_scope();
         let result = callback(self);
         (result, self.entities.pop_access_scope())
@@ -1524,7 +1524,7 @@ impl App {
         &mut self,
         window_handle: AnyWindowHandle,
         invalidator: WindowInvalidator,
-        entities: &FxHashSet<EntityId>,
+        entities: &HashSet<EntityId>,
     ) {
         let mut tracked_entities =
             std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
@@ -2984,19 +2984,17 @@ impl App {
     }
 
     /// Get a map from a deprecated action name to the canonical name.
-    pub fn deprecated_actions_to_preferred_actions(
-        &self,
-    ) -> &FxHashMap<&'static str, &'static str> {
+    pub fn deprecated_actions_to_preferred_actions(&self) -> &HashMap<&'static str, &'static str> {
         self.actions.deprecated_aliases()
     }
 
     /// Get a map from an action name to the deprecation messages.
-    pub fn action_deprecation_messages(&self) -> &FxHashMap<&'static str, &'static str> {
+    pub fn action_deprecation_messages(&self) -> &HashMap<&'static str, &'static str> {
         self.actions.deprecation_messages()
     }
 
     /// Get a map from an action name to the documentation.
-    pub fn action_documentation(&self) -> &FxHashMap<&'static str, &'static str> {
+    pub fn action_documentation(&self) -> &HashMap<&'static str, &'static str> {
         self.actions.documentation()
     }
 

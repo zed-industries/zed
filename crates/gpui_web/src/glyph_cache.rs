@@ -1,6 +1,6 @@
 use anyhow::Result;
 use gpui::{FontId, GlyphId, SharedString};
-use std::collections::HashMap;
+use gpui_util::collections::HashMap;
 
 #[derive(Clone)]
 pub(crate) struct CanvasGlyph {

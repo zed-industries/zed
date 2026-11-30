@@ -1,8 +1,8 @@
 //! System notifications over the XDG notifications D-Bus interface, via
 //! `notify-rust`.
 
+use gpui_util::collections::HashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures::StreamExt as _;
@@ -44,7 +44,7 @@ impl SystemNotificationState {
             .summary(&notification.title)
             .body(&notification.body)
             .action(DEFAULT_ACTION, DEFAULT_ACTION);
-        let mut action_ids = HashMap::new();
+        let mut action_ids = HashMap::default();
         for (index, action) in notification.actions.iter().enumerate() {
             let transport_id = format!("gpui-action-{index}");
             builder.action(&transport_id, &action.label);
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn caller_action_ids_do_not_collide_with_transport_action_ids() {
-        let action_ids = HashMap::from([
+        let action_ids = HashMap::from_iter([
             ("gpui-action-0".to_string(), SharedString::from("default")),
             ("gpui-action-1".to_string(), SharedString::from("__closed")),
         ]);

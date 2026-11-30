@@ -1,5 +1,6 @@
 //! Profiling utilities for task, frame, and thread performance tracking.
 
+use gpui_util::collections::HashMap;
 #[cfg(feature = "profiler")]
 use hdrhistogram::Histogram;
 use itertools::Itertools;
@@ -8,7 +9,7 @@ use scheduler::{Instant, SpawnTime};
 use smallvec::SmallVec;
 use std::{
     cell::LazyCell,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
         Arc,

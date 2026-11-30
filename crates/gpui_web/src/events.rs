@@ -1,4 +1,5 @@
-use std::{collections::HashMap, rc::Rc};
+use gpui_util::collections::HashMap;
+use std::rc::Rc;
 
 use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
