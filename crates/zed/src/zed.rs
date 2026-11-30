@@ -8057,16 +8057,21 @@ mod tests {
             cx.observe_new::<Workspace>({
                 let created_windows = created_windows.clone();
                 let loaded_workspaces = loaded_workspaces.clone();
-                move |workspace, _, cx| {
+                move |workspace, window, cx| {
                     if workspace.database_id().is_none() {
                         return;
                     }
                     let windows = created_windows.borrow();
                     assert_eq!(windows.len(), 3, "all windows must exist before loading");
-                    let first_window = windows.first().expect("first restored window");
-                    let selected_window = windows.last().expect("last restored window");
+                    let front_window = windows.last().expect("front window");
+                    let selected_window = windows.first().expect("back window");
+                    assert_eq!(
+                        window
+                            .and_then(|window| window.window_handle().downcast::<MultiWorkspace>()),
+                        windows.iter().rev().nth(loaded_workspaces.get()).copied(),
+                    );
                     if loaded_workspaces.get() == 0 {
-                        assert_eq!(cx.active_window(), Some((*first_window).into()));
+                        assert_eq!(cx.active_window(), Some((*front_window).into()));
                         selected_window
                             .update(cx, |_, window, _| window.activate_window())
                             .expect("selected window should exist");
@@ -8086,7 +8091,7 @@ mod tests {
         let windows = created_windows.borrow();
         assert_eq!(
             cx.read(|cx| cx.active_window()),
-            windows.last().copied().map(Into::into)
+            windows.first().copied().map(Into::into)
         );
         let mut titles = Vec::new();
         for window in windows.iter() {

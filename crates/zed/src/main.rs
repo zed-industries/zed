@@ -1933,7 +1933,10 @@ pub(crate) async fn restore_or_create_workspace(
         let created_windows = cx.update(|cx| {
             let mut created_windows = Vec::with_capacity(multi_workspaces.len());
 
-            for multi_workspace in multi_workspaces {
+            // REVIEW: The session stores windows front-to-back, but showing an unfocused window can
+            // still raise it. Creating back-to-front preserves the background stack even if
+            // native restoration is skipped because the saved display is disconnected.
+            for multi_workspace in multi_workspaces.into_iter().rev() {
                 match create_workspace_window(&multi_workspace, app_state.clone(), cx) {
                     Ok(window) => created_windows.push((window, multi_workspace)),
                     Err(error) => {
@@ -1943,7 +1946,10 @@ pub(crate) async fn restore_or_create_workspace(
                 }
             }
 
-            // Activate before any restoration can yield, so loading cannot steal focus back.
+            // REVIEW: Give the front window the first chance to load its project and tabs.
+            created_windows.reverse();
+
+            // REVIEW: Activate once, before any async load gives the user a chance to change focus.
             if let Some((window, _)) = created_windows.first() {
                 window
                     .update(cx, |_, window, _cx| window.activate_window())
