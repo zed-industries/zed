@@ -39,6 +39,7 @@ const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 const CREDENTIALS_KEY: &str = "https://chatgpt.com/backend-api/codex";
 const TOKEN_REFRESH_BUFFER_MS: u64 = Duration::from_mins(5).as_millis() as u64;
+const TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Client compatibility version sent to the ChatGPT model catalog.
 ///
 /// The backend compares this value with each model's `minimal_client_version`.
@@ -85,12 +86,16 @@ enum SignInState {
     PersistingCredentials { _task: Task<Result<()>> },
 }
 
+type CredentialsUpdate =
+    Shared<futures::channel::oneshot::Receiver<Result<(), Arc<anyhow::Error>>>>;
+
 pub struct State {
     credentials: Option<CodexCredentials>,
     sign_in_state: SignInState,
-    refresh_task: Option<Shared<Task<Result<CodexCredentials, Arc<anyhow::Error>>>>>,
+    refresh_task: Option<Shared<Task<Result<CodexCredentials, RefreshError>>>>,
     load_task: Option<Shared<Task<Result<(), Arc<anyhow::Error>>>>>,
     credentials_provider: Arc<dyn CredentialsProvider>,
+    credentials_update: Option<CredentialsUpdate>,
     http_client: Arc<dyn HttpClient>,
     client_version: SharedString,
     available_models: Vec<ChatGptModel>,
@@ -100,18 +105,42 @@ pub struct State {
     last_model_catalog_error: Option<SharedString>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum RefreshError {
-    Fatal(anyhow::Error),
-    Transient(anyhow::Error),
+    Fatal(Arc<anyhow::Error>),
+    Transient(Arc<anyhow::Error>),
+    Other(Arc<anyhow::Error>),
+}
+
+impl RefreshError {
+    fn cause(&self) -> &anyhow::Error {
+        match self {
+            Self::Fatal(error) | Self::Transient(error) | Self::Other(error) => error,
+        }
+    }
 }
 
 impl std::fmt::Display for RefreshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RefreshError::Fatal(e) => write!(f, "{e}"),
-            RefreshError::Transient(e) => write!(f, "{e}"),
-        }
+        std::fmt::Display::fmt(self.cause(), f)
+    }
+}
+
+impl std::error::Error for RefreshError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause().source()
+    }
+}
+
+impl From<anyhow::Error> for RefreshError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(Arc::new(error))
+    }
+}
+
+impl From<RefreshError> for LanguageModelCompletionError {
+    fn from(error: RefreshError) -> Self {
+        Self::Other(error.into())
     }
 }
 
@@ -185,6 +214,7 @@ impl State {
             refresh_task: None,
             load_task: Some(load_task),
             credentials_provider,
+            credentials_update: None,
             http_client,
             client_version: MODEL_CATALOG_CLIENT_VERSION.into(),
             available_models: ChatGptModel::all(),
@@ -215,6 +245,10 @@ impl State {
         let sign_in_state = std::mem::replace(&mut self.sign_in_state, SignInState::Idle);
         self.sign_in_state = match sign_in_state {
             SignInState::Authorizing(task) => {
+                self.auth_generation = self.auth_generation.wrapping_add(1);
+                self.model_catalog_generation = self.model_catalog_generation.wrapping_add(1);
+                self.refresh_task = None;
+                self.credentials = None;
                 cx.notify();
                 SignInState::PersistingCredentials { _task: task }
             }
@@ -271,7 +305,10 @@ impl State {
                 let result = async {
                     let credentials = get_fresh_credentials(&this, &http_client, cx)
                         .await
-                        .map_err(|error| anyhow!("{error}"))?;
+                        .map_err(|error| match error {
+                            LanguageModelCompletionError::Other(error) => error,
+                            error => anyhow!(error),
+                        })?;
                     let request =
                         list_models(http_client.as_ref(), &credentials, client_version.as_ref());
                     let timeout = cx
@@ -312,7 +349,12 @@ impl State {
                 })
                 .map_err(Arc::new)?;
 
-                if !error.is::<ModelCatalogTransportError>() {
+                let retryable = error.is::<ModelCatalogTransportError>()
+                    || matches!(
+                        error.downcast_ref::<RefreshError>(),
+                        Some(RefreshError::Transient(_))
+                    );
+                if !retryable {
                     return Err(Arc::new(error));
                 }
 
@@ -330,6 +372,40 @@ impl State {
         self.last_model_catalog_error = None;
     }
 
+    fn update_saved_credentials(
+        &mut self,
+        credentials: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let provider = self.credentials_provider.clone();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let completion = receiver.shared();
+        let previous = self.credentials_update.replace(completion.clone());
+
+        // The operation must finish in order even if its caller stops waiting.
+        cx.spawn(async move |_, cx| {
+            if let Some(previous) = previous {
+                previous.await.log_err();
+            }
+            let result = match credentials {
+                Some(credentials) => provider
+                    .write_credentials(CREDENTIALS_KEY, "Bearer", &credentials, cx)
+                    .await
+                    .context("Failed to save ChatGPT subscription credentials to keychain"),
+                None => provider
+                    .delete_credentials(CREDENTIALS_KEY, cx)
+                    .await
+                    .context("Failed to delete ChatGPT subscription credentials from keychain"),
+            };
+            if let Err(Err(error)) = sender.send(result.map_err(Arc::new)) {
+                log::error!("{error:#}");
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |_, _| completion.await?.map_err(|error| anyhow!("{error:#}")))
+    }
+
     /// Starts the browser-based OAuth sign-in flow. No-op while a sign-in is
     /// already in progress; observe the entity to react to the outcome.
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
@@ -341,25 +417,19 @@ impl State {
         let task = cx.spawn(async move |this, cx| {
             match do_oauth_flow(http_client, cx).await {
                 Ok(creds) => {
-                    this.update(cx, |state, cx| {
-                        state.begin_persisting_credentials(cx);
-                    })?;
-
                     let persist_result = async {
-                        let credentials_provider =
-                            this.read_with(cx, |state, _| state.credentials_provider.clone())?;
                         let json = serde_json::to_vec(&creds)?;
-                        credentials_provider
-                            .write_credentials(CREDENTIALS_KEY, "Bearer", &json, cx)
-                            .await?;
-                        anyhow::Ok(())
+                        let task = this.update(cx, |state, cx| {
+                            state.begin_persisting_credentials(cx);
+                            state.update_saved_credentials(Some(json), cx)
+                        })?;
+                        task.await
                     }
                     .await;
 
                     match persist_result {
                         Ok(()) => {
                             let refresh_models_task = this.update(cx, |state, cx| {
-                                state.auth_generation = state.auth_generation.wrapping_add(1);
                                 state.credentials = Some(creds);
                                 state.last_auth_error = None;
                                 state.refresh_model_catalog(cx)
@@ -374,13 +444,7 @@ impl State {
                             log::error!(
                                 "ChatGPT subscription sign-in failed to persist credentials: {err:?}"
                             );
-                            this.update(cx, |state, cx| {
-                                state.sign_in_state = SignInState::Idle;
-                                state.last_auth_error =
-                                    Some("Failed to save credentials. Please try again.".into());
-                                cx.notify();
-                            })
-                            .log_err();
+                            finish_failed_sign_in(&this, cx).await.log_err();
                         }
                     }
                 }
@@ -421,15 +485,45 @@ impl State {
         self.reset_model_catalog();
         cx.notify();
 
-        let credentials_provider = self.credentials_provider.clone();
-        cx.spawn(async move |_this, cx| {
-            credentials_provider
-                .delete_credentials(CREDENTIALS_KEY, cx)
-                .await
-                .context("Failed to delete ChatGPT subscription credentials from keychain")?;
-            anyhow::Ok(())
-        })
+        self.update_saved_credentials(None, cx)
     }
+}
+
+async fn finish_failed_sign_in(state: &WeakEntity<State>, cx: &mut AsyncApp) -> Result<()> {
+    let provider = state.read_with(&*cx, |state, _| {
+        matches!(
+            state.sign_in_state,
+            SignInState::PersistingCredentials { .. }
+        )
+        .then(|| state.credentials_provider.clone())
+    })?;
+    if let Some(provider) = provider {
+        // An earlier refresh may have rotated the previous token before this save failed.
+        let restored = language_model::read_credentials(provider.as_ref(), CREDENTIALS_KEY, cx)
+            .await
+            .and_then(|saved| {
+                saved
+                    .map(|(_, bytes)| serde_json::from_slice::<CodexCredentials>(&bytes))
+                    .transpose()
+                    .context("Failed to restore ChatGPT subscription credentials")
+            })
+            .log_err()
+            .flatten();
+
+        state.update(cx, |state, cx| {
+            state.credentials = restored;
+            if state.is_authenticated() {
+                let refresh = state.refresh_model_catalog(cx);
+                cx.spawn(async move |_, _| log_model_catalog_error(refresh.await))
+                    .detach();
+            }
+        })?;
+    }
+    state.update(cx, |state, cx| {
+        state.sign_in_state = SignInState::Idle;
+        state.last_auth_error = Some("Failed to save credentials. Please try again.".into());
+        cx.notify();
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -743,17 +837,20 @@ async fn list_models(
         .await
         .context(ModelCatalogTransportError)?;
     let status = response.status();
-    let mut body = String::new();
-    smol::io::AsyncReadExt::read_to_string(response.body_mut(), &mut body)
+    let mut body = Vec::new();
+    let read_result = smol::io::AsyncReadExt::read_to_end(response.body_mut(), &mut body)
         .await
-        .context("failed to read ChatGPT models response")?;
+        .context("failed to read ChatGPT models response");
     if !status.is_success() {
+        read_result?;
         return Err(anyhow!(
-            "ChatGPT models request failed (HTTP {status}): {body}"
+            "ChatGPT models request failed (HTTP {status}): {}",
+            String::from_utf8_lossy(&body)
         ));
     }
+    read_result.context(ModelCatalogTransportError)?;
 
-    let mut models = serde_json::from_str::<ModelsResponse>(&body)
+    let mut models = serde_json::from_slice::<ModelsResponse>(&body)
         .context("failed to parse ChatGPT models response")?
         .models;
     models.retain(|model| model.visibility == ModelVisibility::List);
@@ -948,8 +1045,14 @@ async fn get_fresh_credentials(
     http_client: &Arc<dyn HttpClient>,
     cx: &mut AsyncApp,
 ) -> Result<CodexCredentials, LanguageModelCompletionError> {
-    let (creds, existing_task) = state
-        .read_with(&*cx, |s, _| (s.credentials.clone(), s.refresh_task.clone()))
+    let (creds, existing_task, generation) = state
+        .read_with(&*cx, |state, _| {
+            (
+                state.credentials.clone(),
+                state.refresh_task.clone(),
+                state.auth_generation,
+            )
+        })
         .map_err(LanguageModelCompletionError::Other)?;
 
     let creds = creds.ok_or(LanguageModelCompletionError::NoApiKey {
@@ -962,9 +1065,7 @@ async fn get_fresh_credentials(
 
     // If another caller is already refreshing, await their result.
     if let Some(shared_task) = existing_task {
-        return shared_task
-            .await
-            .map_err(|e| LanguageModelCompletionError::Other(anyhow::anyhow!("{e}")));
+        return shared_task.await.map_err(Into::into);
     }
 
     // We are the first caller to notice expiry — spawn the refresh task.
@@ -972,46 +1073,41 @@ async fn get_fresh_credentials(
     let state_clone = state.clone();
     let refresh_token_value = creds.refresh_token.clone();
 
-    // Capture the generation so we can detect sign-outs that happened during refresh.
-    let generation = state
-        .read_with(&*cx, |s, _| s.auth_generation)
-        .map_err(LanguageModelCompletionError::Other)?;
-
     let shared_task = cx
         .spawn(async move |cx| {
-            let result = refresh_token(&http_client_clone, &refresh_token_value).await;
+            let refresh = refresh_token(&http_client_clone, &refresh_token_value);
+            let timeout = cx.background_executor().timer(TOKEN_REFRESH_TIMEOUT);
+            let result = futures::select! {
+                result = refresh.fuse() => result,
+                () = timeout.fuse() => Err(RefreshError::Transient(Arc::new(anyhow!(
+                    "ChatGPT subscription token refresh timed out after {TOKEN_REFRESH_TIMEOUT:?}"
+                )))),
+            };
+            // A response for an old session must not change the current one.
+            let current_generation =
+                state_clone.read_with(&*cx, |state, _| state.auth_generation)?;
+            if current_generation != generation {
+                return Err(anyhow!("Session changed during token refresh").into());
+            }
 
             match result {
                 Ok(refreshed) => {
-                    let persist_result: Result<CodexCredentials, Arc<anyhow::Error>> = async {
-                        // Check if auth_generation changed (sign-out during refresh).
-                        let current_generation = state_clone
-                            .read_with(&*cx, |s, _| s.auth_generation)
-                            .map_err(|e| Arc::new(e))?;
-                        if current_generation != generation {
-                            return Err(Arc::new(anyhow!(
-                                "Sign-out occurred during token refresh"
-                            )));
-                        }
-
-                        let credentials_provider = state_clone
-                            .read_with(&*cx, |s, _| s.credentials_provider.clone())
-                            .map_err(|e| Arc::new(e))?;
-
-                        let json =
-                            serde_json::to_vec(&refreshed).map_err(|e| Arc::new(e.into()))?;
-
-                        credentials_provider
-                            .write_credentials(CREDENTIALS_KEY, "Bearer", &json, &*cx)
-                            .await
-                            .map_err(|e| Arc::new(e))?;
-
+                    let persist_result: Result<CodexCredentials> = async {
+                        let json = serde_json::to_vec(&refreshed)?;
                         state_clone
-                            .update(cx, |s, _| {
-                                s.credentials = Some(refreshed.clone());
-                                s.refresh_task = None;
-                            })
-                            .map_err(|e| Arc::new(e))?;
+                            .update(cx, |state, cx| {
+                                state.update_saved_credentials(Some(json), cx)
+                            })?
+                            .await?;
+
+                        state_clone.update(cx, |state, _| {
+                            if state.auth_generation != generation {
+                                return Err(anyhow!("Session changed during token refresh"));
+                            }
+                            state.credentials = Some(refreshed.clone());
+                            state.refresh_task = None;
+                            Ok(())
+                        })??;
 
                         Ok(refreshed)
                     }
@@ -1020,45 +1116,39 @@ async fn get_fresh_credentials(
                     // Clear refresh_task on failure too.
                     if persist_result.is_err() {
                         state_clone
-                            .update(cx, |s, _| {
-                                s.refresh_task = None;
+                            .update(cx, |state, _| {
+                                if state.auth_generation == generation {
+                                    state.refresh_task = None;
+                                }
                             })
-                            .ok();
-                    }
-
-                    persist_result
-                }
-                Err(RefreshError::Fatal(e)) => {
-                    log::error!("ChatGPT subscription token refresh failed fatally: {e:?}");
-                    state_clone
-                        .update(cx, |s, cx| {
-                            s.refresh_task = None;
-                            s.credentials = None;
-                            s.last_auth_error =
-                                Some("Your session has expired. Please sign in again.".into());
-                            s.reset_model_catalog();
-                            cx.notify();
-                        })
-                        .ok();
-                    // Also clear the keychain so stale credentials aren't loaded next time.
-                    if let Ok(credentials_provider) =
-                        state_clone.read_with(&*cx, |s, _| s.credentials_provider.clone())
-                    {
-                        credentials_provider
-                            .delete_credentials(CREDENTIALS_KEY, &*cx)
-                            .await
                             .log_err();
                     }
-                    Err(Arc::new(e))
+
+                    persist_result.map_err(Into::into)
                 }
-                Err(RefreshError::Transient(e)) => {
-                    log::warn!("ChatGPT subscription token refresh failed transiently: {e:?}");
+                Err(error @ RefreshError::Fatal(_)) => {
+                    log::error!("ChatGPT subscription token refresh failed fatally: {error:#}");
+                    let delete_credentials = state_clone.update(cx, |state, cx| {
+                        state.refresh_task = None;
+                        state.credentials = None;
+                        state.last_auth_error =
+                            Some("Your session has expired. Please sign in again.".into());
+                        state.reset_model_catalog();
+                        cx.notify();
+                        state.update_saved_credentials(None, cx)
+                    })?;
+                    // Also clear the keychain so stale credentials aren't loaded next time.
+                    delete_credentials.await.log_err();
+                    Err(error)
+                }
+                Err(error) => {
+                    log::warn!("ChatGPT subscription token refresh failed: {error:#}");
                     state_clone
-                        .update(cx, |s, _| {
-                            s.refresh_task = None;
+                        .update(cx, |state, _| {
+                            state.refresh_task = None;
                         })
-                        .ok();
-                    Err(Arc::new(e))
+                        .log_err();
+                    Err(error)
                 }
             }
         })
@@ -1071,9 +1161,7 @@ async fn get_fresh_credentials(
         })
         .map_err(LanguageModelCompletionError::Other)?;
 
-    shared_task
-        .await
-        .map_err(|e| LanguageModelCompletionError::Other(anyhow::anyhow!("{e}")))
+    shared_task.await.map_err(Into::into)
 }
 
 #[derive(Deserialize)]
@@ -1255,33 +1343,32 @@ async fn refresh_token(
         .uri(OPENAI_TOKEN_URL)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(AsyncBody::from(body))
-        .map_err(|e| RefreshError::Transient(e.into()))?;
+        .map_err(anyhow::Error::from)?;
 
     let mut response = client
         .send(request)
         .await
-        .map_err(|e| RefreshError::Transient(e))?;
+        .map_err(|error| RefreshError::Transient(Arc::new(error)))?;
     let status = response.status();
     let mut body = String::new();
     smol::io::AsyncReadExt::read_to_string(response.body_mut(), &mut body)
         .await
-        .map_err(|e| RefreshError::Transient(e.into()))?;
+        .map_err(|error| RefreshError::Transient(Arc::new(error.into())))?;
 
     if !status.is_success() {
-        let err = anyhow!("Token refresh failed (HTTP {}): {body}", status);
+        let error = Arc::new(anyhow!("Token refresh failed (HTTP {}): {body}", status));
         // 400/401/403 indicate a revoked or invalid refresh token.
         // 5xx and other errors are treated as transient.
         if status == http_client::StatusCode::BAD_REQUEST
             || status == http_client::StatusCode::UNAUTHORIZED
             || status == http_client::StatusCode::FORBIDDEN
         {
-            return Err(RefreshError::Fatal(err));
+            return Err(RefreshError::Fatal(error));
         }
-        return Err(RefreshError::Transient(err));
+        return Err(RefreshError::Transient(error));
     }
 
-    let tokens: TokenResponse =
-        serde_json::from_str(&body).map_err(|e| RefreshError::Transient(e.into()))?;
+    let tokens: TokenResponse = serde_json::from_str(&body).map_err(anyhow::Error::from)?;
     let jwt = tokens
         .id_token
         .as_deref()
@@ -1365,6 +1452,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::TryStreamExt as _;
     use gpui::{AppContext as _, TestAppContext};
     use http_client::FakeHttpClient;
     use language_model::DEFAULT_MODEL_CONCURRENCY;
@@ -1581,29 +1669,50 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_sign_in_task_remains_alive_while_persisting_credentials(cx: &mut TestAppContext) {
-        let http: Arc<dyn HttpClient> = FakeHttpClient::create(|_| async {
+    async fn test_failed_sign_in_restores_latest_saved_credentials(cx: &mut TestAppContext) {
+        let http: Arc<dyn HttpClient> = FakeHttpClient::create(|request| async move {
+            assert_eq!(request.method(), Method::GET);
+            assert_eq!(
+                request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok()),
+                Some("Bearer fresh_access")
+            );
             Ok(http_client::Response::builder()
                 .status(200)
-                .body(http_client::AsyncBody::default())?)
+                .body(AsyncBody::from(fake_catalog_response()))?)
         });
-        let state = make_state(http, None, cx);
+        let credentials_provider = Arc::new(FakeCredentialsProvider::new());
+        let saved =
+            serde_json::to_vec(&make_fresh_credentials()).expect("credentials should serialize");
+        credentials_provider
+            .storage
+            .lock()
+            .replace(("Bearer".to_string(), saved));
+        let (finish_persisting, write_gate) = futures::channel::oneshot::channel();
+        credentials_provider.write_gate.lock().replace(write_gate);
+        let state = make_state_with_credentials_provider(
+            http.clone(),
+            Some(make_expired_credentials()),
+            credentials_provider,
+            cx,
+        );
         let (begin_persisting_tx, begin_persisting_rx) = futures::channel::oneshot::channel::<()>();
-        let (finish_persisting_tx, finish_persisting_rx) =
-            futures::channel::oneshot::channel::<()>();
 
         state.update(cx, |state, cx| {
             let task = cx.spawn(async move |this, cx| {
                 begin_persisting_rx.await?;
-                this.update(cx, |state, cx| {
+                let save = this.update(cx, |state, cx| {
                     state.begin_persisting_credentials(cx);
+                    state.update_saved_credentials(
+                        Some(b"credentials from new sign-in".to_vec()),
+                        cx,
+                    )
                 })?;
-                finish_persisting_rx.await?;
-                this.update(cx, |state, cx| {
-                    state.sign_in_state = SignInState::Idle;
-                    cx.notify();
-                })?;
-                anyhow::Ok(())
+                save.await
+                    .expect_err("saving the new credentials should fail");
+                finish_failed_sign_in(&this, cx).await
             });
             state.sign_in_state = SignInState::Authorizing(task);
         });
@@ -1617,16 +1726,32 @@ mod tests {
             assert!(state.is_signing_in());
             assert!(!state.is_sign_in_cancellable());
         });
+        let weak_state = state.downgrade();
+        let credentials = cx
+            .spawn(async move |mut cx| get_fresh_credentials(&weak_state, &http, &mut cx).await)
+            .await;
+        assert!(matches!(
+            credentials,
+            Err(LanguageModelCompletionError::NoApiKey { .. })
+        ));
 
         state.update(cx, |state, cx| state.cancel_sign_in(cx));
         cx.run_until_parked();
         cx.read(|cx| assert!(state.read(cx).is_signing_in()));
 
-        finish_persisting_tx
-            .send(())
+        finish_persisting
+            .send(Err(anyhow!("Keychain write failed")))
             .expect("sign-in task should still be persisting credentials");
         cx.run_until_parked();
-        cx.read(|cx| assert!(!state.read(cx).is_signing_in()));
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert!(!state.is_signing_in());
+            assert!(state.is_authenticated());
+            assert_eq!(
+                state.available_models().first().map(ChatGptModel::id),
+                Some("gpt-recovered-model")
+            );
+        });
     }
 
     #[gpui::test]
@@ -1683,6 +1808,113 @@ mod tests {
                 "sign-out should have cleared credentials"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_stale_fatal_refresh_does_not_clear_new_sign_in(cx: &mut TestAppContext) {
+        let (release_response, response_ready) = futures::channel::oneshot::channel();
+        let response_ready = Arc::new(Mutex::new(Some(response_ready)));
+        let http_client: Arc<dyn HttpClient> = FakeHttpClient::create(move |_| {
+            let response_ready = response_ready
+                .lock()
+                .take()
+                .expect("only one token refresh");
+            async move {
+                response_ready.await?;
+                Ok(http_client::Response::builder()
+                    .status(401)
+                    .body(AsyncBody::from(r#"{"error":"invalid_grant"}"#))?)
+            }
+        });
+        let credentials_provider = Arc::new(FakeCredentialsProvider::new());
+        let state = make_state_with_credentials_provider(
+            http_client.clone(),
+            Some(make_expired_credentials()),
+            credentials_provider.clone(),
+            cx,
+        );
+        let previous_state = state.downgrade();
+        let refresh_task = cx.spawn(async move |mut cx| {
+            get_fresh_credentials(&previous_state, &http_client, &mut cx).await
+        });
+        cx.run_until_parked();
+
+        state
+            .update(cx, |state, cx| state.sign_out(cx))
+            .await
+            .expect("sign-out should succeed");
+        let credentials = make_fresh_credentials();
+        let saved = serde_json::to_vec(&credentials).expect("credentials should serialize");
+        credentials_provider
+            .storage
+            .lock()
+            .replace(("Bearer".to_string(), saved.clone()));
+        state.update(cx, |state, _| {
+            state.auth_generation += 1;
+            state.credentials = Some(credentials);
+        });
+
+        release_response
+            .send(())
+            .expect("refresh should be in flight");
+        assert!(refresh_task.await.is_err());
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert!(state.is_authenticated());
+            assert!(state.last_auth_error().is_none());
+        });
+        assert_eq!(
+            credentials_provider
+                .storage
+                .lock()
+                .as_ref()
+                .map(|(_, bytes)| bytes),
+            Some(&saved)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_sign_out_deletes_credentials_after_in_flight_write(cx: &mut TestAppContext) {
+        let http_client: Arc<dyn HttpClient> = FakeHttpClient::create(|_| async {
+            Ok(http_client::Response::builder()
+                .status(200)
+                .body(AsyncBody::from(fake_token_response()))?)
+        });
+        let credentials_provider = Arc::new(FakeCredentialsProvider::new());
+        let expired = make_expired_credentials();
+        let saved = serde_json::to_vec(&expired).expect("credentials should serialize");
+        credentials_provider
+            .storage
+            .lock()
+            .replace(("Bearer".to_string(), saved));
+        let (release_write, write_ready) = futures::channel::oneshot::channel();
+        credentials_provider.write_gate.lock().replace(write_ready);
+        let state = make_state_with_credentials_provider(
+            http_client.clone(),
+            Some(expired),
+            credentials_provider.clone(),
+            cx,
+        );
+        let weak_state = state.downgrade();
+        let refresh = cx.spawn(async move |mut cx| {
+            get_fresh_credentials(&weak_state, &http_client, &mut cx).await
+        });
+        cx.run_until_parked();
+        assert!(credentials_provider.write_gate.lock().is_none());
+
+        let sign_out = state.update(cx, |state, cx| state.sign_out(cx));
+        cx.run_until_parked();
+        cx.read(|cx| assert!(!state.read(cx).is_authenticated()));
+        assert!(credentials_provider.storage.lock().is_some());
+
+        release_write
+            .send(Ok(()))
+            .expect("a credentials write should be pending");
+        sign_out
+            .await
+            .expect("sign-out should finish deleting credentials");
+        assert!(refresh.await.is_err());
+        assert!(credentials_provider.storage.lock().is_none());
     }
 
     #[gpui::test]
@@ -1987,20 +2219,19 @@ mod tests {
                     if attempt == 0 {
                         return Err(anyhow!("DNS resolution failed"));
                     }
+                    if attempt == 1 {
+                        let disconnected_body = futures::stream::iter([Err::<Vec<u8>, _>(
+                            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+                        )])
+                        .into_async_read();
+                        return Ok(http_client::Response::builder()
+                            .status(200)
+                            .body(AsyncBody::from_reader(disconnected_body))?);
+                    }
 
                     Ok(http_client::Response::builder()
                         .status(200)
-                        .body(AsyncBody::from(
-                            serde_json::json!({
-                                "models": [{
-                                    "slug": "gpt-recovered-model",
-                                    "display_name": "Recovered Model",
-                                    "visibility": "list",
-                                    "priority": 0
-                                }]
-                            })
-                            .to_string(),
-                        ))?)
+                        .body(AsyncBody::from(fake_catalog_response()))?)
                 }
             }
         });
@@ -2023,6 +2254,102 @@ mod tests {
             .advance_clock(MODEL_CATALOG_INITIAL_RETRY_DELAY);
         cx.run_until_parked();
         assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        cx.read(|cx| {
+            assert!(
+                state.read(cx).model_catalog_error().is_some_and(|error| {
+                    error.contains("failed to read ChatGPT models response")
+                })
+            );
+        });
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(request_count.load(Ordering::SeqCst), 3);
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert!(state.is_authenticated());
+            assert!(state.model_catalog_error().is_none());
+            assert_eq!(
+                state.available_models().first().map(ChatGptModel::id),
+                Some("gpt-recovered-model")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_startup_catalog_recovers_after_transient_token_refresh_failures(
+        cx: &mut TestAppContext,
+    ) {
+        let expected_delays = [1, 2, 4, 8, 16, 30, 30];
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let refresh_count = refresh_count.clone();
+            let failures = expected_delays.len();
+            move |request| {
+                let refresh_count = refresh_count.clone();
+                async move {
+                    if request.method() == Method::POST {
+                        assert_eq!(request.uri().to_string(), OPENAI_TOKEN_URL);
+                        let attempt = refresh_count.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            return futures::future::pending().await;
+                        }
+                        if attempt == 1 {
+                            return Err(anyhow!("DNS resolution failed"));
+                        }
+                        let (status, body) = if attempt < failures {
+                            (503, AsyncBody::from("Service unavailable"))
+                        } else {
+                            (200, AsyncBody::from(fake_token_response()))
+                        };
+                        return Ok(http_client::Response::builder().status(status).body(body)?);
+                    }
+
+                    assert_eq!(request.method(), Method::GET);
+                    assert_eq!(request.uri().path(), "/backend-api/codex/models");
+                    assert_eq!(
+                        request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("Bearer fresh_access")
+                    );
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(fake_catalog_response()))?)
+                }
+            }
+        });
+        let credentials_provider = Arc::new(FakeCredentialsProvider::new());
+        let saved =
+            serde_json::to_vec(&make_expired_credentials()).expect("credentials should serialize");
+        credentials_provider
+            .storage
+            .lock()
+            .replace(("Bearer".to_string(), saved));
+        let state = cx.new(|cx| State::new(http_client, credentials_provider, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(TOKEN_REFRESH_TIMEOUT);
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert!(
+                state
+                    .read(cx)
+                    .model_catalog_error()
+                    .is_some_and(|error| { error.contains("token refresh timed out") })
+            );
+        });
+
+        for (retry, delay) in expected_delays.into_iter().enumerate() {
+            cx.executor()
+                .advance_clock(Duration::from_secs(delay) - Duration::from_millis(1));
+            cx.run_until_parked();
+            assert_eq!(refresh_count.load(Ordering::SeqCst), retry + 1);
+            cx.executor().advance_clock(Duration::from_millis(1));
+            cx.run_until_parked();
+            assert_eq!(refresh_count.load(Ordering::SeqCst), retry + 2);
+        }
+
         cx.read(|cx| {
             let state = state.read(cx);
             assert!(state.is_authenticated());
@@ -2520,12 +2847,14 @@ mod tests {
 
     struct FakeCredentialsProvider {
         storage: Mutex<Option<(String, Vec<u8>)>>,
+        write_gate: Mutex<Option<futures::channel::oneshot::Receiver<Result<()>>>>,
     }
 
     impl FakeCredentialsProvider {
         fn new() -> Self {
             Self {
                 storage: Mutex::new(None),
+                write_gate: Mutex::new(None),
             }
         }
     }
@@ -2546,10 +2875,16 @@ mod tests {
             password: &'a [u8],
             _cx: &'a AsyncApp,
         ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-            self.storage
-                .lock()
-                .replace((username.to_string(), password.to_vec()));
-            Box::pin(async { Ok(()) })
+            let write_gate = self.write_gate.lock().take();
+            Box::pin(async move {
+                if let Some(gate) = write_gate {
+                    gate.await??;
+                }
+                self.storage
+                    .lock()
+                    .replace((username.to_string(), password.to_vec()));
+                Ok(())
+            })
         }
 
         fn delete_credentials<'a>(
@@ -2587,6 +2922,7 @@ mod tests {
             refresh_task: None,
             load_task: None,
             credentials_provider,
+            credentials_update: None,
             http_client,
             client_version: "0.0.0".into(),
             available_models: ChatGptModel::all(),
@@ -2622,6 +2958,18 @@ mod tests {
             "access_token": "fresh_access",
             "refresh_token": "fresh_refresh",
             "expires_in": 3600
+        })
+        .to_string()
+    }
+
+    fn fake_catalog_response() -> String {
+        serde_json::json!({
+            "models": [{
+                "slug": "gpt-recovered-model",
+                "display_name": "Recovered Model",
+                "visibility": "list",
+                "priority": 0
+            }]
         })
         .to_string()
     }
