@@ -1,5 +1,5 @@
 use anyhow::Result;
-use collections::HashMap;
+use gpui_util::collections::FxHashMap;
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
         GetKeyboardLayoutNameW, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC, MapVirtualKeyW, ToUnicode,
@@ -20,9 +20,9 @@ pub(crate) struct WindowsKeyboardLayout {
 }
 
 pub(crate) struct WindowsKeyboardMapper {
-    key_to_vkey: HashMap<String, (u16, bool)>,
-    vkey_to_key: HashMap<u16, String>,
-    vkey_to_shifted: HashMap<u16, String>,
+    key_to_vkey: FxHashMap<String, (u16, bool)>,
+    vkey_to_key: FxHashMap<u16, String>,
+    vkey_to_shifted: FxHashMap<u16, String>,
 }
 
 impl PlatformKeyboardLayout for WindowsKeyboardLayout {
@@ -85,7 +85,7 @@ impl PlatformKeyboardMapper for WindowsKeyboardMapper {
         KeybindingKeystroke::new(keystroke, modifiers, key)
     }
 
-    fn get_key_equivalents(&self) -> Option<&HashMap<char, char>> {
+    fn get_key_equivalents(&self) -> Option<&FxHashMap<char, char>> {
         None
     }
 }
@@ -112,9 +112,9 @@ impl WindowsKeyboardLayout {
 
 impl WindowsKeyboardMapper {
     pub(crate) fn new() -> Self {
-        let mut key_to_vkey = HashMap::default();
-        let mut vkey_to_key = HashMap::default();
-        let mut vkey_to_shifted = HashMap::default();
+        let mut key_to_vkey = FxHashMap::default();
+        let mut vkey_to_key = FxHashMap::default();
+        let mut vkey_to_shifted = FxHashMap::default();
         for vkey in CANDIDATE_VKEYS {
             if let Some(key) = get_key_from_vkey(*vkey) {
                 key_to_vkey.insert(key.clone(), (vkey.0, false));
