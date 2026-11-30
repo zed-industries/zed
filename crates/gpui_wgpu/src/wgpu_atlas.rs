@@ -4,6 +4,7 @@ use gpui::{
     AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
     AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
 };
+use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
 use std::{borrow::Cow, ops, sync::Arc};
 #[cfg(not(target_family = "wasm"))]
@@ -55,8 +56,6 @@ impl Drop for WgpuAtlas {
 }
 
 struct PendingUpload {
-    id: AtlasTextureId,
-    tile_id: TileId,
     bounds: Bounds<DevicePixels>,
     data: Vec<u8>,
 }
@@ -67,7 +66,7 @@ struct WgpuAtlasTextures {
     max_texture_size: u32,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
-    pending_uploads: Vec<PendingUpload>,
+    pending_uploads: FxHashMap<(AtlasTextureId, u32), PendingUpload>,
     next_texture_generation: u64,
     dropped_textures: bool,
     dropped_texture_count: u64,
@@ -94,7 +93,7 @@ impl WgpuAtlas {
             max_texture_size,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
-            pending_uploads: Vec::new(),
+            pending_uploads: FxHashMap::default(),
             next_texture_generation: 0,
             dropped_textures: false,
             dropped_texture_count: 0,
@@ -352,19 +351,16 @@ impl AtlasBackend for WgpuAtlasTextures {
         };
 
         if let Some(mut texture) = texture_slot.take() {
+            self.pending_uploads.remove(&(id, tile.tile_id.0));
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
-                self.pending_uploads
-                    .retain(|upload| upload.id != texture.id);
                 self.dropped_textures = true;
                 self.dropped_texture_count = self.dropped_texture_count.wrapping_add(1);
                 self.storage[id.kind]
                     .free_list
                     .push(texture.id.index as usize);
             } else {
-                self.pending_uploads
-                    .retain(|upload| !(upload.id == id && upload.tile_id == tile.tile_id));
                 *texture_slot = Some(texture);
             }
         }
@@ -508,17 +504,13 @@ impl WgpuAtlasTextures {
             .map(|texture| swizzle_upload_data(bytes, texture.format).into_owned())
             .unwrap_or_else(|| bytes.to_vec());
 
-        self.pending_uploads.push(PendingUpload {
-            id,
-            tile_id,
-            bounds,
-            data,
-        });
+        self.pending_uploads
+            .insert((id, tile_id.0), PendingUpload { bounds, data });
     }
 
     fn flush_uploads(&mut self) {
-        for upload in self.pending_uploads.drain(..) {
-            let Some(texture) = self.storage.get(upload.id) else {
+        for ((id, _), upload) in self.pending_uploads.drain() {
+            let Some(texture) = self.storage.get(id) else {
                 continue;
             };
             let bytes_per_pixel = texture.bytes_per_pixel();
@@ -979,11 +971,9 @@ mod tests {
         assert_eq!(keeper_tile.texture_id, transient_tile.texture_id);
 
         atlas.remove(&transient_key);
-        assert_eq!(atlas.0.lock().backend.pending_uploads.len(), 1);
-        assert_eq!(
-            atlas.0.lock().backend.pending_uploads[0].tile_id,
-            keeper_tile.tile_id
-        );
+        let pending_uploads = &atlas.0.lock().backend.pending_uploads;
+        assert_eq!(pending_uploads.len(), 1);
+        assert!(pending_uploads.contains_key(&(keeper_tile.texture_id, keeper_tile.tile_id.0)));
         Ok(())
     }
 
