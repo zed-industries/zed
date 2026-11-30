@@ -1810,9 +1810,7 @@ impl AgentPanel {
         }
     }
 
-    /// Creates a new session for the given agent that shares the source
-    /// session's conversation history, connecting to the agent first if
-    /// necessary. Returns the forked session's id without opening it.
+    /// Connects to the agent if needed and forks the session without opening it.
     pub fn fork_thread(
         &mut self,
         agent_id: AgentId,

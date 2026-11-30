@@ -77,9 +77,7 @@ impl ThreadStore {
         })
     }
 
-    /// Saves a copy of the thread with the given id under a new session id,
-    /// creating an independent fork that shares the source thread's history.
-    /// Returns the fork's session id.
+    /// Saves a copy of the thread under a new session ID.
     pub fn fork_thread(
         &mut self,
         source_id: acp_v2::SessionId,
