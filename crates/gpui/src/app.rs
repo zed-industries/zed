@@ -2242,6 +2242,11 @@ impl App {
         self.restart_path = Some(path);
     }
 
+    /// Sets the arguments to pass when restarting the application, replacing those configured at launch.
+    pub fn set_restart_arguments(&mut self, arguments: Vec<OsString>) {
+        self.restart_arguments = arguments;
+    }
+
     /// Returns the HTTP client for the application.
     pub fn http_client(&self) -> Arc<dyn HttpClient> {
         self.http_client.clone()
@@ -4041,6 +4046,22 @@ mod test {
 
         let (path, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(path, Some(restart_path));
+        assert_eq!(restart_arguments, arguments);
+    }
+
+    #[gpui::test]
+    async fn test_restart_arguments_can_be_set_after_launch(cx: &mut TestAppContext) {
+        let _application = super::Application(cx.app.clone())
+            .with_restart_arguments(vec![OsString::from("--launch-argument")]);
+        let arguments = vec![OsString::from("zed://open-after-restart")];
+        let restart = cx.expect_restart();
+
+        cx.update(|cx| {
+            cx.set_restart_arguments(arguments.clone());
+            cx.restart();
+        });
+
+        let (_, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(restart_arguments, arguments);
     }
 

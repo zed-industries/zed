@@ -1572,10 +1572,6 @@ impl ParsedMarkdown {
         &self.events
     }
 
-    pub fn root_block_starts(&self) -> &Arc<[usize]> {
-        &self.root_block_starts
-    }
-
     /// The source offset of the first block that renders anything. Leading blank lines and
     /// HTML blocks that render nothing (such as a comment) come before it, so this is the
     /// block that sits at the top of the rendered markdown.
