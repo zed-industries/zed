@@ -13274,23 +13274,7 @@ mod tests {
         }
         impl ManagedResourceCommand<Self> for TestResource {
             type Output = bool;
-            type PermissionSettings = serde_json::Value;
             fn command_kind(&self) {}
-            fn permission(&self, settings: &serde_json::Value) -> Option<ResourcePermission> {
-                settings
-                    .get("commands")
-                    .and_then(|rules| rules.as_array())
-                    .and_then(|rules| {
-                        rules
-                            .iter()
-                            .find(|rule| rule.get("command") == Some(&serde_json::Value::Null))
-                    })
-                    .and_then(|rule| rule.get("permission"))
-                    .or_else(|| settings.get("execute"))
-                    .map(|permission| {
-                        serde_json::from_value(permission.clone()).expect("valid permission")
-                    })
-            }
             fn permission_description(&self, _: &Self) -> managed_resources::PermissionDescription {
                 "Run test command".into()
             }
@@ -13351,12 +13335,12 @@ mod tests {
                 Ok(true),
             ),
             (
-                r#"{"experimental.permissions":{"resources":[{"resource":"npm","execute":"prompt"}]}}"#,
+                r#"{"experimental.permissions":{"resources":[{"resource":"npm","commands":[{"command":null,"permission":"prompt"}]}]}}"#,
                 vec!["Dismiss"],
                 Err(true),
             ),
             (
-                r#"{"experimental.permissions":{"resources":[{"resource":"npm","execute":"allowed"}]}}"#,
+                r#"{"experimental.permissions":{"resources":[{"resource":"npm","commands":[{"command":null,"permission":"allowed"}]}]}}"#,
                 vec![],
                 Ok(true),
             ),

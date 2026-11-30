@@ -199,7 +199,6 @@ impl ResourceApprovalNotification {
                             store.remember_permission(&entry.request, permission, cx)
                         })
                         .log_err()
-                        .and_then(|result| result.log_err())
                         .is_none()
                 {
                     managed_resources::ResourcePermission::Denied

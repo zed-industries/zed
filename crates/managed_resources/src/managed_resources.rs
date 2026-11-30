@@ -68,7 +68,7 @@ pub enum ResourceAcquisition<Resource> {
 pub trait ManagedResource: Sized + Send + Sync + 'static {
     type Key: 'static;
     type Context: ?Sized + 'static;
-    type CommandKind: Serialize + PartialEq + schemars::JsonSchema;
+    type CommandKind: Serialize + serde::de::DeserializeOwned + PartialEq + schemars::JsonSchema;
 
     fn commands_schema() -> schemars::Schema {
         schemars::generate::SchemaSettings::draft2019_09()
@@ -145,11 +145,8 @@ impl std::fmt::Display for PermissionDescription {
 
 pub trait ManagedResourceCommand<Resource: ManagedResource>: Sized + 'static {
     type Output: 'static;
-    type PermissionSettings: serde::de::DeserializeOwned + Default;
 
     fn command_kind(&self) -> Resource::CommandKind;
-
-    fn permission(&self, settings: &Self::PermissionSettings) -> Option<ResourcePermission>;
 
     /// Describe the specific operation for approval without performing it.
     fn permission_description(&self, resource: &Resource) -> PermissionDescription;
@@ -259,17 +256,21 @@ impl ResourcePermissions {
     fn command_permission<Resource: ManagedResource>(
         &self,
         id: &ResourceId,
-        command: &impl ManagedResourceCommand<Resource>,
+        command_kind: &Resource::CommandKind,
     ) -> Result<Option<ResourcePermission>, ResourceAccessError> {
-        let settings = if let Some(resource) = self.content.resource(id) {
-            serde_json::from_value(serde_json::Value::Object(
-                resource.settings.clone().into_iter().collect(),
-            ))
-            .map_err(|error| ResourceAccessError::CommandSettings(Arc::new(error)))?
-        } else {
-            Default::default()
-        };
-        Ok(command.permission(&settings).or(self.content.default))
+        let mut permission = None;
+        if let Some(resource) = self.content.resource(id) {
+            for rule in &resource.commands {
+                // Validate every rule, including those after the first match, so an
+                // invalid configuration cannot silently grant command access.
+                let kind: Resource::CommandKind = serde_json::from_value(rule.command.clone())
+                    .map_err(|error| ResourceAccessError::CommandSettings(Arc::new(error)))?;
+                if permission.is_none() && kind == *command_kind {
+                    permission = Some(rule.permission);
+                }
+            }
+        }
+        Ok(permission.or(self.content.default))
     }
 
     fn set_permission(&mut self, id: ResourceId, permission: ResourcePermission) {
@@ -431,7 +432,7 @@ impl ManagedResourceStore {
         request: &ResourcePermissionRequest,
         permission: ResourcePermission,
         cx: &mut Context<Self>,
-    ) -> Result<(), ResourceAccessError> {
+    ) {
         use settings_content::{ResourcePermissionContent, ResourceSpecifier};
 
         let id = match request {
@@ -446,7 +447,7 @@ impl ManagedResourceStore {
             .unwrap_or(ResourcePermissionContent {
                 resource: ResourceSpecifier::Specific(id.clone()),
                 management: None,
-                settings: Default::default(),
+                commands: Vec::new(),
             });
         entry.resource = ResourceSpecifier::Specific(id.clone());
         match request {
@@ -454,25 +455,13 @@ impl ManagedResourceStore {
                 entry.management = Some(permission.into());
             }
             ResourcePermissionRequest::ExecuteCommand { payload, .. } => {
-                let mut rules: Vec<CommandPermissionRule<serde_json::Value>> = entry
-                    .settings
-                    .get("commands")
-                    .map(|value| serde_json::from_value(value.clone()))
-                    .transpose()
-                    .map_err(|error| ResourceAccessError::CommandSettings(Arc::new(error)))?
-                    .unwrap_or_default();
-                rules.retain(|rule| rule.command != *payload);
-                rules.insert(
+                entry.commands.retain(|rule| rule.command != *payload);
+                entry.commands.insert(
                     0,
                     CommandPermissionRule {
                         permission,
                         command: payload.clone(),
                     },
-                );
-                entry.settings.insert(
-                    "commands".into(),
-                    serde_json::to_value(rules)
-                        .map_err(|error| ResourceAccessError::CommandSettings(Arc::new(error)))?,
                 );
             }
         }
@@ -490,7 +479,6 @@ impl ManagedResourceStore {
         }
         cx.emit(StateUpdated(self.permissions()));
         cx.notify();
-        Ok(())
     }
 
     fn acquire_resource<Resource: ManagedResource>(
@@ -607,7 +595,8 @@ impl ManagedResourceStore {
                     })
                     .map_err(|_| ResourceAccessError::StoreDropped)?;
             };
-            let payload = serde_json::to_value(command.command_kind())
+            let command_kind = command.command_kind();
+            let payload = serde_json::to_value(&command_kind)
                 .map_err(|error| ResourceAccessError::CommandPayload(Arc::new(error)))?;
             let request_approval = this
                 .read_with(cx, |this, _| this.request_approval.clone())
@@ -621,7 +610,7 @@ impl ManagedResourceStore {
             let permission = this
                 .read_with(cx, |this, _| {
                     this.permissions
-                        .command_permission::<Resource>(&id, &command)
+                        .command_permission::<Resource>(&id, &command_kind)
                 })
                 .map_err(|_| ResourceAccessError::StoreDropped)??;
             let permission = match permission {
@@ -634,7 +623,7 @@ impl ManagedResourceStore {
             let current_permission = this
                 .read_with(cx, |this, _| {
                     this.permissions
-                        .command_permission::<Resource>(&id, &command)
+                        .command_permission::<Resource>(&id, &command_kind)
                 })
                 .map_err(|_| ResourceAccessError::StoreDropped)??;
             let permission = match current_permission {
@@ -1008,15 +997,8 @@ mod tests {
         Unexpected,
     }
 
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    struct TestPermissionSettings {
-        commands: Vec<CommandPermissionRule<TestCommandKind>>,
-    }
-
     impl<const KIND: u8> ManagedResourceCommand<Counter<KIND>> for TestCommand {
         type Output = Result<usize, TestError>;
-        type PermissionSettings = TestPermissionSettings;
 
         fn command_kind(&self) -> TestCommandKind {
             match self {
@@ -1026,15 +1008,6 @@ mod tests {
                 Self::Fail => TestCommandKind::Fail,
                 Self::Unexpected => TestCommandKind::Unexpected,
             }
-        }
-
-        fn permission(&self, settings: &Self::PermissionSettings) -> Option<ResourcePermission> {
-            let command = <Self as ManagedResourceCommand<Counter<KIND>>>::command_kind(self);
-            settings
-                .commands
-                .iter()
-                .find(|rule| rule.command == command)
-                .map(|rule| rule.permission)
         }
 
         fn permission_description(&self, resource: &Counter<KIND>) -> PermissionDescription {
@@ -1391,6 +1364,28 @@ mod tests {
             store.read_with(cx, |store, _| store.permissions()),
             permissions
         );
+        assert!(matches!(
+            execute::<0>(&store, "first", &context, TestCommand::Unexpected, cx).await,
+            Err(ResourceAccessError::CommandDenied)
+        ));
+        for invalid_command in [
+            serde_json::json!("unknown"),
+            serde_json::json!({"kind": "read"}),
+        ] {
+            let mut invalid_permissions = permissions.clone();
+            invalid_permissions.content.resources[0]
+                .commands
+                .push(CommandPermissionRule {
+                    command: invalid_command,
+                    permission: ResourcePermission::Allowed,
+                });
+            store.update(cx, |store, cx| store.replace_state(invalid_permissions, cx));
+            assert!(matches!(
+                execute::<0>(&store, "first", &context, TestCommand::Read, cx).await,
+                Err(ResourceAccessError::CommandSettings(_))
+            ));
+        }
+        assert_eq!(prompts.get(), 3);
     }
 
     #[gpui::test]
@@ -1413,11 +1408,9 @@ mod tests {
             payload: serde_json::json!("add"),
             bill: test_bill(),
         };
-        store
-            .update(cx, |store, cx| {
-                store.remember_permission(&request, ResourcePermission::Allowed, cx)
-            })
-            .expect("save approval");
+        store.update(cx, |store, cx| {
+            store.remember_permission(&request, ResourcePermission::Allowed, cx)
+        });
         let saved = store.read_with(cx, |store, _| {
             serde_json::to_value(store.permissions()).expect("serialize")
         });
@@ -1522,7 +1515,7 @@ mod tests {
             persisted
                 .command_permission::<TestResource>(
                     &TestResource::id(&"first"),
-                    &TestCommand::Add(7)
+                    &TestCommandKind::Add
                 )
                 .expect("valid settings"),
             Some(ResourcePermission::Allowed)
@@ -1544,12 +1537,10 @@ mod tests {
                 .first_mut()
                 .expect("resource rule");
             resource.management = Some(ResourcePermission::Allowed.into());
-            resource.settings.insert(
-                "commands".into(),
-                serde_json::json!([
-                    {"permission":"denied","command":"unexpected"}
-                ]),
-            );
+            resource.commands = vec![CommandPermissionRule {
+                permission: ResourcePermission::Denied,
+                command: serde_json::json!("unexpected"),
+            }];
             store.replace_state(updated, cx);
         });
         cx.run_until_parked();
@@ -1576,8 +1567,11 @@ mod tests {
             .expect("command permissions retained");
         assert_eq!(resource.management, None);
         assert_eq!(
-            resource.settings.get("commands"),
-            Some(&serde_json::json!([{"permission":"denied","command":"unexpected"}]))
+            resource.commands,
+            vec![CommandPermissionRule {
+                permission: ResourcePermission::Denied,
+                command: serde_json::json!("unexpected"),
+            }]
         );
         assert!(matches!(
             execute::<0>(&store, "first", &context, TestCommand::Unexpected, cx).await,
@@ -1984,14 +1978,9 @@ mod tests {
 
         impl ManagedResourceCommand<Self> for ConflictingResource {
             type Output = ();
-            type PermissionSettings = TestPermissionSettings;
 
             fn command_kind(&self) -> TestCommandKind {
                 TestCommandKind::Unexpected
-            }
-
-            fn permission(&self, _: &Self::PermissionSettings) -> Option<ResourcePermission> {
-                panic!("a conflicting resource must not check command permissions")
             }
 
             fn permission_description(&self, _: &Self) -> PermissionDescription {

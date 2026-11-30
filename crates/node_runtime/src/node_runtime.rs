@@ -9,8 +9,8 @@ use futures::{AsyncReadExt, FutureExt as _, channel::oneshot, future::Shared};
 use http_client::{Host, HttpClient, Url};
 use log::Level;
 use managed_resources::{
-    CommandPermissionRule, ManagedResource, ManagedResourceCommand, ManagedResourceStore,
-    NpmResourceId, ResourceAcquisition, ResourceId, ResourcePermission,
+    ManagedResource, ManagedResourceCommand, ManagedResourceStore, NpmResourceId,
+    ResourceAcquisition, ResourceId,
 };
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -168,12 +168,6 @@ pub struct InstallNpmPackages {
     pub packages: Vec<(String, String)>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct NpmPermissionSettings {
-    pub commands: Vec<CommandPermissionRule<NpmCommandKind>>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NpmCommandKind {
@@ -188,18 +182,9 @@ pub struct NodeBinaryPath;
 
 impl ManagedResourceCommand<Npm> for NodeBinaryPath {
     type Output = Result<PathBuf>;
-    type PermissionSettings = NpmPermissionSettings;
 
     fn command_kind(&self) -> NpmCommandKind {
         NpmCommandKind::BinaryPath
-    }
-
-    fn permission(&self, settings: &NpmPermissionSettings) -> Option<ResourcePermission> {
-        settings
-            .commands
-            .iter()
-            .find(|rule| rule.command == self.command_kind())
-            .map(|rule| rule.permission)
     }
 
     fn permission_description(&self, _: &Npm) -> managed_resources::PermissionDescription {
@@ -219,18 +204,9 @@ pub struct LatestNpmPackageVersion {
 
 impl ManagedResourceCommand<Npm> for LatestNpmPackageVersion {
     type Output = Result<Version>;
-    type PermissionSettings = NpmPermissionSettings;
 
     fn command_kind(&self) -> NpmCommandKind {
         NpmCommandKind::LatestVersion
-    }
-
-    fn permission(&self, settings: &NpmPermissionSettings) -> Option<ResourcePermission> {
-        settings
-            .commands
-            .iter()
-            .find(|rule| rule.command == self.command_kind())
-            .map(|rule| rule.permission)
     }
 
     fn permission_description(&self, _: &Npm) -> managed_resources::PermissionDescription {
@@ -258,18 +234,9 @@ pub struct InstalledNpmPackageVersion {
 
 impl ManagedResourceCommand<Npm> for InstalledNpmPackageVersion {
     type Output = Result<Option<Version>>;
-    type PermissionSettings = NpmPermissionSettings;
 
     fn command_kind(&self) -> NpmCommandKind {
         NpmCommandKind::InstalledVersion
-    }
-
-    fn permission(&self, settings: &NpmPermissionSettings) -> Option<ResourcePermission> {
-        settings
-            .commands
-            .iter()
-            .find(|rule| rule.command == self.command_kind())
-            .map(|rule| rule.permission)
     }
 
     fn permission_description(&self, _: &Npm) -> managed_resources::PermissionDescription {
@@ -290,19 +257,9 @@ impl ManagedResourceCommand<Npm> for InstalledNpmPackageVersion {
 
 impl ManagedResourceCommand<Npm> for InstallNpmPackages {
     type Output = Result<()>;
-    type PermissionSettings = NpmPermissionSettings;
 
     fn command_kind(&self) -> NpmCommandKind {
         NpmCommandKind::Install
-    }
-
-    fn permission(&self, settings: &Self::PermissionSettings) -> Option<ResourcePermission> {
-        let command = self.command_kind();
-        settings
-            .commands
-            .iter()
-            .find(|rule| rule.command == command)
-            .map(|rule| rule.permission)
     }
 
     fn permission_description(&self, _: &Npm) -> managed_resources::PermissionDescription {
@@ -340,7 +297,6 @@ pub struct RunNpmSubcommand {
 
 impl ManagedResourceCommand<Npm> for RunNpmSubcommand {
     type Output = Result<Output>;
-    type PermissionSettings = NpmPermissionSettings;
 
     fn command_kind(&self) -> NpmCommandKind {
         if self.subcommand == "install" {
@@ -348,14 +304,6 @@ impl ManagedResourceCommand<Npm> for RunNpmSubcommand {
         } else {
             NpmCommandKind::Run
         }
-    }
-
-    fn permission(&self, settings: &NpmPermissionSettings) -> Option<ResourcePermission> {
-        settings
-            .commands
-            .iter()
-            .find(|rule| rule.command == self.command_kind())
-            .map(|rule| rule.permission)
     }
 
     fn permission_description(&self, _: &Npm) -> managed_resources::PermissionDescription {
@@ -1650,7 +1598,7 @@ mod tests {
 
     use super::{
         InstallNpmPackages, LatestNpmPackageVersion, ManagedNodeRuntime, NodeBinaryPath,
-        NodeDiscoveryError, NodeRuntimeTrait, NpmInfo, NpmPermissionSettings, SystemNodeRuntime,
+        NodeDiscoveryError, NodeRuntimeTrait, NpmCommandKind, NpmInfo, SystemNodeRuntime,
         build_npm_command_args, check_node_version, deserialize_npm_info_from_response,
         find_node_path, find_npm_path, npm_command_directory, proxy_argument,
         select_npm_package_version,
@@ -1877,27 +1825,9 @@ mod tests {
 
     #[test]
     fn npm_command_permissions_identify_operations_not_arguments() {
-        let serialized = serde_json::json!({"commands":[{
-            "permission":"prompt",
-            "command":"install"
-        }, {
-            "permission":"allowed",
-            "command":"binary_path"
-        }, {
-            "permission":"denied",
-            "command":"latest_version"
-        }, {
-            "permission":"prompt",
-            "command":"installed_version"
-        }, {
-            "permission":"denied",
-            "command":"run"
-        }]});
-        let settings: NpmPermissionSettings =
-            serde_json::from_value(serialized.clone()).expect("npm settings");
-        for (subcommand, permission) in [
-            ("install", ResourcePermission::Prompt),
-            ("run-script", ResourcePermission::Denied),
+        for (subcommand, kind) in [
+            ("install", NpmCommandKind::Install),
+            ("run-script", NpmCommandKind::Run),
         ] {
             assert_eq!(
                 super::RunNpmSubcommand {
@@ -1905,8 +1835,8 @@ mod tests {
                     subcommand: subcommand.into(),
                     args: vec!["example".into()],
                 }
-                .permission(&settings),
-                Some(permission),
+                .command_kind(),
+                kind,
             );
         }
         assert_eq!(
@@ -1914,24 +1844,17 @@ mod tests {
                 directory: PathBuf::from("/tmp/package"),
                 package: "typescript".into(),
             }
-            .permission(&settings),
-            Some(ResourcePermission::Prompt)
+            .command_kind(),
+            NpmCommandKind::InstalledVersion
         );
-        assert_eq!(
-            NodeBinaryPath.permission(&settings),
-            Some(ResourcePermission::Allowed)
-        );
+        assert_eq!(NodeBinaryPath.command_kind(), NpmCommandKind::BinaryPath);
         assert_eq!(
             LatestNpmPackageVersion {
                 package: "typescript".into(),
                 requirement: None,
             }
-            .permission(&settings),
-            Some(ResourcePermission::Denied)
-        );
-        assert_eq!(
-            serde_json::to_value(&settings).expect("serializable settings"),
-            serialized
+            .command_kind(),
+            NpmCommandKind::LatestVersion
         );
         let command = InstallNpmPackages {
             directory: PathBuf::from("/tmp/npm-permission-test"),
@@ -1940,10 +1863,6 @@ mod tests {
                 ("typescript-language-server".into(), "4.3.4".into()),
             ],
         };
-        assert_eq!(
-            command.permission(&settings),
-            Some(ResourcePermission::Prompt)
-        );
         assert_eq!(
             serde_json::to_value(command.command_kind()).expect("serializable command"),
             serde_json::json!("install")
@@ -1965,17 +1884,8 @@ mod tests {
                 packages: vec![("typescript".into(), "5.8.3".into())],
             },
         ] {
-            assert_eq!(
-                other.permission(&settings),
-                Some(ResourcePermission::Prompt)
-            );
+            assert_eq!(other.command_kind(), NpmCommandKind::Install);
         }
-        assert!(
-            serde_json::from_value::<NpmPermissionSettings>(serde_json::json!({"commands":[{
-                "permission":"allowed","command":"unknown"
-            }]}))
-            .is_err()
-        );
     }
 
     #[test]

@@ -54,8 +54,9 @@ pub struct ResourcePermissionsContent {
 pub struct ResourcePermissionContent {
     pub resource: ResourceSpecifier,
     pub management: Option<ResourceManagement>,
-    #[serde(flatten)]
-    pub settings: BTreeMap<String, serde_json::Value>,
+    /// Ordered command rules. The first matching command wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<CommandPermissionRule<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -120,7 +121,7 @@ impl ResourcePermissionsContent {
                 ResourcePermissionContent {
                     resource: specifier,
                     management: None,
-                    settings: BTreeMap::new(),
+                    commands: Vec::new(),
                 }
             };
             entry.management = permission.map(Into::into);
@@ -128,7 +129,7 @@ impl ResourcePermissionsContent {
         } else if let Some(position) = position {
             let entry = &mut self.resources[position];
             entry.management = None;
-            if entry.settings.is_empty() {
+            if entry.commands.is_empty() {
                 self.resources.remove(position);
             }
         }

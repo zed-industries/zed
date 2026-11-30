@@ -7635,7 +7635,6 @@ async fn managed_resource_approvals_reach_the_client(
     use managed_resources::{
         ExecutionBillRoot, ManagedResource, ManagedResourceCommand, NpmResourceId,
         ResourceAccessError, ResourceAcquisition, ResourceExecutionBill, ResourceId,
-        ResourcePermission,
     };
 
     struct ManagementProbe;
@@ -7656,11 +7655,7 @@ async fn managed_resource_approvals_reach_the_client(
     }
     impl ManagedResourceCommand<Self> for ManagementProbe {
         type Output = ();
-        type PermissionSettings = ();
         fn command_kind(&self) {}
-        fn permission(&self, _: &()) -> Option<ResourcePermission> {
-            None
-        }
         fn permission_description(&self, _: &Self) -> managed_resources::PermissionDescription {
             "unused".into()
         }
