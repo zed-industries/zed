@@ -3031,6 +3031,9 @@ To interpret all `.c` files as C++, files called `MyLockFile` as TOML and files 
 
 ## Diagnostics
 
+Configure `diagnostics` in your user `settings.json`. It isn't supported in a
+project's `.zed/settings.json`.
+
 - Description: Configuration for diagnostics-related features.
 - Setting: `diagnostics`
 - Default:
