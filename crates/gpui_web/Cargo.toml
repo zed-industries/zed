@@ -24,6 +24,7 @@ unicode-segmentation.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 gpui.workspace = true
+gpui_util.workspace = true
 scheduler.workspace = true
 parking_lot = { workspace = true, features = ["nightly"] }
 gpui_wgpu.workspace = true
@@ -99,6 +100,7 @@ web-sys = { workspace = true, features = [
 [dev-dependencies]
 anyhow.workspace = true
 gpui.workspace = true
+gpui_util.workspace = true
 smallvec.workspace = true
 
 [package.metadata.cargo-shear]

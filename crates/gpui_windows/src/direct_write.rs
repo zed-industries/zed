@@ -5,8 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use collections::HashMap;
-use gpui_util::{ResultExt, maybe};
+use gpui_util::{ResultExt, collections::FxHashMap, maybe};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
 use windows::{
@@ -62,8 +61,8 @@ struct DirectWriteState {
     system_font_collection: IDWriteFontCollection1,
     custom_font_collection: IDWriteFontCollection1,
     fonts: Vec<FontInfo>,
-    font_to_font_id: HashMap<Font, FontId>,
-    font_info_cache: HashMap<usize, FontId>,
+    font_to_font_id: FxHashMap<Font, FontId>,
+    font_info_cache: FxHashMap<usize, FontId>,
     layout_line_scratch: Vec<u16>,
 }
 
@@ -113,8 +112,8 @@ impl DirectWriteTextSystem {
                 system_font_collection,
                 custom_font_collection,
                 fonts: Vec::new(),
-                font_to_font_id: HashMap::default(),
-                font_info_cache: HashMap::default(),
+                font_to_font_id: FxHashMap::default(),
+                font_info_cache: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
             }),
         })

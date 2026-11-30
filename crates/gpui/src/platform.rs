@@ -49,8 +49,8 @@ use crate::{
 use anyhow::bail;
 use anyhow::{Context as _, Result};
 use async_task::Runnable;
-use collections::FxHashMap;
 use futures::channel::oneshot;
+use gpui_util::collections::FxHashMap;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
@@ -3921,7 +3921,7 @@ mod frame_signal_tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use gpui_util::collections::FxHashSet;
 
     #[test]
     fn test_refresh_interval_from_hz() {
@@ -4056,7 +4056,7 @@ mod tests {
             .flatten()
             .map(WindowButton::id)
             .collect();
-        let unique_button_ids = button_ids.iter().copied().collect::<HashSet<_>>();
+        let unique_button_ids = button_ids.iter().copied().collect::<FxHashSet<_>>();
         assert_eq!(unique_button_ids.len(), button_ids.len());
         assert_eq!(layout.format(), "close:maximize,minimize");
     }

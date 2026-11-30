@@ -2,6 +2,7 @@ use scheduler::Instant;
 use std::{
     any::{TypeId, type_name},
     cell::{Cell, Ref, RefCell, RefMut},
+    collections::VecDeque,
     ffi::OsString,
     marker::PhantomData,
     mem::{self, DropGuard},
@@ -25,10 +26,13 @@ pub use bench_context::{
     BenchAppContext, BenchMeasurement, BenchReport, BenchWindowContext, CountingAllocator,
     MetricReport, bench_platform,
 };
-use collections::{FxHashMap, FxHashSet, HashMap, TypeIdHashMap, TypeIdHashSet, VecDeque};
 pub use context::*;
 pub use entity_map::*;
-use gpui_util::{ResultExt, debug_panic};
+use gpui_util::{
+    ResultExt,
+    collections::{FxHashMap, FxHashSet, TypeIdHashMap, TypeIdHashSet},
+    debug_panic,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use headless_app_context::*;
 use http_client::{HttpClient, Url};
@@ -423,7 +427,7 @@ impl DisplayState {
     }
 }
 
-fn read_displays(platform: &dyn Platform) -> HashMap<DisplayId, DisplayState> {
+fn read_displays(platform: &dyn Platform) -> FxHashMap<DisplayId, DisplayState> {
     platform
         .displays()
         .into_iter()
@@ -439,8 +443,8 @@ fn read_displays(platform: &dyn Platform) -> HashMap<DisplayId, DisplayState> {
 
 /// The events that turn one snapshot of the connected displays into the next.
 fn display_events(
-    previous: &HashMap<DisplayId, DisplayState>,
-    current: &HashMap<DisplayId, DisplayState>,
+    previous: &FxHashMap<DisplayId, DisplayState>,
+    current: &FxHashMap<DisplayId, DisplayState>,
 ) -> Vec<DisplayEvent> {
     let removed = previous
         .keys()
@@ -918,7 +922,7 @@ pub struct App {
     pub(crate) display_observers: SingleSubscriberSet<DisplayHandler>,
     /// The connected displays, as of the platform's last display change
     /// notification.
-    displays: HashMap<DisplayId, DisplayState>,
+    displays: FxHashMap<DisplayId, DisplayState>,
     pub(crate) system_sleep_observers: SingleSubscriberSet<Handler>,
     pub(crate) system_wake_observers: SingleSubscriberSet<Handler>,
     app_lifecycle_observers: SingleSubscriberSet<AppLifecycleHandler>,
@@ -2980,17 +2984,19 @@ impl App {
     }
 
     /// Get a map from a deprecated action name to the canonical name.
-    pub fn deprecated_actions_to_preferred_actions(&self) -> &HashMap<&'static str, &'static str> {
+    pub fn deprecated_actions_to_preferred_actions(
+        &self,
+    ) -> &FxHashMap<&'static str, &'static str> {
         self.actions.deprecated_aliases()
     }
 
     /// Get a map from an action name to the deprecation messages.
-    pub fn action_deprecation_messages(&self) -> &HashMap<&'static str, &'static str> {
+    pub fn action_deprecation_messages(&self) -> &FxHashMap<&'static str, &'static str> {
         self.actions.deprecation_messages()
     }
 
     /// Get a map from an action name to the documentation.
-    pub fn action_documentation(&self) -> &HashMap<&'static str, &'static str> {
+    pub fn action_documentation(&self) -> &FxHashMap<&'static str, &'static str> {
         self.actions.documentation()
     }
 

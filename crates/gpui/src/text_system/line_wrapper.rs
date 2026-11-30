@@ -1,5 +1,5 @@
 use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
-use collections::HashMap;
+use gpui_util::collections::FxHashMap;
 use std::{borrow::Cow, iter, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -38,14 +38,14 @@ pub struct LineWrapper {
 /// Cached character widths for one font and size.
 pub(crate) struct CharWidthCache {
     ascii: [Option<Pixels>; 128],
-    other: HashMap<char, Pixels>,
+    other: FxHashMap<char, Pixels>,
 }
 
 impl Default for CharWidthCache {
     fn default() -> Self {
         Self {
             ascii: [None; 128],
-            other: HashMap::default(),
+            other: FxHashMap::default(),
         }
     }
 }

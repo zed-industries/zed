@@ -91,7 +91,6 @@ mod tests {
     use anyhow::Context as _;
     use futures::channel::mpsc;
     use std::{
-        collections::HashMap,
         io::{BufRead as _, BufReader},
         process::{Child, Stdio},
         sync::Arc,
@@ -232,7 +231,7 @@ mod tests {
                         "PropertiesChanged",
                         &(
                             service,
-                            HashMap::from([(
+                            gpui_util::collections::FxHashMap::from_iter([(
                                 "ActiveProfile",
                                 ashpd::zbus::zvariant::Value::from(profile),
                             )]),
