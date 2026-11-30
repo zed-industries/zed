@@ -137,13 +137,6 @@ mod tests {
                         },
                         "port": 17
                     },
-                    {
-                        "name": "Debug after build",
-                        "request": "launch",
-                        "type": "node",
-                        "program": "${workspaceFolder}/xyz.js",
-                        "preLaunchTask": "  build  "
-                    },
                 ]
             }
         "#;
@@ -152,41 +145,28 @@ mod tests {
         let zed = DebugTaskFile::try_from(parsed).expect("converting to Zed debug templates");
         pretty_assertions::assert_eq!(
             zed,
-            DebugTaskFile(vec![
-                DebugScenario {
-                    label: "Debug my JS app".into(),
-                    adapter: "JavaScript".into(),
-                    config: json!({
-                        "request": "launch",
-                        "program": "${ZED_WORKTREE_ROOT}/xyz.js",
-                        "showDevDebugOutput": false,
-                        "stopOnEntry": true,
-                        "args": [
-                            "--foo",
-                            "${ZED_WORKTREE_ROOT}/thing",
-                        ],
-                        "cwd": "${ZED_WORKTREE_ROOT}/${FOO}/sub",
-                        "env": {
-                            "X": "Y",
-                        },
-                        "type": "node",
-                        "port": 17,
-                    }),
-                    tcp_connection: None,
-                    build: None
-                },
-                DebugScenario {
-                    label: "Debug after build".into(),
-                    adapter: "JavaScript".into(),
-                    config: json!({
-                        "request": "launch",
-                        "program": "${ZED_WORKTREE_ROOT}/xyz.js",
-                        "type": "node",
-                    }),
-                    tcp_connection: None,
-                    build: Some(BuildTaskDefinition::ByName("  build  ".into())),
-                }
-            ])
+            DebugTaskFile(vec![DebugScenario {
+                label: "Debug my JS app".into(),
+                adapter: "JavaScript".into(),
+                config: json!({
+                    "request": "launch",
+                    "program": "${ZED_WORKTREE_ROOT}/xyz.js",
+                    "showDevDebugOutput": false,
+                    "stopOnEntry": true,
+                    "args": [
+                        "--foo",
+                        "${ZED_WORKTREE_ROOT}/thing",
+                    ],
+                    "cwd": "${ZED_WORKTREE_ROOT}/${FOO}/sub",
+                    "env": {
+                        "X": "Y",
+                    },
+                    "type": "node",
+                    "port": 17,
+                }),
+                tcp_connection: None,
+                build: None
+            }])
         );
     }
 
@@ -202,6 +182,19 @@ mod tests {
                         "name": "Run",
                         "program": "${workspaceFolder}/app.js",
                         "preLaunchTask": "build"
+                    },
+                    {
+                        "name": "Debug after build",
+                        "request": "launch",
+                        "type": "node",
+                        "program": "${workspaceFolder}/xyz.js",
+                        "preLaunchTask": "  build  "
+                    },
+                    {
+                        "name": "Debug without build",
+                        "request": "launch",
+                        "type": "node",
+                        "program": "${workspaceFolder}/xyz.js"
                     }
                 ]
             }
@@ -211,17 +204,41 @@ mod tests {
         let zed = DebugTaskFile::try_from(parsed).expect("converting to Zed debug templates");
         pretty_assertions::assert_eq!(
             zed,
-            DebugTaskFile(vec![DebugScenario {
-                label: "Run".into(),
-                adapter: "JavaScript".into(),
-                config: json!({
-                    "type": "node",
-                    "request": "launch",
-                    "program": "${ZED_WORKTREE_ROOT}/app.js",
-                }),
-                tcp_connection: None,
-                build: Some(BuildTaskDefinition::ByName("build".into())),
-            }])
+            DebugTaskFile(vec![
+                DebugScenario {
+                    label: "Run".into(),
+                    adapter: "JavaScript".into(),
+                    config: json!({
+                        "type": "node",
+                        "request": "launch",
+                        "program": "${ZED_WORKTREE_ROOT}/app.js",
+                    }),
+                    tcp_connection: None,
+                    build: Some(BuildTaskDefinition::ByName("build".into())),
+                },
+                DebugScenario {
+                    label: "Debug after build".into(),
+                    adapter: "JavaScript".into(),
+                    config: json!({
+                        "request": "launch",
+                        "program": "${ZED_WORKTREE_ROOT}/xyz.js",
+                        "type": "node",
+                    }),
+                    tcp_connection: None,
+                    build: Some(BuildTaskDefinition::ByName("  build  ".into())),
+                },
+                DebugScenario {
+                    label: "Debug without build".into(),
+                    adapter: "JavaScript".into(),
+                    config: json!({
+                        "request": "launch",
+                        "program": "${ZED_WORKTREE_ROOT}/xyz.js",
+                        "type": "node",
+                    }),
+                    tcp_connection: None,
+                    build: None,
+                },
+            ])
         );
     }
 

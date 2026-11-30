@@ -62,7 +62,7 @@ Check the documentation for your language for example configurations covering ty
 
 Zed will also load debug configurations from `.vscode/launch.json`, and show them in the new process modal if no configurations are found in `.zed/debug.json`.
 
-A string `preLaunchTask` names a build task from `.vscode/tasks.json` or your [Zed tasks](./tasks.md) to run before debugging. Zed matches the string to the task label and does not support objects or variables in `preLaunchTask`. If the task is missing or is a background task (`isBackground: true`), Zed skips it. If debugging can continue, Zed shows a warning and starts the debugger without the task.
+A string `preLaunchTask` names a build task from `.vscode/tasks.json` or your [Zed tasks](./tasks.md) to run before debugging. Tasks from `.vscode/tasks.json` are not used when `.zed/tasks.json` defines tasks, so a `preLaunchTask` that only names one of them is not found. Zed matches the string to the task label and does not support objects or variables in `preLaunchTask`. If the task is missing or is a background task (`isBackground: true`), Zed skips it. If debugging can continue, Zed shows a warning and starts the debugger without the task.
 
 #### Global debug configurations
 

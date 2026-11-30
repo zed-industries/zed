@@ -581,10 +581,6 @@ mod tests {
         let serialized =
             serde_json_lenient::from_str::<VsCodeTaskFile>(NPM_TASKS)?.into_zed_tasks_json()?;
 
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&serialized)?,
-            serde_json::to_value(&templates)?,
-        );
         assert_eq!(serialized, serde_json::to_string(&templates)?);
         Ok(())
     }

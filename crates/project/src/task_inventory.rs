@@ -21,8 +21,8 @@ use lsp::{LanguageServerId, LanguageServerName};
 use paths::{debug_task_file_name, task_file_name};
 use settings::{InvalidSettingsError, parse_json_with_comments};
 use task::{
-    BuildTaskDefinition, DebugScenario, ResolvedTask, SharedTaskContext, TaskContext, TaskHook,
-    TaskId, TaskTemplate, TaskTemplates, TaskVariables, VariableName,
+    DebugScenario, ResolvedTask, SharedTaskContext, TaskContext, TaskHook, TaskId, TaskTemplate,
+    TaskTemplates, TaskVariables, VariableName,
 };
 use text::{BufferId, Point, ToPoint};
 use util::{NumericPrefixWithSuffix, ResultExt as _, post_inc, rel_path::RelPath};
@@ -172,7 +172,6 @@ pub enum TaskSourceKind {
 }
 
 pub struct TaskTemplateMatch {
-    pub source: TaskSourceKind,
     pub template: TaskTemplate,
     pub is_background: bool,
 }
@@ -422,19 +421,16 @@ impl Inventory {
         })
     }
 
-    pub fn is_vscode_pre_launch_task(
+    pub fn is_vscode_launch_scenario(
         &self,
         worktree_id: WorktreeId,
-        scenario_label: &str,
-        task_label: &str,
+        scenario: &DebugScenario,
     ) -> bool {
         self.worktree_scenarios_from_settings(worktree_id)
-            .any(|(source, scenario)| {
+            .any(|(source, candidate)| {
                 matches!(source, TaskSourceKind::Worktree { directory_in_worktree, .. }
                     if directory_in_worktree.file_name() == Some(".vscode"))
-                    && scenario.label.as_ref() == scenario_label
-                    && matches!(scenario.build, Some(BuildTaskDefinition::ByName(label))
-                        if label.as_ref() == task_label)
+                    && candidate == *scenario
             })
     }
 
@@ -470,10 +466,12 @@ impl Inventory {
                 .await
                 .into_iter()
                 .find(|(_, template)| template.label == label)?;
-            let is_background = matches!(&source, TaskSourceKind::Worktree { directory_in_worktree, .. }
-                if background_task_directories.contains(directory_in_worktree));
+            let is_background = matches!(
+                &source,
+                TaskSourceKind::Worktree { directory_in_worktree, .. }
+                    if background_task_directories.contains(directory_in_worktree)
+            );
             Some(TaskTemplateMatch {
-                source,
                 template,
                 is_background,
             })

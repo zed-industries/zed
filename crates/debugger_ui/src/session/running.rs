@@ -1106,18 +1106,16 @@ impl RunningState {
             let buffer = buffer.as_ref()?.read(cx);
             buffer.file().map(|file| file.worktree_id(cx))
         });
-        let is_vscode_pre_launch_task = match (&scenario.build, worktree_id) {
-            (Some(BuildTaskDefinition::ByName(task_label)), Some(worktree_id)) => task_store
+        let is_vscode_launch_scenario = match worktree_id {
+            Some(worktree_id) => task_store
                 .read(cx)
                 .task_inventory()
                 .is_some_and(|inventory| {
-                    inventory.read(cx).is_vscode_pre_launch_task(
-                        worktree_id,
-                        &scenario.label,
-                        task_label,
-                    )
+                    inventory
+                        .read(cx)
+                        .is_vscode_launch_scenario(worktree_id, &scenario)
                 }),
-            _ => false,
+            None => false,
         };
         let task_store = task_store.downgrade();
         let weak_project = project.downgrade();
@@ -1182,7 +1180,12 @@ impl RunningState {
                 Some(ref build @ BuildTaskDefinition::ByName(ref task_label)) => {
                     let task = task_store.update(cx, |this, cx| {
                         this.task_inventory().map(|inventory| {
-                            inventory.read(cx).task_template_by_label(buffer, worktree_id, task_label, cx)
+                            inventory.read(cx).task_template_by_label(
+                                buffer,
+                                worktree_id,
+                                task_label,
+                                cx,
+                            )
                         })
                     })?;
                     let task = match task {
@@ -1191,7 +1194,9 @@ impl RunningState {
                     }.with_context(|| format!("Couldn't find task template for {build:?}"));
                     let mut skip_task = |message: String| {
                         if let Err(error) = &request_type {
-                            bail!("{message}. The debug adapter rejected the configuration: {error}");
+                            bail!(
+                                "{message}. The debug adapter rejected the configuration: {error}"
+                            );
                         }
                         let warning = format!("{message}, starting the debugger without it.");
                         log::warn!("{warning}");
@@ -1202,10 +1207,11 @@ impl RunningState {
                     };
                     match task {
                         Ok(task) if task.is_background => skip_task(format!(
-                            "Skipped pre-launch task {task_label:?}: background tasks are not supported"
+                            "Skipped pre-launch task {task_label:?}: background tasks are not \
+                             supported"
                         ))?,
                         Ok(task) => Some((task.template, None)),
-                        Err(_) if is_vscode_pre_launch_task => skip_task(format!(
+                        Err(_) if is_vscode_launch_scenario => skip_task(format!(
                             "Could not find pre-launch task {task_label:?}"
                         ))?,
                         Err(error) => return Err(error),
