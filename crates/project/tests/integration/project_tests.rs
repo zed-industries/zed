@@ -1416,6 +1416,99 @@ async fn test_excluded_settings_file_does_not_cause_rescan_loop(cx: &mut gpui::T
 }
 
 #[gpui::test]
+async fn test_deleting_excluded_settings_file_clears_settings(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".zed": {
+                "settings.json": r#"{ "file_scan_exclusions": [".zed"], "tab_size": 8 }"#,
+            },
+            "src": {
+                "main.rs": "",
+            },
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+
+    let mut ticks = 0;
+    while cx.executor().tick() {
+        ticks += 1;
+        assert!(
+            ticks < 10_000,
+            "excluding the settings file caused an endless rescan loop"
+        );
+    }
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree.read(cx).id(), rel_path("src/main.rs")), cx)
+        })
+        .await
+        .unwrap();
+    cx.update(|cx| {
+        assert_eq!(
+            LanguageSettings::for_buffer(&buffer.read(cx), cx)
+                .tab_size
+                .get(),
+            8
+        );
+    });
+
+    fs.remove_file(
+        path!("/dir/.zed/settings.json").as_ref(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(
+            LanguageSettings::for_buffer(&buffer.read(cx), cx)
+                .tab_size
+                .get(),
+            4
+        );
+    });
+
+    fs.insert_file(
+        path!("/dir/.zed/settings.json"),
+        br#"{ "file_scan_exclusions": [".zed"], "tab_size": 16 }"#.to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            LanguageSettings::for_buffer(&buffer.read(cx), cx)
+                .tab_size
+                .get(),
+            16
+        );
+    });
+
+    fs.insert_file(
+        path!("/dir/.zed/settings.json"),
+        br#"{ "file_scan_exclusions": [".zed"], "tab_size": 2 }"#.to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            LanguageSettings::for_buffer(&buffer.read(cx), cx)
+                .tab_size
+                .get(),
+            2
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_excluding_tasks_file_removes_tasks_from_inventory(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     TaskStore::init(None);

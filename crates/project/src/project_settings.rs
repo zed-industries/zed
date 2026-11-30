@@ -2,7 +2,7 @@ use anyhow::Context as _;
 use collections::HashMap;
 use context_server::ContextServerCommand;
 use dap::adapters::DebugAdapterName;
-use fs::Fs;
+use fs::{Fs, PathEventKind};
 use futures::StreamExt as _;
 use git::repository::DEFAULT_WORKTREE_DIRECTORY;
 use gpui::{AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task};
@@ -928,6 +928,7 @@ pub struct SettingsObserver {
     _editorconfig_watcher: Option<Subscription>,
     _global_task_config_watcher: Task<()>,
     _global_debug_config_watcher: Task<()>,
+    excluded_settings_watchers: HashMap<(WorktreeId, Arc<RelPath>), Task<()>>,
 }
 
 /// SettingsObserver observers changes to .zed/{settings, task}.json files in local worktrees
@@ -1053,6 +1054,7 @@ impl SettingsObserver {
             } else {
                 Task::ready(())
             },
+            excluded_settings_watchers: HashMap::default(),
         }
     }
 
@@ -1108,6 +1110,7 @@ impl SettingsObserver {
                 paths::debug_scenarios_file().clone(),
                 cx,
             ),
+            excluded_settings_watchers: HashMap::default(),
         }
     }
 
@@ -1238,6 +1241,8 @@ impl SettingsObserver {
                 })
                 .detach(),
             WorktreeStoreEvent::WorktreeRemoved(_, worktree_id) => {
+                self.excluded_settings_watchers
+                    .retain(|(observed_worktree_id, _), _| observed_worktree_id != worktree_id);
                 if cx
                     .global::<SettingsStore>()
                     .has_local_settings(*worktree_id, cx)
@@ -1260,6 +1265,7 @@ impl SettingsObserver {
         let SettingsObserverMode::Local(fs) = &self.mode else {
             return;
         };
+        let fs_for_watchers = fs.clone();
 
         let mut settings_contents = Vec::new();
         for (path, _, change) in changes.iter() {
@@ -1347,10 +1353,13 @@ impl SettingsObserver {
             let entry_removed = change == &PathChange::Removed;
             let fs = fs.clone();
             let abs_path = worktree.read(cx).absolutize(path);
+            let abs_path_for_watcher = abs_path.clone();
             settings_contents.push(async move {
                 let file_exists = fs.is_file(&abs_path).await;
-                let settings_deleted = entry_removed
-                    && (kind != LocalSettingsKind::Settings || !file_exists);
+                let preserve_excluded_settings = entry_removed
+                    && kind == LocalSettingsKind::Settings
+                    && file_exists;
+                let settings_deleted = entry_removed && !preserve_excluded_settings;
                 (
                     settings_dir,
                     kind,
@@ -1402,6 +1411,7 @@ impl SettingsObserver {
                             .await,
                         )
                     },
+                    preserve_excluded_settings.then_some(abs_path_for_watcher),
                 )
             });
         }
@@ -1411,27 +1421,111 @@ impl SettingsObserver {
         }
 
         let worktree = worktree.clone();
+        let worktree_id = worktree.read(cx).id();
         cx.spawn(async move |this, cx| {
-            let settings_contents: Vec<(Arc<RelPath>, _, _)> =
+            let settings_contents: Vec<(Arc<RelPath>, _, _, _)> =
                 futures::future::join_all(settings_contents).await;
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
-                    this.update_settings(
-                        worktree,
-                        settings_contents.into_iter().map(|(path, kind, content)| {
-                            (
-                                LocalSettingsPath::InWorktree(path),
+                    let mut watched_settings = Vec::new();
+                    for (settings_dir, kind, content, watch_path) in settings_contents {
+                        if kind == LocalSettingsKind::Settings {
+                            if let Some(abs_path) = watch_path {
+                                watched_settings.push((settings_dir.clone(), abs_path));
+                            } else {
+                                this.excluded_settings_watchers
+                                    .remove(&(worktree_id, settings_dir.clone()));
+                            }
+                        }
+                        this.update_settings(
+                            worktree.clone(),
+                            [(
+                                LocalSettingsPath::InWorktree(settings_dir),
                                 kind,
                                 content.and_then(|c| c.log_err()),
-                            )
-                        }),
-                        false,
-                        cx,
-                    )
+                            )],
+                            false,
+                            cx,
+                        );
+                    }
+                    for (settings_dir, abs_path) in watched_settings {
+                        this.watch_excluded_settings_file(
+                            fs_for_watchers.clone(),
+                            worktree_id,
+                            settings_dir,
+                            abs_path,
+                            cx,
+                        );
+                    }
                 })
             })
         })
         .detach();
+    }
+
+    fn watch_excluded_settings_file(
+        &mut self,
+        fs: Arc<dyn Fs>,
+        worktree_id: WorktreeId,
+        settings_dir: Arc<RelPath>,
+        abs_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (worktree_id, settings_dir.clone());
+        if self.excluded_settings_watchers.contains_key(&key) {
+            return;
+        }
+        let Some(dir_path) = abs_path.parent().map(|path| path.to_path_buf()) else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let (mut events, _watcher) = fs.watch(&dir_path, Duration::from_millis(100)).await;
+            while let Some(event_batch) = events.next().await {
+                let should_update = event_batch.iter().any(|event| {
+                    event.path == abs_path
+                        || (event.kind == Some(PathEventKind::Rescan) && event.path == dir_path)
+                });
+                if !should_update {
+                    continue;
+                }
+                let Some(worktree) = this
+                    .read_with(cx, |this, cx| {
+                        this.worktree_store
+                            .read(cx)
+                            .worktree_for_id(worktree_id, cx)
+                    })
+                    .ok()
+                    .flatten()
+                else {
+                    continue;
+                };
+                let content = if fs.is_file(&abs_path).await {
+                    match fs.load(&abs_path).await {
+                        Ok(content) => Some(content),
+                        Err(error) => {
+                            log::error!("{error}");
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                this.update(cx, |this, cx| {
+                    this.update_settings(
+                        worktree,
+                        [(
+                            LocalSettingsPath::InWorktree(settings_dir.clone()),
+                            LocalSettingsKind::Settings,
+                            content,
+                        )],
+                        false,
+                        cx,
+                    );
+                })
+                .log_err();
+            }
+        });
+        self.excluded_settings_watchers.insert(key, task);
     }
 
     fn update_settings(
