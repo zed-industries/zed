@@ -17140,9 +17140,12 @@ pub(crate) mod tests {
                 "printf output".into(),
                 None,
                 None,
-                lower_terminal,
+                lower_terminal.clone(),
                 cx,
             );
+        });
+        lower_terminal.update(cx, |terminal, cx| {
+            terminal.write_output("output line\n".repeat(200).as_bytes(), cx);
         });
 
         message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
