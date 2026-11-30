@@ -11242,7 +11242,7 @@ async fn test_quick_look_uses_the_selected_local_file(cx: &mut TestAppContext) {
                 .map(|(tree, entry)| tree.absolutize(&entry.path))
         });
         let expected = match name {
-            "folder" | "link" => None,
+            "folder" => None,
             _ => Some(Path::new("/root").join(name)),
         };
         assert_eq!(preview, expected);

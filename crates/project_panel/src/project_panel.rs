@@ -4212,9 +4212,8 @@ impl ProjectPanel {
         if !cfg!(target_os = "macos") || !self.project.read(cx).is_local() {
             return None;
         }
-        self.selected_entry(cx).filter(|(worktree, entry)| {
-            worktree.is_local() && !entry.is_dir() && !entry.is_fifo && !entry.is_external
-        })
+        self.selected_entry(cx)
+            .filter(|(worktree, entry)| worktree.is_local() && !entry.is_dir() && !entry.is_fifo)
     }
 
     fn quick_look(&mut self, _: &QuickLook, window: &mut Window, cx: &mut Context<Self>) {

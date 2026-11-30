@@ -3441,16 +3441,20 @@ extern "C" fn window_should_close(this: &AnyObject, _: Sel, _: *mut AnyObject) -
 
 extern "C" fn close_window(this: &AnyObject, _: Sel) {
     unsafe {
-        let (close_callback, simple_fullscreen_state) = {
+        let (native_view, close_callback, simple_fullscreen_state) = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
-            lock.closed.store(true, Ordering::Release);
+            let was_closed = lock.closed.swap(true, Ordering::AcqRel);
             (
+                (!was_closed).then_some(lock.native_view),
                 lock.close_callback.take(),
                 lock.simple_fullscreen_state.take(),
             )
         };
 
+        if let Some(native_view) = native_view {
+            crate::quick_look::window_will_close(native_view.as_ref());
+        }
         if simple_fullscreen_state.is_some() {
             pop_simple_fullscreen_presentation_options();
         }

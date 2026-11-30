@@ -1,15 +1,40 @@
 use objc2::{
-    ffi::{OBJC_ASSOCIATION_RETAIN_NONATOMIC, objc_getAssociatedObject, objc_setAssociatedObject},
+    ffi::{
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC, class_addProtocol, objc_getAssociatedObject,
+        objc_setAssociatedObject,
+    },
     msg_send,
     rc::Retained,
     runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel},
     sel,
 };
-use objc2_foundation::{NSInteger, NSURL};
-use std::ptr;
+use objc2_foundation::{NSBundle, NSInteger, NSURL, ns_string};
+use std::{ptr, sync::LazyLock};
 
-#[link(name = "QuickLookUI", kind = "framework")]
-unsafe extern "C" {}
+struct QuickLook {
+    _bundle: Retained<NSBundle>,
+    panel_class: &'static AnyClass,
+}
+
+static QUICK_LOOK: LazyLock<Option<QuickLook>> = LazyLock::new(|| {
+    let bundle = NSBundle::bundleWithPath(ns_string!(
+        "/System/Library/Frameworks/QuickLookUI.framework"
+    ))?;
+    let panel_class = bundle.classNamed(ns_string!("QLPreviewPanel"))?;
+    let view_class = AnyClass::get(c"GPUIView")?;
+    let protocol = AnyProtocol::get(c"QLPreviewPanelDataSource")?;
+    // The protocol may only become available after classNamed: loads QuickLookUI.
+    // SAFETY: register installs both data source methods before GPUIView is registered.
+    if !view_class.conforms_to(protocol)
+        && !unsafe { class_addProtocol(ptr::from_ref(view_class).cast_mut(), protocol) }.as_bool()
+    {
+        return None;
+    }
+    Some(QuickLook {
+        _bundle: bundle,
+        panel_class,
+    })
+});
 
 // The view owns its file URL independently of MacWindowState. AppKit can query the
 // responder chain synchronously while a GPUI window operation holds the state lock.
@@ -36,9 +61,6 @@ pub(super) fn register(view: &mut ClassBuilder) {
     // SAFETY: the signatures below match NSResponder's preview panel control
     // methods and the two required QLPreviewPanelDataSource methods.
     unsafe {
-        if let Some(protocol) = AnyProtocol::get(c"QLPreviewPanelDataSource") {
-            view.add_protocol(protocol);
-        }
         view.add_method(
             sel!(acceptsPreviewPanelControl:),
             accepts as extern "C" fn(_, _, _) -> _,
@@ -60,10 +82,6 @@ pub(super) fn register(view: &mut ClassBuilder) {
 }
 
 pub(super) fn show(view: &AnyObject, url: &NSURL) {
-    let Some(panel_class) = AnyClass::get(c"QLPreviewPanel") else {
-        log::warn!("Quick Look preview panel is unavailable");
-        return;
-    };
     // SAFETY: the caller provides a live GPUIView on the main thread. Quick Look
     // chooses the controller via the responder chain before requesting its data.
     unsafe {
@@ -75,7 +93,11 @@ pub(super) fn show(view: &AnyObject, url: &NSURL) {
         if !is_key {
             return;
         }
-        let panel: Retained<AnyObject> = msg_send![panel_class, sharedPreviewPanel];
+        let Some(quick_look) = QUICK_LOOK.as_ref() else {
+            log::warn!("Quick Look preview panel is unavailable");
+            return;
+        };
+        let panel: Retained<AnyObject> = msg_send![quick_look.panel_class, sharedPreviewPanel];
         set_item(view, Some(url));
         let _: () = msg_send![&*panel, updateController];
         let _: () = msg_send![&*panel, makeKeyAndOrderFront: view];
@@ -84,6 +106,29 @@ pub(super) fn show(view: &AnyObject, url: &NSURL) {
             let _: () = msg_send![&*panel, reloadData];
         } else {
             set_item(view, None);
+        }
+    }
+}
+
+pub(super) fn window_will_close(view: &AnyObject) {
+    let Some(Some(quick_look)) = LazyLock::get(&QUICK_LOOK) else {
+        return;
+    };
+    set_item(view, None);
+    // SAFETY: close_window runs on the main thread while the window still owns its view.
+    // Quick Look's dataSource is an unretained pointer and the panel is shared by all windows.
+    unsafe {
+        let exists: bool = msg_send![quick_look.panel_class, sharedPreviewPanelExists];
+        if exists {
+            let panel: Retained<AnyObject> = msg_send![quick_look.panel_class, sharedPreviewPanel];
+            let controller: *const AnyObject = msg_send![&*panel, currentController];
+            if ptr::eq(controller, view) {
+                let _: () = msg_send![&*panel, setDataSource: ptr::null_mut::<AnyObject>()];
+                // Without closing the panel, updateController can leave the empty panel
+                // visible with the closing view still installed as its controller.
+                let _: () = msg_send![&*panel, close];
+                let _: () = msg_send![&*panel, updateController];
+            }
         }
     }
 }
@@ -138,6 +183,18 @@ mod tests {
 
             set_item(&first, None);
             assert!(item_at(&first, item_selector, &first, 0).is_null());
+        });
+    }
+
+    #[test]
+    fn quick_look_loads_its_panel_and_registers_the_view_as_a_data_source() {
+        autoreleasepool(|_| {
+            let quick_look = QUICK_LOOK.as_ref().expect("load QuickLookUI");
+            assert_eq!(quick_look.panel_class.name(), c"QLPreviewPanel");
+            let view_class = AnyClass::get(c"GPUIView").expect("GPUIView class");
+            let protocol =
+                AnyProtocol::get(c"QLPreviewPanelDataSource").expect("data source protocol");
+            assert!(view_class.conforms_to(protocol));
         });
     }
 }
