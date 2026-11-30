@@ -270,7 +270,7 @@ pub struct DomainPattern {
 impl DomainPattern {
     pub fn new(source: impl Into<String>) -> Result<Self> {
         let source = normalize_domain(&source.into());
-        let name = source.trim_prefix("*.");
+        let name = source.strip_prefix("*.").unwrap_or(&source);
         let valid_label = |label: &str| {
             !label.is_empty()
                 && label
@@ -819,7 +819,8 @@ impl FsRule {
 /// An absolute host path pattern. A pattern matches a path and everything
 /// beneath it. Components may contain `*` (any run of characters other than
 /// `/`) and `?` (one character), and a whole component of `**` matches any
-/// number of components.
+/// number of components. A component ending in `!(literal)` matches its
+/// literal prefix followed by any suffix except `literal`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct PathPattern {
@@ -831,6 +832,7 @@ pub struct PathPattern {
 enum Segment {
     Literal(Vec<u8>),
     Wildcard(Vec<u8>),
+    ExceptSuffix { prefix: Vec<u8>, excluded: Vec<u8> },
     AnyDepth,
 }
 
@@ -839,6 +841,9 @@ impl Segment {
         match self {
             Segment::Literal(name) => name == component,
             Segment::Wildcard(pattern) => wildcard_matches(pattern, component),
+            Segment::ExceptSuffix { prefix, excluded } => component
+                .strip_prefix(prefix.as_slice())
+                .is_some_and(|suffix| suffix != excluded),
             Segment::AnyDepth => true,
         }
     }
@@ -912,6 +917,21 @@ impl PathPattern {
             segments.push(match component {
                 "." | ".." => bail!("path pattern `{source}` must not contain `.` or `..`"),
                 "**" => Segment::AnyDepth,
+                _ if let Some((prefix, rest)) = component.split_once("!(") => {
+                    let Some(excluded) = rest.strip_suffix(')') else {
+                        bail!("negation must end its component in path pattern `{source}`");
+                    };
+                    if prefix.contains(['*', '?'])
+                        || excluded.is_empty()
+                        || excluded.contains(['*', '?', '(', ')'])
+                    {
+                        bail!("negation needs a literal prefix and a nonempty literal exclusion in path pattern `{source}`");
+                    }
+                    Segment::ExceptSuffix {
+                        prefix: prefix.as_bytes().to_vec(),
+                        excluded: excluded.as_bytes().to_vec(),
+                    }
+                }
                 _ if component.contains("**") => {
                     bail!("`**` must be a whole component in path pattern `{source}`")
                 }
@@ -929,10 +949,15 @@ impl PathPattern {
         let Some(source) = path.to_str() else {
             bail!("path {} is not valid UTF-8", path.display());
         };
-        if source.contains(['*', '?']) {
-            bail!("path {source} contains wildcard characters");
+        if Self::contains_pattern_syntax(source) {
+            bail!("path {source} contains pattern characters");
         }
         Self::new(source)
+    }
+
+    /// Whether the string contains syntax reserved for path patterns.
+    pub fn contains_pattern_syntax(source: &str) -> bool {
+        source.contains(['*', '?']) || source.contains("!(")
     }
 
     fn root() -> Self {
@@ -1012,16 +1037,10 @@ impl PathPattern {
                     Segment::AnyDepth => {
                         next.insert(position);
                     }
-                    Segment::Literal(name) => {
-                        if component == name.as_slice() {
-                            next.insert(position + 1);
-                        }
+                    segment if segment.matches(component) => {
+                        next.insert(position + 1);
                     }
-                    Segment::Wildcard(pattern) => {
-                        if wildcard_matches(pattern, component) {
-                            next.insert(position + 1);
-                        }
-                    }
+                    _ => {}
                 }
             }
             positions = self.closure(next);
@@ -1087,6 +1106,9 @@ fn wildcard_matches(pattern: &[u8], text: &[u8]) -> bool {
     }
     pattern[position..].iter().all(|byte| *byte == b'*')
 }
+
+#[cfg(test)]
+mod negated_suffix_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1488,11 +1510,28 @@ mod tests {
     }
 
     #[test]
+    fn negated_suffix_matches_consistently_for_access_and_directory_moves() {
+        let pattern = pattern("/**/.env.!(example)");
+        for (path, expected) in [
+            ("/project/.env.example/child", false),
+            ("/project/.env.local/child", true),
+            ("/project/.env.example.local", true),
+            ("/project/.env.", true),
+            ("/project/env.local", false),
+        ] {
+            let path = Path::new(path);
+            assert_eq!(pattern.matches(path), expected, "{path:?}");
+            assert_eq!(pattern.state_after(path) == MatchState::Matched, expected);
+        }
+    }
+
+    #[test]
     fn test_pattern_validation() {
         assert!(PathPattern::new("relative").is_err());
         assert!(PathPattern::new("/a/../b").is_err());
         assert!(PathPattern::new("/a/b**").is_err());
         assert!(PathPattern::literal(Path::new("/a/b*")).is_err());
+        assert!(PathPattern::literal(Path::new("/a/!(b)")).is_err());
     }
 
     #[test]
