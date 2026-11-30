@@ -3647,9 +3647,16 @@ impl Editor {
             let workspace = workspace.downgrade();
             cx.defer_in(window, move |_, window, cx| {
                 cx.spawn_in(window, async move |editor, cx| {
-                    Self::open_project_transaction(&editor, workspace, transaction, title, cx)
-                        .await
-                        .ok()
+                    Self::show_project_transaction(
+                        &editor,
+                        workspace,
+                        transaction,
+                        title,
+                        false,
+                        cx,
+                    )
+                    .await
+                    .ok()
                 })
                 .detach();
             });
@@ -3661,6 +3668,19 @@ impl Editor {
         workspace: WeakEntity<Workspace>,
         transaction: ProjectTransaction,
         title: String,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
+        Self::show_project_transaction(editor, workspace, transaction, title, true, cx).await
+    }
+
+    /// `retitle_existing_view` lets a caller with a specific title (such as the code action's
+    /// name) replace the generic title of a view that already shows the same transaction.
+    async fn show_project_transaction(
+        editor: &WeakEntity<Editor>,
+        workspace: WeakEntity<Workspace>,
+        transaction: ProjectTransaction,
+        title: String,
+        retitle_existing_view: bool,
         cx: &mut AsyncWindowContext,
     ) -> Result<()> {
         let mut entries = transaction.0.into_iter().collect::<Vec<_>>();
@@ -3701,6 +3721,42 @@ impl Editor {
                     return Ok(());
                 }
             }
+        }
+
+        // A language server command's `workspace/applyEdit` reaches the user twice: through
+        // `WorkspaceEditApplied` and as the command's returned transaction. Reuse the view that
+        // already shows this exact transaction instead of opening a duplicate one.
+        let already_shown = workspace.update_in(cx, |workspace, window, cx| {
+            // Formatting also pushes project transactions into file editors' histories, so only
+            // consider multi-buffer views like the ones created below.
+            let existing_view = workspace.items_of_type::<Editor>(cx).find(|editor| {
+                let multibuffer = editor.read(cx).buffer().read(cx);
+                !multibuffer.is_singleton()
+                    && multibuffer.has_transaction(
+                        entries
+                            .iter()
+                            .map(|(buffer, transaction)| (buffer, transaction)),
+                        cx,
+                    )
+            });
+            match existing_view {
+                Some(existing_view) => {
+                    if retitle_existing_view {
+                        existing_view.update(cx, |existing_view, cx| {
+                            existing_view.buffer().update(cx, |multibuffer, cx| {
+                                multibuffer.set_title(title.clone(), cx)
+                            });
+                            cx.emit(EditorEvent::TitleChanged);
+                        });
+                    }
+                    workspace.activate_item(&existing_view, true, true, window, cx);
+                    true
+                }
+                None => false,
+            }
+        })?;
+        if already_shown {
+            return Ok(());
         }
 
         let mut ranges_to_highlight = Vec::new();

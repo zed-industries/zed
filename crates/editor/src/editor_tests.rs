@@ -25391,6 +25391,164 @@ async fn test_completion(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_completion_command_workspace_edit_opens_single_view(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/a"),
+        json!({
+            "main.rs": "",
+            "other.rs": "fn other() {}\n",
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs, [path!("/a").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                completion_provider: Some(lsp::CompletionOptions {
+                    trigger_characters: Some(vec![".".to_string()]),
+                    ..lsp::CompletionOptions::default()
+                }),
+                execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                    commands: vec!["_the/command".to_owned()],
+                    ..lsp::ExecuteCommandOptions::default()
+                }),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(*window, cx);
+    let editor = workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(
+                PathBuf::from(path!("/a/main.rs")),
+                OpenOptions::default(),
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap()
+        .downcast::<Editor>()
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+    cx.run_until_parked();
+
+    let other_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/a/other.rs"), cx)
+        })
+        .await
+        .unwrap();
+
+    fake_server.set_request_handler::<lsp::request::Completion, _, _>(|params, _| async move {
+        Ok(Some(lsp::CompletionResponse::Array(vec![
+            lsp::CompletionItem {
+                label: "with_command".to_owned(),
+                text_edit: gen_text_edit(&params, ""),
+                command: Some(lsp::Command {
+                    title: "Completion command".to_owned(),
+                    command: "_the/command".to_owned(),
+                    arguments: None,
+                }),
+                ..lsp::CompletionItem::default()
+            },
+        ])))
+    });
+    fake_server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+        let fake_server = fake_server.clone();
+        move |_, _| {
+            let fake_server = fake_server.clone();
+            async move {
+                fake_server
+                    .server
+                    .request::<lsp::request::ApplyWorkspaceEdit>(
+                        lsp::ApplyWorkspaceEditParams {
+                            label: None,
+                            edit: lsp::WorkspaceEdit {
+                                changes: Some(
+                                    [(
+                                        lsp::Uri::from_file_path(path!("/a/other.rs")).unwrap(),
+                                        vec![lsp::TextEdit {
+                                            range: lsp::Range::new(
+                                                lsp::Position::new(0, 0),
+                                                lsp::Position::new(0, 0),
+                                            ),
+                                            new_text: "// edited\n".into(),
+                                        }],
+                                    )]
+                                    .into_iter()
+                                    .collect(),
+                                ),
+                                ..lsp::WorkspaceEdit::default()
+                            },
+                        },
+                        DEFAULT_LSP_REQUEST_TIMEOUT,
+                    )
+                    .await
+                    .into_response()
+                    .unwrap();
+                Ok(Some(json!(null)))
+            }
+        }
+    });
+
+    editor.update_in(cx, |editor, window, cx| {
+        cx.focus_self(window);
+        editor.move_to_end(&MoveToEnd, window, cx);
+        editor.handle_input(".", window, cx);
+    });
+    cx.run_until_parked();
+    let confirm = editor.update_in(cx, |editor, window, cx| {
+        assert!(editor.context_menu_visible());
+        editor
+            .confirm_completion(&ConfirmCompletion::default(), window, cx)
+            .expect("completion menu should be open")
+    });
+    confirm.await.unwrap();
+    cx.run_until_parked();
+
+    let result_views = workspace.update(cx, |workspace, cx| {
+        workspace
+            .items_of_type::<Editor>(cx)
+            .filter(|editor| !editor.read(cx).buffer().read(cx).is_singleton())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        result_views.len(),
+        1,
+        "the completion command's workspace edit should be shown in exactly one view"
+    );
+    let result_view = result_views[0].clone();
+    result_view.update(cx, |result_view, cx| {
+        assert_eq!(result_view.text(cx), "// edited\nfn other() {}\n");
+        assert_eq!(
+            result_view.buffer().read(cx).title(cx),
+            "Completion command",
+            "the view should be named after the completion's command"
+        );
+    });
+
+    result_view.update_in(cx, |result_view, window, cx| {
+        result_view.undo(&Undo, window, cx);
+    });
+    other_buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "fn other() {}\n");
+    });
+}
+
+#[gpui::test]
 async fn test_completion_can_run_commands(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -40771,6 +40929,222 @@ async fn test_apply_code_lens_actions_with_commands(cx: &mut gpui::TestAppContex
     assert_eq!(
         actions, new_actions,
         "Code lens are queried for the same range and should get the same set back, but without additional LSP queries now"
+    );
+}
+
+/// Runs a code action whose command makes the server send one `workspace/applyEdit` per
+/// entry of `inserted_texts`, each inserting at the start of the hidden `other.rs`.
+async fn run_command_code_action(
+    inserted_texts: &'static [&'static str],
+    cx: &mut TestAppContext,
+) -> (VisualTestContext, Entity<Workspace>, Entity<Buffer>) {
+    init_test(cx, |_| {});
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "main.rs": "fn main() {}\n",
+            "other.rs": "fn other() {}\n",
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let mut visual_cx = VisualTestContext::from_window(*window, cx);
+    let cx = &mut visual_cx;
+
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_language_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                    commands: vec!["_the/command".to_string()],
+                    ..lsp::ExecuteCommandOptions::default()
+                }),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+
+    let editor = workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(
+                PathBuf::from(path!("/dir/main.rs")),
+                OpenOptions::default(),
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap()
+        .downcast::<Editor>()
+        .unwrap();
+    let fake_server = fake_language_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let other_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/other.rs"), cx)
+        })
+        .await
+        .unwrap();
+
+    fake_server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(|_, _| async move {
+        Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+            lsp::CodeAction {
+                title: "Run the command".to_string(),
+                command: Some(lsp::Command {
+                    title: "Run the command".to_string(),
+                    command: "_the/command".to_string(),
+                    arguments: None,
+                }),
+                ..lsp::CodeAction::default()
+            },
+        )]))
+    });
+    fake_server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+        let fake_server = fake_server.clone();
+        move |_, _| {
+            let fake_server = fake_server.clone();
+            async move {
+                for inserted_text in inserted_texts {
+                    fake_server
+                        .server
+                        .request::<lsp::request::ApplyWorkspaceEdit>(
+                            lsp::ApplyWorkspaceEditParams {
+                                label: None,
+                                edit: lsp::WorkspaceEdit {
+                                    changes: Some(
+                                        [(
+                                            lsp::Uri::from_file_path(path!("/dir/other.rs"))
+                                                .unwrap(),
+                                            vec![lsp::TextEdit {
+                                                range: lsp::Range::new(
+                                                    lsp::Position::new(0, 0),
+                                                    lsp::Position::new(0, 0),
+                                                ),
+                                                new_text: inserted_text.to_string(),
+                                            }],
+                                        )]
+                                        .into_iter()
+                                        .collect(),
+                                    ),
+                                    ..lsp::WorkspaceEdit::default()
+                                },
+                            },
+                            DEFAULT_LSP_REQUEST_TIMEOUT,
+                        )
+                        .await
+                        .into_response()
+                        .unwrap();
+                }
+                Ok(Some(json!(null)))
+            }
+        }
+    });
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.refresh_code_actions_for_selection(window, cx);
+    });
+    cx.executor().advance_clock(CODE_ACTIONS_DEBOUNCE_TIMEOUT);
+    cx.executor().run_until_parked();
+    editor.update_in(cx, |editor, window, cx| {
+        editor.toggle_code_actions(
+            &ToggleCodeActions {
+                deployed_from: None,
+                quick_launch: false,
+            },
+            window,
+            cx,
+        );
+    });
+    cx.executor().run_until_parked();
+    let confirm = editor
+        .update_in(cx, |editor, window, cx| {
+            editor.confirm_code_action(&ConfirmCodeAction { item_ix: Some(0) }, window, cx)
+        })
+        .expect("code action menu should be open");
+    confirm.await.unwrap();
+    cx.executor().run_until_parked();
+
+    (visual_cx, workspace, other_buffer)
+}
+
+fn result_views(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<Entity<Editor>> {
+    workspace.update(cx, |workspace, cx| {
+        workspace
+            .items_of_type::<Editor>(cx)
+            .filter(|editor| !editor.read(cx).buffer().read(cx).is_singleton())
+            .collect()
+    })
+}
+
+#[gpui::test]
+async fn test_code_action_command_workspace_edit_opens_single_view(cx: &mut TestAppContext) {
+    let (mut cx, workspace, other_buffer) = run_command_code_action(&["// edited\n"], cx).await;
+    let cx = &mut cx;
+
+    let result_views = result_views(&workspace, cx);
+    assert_eq!(
+        result_views.len(),
+        1,
+        "the command's workspace edit should be shown in exactly one view"
+    );
+    let result_view = result_views[0].clone();
+    result_view.update(cx, |result_view, cx| {
+        assert_eq!(result_view.text(cx), "// edited\nfn other() {}\n");
+        assert_eq!(
+            result_view.buffer().read(cx).title(cx),
+            "Run the command",
+            "the view should be named after the code action"
+        );
+    });
+    other_buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "// edited\nfn other() {}\n");
+    });
+
+    result_view.update_in(cx, |result_view, window, cx| {
+        result_view.undo(&Undo, window, cx);
+    });
+    other_buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "fn other() {}\n");
+    });
+}
+
+#[gpui::test]
+async fn test_code_action_command_with_several_workspace_edits_keeps_existing_views(
+    cx: &mut TestAppContext,
+) {
+    // Both edits insert the same text at the same position, so only their transactions differ.
+    let (mut cx, workspace, other_buffer) =
+        run_command_code_action(&["// edited\n", "// edited\n"], cx).await;
+    let cx = &mut cx;
+
+    other_buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "// edited\n// edited\nfn other() {}\n");
+    });
+    let mut titles = result_views(&workspace, cx)
+        .iter()
+        .map(|result_view| {
+            result_view.update(cx, |result_view, cx| {
+                result_view.buffer().read(cx).title(cx).to_string()
+            })
+        })
+        .collect::<Vec<_>>();
+    titles.sort();
+    assert_eq!(
+        titles,
+        ["LSP Edit", "Run the command"],
+        "distinct edits keep the views they had before deduplication"
     );
 }
 
