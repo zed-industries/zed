@@ -43,7 +43,7 @@ pub(crate) fn dismiss(cx: &mut App, tag: &str) {
     if cx.has_global::<NotificationRouter>() {
         cx.global_mut::<NotificationRouter>().responses.remove(tag);
     }
-    cx.dismiss_system_notification(tag);
+    cx.dismiss_system_notification(tag).detach();
 }
 
 #[cfg(test)]
