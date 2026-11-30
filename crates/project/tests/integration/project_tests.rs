@@ -1359,6 +1359,62 @@ async fn test_managing_project_specific_settings(cx: &mut gpui::TestAppContext) 
     );
 }
 
+#[gpui::test]
+async fn test_excluded_settings_file_does_not_cause_rescan_loop(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".zed": {
+                "settings.json": r#"{ "file_scan_exclusions": [".zed"], "tab_size": 8 }"#,
+            },
+            "src": {
+                "main.rs": "",
+            },
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+
+    let mut ticks = 0;
+    while cx.executor().tick() {
+        ticks += 1;
+        assert!(
+            ticks < 10_000,
+            "excluding the settings file caused an endless rescan loop"
+        );
+    }
+
+    cx.update(|cx| {
+        let worktree = worktree.read(cx);
+        assert!(
+            worktree
+                .entry_for_path(rel_path(".zed/settings.json"))
+                .is_none()
+        );
+        assert!(worktree.entry_for_path(rel_path("src/main.rs")).is_some());
+    });
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree.read(cx).id(), rel_path("src/main.rs")), cx)
+        })
+        .await
+        .unwrap();
+    cx.update(|cx| {
+        assert_eq!(
+            LanguageSettings::for_buffer(&buffer.read(cx), cx)
+                .tab_size
+                .get(),
+            8
+        );
+    });
+}
+
 #[cfg(unix)]
 #[gpui::test]
 async fn test_fifo_settings_file_does_not_block_other_settings_files(

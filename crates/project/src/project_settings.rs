@@ -1344,22 +1344,21 @@ impl SettingsObserver {
                 continue;
             };
 
-            let removed = change == &PathChange::Removed;
+            let entry_removed = change == &PathChange::Removed;
             let fs = fs.clone();
             let abs_path = worktree.read(cx).absolutize(path);
             settings_contents.push(async move {
+                let file_exists = fs.is_file(&abs_path).await;
+                let settings_deleted = entry_removed && !file_exists;
                 (
                     settings_dir,
                     kind,
-                    if removed {
+                    if settings_deleted {
                         None
                     } else {
                         Some(
                             async move {
-                                anyhow::ensure!(
-                                    fs.is_file(&abs_path).await,
-                                    "{abs_path:?} is not a file"
-                                );
+                                anyhow::ensure!(file_exists, "{abs_path:?} is not a file");
                                 let content = fs.load(&abs_path).await?;
                                 if abs_path.ends_with(local_vscode_tasks_file_relative_path().as_std_path()) {
                                     let vscode_tasks =
