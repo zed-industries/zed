@@ -3010,6 +3010,12 @@ impl OutlinePanel {
             (settings.folder_indicator == FolderIndicator::Both).then(empty_icon)
         };
 
+        // Always keep one slot so the label lines up with the folder rows,
+        // which always use at least one.
+        if expand_collapse_icon.is_none() && icon.is_none() {
+            return empty_icon();
+        }
+
         h_flex()
             .flex_none()
             .gap_0p5()
@@ -3069,7 +3075,8 @@ impl OutlinePanel {
                                     .h_6()
                                     .child(label_element)
                                     .ml_1()
-                                    .when(is_deleted, |this| this.line_through()),
+                                    .when(is_deleted, |this| this.line_through())
+                                    .debug_selector(|| "outline-panel-entry-label".to_owned()),
                             ),
                     )
                     .on_secondary_mouse_down(cx.listener(
@@ -13186,6 +13193,66 @@ test/
                  fetched after the symbols are shown again"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_file_and_directory_labels_align_at_non_default_ui_size(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(path!("/test"), json!({ "dir": { "a.rs": "" } }))
+            .await;
+
+        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
+        let (workspace, panel, mut cx) = active_outline_panel(&project, cx).await;
+        let cx = &mut cx;
+        let buffer = open_buffer(&project, path!("/test/dir/a.rs"), cx).await;
+        add_multi_buffer_editor(&workspace, &project, &[(&buffer, Vec::new())], cx);
+
+        cx.update(|_window, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.theme.ui_font_size = Some(32.0.into());
+                });
+            })
+        });
+
+        update_outline_panel_settings(cx, |settings| {
+            settings.file_icons = Some(false);
+            settings.folder_indicator = Some(FolderIndicator::Icon);
+            settings.multi_buffer_hide_symbols = Some(true);
+            settings.auto_fold_dirs = Some(false);
+        });
+        wait_for_outline_tasks(&panel, cx).await;
+
+        let (directory, file) = panel.read_with(cx, |panel, _cx| {
+            let entries = || panel.cached_entries.iter().map(|entry| &entry.entry);
+            let directory = entries()
+                .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::Directory(_))))
+                .cloned()
+                .expect("should be able to find directory row");
+            let file = entries()
+                .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::File(_))))
+                .cloned()
+                .expect("should be able to find file row");
+
+            (directory, file)
+        });
+
+        render_outline_row(&panel, &directory, cx);
+        let directory_bounds = cx
+            .debug_bounds("outline-panel-entry-label")
+            .expect("should find rendered label bounds");
+        render_outline_row(&panel, &file, cx);
+        let file_bounds = cx
+            .debug_bounds("outline-panel-entry-label")
+            .expect("should find rendered label bounds");
+
+        assert_eq!(
+            directory_bounds.left(),
+            file_bounds.left(),
+            "file and directory labels should start at the same x position"
+        );
     }
 
     struct ClickTestRow(Entity<OutlinePanel>, PanelEntry);
