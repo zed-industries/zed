@@ -7,10 +7,10 @@ use file_icons::FileIcons;
 use git::status::FileStatus;
 use gpui::{
     Action, AnyElement, App, AvailableSpace, Bounds, ClickEvent, ClipboardItem, ContentMask,
-    CursorStyle, DefiniteLength, Entity, Focusable as _, HighlightStyle, Hitbox, HitboxBehavior, Hsla, IntoElement,
-    Length, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels,
-    ShapedLine, SharedString, Styled, StyledText, TextAlign, Window, WindowBackgroundAppearance,
-    div, fill, linear_color_stop, linear_gradient, point, px, size,
+    CursorStyle, DefiniteLength, Entity, Focusable as _, HighlightStyle, Hitbox, HitboxBehavior,
+    Hsla, IntoElement, Length, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement, Pixels, ShapedLine, SharedString, Styled, StyledText, TextAlign, Window,
+    WindowBackgroundAppearance, div, fill, linear_color_stop, linear_gradient, point, px, size,
 };
 use language::{HighlightedText, language_settings::ShowWhitespaceSetting};
 use multi_buffer::{Anchor, ExcerptBoundaryInfo, MultiBuffer};
@@ -32,10 +32,9 @@ use super::{
     render_breadcrumb_text,
 };
 use crate::{
-    BUFFER_HEADER_PADDING, DisplayRow, Editor, EditorSettings, EditorSnapshot,
-    FILE_HEADER_HEIGHT, GutterDimensions, JumpData, MULTI_BUFFER_EXCERPT_HEADER_HEIGHT,
-    OpenExcerpts, Point, RowExt, SelectionEffects, StickyHeaderExcerpt, ToPoint, ToggleFold,
-    ToggleFoldAll,
+    BUFFER_HEADER_PADDING, DisplayRow, Editor, EditorSettings, EditorSnapshot, FILE_HEADER_HEIGHT,
+    GutterDimensions, JumpData, MULTI_BUFFER_EXCERPT_HEADER_HEIGHT, OpenExcerpts, Point, RowExt,
+    SelectionEffects, StickyHeaderExcerpt, ToPoint, ToggleFold, ToggleFoldAll,
     display_map::ToDisplayPoint,
     scroll::{Autoscroll, ScrollOffset, ScrollPixelOffset},
 };
@@ -725,6 +724,10 @@ pub(crate) fn render_buffer_header(
         (!context.is_empty()).then(|| context.clone())
     } else if is_selected {
         editor_read.breadcrumbs_inner(cx)
+    } else if !is_sticky {
+        editor_read
+            .excerpt_context(&for_excerpt.start_text_anchor())
+            .cloned()
     } else {
         None
     };
