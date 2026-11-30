@@ -3069,7 +3069,13 @@ impl OutlinePanel {
                     .toggle_state(is_active)
                     .child(
                         h_flex()
-                            .child(h_flex().min_w(px(16.)).justify_center().child(icon_element))
+                            .child(
+                                h_flex()
+                                    .min_w(px(16.))
+                                    .justify_center()
+                                    .child(icon_element)
+                                    .debug_selector(|| "outline-panel-entry-icons".to_owned()),
+                            )
                             .child(
                                 h_flex()
                                     .h_6()
@@ -13196,7 +13202,7 @@ test/
     }
 
     #[gpui::test]
-    async fn test_file_and_directory_labels_align_at_non_default_ui_size(cx: &mut TestAppContext) {
+    async fn test_file_and_directory_rows_align_at_non_default_ui_size(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.background_executor.clone());
@@ -13217,53 +13223,90 @@ test/
             })
         });
 
-        for file_icons in [true, false] {
-            for multi_buffer_hide_symbols in [true, false] {
-                for folder_indicator in [
-                    FolderIndicator::Both,
-                    FolderIndicator::Icon,
-                    FolderIndicator::Chevron,
-                ] {
-                    update_outline_panel_settings(cx, |settings| {
-                        settings.file_icons = Some(file_icons);
-                        settings.multi_buffer_hide_symbols = Some(multi_buffer_hide_symbols);
-                        settings.folder_indicator = Some(folder_indicator);
-                    });
-                    wait_for_outline_tasks(&panel, cx).await;
+        let icon_width =
+            cx.update(|window, _cx| IconSize::default().rems().to_pixels(window.rem_size()));
 
-                    let (directory, file) = panel.read_with(cx, |panel, _cx| {
-                        let entries = || panel.cached_entries.iter().map(|entry| &entry.entry);
-                        let directory = entries()
-                            .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::Directory(_))))
-                            .cloned()
-                            .expect("should be able to find directory row");
-                        let file = entries()
-                            .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::File(_))))
-                            .cloned()
-                            .expect("should be able to find file row");
+        // Different combinations of settings to test, as well as the number of
+        // icon slots expected.
+        //
+        // (file_icons, multi_buffer_hide_symbols, folder_indicator, expected_slots)
+        let cases = [
+            (true, true, FolderIndicator::Both, 2),
+            (true, true, FolderIndicator::Icon, 1),
+            (true, true, FolderIndicator::Chevron, 1),
+            (true, false, FolderIndicator::Both, 2),
+            (true, false, FolderIndicator::Icon, 2),
+            (true, false, FolderIndicator::Chevron, 2),
+            (false, true, FolderIndicator::Both, 2),
+            (false, true, FolderIndicator::Icon, 1),
+            (false, true, FolderIndicator::Chevron, 1),
+            (false, false, FolderIndicator::Both, 2),
+            (false, false, FolderIndicator::Icon, 1),
+            (false, false, FolderIndicator::Chevron, 1),
+        ];
 
-                        (directory, file)
-                    });
+        for (file_icons, multi_buffer_hide_symbols, folder_indicator, expected_slots) in cases {
+            let case = format!(
+                "file_icons: {file_icons}, \
+                multi_buffer_hide_symbols: {multi_buffer_hide_symbols}, \
+                folder_indicator: {folder_indicator:?}, \
+                expected_slots: {expected_slots}"
+            );
 
-                    render_outline_row(&panel, &directory, cx);
-                    let directory_bounds = cx
-                        .debug_bounds("outline-panel-entry-label")
-                        .expect("should find rendered label bounds");
-                    render_outline_row(&panel, &file, cx);
-                    let file_bounds = cx
-                        .debug_bounds("outline-panel-entry-label")
-                        .expect("should find rendered label bounds");
+            update_outline_panel_settings(cx, |settings| {
+                settings.file_icons = Some(file_icons);
+                settings.multi_buffer_hide_symbols = Some(multi_buffer_hide_symbols);
+                settings.folder_indicator = Some(folder_indicator);
+            });
+            wait_for_outline_tasks(&panel, cx).await;
 
-                    assert_eq!(
-                        directory_bounds.left(),
-                        file_bounds.left(),
-                        "file and directory labels should start at the same x position \
-                         (file_icons: {file_icons}, \
-                         multi_buffer_hide_symbols: {multi_buffer_hide_symbols}, \
-                         folder_indicator: {folder_indicator:?})"
-                    );
-                }
-            }
+            let (directory, file) = panel.read_with(cx, |panel, _cx| {
+                let entries = || panel.cached_entries.iter().map(|entry| &entry.entry);
+                let directory = entries()
+                    .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::Directory(_))))
+                    .cloned()
+                    .expect("should be able to find directory row");
+                let file = entries()
+                    .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::File(_))))
+                    .cloned()
+                    .expect("should be able to find file row");
+
+                (directory, file)
+            });
+
+            render_outline_row(&panel, &directory, cx);
+            let directory_bounds = cx
+                .debug_bounds("outline-panel-entry-label")
+                .expect("should find rendered label bounds");
+            let directory_icons_bounds = cx
+                .debug_bounds("outline-panel-entry-icons")
+                .expect("should find rendered icons bounds");
+
+            render_outline_row(&panel, &file, cx);
+            let file_bounds = cx
+                .debug_bounds("outline-panel-entry-label")
+                .expect("should find rendered label bounds");
+            let file_icons_bounds = cx
+                .debug_bounds("outline-panel-entry-icons")
+                .expect("should find rendered icons bounds");
+
+            assert_eq!(
+                directory_bounds.left(),
+                file_bounds.left(),
+                "file and directory labels should start at the same x position. {case}"
+            );
+
+            let directory_slots = (directory_icons_bounds.size.width / icon_width).floor() as usize;
+            let file_slots = (file_icons_bounds.size.width / icon_width).floor() as usize;
+
+            assert_eq!(
+                directory_slots, expected_slots,
+                "directory row uses the wrong number of icon slots. {case}"
+            );
+            assert_eq!(
+                file_slots, expected_slots,
+                "file row uses the wrong number of icon slots. {case}"
+            );
         }
     }
 
