@@ -696,6 +696,7 @@ fn run() -> Result<()> {
                 } else {
                     open_request
                 })?;
+                let mut tx = Some(tx);
 
                 while let Ok(response) = rx.recv() {
                     match response {
@@ -707,9 +708,13 @@ fn run() -> Result<()> {
                             return Ok(());
                         }
                         CliResponse::PromptOpenBehavior => {
-                            let behavior = prompt_open_behavior()
-                                .unwrap_or(cli::CliBehaviorSetting::ExistingWindow);
-                            tx.send(CliRequest::SetOpenBehavior { behavior })?;
+                            if let Some(behavior) = prompt_open_behavior()
+                                && let Some(tx) = &tx
+                            {
+                                tx.send(CliRequest::SetOpenBehavior { behavior })?;
+                            } else {
+                                drop(tx.take());
+                            }
                         }
                     }
                 }

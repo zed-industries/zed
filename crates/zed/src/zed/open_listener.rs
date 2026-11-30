@@ -2778,11 +2778,12 @@ mod tests {
                     CliResponse::Exit { status } => return Ok(status),
                     CliResponse::PromptOpenBehavior => {
                         prompt_called_for_thread.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let behavior =
-                            prompt_response.unwrap_or(cli::CliBehaviorSetting::ExistingWindow);
-                        request_tx
-                            .unbounded_send(CliRequest::SetOpenBehavior { behavior })
-                            .map_err(|error| anyhow::anyhow!("{error}"))?;
+                        match prompt_response {
+                            Some(behavior) => request_tx
+                                .unbounded_send(CliRequest::SetOpenBehavior { behavior })
+                                .map_err(|error| anyhow::anyhow!("{error}"))?,
+                            None => request_tx.close_channel(),
+                        }
                     }
                 }
             }
@@ -2932,6 +2933,52 @@ mod tests {
             settings_text.contains("new_window"),
             "settings should contain 'new_window', got: {settings_text}"
         );
+    }
+
+    #[gpui::test]
+    async fn test_e2e_prompt_without_choice_does_not_save_setting(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/project_a"), json!({ "file.txt": "content" }))
+            .await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/project_b"), json!({ "file.txt": "content" }))
+            .await;
+
+        open_workspace_file(
+            path!("/project_a"),
+            Default::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        assert_eq!(cx.windows().len(), 1);
+
+        let (status, prompt_shown) = run_cli_with_zed_handler(
+            cx,
+            app_state.clone(),
+            make_cli_open_request(
+                vec![path!("/project_b").to_string()],
+                cli::OpenBehavior::Default,
+            ),
+            None,
+        );
+
+        assert_eq!(status, 0);
+        assert!(prompt_shown);
+        assert_eq!(cx.windows().len(), 1);
+
+        let settings_text = app_state
+            .fs
+            .load(paths::settings_file())
+            .await
+            .unwrap_or_default();
+        assert!(!settings_text.contains("cli_default_open_behavior"));
     }
 
     #[gpui::test]

@@ -178,6 +178,7 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
                 let (tx, rx) = (handshake.requests, handshake.responses);
 
                 tx.send(request)?;
+                let mut tx = Some(tx);
 
                 while let Ok(response) = rx.recv() {
                     match response {
@@ -188,11 +189,7 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
                             exit_status.lock().replace(status);
                             return Ok(());
                         }
-                        CliResponse::PromptOpenBehavior => {
-                            tx.send(CliRequest::SetOpenBehavior {
-                                behavior: cli::CliBehaviorSetting::ExistingWindow,
-                            })?;
-                        }
+                        CliResponse::PromptOpenBehavior => drop(tx.take()),
                     }
                 }
                 Ok(())
