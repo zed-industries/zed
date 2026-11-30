@@ -16,7 +16,6 @@ doctest = false
 [dependencies]
 heapless.workspace = true
 rayon.workspace = true
-tracing.workspace = true
 proptest = { workspace = true, optional = true }
 
 [dev-dependencies]
