@@ -1557,29 +1557,58 @@ impl ToolchainLister for PythonToolchainProvider {
                     }
                 }
                 Some(PythonEnvironmentKind::Pyenv) => {
-                    let Some(manager) = &toolchain.environment.manager else {
-                        return vec![];
-                    };
-                    let version = toolchain.environment.version.as_deref().unwrap_or("system");
-                    let pyenv = &manager.executable;
-                    let pyenv = pyenv.display();
-                    activation_script.extend(match shell {
-                        ShellKind::Fish => Some(format!("\"{pyenv}\" shell - fish {version}")),
-                        ShellKind::Posix => Some(format!("\"{pyenv}\" shell - sh {version}")),
-                        ShellKind::Nushell => Some(format!("^\"{pyenv}\" shell - nu {version}")),
-                        ShellKind::PowerShell | ShellKind::Pwsh => None,
-                        ShellKind::Csh => None,
-                        ShellKind::Tcsh => None,
-                        ShellKind::Cmd => None,
-                        ShellKind::Rc => None,
-                        ShellKind::Xonsh => None,
-                        ShellKind::Elvish => None,
-                    })
+                    activation_script.extend(
+                        toolchain
+                            .environment
+                            .prefix
+                            .as_deref()
+                            .and_then(|prefix| pyenv_activation_script(prefix, shell)),
+                    );
                 }
                 _ => {}
             }
             activation_script
         })
+    }
+}
+
+fn pyenv_activation_script(prefix: &Path, shell: ShellKind) -> Option<String> {
+    // PET reports the Python runtime version, which need not match pyenv's installation name.
+    let version = prefix.file_name()?.to_str()?;
+    let versions_directory = prefix.parent()?;
+    if versions_directory.file_name()?.to_str()? != "versions" || !prefix.is_absolute() {
+        return None;
+    }
+    let root = versions_directory.parent()?;
+    let shims = root.join("shims");
+    let quote = |value: &str| -> Option<String> {
+        // Interactive terminals send this script as keystrokes, not as a shell argument.
+        if value.contains(':') || value.chars().any(char::is_control) {
+            return None;
+        }
+        let quoted = shell.try_quote(value)?;
+        if shell == ShellKind::Nushell && matches!(quoted, Cow::Borrowed(_)) {
+            return Some(format!("'{quoted}'"));
+        }
+        Some(quoted.into_owned())
+    };
+    let root = quote(root.to_str()?)?;
+    let version = quote(version)?;
+    let shims = quote(shims.to_str()?)?;
+
+    // `pyenv shell` is a shell function. Export its selection directly and let the shims
+    // resolve executables without depending on shell startup files.
+    match shell {
+        ShellKind::Posix => Some(format!(
+            r#"export PYENV_ROOT={root} PYENV_VERSION={version} PATH={shims}"${{PATH:+:$PATH}}""#
+        )),
+        ShellKind::Fish => Some(format!(
+            "set -gx PYENV_ROOT {root}; set -gx PYENV_VERSION {version}; set -gx PATH {shims} $PATH"
+        )),
+        ShellKind::Nushell => Some(format!(
+            "$env.PYENV_ROOT = {root}; $env.PYENV_VERSION = {version}; $env.PATH = ($env.PATH | prepend {shims})"
+        )),
+        _ => None,
     }
 }
 
@@ -3149,6 +3178,89 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_pyenv_activation_without_shell_integration(cx: &mut TestAppContext) {
+        use language::{Toolchain, ToolchainLister};
+        use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+        use task::ShellKind;
+        use util::command::new_command;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let temporary_directory = tempfile::tempdir().expect("create pyenv test directory");
+        let root = temporary_directory.path().join("custom pyenv's root");
+        let prefix = root.join("versions/3.14-dev");
+        let executable = prefix.join("bin/python3");
+        let global_bin = temporary_directory.path().join("global/bin");
+        let manager = root.join("bin/pyenv");
+        let write_executable = |path: &Path, script: &str| {
+            fs::create_dir_all(path.parent().expect("executable has a parent"))
+                .expect("create executable directory");
+            fs::write(path, script).expect("write test executable");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .expect("make test script executable");
+        };
+        write_executable(
+            &manager,
+            "#!/bin/sh\necho 'pyenv: shell integration not enabled' >&2\nexit 1\n",
+        );
+        write_executable(&executable, "#!/bin/sh\necho 'Python 3.14.0'\n");
+        write_executable(
+            &global_bin.join("python3"),
+            "#!/bin/sh\necho 'Python 3.13.3'\n",
+        );
+        write_executable(
+            &root.join("shims/python3"),
+            "#!/bin/sh\nexec \"$PYENV_ROOT/versions/$PYENV_VERSION/bin/python3\" \"$@\"\n",
+        );
+
+        let toolchain = Toolchain {
+            name: "Python 3.14.0".into(),
+            path: executable.to_str().expect("UTF-8 path").into(),
+            language_name: language::LanguageName::new_static("Python"),
+            as_json: serde_json::json!({
+                "kind": "Pyenv",
+                "executable": executable,
+                "prefix": prefix,
+                "version": "3.14.0",
+                "manager": {"executable": manager, "tool": "Pyenv"},
+            }),
+        };
+        let provider = super::PythonToolchainProvider::new(project::FakeFs::new(cx.executor()));
+        let activation = cx
+            .update(|cx| provider.activation_script(&toolchain, ShellKind::Posix, cx))
+            .await;
+        let run = async |command: &str| {
+            let output = new_command("/bin/sh")
+                .args(["-c", command])
+                .env_clear()
+                .env("PATH", &global_bin)
+                .current_dir(temporary_directory.path())
+                .output()
+                .await
+                .expect("run shell without startup files");
+            assert!(output.status.success(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            output.stdout
+        };
+        let activated = async |command: &str| {
+            run(&activation
+                .iter()
+                .map(String::as_str)
+                .chain([command])
+                .collect::<Vec<_>>()
+                .join("; "))
+            .await
+        };
+        assert!(activated("true").await.is_empty());
+        assert_eq!(activated("python3 --version").await, b"Python 3.14.0\n");
+        assert_eq!(run("python3 --version").await, b"Python 3.13.3\n");
     }
 
     #[gpui::test]
