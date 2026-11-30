@@ -3632,9 +3632,14 @@ struct NativeAgentSessionFork {
 }
 
 impl acp_thread::AgentSessionFork for NativeAgentSessionFork {
-    fn run(&self, work_dirs: PathList, cx: &mut App) -> Task<Result<acp_v2::SessionId>> {
+    fn run(
+        &self,
+        work_dirs: PathList,
+        title: SharedString,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
         crate::ThreadStore::global(cx).update(cx, |store, cx| {
-            store.fork_thread(self.session_id.clone(), work_dirs, cx)
+            store.fork_thread(self.session_id.clone(), work_dirs, title, cx)
         })
     }
 }

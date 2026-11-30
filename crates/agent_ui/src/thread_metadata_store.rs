@@ -554,6 +554,7 @@ pub struct ThreadMetadataStore {
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
     pending_thread_ops_tx: async_channel::Sender<DbOperation>,
     in_flight_archives: HashMap<ThreadId, (Task<()>, async_channel::Sender<()>)>,
+    pending_fork_titles: HashSet<SharedString>,
     _db_operations_task: Task<()>,
 }
 
@@ -646,6 +647,39 @@ impl ThreadMetadataStore {
     /// Returns all threads.
     pub fn entries(&self) -> impl Iterator<Item = &ThreadMetadata> + '_ {
         self.threads.values()
+    }
+
+    pub(crate) fn reserve_fork_title(&mut self, mut base: &str) -> SharedString {
+        while let Some((parent, suffix)) = base
+            .strip_suffix(')')
+            .and_then(|title| title.rsplit_once(" (fork"))
+            && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            base = parent;
+        }
+        let titles: HashSet<_> = self
+            .entries()
+            .map(ThreadMetadata::display_title)
+            .chain(self.pending_fork_titles.iter().cloned())
+            .collect();
+        // Older forks used an unnumbered suffix.
+        let mut number: usize = if titles.contains(format!("{base} (fork)").as_str()) {
+            2
+        } else {
+            1
+        };
+        loop {
+            let title: SharedString = format!("{base} (fork{number})").into();
+            if !titles.contains(&title) {
+                self.pending_fork_titles.insert(title.clone());
+                return title;
+            }
+            number += 1;
+        }
+    }
+
+    pub(crate) fn release_fork_title(&mut self, title: &SharedString) {
+        self.pending_fork_titles.remove(title);
     }
 
     pub fn reload_task(&self) -> Shared<Task<()>> {
@@ -1290,6 +1324,7 @@ impl ThreadMetadataStore {
             conversation_subscriptions: HashMap::default(),
             pending_thread_ops_tx: tx,
             in_flight_archives: HashMap::default(),
+            pending_fork_titles: HashSet::default(),
             _db_operations_task,
         };
         let _ = this.reload(cx);
@@ -2074,6 +2109,31 @@ mod tests {
         assert_eq!(rows[0].title.as_deref(), Some("Agent Generated Title"));
         assert_eq!(rows[0].title_override.as_deref(), Some("User Title"));
         assert_eq!(rows[0].title().as_deref(), Some("User Title"));
+    }
+
+    #[gpui::test]
+    async fn test_fork_titles_with_legacy_and_pending_forks(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                let mut legacy =
+                    make_metadata("legacy", "Notes (fork)", Utc::now(), PathList::default());
+                legacy.archived = true;
+                store.save(legacy, cx);
+                let pending = store.reserve_fork_title("Notes (fork)");
+                assert_eq!(pending.as_ref(), "Notes (fork2)");
+                assert_eq!(
+                    store.reserve_fork_title("Notes (fork) (fork)").as_ref(),
+                    "Notes (fork3)"
+                );
+                store.release_fork_title(&pending);
+                assert_eq!(store.reserve_fork_title("Notes").as_ref(), "Notes (fork2)");
+                assert_eq!(
+                    store.reserve_fork_title("Notes (forklift)").as_ref(),
+                    "Notes (forklift) (fork1)"
+                );
+            })
+        });
     }
 
     #[gpui::test]

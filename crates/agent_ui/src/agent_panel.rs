@@ -1761,30 +1761,38 @@ impl AgentPanel {
         if source.remote_connection.is_some() {
             return;
         }
+        let title = store.update(cx, |store, _| {
+            store.reserve_fork_title(&source.display_title())
+        });
         let fork_task = self.fork_thread(
             source.agent_id.clone(),
             session_id,
             source.folder_paths().clone(),
+            title.clone(),
             cx,
         );
         let workspace = self.workspace.clone();
-        cx.spawn(async move |_this, cx| match fork_task.await {
-            Ok(fork_session_id) => store.update(cx, |store, cx| {
-                // Keep the fork beside the source until the next interaction.
-                store.save(
-                    ThreadMetadata {
-                        thread_id: ThreadId::new(),
-                        session_id: Some(fork_session_id),
-                        title_override: Some(agent::forked_thread_title(&source.display_title())),
-                        interacted_at: Some(source.interacted_at.unwrap_or(source.updated_at)),
-                        ..source
-                    },
-                    cx,
-                );
-            }),
-            Err(error) => cx.update(|cx| {
-                Self::show_fork_thread_error(workspace.upgrade(), &format!("{error:#}"), cx)
-            }),
+        cx.spawn(async move |_this, cx| {
+            let result = fork_task.await;
+            store.update(cx, |store, _| store.release_fork_title(&title));
+            match result {
+                Ok(fork_session_id) => store.update(cx, |store, cx| {
+                    // Keep the fork beside the source until the next interaction.
+                    store.save(
+                        ThreadMetadata {
+                            thread_id: ThreadId::new(),
+                            session_id: Some(fork_session_id),
+                            title_override: Some(title),
+                            interacted_at: Some(source.interacted_at.unwrap_or(source.updated_at)),
+                            ..source
+                        },
+                        cx,
+                    );
+                }),
+                Err(error) => cx.update(|cx| {
+                    Self::show_fork_thread_error(workspace.upgrade(), &format!("{error:#}"), cx)
+                }),
+            }
         })
         .detach();
     }
@@ -1816,6 +1824,7 @@ impl AgentPanel {
         agent_id: AgentId,
         session_id: acp_v2::SessionId,
         work_dirs: PathList,
+        title: SharedString,
         cx: &mut Context<Self>,
     ) -> Task<Result<acp_v2::SessionId>> {
         let agent = Agent::from(agent_id);
@@ -1831,7 +1840,7 @@ impl AgentPanel {
                 connected
                     .connection
                     .fork(&session_id, cx)
-                    .map(|fork| fork.run(work_dirs, cx))
+                    .map(|fork| fork.run(work_dirs, title, cx))
                     .ok_or_else(|| anyhow!("Forking threads is not supported by {agent_label}"))
             })?;
             fork_task.await
@@ -15308,7 +15317,7 @@ mod tests {
         cx.simulate_keystrokes("cmd-alt-shift-d");
 
         assert_eq!(active_thread_id(&panel, &cx), source);
-        store.read_with(&cx, |store, _| {
+        let first_fork = store.read_with(&cx, |store, _| {
             let source = store.entry(source).expect("original thread");
             let mut forks = store
                 .entries()
@@ -15316,12 +15325,45 @@ mod tests {
             let fork = forks.next().expect("forked thread");
             assert!(forks.next().is_none());
             assert_ne!(fork.session_id, source.session_id);
-            assert_eq!(fork.display_title().as_ref(), "Original (fork)");
+            assert_eq!(fork.display_title().as_ref(), "Original (fork1)");
             assert_eq!(
                 fork.interacted_at,
                 Some(source.interacted_at.unwrap_or(source.updated_at))
             );
+            fork.thread_id
         });
+        panel.update(&mut cx, |panel, cx| {
+            panel.fork_thread_by_id(source, cx);
+            panel.fork_thread_by_id(first_fork, cx);
+        });
+        cx.run_until_parked();
+        let forks = store.read_with(&cx, |store, _| {
+            store
+                .entries()
+                .filter(|entry| !entry.is_draft() && entry.thread_id != source)
+                .map(|entry| {
+                    (
+                        entry.display_title(),
+                        entry.session_id.clone().expect("fork session"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut titles: Vec<_> = forks.iter().map(|(title, _)| title.as_ref()).collect();
+        titles.sort_unstable();
+        assert_eq!(
+            titles,
+            ["Original (fork1)", "Original (fork2)", "Original (fork3)"]
+        );
+        let thread_store = panel.read_with(&cx, |panel, _| panel.thread_store().clone());
+        for (title, session) in forks {
+            let saved = thread_store
+                .update(&mut cx, |store, cx| store.load_thread(session, cx))
+                .await
+                .expect("load fork")
+                .expect("saved fork");
+            assert_eq!(saved.title, title);
+        }
         let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
             let project = workspace.project().clone();
             let buffer = project.update(cx, |project, cx| {

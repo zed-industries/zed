@@ -194,11 +194,6 @@ impl SharedThread {
     }
 }
 
-/// The title given to a forked copy of a thread titled `title`.
-pub fn forked_thread_title(title: &str) -> SharedString {
-    format!("{title} (fork)").into()
-}
-
 impl DbThread {
     pub const VERSION: &'static str = "0.3.0";
 
@@ -206,11 +201,8 @@ impl DbThread {
         crate::messages_to_markdown(&self.messages)
     }
 
-    /// Consumes this thread's state and turns it into that of a fork:
-    /// marks the title and clears the state that is owned by or scoped to
-    /// the original thread.
-    pub fn forked(mut self) -> Self {
-        self.title = forked_thread_title(&self.title);
+    pub fn forked(mut self, title: SharedString) -> Self {
+        self.title = title;
         // Threads with a subagent parent are hidden from history and
         // cascade-deleted with their parent, which must not apply to a fork.
         self.subagent_context = None;

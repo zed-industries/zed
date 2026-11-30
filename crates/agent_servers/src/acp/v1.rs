@@ -1362,7 +1362,12 @@ struct AcpSessionFork {
 }
 
 impl acp_thread::AgentSessionFork for AcpSessionFork {
-    fn run(&self, work_dirs: PathList, cx: &mut App) -> Task<Result<acp_v2::SessionId>> {
+    fn run(
+        &self,
+        work_dirs: PathList,
+        _title: SharedString,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
         let directories = match session_directories_from_work_dirs(
             &work_dirs,
             self.supports_additional_directories,

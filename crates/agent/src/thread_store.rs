@@ -2,7 +2,7 @@ use crate::{DbThread, DbThreadMetadata, ThreadsDatabase};
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Result, anyhow};
 use futures::{FutureExt, future::Shared};
-use gpui::{App, Context, Entity, Global, Task, prelude::*};
+use gpui::{App, Context, Entity, Global, SharedString, Task, prelude::*};
 use util::path_list::PathList;
 
 struct GlobalThreadStore(Entity<ThreadStore>);
@@ -82,6 +82,7 @@ impl ThreadStore {
         &mut self,
         source_id: acp_v2::SessionId,
         folder_paths: PathList,
+        title: SharedString,
         cx: &mut Context<Self>,
     ) -> Task<Result<acp_v2::SessionId>> {
         let fork_id = acp_v2::SessionId::new(uuid::Uuid::new_v4().to_string());
@@ -92,7 +93,7 @@ impl ThreadStore {
                 .load_thread(source_id.clone())
                 .await?
                 .ok_or_else(|| anyhow!("thread {} not found", source_id))?
-                .forked();
+                .forked(title);
             database
                 .save_thread(fork_id.clone(), thread, folder_paths)
                 .await?;
@@ -365,7 +366,12 @@ mod tests {
         cx.run_until_parked();
 
         let fork_task = thread_store.update(cx, |store, cx| {
-            store.fork_thread(source_id.clone(), PathList::default(), cx)
+            store.fork_thread(
+                source_id.clone(),
+                PathList::default(),
+                "Thread A (fork1)".into(),
+                cx,
+            )
         });
         let fork_id = fork_task.await.unwrap();
         cx.run_until_parked();
@@ -382,7 +388,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(fork.title.as_ref(), "Thread A (fork)");
+        assert_eq!(fork.title.as_ref(), "Thread A (fork1)");
         assert!(fork.subagent_context.is_none());
         assert!(fork.sandboxed_terminal_temp_dir.is_none());
         assert_eq!(fork.sandbox_grants, crate::DbSandboxGrants::default());
