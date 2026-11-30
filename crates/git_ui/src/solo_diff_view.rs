@@ -48,9 +48,6 @@ pub struct SoloDiffView {
     repository_id: RepositoryId,
     repo_path: RepoPath,
     diff_base: DiffBase,
-    // `main_buffer` is the worktree buffer, even for staged views: GitStore drops
-    // the diff state once it is released, and unlike the index buffer's file it
-    // follows renames.
     loaded_diff_buffer: LoadedDiffBuffer,
     editor: Entity<SplittableEditor>,
     workspace: WeakEntity<Workspace>,
@@ -450,11 +447,14 @@ impl SoloDiffView {
             .status_for_path(&self.repo_path)
             .map(|entry| entry.status.staging())
             .unwrap_or(StageStatus::Unstaged);
-        let stage_file = stage_status.has_unstaged();
-        let show_stage_file = match self.diff_base {
-            DiffBase::Index => true,
-            DiffBase::Staged => false,
-            DiffBase::Head | DiffBase::Merge { .. } => stage_file,
+        let (show_stage_file, file_action_enabled) = match self.diff_base {
+            DiffBase::Index => (true, stage_status.has_unstaged()),
+            DiffBase::Staged => (false, stage_status.has_staged()),
+            DiffBase::Head | DiffBase::Merge { .. } => {
+                let has_unstaged = stage_status.has_unstaged();
+
+                (has_unstaged, has_unstaged || stage_status.has_staged())
+            }
         };
 
         SoloDiffButtonStates {
@@ -464,9 +464,8 @@ impl SoloDiffView {
             restore: (stage || unstage) && self.diff_base != DiffBase::Staged,
             prev_next,
             selection,
-            stage_file,
-            unstage_file: stage_status.has_staged(),
             show_stage_file,
+            file_action_enabled,
         }
     }
 
@@ -865,9 +864,11 @@ struct SoloDiffButtonStates {
     restore: bool,
     prev_next: bool,
     selection: bool,
-    stage_file: bool,
-    unstage_file: bool,
+    /// Which button to show, "Stage All" when `true` or "Unstage All" when
+    /// `false`.
     show_stage_file: bool,
+    /// Whether the "Stage All" or "Unstage All" button is enabled.
+    file_action_enabled: bool,
 }
 
 #[cfg(test)]
@@ -1028,7 +1029,7 @@ mod tests {
             assert!(!view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
             let button_states = view.button_states(cx);
             assert!(button_states.show_stage_file);
-            assert!(button_states.stage_file);
+            assert!(button_states.file_action_enabled);
         });
 
         let staged_view = cx
@@ -1065,7 +1066,7 @@ mod tests {
             let button_states = view.button_states(cx);
             assert!(!button_states.restore);
             assert!(!button_states.show_stage_file);
-            assert!(button_states.unstage_file);
+            assert!(button_states.file_action_enabled);
         });
 
         let project_path = project.read_with(cx, |project, cx| {
@@ -1317,7 +1318,7 @@ impl Render for SoloDiffGitToolbar {
             .child(h_group_sm().child(if button_states.show_stage_file {
                 Button::new("stage-file", "Stage All")
                     .width(rems_from_px(80_f32))
-                    .disabled(!button_states.stage_file)
+                    .disabled(!button_states.file_action_enabled)
                     .tooltip(Tooltip::for_action_title_in(
                         "Stage All",
                         &StageFile,
@@ -1327,7 +1328,7 @@ impl Render for SoloDiffGitToolbar {
             } else {
                 Button::new("unstage-file", "Unstage All")
                     .width(rems_from_px(80_f32))
-                    .disabled(!button_states.unstage_file)
+                    .disabled(!button_states.file_action_enabled)
                     .tooltip(Tooltip::for_action_title_in(
                         "Unstage All",
                         &UnstageFile,
