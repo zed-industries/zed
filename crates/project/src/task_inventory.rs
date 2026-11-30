@@ -820,6 +820,7 @@ impl Inventory {
 
         let is_vscode = matches!(&location, TaskSettingsLocation::Worktree(location)
             if location.path.file_name() == Some(".vscode"));
+        let mut seen_labels = HashSet::default();
         let mut background_labels = HashSet::default();
         let mut validation_errors = Vec::new();
         let new_templates = raw_tasks.into_iter().filter_map(|raw_template| {
@@ -849,7 +850,7 @@ impl Inventory {
                 return None;
             }
 
-            if is_background {
+            if is_vscode && seen_labels.insert(template.label.clone()) && is_background {
                 background_labels.insert(template.label.clone());
             }
             Some(template)

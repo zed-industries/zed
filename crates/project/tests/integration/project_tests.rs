@@ -1536,7 +1536,9 @@ async fn test_vscode_background_task_lookup(cx: &mut TestAppContext) {
                 "tasks.json": r#"{"tasks": [
                     {"label": "watch", "type": "shell", "command": "watch", "isBackground": true},
                     {"label": "build", "type": "shell", "command": "make", "isBackground": false},
-                    {"label": "test", "type": "shell", "command": "make test"}
+                    {"label": "test", "type": "shell", "command": "make test"},
+                    {"label": "watch", "type": "shell", "command": "other watch"},
+                    {"label": "build", "type": "shell", "command": "other build", "isBackground": true}
                 ]}"#,
             },
             ".zed": {},
@@ -1562,9 +1564,26 @@ async fn test_vscode_background_task_lookup(cx: &mut TestAppContext) {
         })
     };
 
-    assert!(lookup("watch", cx).await.unwrap().is_background);
-    assert!(!lookup("build", cx).await.unwrap().is_background);
+    let watch = lookup("watch", cx).await.unwrap();
+    assert_eq!(watch.template.command, "watch");
+    assert!(watch.is_background);
+    let build = lookup("build", cx).await.unwrap();
+    assert_eq!(build.template.command, "make");
+    assert!(!build.is_background);
     assert!(!lookup("test", cx).await.unwrap().is_background);
+
+    fs.save(
+        path!("/dir/.vscode/tasks.json").as_ref(),
+        &r#"{"tasks": [
+            {"label": "watch", "type": "shell", "command": "watch", "isBackground": false}
+        ]}"#
+        .into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!lookup("watch", cx).await.unwrap().is_background);
 
     fs.save(
         path!("/dir/.vscode/tasks.json").as_ref(),

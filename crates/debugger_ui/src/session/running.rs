@@ -1189,29 +1189,26 @@ impl RunningState {
                         Some(task) => task.await,
                         None => None,
                     }.with_context(|| format!("Couldn't find task template for {build:?}"));
-                    match task {
-                        Ok(task) if !task.is_background => Some((task.template, None)),
-                        Err(error) if !is_vscode_pre_launch_task => return Err(error),
-                        skipped => {
-                            let message = if skipped.is_ok() {
-                                format!("Skipped pre-launch task {task_label:?}: background tasks are not supported")
-                            } else {
-                                format!("Could not find pre-launch task {task_label:?}")
-                            };
-                            let warning = if config_is_valid {
-                                format!("{message}, starting the debugger without it.")
-                            } else {
-                                format!("{message}.")
-                            };
-                            log::warn!("{warning}");
-                            weak_workspace.update(cx, |workspace, cx| {
-                                workspace.show_error(PreLaunchTaskWarning(warning.into()), cx);
-                            }).ok();
-                            if let Err(error) = &request_type {
-                                bail!("{message}. The debug adapter rejected the configuration: {error}");
-                            }
-                            None
+                    let mut skip_task = |message: String| {
+                        if let Err(error) = &request_type {
+                            bail!("{message}. The debug adapter rejected the configuration: {error}");
                         }
+                        let warning = format!("{message}, starting the debugger without it.");
+                        log::warn!("{warning}");
+                        weak_workspace.update(cx, |workspace, cx| {
+                            workspace.show_error(PreLaunchTaskWarning(warning.into()), cx);
+                        }).ok();
+                        Ok(None)
+                    };
+                    match task {
+                        Ok(task) if task.is_background => skip_task(format!(
+                            "Skipped pre-launch task {task_label:?}: background tasks are not supported"
+                        ))?,
+                        Ok(task) => Some((task.template, None)),
+                        Err(_) if is_vscode_pre_launch_task => skip_task(format!(
+                            "Could not find pre-launch task {task_label:?}"
+                        ))?,
+                        Err(error) => return Err(error),
                     }
                 }
                 None => None,
