@@ -383,7 +383,7 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
                 Some(Plan::ZedStudent) => Some("Subscribed to Student".into()),
                 Some(Plan::ZedBusiness) => Some("Subscribed to Business".into()),
                 Some(Plan::ZedVip) => Some("Subscribed to VIP".into()),
-                Some(Plan::ZedFree) | None => None,
+                Some(Plan::ZedFree | Plan::DeltaTrial | Plan::DeltaPayAsYouGo) | None => None,
             }
         };
 
@@ -546,6 +546,9 @@ fn zed_ai_description(
         Some(Plan::ZedVip) => {
             "You have access to Zed's hosted models through your VIP subscription."
         }
+        Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo) => {
+            "Your organization is on a Delta plan. Create a new organization to subscribe to Zed."
+        }
         Some(Plan::ZedFree) | None => {
             if eligible_for_trial {
                 "Start a free trial with $5 of GPT Luna and unlimited edit predictions for 14 days from trial start."
@@ -562,6 +565,7 @@ impl RenderOnce for ZedAiConfiguration {
             self.plan,
             Some(Plan::ZedPro | Plan::ZedStudent | Plan::ZedBusiness | Plan::ZedVip)
         );
+        let is_on_delta_plan = matches!(self.plan, Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo));
 
         let description = zed_ai_description(
             self.is_connected,
@@ -570,7 +574,7 @@ impl RenderOnce for ZedAiConfiguration {
             self.eligible_for_trial,
         );
 
-        let manage_subscription_buttons = if has_paid_plan {
+        let manage_subscription_buttons = if has_paid_plan || is_on_delta_plan {
             Button::new("manage_settings", "Manage Subscription")
                 .when(!self.compact, |this| {
                     this.full_width().label_size(LabelSize::Small)
