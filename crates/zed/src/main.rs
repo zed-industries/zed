@@ -2026,7 +2026,7 @@ pub(crate) async fn restore_or_create_workspace(
                             Some(window),
                             None,
                             None,
-                            workspace::OpenMode::Add,
+                            workspace::OpenMode::Restore,
                             cx,
                         )
                     })

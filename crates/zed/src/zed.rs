@@ -8029,6 +8029,13 @@ mod tests {
             .window;
         add_unsaved_buffer(empty_window, "unsaved text", cx).await;
         restart_startup_test_session(&app_state, cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |settings, cx| {
+                settings.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(SaturatingBool(true));
+                });
+            });
+        });
 
         let created_windows = Rc::new(RefCell::new(Vec::new()));
         let loaded_workspaces = Rc::new(Cell::new(0));
@@ -8086,6 +8093,7 @@ mod tests {
             window
                 .read_with(cx, |multi_workspace, cx| {
                     assert_eq!(multi_workspace.workspaces().count(), 1);
+                    assert!(!multi_workspace.active_workspace_is_retained());
                     let workspace = multi_workspace.workspace().read(cx);
                     assert_eq!(workspace.placeholder_project_name(), None);
                     assert_eq!(workspace.items(cx).count(), 1);

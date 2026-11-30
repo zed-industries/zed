@@ -821,7 +821,7 @@ impl MultiWorkspace {
 
     /// Ensures `workspace` has a row in `held`, registering it on first
     /// insert, and returns the row's index.
-    fn hold(
+    pub(crate) fn hold(
         &mut self,
         workspace: Entity<Workspace>,
         window: &Window,

@@ -1773,6 +1773,8 @@ pub enum OpenMode {
     NewWindow,
     /// Add to the window's multi workspace without activating it (used during deserialization).
     Add,
+    /// Hold a restored workspace until its contents are ready, without pinning or activating it.
+    Restore,
     /// Add to the window's multi workspace and activate it.
     #[default]
     Activate,
@@ -2394,6 +2396,11 @@ impl Workspace {
                             }
                             OpenMode::Add => {
                                 multi_workspace.add(workspace.clone(), &*window, cx);
+                            }
+                            OpenMode::Restore => {
+                                // REVIEW: Hold the root while its tabs load. activate() applies the
+                                // usual retention rules, while add() pins unconditionally.
+                                multi_workspace.hold(workspace.clone(), window, cx);
                             }
                             OpenMode::NewWindow => {
                                 unreachable!()
@@ -11008,7 +11015,7 @@ pub async fn restore_local_workspace_in_window(
                         Some(window_handle),
                         None,
                         None,
-                        OpenMode::Add,
+                        OpenMode::Restore,
                         cx,
                     )
                 })
@@ -11059,7 +11066,7 @@ fn restore_saved_local_workspace(
             Some(Box::new(|workspace, _, _| {
                 workspace.keeps_saved_state_while_restoring = true;
             })),
-            OpenMode::Add,
+            OpenMode::Restore,
             cx,
         )
     }
@@ -11902,7 +11909,7 @@ fn open_workspace_by_id(
         let (window, workspace) = if let Some(window) = requesting_window {
             let workspace = window.update(cx, |multi_workspace, window, cx| {
                 let workspace = cx.new(|cx| build_workspace(window, cx));
-                multi_workspace.add(workspace.clone(), &*window, cx);
+                multi_workspace.hold(workspace.clone(), window, cx);
                 workspace
             })?;
             (window, workspace)
