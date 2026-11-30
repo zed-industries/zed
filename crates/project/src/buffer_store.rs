@@ -1906,7 +1906,9 @@ pub(crate) fn apply_initial_line_ending(buffer: &mut Buffer, cx: &mut Context<Bu
     // Only applies to untouched buffers whose contents carry no line ending
     // information: an empty buffer, or a single line with no trailing newline.
     // Otherwise the line ending detected from the file must be preserved.
-    if buffer.is_dirty() || buffer.max_point().row > 0 {
+    // A clean buffer is not necessarily untouched: choosing a line ending from
+    // the selector does not make the text dirty, so it needs its own check.
+    if buffer.is_dirty() || buffer.max_point().row > 0 || buffer.line_ending_selected_by_user() {
         return;
     }
     let location = buffer.file().map(|file| settings::SettingsLocation {
@@ -1916,7 +1918,10 @@ pub(crate) fn apply_initial_line_ending(buffer: &mut Buffer, cx: &mut Context<Bu
     let language = buffer.language().map(|l| l.name());
     let settings = AllLanguageSettings::get(location, cx).language(location, language.as_ref(), cx);
     let desired = match settings.line_ending {
-        LineEndingSetting::Detect => return,
+        // The contents contain no line ending, so `detect` means the platform
+        // default. Don't keep the current value: it may be a provisional global
+        // preference applied before the language-specific setting was known.
+        LineEndingSetting::Detect => LineEnding::default(),
         LineEndingSetting::PreferLf | LineEndingSetting::EnforceLf => LineEnding::Unix,
         LineEndingSetting::PreferCrlf | LineEndingSetting::EnforceCrlf => LineEnding::Windows,
     };

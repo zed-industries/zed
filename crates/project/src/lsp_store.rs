@@ -345,6 +345,22 @@ fn path_with_slashes(path: &str, path_style: PathStyle) -> String {
     }
 }
 
+/// Whether a language detection pass should also pick the buffer's initial line
+/// ending. Line ending settings may be language-specific, so the choice is made
+/// once the language is known, and only once: later redetections (renames,
+/// reloads) must not overwrite a line ending the user may have chosen.
+#[derive(Clone, Copy)]
+enum LineEndingInitialization {
+    /// First detection for a newly added buffer.
+    Apply,
+    /// Retry after the language registry changed. Only applies when this pass
+    /// resolves a language the buffer did not have before, so a language
+    /// installed after the buffer was opened can still provide its setting.
+    ApplyWhenLanguageResolved,
+    /// A later redetection; leave the line ending untouched.
+    Skip,
+}
+
 pub struct LocalLspStore {
     weak: WeakEntity<LspStore>,
     pub worktree_store: Entity<WorktreeStore>,
@@ -5120,7 +5136,7 @@ impl LspStore {
                     }
                 }
 
-                self.detect_language_for_buffer(buffer, cx);
+                self.detect_language_for_buffer(buffer, cx, LineEndingInitialization::Skip);
                 if let Some(local) = self.as_local_mut() {
                     local.initialize_buffer(buffer, cx);
                     if local.registered_buffers.contains_key(&buffer_id) {
@@ -5293,7 +5309,7 @@ impl LspStore {
         .detach();
 
         self.parse_modeline(buffer, cx);
-        self.detect_language_for_buffer(buffer, cx);
+        self.detect_language_for_buffer(buffer, cx, LineEndingInitialization::Apply);
         if let Some(local) = self.as_local_mut() {
             local.initialize_buffer(buffer, cx);
         }
@@ -5351,7 +5367,7 @@ impl LspStore {
 
     fn on_buffer_reloaded(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
         if self.parse_modeline(&buffer, cx) {
-            self.detect_language_for_buffer(&buffer, cx);
+            self.detect_language_for_buffer(&buffer, cx, LineEndingInitialization::Skip);
         }
 
         let buffer_id = buffer.read(cx).remote_id();
@@ -5494,7 +5510,8 @@ impl LspStore {
                     // If the language registry has been reloaded, then remove and
                     // re-assign the languages on all open buffers.
                     let reload_count = languages.reload_count();
-                    if reload_count > prev_reload_count {
+                    let is_reload = reload_count > prev_reload_count;
+                    if is_reload {
                         prev_reload_count = reload_count;
                         this.update(cx, |this, cx| {
                             this.buffer_store.clone().update(cx, |buffer_store, cx| {
@@ -5556,7 +5573,20 @@ impl LspStore {
                         });
 
                         for buffer in buffers_to_detect {
-                            this.detect_language_for_buffer(&buffer, cx);
+                            // A reload reassigns languages on buffers that already
+                            // had their line ending chosen, so don't touch it then.
+                            // Otherwise this may be the retry that resolves a
+                            // previously pending language.
+                            let line_ending_initialization = if is_reload {
+                                LineEndingInitialization::Skip
+                            } else {
+                                LineEndingInitialization::ApplyWhenLanguageResolved
+                            };
+                            this.detect_language_for_buffer(
+                                &buffer,
+                                cx,
+                                line_ending_initialization,
+                            );
                             if let Some(local) = this.as_local_mut() {
                                 local.initialize_buffer(&buffer, cx);
                                 if local
@@ -5655,6 +5685,7 @@ impl LspStore {
         &mut self,
         buffer_handle: &Entity<Buffer>,
         cx: &mut Context<Self>,
+        line_ending_initialization: LineEndingInitialization,
     ) {
         // If the buffer has a language, set it and start the language server if we haven't already.
         let buffer = buffer_handle.read(cx);
@@ -5663,6 +5694,7 @@ impl LspStore {
         };
         let content = buffer.as_rope();
         let modeline_settings = buffer.modeline().map(Arc::as_ref);
+        let had_language = buffer.language().is_some();
 
         let available_language = if let Some(ModelineSettings {
             mode: Some(mode_name),
@@ -5675,6 +5707,9 @@ impl LspStore {
         } else {
             self.languages.language_for_file(file, Some(content), cx)
         };
+
+        let mut language_is_pending = false;
+        let mut language_resolved = false;
         if let Some(language_id) = available_language {
             if let Some(Ok(Ok(new_language))) =
                 self.languages.load_language(language_id).now_or_never()
@@ -5683,6 +5718,14 @@ impl LspStore {
                     buffer.set_content_language_detection_enabled(false);
                 });
                 self.set_language_for_buffer(buffer_handle, new_language, cx);
+                language_resolved = true;
+            } else {
+                // The language is known but has not finished loading, and
+                // detection is retried once it has. Do not choose the line
+                // ending yet: applying the global preference now would leave a
+                // provisional value that a later `detect` override could not
+                // distinguish from the ending detected from the file.
+                language_is_pending = true;
             }
         } else {
             cx.emit(LspStoreEvent::LanguageDetected {
@@ -5691,12 +5734,18 @@ impl LspStore {
             });
         }
 
-        // Line ending settings may be language-specific, so they are applied
-        // after detection. When the language cannot be loaded synchronously,
-        // detection is retried once it finishes loading and this runs again;
-        // it only affects unmodified buffers that carry no line endings, so
-        // that retry can still pick up the language-specific setting.
-        if self.as_local().is_some() {
+        // Line ending settings may be language-specific, so the initial choice is
+        // deferred until a language is known and made exactly once. Later
+        // redetections (renames, reloads) must not overwrite a choice the user
+        // may have made since.
+        let should_apply_line_ending = match line_ending_initialization {
+            LineEndingInitialization::Apply => !language_is_pending,
+            LineEndingInitialization::ApplyWhenLanguageResolved => {
+                !language_is_pending && language_resolved && !had_language
+            }
+            LineEndingInitialization::Skip => false,
+        };
+        if should_apply_line_ending && self.as_local().is_some() {
             buffer_handle.update(cx, |buffer, cx| apply_initial_line_ending(buffer, cx));
         }
     }

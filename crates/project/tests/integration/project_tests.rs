@@ -11167,6 +11167,23 @@ fn configure_line_ending_settings(
     cx.executor().run_until_parked();
 }
 
+/// The setting that selects the platform's default line ending.
+fn platform_default_line_ending_setting() -> LineEndingSetting {
+    match LineEnding::default() {
+        LineEnding::Unix => LineEndingSetting::PreferLf,
+        LineEnding::Windows => LineEndingSetting::PreferCrlf,
+    }
+}
+
+/// A line ending that differs from the platform default, so that falling back
+/// to the detected (default) ending is observable on every platform.
+fn non_default_line_ending() -> LineEnding {
+    match LineEnding::default() {
+        LineEnding::Unix => LineEnding::Windows,
+        LineEnding::Windows => LineEnding::Unix,
+    }
+}
+
 // Buffers opened from disk without any line ending in their contents have to
 // use the language-specific setting rather than the global one. This must hold
 // both for files that exist (empty or single line, no trailing newline) and
@@ -11405,6 +11422,168 @@ async fn test_line_ending_language_override_when_language_is_loaded_later(
             buffer.line_ending(),
             LineEnding::Unix,
             "the language-specific setting should apply once the language is detected"
+        );
+    });
+}
+
+// When a language becomes available after the buffer is opened, a provisional
+// global preference must not mask a language-specific `detect` override: the
+// retry has to fall back to the ending detected from the file (the platform
+// default, since the contents carry no line ending).
+#[gpui::test]
+async fn test_line_ending_detect_override_after_language_loaded_later(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "main.rs": "fn main() {}" }))
+        .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    configure_line_ending_settings(
+        cx,
+        Some(LineEndingSetting::PreferCrlf),
+        Some(LineEndingSetting::Detect),
+    );
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+
+    // Without a known language only the global preference applies.
+    buffer.update(cx, |buffer, _| {
+        assert_eq!(buffer.line_ending(), LineEnding::Windows);
+    });
+
+    project
+        .read_with(cx, |project, _| project.languages().clone())
+        .add(rust_lang());
+    cx.executor().run_until_parked();
+    buffer.update(cx, |buffer, _| {
+        assert_eq!(
+            buffer.line_ending(),
+            LineEnding::default(),
+            "a `detect` override must not keep the provisional global preference"
+        );
+    });
+}
+
+// A line ending chosen explicitly from the selector must survive a rename.
+// Changing the line ending does not make the buffer text dirty, so the rename's
+// language redetection must not treat the buffer as untouched and reapply the
+// setting.
+#[gpui::test]
+async fn test_line_ending_explicit_choice_survives_rename(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "main.rs": "fn main() {}" }))
+        .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    project
+        .read_with(cx, |project, _| project.languages().clone())
+        .add(rust_lang());
+    configure_line_ending_settings(cx, Some(platform_default_line_ending_setting()), None);
+    let explicit_line_ending = non_default_line_ending();
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    buffer.update(cx, |buffer, _| {
+        assert_eq!(buffer.line_ending(), LineEnding::default());
+    });
+
+    // Choose the non-default ending explicitly, as the line ending selector
+    // does, and save.
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_line_ending_by_user(explicit_line_ending, cx);
+    });
+    project
+        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+
+    // Rename the file without changing its extension, which redetects the
+    // language and used to reapply the setting.
+    project
+        .update(cx, |project, cx| {
+            let worktree_id = project.worktrees(cx).next().unwrap().read(cx).id();
+            let path = ProjectPath {
+                worktree_id,
+                path: rel_path("main_renamed.rs").into(),
+            };
+            project.save_buffer_as(buffer.clone(), path, cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+
+    buffer.update(cx, |buffer, _| {
+        assert_eq!(
+            buffer.line_ending(),
+            explicit_line_ending,
+            "an explicit line ending choice must not be overwritten on rename"
+        );
+    });
+}
+
+// A line ending chosen explicitly from the selector must also survive a
+// language becoming available later: the deferred retry only finalizes the
+// initial choice, it must not replace the user's.
+#[gpui::test]
+async fn test_line_ending_explicit_choice_survives_language_load(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "main.rs": "fn main() {}" }))
+        .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    configure_line_ending_settings(cx, Some(platform_default_line_ending_setting()), None);
+    let explicit_line_ending = non_default_line_ending();
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    buffer.update(cx, |buffer, _| {
+        assert_eq!(buffer.line_ending(), LineEnding::default());
+    });
+
+    // Choose the non-default ending explicitly while Rust is not yet available.
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_line_ending_by_user(explicit_line_ending, cx);
+    });
+    project
+        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+
+    project
+        .read_with(cx, |project, _| project.languages().clone())
+        .add(rust_lang());
+    cx.executor().run_until_parked();
+
+    buffer.update(cx, |buffer, _| {
+        assert_eq!(
+            buffer.line_ending(),
+            explicit_line_ending,
+            "an explicit line ending choice must not be overwritten when the language is detected"
         );
     });
 }

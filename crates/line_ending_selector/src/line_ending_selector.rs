@@ -129,7 +129,7 @@ impl PickerDelegate for LineEndingSelectorDelegate {
     fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         if let Some(line_ending) = self.matches.get(self.selected_index) {
             self.buffer.update(cx, |this, cx| {
-                this.set_line_ending(*line_ending, cx);
+                this.set_line_ending_by_user(*line_ending, cx);
             });
             let buffer = self.buffer.clone();
             let project = self.project.clone();

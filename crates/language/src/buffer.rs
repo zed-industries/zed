@@ -147,6 +147,10 @@ pub struct Buffer {
     encoding: &'static Encoding,
     has_bom: bool,
     reload_with_encoding_txns: HashMap<TransactionId, (&'static Encoding, bool)>,
+    /// Whether the line ending was chosen explicitly, e.g. from the line ending
+    /// selector. Plain `set_line_ending` calls are not explicit: settings may
+    /// still initialize the line ending once the buffer's language is known.
+    line_ending_selected_by_user: bool,
 }
 
 #[derive(Debug)]
@@ -1185,6 +1189,7 @@ impl Buffer {
             encoding: encoding_rs::UTF_8,
             has_bom: false,
             reload_with_encoding_txns: HashMap::default(),
+            line_ending_selected_by_user: false,
         };
         this.resolved_settings = this.compute_resolved_settings(cx);
         this
@@ -1542,6 +1547,18 @@ impl Buffer {
             true,
             cx,
         );
+    }
+
+    /// Assign a line ending explicitly chosen by the user, such as from the
+    /// line ending selector. Unlike settings-driven changes, this choice must
+    /// not be overwritten by language-specific settings applied later.
+    pub fn set_line_ending_by_user(&mut self, line_ending: LineEnding, cx: &mut Context<Self>) {
+        self.line_ending_selected_by_user = true;
+        self.set_line_ending(line_ending, cx);
+    }
+
+    pub fn line_ending_selected_by_user(&self) -> bool {
+        self.line_ending_selected_by_user
     }
 
     /// Assign the buffer [`ModelineSettings`].
@@ -2306,10 +2323,19 @@ impl Buffer {
     {
         let old_text = self.as_rope().clone();
         let base_version = self.version();
+        // A line ending chosen explicitly by the user must survive diffs such as
+        // the reload after a save. Detection falls back to the platform default
+        // for contents without a line ending, which would silently replace it.
+        let chosen_line_ending = if self.line_ending_selected_by_user {
+            Some(self.line_ending())
+        } else {
+            None
+        };
         cx.background_spawn(async move {
             let old_text = old_text.to_string();
             let mut new_text = new_text.as_ref().to_owned();
-            let line_ending = LineEnding::detect(&new_text);
+            let line_ending =
+                chosen_line_ending.unwrap_or_else(|| LineEnding::detect(&new_text));
             LineEnding::normalize(&mut new_text);
             let edits = text_diff(&old_text, &new_text);
             Diff {
