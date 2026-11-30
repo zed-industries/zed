@@ -1247,7 +1247,6 @@ struct WindowImageAtlasCache {
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<RenderImageParams, ResidentImageTile>,
     live_images: FxHashMap<ImageId, std::sync::Weak<RenderImage>>,
-    pending_drops: FxHashSet<RenderImageParams>,
 }
 
 impl WindowImageAtlasCache {
@@ -1257,7 +1256,6 @@ impl WindowImageAtlasCache {
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
             live_images: FxHashMap::default(),
-            pending_drops: FxHashSet::default(),
         }
     }
 
@@ -1272,7 +1270,6 @@ impl WindowImageAtlasCache {
             image_id: data.id,
             frame_index,
         };
-        self.pending_drops.remove(&params);
         self.live_images
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
@@ -1303,9 +1300,10 @@ impl WindowImageAtlasCache {
                 frame_index,
             };
             if rendered_painted.contains(&params) || next_painted.contains(&params) {
-                self.pending_drops.insert(params);
+                if let Some(tile) = self.resident_tiles.get_mut(&params) {
+                    tile.evict_when_inactive = true;
+                }
             } else {
-                self.pending_drops.remove(&params);
                 self.resident_tiles.remove(&params);
                 sprite_atlas.remove(&AtlasKey::from(params));
             }
@@ -1319,7 +1317,7 @@ impl WindowImageAtlasCache {
         rendered_painted: &[RenderImageParams],
     ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
-        if self.resident_tiles.is_empty() && self.pending_drops.is_empty() {
+        if self.resident_tiles.is_empty() {
             return;
         }
         let current_frame = self.frame_counter;
@@ -1329,19 +1327,6 @@ impl WindowImageAtlasCache {
                 tile.last_used_frame = current_frame;
             }
         }
-
-        self.pending_drops.retain(|params| {
-            if self
-                .resident_tiles
-                .get(params)
-                .is_some_and(|tile| tile.last_used_frame == current_frame)
-            {
-                return true;
-            }
-            self.resident_tiles.remove(params);
-            sprite_atlas.remove(&AtlasKey::from(*params));
-            false
-        });
 
         let live_images = &self.live_images;
         let mut has_inactive = false;
@@ -1435,7 +1420,6 @@ impl WindowImageAtlasCache {
             {
                 return true;
             }
-            self.pending_drops.remove(params);
             sprite_atlas.remove(&AtlasKey::from(*params));
             false
         });

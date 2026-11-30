@@ -32,21 +32,11 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
 pub(crate) struct MetalAtlasFrameGuard {
     atlas: Arc<MetalAtlas>,
     frame: u64,
-    completed: bool,
-}
-
-impl MetalAtlasFrameGuard {
-    pub(crate) fn complete(mut self) {
-        self.completed = true;
-        self.atlas.finish_frame(self.frame);
-    }
 }
 
 impl Drop for MetalAtlasFrameGuard {
     fn drop(&mut self) {
-        if !self.completed {
-            self.atlas.cancel_frame(self.frame);
-        }
+        self.atlas.finish_frame(self.frame);
     }
 }
 
@@ -80,15 +70,10 @@ impl MetalAtlas {
         MetalAtlasFrameGuard {
             atlas: Arc::clone(self),
             frame,
-            completed: false,
         }
     }
 
     pub(crate) fn finish_frame(&self, frame: u64) {
-        self.0.lock().backend.finish_frame(frame);
-    }
-
-    pub(crate) fn cancel_frame(&self, frame: u64) {
         self.0.lock().backend.finish_frame(frame);
     }
 
@@ -750,14 +735,8 @@ mod tests {
             return;
         };
 
-        let wide = Size {
-            width: DevicePixels(1400),
-            height: DevicePixels(300),
-        };
-        let small = Size {
-            width: DevicePixels(32),
-            height: DevicePixels(32),
-        };
+        let wide = size(DevicePixels(1400), DevicePixels(300));
+        let small = size(DevicePixels(32), DevicePixels(32));
 
         let wide_key = make_image_key(1, 0);
         let small_key = make_image_key(2, 0);
@@ -787,14 +766,8 @@ mod tests {
             return;
         };
 
-        let small = Size {
-            width: DevicePixels(64),
-            height: DevicePixels(64),
-        };
-        let medium = Size {
-            width: DevicePixels(500),
-            height: DevicePixels(500),
-        };
+        let small = size(DevicePixels(64), DevicePixels(64));
+        let medium = size(DevicePixels(500), DevicePixels(500));
 
         let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), small);
         let key_a = make_image_key(2, 0);
@@ -811,7 +784,7 @@ mod tests {
         assert_ne!(tile_while_in_flight.texture_id, keeper_tile.texture_id);
         atlas.remove(&key_in_flight);
 
-        frame_guard.complete();
+        drop(frame_guard);
 
         let tile_after_complete = insert_tile(&atlas, make_image_key(5, 0), medium);
         assert_eq!(tile_after_complete.texture_id, keeper_tile.texture_id);
@@ -823,14 +796,8 @@ mod tests {
             return;
         };
 
-        let small = Size {
-            width: DevicePixels(64),
-            height: DevicePixels(64),
-        };
-        let medium = Size {
-            width: DevicePixels(500),
-            height: DevicePixels(500),
-        };
+        let small = size(DevicePixels(64), DevicePixels(64));
+        let medium = size(DevicePixels(500), DevicePixels(500));
 
         let keeper_tile = insert_tile(&atlas, make_image_key(1, 0), small);
         let key_a = make_image_key(2, 0);
@@ -849,7 +816,7 @@ mod tests {
         assert_ne!(tile_while_active.texture_id, keeper_tile.texture_id);
         atlas.remove(&key_while_frame_one_active);
 
-        frame_one.complete();
+        drop(frame_one);
 
         let tile_after_frame_one = insert_tile(&atlas, make_image_key(5, 0), medium);
         assert_eq!(tile_after_frame_one.texture_id, keeper_tile.texture_id);
@@ -862,10 +829,7 @@ mod tests {
         };
 
         let total = 65_535usize;
-        let tiny = Size {
-            width: DevicePixels(1),
-            height: DevicePixels(1),
-        };
+        let tiny = size(DevicePixels(1), DevicePixels(1));
         let mut tiles = Vec::with_capacity(total);
         for index in 0..total {
             tiles.push(insert_tile(&atlas, make_image_key(index + 1, 0), tiny));
@@ -881,10 +845,7 @@ mod tests {
             assert_ne!(replacement.bounds.origin, keeper_tile.bounds.origin);
         }
 
-        let mono_size = Size {
-            width: DevicePixels(1),
-            height: DevicePixels(8),
-        };
+        let mono_size = size(DevicePixels(1), DevicePixels(8));
         let mono_bytes = [255u8; 8];
         let mut mono_tiles = Vec::with_capacity(total);
         for index in 0..total {
@@ -931,14 +892,8 @@ mod tests {
         };
 
         for (base_id, transient_side) in [(0usize, 1000i32), (100usize, 500i32)] {
-            let transient_size = Size {
-                width: DevicePixels(transient_side),
-                height: DevicePixels(transient_side),
-            };
-            let keeper_size = Size {
-                width: DevicePixels(8),
-                height: DevicePixels(8),
-            };
+            let transient_size = size(DevicePixels(transient_side), DevicePixels(transient_side));
+            let keeper_size = size(DevicePixels(8), DevicePixels(8));
             for step in 0..17 {
                 let transient_key = make_image_key(base_id + step * 2, 0);
                 let keeper_key = make_image_key(base_id + step * 2 + 1, 0);

@@ -544,7 +544,7 @@ impl MetalRenderer {
                 if let Some((instance_buffer, _surface_textures, atlas_frame)) =
                     frame_resources.take()
                 {
-                    atlas_frame.complete();
+                    drop(atlas_frame);
                     instance_buffer_pool.lock().release(instance_buffer);
                 }
             },

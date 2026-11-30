@@ -113,17 +113,6 @@ struct DisplayedImage {
     render_image: Arc<RenderImage>,
 }
 
-impl DisplayedImage {
-    fn drop_atlas_entry(&self, window: &mut Window) {
-        window.drop_image(self.render_image.clone()).log_err();
-    }
-
-    fn release(self, window: &mut Window, cx: &mut App) {
-        self.drop_atlas_entry(window);
-        ImageViewerAssetClaims::release(self.source_image, cx);
-    }
-}
-
 impl ImageView {
     fn is_dragging(&self) -> bool {
         self.last_mouse_position.is_some()
@@ -172,12 +161,8 @@ impl ImageView {
         }
 
         if let Some(previous) = self.displayed_image.take() {
-            if previous.source_image.id() == image.id() {
-                previous.drop_atlas_entry(window);
-                ImageViewerAssetClaims::release(previous.source_image, cx);
-            } else {
-                previous.release(window, cx);
-            }
+            window.drop_image(previous.render_image).log_err();
+            ImageViewerAssetClaims::release(previous.source_image, cx);
         }
 
         self.displayed_image = Some(DisplayedImage {
@@ -1365,9 +1350,7 @@ mod tests {
 
         let current_image = test_image(1);
         replace_image(&image_item, current_image, cx);
-        cx.draw(point(px(0.), px(0.)), size(px(1.), px(1.)), |_, _| {
-            image_view.clone().into_any_element()
-        });
+        draw_image_view(&image_view, cx);
         cx.run_until_parked();
 
         assert!(
@@ -1427,9 +1410,7 @@ mod tests {
             "releasing one image view removed an atlas entry still used by its split"
         );
 
-        cx.draw(point(px(0.), px(0.)), size(px(1.), px(1.)), |_, _| {
-            split_image_view.clone().into_any_element()
-        });
+        draw_image_view(&split_image_view, cx);
         assert!(
             cx.update(|window, _| window.has_image_atlas_entry(&split_render_image)),
             "the surviving split should keep using its atlas entry without re-decoding"
@@ -1499,15 +1480,9 @@ mod tests {
             cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
         });
 
-        let draw_view = |cx: &mut VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1.), px(1.)), |_, _| {
-                image_view.clone().into_any_element()
-            });
-        };
-
-        draw_view(cx);
+        draw_image_view(&image_view, cx);
         cx.run_until_parked();
-        draw_view(cx);
+        draw_image_view(&image_view, cx);
         assert_eq!(
             displayed_source_id(&image_view, cx),
             Some(original_image.id())
@@ -1515,7 +1490,7 @@ mod tests {
 
         let pending_image = test_image(1);
         replace_image(&image_item, pending_image.clone(), cx);
-        draw_view(cx);
+        draw_image_view(&image_view, cx);
         assert!(image_is_cached(&original_image, cx));
         assert!(image_is_cached(&pending_image, cx));
 
@@ -1572,15 +1547,9 @@ mod tests {
             cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
         });
 
-        let draw_view = |cx: &mut VisualTestContext| {
-            cx.draw(point(px(0.), px(0.)), size(px(1.), px(1.)), |_, _| {
-                image_view.clone().into_any_element()
-            });
-        };
-
-        draw_view(cx);
+        draw_image_view(&image_view, cx);
         cx.run_until_parked();
-        draw_view(cx);
+        draw_image_view(&image_view, cx);
 
         let render_image =
             displayed_render_image(&image_view, cx).expect("image view should finish decoding");
@@ -1656,9 +1625,7 @@ mod tests {
             );
 
             window_cx.run_until_parked();
-            window_cx.draw(point(px(0.), px(0.)), size(px(1.), px(1.)), |_, _| {
-                survivor.clone().into_any_element()
-            });
+            draw_image_view(&survivor, window_cx);
             assert_eq!(
                 displayed_source_id(&survivor, window_cx),
                 Some(reloaded_image.id()),
@@ -1671,6 +1638,12 @@ mod tests {
             assert!(!image_is_cached(&original_image, window_cx));
             assert!(!image_is_cached(&reloaded_image, window_cx));
         }
+    }
+
+    fn draw_image_view(image_view: &Entity<ImageView>, cx: &mut VisualTestContext) {
+        cx.draw(point(px(0.), px(0.)), size(px(1.), px(1.)), |_, _| {
+            image_view.clone().into_any_element()
+        });
     }
 }
 
