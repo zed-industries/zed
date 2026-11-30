@@ -171,6 +171,7 @@ pub(crate) struct CommitDiffObject<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CommitDiffEntry<'a> {
     pub path: &'a str,
+    pub old_path: Option<&'a str>,
     pub status: StatusCode,
     pub old_object: Option<CommitDiffObject<'a>>,
     pub new_object: Option<CommitDiffObject<'a>>,
@@ -187,15 +188,14 @@ pub(crate) fn parse_git_diff_raw(
             return None;
         }
 
-        let path = match parts.next() {
-            Some(path) => path,
-            None => return Some(Err(anyhow::anyhow!("raw diff is missing the path"))),
-        };
-        Some(parse_git_diff_raw_entry(metadata, path))
+        Some(parse_git_diff_raw_entry(metadata, &mut parts))
     })
 }
 
-fn parse_git_diff_raw_entry<'a>(metadata: &'a str, path: &'a str) -> Result<CommitDiffEntry<'a>> {
+fn parse_git_diff_raw_entry<'a>(
+    metadata: &'a str,
+    paths: &mut impl Iterator<Item = &'a str>,
+) -> Result<CommitDiffEntry<'a>> {
     let mut fields = metadata
         .strip_prefix(':')
         .context("raw diff metadata is missing its ':' prefix")?
@@ -213,12 +213,24 @@ fn parse_git_diff_raw_entry<'a>(metadata: &'a str, path: &'a str) -> Result<Comm
         Some("T") => StatusCode::TypeChanged,
         Some("A") => StatusCode::Added,
         Some("D") => StatusCode::Deleted,
+        Some(status) if status.starts_with('R') => StatusCode::Renamed,
         Some(status) => anyhow::bail!("unsupported raw diff status {status}"),
         None => anyhow::bail!("raw diff is missing the status"),
     };
+    let old_path = if status == StatusCode::Renamed {
+        Some(
+            paths
+                .next()
+                .context("raw diff is missing the rename source path")?,
+        )
+    } else {
+        None
+    };
+    let path = paths.next().context("raw diff is missing the path")?;
 
     Ok(CommitDiffEntry {
         path,
+        old_path,
         status,
         old_object: (!old_oid.bytes().all(|byte| byte == b'0')).then(|| CommitDiffObject {
             oid: old_oid,
@@ -252,13 +264,14 @@ mod tests {
             ":000000 100644 0000000000000000000000000000000000000000 5555555555555555555555555555555555555555 A\x00added.txt\x00",
             ":160000 000000 6666666666666666666666666666666666666666 0000000000000000000000000000000000000000 D\x00deleted-module\x00",
             ":100644 160000 7777777777777777777777777777777777777777 8888888888888888888888888888888888888888 T\x00type-change\x00",
+            ":100644 100644 9999999999999999999999999999999999999999 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa R097\x00old.txt\x00new.txt\x00",
         );
 
         let entries = parse_git_diff_raw(input)
             .collect::<Result<Vec<_>>>()
             .unwrap();
-        let [file, gitlink, added, deleted, type_change] = entries.as_slice() else {
-            panic!("expected five raw diff entries");
+        let [file, gitlink, added, deleted, type_change, renamed] = entries.as_slice() else {
+            panic!("expected six raw diff entries");
         };
 
         assert_eq!(file.path, "file.txt");
@@ -290,6 +303,12 @@ mod tests {
             type_change.new_object.map(|object| object.kind),
             Some(CommitDiffObjectKind::Gitlink)
         );
+        assert_eq!(file.old_path, None);
+        assert_eq!(renamed.status, StatusCode::Renamed);
+        assert_eq!(renamed.old_path, Some("old.txt"));
+        assert_eq!(renamed.path, "new.txt");
+        assert!(renamed.old_object.is_some());
+        assert!(renamed.new_object.is_some());
     }
 
     #[test]
