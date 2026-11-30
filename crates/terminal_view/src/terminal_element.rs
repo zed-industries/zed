@@ -1833,11 +1833,8 @@ impl InputHandler for TerminalInputHandler {
         });
 
         self.workspace
-            .update(cx, |this, cx| {
+            .update(cx, |_this, _cx| {
                 window.invalidate_character_coordinates();
-                let project = this.project().read(cx);
-                let telemetry = project.client().telemetry().clone();
-                telemetry.log_edit_event("terminal", project.is_via_remote_server());
             })
             .ok();
     }

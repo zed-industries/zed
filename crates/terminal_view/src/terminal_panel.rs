@@ -660,19 +660,8 @@ impl TerminalPanel {
             return Task::ready(Err(anyhow!("cannot spawn tasks as a guest")));
         }
 
-        let remote_client = project.remote_client();
         let is_windows = project.path_style(cx).is_windows();
-        let remote_shell = remote_client
-            .as_ref()
-            .and_then(|remote_client| remote_client.read(cx).shell());
-
-        let shell = if let Some(remote_shell) = remote_shell
-            && task.shell == Shell::System
-        {
-            Shell::Program(remote_shell)
-        } else {
-            task.shell.clone()
-        };
+        let shell = task.shell.clone();
 
         let task = prepare_task_for_spawn(task, &shell, is_windows);
 
@@ -1527,8 +1516,6 @@ impl Render for TerminalPanel {
                         workspace.zoomed_item(),
                         None,
                         &workspace::PaneRenderContext {
-                            follower_states: &HashMap::default(),
-                            active_call: workspace.active_call(),
                             active_pane: &self.active_pane,
                             app_state: workspace.app_state(),
                             project: workspace.project(),

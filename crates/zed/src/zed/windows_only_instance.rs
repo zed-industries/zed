@@ -159,11 +159,11 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
             diff_paths,
             diff_all: false,
             wait: false,
-            wsl: args.wsl.clone(),
+            wsl: None,
             open_behavior: Default::default(),
             env: None,
             user_data_dir: args.user_data_dir.clone(),
-            dev_container: args.dev_container,
+            dev_container: false,
             cwd: std::env::current_dir().ok(),
         }
     };

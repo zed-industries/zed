@@ -15,7 +15,6 @@ doctest = false
 
 [dependencies]
 anyhow.workspace = true
-client.workspace = true
 gpui.workspace = true
 log.workspace = true
 release_channel.workspace = true

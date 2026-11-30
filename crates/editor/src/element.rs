@@ -10,7 +10,7 @@ use crate::{
     BUFFER_HEADER_PADDING, BlockId, ChunkRendererContext, ChunkReplacement, CodeActionSource,
     ConflictsOurs, ConflictsOursMarker, ConflictsOuter, ConflictsTheirs, ConflictsTheirsMarker,
     ContextMenuPlacement, CursorShape, CustomBlockId, DisplayDiffHunk, DisplayPoint, DisplayRow,
-    EditDisplayMode, EditPrediction, Editor, EditorMode, EditorSettings, EditorSnapshot,
+    Editor, EditorMode, EditorSettings, EditorSnapshot,
     EditorStyle, FILE_HEADER_HEIGHT, FocusedBlock, GutterDimensions, HalfPageDown, HalfPageUp,
     HandleInput, HoveredCursor, InlayHintRefreshReason, LineDown, LineHighlight, LineUp,
     MAX_LINE_LEN, MINIMAP_FONT_SIZE, PageDown, PageUp, Point, RowExt, RowRangeExt, Selection,
@@ -63,10 +63,7 @@ use multi_buffer::{
     MultiBufferRow, MultiBufferSnapshot, RowInfo, ToOffset,
 };
 
-use project::{
-    debugger::breakpoint_store::{Breakpoint, BreakpointSessionState},
-    project_settings::{InlineBlameLocation, ProjectSettings},
-};
+use project::project_settings::{InlineBlameLocation, ProjectSettings};
 use settings::{
     GitGutterSetting, GitHunkStyleSetting, IndentGuideBackgroundColoring, IndentGuideColoring,
     Settings,
@@ -101,12 +98,9 @@ use workspace::{
 #[derive(Clone, Copy, Default)]
 struct LineHighlightSpec {
     selection: bool,
-    breakpoint: bool,
-    _active_stack_frame: bool,
 }
 
 enum LineNumberStyle {
-    Breakpoint,
     DiffAdded,
     DiffDeleted,
     Active,
@@ -114,23 +108,17 @@ enum LineNumberStyle {
 }
 
 impl LineNumberStyle {
-    fn new(is_active: bool, is_breakpoint: bool, diff_status: Option<DiffHunkStatus>) -> Self {
-        match (
-            is_active,
-            is_breakpoint,
-            diff_status.map(|status| status.kind),
-        ) {
-            (_, true, _) => Self::Breakpoint,
-            (true, _, _) => Self::Active,
-            (_, _, Some(DiffHunkStatusKind::Added)) => Self::DiffAdded,
-            (_, _, Some(DiffHunkStatusKind::Deleted)) => Self::DiffDeleted,
-            (_, _, _) => Self::Inactive,
+    fn new(is_active: bool, diff_status: Option<DiffHunkStatus>) -> Self {
+        match (is_active, diff_status.map(|status| status.kind)) {
+            (true, _) => Self::Active,
+            (_, Some(DiffHunkStatusKind::Added)) => Self::DiffAdded,
+            (_, Some(DiffHunkStatusKind::Deleted)) => Self::DiffDeleted,
+            (_, _) => Self::Inactive,
         }
     }
 
     fn color(self, colors: &theme::ThemeColors) -> Hsla {
         match self {
-            Self::Breakpoint => colors.debugger_accent,
             Self::DiffAdded => colors.version_control_added,
             Self::DiffDeleted => colors.version_control_deleted,
             Self::Active => colors.editor_active_line_number,
@@ -409,10 +397,6 @@ impl EditorElement {
         register_action(editor, window, Editor::select_page_up);
         register_action(editor, window, Editor::cancel);
         register_action(editor, window, Editor::blame_hover);
-        register_action(editor, window, Editor::debugger_hover_expand_selected);
-        register_action(editor, window, Editor::debugger_hover_collapse_selected);
-        register_action(editor, window, Editor::debugger_hover_select_next);
-        register_action(editor, window, Editor::debugger_hover_select_previous);
         register_action(editor, window, Editor::next_snippet_tabstop);
         register_action(editor, window, Editor::previous_snippet_tabstop);
         register_action(editor, window, Editor::copy);
@@ -608,8 +592,6 @@ impl EditorElement {
         register_action(editor, window, Editor::toggle_line_numbers);
         register_action(editor, window, Editor::toggle_relative_line_numbers);
         register_action(editor, window, Editor::toggle_indent_guides);
-        register_action(editor, window, Editor::toggle_inline_values);
-        register_action(editor, window, Editor::toggle_edit_predictions);
         if editor.read(cx).lsp_data_enabled() {
             register_action(editor, window, Editor::toggle_inlay_hints);
             if editor.read(cx).can_accept_inlay_hint(cx) {
@@ -689,7 +671,6 @@ impl EditorElement {
         register_action(editor, window, Editor::show_signature_help);
         register_action(editor, window, Editor::signature_help_prev);
         register_action(editor, window, Editor::signature_help_next);
-        register_action(editor, window, Editor::show_edit_prediction);
         register_action(editor, window, Editor::context_menu_first);
         register_action(editor, window, Editor::context_menu_prev);
         register_action(editor, window, Editor::context_menu_next);
@@ -703,10 +684,6 @@ impl EditorElement {
         register_action(editor, window, Editor::edit_bookmark);
         register_action(editor, window, Editor::go_to_next_bookmark);
         register_action(editor, window, Editor::go_to_previous_bookmark);
-        register_action(editor, window, Editor::toggle_breakpoint);
-        register_action(editor, window, Editor::edit_log_breakpoint);
-        register_action(editor, window, Editor::enable_breakpoint);
-        register_action(editor, window, Editor::disable_breakpoint);
         register_action(editor, window, Editor::toggle_read_only);
         register_action(editor, window, Editor::reload_file);
 
@@ -774,9 +751,6 @@ impl EditorElement {
             register_action(editor, window, Editor::toggle_block_comments);
             register_action(editor, window, Editor::toggle_markdown_block_quote);
             register_action(editor, window, Editor::unwrap_syntax_node);
-            register_action(editor, window, Editor::accept_next_word_edit_prediction);
-            register_action(editor, window, Editor::accept_next_line_edit_prediction);
-            register_action(editor, window, Editor::accept_edit_prediction);
             register_action(editor, window, Editor::restore_file);
             register_action(editor, window, Editor::git_restore);
             register_action(editor, window, Editor::restore_and_next);
@@ -1001,20 +975,6 @@ impl EditorElement {
                 // When following someone, render the local selections in their color.
                 if let Some(leader_id) = editor.leader_id {
                     match leader_id {
-                        CollaboratorId::PeerId(peer_id) => {
-                            if let Some(collaborator) =
-                                collaboration_hub.collaborators(cx).get(&peer_id)
-                                && let Some(participant_index) = collaboration_hub
-                                    .user_participant_indices(cx)
-                                    .get(&collaborator.user_id)
-                                && let Some((local_selection_style, _)) = selections.first_mut()
-                            {
-                                *local_selection_style = cx
-                                    .theme()
-                                    .players()
-                                    .color_for_participant(participant_index.0);
-                            }
-                        }
                         CollaboratorId::Agent => {
                             if let Some((local_selection_style, _)) = selections.first_mut() {
                                 *local_selection_style = cx.theme().players().agent();
@@ -1938,7 +1898,6 @@ impl EditorElement {
         content_origin: gpui::Point<Pixels>,
         scroll_position: gpui::Point<ScrollOffset>,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
-        edit_prediction_popover_origin: Option<gpui::Point<Pixels>>,
         start_row: DisplayRow,
         end_row: DisplayRow,
         line_height: Pixels,
@@ -2057,24 +2016,12 @@ impl EditorElement {
                 cmp::max(padded_line, min_start)
             };
 
-            let behind_edit_prediction_popover = edit_prediction_popover_origin
-                .as_ref()
-                .is_some_and(|edit_prediction_popover_origin| {
-                    (pos_y..pos_y + line_height).contains(&edit_prediction_popover_origin.y)
-                });
-            let opacity = if behind_edit_prediction_popover {
-                0.5
-            } else {
-                1.0
-            };
-
             let mut element = h_flex()
                 .id(("diagnostic", row.0))
                 .h(line_height)
                 .w_full()
                 .px_1()
                 .rounded_xs()
-                .opacity(opacity)
                 .bg(severity_to_color(&diagnostic_to_render.severity)
                     .color(cx)
                     .opacity(0.05))
@@ -2184,22 +2131,7 @@ impl EditorElement {
 
         let editor = self.editor.read(cx);
         let blame = editor.blame.clone()?;
-        let padding = {
-            const INLINE_ACCEPT_SUGGESTION_EM_WIDTHS: f32 = 14.;
-
-            let mut padding = ProjectSettings::get_global(cx).git.inline_blame.padding as f32;
-
-            if let Some(edit_prediction) = editor.active_edit_prediction.as_ref()
-                && let EditPrediction::Edit {
-                    display_mode: EditDisplayMode::TabAccept,
-                    ..
-                } = &edit_prediction.completion
-            {
-                padding += INLINE_ACCEPT_SUGGESTION_EM_WIDTHS
-            }
-
-            padding * em_width
-        };
+        let padding = ProjectSettings::get_global(cx).git.inline_blame.padding as f32 * em_width;
 
         let (buffer_id, entry) = blame
             .update(cx, |blame, cx| {
@@ -2657,36 +2589,6 @@ impl EditorElement {
         })
     }
 
-    fn layout_breakpoints(
-        &self,
-        gutter: &Gutter,
-        breakpoints: &HashMap<DisplayRow, (Anchor, Breakpoint, Option<BreakpointSessionState>)>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Vec<AnyElement> {
-        if self.split_side == Some(SplitSide::Left) {
-            return Vec::new();
-        }
-
-        self.editor.update(cx, |editor, cx| {
-            breakpoints
-                .iter()
-                .filter_map(|(row, (text_anchor, bp, state))| {
-                    gutter.layout_item_skipping_folds(
-                        *row,
-                        |cx, _| {
-                            editor
-                                .render_breakpoint(*text_anchor, *row, &bp, *state, cx)
-                                .into_any_element()
-                        },
-                        window,
-                        cx,
-                    )
-                })
-                .collect_vec()
-        })
-    }
-
     fn should_render_diff_review_button(
         &self,
         range: Range<DisplayRow>,
@@ -2734,7 +2636,6 @@ impl EditorElement {
         &self,
         gutter: &Gutter,
         run_indicators: &HashSet<DisplayRow>,
-        breakpoints: &HashMap<DisplayRow, (Anchor, Breakpoint, Option<BreakpointSessionState>)>,
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<AnyElement> {
@@ -2780,7 +2681,6 @@ impl EditorElement {
                                 .render_run_indicator(
                                     &self.style,
                                     Some(*display_row) == active_task_indicator_row,
-                                    breakpoints.get(&display_row).map(|(anchor, _, _)| *anchor),
                                     task_status,
                                     *display_row,
                                     cx,
@@ -2944,12 +2844,8 @@ impl EditorElement {
                 write!(&mut line_number, "{number}").unwrap();
 
                 let spec = active_rows.get(&display_row);
-                let color = LineNumberStyle::new(
-                    spec.is_some(),
-                    spec.is_some_and(|spec| spec.breakpoint),
-                    row_info.diff_status,
-                )
-                .color(cx.theme().colors());
+                let color = LineNumberStyle::new(spec.is_some(), row_info.diff_status)
+                    .color(cx.theme().colors());
 
                 let shaped_line =
                     self.shape_line_number(SharedString::from(&line_number), color, window);
@@ -3957,20 +3853,13 @@ impl EditorElement {
     ) -> Option<ContextMenuLayout> {
         let mut min_menu_height = Pixels::ZERO;
         let mut max_menu_height = Pixels::ZERO;
-        let mut height_above_menu = Pixels::ZERO;
+        let height_above_menu = Pixels::ZERO;
         let height_below_menu = Pixels::ZERO;
-        let mut edit_prediction_popover_visible = false;
         let mut context_menu_visible = false;
         let context_menu_placement;
 
         {
             let editor = self.editor.read(cx);
-            if editor.edit_prediction_visible_in_cursor_popover(editor.has_active_edit_prediction())
-            {
-                height_above_menu +=
-                    editor.edit_prediction_cursor_popover_height() + POPOVER_Y_PADDING;
-                edit_prediction_popover_visible = true;
-            }
 
             if editor.context_menu_visible()
                 && let Some(crate::ContextMenuOrigin::Cursor) = editor.context_menu_origin()
@@ -3992,8 +3881,7 @@ impl EditorElement {
                 .and_then(|options| options.placement.clone());
         }
 
-        let visible = edit_prediction_popover_visible || context_menu_visible;
-        if !visible {
+        if !context_menu_visible {
             return None;
         }
 
@@ -4051,35 +3939,8 @@ impl EditorElement {
                 } else {
                     None
                 };
-                let min_width = context_menu
-                    .as_ref()
-                    .map_or(px(0.), |(_, _, size)| size.width);
-                let max_width = max_width_for_stable_x.max(
-                    context_menu
-                        .as_ref()
-                        .map_or(px(0.), |(_, _, size)| size.width),
-                );
-
-                let edit_prediction = if edit_prediction_popover_visible {
-                    self.editor.update(cx, move |editor, cx| {
-                        let mut element = editor.render_edit_prediction_cursor_popover(
-                            min_width,
-                            max_width,
-                            cursor_point,
-                            style,
-                            window,
-                            cx,
-                        )?;
-                        let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
-                        Some((CursorPopoverType::EditPrediction, element, size))
-                    })
-                } else {
-                    None
-                };
-                [edit_prediction, context_menu]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
+                let _ = max_width_for_stable_x;
+                context_menu.into_iter().collect::<Vec<_>>()
             },
         )?;
 
@@ -4500,31 +4361,6 @@ impl EditorElement {
                 .max(MIN_POPOVER_LINE_HEIGHT * line_height), // Apply minimum height of 4 lines
         );
 
-        let (is_single_debugger_hover, stable_debugger_hover_origin) = {
-            let editor = self.editor.read(cx);
-            (
-                editor.hover_state.is_single_debugger_hover(),
-                editor.hover_state.stable_debugger_hover_origin(),
-            )
-        };
-        if is_single_debugger_hover {
-            let available_height = stable_debugger_hover_origin
-                .map(|origin| {
-                    // Prefer scrolling below the existing origin to moving a row under the mouse.
-                    // After a resize, leave enough room for at least one row and its padding.
-                    (hitbox.bottom() - origin.y).max(line_height + px(10.))
-                })
-                .unwrap_or(hitbox.size.height)
-                .min(hitbox.size.height);
-            // The content container's limits exclude the popover's one-pixel border.
-            max_size.width = max_size
-                .width
-                .min((hitbox.size.width - px(2.)).max(Pixels::ZERO));
-            max_size.height = max_size
-                .height
-                .min((available_height - px(2.)).max(Pixels::ZERO));
-        }
-
         // Don't show hover popovers when context menu is open to avoid overlap
         let has_context_menu = self.editor.read(cx).mouse_context_menu.is_some();
         if has_context_menu {
@@ -4676,41 +4512,6 @@ impl EditorElement {
                 bounds.is_contained_within(hitbox) && !intersects_menu(bounds)
             })
         };
-
-        if is_single_debugger_hover
-            && measured_hover_popovers.len() == 1
-            && let Some(popover) = measured_hover_popovers.pop()
-        {
-            let mut popover_origin = stable_debugger_hover_origin.unwrap_or_else(|| {
-                if can_place_below(std::slice::from_ref(&popover)) {
-                    point(
-                        hovered_point.x + popover.horizontal_offset,
-                        hovered_point.y + line_height,
-                    )
-                } else {
-                    point(
-                        hovered_point.x + popover.horizontal_offset,
-                        hovered_point.y - popover.size.height,
-                    )
-                }
-            });
-
-            // Preserve the origin while it fits, but keep expanded or resized hovers reachable.
-            popover_origin.x = popover_origin.x.clamp(
-                hitbox.left(),
-                (hitbox.right() - popover.size.width).max(hitbox.left()),
-            );
-            popover_origin.y = popover_origin.y.clamp(
-                hitbox.top(),
-                (hitbox.bottom() - popover.size.height).max(hitbox.top()),
-            );
-
-            window.defer_draw(popover.element, popover_origin, 2, None);
-            self.editor.update(cx, |editor, _| {
-                editor.hover_state.stable_debugger_hover_origin = Some(popover_origin);
-            });
-            return;
-        }
 
         if can_place_above {
             // try placing above hovered point
@@ -5667,9 +5468,6 @@ impl EditorElement {
             bookmark.paint(window, cx);
         }
 
-        for breakpoint in layout.breakpoints.iter_mut() {
-            breakpoint.paint(window, cx);
-        }
 
         for test_indicator in layout.test_indicators.iter_mut() {
             test_indicator.paint(window, cx);
@@ -6940,17 +6738,6 @@ impl EditorElement {
                     block.element.paint(window, cx);
                 })
             }
-        }
-    }
-
-    fn paint_edit_prediction_popover(
-        &mut self,
-        layout: &mut EditorLayout,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(edit_prediction_popover) = layout.edit_prediction_popover.as_mut() {
-            edit_prediction_popover.paint(window, cx);
         }
     }
 
@@ -9076,16 +8863,6 @@ impl Element for EditorElement {
                         editor.active_run_indicators(start_row..end_row, &snapshot, cx)
                     });
 
-                    let mut breakpoint_rows = self.editor.read_with(cx, |editor, cx| {
-                        editor.active_breakpoints(start_row..end_row, &snapshot, cx)
-                    });
-
-                    for (display_row, (_, bp, state)) in &breakpoint_rows {
-                        if bp.is_enabled() && state.is_none_or(|s| s.verified) {
-                            active_rows.entry(*display_row).or_default().breakpoint = true;
-                        }
-                    }
-
                     let gutter = Gutter {
                         line_height,
                         range: start_row..end_row,
@@ -9471,30 +9248,6 @@ impl Element for EditorElement {
                             )
                         });
 
-                    let (edit_prediction_popover, edit_prediction_popover_origin) = self
-                        .editor
-                        .update(cx, |editor, cx| {
-                            editor.render_edit_prediction_popover(
-                                &text_hitbox.bounds,
-                                content_origin,
-                                right_margin,
-                                &snapshot,
-                                start_row..end_row,
-                                scroll_position.y,
-                                scroll_position.y + height_in_lines,
-                                &line_layouts,
-                                line_height,
-                                scroll_position,
-                                scroll_pixel_position,
-                                newest_selection_head,
-                                editor_width,
-                                style,
-                                window,
-                                cx,
-                            )
-                        })
-                        .unzip();
-
                     let mut inline_diagnostics = self.layout_inline_diagnostics(
                         &line_layouts,
                         &crease_trailers,
@@ -9502,7 +9255,6 @@ impl Element for EditorElement {
                         content_origin,
                         scroll_position,
                         scroll_pixel_position,
-                        edit_prediction_popover_origin,
                         start_row,
                         end_row,
                         line_height,
@@ -9729,7 +9481,6 @@ impl Element for EditorElement {
                         self.layout_run_indicators(
                             &gutter,
                             &run_indicator_rows,
-                            &breakpoint_rows,
                             window,
                             cx,
                         )
@@ -9743,23 +9494,11 @@ impl Element for EditorElement {
                     let bookmark_rows = self.editor.update(cx, |editor, cx| {
                         let mut rows = editor.active_bookmarks(start_row..end_row, window, cx);
                         rows.retain(|k| !run_indicator_rows.contains(k));
-                        rows.retain(|k| !breakpoint_rows.contains_key(k));
                         rows
                     });
 
-                    let bookmarks = if show_bookmarks {
+                    let mut bookmarks = if show_bookmarks {
                         self.layout_bookmarks(&gutter, &bookmark_rows, window, cx)
-                    } else {
-                        Vec::new()
-                    };
-
-                    let show_breakpoints = snapshot
-                        .show_breakpoints
-                        .unwrap_or(gutter_settings.breakpoints);
-
-                    breakpoint_rows.retain(|k, _| !run_indicator_rows.contains(k));
-                    let mut breakpoints = if show_breakpoints {
-                        self.layout_breakpoints(&gutter, &breakpoint_rows, window, cx)
                     } else {
                         Vec::new()
                     };
@@ -9773,14 +9512,13 @@ impl Element for EditorElement {
                         .map(|phantom| phantom.display_row);
 
                     if let Some(row) = gutter_hover_button
-                        && !breakpoint_rows.contains_key(&row)
                         && !run_indicator_rows.contains(&row)
                         && !bookmark_rows.contains(&row)
-                        && (show_bookmarks || show_breakpoints)
+                        && show_bookmarks
                     {
                         let position = snapshot
                             .display_point_to_anchor(DisplayPoint::new(row, 0), Bias::Right);
-                        breakpoints.extend(
+                        bookmarks.extend(
                             self.layout_gutter_hover_button(&gutter, position, row, window, cx),
                         );
                     }
@@ -10075,12 +9813,10 @@ impl Element for EditorElement {
                         visible_cursors,
                         navigation_overlay_paint_commands,
                         selections,
-                        edit_prediction_popover,
                         diff_hunk_controls,
                         mouse_context_menu,
                         test_indicators,
                         bookmarks,
-                        breakpoints,
                         diff_review_button,
                         crease_toggles,
                         crease_trailers,
@@ -10195,7 +9931,6 @@ impl Element for EditorElement {
                     self.paint_sticky_headers(layout, window, cx);
                     self.paint_minimap(layout, window, cx);
                     self.paint_scrollbars(layout, window, cx);
-                    self.paint_edit_prediction_popover(layout, window, cx);
                     self.paint_mouse_context_menu(layout, window, cx);
                 });
             })
@@ -10288,13 +10023,11 @@ pub struct EditorLayout {
     selections: Vec<(PlayerColor, Vec<SelectionLayout>)>,
     test_indicators: Vec<AnyElement>,
     bookmarks: Vec<AnyElement>,
-    breakpoints: Vec<AnyElement>,
     diff_review_button: Option<AnyElement>,
     crease_toggles: Vec<Option<AnyElement>>,
     expand_toggles: Vec<Option<(AnyElement, gpui::Point<Pixels>)>>,
     diff_hunk_controls: Vec<AnyElement>,
     crease_trailers: Vec<Option<CreaseTrailerLayout>>,
-    edit_prediction_popover: Option<AnyElement>,
     mouse_context_menu: Option<AnyElement>,
     tab_invisible: ShapedLine,
     space_invisible: ShapedLine,
@@ -11331,7 +11064,6 @@ impl HighlightedRange {
 
 enum CursorPopoverType {
     CodeContextMenu,
-    EditPrediction,
 }
 
 pub fn register_action<T: Action>(

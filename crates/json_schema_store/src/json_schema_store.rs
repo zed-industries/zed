@@ -79,13 +79,6 @@ pub fn init(cx: &mut App) {
         })
         .detach();
     }
-
-    cx.observe_global::<dap::DapRegistry>(move |cx| {
-        cx.update_global::<SchemaStore, _>(|schema_store, cx| {
-            schema_store.notify_schema_changed(ChangedSchemas::DebugTasks, cx);
-        });
-    })
-    .detach();
 }
 
 #[derive(Default)]
@@ -380,12 +373,6 @@ async fn resolve_dynamic_schema(
                 });
             inject_feature_flags_schema(&mut schema);
             schema
-        }
-        "debug_tasks" => {
-            let adapter_schemas = cx.read_global::<dap::DapRegistry, _>(|dap_registry, _| {
-                dap_registry.adapters_schema()
-            });
-            task::DebugTaskFile::generate_json_schema(&adapter_schemas)
         }
         "keymap" => cx.update(settings::KeymapFile::generate_json_schema_for_registered_actions),
         "action" => {

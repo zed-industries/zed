@@ -1,8 +1,7 @@
 use editor::Editor;
 use gpui::{App, Context, Entity, SharedString};
 use language::Buffer;
-use notifications::status_toast::StatusToast;
-use proto::RpcError;
+use workspace::notifications::status_toast::StatusToast;
 use ui::prelude::*;
 use workspace::Workspace;
 
@@ -89,18 +88,8 @@ pub fn show_error_toast(
     }
 }
 
-fn rpc_error_raw_message_from_chain(error: &anyhow::Error) -> Option<&str> {
-    error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<RpcError>().map(RpcError::raw_message))
-}
-
 fn format_git_error_toast_message(error: &anyhow::Error) -> String {
-    if let Some(message) = rpc_error_raw_message_from_chain(error) {
-        message.trim().to_string()
-    } else {
-        error.to_string().trim().to_string()
-    }
+    error.to_string().trim().to_string()
 }
 
 #[cfg(test)]

@@ -353,7 +353,6 @@ impl CommitModal {
             tooltip,
             commit_label,
             co_authors,
-            generate_commit_message,
             active_repo,
             commit_options,
             workspace,
@@ -362,8 +361,6 @@ impl CommitModal {
             let (can_commit, tooltip) = git_panel.configure_commit_button(cx);
             let title = git_panel.commit_button_title();
             let co_authors = git_panel.render_co_authors(cx);
-            let generate_commit_message =
-                git_panel.render_generate_commit_message_button(false, cx);
             let active_repo = git_panel.active_repository.clone();
             let commit_options = git_panel.commit_options();
             let is_generating = git_panel.is_generating_commit_message();
@@ -372,7 +369,6 @@ impl CommitModal {
                 tooltip,
                 title,
                 co_authors,
-                generate_commit_message,
                 active_repo,
                 commit_options,
                 git_panel.workspace.clone(),
@@ -443,7 +439,6 @@ impl CommitModal {
                             .overflow_x_hidden()
                             .child(branch_picker),
                     )
-                    .children(generate_commit_message)
                     .children(co_authors),
             )
             .child(
@@ -457,7 +452,7 @@ impl CommitModal {
                             .disabled(!can_commit)
                             .child(Label::new(commit_label).size(LabelSize::Small).mr_0p5())
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                telemetry::event!("Git Committed", source = "Git Modal");
+                                
                                 this.git_panel.update(cx, |git_panel, cx| {
                                     let options = git_panel.commit_options();
                                     git_panel.commit_changes(options, window, cx)
@@ -519,9 +514,9 @@ impl CommitModal {
         });
         if did_execute {
             if is_amend {
-                telemetry::event!("Git Amended", source = "Git Modal");
+                
             } else {
-                telemetry::event!("Git Committed", source = "Git Modal");
+                
             }
             cx.emit(DismissEvent);
         }
@@ -542,7 +537,7 @@ impl CommitModal {
         if self.git_panel.update(cx, |git_panel, cx| {
             git_panel.amend(&self.commit_editor.focus_handle(cx), window, cx)
         }) {
-            telemetry::event!("Git Amended", source = "Git Modal");
+            
             cx.emit(DismissEvent);
         }
     }
@@ -619,13 +614,6 @@ impl Render for CommitModal {
             .on_action(cx.listener(Self::increase_font_size))
             .on_action(cx.listener(Self::decrease_font_size))
             .on_action(cx.listener(Self::reset_font_size))
-            .when(!DisableAiSettings::get_global(cx).disable_ai, |this| {
-                this.on_action(cx.listener(|this, _: &GenerateCommitMessage, _, cx| {
-                    this.git_panel.update(cx, |panel, cx| {
-                        panel.generate_commit_message(cx);
-                    })
-                }))
-            })
             .on_action(
                 cx.listener(|this, _: &zed_actions::git::Branch, window, cx| {
                     this.toggle_branch_selector(window, cx);

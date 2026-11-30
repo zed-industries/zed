@@ -5,7 +5,6 @@ use collections::HashSet;
 use gpui::{App, AppContext, AsyncWindowContext, Context, Entity, Task, TaskExt, WeakEntity};
 use language::Buffer;
 use project::{TaskSourceKind, WorktreeId, trusted_worktrees::TrustedWorktrees};
-use remote::ConnectionState;
 use task::{
     DebugScenario, ResolvedTask, SaveStrategy, SharedTaskContext, SpawnInTerminal, TaskContext,
     TaskHook, TaskTemplate, TaskVariables, VariableName,
@@ -26,19 +25,8 @@ pub enum ScheduledTaskResult {
 type TaskCompletionHandler = Box<dyn FnOnce(ScheduledTaskResult, &mut AsyncWindowContext)>;
 
 impl Workspace {
-    pub fn can_schedule_tasks(&self, cx: &App) -> bool {
-        match self.project.read(cx).remote_connection_state(cx) {
-            None | Some(ConnectionState::Connected) => true,
-            Some(
-                ConnectionState::Connecting
-                | ConnectionState::Disconnected
-                | ConnectionState::HeartbeatMissed
-                | ConnectionState::Reconnecting,
-            ) => {
-                log::warn!("Cannot schedule tasks when disconnected from a remote host");
-                false
-            }
-        }
+    pub fn can_schedule_tasks(&self, _cx: &App) -> bool {
+        true
     }
 
     pub fn schedule_task(
@@ -115,10 +103,7 @@ impl Workspace {
     ) {
         let spawn_in_terminal = resolved_task.resolved.clone();
         if !omit_history {
-            if let Some(debugger_provider) = self.debugger_provider.as_ref() {
-                debugger_provider.task_scheduled(cx);
-            }
-
+    
             self.project().update(cx, |project, cx| {
                 if let Some(task_inventory) =
                     project.task_store().read(cx).task_inventory().cloned()
@@ -213,16 +198,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(provider) = self.debugger_provider.as_mut() {
-            provider.start_session(
-                scenario,
-                task_context,
-                active_buffer,
-                worktree_id,
-                window,
-                cx,
-            )
-        }
     }
 
     pub fn spawn_in_terminal(

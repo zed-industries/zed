@@ -3,7 +3,6 @@ use anyhow::Context as _;
 use gpui::{App, AsyncApp, Entity, Task, WeakEntity};
 use language::{Buffer, ServerHealth};
 use lsp::{LanguageServer, LanguageServerId, LanguageServerName};
-use rpc::proto;
 
 use crate::{LspStore, LspStoreEvent, Project, ProjectPath, lsp_store};
 
@@ -39,39 +38,34 @@ pub fn register_notifications(lsp_store: WeakEntity<LspStore>, language_server: 
                 let log_message = message.as_ref().map(|message| {
                     format!("Language server {name} (id {server_id}) status update: {message}")
                 });
-                let status = match &params.health {
+                match &params.health {
                     ServerHealth::Ok => {
                         if let Some(log_message) = log_message {
                             log::info!("{log_message}");
                         }
-                        proto::ServerHealth::Ok
                     }
                     ServerHealth::Warning => {
                         if let Some(log_message) = log_message {
                             log::warn!("{log_message}");
                         }
-                        proto::ServerHealth::Warning
                     }
                     ServerHealth::Error => {
                         if let Some(log_message) = log_message {
                             log::error!("{log_message}");
                         }
-                        proto::ServerHealth::Error
                     }
-                };
+                }
 
                 lsp_store
                     .update(cx, |_, cx| {
                         cx.emit(LspStoreEvent::LanguageServerUpdate {
                             language_server_id: server_id,
                             name: Some(name.clone()),
-                            message: proto::update_language_server::Variant::StatusUpdate(
-                                proto::StatusUpdate {
-                                    message,
-                                    status: Some(proto::status_update::Status::Health(
-                                        status as i32,
-                                    )),
-                                },
+                            message: crate::LanguageServerUpdate::StatusUpdate(
+                                language::LanguageServerStatusUpdate::Health(
+                                    params.health,
+                                    message.map(Into::into),
+                                ),
                             ),
                         });
                     })
@@ -86,7 +80,6 @@ pub fn cancel_flycheck(
     buffer_path: Option<ProjectPath>,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
-    let upstream_client = project.read(cx).lsp_store().read(cx).upstream_client();
     let lsp_store = project.read(cx).lsp_store();
     let buffer = buffer_path.map(|buffer_path| {
         project.update(cx, |project, cx| {
@@ -106,16 +99,6 @@ pub fn cancel_flycheck(
             return Ok(());
         };
 
-        if let Some((client, project_id)) = upstream_client {
-            let request = proto::LspExtCancelFlycheck {
-                project_id,
-                language_server_id: rust_analyzer_server.to_proto(),
-            };
-            client
-                .request(request)
-                .await
-                .context("lsp ext cancel flycheck proto request")?;
-        } else {
             lsp_store
                 .read_with(cx, |lsp_store, _| {
                     if let Some(server) = lsp_store.language_server_for_id(rust_analyzer_server) {
@@ -125,7 +108,6 @@ pub fn cancel_flycheck(
                     }
                 })
                 .context("lsp ext cancel flycheck")?;
-        };
         anyhow::Ok(())
     })
 }
@@ -135,7 +117,6 @@ pub fn run_flycheck(
     buffer_path: Option<ProjectPath>,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
-    let upstream_client = project.read(cx).lsp_store().read(cx).upstream_client();
     let lsp_store = project.read(cx).lsp_store();
     let buffer = buffer_path.map(|buffer_path| {
         project.update(cx, |project, cx| {
@@ -155,20 +136,6 @@ pub fn run_flycheck(
             return Ok(());
         };
 
-        if let Some((client, project_id)) = upstream_client {
-            let buffer_id = buffer
-                .map(|buffer| buffer.read_with(cx, |buffer, _| buffer.remote_id().to_proto()));
-            let request = proto::LspExtRunFlycheck {
-                project_id,
-                buffer_id,
-                language_server_id: rust_analyzer_server.to_proto(),
-                current_file_only: false,
-            };
-            client
-                .request(request)
-                .await
-                .context("lsp ext run flycheck proto request")?;
-        } else {
             lsp_store
                 .read_with(cx, |lsp_store, _| {
                     if let Some(server) = lsp_store.language_server_for_id(rust_analyzer_server) {
@@ -182,7 +149,6 @@ pub fn run_flycheck(
                     }
                 })
                 .context("lsp ext run flycheck")?;
-        };
         anyhow::Ok(())
     })
 }
@@ -192,7 +158,6 @@ pub fn clear_flycheck(
     buffer_path: Option<ProjectPath>,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
-    let upstream_client = project.read(cx).lsp_store().read(cx).upstream_client();
     let lsp_store = project.read(cx).lsp_store();
     let buffer = buffer_path.map(|buffer_path| {
         project.update(cx, |project, cx| {
@@ -212,16 +177,6 @@ pub fn clear_flycheck(
             return Ok(());
         };
 
-        if let Some((client, project_id)) = upstream_client {
-            let request = proto::LspExtClearFlycheck {
-                project_id,
-                language_server_id: rust_analyzer_server.to_proto(),
-            };
-            client
-                .request(request)
-                .await
-                .context("lsp ext clear flycheck proto request")?;
-        } else {
             lsp_store
                 .read_with(cx, |lsp_store, _| {
                     if let Some(server) = lsp_store.language_server_for_id(rust_analyzer_server) {
@@ -231,7 +186,6 @@ pub fn clear_flycheck(
                     }
                 })
                 .context("lsp ext clear flycheck")?;
-        };
         anyhow::Ok(())
     })
 }

@@ -27,7 +27,6 @@ use anyhow::{Context as _, Result};
 use db::kvp::KeyValueStore;
 use gpui::{App, AsyncApp, Entity};
 use project::git_store::Repository;
-use remote::RemoteConnectionOptions;
 use serde::{Deserialize, Serialize};
 use util::ResultExt as _;
 
@@ -39,26 +38,19 @@ struct CreatedWorktreeRecord {
     created_at_subsec_nanos: u32,
 }
 
-fn record_key(worktree_path: &Path, remote: Option<&RemoteConnectionOptions>) -> String {
-    let host = match remote {
-        None => "local".to_string(),
-        Some(options) => options.host_key(),
-    };
-    // Paths cannot contain newlines in practice, so this separator is
-    // unambiguous.
-    format!("{host}\n{}", worktree_path.display())
+fn record_key(worktree_path: &Path) -> String {
+    format!("local\n{}", worktree_path.display())
 }
 
-/// Records that Zed created the worktree at `worktree_path`, along with the
+/// Records that Zed Lite created the worktree at `worktree_path`, along with the
 /// creation time of its git metadata directory.
 pub fn record_created_worktree(
     worktree_path: &Path,
-    remote: Option<&RemoteConnectionOptions>,
     created_at: SystemTime,
     cx: &App,
 ) -> impl Future<Output = Result<()>> + use<> {
     let store = KeyValueStore::global(cx);
-    let key = record_key(worktree_path, remote);
+    let key = record_key(worktree_path);
     let value = created_at
         .duration_since(UNIX_EPOCH)
         .context("worktree creation time predates the unix epoch")
@@ -72,17 +64,13 @@ pub fn record_created_worktree(
     async move { store.scoped(NAMESPACE).write(key, value?).await }
 }
 
-/// Returns the recorded creation time for a worktree Zed created, or `None`
-/// if Zed has no record of creating it.
-pub fn recorded_created_at(
-    worktree_path: &Path,
-    remote: Option<&RemoteConnectionOptions>,
-    cx: &App,
-) -> Option<SystemTime> {
+/// Returns the recorded creation time for a worktree Zed Lite created, or `None`
+/// if Zed Lite has no record of creating it.
+pub fn recorded_created_at(worktree_path: &Path, cx: &App) -> Option<SystemTime> {
     let store = KeyValueStore::global(cx);
     let value = store
         .scoped(NAMESPACE)
-        .read(&record_key(worktree_path, remote))
+        .read(&record_key(worktree_path))
         .log_err()??;
     let record: CreatedWorktreeRecord = serde_json::from_str(&value).log_err()?;
     Some(UNIX_EPOCH + Duration::new(record.created_at_seconds, record.created_at_subsec_nanos))
@@ -96,7 +84,6 @@ pub fn recorded_created_at(
 pub async fn record_created_worktree_for_repo(
     repo: &Entity<Repository>,
     worktree_path: &Path,
-    remote: Option<&RemoteConnectionOptions>,
     cx: &mut AsyncApp,
 ) {
     let receiver = repo.update(cx, |repo, _cx| {
@@ -128,7 +115,7 @@ pub async fn record_created_worktree_for_repo(
             return;
         }
     };
-    let record = cx.update(|cx| record_created_worktree(worktree_path, remote, created_at, cx));
+    let record = cx.update(|cx| record_created_worktree(worktree_path, created_at, cx));
     if let Err(error) = record.await {
         log::warn!(
             "Failed to record created worktree {}: {error:#}",
@@ -137,14 +124,13 @@ pub async fn record_created_worktree_for_repo(
     }
 }
 
-/// Removes the record for a worktree, either because Zed deleted it or
-/// because the directory on disk turned out not to be the one Zed created.
+/// Removes the record for a worktree, either because Zed Lite deleted it or
+/// because the directory on disk turned out not to be the one Zed Lite created.
 pub fn forget_created_worktree(
     worktree_path: &Path,
-    remote: Option<&RemoteConnectionOptions>,
     cx: &App,
 ) -> impl Future<Output = Result<()>> + use<> {
     let store = KeyValueStore::global(cx);
-    let key = record_key(worktree_path, remote);
+    let key = record_key(worktree_path);
     async move { store.scoped(NAMESPACE).delete(key).await }
 }

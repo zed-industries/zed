@@ -1,5 +1,4 @@
 use collections::{HashMap, HashSet, VecDeque};
-use edit_prediction::EditPredictionStore;
 use editor::{Editor, EditorEvent, MultiBufferOffset, actions::MoveToEnd, scroll::Autoscroll};
 use gpui::{
     Anchor, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement,
@@ -390,17 +389,7 @@ impl LspLogView {
         );
         (editor, vec![editor_subscription, search_subscription])
     }
-    pub(crate) fn sync_copilot_for_project(&self, cx: &mut App) {
-        let server = EditPredictionStore::try_global(cx)
-            .and_then(|store| store.read(cx).copilot_for_project(&self.project))
-            .and_then(|copilot| copilot.read(cx).language_server().cloned());
-        self.log_store.update(cx, |log_store, cx| {
-            log_store.sync_copilot_for_project(&self.project.downgrade(), server, cx);
-        });
-    }
-
     pub(crate) fn menu_items(&self, cx: &mut App) -> Option<Vec<LogMenuItem>> {
-        self.sync_copilot_for_project(cx);
         let log_store = self.log_store.read(cx);
 
         let unknown_server = LanguageServerName::new_static("unknown server");
@@ -1433,9 +1422,7 @@ fn initialize_new_editor(
         editor.set_show_git_diff_gutter(false, cx);
         editor.set_show_runnables(false, cx);
         editor.set_show_bookmarks(false, cx);
-        editor.set_show_breakpoints(false, cx);
         editor.set_read_only(true);
-        editor.set_show_edit_predictions(Some(false), window, cx);
         editor.set_soft_wrap_mode(SoftWrap::EditorWidth, cx);
         if move_to_end {
             editor.move_to_end(&MoveToEnd, window, cx);

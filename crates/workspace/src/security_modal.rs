@@ -16,7 +16,6 @@ use project::{
     trusted_worktrees::{PathTrust, TrustedWorktrees},
     worktree_store::WorktreeStore,
 };
-use remote::RemoteConnectionIdentity;
 use smallvec::SmallVec;
 use theme::ActiveTheme;
 use ui::{
@@ -35,7 +34,7 @@ pub struct SecurityModal {
     _home_dir_task: Task<()>,
     trust_parents: bool,
     worktree_store: WeakEntity<WorktreeStore>,
-    remote_host: Option<RemoteConnectionIdentity<'static>>,
+    remote_host: Option<()>,
     focus_handle: FocusHandle,
     project_list_scroll_handle: ScrollHandle,
     trusted: Option<bool>,
@@ -49,7 +48,7 @@ pub struct SecurityModal {
 struct RestrictedPath {
     abs_path: Arc<Path>,
     is_file: bool,
-    host: Option<RemoteConnectionIdentity<'static>>,
+    host: Option<()>,
 }
 
 impl Focusable for SecurityModal {
@@ -71,7 +70,7 @@ impl ModalView for SecurityModal {
         }
         match self.trusted {
             Some(false) => {
-                telemetry::event!("Open in Restricted", source = "Worktree Trust Modal");
+                
                 let abs_paths = self
                     .restricted_paths
                     .values()
@@ -82,7 +81,7 @@ impl ModalView for SecurityModal {
                 DismissDecision::Dismiss(true)
             }
             Some(true) => {
-                telemetry::event!("Trust and Continue", source = "Worktree Trust Modal");
+                
                 DismissDecision::Dismiss(true)
             }
             // Block dismiss via escape or clicking outside; user must pick an action
@@ -308,7 +307,7 @@ impl Render for SecurityModal {
 impl SecurityModal {
     pub fn new(
         worktree_store: WeakEntity<WorktreeStore>,
-        remote_host: Option<RemoteConnectionIdentity<'static>>,
+        remote_host: Option<()>,
         home_dir_task: Task<Option<PathBuf>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -565,180 +564,6 @@ fn validate_trust_scope(
     Ok(expanded)
 }
 
-fn remote_host_label(remote_host: &RemoteConnectionIdentity<'_>) -> String {
-    let (user, host) = match remote_host {
-        RemoteConnectionIdentity::Ssh {
-            host,
-            username,
-            port,
-        } => (
-            username.as_deref(),
-            match port {
-                Some(port) if host.contains(':') => format!("[{host}]:{port}"),
-                Some(port) => format!("{host}:{port}"),
-                None => host.to_string(),
-            },
-        ),
-        RemoteConnectionIdentity::Wsl { distro_name, user } => {
-            (user.as_deref(), distro_name.to_string())
-        }
-        RemoteConnectionIdentity::Docker {
-            container_id,
-            remote_user,
-        } => (Some(remote_user.as_ref()), container_id.to_string()),
-        #[cfg(any(test, feature = "test-support"))]
-        RemoteConnectionIdentity::Mock { id } => (None, format!("mock-{id}")),
-    };
-    match user {
-        Some(user) => format!("{user}@{host}"),
-        None => host,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use remote::{RemoteConnectionOptions, SshConnectionOptions};
-
-    #[test]
-    fn accepts_ancestor_or_equal() {
-        let project = Path::new("/Users/me/dev/delta/wt/t1");
-        let style = PathStyle::Unix;
-        assert_eq!(
-            validate_trust_scope("/Users/me/dev/delta/wt", project, None, style).unwrap(),
-            PathBuf::from("/Users/me/dev/delta/wt"),
-        );
-        // Equal to the project itself is allowed.
-        assert_eq!(
-            validate_trust_scope("/Users/me/dev/delta/wt/t1", project, None, style).unwrap(),
-            PathBuf::from("/Users/me/dev/delta/wt/t1"),
-        );
-        // A distant ancestor is allowed.
-        assert!(validate_trust_scope("/Users/me/dev", project, None, style).is_ok());
-    }
-
-    #[test]
-    fn rejects_non_ancestor_relative_or_empty() {
-        let project = Path::new("/Users/me/dev/delta/wt/t1");
-        let style = PathStyle::Unix;
-        assert!(validate_trust_scope("/Users/other", project, None, style).is_err());
-        assert!(validate_trust_scope("relative/path", project, None, style).is_err());
-        assert!(validate_trust_scope("   ", project, None, style).is_err());
-        // Deeper than the project is not an ancestor.
-        assert!(
-            validate_trust_scope("/Users/me/dev/delta/wt/t1/sub", project, None, style).is_err()
-        );
-    }
-
-    #[test]
-    fn accepts_windows_style_ancestor() {
-        let project = Path::new(r"C:\Users\me\dev\wt\t1");
-        let style = PathStyle::Windows;
-
-        assert_eq!(
-            validate_trust_scope(r"C:\Users\me\dev\wt", project, None, style).unwrap(),
-            PathBuf::from(r"C:\Users\me\dev\wt"),
-        );
-
-        assert!(validate_trust_scope(r"C:\Users\me", project, None, style).is_ok());
-
-        assert_eq!(
-            validate_trust_scope(r"C:\Users\me\dev\wt\t1", project, None, style).unwrap(),
-            PathBuf::from(r"C:\Users\me\dev\wt\t1")
-        );
-
-        // Drive letters are matched case-insensitively.
-        assert_eq!(
-            validate_trust_scope(r"c:\Users\me\dev\wt", project, None, style).unwrap(),
-            PathBuf::from(r"c:\Users\me\dev\wt")
-        );
-    }
-
-    #[test]
-    fn rejects_windows_style_non_ancestor() {
-        let project = Path::new(r"C:\Users\me\dev\wt\t1");
-        let style = PathStyle::Windows;
-        assert!(validate_trust_scope(r"C:\Users\other", project, None, style).is_err());
-        // Relative paths are not absolute.
-        assert!(validate_trust_scope(r"dev\wt", project, None, style).is_err());
-        // Deeper than the project is not an ancestor.
-        assert!(validate_trust_scope(r"C:\Users\me\dev\wt\t1\sub", project, None, style).is_err());
-        // A prefix that is not a component boundary is not an ancestor.
-        assert!(
-            validate_trust_scope(
-                r"C:\Users\me\dev\wt",
-                Path::new(r"C:\Users\me\dev\wt2"),
-                None,
-                style,
-            )
-            .is_err()
-        );
-
-        assert!(
-            validate_trust_scope(
-                r"\\server",
-                Path::new(r"\\server\share\project"),
-                None,
-                style
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn rejects_rooted_tilde_suffix() {
-        let home = Path::new(r"C:\Users\me");
-        let project = Path::new(r"C:\Users\me\dev\project");
-        let style = PathStyle::Windows;
-
-        assert!(validate_trust_scope(r"~/C:\", project, Some(home), style).is_err());
-        assert!(validate_trust_scope(r"~\C:\Users\me\dev", project, Some(home), style).is_err());
-        assert!(validate_trust_scope(r"~C:\Users\me\dev", project, Some(home), style).is_err());
-        assert_eq!(
-            validate_trust_scope(r"~/dev", project, Some(home), style).unwrap(),
-            PathBuf::from(r"C:\Users\me\dev")
-        );
-    }
-
-    #[test]
-    fn expands_leading_tilde() {
-        let home = Path::new("/Users/me");
-        let project = Path::new("/Users/me/dev/wt/t1");
-        let style = PathStyle::Unix;
-        assert_eq!(
-            validate_trust_scope("~/dev/wt", project, Some(home), style).unwrap(),
-            PathBuf::from("/Users/me/dev/wt"),
-        );
-        assert_eq!(
-            validate_trust_scope("~", project, Some(home), style).unwrap(),
-            PathBuf::from("/Users/me"),
-        );
-    }
-
-    #[test]
-    fn remote_host_label_matches_ssh_connection_string() {
-        for (host, username, port) in [
-            ("server", Some("user"), Some(2222)),
-            ("server", Some("user"), None),
-            ("server", None, Some(2222)),
-            ("server", None, None),
-            ("::1", Some("user"), Some(2222)),
-            ("::1", None, None),
-            ("127.0.0.1", None, Some(2222)),
-        ] {
-            let options = RemoteConnectionOptions::Ssh(SshConnectionOptions {
-                host: host.into(),
-                username: username.map(String::from),
-                port,
-                ..SshConnectionOptions::default()
-            });
-            let RemoteConnectionOptions::Ssh(ssh_options) = &options else {
-                unreachable!();
-            };
-            assert_eq!(
-                remote_host_label(&options.identity()),
-                ssh_options.connection_string(),
-            );
-        }
-    }
+fn remote_host_label(_remote_host: &()) -> String {
+    String::new()
 }

@@ -17,7 +17,7 @@ use gpui::{
     SharedString, Subscription, Task, WeakEntity, Window,
 };
 use menu::{Cancel, Confirm};
-use notifications::status_toast::StatusToast;
+use workspace::notifications::status_toast::StatusToast;
 use project::git_store::Repository;
 use project_diff::ProjectDiff;
 use time::OffsetDateTime;

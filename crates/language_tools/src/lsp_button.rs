@@ -10,7 +10,6 @@ use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
 
 use language::language_settings::{EditPredictionProvider, all_language_settings};
 
-use client::proto;
 use collections::HashSet;
 use editor::{Editor, EditorEvent};
 use gpui::{Action as _, Anchor, App, Entity, Subscription, Task, TaskExt, WeakEntity, actions};
@@ -342,19 +341,14 @@ impl LanguageServerState {
                 continue;
             };
             let server_selector = server_info.server_selector();
-            let is_remote = self
-                .lsp_store
-                .update(cx, |lsp_store, _| lsp_store.as_remote().is_some())
-                .unwrap_or(false);
-            let has_logs = is_remote
-                || self.workspace.upgrade().is_some_and(|workspace| {
-                    let project = workspace.read(cx).project();
-                    lsp_logs.read(cx).has_server_logs(
-                        &server_selector,
-                        &project.downgrade(),
-                        &self.lsp_store,
-                    )
-                });
+            let has_logs = self.workspace.upgrade().is_some_and(|workspace| {
+                let project = workspace.read(cx).project();
+                lsp_logs.read(cx).has_server_logs(
+                    &server_selector,
+                    &project.downgrade(),
+                    &self.lsp_store,
+                )
+            });
 
             let (status_color, status_label) = server_info
                 .binary_status
@@ -969,73 +963,52 @@ impl LspButton {
             LspStoreEvent::LanguageServerUpdate {
                 language_server_id,
                 name,
-                message: proto::update_language_server::Variant::StatusUpdate(status_update),
-            } => match &status_update.status {
-                Some(proto::status_update::Status::Binary(binary_status)) => {
+                message: project::LanguageServerUpdate::StatusUpdate(status_update),
+            } => match status_update {
+                language::LanguageServerStatusUpdate::Binary(binary_status) => {
                     let Some(name) = name.as_ref() else {
                         return;
                     };
-                    if let Some(binary_status) =
-                        proto::ServerBinaryStatus::try_from(*binary_status).ok()
-                    {
-                        let binary_status = match binary_status {
-                            proto::ServerBinaryStatus::None => BinaryStatus::None,
-                            proto::ServerBinaryStatus::CheckingForUpdate => {
-                                BinaryStatus::CheckingForUpdate
-                            }
-                            proto::ServerBinaryStatus::Downloading => BinaryStatus::Downloading,
-                            proto::ServerBinaryStatus::Starting => BinaryStatus::Starting,
-                            proto::ServerBinaryStatus::Stopping => BinaryStatus::Stopping,
-                            proto::ServerBinaryStatus::Stopped => BinaryStatus::Stopped,
-                            proto::ServerBinaryStatus::Failed => {
-                                let Some(error) = status_update.message.clone() else {
-                                    return;
-                                };
-                                BinaryStatus::Failed { error }
-                            }
-                        };
-                        self.server_state.update(cx, |state, _| {
-                            state.language_servers.update_binary_status(
-                                binary_status,
-                                status_update.message.as_deref(),
-                                name.clone(),
-                            );
-                        });
-                        updated = true;
+                    let message = match binary_status {
+                        BinaryStatus::Failed { error } => Some(error.as_str()),
+                        _ => None,
                     };
+                    self.server_state.update(cx, |state, _| {
+                        state.language_servers.update_binary_status(
+                            binary_status.clone(),
+                            message,
+                            name.clone(),
+                        );
+                    });
+                    updated = true;
                 }
-                Some(proto::status_update::Status::Health(health_status)) => {
-                    if let Some(health) = proto::ServerHealth::try_from(*health_status).ok() {
-                        let health = match health {
-                            proto::ServerHealth::Ok => ServerHealth::Ok,
-                            proto::ServerHealth::Warning => ServerHealth::Warning,
-                            proto::ServerHealth::Error => ServerHealth::Error,
-                        };
-                        self.server_state.update(cx, |state, _| {
-                            state.language_servers.update_server_health(
-                                *language_server_id,
-                                health,
-                                status_update.message.as_deref(),
-                                name.clone(),
-                            );
-                        });
-                        updated = true;
-                    }
+                language::LanguageServerStatusUpdate::Health(health, message) => {
+                    self.server_state.update(cx, |state, _| {
+                        state.language_servers.update_server_health(
+                            *language_server_id,
+                            *health,
+                            message.as_deref(),
+                            name.clone(),
+                        );
+                    });
+                    updated = true;
                 }
-                None => {}
             },
             LspStoreEvent::LanguageServerUpdate {
                 language_server_id,
                 name,
-                message: proto::update_language_server::Variant::RegisteredForBuffer(update),
-                ..
+                message:
+                    project::LanguageServerUpdate::RegisteredForBuffer {
+                        buffer_abs_path,
+                        ..
+                    },
             } => {
                 self.server_state.update(cx, |state, cx| {
                     let Ok(worktree) = state.workspace.update(cx, |workspace, cx| {
                         workspace
                             .project()
                             .read(cx)
-                            .find_worktree(Path::new(&update.buffer_abs_path), cx)
+                            .find_worktree(Path::new(buffer_abs_path), cx)
                             .map(|(worktree, _)| worktree.downgrade())
                     }) else {
                         return;
@@ -1043,7 +1016,7 @@ impl LspButton {
                     let entry = state
                         .language_servers
                         .servers_per_buffer_abs_path
-                        .entry(PathBuf::from(&update.buffer_abs_path))
+                        .entry(PathBuf::from(buffer_abs_path))
                         .or_insert_with(|| ServersForPath {
                             servers: HashMap::default(),
                             worktree: worktree.clone(),
@@ -1442,16 +1415,6 @@ impl Render for LspButton {
 
         div().child(
             PopoverMenu::new("lsp-tool")
-                .on_open(Rc::new(move |_window, cx| {
-                    let copilot_enabled = all_language_settings(None, cx).edit_predictions.provider
-                        == EditPredictionProvider::Copilot;
-                    telemetry::event!(
-                        "Toolbar Menu Opened",
-                        name = "Language Servers",
-                        copilot_enabled,
-                        is_via_ssh,
-                    );
-                }))
                 .menu(move |_, cx| {
                     lsp_button
                         .read_with(cx, |lsp_button, _| lsp_button.lsp_menu.clone())

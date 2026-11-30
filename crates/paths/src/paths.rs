@@ -15,7 +15,7 @@ pub const EDITORCONFIG_NAME: &str = ".editorconfig";
 /// and state directory paths.
 ///
 /// Forks should change this to avoid colliding with Zed's user data.
-pub const APP_NAME: &str = "Zed";
+pub const APP_NAME: &str = "Zed Lite";
 
 /// Lowercased form of [`APP_NAME`], for use in XDG-style paths on
 /// Linux/FreeBSD and the macOS `~/.config` fallback.
@@ -34,7 +34,11 @@ pub const APP_NAME_LOWERCASE: &str = {
                 APP_NAME.as_bytes()[i] >= 0x20,
                 "APP_NAME must not contain control characters"
             );
-            bytes[i] = APP_NAME.as_bytes()[i];
+            bytes[i] = if APP_NAME.as_bytes()[i] == b' ' {
+                b'-'
+            } else {
+                APP_NAME.as_bytes()[i]
+            };
             i += 1;
         }
         bytes.make_ascii_lowercase();

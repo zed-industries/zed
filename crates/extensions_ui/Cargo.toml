@@ -14,7 +14,6 @@ doctest = false
 
 [dependencies]
 anyhow.workspace = true
-cloud_api_types.workspace = true
 command_palette_hooks.workspace = true
 component.workspace = true
 collections.workspace = true
@@ -38,11 +37,9 @@ schemars.workspace = true
 serde.workspace = true
 settings.workspace = true
 strum.workspace = true
-telemetry.workspace = true
 theme_settings.workspace = true
 ui.workspace = true
 util.workspace = true
-vim_mode_setting.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
 

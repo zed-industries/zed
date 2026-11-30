@@ -53,22 +53,6 @@ pub use vscode_import::{VsCodeSettings, VsCodeSettingsSource};
 
 pub use keymap_file::ActionSequence;
 
-#[derive(Clone, Debug, Default, RegisterSetting)]
-pub struct CopilotSettings {
-    pub enterprise_uri: Option<String>,
-}
-
-impl Settings for CopilotSettings {
-    fn from_settings(content: &SettingsContent) -> Self {
-        Self {
-            enterprise_uri: content
-                .copilot
-                .as_ref()
-                .and_then(|copilot| copilot.enterprise_uri.clone()),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveSettingsProfileName(pub String);
 

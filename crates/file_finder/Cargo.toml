@@ -14,8 +14,6 @@ doctest = false
 
 [dependencies]
 anyhow.workspace = true
-channel.workspace = true
-client.workspace = true
 collections.workspace = true
 editor.workspace = true
 file_icons.workspace = true
@@ -44,8 +42,6 @@ gpui = { workspace = true, features = ["test-support"] }
 picker = { workspace = true, features = ["test-support"] }
 pretty_assertions.workspace = true
 release_channel.workspace = true
-remote = { workspace = true, features = ["test-support"] }
-remote_server = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 theme = { workspace = true, features = ["test-support"] }
 workspace = { workspace = true, features = ["test-support"] }

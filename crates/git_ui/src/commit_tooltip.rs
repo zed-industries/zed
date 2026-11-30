@@ -13,7 +13,7 @@ use gpui::{
     ScrollHandle, StatefulInteractiveElement, Task, WeakEntity, Window, prelude::*,
 };
 use markdown::{Markdown, MarkdownElement};
-use notifications::status_toast::StatusToast;
+use workspace::notifications::status_toast::StatusToast;
 use project::git_store::{Repository, UnshallowState};
 use settings::Settings;
 use std::hash::Hash;

@@ -2,7 +2,6 @@ use anyhow::Context as _;
 use gpui::{App, Context, Entity, TaskExt, Window};
 use language::Language;
 use project::lsp_store::lsp_ext_command::SwitchSourceHeaderResult;
-use rpc::proto;
 use url::Url;
 use util::paths::{PathStyle, UrlExt as _};
 use workspace::{OpenOptions, OpenVisible};
@@ -36,7 +35,6 @@ pub fn switch_source_header(
         return;
     };
     let project = project.clone();
-    let upstream_client = project.read(cx).lsp_store().read(cx).upstream_client();
     cx.spawn_in(window, async move |_editor, cx| {
         let source_file = buffer.read_with(cx, |buffer, _| {
             buffer
@@ -46,35 +44,21 @@ pub fn switch_source_header(
                 .unwrap_or_else(|| "Unknown".to_string())
         });
 
-        let switch_source_header = if let Some((client, project_id)) = upstream_client {
-            let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
-            let request = proto::LspExtSwitchSourceHeader {
-                project_id,
-                buffer_id: buffer_id.to_proto(),
-                server_id: server_to_query.to_proto(),
-            };
-            let response = client
-                .request(request)
-                .await
-                .context("lsp ext switch source header proto request")?;
-            SwitchSourceHeaderResult(response.target_file)
-        } else {
-            project
-                .update(cx, |project, cx| {
-                    project.request_lsp(
-                        buffer,
-                        project::LanguageServerToQuery::Other(server_to_query),
-                        project::lsp_store::lsp_ext_command::SwitchSourceHeader {
-                            server_id: server_to_query,
-                        },
-                        cx,
-                    )
-                })
-                .await
-                .with_context(|| {
-                    format!("Switch source/header LSP request for path \"{source_file}\" failed")
-                })?
-        };
+        let switch_source_header = project
+            .update(cx, |project, cx| {
+                project.request_lsp(
+                    buffer,
+                    project::LanguageServerToQuery::Other(server_to_query),
+                    project::lsp_store::lsp_ext_command::SwitchSourceHeader {
+                        server_id: server_to_query,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .with_context(|| {
+                format!("Switch source/header LSP request for path \"{source_file}\" failed")
+            })?;
 
         if switch_source_header.0.is_empty() {
             return Ok(());

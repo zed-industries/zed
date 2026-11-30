@@ -220,7 +220,7 @@ impl CallHierarchyView {
             window,
             |view, _, event, window, cx| match event {
                 LspStoreEvent::LanguageServerUpdate {
-                    message: proto::update_language_server::Variant::WorkEnd(_),
+                    message: project::LanguageServerUpdate::WorkEnd,
                     ..
                 } => {
                     view.retry_empty_hierarchy(

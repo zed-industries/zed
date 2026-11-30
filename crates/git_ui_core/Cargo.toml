@@ -28,13 +28,9 @@ gpui.workspace = true
 language.workspace = true
 log.workspace = true
 menu.workspace = true
-notifications.workspace = true
 picker.workspace = true
 project.workspace = true
-proto.workspace = true
 rand.workspace = true
-remote.workspace = true
-remote_connection.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
@@ -53,7 +49,6 @@ fs = { workspace = true, features = ["test-support"] }
 git = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
-remote_connection = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
 task.workspace = true
 theme.workspace = true

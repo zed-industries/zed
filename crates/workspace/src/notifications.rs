@@ -1,3 +1,4 @@
+pub mod status_toast;
 use crate::{
     MultiWorkspace, SuppressNotification, Toast, Workspace, workspace_error::WorkspaceError,
 };

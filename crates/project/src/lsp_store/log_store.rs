@@ -13,7 +13,6 @@ use lsp::{
     IoKind, LanguageServer, LanguageServerId, LanguageServerName, LanguageServerSelector,
     MessageType, RequestId, TraceValue,
 };
-use rpc::proto;
 use serde::Deserialize;
 use settings::WorktreeId;
 use util::ResultExt as _;
@@ -145,7 +144,6 @@ pub struct LanguageServerState {
     pub log_level: MessageType,
     io_logs_subscription: Option<lsp::Subscription>,
     view_log_stream_refcounts: HashMap<LogKind, usize>,
-    downstream_log_streams: HashMap<proto::PeerId, HashSet<LogKind>>,
 }
 
 impl LanguageServerState {
@@ -157,14 +155,8 @@ impl LanguageServerState {
         self.view_log_stream_refcounts.contains_key(&log_kind)
     }
 
-    fn has_downstream_log_stream(&self, log_kind: LogKind) -> bool {
-        self.downstream_log_streams
-            .values()
-            .any(|log_kinds| log_kinds.contains(&log_kind))
-    }
-
     fn has_log_stream(&self, log_kind: LogKind) -> bool {
-        self.has_view_log_stream(log_kind) || self.has_downstream_log_stream(log_kind)
+        self.has_view_log_stream(log_kind)
     }
 
     fn synchronize_rpc_state(&mut self) {
@@ -193,7 +185,6 @@ impl std::fmt::Debug for LanguageServerState {
             .field("trace_level", &self.trace_level)
             .field("log_level", &self.log_level)
             .field("view_log_stream_refcounts", &self.view_log_stream_refcounts)
-            .field("downstream_log_streams", &self.downstream_log_streams)
             .finish_non_exhaustive()
     }
 }
@@ -470,14 +461,7 @@ impl LogKind {
         }
     }
 
-    fn to_proto(self) -> Option<proto::toggle_lsp_logs::LogType> {
-        match self {
-            Self::Rpc => Some(proto::toggle_lsp_logs::LogType::Rpc),
-            Self::Trace => Some(proto::toggle_lsp_logs::LogType::Trace),
-            Self::Logs => Some(proto::toggle_lsp_logs::LogType::Log),
-            Self::ServerInfo => None,
-        }
-    }
+
 }
 
 impl LogStore {
@@ -671,53 +655,7 @@ impl LogStore {
                                     }
                                 }
                             }
-                            crate::Event::ToggleLspLogs {
-                                peer_id,
-                                server_id,
-                                enabled,
-                                toggled_log_kind,
-                            } => {
-                                let server_key = LanguageServerLogKey::new(
-                                    server_kind_for_id(log_store, *server_id),
-                                    *server_id,
-                                );
-                                log_store.set_downstream_log_stream(
-                                    &server_key,
-                                    *peer_id,
-                                    *toggled_log_kind,
-                                    *enabled,
-                                    cx,
-                                );
-                            }
-                            crate::Event::CollaboratorLeft(peer_id) => {
-                                log_store.release_downstream_log_streams(
-                                    &project.downgrade(),
-                                    Some(*peer_id),
-                                    cx,
-                                );
-                            }
-                            crate::Event::RemoteIdChanged(None) => {
-                                log_store.release_downstream_log_streams(
-                                    &project.downgrade(),
-                                    None,
-                                    cx,
-                                );
-                            }
-                            crate::Event::CollaboratorUpdated {
-                                old_peer_id,
-                                new_peer_id,
-                            } => {
-                                log_store.update_downstream_peer_id(
-                                    &project.downgrade(),
-                                    *old_peer_id,
-                                    *new_peer_id,
-                                );
-                            }
-                            crate::Event::Rejoined | crate::Event::HostReshared => {
-                                // The host can miss a peer-ID update while offline. Synchronize on
-                                // either side's return, since the guest can rejoin first.
-                                log_store.synchronize_log_streams(&project.downgrade(), cx);
-                            }
+
                             _ => {}
                         }
                     }),
@@ -764,7 +702,6 @@ impl LogStore {
                     log_level: MessageType::LOG,
                     io_logs_subscription: None,
                     view_log_stream_refcounts: HashMap::default(),
-                    downstream_log_streams: HashMap::default(),
                 }
             });
 
@@ -1038,34 +975,6 @@ impl LogStore {
     }
 
     fn emit_event(&mut self, e: Event, cx: &mut Context<Self>) {
-        match &e {
-            Event::NewServerLogEntry { key, kind, text } => {
-                if let Some(state) = self.get_language_server_state(key) {
-                    let downstream_client = match &key.kind {
-                        LanguageServerKind::Remote { project }
-                        | LanguageServerKind::Local { project } => project
-                            .upgrade()
-                            .map(|project| project.read(cx).lsp_store()),
-                        LanguageServerKind::LocalSsh { lsp_store } => lsp_store.upgrade(),
-                        LanguageServerKind::Supplementary { .. } => None,
-                    }
-                    .and_then(|lsp_store| lsp_store.read(cx).downstream_client());
-                    if let Some((client, project_id)) = downstream_client {
-                        if state.has_downstream_log_stream(LogKind::from_server_log_type(kind)) {
-                            client
-                                .send(proto::LanguageServerLog {
-                                    project_id,
-                                    language_server_id: key.server_id.to_proto(),
-                                    message: text.clone(),
-                                    log_type: Some(kind.to_proto()),
-                                })
-                                .ok();
-                        }
-                    }
-                }
-            }
-        }
-
         cx.emit(e);
     }
 
@@ -1105,146 +1014,19 @@ impl LogStore {
         )
     }
 
-    pub fn set_downstream_log_stream(
-        &mut self,
-        key: &LanguageServerLogKey,
-        peer_id: proto::PeerId,
-        log_kind: LogKind,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<()> {
-        self.update_log_stream_ownership(
-            key,
-            log_kind,
-            |state| {
-                if enabled {
-                    state
-                        .downstream_log_streams
-                        .entry(peer_id)
-                        .or_default()
-                        .insert(log_kind);
-                } else if let Some(log_kinds) = state.downstream_log_streams.get_mut(&peer_id) {
-                    log_kinds.remove(&log_kind);
-                    if log_kinds.is_empty() {
-                        state.downstream_log_streams.remove(&peer_id);
-                    }
-                }
-            },
-            cx,
-        )
-    }
-
-    fn release_downstream_log_streams(
-        &mut self,
-        project: &WeakEntity<Project>,
-        peer_id: Option<proto::PeerId>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut streams = Vec::new();
-        for (key, state) in &self.language_servers {
-            if key.kind.project() != Some(project) {
-                continue;
-            }
-            for (downstream_peer_id, log_kinds) in &state.downstream_log_streams {
-                if peer_id.is_none_or(|peer_id| peer_id == *downstream_peer_id) {
-                    streams.extend(
-                        log_kinds
-                            .iter()
-                            .map(|log_kind| (key.clone(), *downstream_peer_id, *log_kind)),
-                    );
-                }
-            }
-        }
-
-        for (key, peer_id, log_kind) in streams {
-            self.set_downstream_log_stream(&key, peer_id, log_kind, false, cx);
-        }
-    }
-
-    fn update_downstream_peer_id(
-        &mut self,
-        project: &WeakEntity<Project>,
-        old_peer_id: proto::PeerId,
-        new_peer_id: proto::PeerId,
-    ) {
-        for (key, state) in &mut self.language_servers {
-            if key.kind.project() == Some(project)
-                && let Some(log_kinds) = state.downstream_log_streams.remove(&old_peer_id)
-            {
-                state
-                    .downstream_log_streams
-                    .entry(new_peer_id)
-                    .or_default()
-                    .extend(log_kinds);
-            }
-        }
-    }
-
     fn update_log_stream_ownership(
         &mut self,
         key: &LanguageServerLogKey,
         log_kind: LogKind,
         update: impl FnOnce(&mut LanguageServerState),
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> Option<()> {
-        let (was_enabled, is_enabled) = {
-            let state = self.get_language_server_state(key)?;
-            let was_enabled = state.has_log_stream(log_kind);
-            update(state);
-            let is_enabled = state.has_log_stream(log_kind);
-            if log_kind == LogKind::Rpc {
-                state.synchronize_rpc_state();
-            }
-            (was_enabled, is_enabled)
-        };
-
-        if was_enabled != is_enabled {
-            Self::send_toggle_log_message(key, is_enabled, log_kind, cx);
+        let state = self.get_language_server_state(key)?;
+        update(state);
+        if log_kind == LogKind::Rpc {
+            state.synchronize_rpc_state();
         }
         Some(())
-    }
-
-    fn synchronize_log_streams(&self, project: &WeakEntity<Project>, cx: &mut App) {
-        for (key, state) in &self.language_servers {
-            if !matches!(&key.kind, LanguageServerKind::Remote { project: server_project } if server_project == project)
-            {
-                continue;
-            }
-            // Disables sent while disconnected were lost, but the host may have
-            // migrated those obsolete subscriptions to our new peer ID.
-            for log_kind in [LogKind::Logs, LogKind::Trace, LogKind::Rpc] {
-                Self::send_toggle_log_message(key, state.has_log_stream(log_kind), log_kind, cx);
-            }
-        }
-    }
-
-    fn send_toggle_log_message(
-        key: &LanguageServerLogKey,
-        enabled: bool,
-        log_kind: LogKind,
-        cx: &mut App,
-    ) {
-        let LanguageServerKind::Remote { project } = &key.kind else {
-            return;
-        };
-        let Some(log_type) = log_kind.to_proto() else {
-            return;
-        };
-        let Some(project) = project.upgrade() else {
-            return;
-        };
-        let lsp_store = project.read(cx).lsp_store();
-        let Some((client, project_id)) = lsp_store.read(cx).upstream_client() else {
-            return;
-        };
-        client
-            .send(proto::ToggleLspLogs {
-                project_id,
-                log_type: log_type as i32,
-                server_id: key.server_id.to_proto(),
-                enabled,
-            })
-            .log_err();
     }
 
     pub fn sync_copilot_for_project(
