@@ -829,8 +829,30 @@ pub(crate) fn open_options_for_behavior(
     };
 
     // If reuse flag is passed, open a new workspace in an existing window.
+    // For remote locations, `ExistingWindow` means "add the remote project to
+    // the current window's sidebar" just like it does for local directories.
+    // `open_remote_project` only honors that when it receives a
+    // `requesting_window`, so choose the active multi-workspace window here.
     let requesting_window = if open_behavior == cli::OpenBehavior::Reuse {
         workspace::workspace_windows_for_location(location, cx).next()
+    } else if open_behavior == cli::OpenBehavior::ExistingWindow
+        && matches!(location, SerializedWorkspaceLocation::Remote(_))
+    {
+        let active_window = cx
+            .active_window()
+            .and_then(|window| window.downcast::<MultiWorkspace>());
+        active_window
+            .into_iter()
+            .chain(
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|window| window.downcast::<MultiWorkspace>()),
+            )
+            .find(|window| {
+                window
+                    .read(cx)
+                    .is_ok_and(|multi_workspace| multi_workspace.multi_workspace_enabled(cx))
+            })
     } else {
         None
     };
@@ -1602,6 +1624,53 @@ mod tests {
             workspace::WorkspaceMatching::MatchExact
         );
         assert!(options.add_dirs_to_sidebar);
+    }
+
+    #[gpui::test]
+    async fn test_remote_existing_window_behavior_targets_current_window(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/root"), json!({ "project": {} }))
+            .await;
+        open_workspace_file(
+            path!("/root/project"),
+            OpenOptions::default(),
+            app_state,
+            cx,
+        )
+        .await;
+
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        let location = SerializedWorkspaceLocation::Remote(RemoteConnectionOptions::Ssh(
+            SshConnectionOptions {
+                host: "host".into(),
+                ..Default::default()
+            },
+        ));
+
+        // Both the OS URL path (no explicit behavior) and the CLI path
+        // (explicit `Default`) resolve to `existing_window` here.
+        for behavior in [None, Some(cli::OpenBehavior::Default)] {
+            let options = cx.update(|cx| open_options_for_request(behavior, &location, cx));
+            assert_eq!(
+                options.requesting_window,
+                Some(window),
+                "remote existing-window behavior should target the current window"
+            );
+        }
+
+        // Local `ExistingWindow` keeps using its sidebar fallback in
+        // `workspace::open_paths` and must not pin a window here.
+        let options = cx.update(|cx| {
+            open_options_for_request(
+                Some(cli::OpenBehavior::ExistingWindow),
+                &SerializedWorkspaceLocation::Local,
+                cx,
+            )
+        });
+        assert!(options.requesting_window.is_none());
     }
 
     #[gpui::test]
