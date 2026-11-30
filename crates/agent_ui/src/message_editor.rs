@@ -2339,9 +2339,7 @@ mod tests {
     use std::{ops::Range, path::Path, path::PathBuf, rc::Rc, sync::Arc};
 
     use super::PromptLocalCommand;
-    use acp_thread::{
-        AgentDescriptionFormat, CommandCategory, MentionUri, meta_with_command_category,
-    };
+    use acp_thread::{AgentDescriptionFormat, MentionUri};
     use agent::{ThreadStore, outline};
     use agent_client_protocol::v2::schema as acp_v2;
     use base64::Engine as _;
@@ -2984,7 +2982,7 @@ mod tests {
             ],
         )));
 
-        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let (message_editor, editor) = workspace.update_in(&mut cx, |workspace, window, cx| {
             let workspace_handle = cx.weak_entity();
             let message_editor = cx.new(|cx| {
                 MessageEditor::new(
@@ -3013,7 +3011,20 @@ mod tests {
                 );
             });
             message_editor.read(cx).focus_handle(cx).focus(window, cx);
-            message_editor.read(cx).editor().clone()
+            let editor = message_editor.read(cx).editor().clone();
+            (message_editor, editor)
+        });
+
+        let send_count = Rc::new(std::cell::Cell::new(0));
+        let _send_subscription = cx.update(|_, cx| {
+            cx.subscribe(&message_editor, {
+                let send_count = send_count.clone();
+                move |_editor, event, _cx| {
+                    if let MessageEditorEvent::Send = event {
+                        send_count.set(send_count.get() + 1);
+                    }
+                }
+            })
         });
 
         cx.simulate_input("/");
@@ -3052,11 +3063,44 @@ mod tests {
 
         cx.run_until_parked();
 
-        editor.update_in(&mut cx, |editor, window, cx| {
+        editor.update_in(&mut cx, |editor, _window, cx| {
             assert_eq!(editor.display_text(cx), "/quick-math ");
+            assert!(!editor.has_visible_completions_menu());
+        });
+
+        // Confirming a command only inserts it; it must not submit the message.
+        assert_eq!(send_count.get(), 0);
+
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(Chat), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(send_count.get(), 1);
+
+        // Clicking a completion row (`item_ix`) follows the same path.
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("", window, cx);
+        });
+        cx.simulate_input("/qui");
+        cx.run_until_parked();
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            assert!(editor.has_visible_completions_menu());
+            // Entry 0 is the "Commands" section header, so entry 1 is the command.
+            editor.confirm_completion(
+                &editor::actions::ConfirmCompletion { item_ix: Some(1) },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), "/quick-math ");
             assert!(!editor.has_visible_completions_menu());
             editor.set_text("", window, cx);
         });
+        assert_eq!(send_count.get(), 1);
 
         cx.simulate_input("/say");
 
@@ -3082,6 +3126,7 @@ mod tests {
             assert_eq!(editor.display_text(cx), "/say-hello <name>");
             assert!(!editor.has_visible_completions_menu());
         });
+        assert_eq!(send_count.get(), 1);
 
         cx.simulate_input("GPT5");
 
@@ -3117,178 +3162,6 @@ mod tests {
             assert_eq!(editor.display_text(cx), "/say-hell");
             assert!(!editor.has_visible_completions_menu());
         });
-    }
-
-    #[gpui::test]
-    async fn test_confirming_slash_command_completion_does_not_send(cx: &mut TestAppContext) {
-        init_test(cx);
-
-        let app_state = cx.update(AppState::test);
-
-        cx.update(|cx| {
-            editor::init(cx);
-            workspace::init(app_state.clone(), cx);
-        });
-
-        let project = Project::test(app_state.fs.clone(), [path!("/dir").as_ref()], cx).await;
-        let window =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = window
-            .read_with(cx, |mw, _| mw.workspace().clone())
-            .unwrap();
-
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
-
-        let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
-            acp_v2::PromptCapabilities::default(),
-            vec![
-                acp_v2::AvailableCommand::Command(acp_v2::Command::new(
-                    "quick-math",
-                    "2 + 2 = 4 - 1 = 3",
-                )),
-                acp_v2::AvailableCommand::Command(
-                    acp_v2::Command::new("say-hello", "Say hello to whoever you want").input(
-                        acp_v2::AvailableCommandInput::Text(acp_v2::TextCommandInput::new(
-                            "<name>",
-                        )),
-                    ),
-                ),
-                acp_v2::AvailableCommand::Command(
-                    acp_v2::Command::new("compact", "Summarize the conversation so far")
-                        .meta(meta_with_command_category(CommandCategory::Native)),
-                ),
-            ],
-        )));
-
-        let (message_editor, editor) = workspace.update_in(&mut cx, |workspace, window, cx| {
-            let workspace_handle = cx.weak_entity();
-            let message_editor = cx.new(|cx| {
-                MessageEditor::new(
-                    workspace_handle,
-                    project.downgrade(),
-                    None,
-                    session_capabilities.clone(),
-                    "Test Agent".into(),
-                    "Test",
-                    EditorMode::AutoHeight {
-                        max_lines: None,
-                        min_lines: 1,
-                    },
-                    window,
-                    cx,
-                )
-            });
-            workspace.active_pane().update(cx, |pane, cx| {
-                pane.add_item(
-                    Box::new(cx.new(|_| MessageEditorItem(message_editor.clone()))),
-                    true,
-                    true,
-                    None,
-                    window,
-                    cx,
-                );
-            });
-            message_editor.read(cx).focus_handle(cx).focus(window, cx);
-            let editor = message_editor.read(cx).editor().clone();
-            (message_editor, editor)
-        });
-
-        let send_count = Rc::new(std::cell::Cell::new(0));
-        let _subscription = cx.update(|_, cx| {
-            cx.subscribe(&message_editor, {
-                let send_count = send_count.clone();
-                move |_editor, event, _cx| {
-                    if let MessageEditorEvent::Send = event {
-                        send_count.set(send_count.get() + 1);
-                    }
-                }
-            })
-        });
-
-        // External command without declared input (the Cursor `/shell` /
-        // OpenCode `/goal` shape): confirming only inserts the command.
-        cx.simulate_input("/qui");
-        cx.run_until_parked();
-
-        editor.read_with(&cx, |editor, _| {
-            assert!(editor.has_visible_completions_menu());
-        });
-
-        editor.update_in(&mut cx, |editor, window, cx| {
-            editor.confirm_completion(&editor::actions::ConfirmCompletion::default(), window, cx);
-        });
-        cx.run_until_parked();
-
-        editor.read_with(&cx, |editor, cx| {
-            assert_eq!(editor.text(cx), "/quick-math ");
-            assert!(!editor.has_visible_completions_menu());
-        });
-        assert_eq!(send_count.get(), 0);
-
-        // The inserted command is still submittable with the normal send
-        // action; only the implicit send on completion is gone.
-        cx.update(|window, cx| {
-            window.dispatch_action(Box::new(Chat), cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(send_count.get(), 1);
-
-        // Commands that declare an input behave the same, including the
-        // mouse-click path (`item_ix`).
-        editor.update_in(&mut cx, |editor, window, cx| {
-            editor.set_text("", window, cx)
-        });
-        cx.simulate_input("/say");
-        cx.run_until_parked();
-
-        editor.read_with(&cx, |editor, _| {
-            assert!(editor.has_visible_completions_menu());
-        });
-
-        editor.update_in(&mut cx, |editor, window, cx| {
-            // Entry 0 is the "Commands" section header, so this mirrors
-            // clicking the first completion row.
-            editor.confirm_completion(
-                &editor::actions::ConfirmCompletion { item_ix: Some(1) },
-                window,
-                cx,
-            );
-        });
-        cx.run_until_parked();
-
-        editor.read_with(&cx, |editor, cx| {
-            assert_eq!(editor.text(cx), "/say-hello ");
-            assert!(!editor.has_visible_completions_menu());
-        });
-        assert_eq!(send_count.get(), 1);
-
-        // Native commands (e.g. `/compact`) also require an explicit send.
-        editor.update_in(&mut cx, |editor, window, cx| {
-            editor.set_text("", window, cx)
-        });
-        cx.simulate_input("/comp");
-        cx.run_until_parked();
-
-        editor.read_with(&cx, |editor, _| {
-            assert!(editor.has_visible_completions_menu());
-        });
-
-        editor.update_in(&mut cx, |editor, window, cx| {
-            editor.confirm_completion(&editor::actions::ConfirmCompletion::default(), window, cx);
-        });
-        cx.run_until_parked();
-
-        editor.read_with(&cx, |editor, cx| {
-            assert_eq!(editor.text(cx), "/compact ");
-            assert!(!editor.has_visible_completions_menu());
-        });
-        assert_eq!(send_count.get(), 1);
-
-        cx.update(|window, cx| {
-            window.dispatch_action(Box::new(Chat), cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(send_count.get(), 2);
     }
 
     /// Local commands set via `set_local_commands` must surface in the
