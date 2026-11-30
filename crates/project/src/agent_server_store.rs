@@ -16,7 +16,7 @@ use gpui::{
 };
 use http_client::HttpClient;
 use itertools::Itertools as _;
-use node_runtime::NodeRuntime;
+use managed_resources::ManagedResourceStore;
 use percent_encoding::percent_decode_str;
 use remote::RemoteClient;
 use rpc::{AnyProtoClient, TypedEnvelope, proto};
@@ -196,7 +196,7 @@ pub trait ExternalAgentServer {
 
 enum AgentServerStoreState {
     Local {
-        node_runtime: NodeRuntime,
+        managed_resources: Entity<ManagedResourceStore>,
         fs: Arc<dyn Fs>,
         project_environment: Entity<ProjectEnvironment>,
         downstream_client: Option<(u64, AnyProtoClient)>,
@@ -348,7 +348,7 @@ impl AgentServerStore {
 
     fn reregister_agents(&mut self, cx: &mut Context<Self>) {
         let AgentServerStoreState::Local {
-            node_runtime,
+            managed_resources,
             fs,
             project_environment,
             downstream_client,
@@ -453,7 +453,7 @@ impl AgentServerStore {
                                     Box::new(LocalRegistryArchiveAgent {
                                         fs: fs.clone(),
                                         http_client: http_client.clone(),
-                                        node_runtime: node_runtime.clone(),
+                                        managed_resources: managed_resources.clone(),
                                         registry_id: Arc::from(name.as_str()),
                                         project_environment: project_environment.clone(),
                                         installation_dir: paths::external_agents_dir()
@@ -478,7 +478,7 @@ impl AgentServerStore {
                                 ExternalAgentEntry::new(
                                     Box::new(LocalRegistryNpxAgent {
                                         fs: fs.clone(),
-                                        node_runtime: node_runtime.clone(),
+                                        managed_resources: managed_resources.clone(),
                                         project_environment: project_environment.clone(),
                                         registry_id: Arc::from(name.as_str()),
                                         version: agent.metadata.version.clone(),
@@ -544,15 +544,43 @@ impl AgentServerStore {
         cx.emit(AgentServersUpdated);
     }
 
-    pub fn node_runtime(&self) -> Option<NodeRuntime> {
-        match &self.state {
-            AgentServerStoreState::Local { node_runtime, .. } => Some(node_runtime.clone()),
-            _ => None,
+    pub fn prepare_login_command(
+        &self,
+        mut login: task::SpawnInTerminal,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<task::SpawnInTerminal>> {
+        if login.command.as_deref() != Some("node") {
+            return Task::ready(Ok(login));
         }
+        let AgentServerStoreState::Local {
+            managed_resources: resources,
+            ..
+        } = &self.state
+        else {
+            return Task::ready(Ok(login));
+        };
+        let resources = resources.clone();
+        cx.spawn(async move |_, cx| {
+            let path = ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                &resources,
+                "node".into(),
+                node_runtime::NodeBinaryPath,
+                managed_resources::ResourceExecutionBill {
+                    root: managed_resources::ExecutionBillRoot::AgentServer {
+                        name: "Agent login".into(),
+                    },
+                    reasoning: vec!["Run the agent's terminal login command".into()],
+                },
+                cx,
+            )
+            .await??;
+            login.command = Some(path.to_string_lossy().into_owned());
+            Ok(login)
+        })
     }
 
     pub fn local(
-        node_runtime: NodeRuntime,
+        managed_resources: Entity<ManagedResourceStore>,
         fs: Arc<dyn Fs>,
         project_environment: Entity<ProjectEnvironment>,
         http_client: Arc<dyn HttpClient>,
@@ -568,7 +596,7 @@ impl AgentServerStore {
         }
         let mut this = Self {
             state: AgentServerStoreState::Local {
-                node_runtime,
+                managed_resources,
                 fs,
                 project_environment,
                 http_client,
@@ -1391,7 +1419,7 @@ async fn stale_archive_cache_entries(
 struct LocalRegistryArchiveAgent {
     fs: Arc<dyn Fs>,
     http_client: Arc<dyn HttpClient>,
-    node_runtime: NodeRuntime,
+    managed_resources: Entity<ManagedResourceStore>,
     registry_id: Arc<str>,
     project_environment: Entity<ProjectEnvironment>,
     installation_dir: PathBuf,
@@ -1431,7 +1459,7 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
     ) -> Task<Result<ResolvedAgentServerCommand>> {
         let fs = self.fs.clone();
         let http_client = self.http_client.clone();
-        let node_runtime = self.node_runtime.clone();
+        let managed_resources = self.managed_resources.clone();
         let registry_id = self.registry_id.clone();
         let project_environment = self.project_environment.downgrade();
         let installation_dir = self.installation_dir.clone();
@@ -1538,18 +1566,19 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
             let cmd = &target_config.cmd;
 
             let cmd_path = if cmd == "node" {
-                node_runtime
-                    .execute_command(
-                        node_runtime::NodeBinaryPath,
-                        node_runtime::ResourceExecutionBill {
-                            root: node_runtime::ExecutionBillRoot::AgentServer {
-                                name: registry_id.into(),
-                            },
-                            reasoning: vec!["Start the registry agent".into()],
+                ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                    &managed_resources,
+                    "node".into(),
+                    node_runtime::NodeBinaryPath,
+                    managed_resources::ResourceExecutionBill {
+                        root: managed_resources::ExecutionBillRoot::AgentServer {
+                            name: registry_id.into(),
                         },
-                        cx,
-                    )
-                    .await??
+                        reasoning: vec!["Start the registry agent".into()],
+                    },
+                    cx,
+                )
+                .await??
             } else {
                 if cmd.contains("..") {
                     anyhow::bail!("command path cannot contain '..': {}", cmd);
@@ -1607,7 +1636,7 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
 
 struct LocalRegistryNpxAgent {
     fs: Arc<dyn Fs>,
-    node_runtime: NodeRuntime,
+    managed_resources: Entity<ManagedResourceStore>,
     project_environment: Entity<ProjectEnvironment>,
     registry_id: Arc<str>,
     version: SharedString,
@@ -1638,7 +1667,7 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
         cx: &mut AsyncApp,
     ) -> Task<Result<ResolvedAgentServerCommand>> {
         let fs = self.fs.clone();
-        let node_runtime = self.node_runtime.clone();
+        let managed_resources = self.managed_resources.clone();
         let project_environment = self.project_environment.downgrade();
         let registry_id = self.registry_id.clone();
         let package = self.package.clone();
@@ -1668,11 +1697,11 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
 
             let (package_name, package_spec) = bounded_npm_package_spec(&package);
             let node_modules_dir = install_dir.join("node_modules");
-            let bill = node_runtime::ResourceExecutionBill {
-                root: node_runtime::ExecutionBillRoot::AgentServer { name: registry_id.into() },
+            let bill = managed_resources::ResourceExecutionBill {
+                root: managed_resources::ExecutionBillRoot::AgentServer { name: registry_id.into() },
                 reasoning: vec!["Set up the registry agent".into()],
             };
-            install_npx_package(&node_runtime, &install_dir, &package_spec, &bill, cx).await?;
+            install_npx_package(&managed_resources, &install_dir, &package_spec, &bill, cx).await?;
             if let Some(incomplete_package_dir) =
                 find_incomplete_npm_package(fs.as_ref(), &node_modules_dir).await?
             {
@@ -1688,12 +1717,12 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
                 )
                 .await
                 .with_context(|| format!("removing {node_modules_dir:?}"))?;
-                install_npx_package(&node_runtime, &install_dir, &package_spec, &bill, cx).await?;
+                install_npx_package(&managed_resources, &install_dir, &package_spec, &bill, cx).await?;
             }
             let executable =
                 node_runtime::read_package_executable(node_modules_dir, package_name).await?;
 
-            let node_binary = node_runtime.execute_command(node_runtime::NodeBinaryPath, bill, cx).await??;
+            let node_binary = ManagedResourceStore::execute::<node_runtime::Npm, _>(&managed_resources, "node".into(), node_runtime::NodeBinaryPath, bill, cx).await??;
             env.extend(node_runtime::npm_command_env(&node_binary));
             env.extend(distribution_env);
             env.extend(extra_env);
@@ -1735,23 +1764,24 @@ fn npx_install_lock(install_dir: &Path) -> Arc<async_lock::Mutex<()>> {
 }
 
 async fn install_npx_package(
-    node_runtime: &NodeRuntime,
+    managed_resources: &Entity<ManagedResourceStore>,
     install_dir: &Path,
     package_spec: &str,
-    bill: &node_runtime::ResourceExecutionBill,
+    bill: &managed_resources::ResourceExecutionBill,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    node_runtime
-        .execute_command(
-            node_runtime::RunNpmSubcommand {
-                directory: Some(install_dir.to_path_buf()),
-                subcommand: "install".into(),
-                args: vec![package_spec.into(), "--save-exact".into()],
-            },
-            bill.clone(),
-            cx,
-        )
-        .await??;
+    ManagedResourceStore::execute::<node_runtime::Npm, _>(
+        managed_resources,
+        "node".into(),
+        node_runtime::RunNpmSubcommand {
+            directory: Some(install_dir.to_path_buf()),
+            subcommand: "install".into(),
+            args: vec![package_spec.into(), "--save-exact".into()],
+        },
+        bill.clone(),
+        cx,
+    )
+    .await??;
     Ok(())
 }
 
@@ -2064,7 +2094,6 @@ mod tests {
     use gpui::TestAppContext;
     #[cfg(feature = "test-support")]
     use http_client::{AsyncBody, FakeHttpClient, Response};
-    use node_runtime::NodeRuntime;
     use settings::Settings as _;
 
     #[cfg(feature = "test-support")]
@@ -2119,7 +2148,7 @@ mod tests {
             LocalRegistryArchiveAgent {
                 fs,
                 http_client,
-                node_runtime: NodeRuntime::unavailable(),
+                managed_resources: cx.new(|_| ManagedResourceStore::default()),
                 registry_id: "test-agent".into(),
                 project_environment,
                 installation_dir,
@@ -2202,7 +2231,7 @@ mod tests {
 
             cx.new(|cx| {
                 AgentServerStore::local(
-                    NodeRuntime::unavailable(),
+                    cx.new(|_| ManagedResourceStore::default()),
                     fs,
                     project_environment,
                     http_client,

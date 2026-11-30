@@ -49,7 +49,6 @@ log.workspace = true
 managed_resources.workspace = true
 menu.workspace = true
 markdown.workspace = true
-node_runtime.workspace = true
 parking_lot.workspace = true
 postage.workspace = true
 project.workspace = true

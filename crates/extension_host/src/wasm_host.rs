@@ -27,7 +27,6 @@ use language::LanguageName;
 use lsp::LanguageServerName;
 use managed_resources::ManagedResourceStore;
 use moka::sync::Cache;
-use node_runtime::NodeRuntime;
 use release_channel::ReleaseChannel;
 use semver::Version;
 use settings::Settings;
@@ -50,7 +49,6 @@ pub struct WasmHost {
     engine: Engine,
     release_channel: ReleaseChannel,
     http_client: Arc<dyn HttpClient>,
-    node_runtime: NodeRuntime,
     managed_resources: Entity<ManagedResourceStore>,
     pub(crate) proxy: Arc<ExtensionHostProxy>,
     fs: Arc<dyn Fs>,
@@ -613,7 +611,6 @@ impl WasmHost {
     pub fn new(
         fs: Arc<dyn Fs>,
         http_client: Arc<dyn HttpClient>,
-        node_runtime: NodeRuntime,
         managed_resources: Entity<ManagedResourceStore>,
         proxy: Arc<ExtensionHostProxy>,
         work_dir: PathBuf,
@@ -633,7 +630,6 @@ impl WasmHost {
             fs,
             work_dir,
             http_client,
-            node_runtime,
             managed_resources,
             proxy,
             release_channel: ReleaseChannel::global(cx),
@@ -1043,7 +1039,6 @@ mod tests {
     use fs::FakeFs;
     use gpui::{AppContext as _, TestAppContext};
     use http_client::FakeHttpClient;
-    use node_runtime::NodeRuntime;
     use serde_json::json;
     use settings::SettingsStore;
 
@@ -1080,7 +1075,6 @@ mod tests {
             WasmHost::new(
                 fs.clone(),
                 FakeHttpClient::with_200_response(),
-                NodeRuntime::unavailable(),
                 cx.new(|_| {
                     ManagedResourceStore::new(Default::default(), |_, _| {
                         Task::ready(managed_resources::ResourcePermission::Allowed)

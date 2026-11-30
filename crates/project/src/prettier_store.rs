@@ -19,7 +19,7 @@ use language::{
     language_settings::{Formatter, LanguageSettings},
 };
 use lsp::{LanguageServer, LanguageServerId, LanguageServerName};
-use node_runtime::NodeRuntime;
+use managed_resources::ManagedResourceStore;
 use paths::default_prettier_dir;
 use prettier::Prettier;
 use settings::Settings;
@@ -32,7 +32,7 @@ use crate::{
 };
 
 pub struct PrettierStore {
-    node: NodeRuntime,
+    node: Entity<ManagedResourceStore>,
     fs: Arc<dyn Fs>,
     languages: Arc<LanguageRegistry>,
     worktree_store: Entity<WorktreeStore>,
@@ -55,7 +55,7 @@ impl EventEmitter<PrettierStoreEvent> for PrettierStore {}
 
 impl PrettierStore {
     pub fn new(
-        node: NodeRuntime,
+        node: Entity<ManagedResourceStore>,
         fs: Arc<dyn Fs>,
         languages: Arc<LanguageRegistry>,
         worktree_store: Entity<WorktreeStore>,
@@ -276,7 +276,7 @@ impl PrettierStore {
     }
 
     fn start_prettier(
-        node: NodeRuntime,
+        node: Entity<ManagedResourceStore>,
         prettier_dir: PathBuf,
         worktree_id: Option<WorktreeId>,
         cx: &mut Context<Self>,
@@ -315,7 +315,7 @@ impl PrettierStore {
     }
 
     fn start_default_prettier(
-        node: NodeRuntime,
+        node: Entity<ManagedResourceStore>,
         worktree_id: Option<WorktreeId>,
         cx: &mut Context<PrettierStore>,
     ) -> Task<anyhow::Result<PrettierTask>> {
@@ -834,7 +834,7 @@ impl DefaultPrettier {
 
     pub fn prettier_task(
         &mut self,
-        node: &NodeRuntime,
+        node: &Entity<ManagedResourceStore>,
         worktree_id: Option<WorktreeId>,
         cx: &mut Context<PrettierStore>,
     ) -> Option<Task<anyhow::Result<PrettierTask>>> {
@@ -852,7 +852,7 @@ impl DefaultPrettier {
 impl PrettierInstance {
     pub fn prettier_task(
         &mut self,
-        node: &NodeRuntime,
+        node: &Entity<ManagedResourceStore>,
         prettier_dir: Option<&Path>,
         worktree_id: Option<WorktreeId>,
         cx: &mut Context<PrettierStore>,
@@ -903,7 +903,7 @@ impl PrettierInstance {
 async fn install_prettier_packages(
     fs: &dyn Fs,
     plugins_to_install: HashSet<Arc<str>>,
-    node: NodeRuntime,
+    node: Entity<ManagedResourceStore>,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<()> {
     let packages_to_install = plugins_to_install
@@ -927,7 +927,9 @@ async fn install_prettier_packages(
     }
 
     log::info!("Installing default prettier and plugins: {packages_to_install:?}");
-    node.execute_command(
+    ManagedResourceStore::execute::<node_runtime::Npm, _>(
+        &node,
+        "node".into(),
         node_runtime::InstallNpmPackages {
             directory: default_prettier_dir.to_path_buf(),
             packages: packages_to_install
@@ -935,8 +937,8 @@ async fn install_prettier_packages(
                 .map(|package| (package, "latest".to_owned()))
                 .collect(),
         },
-        node_runtime::ResourceExecutionBill {
-            root: node_runtime::ExecutionBillRoot::Formatter {
+        managed_resources::ResourceExecutionBill {
+            root: managed_resources::ExecutionBillRoot::Formatter {
                 name: "Prettier".into(),
             },
             reasoning: vec!["Install Prettier and its plugins".into()],

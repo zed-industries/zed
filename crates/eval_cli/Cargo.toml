@@ -36,6 +36,7 @@ language_extension.workspace = true
 language_model.workspace = true
 language_models.workspace = true
 languages = { workspace = true, features = ["load-grammars"] }
+managed_resources.workspace = true
 node_runtime.workspace = true
 paths.workspace = true
 project.workspace = true

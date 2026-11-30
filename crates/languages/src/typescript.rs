@@ -10,7 +10,8 @@ use language::{
     LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain,
 };
 use lsp::{CodeActionKind, LanguageServerBinary, LanguageServerName, Uri};
-use node_runtime::{NodeRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
 use project::{Fs, lsp_store::language_server_settings};
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
@@ -606,7 +607,7 @@ static TYPESCRIPT_VERSION_REQ: LazyLock<VersionReq> =
 
 pub struct TypeScriptLspAdapter {
     fs: Arc<dyn Fs>,
-    node: NodeRuntime,
+    node: Entity<ManagedResourceStore>,
 }
 
 impl TypeScriptLspAdapter {
@@ -619,7 +620,7 @@ impl TypeScriptLspAdapter {
     const SERVER_NAME: LanguageServerName =
         LanguageServerName::new_static(Self::SERVER_PACKAGE_NAME);
 
-    pub fn new(node: NodeRuntime, fs: Arc<dyn Fs>) -> Self {
+    pub fn new(node: Entity<ManagedResourceStore>, fs: Arc<dyn Fs>) -> Self {
         TypeScriptLspAdapter { fs, node }
     }
 

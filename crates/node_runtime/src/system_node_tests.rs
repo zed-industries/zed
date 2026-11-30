@@ -6,6 +6,7 @@
 
 #![cfg(unix)]
 
+use crate as node_runtime;
 use anyhow::{Context as _, Result};
 use async_compression::futures::bufread::GzipEncoder;
 use futures::AsyncReadExt as _;
@@ -128,7 +129,7 @@ fn configured_runtime_keeps_node_available_when_npm_is_missing() -> Result<()> {
                 );
                 assert_eq!(runtime.binary_path().await?, node);
                 let error = runtime
-                    .npm_command(None, "info", &[])
+                    .run_npm_subcommand(None, "info", &[])
                     .await
                     .expect_err("npm is missing");
                 assert!(error.to_string().contains("finding npm executable"));
@@ -136,7 +137,11 @@ fn configured_runtime_keeps_node_available_when_npm_is_missing() -> Result<()> {
 
                 fs::write(&npm, "#!/bin/sh\npwd -P\n")?;
                 fs::set_permissions(&npm, fs::Permissions::from_mode(0o755))?;
-                let command = runtime.npm_command(None, "info", &[]).await?;
+                let command = runtime
+                    .instance()
+                    .await
+                    .npm_command(None, None, "info", &[])
+                    .await?;
                 assert_eq!(command.path, npm);
                 let output = runtime.run_npm_subcommand(None, "info", &[]).await?;
                 assert_eq!(
@@ -571,7 +576,11 @@ const CHILD: &str = "ZED_TEST_NODE_DISCOVERY_CHILD";
 fn run_child_test(test: &str, directory: &Path, inherited_path: &Path) -> Result<()> {
     let output = smol::block_on(
         util::command::new_command(env::current_exe()?)
-            .args(["--exact", test, "--nocapture"])
+            .args([
+                "--exact",
+                &format!("system_node_tests::{test}"),
+                "--nocapture",
+            ])
             .current_dir(directory)
             .env(CHILD, "1")
             .env("PATH", inherited_path)

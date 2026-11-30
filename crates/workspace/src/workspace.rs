@@ -79,7 +79,6 @@ use language::{Buffer, LanguageRegistry, Rope, language_settings::all_language_s
 use managed_resources::ResourcePermission;
 use managed_resources::{ManagedResourceStore, ResourcePermissions, StateUpdated};
 pub use modal_layer::*;
-use node_runtime::NodeRuntime;
 use notifications::{
     DetachAndPromptErr, Notifications, dismiss_app_notification,
     simple_message_notification::MessageNotification,
@@ -1398,7 +1397,6 @@ pub struct AppState {
     pub workspace_store: Entity<WorkspaceStore>,
     pub fs: Arc<dyn fs::Fs>,
     pub build_window_options: fn(Option<Uuid>, &mut App) -> WindowOptions,
-    pub node_runtime: NodeRuntime,
     pub managed_resources: Entity<ManagedResourceStore>,
     pub session: Entity<AppSession>,
 }
@@ -1516,7 +1514,6 @@ impl AppState {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test(cx: &mut App) -> Arc<Self> {
         use fs::Fs;
-        use node_runtime::NodeRuntime;
         use session::Session;
         use settings::SettingsStore;
 
@@ -1545,7 +1542,6 @@ impl AppState {
             languages,
             user_store,
             workspace_store,
-            node_runtime: NodeRuntime::unavailable(),
             build_window_options: |_, _| Default::default(),
             session,
         })
@@ -2310,7 +2306,7 @@ impl Workspace {
             .find_map(|path| util::paths::WslPath::from_path(path));
         let project_handle = Project::local(
             app_state.client.clone(),
-            app_state.node_runtime.clone(),
+            app_state.managed_resources.clone(),
             app_state.user_store.clone(),
             app_state.languages.clone(),
             app_state.fs.clone(),
@@ -8932,7 +8928,6 @@ impl Workspace {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        use node_runtime::NodeRuntime;
         use session::Session;
 
         let client = project.read(cx).client();
@@ -8951,7 +8946,6 @@ impl Workspace {
             user_store,
             fs: project.read(cx).fs().clone(),
             build_window_options: |_, _| Default::default(),
-            node_runtime: NodeRuntime::unavailable(),
             session,
         });
         let workspace = Self::new(Default::default(), project, app_state, window, cx);
@@ -11770,7 +11764,7 @@ pub fn open_workspace_by_id(
 ) -> Task<anyhow::Result<WindowHandle<MultiWorkspace>>> {
     let project_handle = Project::local(
         app_state.client.clone(),
-        app_state.node_runtime.clone(),
+        app_state.managed_resources.clone(),
         app_state.user_store.clone(),
         app_state.languages.clone(),
         app_state.fs.clone(),
@@ -12159,7 +12153,7 @@ pub fn open_remote_project_with_new_connection(
             project::Project::remote(
                 session,
                 app_state.client.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 app_state.user_store.clone(),
                 app_state.languages.clone(),
                 app_state.fs.clone(),
@@ -13412,7 +13406,7 @@ mod tests {
                     assert_eq!(workspace.notification_views().len(), 1);
                     workspace.notification_views()[0]
                         .clone()
-                        .downcast::<crate::notifications::simple_message_notification::MessageNotification>()
+                        .downcast::<crate::notifications::ResourceApprovalNotification>()
                         .expect("approval notification")
                 });
                 if answer == "Dismiss" {
@@ -13510,6 +13504,143 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    async fn managed_resource_approvals_share_a_queue(cx: &mut TestAppContext) {
+        use managed_resources::{
+            ExecutionBillRoot, NpmResourceId, ResourceExecutionBill, ResourceId,
+            ResourcePermissionRequest,
+        };
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::test_new(project, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+        let store = cx.update(|_, cx| AppState::create_managed_resources(fs, cx));
+        let request = |name: &str, cx: &mut gpui::VisualTestContext| {
+            TestAppContext::update(cx, |cx| {
+                crate::notifications::request_resource_approval(
+                    ResourcePermissionRequest::ExecuteCommand {
+                        resource: ResourceId::Npm {
+                            payload: NpmResourceId {
+                                name: "node".into(),
+                            },
+                        },
+                        description: format!("run {name}").into(),
+                        payload: serde_json::json!("run"),
+                        bill: ResourceExecutionBill {
+                            root: ExecutionBillRoot::Extension { id: name.into() },
+                            reasoning: vec![format!("Set up {name}").into()],
+                        },
+                    },
+                    store.downgrade(),
+                    cx,
+                )
+            })
+        };
+        let click = |label, cx: &mut gpui::VisualTestContext| {
+            let bounds = cx.debug_bounds(label).expect("visible button");
+            cx.simulate_click(
+                gpui::point(bounds.left() + px(12.), bounds.center().y),
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+        };
+
+        let mut first = request("eslint", cx);
+        cx.run_until_parked();
+        let notification_ids = workspace.read_with(cx, |workspace, _| workspace.notification_ids());
+        assert_eq!(notification_ids.len(), 1);
+        click("Permission details toggle", cx);
+        let cancelled = request("cancelled", cx);
+        let mut second = request("tailwind", cx);
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.notification_ids()),
+            notification_ids
+        );
+        assert!(cx.debug_bounds("Resource approvals: 3").is_some());
+        assert!(
+            cx.debug_bounds("Permission details").is_some(),
+            "new requests must not reset the current card"
+        );
+        click("ICON-ChevronLeft", cx);
+        assert!(cx.debug_bounds("Approval 1 of 3").is_some());
+        click("ICON-ChevronRight", cx);
+        assert!(cx.debug_bounds("Approval 2 of 3").is_some());
+        assert!(cx.debug_bounds("Permission details").is_none());
+        click("ICON-ChevronRight", cx);
+        assert!(cx.debug_bounds("Approval 3 of 3").is_some());
+        click("ICON-ChevronRight", cx);
+        assert!(cx.debug_bounds("Approval 3 of 3").is_some());
+        click("ICON-ChevronLeft", cx);
+        assert!(cx.debug_bounds("Approval 2 of 3").is_some());
+        click("ICON-ChevronRight", cx);
+        click("Permission details toggle", cx);
+        assert!((&mut first).now_or_never().is_none());
+        assert!(
+            (&mut second).now_or_never().is_none(),
+            "navigation must not answer a request"
+        );
+        drop(cancelled);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Approval 2 of 2").is_some());
+        assert!(
+            cx.debug_bounds("Permission details").is_some(),
+            "removing an earlier request must preserve the selection"
+        );
+        let arriving = request("arriving", cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Approval 2 of 3").is_some());
+        drop(arriving);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Approval 2 of 2").is_some());
+        click("Allow", cx);
+        assert_eq!(second.await, ResourcePermission::Allowed);
+        assert!(
+            (&mut first).now_or_never().is_none(),
+            "allow only the displayed request"
+        );
+        assert!(cx.debug_bounds("Resource approvals: 1").is_some());
+        assert!(cx.debug_bounds("ICON-ChevronRight").is_none());
+        assert!(cx.debug_bounds("Permission details").is_none());
+        click("Deny", cx);
+        assert_eq!(first.await, ResourcePermission::Denied);
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()));
+
+        let cancelled_front = request("cancelled-front", cx);
+        let third = request("json", cx);
+        cx.run_until_parked();
+        drop(cancelled_front);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Resource approvals: 1").is_some());
+        let fourth = request("emmet", cx);
+        cx.run_until_parked();
+        click("ICON-Close", cx);
+        assert_eq!(third.await, ResourcePermission::Denied);
+        assert_eq!(fourth.await, ResourcePermission::Denied);
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()));
+
+        let remaining = request("remaining", cx);
+        let cancelled_last = request("cancelled-last", cx);
+        cx.run_until_parked();
+        click("ICON-ChevronRight", cx);
+        drop(cancelled_last);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Resource approvals: 1").is_some());
+        click("Deny", cx);
+        assert_eq!(remaining.await, ResourcePermission::Denied);
+
+        drop(request("cancelled-before-poll", cx));
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()));
     }
 
     #[gpui::test]

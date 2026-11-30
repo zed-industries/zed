@@ -827,9 +827,7 @@ impl WasmState {
         > + Send,
         reason: String,
     ) -> Result<Output> {
-        let options = self.host.node_runtime.acquisition_options().await?;
         let store = self.host.managed_resources.clone();
-        let http = self.host.http_client.clone();
         let bill = managed_resources::ResourceExecutionBill {
             root: managed_resources::ExecutionBillRoot::Extension {
                 id: self.manifest.id.clone().into(),
@@ -838,15 +836,13 @@ impl WasmState {
         };
         let task = self
             .on_main_thread(async move |cx| {
-                store.update(cx, |store, cx| {
-                    store.execute_command::<node_runtime::Npm, _>(
-                        "node".to_owned(),
-                        std::rc::Rc::new(node_runtime::NpmContext { http, options }),
-                        bill,
-                        command,
-                        cx,
-                    )
-                })
+                managed_resources::ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                    &store,
+                    "node".into(),
+                    command,
+                    bill,
+                    cx,
+                )
             })
             .await;
         task.await?
@@ -864,7 +860,7 @@ mod npm_tests {
     use managed_resources::{
         ExecutionBillRoot, ManagedResourceStore, ResourcePermission, ResourcePermissionRequest,
     };
-    use node_runtime::{NodeBinaryOptions, NodeRuntime};
+    use node_runtime::{NodeBinaryOptions, Npm};
     use serde_json::json;
     use std::{cell::Cell, os::unix::fs::PermissionsExt, rc::Rc};
 
@@ -925,10 +921,17 @@ echo v22.0.0
                     })
                 })
             });
+            store.update(cx, |store, _| {
+                Npm::register(
+                    store,
+                    Arc::new(::http_client::BlockedHttpClient),
+                    None,
+                    options,
+                )
+            });
             WasmHost::new(
                 fs::FakeFs::new(cx.background_executor().clone()),
                 Arc::new(::http_client::BlockedHttpClient),
-                NodeRuntime::new(Arc::new(::http_client::BlockedHttpClient), None, options),
                 store,
                 Arc::new(extension::ExtensionHostProxy::default()),
                 directory.path().to_path_buf(),
@@ -950,10 +953,23 @@ echo v22.0.0
             language_server_status_source: None,
         };
         assert!(
-            NodeRuntime::unavailable()
-                .npm_package_installed_version(&state.work_dir(), "test-package")
-                .await
-                .is_err(),
+            ManagedResourceStore::execute::<Npm, _>(
+                &cx.new(|_| ManagedResourceStore::default()),
+                "node".into(),
+                node_runtime::InstalledNpmPackageVersion {
+                    directory: state.work_dir(),
+                    package: "test-package".into()
+                },
+                managed_resources::ResourceExecutionBill {
+                    root: ExecutionBillRoot::Extension {
+                        id: "test-extension".into()
+                    },
+                    reasoning: vec![]
+                },
+                &mut cx.to_async(),
+            )
+            .await
+            .is_err(),
             "an installed package must not bypass runtime acquisition"
         );
         assert!(

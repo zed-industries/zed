@@ -70,6 +70,152 @@ pub trait Notification:
 
 pub struct SuppressEvent;
 
+struct PendingResourceApproval {
+    id: usize,
+    request: managed_resources::ResourcePermissionRequest,
+    store: WeakEntity<managed_resources::ManagedResourceStore>,
+    sender: futures::channel::oneshot::Sender<managed_resources::ResourcePermission>,
+    _cancellation: Task<()>,
+}
+
+pub(crate) struct ResourceApprovalNotification {
+    pending: std::collections::VecDeque<PendingResourceApproval>,
+    next_id: usize,
+    selected: usize,
+    expanded: bool,
+    focus_handle: FocusHandle,
+}
+
+impl EventEmitter<DismissEvent> for ResourceApprovalNotification {}
+impl EventEmitter<SuppressEvent> for ResourceApprovalNotification {}
+impl Notification for ResourceApprovalNotification {}
+
+impl Focusable for ResourceApprovalNotification {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ResourceApprovalNotification {
+    fn enqueue(
+        &mut self,
+        request: managed_resources::ResourcePermissionRequest,
+        store: WeakEntity<managed_resources::ManagedResourceStore>,
+        sender: futures::channel::oneshot::Sender<managed_resources::ResourcePermission>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let cancellation = cx.spawn(async move |this, cx| {
+            futures::future::poll_fn(|task_cx| {
+                this.update(cx, |this, _| {
+                    this.pending
+                        .iter_mut()
+                        .find(|entry| entry.id == id)
+                        .map_or(std::task::Poll::Ready(()), |entry| {
+                            entry.sender.poll_canceled(task_cx)
+                        })
+                })
+                .unwrap_or(std::task::Poll::Ready(()))
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                if let Some(index) = this.pending.iter().position(|entry| entry.id == id) {
+                    this.remove_request(index);
+                }
+                this.changed(cx);
+            })
+            .log_err();
+        });
+        self.pending.push_back(PendingResourceApproval {
+            id,
+            request,
+            store,
+            sender,
+            _cancellation: cancellation,
+        });
+        cx.notify();
+    }
+
+    fn remove_request(&mut self, index: usize) -> Option<PendingResourceApproval> {
+        let entry = self.pending.remove(index)?;
+        if index < self.selected {
+            self.selected -= 1;
+        } else if index == self.selected {
+            self.selected = self.selected.min(self.pending.len().saturating_sub(1));
+            self.expanded = false;
+        }
+        Some(entry)
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.pending.len() && index != self.selected {
+            self.selected = index;
+            self.expanded = false;
+            cx.notify();
+        }
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_empty() {
+            cx.emit(DismissEvent);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
+        for entry in self.pending.drain(..) {
+            if entry
+                .sender
+                .send(managed_resources::ResourcePermission::Denied)
+                .is_err()
+            {
+                log::debug!("Resource approval request was cancelled");
+            }
+        }
+        self.changed(cx);
+    }
+
+    fn respond(
+        &mut self,
+        id: usize,
+        permission: managed_resources::ResourcePermission,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .pending
+            .get(self.selected)
+            .is_some_and(|entry| entry.id == id)
+        {
+            return;
+        }
+        if let Some(entry) = self.remove_request(self.selected) {
+            if !entry.sender.is_canceled() {
+                let permission = if remember
+                    && entry
+                        .store
+                        .update(cx, |store, cx| {
+                            store.remember_permission(&entry.request, permission, cx)
+                        })
+                        .log_err()
+                        .and_then(|result| result.log_err())
+                        .is_none()
+                {
+                    managed_resources::ResourcePermission::Denied
+                } else {
+                    permission
+                };
+                if entry.sender.send(permission).is_err() {
+                    log::debug!("Resource approval request was cancelled");
+                }
+            }
+        }
+        self.expanded = false;
+        self.changed(cx);
+    }
+}
+
 pub(crate) fn request_resource_approval(
     request: managed_resources::ResourcePermissionRequest,
     store: WeakEntity<managed_resources::ManagedResourceStore>,
@@ -89,106 +235,224 @@ pub(crate) fn request_resource_approval(
         return Task::ready(ResourcePermission::Denied);
     };
     let (sender, receiver) = futures::channel::oneshot::channel();
-    let sender = Arc::new(Mutex::new(Some(sender)));
-    let dismissed = sender.clone();
-    let expanded = std::rc::Rc::new(std::cell::Cell::new(false));
-    let notification = cx.new(|cx| {
-        simple_message_notification::MessageNotification::new_from_builder(cx, move |window, cx| {
-            let mut text = String::new();
-            let runs = request.summary().0.into_iter().map(|span| {
+    window
+        .update(cx, |multi_workspace, _, cx| {
+            multi_workspace.workspace().update(cx, |workspace, cx| {
+                let existing = workspace.notifications.iter().find_map(|(_, view)| {
+                    view.clone().downcast::<ResourceApprovalNotification>().ok()
+                });
+                let notification = existing.unwrap_or_else(|| {
+                    let notification = cx.new(|cx| ResourceApprovalNotification {
+                        pending: Default::default(),
+                        next_id: 0,
+                        selected: 0,
+                        expanded: false,
+                        focus_handle: cx.focus_handle(),
+                    });
+                    workspace.show_notification(
+                        NotificationId::unique::<ResourceApprovalNotification>(),
+                        cx,
+                        |_| notification.clone(),
+                    );
+                    notification
+                });
+                notification.update(cx, |notification, cx| {
+                    notification.enqueue(request, store, sender, cx)
+                });
+            });
+        })
+        .log_err();
+    cx.spawn(async move |_| receiver.await.unwrap_or(ResourcePermission::Denied))
+}
+
+impl Render for ResourceApprovalNotification {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use managed_resources::ResourcePermission;
+        let Some(entry) = self.pending.get(self.selected) else {
+            return div().into_any_element();
+        };
+        let request = &entry.request;
+        let id = entry.id;
+        let pending_count = self.pending.len();
+        let selected = self.selected;
+        let mut text = String::new();
+        let runs = request
+            .summary()
+            .0
+            .into_iter()
+            .map(|span| {
                 use managed_resources::PermissionText;
-                let (PermissionText::Plain(value) | PermissionText::Emphasis(value) | PermissionText::Code(value)) = &span;
+                let (PermissionText::Plain(value)
+                | PermissionText::Emphasis(value)
+                | PermissionText::Code(value)) = &span;
                 let mut run = window.text_style().to_run(value.len());
                 match &span {
                     PermissionText::Emphasis(_) => run.font.weight = gpui::FontWeight::SEMIBOLD,
-                    PermissionText::Code(_) => run.font = ThemeSettings::get_global(cx).buffer_font.clone(),
+                    PermissionText::Code(_) => {
+                        run.font = ThemeSettings::get_global(cx).buffer_font.clone()
+                    }
                     PermissionText::Plain(_) => {}
                 }
                 text.push_str(value);
                 run
-            }).collect();
-            let show_details = expanded.get();
-            let expanded = expanded.clone();
-            let controls = h_flex().gap_2().flex_wrap().children([
-                    ("Allow", ResourcePermission::Allowed),
-                    ("Deny", ResourcePermission::Denied),
-                ].into_iter().map(|(label, permission)| {
-                    let button = |remember| {
-                    let sender = sender.clone();
-                    let store = store.clone();
-                    let request = request.clone();
-                        Button::new((label, usize::from(remember)), if remember { "Always" } else { label })
-                            .label_size(LabelSize::Small)
-                            .when(!remember, |button| button.style(ButtonStyle::Tinted(
-                                if permission == ResourcePermission::Allowed { TintColor::Success } else { TintColor::Error }
-                            )))
-                            .color(if remember { Color::Muted } else if permission == ResourcePermission::Allowed { Color::Success } else { Color::Error })
-                            .when(remember, |button| button.tooltip(Tooltip::text(format!(
-                                "{label} this operation for this resource from any requester. Saved in your user settings."
-                            ))))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                if let Some(sender) = sender.lock().take() {
-                                    if !sender.is_canceled() {
-                                        let permission = if remember && store
-                                            .update(cx, |store, cx| store.remember_permission(&request, permission, cx))
-                                            .log_err().and_then(|result| result.log_err()).is_none()
-                                        {
-                                            ResourcePermission::Denied
-                                        } else {
-                                            permission
-                                        };
-                                        sender.send(permission).unwrap_or_else(|_| {
-                                            log::debug!("Resource approval request was cancelled");
-                                        });
-                                    }
-                                }
-                                cx.emit(DismissEvent);
-                            }))
-                    };
-                    div().debug_selector(move || label.to_owned()).child(
-                        SplitButton::new(button(false),
-                            div().debug_selector(move || format!("{label} Always"))
-                                .child(button(true)).into_any_element())
-                            .style(SplitButtonStyle::Outlined)
-                    )
-                }));
-            v_flex()
-                .gap_2()
-                .child(LabelLike::new().child(gpui::StyledText::new(text).with_runs(runs)))
-                .child(div().debug_selector(|| "Permission details toggle".to_owned()).child(Button::new("permission-details", if show_details { "Hide details" } else { "Details" })
-                    .label_size(LabelSize::Small).color(Color::Muted)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        expanded.set(!expanded.get());
-                        cx.notify();
-                    }))))
-                .when(show_details, |this| this.child(div().debug_selector(|| "Permission details".to_owned()).child(Label::new(request.details()).size(LabelSize::Small).color(Color::Muted))))
-                .child(controls)
-                .into_any_element()
             })
-            .with_title("Permission required")
-            .show_suppress_button(false)
-    });
-    cx.subscribe(&notification, move |_, _: &DismissEvent, _| {
-        if let Some(sender) = dismissed.lock().take() {
-            sender.send(ResourcePermission::Denied).unwrap_or_else(|_| {
-                log::debug!("Resource approval request was cancelled");
-            });
-        }
-    })
-    .detach();
-    let id = NotificationId::composite::<managed_resources::ResourcePermissionRequest>((
-        "resource-approval",
-        notification.entity_id(),
-    ));
-    window
-        .update(cx, |multi_workspace, _, cx| {
-            multi_workspace.workspace().update(cx, |workspace, cx| {
-                workspace.show_notification(id, cx, |_| notification);
-            });
-        })
-        .log_err();
-    // Closing the notification or its workspace drops the sender and denies the request.
-    cx.spawn(async move |_| receiver.await.unwrap_or(ResourcePermission::Denied))
+            .collect();
+        let show_details = self.expanded;
+        let controls = h_flex().gap_2().flex_wrap().children(
+            [
+                ("Allow", ResourcePermission::Allowed),
+                ("Deny", ResourcePermission::Denied),
+            ]
+            .into_iter()
+            .map(|(label, permission)| {
+                let button =
+                    |remember| {
+                        Button::new(
+                            (label, usize::from(remember)),
+                            if remember { "Always" } else { label },
+                        )
+                        .label_size(LabelSize::Small)
+                        .when(!remember, |button| {
+                            button.style(ButtonStyle::Tinted(
+                                if permission == ResourcePermission::Allowed {
+                                    TintColor::Success
+                                } else {
+                                    TintColor::Error
+                                },
+                            ))
+                        })
+                        .color(if remember {
+                            Color::Muted
+                        } else if permission == ResourcePermission::Allowed {
+                            Color::Success
+                        } else {
+                            Color::Error
+                        })
+                        .when(remember, |button| {
+                            button.tooltip(Tooltip::text(format!(
+                                "{label} this operation for this resource from any requester."
+                            )))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.respond(id, permission, remember, cx)
+                        }))
+                    };
+                div().debug_selector(move || label.to_owned()).child(
+                    SplitButton::new(
+                        button(false),
+                        div()
+                            .debug_selector(move || format!("{label} Always"))
+                            .child(button(true))
+                            .into_any_element(),
+                    )
+                    .style(SplitButtonStyle::Outlined),
+                )
+            }),
+        );
+        v_flex()
+            .id("resource-approval-queue")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| this.dismiss(cx)))
+            .occlude()
+            .p_3()
+            .elevation_3(cx)
+            .max_h(vh(0.6, window))
+            .overflow_y_scroll()
+            .gap_2()
+            .child(
+                h_flex()
+                    .debug_selector(move || format!("Resource approvals: {pending_count}"))
+                    .justify_between()
+                    .gap_2()
+                    .child(Label::new("Permission required"))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .when(pending_count > 1, |this| {
+                                this.child(
+                                    IconButton::new(
+                                        "previous-resource-approval",
+                                        IconName::ChevronLeft,
+                                    )
+                                    .icon_size(IconSize::Small)
+                                    .disabled(selected == 0)
+                                    .tooltip(Tooltip::text("Previous request"))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.select(this.selected.saturating_sub(1), cx)
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("Approval {} of {pending_count}", selected + 1)
+                                        })
+                                        .child(
+                                            Label::new(format!(
+                                                "{} of {pending_count}",
+                                                selected + 1
+                                            ))
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                        ),
+                                )
+                                .child(
+                                    IconButton::new(
+                                        "next-resource-approval",
+                                        IconName::ChevronRight,
+                                    )
+                                    .icon_size(IconSize::Small)
+                                    .disabled(selected + 1 == pending_count)
+                                    .tooltip(Tooltip::text("Next request"))
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.select(this.selected + 1, cx),
+                                    )),
+                                )
+                            })
+                            .child(
+                                IconButton::new("dismiss-resource-approvals", IconName::Close)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Deny all pending requests"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
+                            ),
+                    ),
+            )
+            .child(LabelLike::new().child(gpui::StyledText::new(text).with_runs(runs)))
+            .child(
+                div()
+                    .debug_selector(|| "Permission details toggle".to_owned())
+                    .child(
+                        Button::new(
+                            "permission-details",
+                            if show_details {
+                                "Hide details"
+                            } else {
+                                "Details"
+                            },
+                        )
+                        .label_size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.expanded = !this.expanded;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .when(show_details, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "Permission details".to_owned())
+                        .child(
+                            Label::new(request.details())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+            })
+            .child(controls)
+            .into_any_element()
+    }
 }
 
 impl Workspace {

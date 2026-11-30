@@ -48,7 +48,7 @@ use remote::RemoteConnectionOptions;
 use reqwest_client::ReqwestClient;
 
 use assets::Assets;
-use node_runtime::{NodeBinaryOptions, NodeRuntime};
+use node_runtime::{NodeBinaryOptions, Npm};
 use parking_lot::Mutex;
 use project::{Project, ProjectGroupKey, project_settings::ProjectSettings, trusted_worktrees};
 use recent_projects::{RemoteSettings, open_remote_project};
@@ -568,11 +568,12 @@ fn main() {
         ui::observe_scrollbar_settings::<SettingsStore>(cx);
 
         let managed_resources = AppState::create_managed_resources(fs.clone(), cx);
-        let node_runtime = NodeRuntime::new(client.http_client(), Some(shell_env_loaded_rx), rx)
-            .with_managed_resources(managed_resources.clone());
+        managed_resources.update(cx, |store, _| {
+            Npm::register(store, client.http_client(), Some(shell_env_loaded_rx), rx)
+        });
 
         debug_adapter_extension::init(extension_host_proxy.clone(), cx);
-        languages::init(languages.clone(), fs.clone(), node_runtime.clone(), cx);
+        languages::init(languages.clone(), fs.clone(), managed_resources.clone(), cx);
         let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
         let workspace_store = cx.new(|cx| WorkspaceStore::new(client.clone(), cx));
 
@@ -663,7 +664,6 @@ fn main() {
             fs: fs.clone(),
             build_window_options,
             workspace_store,
-            node_runtime,
             session: app_session,
         });
         AppState::set_global(app_state.clone(), cx);
@@ -677,7 +677,6 @@ fn main() {
             extension_host_proxy.clone(),
             app_state.fs.clone(),
             app_state.client.clone(),
-            app_state.node_runtime.clone(),
             app_state.managed_resources.clone(),
             cx,
         );

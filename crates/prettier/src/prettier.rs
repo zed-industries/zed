@@ -5,7 +5,7 @@ use gpui::{AsyncApp, Entity};
 use language::language_settings::{LanguageSettings, PrettierSettings};
 use language::{Buffer, Diff, Language, OffsetUtf16};
 use lsp::{LanguageServer, LanguageServerId};
-use node_runtime::NodeRuntime;
+use managed_resources::ManagedResourceStore;
 use paths::default_prettier_dir;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -275,7 +275,7 @@ impl Prettier {
     pub async fn start(
         _: LanguageServerId,
         prettier_dir: PathBuf,
-        _: NodeRuntime,
+        _: gpui::Entity<ManagedResourceStore>,
         _: Duration,
         _: AsyncApp,
     ) -> anyhow::Result<Self> {
@@ -289,7 +289,7 @@ impl Prettier {
     pub async fn start(
         server_id: LanguageServerId,
         prettier_dir: PathBuf,
-        node: NodeRuntime,
+        node: gpui::Entity<ManagedResourceStore>,
         request_timeout: Duration,
         mut cx: AsyncApp,
     ) -> anyhow::Result<Self> {
@@ -306,18 +306,19 @@ impl Prettier {
             "no prettier server package found at {prettier_server:?}"
         );
 
-        let node_path = node
-            .execute_command(
-                node_runtime::NodeBinaryPath,
-                node_runtime::ResourceExecutionBill {
-                    root: node_runtime::ExecutionBillRoot::Formatter {
-                        name: "Prettier".into(),
-                    },
-                    reasoning: vec!["Start the Prettier server".into()],
+        let node_path = ManagedResourceStore::execute::<node_runtime::Npm, _>(
+            &node,
+            "node".into(),
+            node_runtime::NodeBinaryPath,
+            managed_resources::ResourceExecutionBill {
+                root: managed_resources::ExecutionBillRoot::Formatter {
+                    name: "Prettier".into(),
                 },
-                &mut cx,
-            )
-            .await??;
+                reasoning: vec!["Start the Prettier server".into()],
+            },
+            &mut cx,
+        )
+        .await??;
         let server_name = LanguageServerName("prettier".into());
         let server_binary = LanguageServerBinary {
             path: node_path,

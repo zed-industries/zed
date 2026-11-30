@@ -18,6 +18,7 @@ default = []
 [dev-dependencies]
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+jsonschema.workspace = true
 language = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
@@ -31,6 +32,8 @@ extension.workspace = true
 feature_flags.workspace = true
 gpui.workspace = true
 language.workspace = true
+managed_resources.workspace = true
+node_runtime.workspace = true
 paths.workspace = true
 project.workspace = true
 schemars.workspace = true

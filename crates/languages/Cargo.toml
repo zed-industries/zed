@@ -38,6 +38,7 @@ json_schema_store.workspace = true
 language.workspace = true
 log.workspace = true
 lsp.workspace = true
+managed_resources.workspace = true
 node_runtime.workspace = true
 parking_lot.workspace = true
 pet-conda.workspace = true
@@ -70,7 +71,6 @@ fs = { workspace = true, features = ["test-support"] }
 http_client.workspace = true
 indoc.workspace = true
 language = { workspace = true, features = ["test-support"] }
-managed_resources.workspace = true
 paths.workspace = true
 pretty_assertions.workspace = true
 tempfile.workspace = true

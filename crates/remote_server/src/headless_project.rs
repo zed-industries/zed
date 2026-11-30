@@ -17,7 +17,6 @@ use language::{Buffer, BufferEvent, LanguageRegistry, proto::serialize_operation
 use managed_resources::{
     ManagedResourceStore, ResourcePermission, ResourcePermissions, StateUpdated,
 };
-use node_runtime::NodeRuntime;
 use project::{
     AgentRegistryStore, LspStore, LspStoreEvent, ManifestTree, PrettierStore, ProjectEnvironment,
     ProjectPath, ToolchainStore, WorktreeId,
@@ -106,7 +105,7 @@ pub struct HeadlessAppState {
     pub session: AnyProtoClient,
     pub fs: Arc<dyn Fs>,
     pub http_client: Arc<dyn HttpClient>,
-    pub node_runtime: NodeRuntime,
+    pub managed_resources: Entity<ManagedResourceStore>,
     pub languages: Arc<LanguageRegistry>,
     pub extension_host_proxy: Arc<ExtensionHostProxy>,
     pub startup_time: Instant,
@@ -129,24 +128,13 @@ impl HeadlessProject {
         log_store::init(true, cx);
     }
 
-    pub fn new(
-        HeadlessAppState {
-            session,
-            fs,
-            http_client,
-            node_runtime,
-            languages,
-            extension_host_proxy: proxy,
-            startup_time,
-        }: HeadlessAppState,
-        init_worktree_trust: bool,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        debug_adapter_extension::init(proxy.clone(), cx);
-
-        let managed_resources = cx.new(|cx| {
-            ManagedResourceStore::new(ManagedResourceSettings::get_global(cx).0.clone(), {
-                let session = session.clone();
+    pub fn create_managed_resources(
+        session: AnyProtoClient,
+        cx: &mut App,
+    ) -> Entity<ManagedResourceStore> {
+        cx.new(|cx| {
+            ManagedResourceStore::new(
+                ManagedResourceSettings::get_global(cx).0.clone(),
                 move |request, cx| {
                     let response = session.request(proto::ResourceApprovalRequest {
                         project_id: REMOTE_SERVER_PROJECT_ID,
@@ -163,11 +151,27 @@ impl HeadlessProject {
                             ResourcePermission::Denied
                         }
                     })
-                }
-            })
-        });
-        let node_runtime = node_runtime.with_managed_resources(managed_resources.clone());
-        languages::init(languages.clone(), fs.clone(), node_runtime.clone(), cx);
+                },
+            )
+        })
+    }
+
+    pub fn new(
+        HeadlessAppState {
+            session,
+            fs,
+            http_client,
+            managed_resources,
+            languages,
+            extension_host_proxy: proxy,
+            startup_time,
+        }: HeadlessAppState,
+        init_worktree_trust: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        debug_adapter_extension::init(proxy.clone(), cx);
+
+        languages::init(languages.clone(), fs.clone(), managed_resources.clone(), cx);
         let outgoing = cx.subscribe(&managed_resources, |this, _, event: &StateUpdated, cx| {
             let snapshot = event.0.clone().into_content();
             let written = cx.global::<SettingsStore>().update_server_settings_file(
@@ -231,7 +235,7 @@ impl HeadlessProject {
         let dap_store = cx.new(|cx| {
             let mut dap_store = DapStore::new_local(
                 http_client.clone(),
-                node_runtime.clone(),
+                managed_resources.clone(),
                 fs.clone(),
                 environment.clone(),
                 toolchain_store.read(cx).as_language_toolchain_store(),
@@ -258,7 +262,7 @@ impl HeadlessProject {
 
         let prettier_store = cx.new(|cx| {
             PrettierStore::new(
-                node_runtime.clone(),
+                managed_resources.clone(),
                 fs.clone(),
                 languages.clone(),
                 worktree_store.clone(),
@@ -315,7 +319,7 @@ impl HeadlessProject {
 
         let agent_server_store = cx.new(|cx| {
             let mut agent_server_store = AgentServerStore::local(
-                node_runtime.clone(),
+                managed_resources.clone(),
                 fs.clone(),
                 environment.clone(),
                 http_client.clone(),
@@ -351,7 +355,6 @@ impl HeadlessProject {
             http_client.clone(),
             paths::remote_extensions_dir().to_path_buf(),
             proxy,
-            node_runtime,
             managed_resources.clone(),
             cx,
         );

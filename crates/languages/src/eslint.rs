@@ -4,7 +4,8 @@ use github_releases::{AssetKind, GitHubLspBinaryVersion, build_asset_url, downlo
 use gpui::AsyncApp;
 use language::{LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain};
 use lsp::{CodeActionKind, LanguageServerBinary, LanguageServerName, Uri};
-use node_runtime::{NodeRuntime, read_package_installed_version};
+use managed_resources::ManagedResourceStore;
+use node_runtime::read_package_installed_version;
 use project::Fs;
 use project::lsp_store::language_server_settings_for;
 use semver::Version;
@@ -30,7 +31,7 @@ fn eslint_server_binary_arguments(server_path: &Path) -> Vec<OsString> {
 }
 
 pub struct EsLintLspAdapter {
-    node: NodeRuntime,
+    node: gpui::Entity<ManagedResourceStore>,
     fs: Arc<dyn Fs>,
 }
 
@@ -66,7 +67,7 @@ impl EsLintLspAdapter {
         ".eslintrc.json",
     ];
 
-    pub fn new(node: NodeRuntime, fs: Arc<dyn Fs>) -> Self {
+    pub fn new(node: gpui::Entity<ManagedResourceStore>, fs: Arc<dyn Fs>) -> Self {
         EsLintLspAdapter { node, fs }
     }
 

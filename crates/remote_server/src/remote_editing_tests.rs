@@ -43,7 +43,6 @@ use lsp::{
     CompletionContext, CompletionResponse, CompletionTriggerKind, DEFAULT_LSP_REQUEST_TIMEOUT,
     LanguageServerId, LanguageServerName,
 };
-use node_runtime::NodeRuntime;
 #[cfg(not(windows))]
 use project::{
     AgentId,
@@ -529,7 +528,6 @@ async fn test_remote_telemetry_event_forwarding(
 
     let (opts, server_session, _) = RemoteClient::fake_server(cx, server_cx);
     let http_client = Arc::new(BlockedHttpClient);
-    let node_runtime = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(cx.executor()));
     let proxy = Arc::new(ExtensionHostProxy::new());
     server_cx.update(HeadlessProject::init);
@@ -539,7 +537,10 @@ async fn test_remote_telemetry_event_forwarding(
                 session: server_session.clone(),
                 fs: server_fs.clone(),
                 http_client,
-                node_runtime,
+                managed_resources: HeadlessProject::create_managed_resources(
+                    server_session.clone(),
+                    cx,
+                ),
                 languages,
                 extension_host_proxy: proxy,
                 startup_time: std::time::Instant::now(),
@@ -7840,17 +7841,16 @@ pub async fn init_test(
 
     let (opts, ssh_server_client, _) = RemoteClient::fake_server(cx, server_cx);
     let http_client = Arc::new(BlockedHttpClient);
-    let node_runtime = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(cx.executor()));
     let proxy = Arc::new(ExtensionHostProxy::new());
     server_cx.update(HeadlessProject::init);
     let headless = server_cx.new(|cx| {
         HeadlessProject::new(
             crate::HeadlessAppState {
-                session: ssh_server_client,
+                session: ssh_server_client.clone(),
                 fs: server_fs.clone(),
                 http_client,
-                node_runtime,
+                managed_resources: HeadlessProject::create_managed_resources(ssh_server_client, cx),
                 languages,
                 extension_host_proxy: proxy,
                 startup_time: std::time::Instant::now(),
@@ -7924,7 +7924,7 @@ fn build_project(ssh: Entity<RemoteClient>, cx: &mut TestAppContext) -> Entity<P
         )
     });
 
-    let node = NodeRuntime::unavailable();
+    let node = cx.new(|_| managed_resources::ManagedResourceStore::default());
     let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
     let languages = Arc::new(LanguageRegistry::test(cx.executor()));
     let fs = FakeFs::new(cx.executor());

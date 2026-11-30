@@ -15,7 +15,8 @@ use futures::{
     future::{LocalBoxFuture, Shared},
 };
 use gpui::{
-    App, AsyncApp, BackgroundExecutor, Context, EventEmitter, SharedString, Task, WeakEntity,
+    App, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, SharedString, Task,
+    WeakEntity,
 };
 use serde::{Deserialize, Serialize};
 use settings_content::ResourcePermissionsContent;
@@ -67,7 +68,14 @@ pub enum ResourceAcquisition<Resource> {
 pub trait ManagedResource: Sized + Send + Sync + 'static {
     type Key: 'static;
     type Context: ?Sized + 'static;
-    type CommandKind: Serialize + PartialEq;
+    type CommandKind: Serialize + PartialEq + schemars::JsonSchema;
+
+    fn commands_schema() -> schemars::Schema {
+        schemars::generate::SchemaSettings::draft2019_09()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<Vec<CommandPermissionRule<Self::CommandKind>>>()
+    }
 
     /// Must be stable across restarts and unique to this resource type and key.
     /// Override `is_current` when configuration changes require replacing the cached resource.
@@ -285,20 +293,34 @@ pub enum ResourceAccessError {
     ConflictingResourceType,
     #[error("the managed resource store was dropped")]
     StoreDropped,
+    #[error("the managed resource has no acquisition context")]
+    MissingContext,
 }
 
 type RequestApproval = dyn Fn(ResourcePermissionRequest, &mut App) -> Task<ResourcePermission>;
 type ResourceTask = Shared<Task<Result<Arc<dyn Any + Send + Sync>, ResourceAccessError>>>;
+type ContextProvider<Resource> = Rc<
+    dyn Fn() -> LocalBoxFuture<'static, anyhow::Result<Rc<<Resource as ManagedResource>::Context>>>,
+>;
 
 pub struct ManagedResourceStore {
     permissions: ResourcePermissions,
     resources: HashMap<ResourceId, ResourceEntry>,
+    contexts: HashMap<TypeId, Box<dyn Any>>,
     request_approval: Rc<RequestApproval>,
 }
 
 pub struct StateUpdated(pub ResourcePermissions);
 
 impl EventEmitter<StateUpdated> for ManagedResourceStore {}
+
+impl Default for ManagedResourceStore {
+    fn default() -> Self {
+        Self::new(ResourcePermissions::default(), |_, _| {
+            Task::ready(ResourcePermission::Denied)
+        })
+    }
+}
 
 struct ResourceEntry {
     resource_type: TypeId,
@@ -316,8 +338,47 @@ impl ManagedResourceStore {
         Self {
             permissions,
             resources: HashMap::new(),
+            contexts: HashMap::new(),
             request_approval: Rc::new(request_approval),
         }
+    }
+
+    pub fn set_context_provider<Resource: ManagedResource>(
+        &mut self,
+        provider: impl Fn() -> LocalBoxFuture<'static, anyhow::Result<Rc<Resource::Context>>> + 'static,
+    ) {
+        let provider: ContextProvider<Resource> = Rc::new(provider);
+        self.contexts
+            .insert(TypeId::of::<Resource>(), Box::new(provider));
+    }
+
+    pub fn execute<Resource: ManagedResource, Output: 'static>(
+        store: &Entity<Self>,
+        key: Resource::Key,
+        command: impl ManagedResourceCommand<Resource, Output = Output>,
+        bill: ResourceExecutionBill,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<Output, ResourceAccessError>> {
+        let store = store.clone();
+        cx.spawn(async move |cx| {
+            let provider = store
+                .read_with(cx, |store, _| {
+                    store
+                        .contexts
+                        .get(&TypeId::of::<Resource>())
+                        .and_then(|provider| provider.downcast_ref::<ContextProvider<Resource>>())
+                        .cloned()
+                })
+                .ok_or(ResourceAccessError::MissingContext)?;
+            let context = provider()
+                .await
+                .map_err(|error| ResourceAccessError::Obtain(Arc::new(error)))?;
+            store
+                .update(cx, |store, cx| {
+                    store.execute_command::<Resource, _>(key, context, bill, command, cx)
+                })
+                .await
+        })
     }
 
     /// Replaces persistent state without emitting an update back to its source.
@@ -937,7 +998,7 @@ mod tests {
         assert_eq!(replacement.obtain_count.get(), 1);
     }
 
-    #[derive(Serialize, Deserialize, PartialEq)]
+    #[derive(Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
     #[serde(rename_all = "snake_case")]
     enum TestCommandKind {
         Read,

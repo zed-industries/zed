@@ -66,15 +66,17 @@ impl JsDebugAdapter {
         cx: &mut AsyncApp,
     ) -> Result<()> {
         let js_debug_directory = self.installed_version_directory().await?.join("js-debug");
-        let node_runtime = delegate.node_runtime();
-        let bill = node_runtime::ResourceExecutionBill {
-            root: node_runtime::ExecutionBillRoot::Debugger {
+        let node_runtime = delegate.managed_resources();
+        let bill = managed_resources::ResourceExecutionBill {
+            root: managed_resources::ExecutionBillRoot::Debugger {
                 name: Self::ADAPTER_NAME.into(),
             },
             reasoning: vec!["Set up WebAssembly debugging".into()],
         };
-        let installed_version = node_runtime
-            .execute_command(
+        let installed_version =
+            managed_resources::ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                &node_runtime,
+                "node".into(),
                 node_runtime::InstalledNpmPackageVersion {
                     directory: js_debug_directory.clone(),
                     package: Self::DWARF_DEBUGGING_PACKAGE_NAME.into(),
@@ -92,19 +94,20 @@ impl JsDebugAdapter {
             "Installing {} for WebAssembly debugging...",
             Self::DWARF_DEBUGGING_PACKAGE_NAME
         ));
-        node_runtime
-            .execute_command(
-                node_runtime::InstallNpmPackages {
-                    directory: js_debug_directory,
-                    packages: vec![(
-                        Self::DWARF_DEBUGGING_PACKAGE_NAME.into(),
-                        Self::DWARF_DEBUGGING_PACKAGE_VERSION.into(),
-                    )],
-                },
-                bill,
-                cx,
-            )
-            .await?
+        managed_resources::ManagedResourceStore::execute::<node_runtime::Npm, _>(
+            &node_runtime,
+            "node".into(),
+            node_runtime::InstallNpmPackages {
+                directory: js_debug_directory,
+                packages: vec![(
+                    Self::DWARF_DEBUGGING_PACKAGE_NAME.into(),
+                    Self::DWARF_DEBUGGING_PACKAGE_VERSION.into(),
+                )],
+            },
+            bill,
+            cx,
+        )
+        .await?
     }
 
     async fn get_installed_binary(
@@ -212,21 +215,21 @@ impl JsDebugAdapter {
 
         Ok(DebugAdapterBinary {
             command: Some(
-                delegate
-                    .node_runtime()
-                    .execute_command(
-                        node_runtime::NodeBinaryPath,
-                        node_runtime::ResourceExecutionBill {
-                            root: node_runtime::ExecutionBillRoot::Debugger {
-                                name: Self::ADAPTER_NAME.into(),
-                            },
-                            reasoning: vec!["Start the JavaScript debug adapter".into()],
+                managed_resources::ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                    &delegate.managed_resources(),
+                    "node".into(),
+                    node_runtime::NodeBinaryPath,
+                    managed_resources::ResourceExecutionBill {
+                        root: managed_resources::ExecutionBillRoot::Debugger {
+                            name: Self::ADAPTER_NAME.into(),
                         },
-                        cx,
-                    )
-                    .await??
-                    .to_string_lossy()
-                    .into_owned(),
+                        reasoning: vec!["Start the JavaScript debug adapter".into()],
+                    },
+                    cx,
+                )
+                .await??
+                .to_string_lossy()
+                .into_owned(),
             ),
             arguments,
             cwd: Some(delegate.worktree_root_path().to_path_buf()),

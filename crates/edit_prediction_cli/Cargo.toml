@@ -41,6 +41,7 @@ language_models.workspace = true
 languages = { workspace = true, features = ["load-grammars"] }
 libc.workspace = true
 log.workspace = true
+managed_resources.workspace = true
 node_runtime.workspace = true
 open_ai.workspace = true
 

@@ -27,6 +27,7 @@ http_client.workspace = true
 log.workspace = true
 managed_resources.workspace = true
 paths.workspace = true
+schemars.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true

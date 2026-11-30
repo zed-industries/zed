@@ -22,6 +22,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 http_client.workspace = true
 language.workspace = true
+managed_resources.workspace = true
 node_runtime.workspace = true
 project.workspace = true
 release_channel.workspace = true

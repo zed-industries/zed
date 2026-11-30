@@ -22,7 +22,7 @@ use language::{
     point_to_lsp, range_from_lsp,
 };
 use lsp::{LanguageServer, LanguageServerBinary, LanguageServerId, LanguageServerName};
-use node_runtime::NodeRuntime;
+use managed_resources::ManagedResourceStore;
 use parking_lot::Mutex;
 use project::project_settings::ProjectSettings;
 use project::{DisableAiSettings, Project};
@@ -239,7 +239,7 @@ pub struct Completion {
 
 pub struct Copilot {
     fs: Arc<dyn Fs>,
-    node_runtime: NodeRuntime,
+    node_runtime: Entity<ManagedResourceStore>,
     server: CopilotServer,
     buffers: HashSet<WeakEntity<Buffer>>,
     server_id: LanguageServerId,
@@ -260,7 +260,7 @@ impl GlobalCopilotAuth {
     pub fn set_global(
         server_id: LanguageServerId,
         fs: Arc<dyn Fs>,
-        node_runtime: NodeRuntime,
+        node_runtime: Entity<ManagedResourceStore>,
         cx: &mut App,
     ) -> GlobalCopilotAuth {
         let auth =
@@ -286,7 +286,7 @@ impl GlobalCopilotAuth {
             Some(Self::set_global(
                 app_state.languages.next_language_server_id(),
                 app_state.fs.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 cx,
             ))
         } else {
@@ -318,7 +318,7 @@ impl Copilot {
         project: Option<Entity<Project>>,
         new_server_id: LanguageServerId,
         fs: Arc<dyn Fs>,
-        node_runtime: NodeRuntime,
+        node_runtime: Entity<ManagedResourceStore>,
         cx: &mut Context<Self>,
     ) -> Self {
         let send_focus_notification = project.map(|project| {
@@ -531,7 +531,6 @@ impl Copilot {
         use fs::FakeFs;
         use gpui::Subscription;
         use lsp::FakeLanguageServer;
-        use node_runtime::NodeRuntime;
 
         let (server, mut fake_server) = FakeLanguageServer::new(
             LanguageServerId(0),
@@ -545,7 +544,7 @@ impl Copilot {
             &mut cx.to_async(),
         );
         initializer(&mut fake_server);
-        let node_runtime = NodeRuntime::unavailable();
+        let node_runtime = cx.new(|_| ManagedResourceStore::default());
         let send_focus_notification = Subscription::new(|| {});
         let this = cx.new(|cx| Self {
             server_id: LanguageServerId(0),
@@ -568,7 +567,7 @@ impl Copilot {
     async fn start_language_server(
         new_server_id: LanguageServerId,
         fs: Arc<dyn Fs>,
-        node_runtime: NodeRuntime,
+        node_runtime: Entity<ManagedResourceStore>,
         env: Option<HashMap<String, String>>,
         this: WeakEntity<Self>,
         awaiting_sign_in_after_start: bool,
@@ -1333,29 +1332,30 @@ async fn clear_copilot_dir() {
 
 async fn get_copilot_lsp(
     fs: Arc<dyn Fs>,
-    node_runtime: NodeRuntime,
+    node_runtime: Entity<ManagedResourceStore>,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<PathBuf> {
     const PACKAGE_NAME: &str = "@github/copilot-language-server";
     const SERVER_PATH: &str =
         "node_modules/@github/copilot-language-server/dist/language-server.js";
 
-    let bill = node_runtime::ResourceExecutionBill {
-        root: node_runtime::ExecutionBillRoot::LanguageServer {
+    let bill = managed_resources::ResourceExecutionBill {
+        root: managed_resources::ExecutionBillRoot::LanguageServer {
             name: "GitHub Copilot".into(),
         },
         reasoning: vec!["Set up the Copilot language server".into()],
     };
-    let latest_version = node_runtime
-        .execute_command(
-            node_runtime::LatestNpmPackageVersion {
-                package: PACKAGE_NAME.into(),
-                requirement: None,
-            },
-            bill.clone(),
-            cx,
-        )
-        .await??;
+    let latest_version = ManagedResourceStore::execute::<node_runtime::Npm, _>(
+        &node_runtime,
+        "node".into(),
+        node_runtime::LatestNpmPackageVersion {
+            package: PACKAGE_NAME.into(),
+            requirement: None,
+        },
+        bill.clone(),
+        cx,
+    )
+    .await??;
     let server_path = paths::copilot_dir().join(SERVER_PATH);
     let binary_path = copilot_lsp_native_binary_path()?;
 
@@ -1371,31 +1371,33 @@ async fn get_copilot_lsp(
     {
         true
     } else {
-        node_runtime
-            .execute_command(
-                node_runtime::InstalledNpmPackageVersion {
-                    directory: paths::copilot_dir().clone(),
-                    package: PACKAGE_NAME.into(),
-                },
-                bill.clone(),
-                cx,
-            )
-            .await?
-            .log_err()
-            .flatten()
-            .is_none_or(|installed| installed < latest_version)
+        ManagedResourceStore::execute::<node_runtime::Npm, _>(
+            &node_runtime,
+            "node".into(),
+            node_runtime::InstalledNpmPackageVersion {
+                directory: paths::copilot_dir().clone(),
+                package: PACKAGE_NAME.into(),
+            },
+            bill.clone(),
+            cx,
+        )
+        .await?
+        .log_err()
+        .flatten()
+        .is_none_or(|installed| installed < latest_version)
     };
     if should_install {
-        node_runtime
-            .execute_command(
-                node_runtime::InstallNpmPackages {
-                    directory: paths::copilot_dir().clone(),
-                    packages: vec![(PACKAGE_NAME.into(), "latest".into())],
-                },
-                bill,
-                cx,
-            )
-            .await??;
+        ManagedResourceStore::execute::<node_runtime::Npm, _>(
+            &node_runtime,
+            "node".into(),
+            node_runtime::InstallNpmPackages {
+                directory: paths::copilot_dir().clone(),
+                packages: vec![(PACKAGE_NAME.into(), "latest".into())],
+            },
+            bill,
+            cx,
+        )
+        .await??;
     }
 
     if fs.is_file(&binary_path).await {
@@ -1440,7 +1442,6 @@ mod tests {
     use fs::FakeFs;
     use gpui::TestAppContext;
     use language::language_settings::AllLanguageSettings;
-    use node_runtime::NodeRuntime;
     use settings::{Settings, SettingsStore};
     use util::{
         path,
@@ -1463,7 +1464,7 @@ mod tests {
         let copilot = cx.new(|cx| Copilot {
             server_id: LanguageServerId(0),
             fs: FakeFs::new(cx.background_executor().clone()),
-            node_runtime: NodeRuntime::unavailable(),
+            node_runtime: cx.new(|_| ManagedResourceStore::default()),
             server: CopilotServer::Disabled,
             buffers: Default::default(),
             _subscriptions: vec![],
@@ -1809,7 +1810,7 @@ mod tests {
         let copilot = cx.new(|cx| Copilot {
             server_id: LanguageServerId(0),
             fs: FakeFs::new(cx.background_executor().clone()),
-            node_runtime: NodeRuntime::unavailable(),
+            node_runtime: cx.new(|_| ManagedResourceStore::default()),
             server: CopilotServer::Disabled,
             buffers: Default::default(),
             _subscriptions: vec![],

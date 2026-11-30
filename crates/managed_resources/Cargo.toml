@@ -16,6 +16,7 @@ doctest = false
 anyhow.workspace = true
 futures.workspace = true
 gpui.workspace = true
+schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 settings_content.workspace = true

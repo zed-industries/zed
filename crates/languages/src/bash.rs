@@ -4,7 +4,8 @@ use collections::HashMap;
 use gpui::AsyncApp;
 use language::{LanguageServerName, LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain};
 use lsp::{LanguageServerBinary, Uri};
-use node_runtime::{NodeRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
 use project::{ContextProviderWithTasks, lsp_store::language_server_settings};
 use semver::Version;
 use serde_json::Value;
@@ -29,14 +30,14 @@ pub(super) fn bash_task_context() -> ContextProviderWithTasks {
 }
 
 pub struct BashLspAdapter {
-    node: NodeRuntime,
+    node: gpui::Entity<ManagedResourceStore>,
 }
 
 impl BashLspAdapter {
     const PACKAGE_NAME: &str = "bash-language-server";
     const NODE_MODULE_RELATIVE_SERVER_PATH: &str = "bash-language-server/out/cli.js";
 
-    pub fn new(node: NodeRuntime) -> Self {
+    pub fn new(node: gpui::Entity<ManagedResourceStore>) -> Self {
         Self { node }
     }
 

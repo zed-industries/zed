@@ -351,6 +351,7 @@ async fn resolve_dynamic_schema(
                         deprecation_messages,
                     });
                 inject_feature_flags_schema(&mut schema);
+                inject_resource_commands_schema(&mut schema);
                 schema
             })
         }
@@ -523,6 +524,15 @@ fn inject_feature_flags_schema(schema: &mut serde_json::Value) {
     defs.insert(schema_name.into_owned(), enriched);
 }
 
+fn inject_resource_commands_schema(schema: &mut serde_json::Value) {
+    use managed_resources::ManagedResource;
+
+    let Some(properties) = schema.pointer_mut("/$defs/ResourcePermissionContent/properties") else {
+        return;
+    };
+    properties["commands"] = node_runtime::Npm::commands_schema().to_value();
+}
+
 fn generate_jsonc_schema() -> serde_json::Value {
     let generator = schemars::generate::SchemaSettings::draft2019_09()
         .with_transform(DefaultDenyUnknownFields)
@@ -625,6 +635,58 @@ mod tests {
     use language::FakeLspAdapter;
     use project::Project;
     use settings::SettingsStore;
+
+    #[gpui::test]
+    async fn test_settings_schema_includes_resource_commands(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+        let schema = resolve_dynamic_schema(lsp_store, "settings", &mut cx.to_async())
+            .await
+            .expect("user settings schema");
+        let commands = schema
+            .pointer("/$defs/ResourcePermissionContent/properties/commands")
+            .expect("commands available for completion");
+        assert_eq!(commands["type"], "array");
+        assert_eq!(
+            commands["items"]["properties"]["command"]["enum"],
+            serde_json::json!([
+                "install",
+                "binary_path",
+                "latest_version",
+                "installed_version",
+                "run"
+            ])
+        );
+        assert_eq!(
+            commands["items"]["properties"]["permission"]["enum"],
+            serde_json::json!(["allowed", "denied", "prompt"])
+        );
+        let validator = jsonschema::validator_for(&schema).expect("valid schema");
+        for resource in [
+            serde_json::json!("npm"),
+            serde_json::json!({"kind":"npm", "payload":{"name":"node"}}),
+        ] {
+            for (command, permission, valid) in [
+                ("install", "prompt", true),
+                ("binary_path", "allowed", true),
+                ("latest_version", "denied", true),
+                ("installed_version", "allowed", true),
+                ("run", "prompt", true),
+                ("unknown", "allowed", false),
+                ("install", "unknown", false),
+            ] {
+                let settings = serde_json::json!({"experimental.permissions":{"resources":[{
+                    "resource":resource,
+                    "commands":[{"command":command,"permission":permission}]
+                }]}});
+                assert_eq!(validator.is_valid(&settings), valid, "{settings}");
+            }
+        }
+    }
 
     #[gpui::test]
     async fn test_project_settings_schema_includes_available_lsp_adapters(cx: &mut TestAppContext) {

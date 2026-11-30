@@ -1,9 +1,10 @@
 use anyhow::Result;
 use gpui::AsyncApp;
 use language::LspAdapter;
+use managed_resources::{ExecutionBillRoot, ManagedResourceStore, ResourceExecutionBill};
 use node_runtime::{
-    ExecutionBillRoot, InstallNpmPackages, InstalledNpmPackageVersion, LatestNpmPackageVersion,
-    NodeBinaryPath, NodeRuntime, ResourceExecutionBill, RunNpmSubcommand, VersionStrategy,
+    InstallNpmPackages, InstalledNpmPackageVersion, LatestNpmPackageVersion, NodeBinaryPath, Npm,
+    RunNpmSubcommand, VersionStrategy,
 };
 use semver::{Version, VersionReq};
 use std::{
@@ -13,13 +14,17 @@ use std::{
 use util::ResultExt;
 
 pub(crate) struct NpmInstaller {
-    node: NodeRuntime,
+    node: gpui::Entity<ManagedResourceStore>,
     bill: ResourceExecutionBill,
     cx: AsyncApp,
 }
 
 impl NpmInstaller {
-    pub fn new(node: &NodeRuntime, adapter: &impl LspAdapter, cx: AsyncApp) -> Self {
+    pub fn new(
+        node: &gpui::Entity<ManagedResourceStore>,
+        adapter: &impl LspAdapter,
+        cx: AsyncApp,
+    ) -> Self {
         Self {
             node: node.clone(),
             bill: ResourceExecutionBill {
@@ -33,9 +38,14 @@ impl NpmInstaller {
     }
 
     pub async fn binary_path(&self) -> Result<PathBuf> {
-        self.node
-            .execute_command(NodeBinaryPath, self.bill.clone(), &mut self.cx.clone())
-            .await?
+        ManagedResourceStore::execute::<Npm, _>(
+            &self.node,
+            "node".into(),
+            NodeBinaryPath,
+            self.bill.clone(),
+            &mut self.cx.clone(),
+        )
+        .await?
     }
 
     pub async fn npm_package_latest_version(&self, package: &str) -> Result<Version> {
@@ -48,16 +58,17 @@ impl NpmInstaller {
         package: &str,
         requirement: Option<&VersionReq>,
     ) -> Result<Version> {
-        self.node
-            .execute_command(
-                LatestNpmPackageVersion {
-                    package: package.into(),
-                    requirement: requirement.cloned(),
-                },
-                self.bill.clone(),
-                &mut self.cx.clone(),
-            )
-            .await?
+        ManagedResourceStore::execute::<Npm, _>(
+            &self.node,
+            "node".into(),
+            LatestNpmPackageVersion {
+                package: package.into(),
+                requirement: requirement.cloned(),
+            },
+            self.bill.clone(),
+            &mut self.cx.clone(),
+        )
+        .await?
     }
 
     pub async fn npm_install_latest_packages(
@@ -77,19 +88,20 @@ impl NpmInstaller {
         directory: &Path,
         packages: &[(&str, &str)],
     ) -> Result<()> {
-        self.node
-            .execute_command(
-                InstallNpmPackages {
-                    directory: directory.into(),
-                    packages: packages
-                        .iter()
-                        .map(|(name, version)| ((*name).into(), (*version).into()))
-                        .collect(),
-                },
-                self.bill.clone(),
-                &mut self.cx.clone(),
-            )
-            .await?
+        ManagedResourceStore::execute::<Npm, _>(
+            &self.node,
+            "node".into(),
+            InstallNpmPackages {
+                directory: directory.into(),
+                packages: packages
+                    .iter()
+                    .map(|(name, version)| ((*name).into(), (*version).into()))
+                    .collect(),
+            },
+            self.bill.clone(),
+            &mut self.cx.clone(),
+        )
+        .await?
     }
 
     pub async fn run_npm_subcommand(
@@ -98,17 +110,18 @@ impl NpmInstaller {
         subcommand: &str,
         args: &[&str],
     ) -> Result<Output> {
-        self.node
-            .execute_command(
-                RunNpmSubcommand {
-                    directory: directory.map(Path::to_path_buf),
-                    subcommand: subcommand.into(),
-                    args: args.iter().map(|argument| (*argument).into()).collect(),
-                },
-                self.bill.clone(),
-                &mut self.cx.clone(),
-            )
-            .await?
+        ManagedResourceStore::execute::<Npm, _>(
+            &self.node,
+            "node".into(),
+            RunNpmSubcommand {
+                directory: directory.map(Path::to_path_buf),
+                subcommand: subcommand.into(),
+                args: args.iter().map(|argument| (*argument).into()).collect(),
+            },
+            self.bill.clone(),
+            &mut self.cx.clone(),
+        )
+        .await?
     }
 
     pub async fn should_install_npm_package(
@@ -118,17 +131,17 @@ impl NpmInstaller {
         directory: &Path,
         strategy: VersionStrategy<'_>,
     ) -> Result<bool> {
-        let installed = self
-            .node
-            .execute_command(
-                InstalledNpmPackageVersion {
-                    directory: directory.into(),
-                    package: package.into(),
-                },
-                self.bill.clone(),
-                &mut self.cx.clone(),
-            )
-            .await?;
+        let installed = ManagedResourceStore::execute::<Npm, _>(
+            &self.node,
+            "node".into(),
+            InstalledNpmPackageVersion {
+                directory: directory.into(),
+                package: package.into(),
+            },
+            self.bill.clone(),
+            &mut self.cx.clone(),
+        )
+        .await?;
         let Some(installed) = installed.log_err().flatten() else {
             return Ok(true);
         };
@@ -203,16 +216,19 @@ mod tests {
                 })
             })
         });
-        let runtime = NodeRuntime::new(
-            Arc::new(http_client::BlockedHttpClient),
-            None,
-            watch::channel(Some(NodeBinaryOptions {
-                use_paths: Some((node.clone(), npm.clone())),
-                ..Default::default()
-            }))
-            .1,
-        )
-        .with_managed_resources(store);
+        store.update(cx, |store, _| {
+            Npm::register(
+                store,
+                Arc::new(http_client::BlockedHttpClient),
+                None,
+                watch::channel(Some(NodeBinaryOptions {
+                    use_paths: Some((node.clone(), npm.clone())),
+                    ..Default::default()
+                }))
+                .1,
+            )
+        });
+        let runtime = store;
         let adapter = crate::css::CssLspAdapter::new(runtime.clone());
         let installer = NpmInstaller::new(&runtime, &adapter, cx.to_async());
         let older = Version::new(3, 0, 0);

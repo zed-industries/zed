@@ -10,7 +10,8 @@ use gpui::{App, AppContext as _, Entity};
 use gpui_tokio::Tokio;
 use language::LanguageRegistry;
 use language_extension::LspAccess;
-use node_runtime::{NodeBinaryOptions, NodeRuntime};
+use managed_resources::ManagedResourceStore;
+use node_runtime::{NodeBinaryOptions, Npm};
 use project::project_settings::ProjectSettings;
 use prompt_store::PromptBuilder;
 use release_channel::{AppCommitSha, AppVersion};
@@ -23,7 +24,7 @@ pub struct AgentCliAppState {
     pub client: Arc<Client>,
     pub user_store: Entity<UserStore>,
     pub fs: Arc<dyn fs::Fs>,
-    pub node_runtime: NodeRuntime,
+    pub managed_resources: Entity<ManagedResourceStore>,
 }
 
 pub fn init(cx: &mut App) -> Arc<AgentCliAppState> {
@@ -102,7 +103,20 @@ pub fn init(cx: &mut App) -> Arc<AgentCliAppState> {
         node_options_tx.send(Some(options)).log_err();
     })
     .detach();
-    let node_runtime = NodeRuntime::new(client.http_client(), None, node_options_rx);
+    let managed_resources = cx.new(|cx| {
+        ManagedResourceStore::new(
+            cx.global::<SettingsStore>()
+                .raw_default_settings()
+                .experimental_permissions
+                .clone()
+                .unwrap_or_default()
+                .into(),
+            |_, _| gpui::Task::ready(managed_resources::ResourcePermission::Denied),
+        )
+    });
+    managed_resources.update(cx, |store, _| {
+        Npm::register(store, client.http_client(), None, node_options_rx)
+    });
 
     let extension_host_proxy = ExtensionHostProxy::global(cx);
     debug_adapter_extension::init(extension_host_proxy.clone(), cx);
@@ -110,7 +124,7 @@ pub fn init(cx: &mut App) -> Arc<AgentCliAppState> {
     language_model::init(cx);
     RefreshLlmTokenListener::register(client.clone(), user_store.clone(), cx);
     language_models::init(user_store.clone(), client.clone(), cx);
-    languages::init(languages.clone(), fs.clone(), node_runtime.clone(), cx);
+    languages::init(languages.clone(), fs.clone(), managed_resources.clone(), cx);
     prompt_store::init(cx);
     terminal_view::init(cx);
 
@@ -135,6 +149,6 @@ pub fn init(cx: &mut App) -> Arc<AgentCliAppState> {
         client,
         user_store,
         fs,
-        node_runtime,
+        managed_resources,
     })
 }

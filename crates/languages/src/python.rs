@@ -19,7 +19,8 @@ use language::{LanguageName, ManifestName, ManifestProvider, ManifestQuery};
 use language::{Toolchain, ToolchainList, ToolchainLister, ToolchainMetadata};
 use lsp::{CompletionItemKind, LanguageServerBinary, Uri};
 use lsp::{LanguageServerBinaryOptions, LanguageServerName};
-use node_runtime::{NodeRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
 use pet_core::Configuration;
 use pet_core::os_environment::Environment;
 use pet_core::python_environment::{PythonEnvironment, PythonEnvironmentKind};
@@ -640,7 +641,7 @@ impl LspInstaller for TyLspAdapter {
 }
 
 pub struct PyrightLspAdapter {
-    node: NodeRuntime,
+    node: Entity<ManagedResourceStore>,
 }
 
 impl PyrightLspAdapter {
@@ -648,7 +649,7 @@ impl PyrightLspAdapter {
     const SERVER_PATH: &str = "node_modules/pyright/langserver.index.js";
     const NODE_MODULE_RELATIVE_SERVER_PATH: &str = "pyright/langserver.index.js";
 
-    pub fn new(node: NodeRuntime) -> Self {
+    pub fn new(node: Entity<ManagedResourceStore>) -> Self {
         PyrightLspAdapter { node }
     }
 
@@ -2065,7 +2066,7 @@ impl LspInstaller for PyLspAdapter {
 }
 
 pub(crate) struct BasedPyrightLspAdapter {
-    node: NodeRuntime,
+    node: Entity<ManagedResourceStore>,
 }
 
 impl BasedPyrightLspAdapter {
@@ -2074,7 +2075,7 @@ impl BasedPyrightLspAdapter {
     const SERVER_PATH: &str = "node_modules/basedpyright/langserver.index.js";
     const NODE_MODULE_RELATIVE_SERVER_PATH: &str = "basedpyright/langserver.index.js";
 
-    pub(crate) fn new(node: NodeRuntime) -> Self {
+    pub(crate) fn new(node: Entity<ManagedResourceStore>) -> Self {
         BasedPyrightLspAdapter { node }
     }
 
