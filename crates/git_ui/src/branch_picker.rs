@@ -389,7 +389,10 @@ impl BranchList {
         let load_remote_provider_icons = remote_urls_request.map(|remote_urls_request| {
             cx.spawn(async move |this, cx| {
                 maybe!(async move {
-                    let remote_urls = remote_urls_request.await??;
+                    let Ok(remote_urls) = remote_urls_request.await else {
+                        return Ok(());
+                    };
+                    let remote_urls = remote_urls?;
                     let remote_provider_icons =
                         cx.update(|cx| remote_provider_icons(&remote_urls, cx));
                     this.update(cx, |this, cx| {
@@ -499,7 +502,6 @@ impl BranchList {
             picker.delegate.branch_filter = branch_filter;
             picker.update_matches(picker.query(cx), window, cx);
             picker.refresh_placeholder(window, cx);
-            cx.notify();
         });
     }
 

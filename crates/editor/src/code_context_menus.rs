@@ -1249,6 +1249,9 @@ impl CompletionsMenu {
         };
         let completions = self.completions.borrow();
         let multiline_docs = match completions[mat.candidate_id].documentation.as_ref() {
+            Some(CompletionDocumentation::NonInteractiveMarkdown(source)) => {
+                div().child(markdown::MarkdownLabel(source.clone()))
+            }
             Some(CompletionDocumentation::MultiLinePlainText(text)) => div().child(text.clone()),
             Some(CompletionDocumentation::SingleLineAndMultiLinePlainText {
                 plain_text: Some(text),
@@ -2142,7 +2145,7 @@ impl CodeActionsMenu {
             window.text_style().font(),
             window.text_style().font_size.to_pixels(window.rem_size()),
         );
-        let is_truncated = line_wrapper.should_truncate_line(
+        let is_truncated = line_wrapper.truncation_range(
             &label,
             CODE_ACTION_MENU_MAX_WIDTH,
             "…",

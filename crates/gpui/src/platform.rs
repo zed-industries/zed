@@ -49,8 +49,8 @@ use crate::{
 use anyhow::bail;
 use anyhow::{Context as _, Result};
 use async_task::Runnable;
-use collections::FxHashMap;
 use futures::channel::oneshot;
+use gpui_util::collections::FxHashMap;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 use image::RgbaImage;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
@@ -470,6 +470,13 @@ pub trait Platform: 'static {
     fn button_layout(&self) -> Option<WindowButtonLayout> {
         None
     }
+
+    /// Returns the factor by which text should be scaled, on top of the window's scale factor.
+    fn text_scale_factor(&self) -> f32 {
+        1.0
+    }
+
+    fn on_text_scale_factor_change(&self, _callback: Box<dyn FnMut()>) {}
 
     fn open_url(&self, url: &str);
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>);
@@ -1365,6 +1372,46 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
     fn on_close(&self, callback: Box<dyn FnOnce()>);
+
+    /// Adds a platform view beneath the window's rendered content, hidden
+    /// until a drawn scene contains a [`PaintNativeView`](crate::PaintNativeView)
+    /// for it. Dropping the returned value removes the view from the window.
+    /// Returns `None` when the platform cannot composite native views.
+    ///
+    /// # Safety
+    ///
+    /// `view` must point to a live view of the kind this platform embeds,
+    /// which is not in another view hierarchy.
+    unsafe fn attach_native_view(
+        &self,
+        _id: crate::NativeViewId,
+        _view: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+    /// Gives keyboard input to the native view, or back to the window's own
+    /// content for `None`.
+    fn set_focused_native_view(&self, _id: Option<crate::NativeViewId>) {}
+    /// Registers the callback that decides whether a mouse event at a
+    /// position belongs to a native view instead of the window's content.
+    fn on_hit_test_native_view(
+        &self,
+        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::NativeViewId>>,
+    ) {
+    }
+    /// Registers the callback invoked when the user moves keyboard input to
+    /// a native view through the platform, such as by clicking in it.
+    fn on_native_view_focused(&self, _callback: Box<dyn FnMut(crate::NativeViewId)>) {}
+    /// Registers the callback offered each key press before the native view
+    /// that has keyboard input, which returns whether it used the key.
+    ///
+    /// The native view receives the keys it doesn't use, and the ones the
+    /// view doesn't use either arrive afterwards as ordinary input.
+    fn on_key_down_before_native_view(
+        &self,
+        _callback: Box<dyn FnMut(crate::KeyDownEvent) -> bool>,
+    ) {
+    }
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
@@ -2209,6 +2256,12 @@ impl PlatformInputHandler {
     #[allow(dead_code)]
     pub fn apple_press_and_hold_enabled(&mut self) -> bool {
         self.handler.apple_press_and_hold_enabled()
+    }
+
+    /// Ends a composition from inside an update, where [`Self::unmark_text`]
+    /// cannot borrow the app.
+    pub(crate) fn unmark_text_during_update(&mut self, window: &mut Window, cx: &mut App) {
+        self.handler.unmark_text(window, cx);
     }
 
     pub fn dispatch_input(&mut self, input: &str, window: &mut Window, cx: &mut App) {
@@ -3868,7 +3921,7 @@ mod frame_signal_tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use gpui_util::collections::FxHashSet;
 
     #[test]
     fn test_refresh_interval_from_hz() {
@@ -4003,7 +4056,7 @@ mod tests {
             .flatten()
             .map(WindowButton::id)
             .collect();
-        let unique_button_ids = button_ids.iter().copied().collect::<HashSet<_>>();
+        let unique_button_ids = button_ids.iter().copied().collect::<FxHashSet<_>>();
         assert_eq!(unique_button_ids.len(), button_ids.len());
         assert_eq!(layout.format(), "close:maximize,minimize");
     }

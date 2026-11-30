@@ -121,8 +121,6 @@ impl gpui::Global for CrashHandler {}
 actions!(
     zed,
     [
-        /// Opens the element inspector for debugging UI.
-        DebugElements,
         /// Hides the application window.
         Hide,
         /// Hides all other application windows.
@@ -139,8 +137,6 @@ actions!(
         OpenDebugTasks,
         /// Shows the default semantic token rules (read-only).
         ShowDefaultSemanticTokenRules,
-        /// Resets the application database.
-        ResetDatabase,
         /// Shows all hidden windows.
         ShowAll,
         /// Toggles fullscreen mode.
@@ -2245,7 +2241,7 @@ pub fn handle_keymap_file_changes(
                 match load_result {
                     KeymapFileLoadResult::Success { key_bindings } => {
                         reload_keymaps(cx, key_bindings);
-                        dismiss_app_notification(&notification_id.clone(), cx);
+                        dismiss_app_notification(&notification_id, cx);
                     }
                     KeymapFileLoadResult::SomeFailedToLoad {
                         key_bindings,
@@ -5876,29 +5872,45 @@ mod tests {
 
     /// The actions the emacs keymap resolves for `keystroke` in `context`.
     fn emacs_bindings_for(keystroke: &str, context: &str, cx: &mut TestAppContext) -> Vec<String> {
+        base_keymap_bindings_for(
+            "keymaps/default-linux.json",
+            "keymaps/linux/emacs.json",
+            keystroke,
+            context,
+            cx,
+        )
+    }
+
+    /// The actions `base_keymap`, layered over `default_keymap`, resolves for `keystroke` in
+    /// `context_stack`, which lists contexts outermost first, separated by ` > `.
+    fn base_keymap_bindings_for(
+        default_keymap: &str,
+        base_keymap: &str,
+        keystroke: &str,
+        context_stack: &str,
+        cx: &mut TestAppContext,
+    ) -> Vec<String> {
         cx.update(|cx| {
-            let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(
-                "keymaps/default-linux.json",
-                cx,
-            )
-            .unwrap();
+            let mut bindings =
+                settings::KeymapFile::load_asset_allow_partial_failure(default_keymap, cx).unwrap();
             for binding in &mut bindings {
                 binding.set_meta(settings::KeybindSource::Default.meta());
             }
-            let mut emacs_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
-                "keymaps/linux/emacs.json",
-                cx,
-            )
-            .unwrap();
-            for binding in &mut emacs_bindings {
+            let mut base_bindings =
+                settings::KeymapFile::load_asset_allow_partial_failure(base_keymap, cx).unwrap();
+            for binding in &mut base_bindings {
                 binding.set_meta(settings::KeybindSource::Base.meta());
             }
-            bindings.extend(emacs_bindings);
+            bindings.extend(base_bindings);
 
+            let contexts = context_stack
+                .split(" > ")
+                .map(|context| gpui::KeyContext::parse(context).unwrap())
+                .collect::<Vec<_>>();
             gpui::Keymap::new(bindings)
                 .bindings_for_input(
                     &[gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()],
-                    &[gpui::KeyContext::parse(context).unwrap()],
+                    &contexts,
                 )
                 .0
                 .iter()
@@ -5960,6 +5972,40 @@ mod tests {
             emacs_bindings_for("ctrl-p", selection_mode, cx).first(),
             Some(&"editor::SelectUp".to_string())
         );
+    }
+
+    /// The jetbrains keymap's `"shift-escape": null` has no context, so it matches at the focused
+    /// element and hides any binding that only matches an ancestor, such as the panel around a
+    /// focused child.
+    #[gpui::test]
+    fn test_jetbrains_shift_escape_closes_active_dock(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default_keymap, jetbrains_keymap) in [
+            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json"),
+            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json"),
+        ] {
+            for context_stack in [
+                "Workspace > Dock > ProjectPanel",
+                "Workspace > Dock > GitPanel",
+                "Workspace > Dock > GitPanel CommitEditor > Editor",
+                "Workspace > Dock > DebugPanel > DebugSessionItem > Pane > DebugConsole > Editor",
+                "Workspace > Dock > DebugPanel > DebugSessionItem > Pane > VariableList",
+            ] {
+                let bindings = base_keymap_bindings_for(
+                    default_keymap,
+                    jetbrains_keymap,
+                    "shift-escape",
+                    context_stack,
+                    cx,
+                );
+                assert_eq!(
+                    bindings,
+                    ["workspace::CloseActiveDock"],
+                    "{jetbrains_keymap} in {context_stack}"
+                );
+            }
+        }
     }
 
     #[gpui::test]
@@ -6288,7 +6334,6 @@ mod tests {
                 "file_finder",
                 "git",
                 "git_graph",
-                "git_onboarding",
                 "git_panel",
                 "git_picker",
                 "go_to_line",
@@ -6501,6 +6546,7 @@ mod tests {
     }
 
     pub(crate) fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
         init_test_with_state(cx, cx.update(AppState::test))
     }
 
@@ -8715,7 +8761,6 @@ mod tests {
     }
 
     async fn init_startup_test(cx: &mut TestAppContext) -> Arc<AppState> {
-        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
         let app_state = init_test(cx);
         cx.update(|cx| db::kvp::KeyValueStore::global(cx))
             .write_kvp(onboarding::FIRST_OPEN.to_owned(), "false".to_owned())
