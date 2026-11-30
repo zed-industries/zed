@@ -231,7 +231,7 @@ mod tests {
                         "PropertiesChanged",
                         &(
                             service,
-                            gpui_util::collections::HashMap::from_iter([(
+                            gpui_util::collections::FxHashMap::from_iter([(
                                 "ActiveProfile",
                                 ashpd::zbus::zvariant::Value::from(profile),
                             )]),

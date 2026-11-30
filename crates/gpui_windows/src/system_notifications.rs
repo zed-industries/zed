@@ -1,6 +1,6 @@
 //! System notifications as Windows toast notifications.
 
-use gpui_util::collections::HashMap;
+use gpui_util::collections::FxHashMap;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
@@ -22,7 +22,7 @@ type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationRespon
 
 pub(crate) struct SystemNotificationState {
     notifier: Option<ToastNotifier>,
-    active_toasts: HashMap<SharedString, ToastNotification>,
+    active_toasts: FxHashMap<SharedString, ToastNotification>,
     response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
     response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
     callback: ResponseCallback,
@@ -34,7 +34,7 @@ impl SystemNotificationState {
         let (response_sender, response_receiver) = mpsc::unbounded();
         Self {
             notifier: None,
-            active_toasts: HashMap::default(),
+            active_toasts: FxHashMap::default(),
             response_sender,
             response_receiver: Some(response_receiver),
             callback: Rc::new(RefCell::new(None)),

@@ -2,8 +2,8 @@ use crate::{App, AppContext, GpuiBorrow, VisualContext, Window, seal::Sealed};
 use anyhow::{Context as _, Result};
 use derive_more::{Deref, DerefMut};
 #[cfg(any(test, gpui_leak_detection))]
-use gpui_util::collections::HashMap;
-use gpui_util::collections::HashSet;
+use gpui_util::collections::FxHashMap;
+use gpui_util::collections::FxHashSet;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use slotmap::{KeyData, SecondaryMap, SlotMap};
 use std::{
@@ -71,13 +71,13 @@ struct AccessedEntities {
     /// here directly, and a scope's accesses reach it when the outermost open
     /// scope ends. It is the innermost set only while no scope is open, and
     /// unlike a scope it is never ended.
-    frame: HashSet<EntityId>,
+    frame: FxHashSet<EntityId>,
     /// The scopes currently recording, innermost last.
-    scopes: Vec<HashSet<EntityId>>,
+    scopes: Vec<FxHashSet<EntityId>>,
 }
 
 impl AccessedEntities {
-    fn innermost(&mut self) -> &mut HashSet<EntityId> {
+    fn innermost(&mut self) -> &mut FxHashSet<EntityId> {
         self.scopes.last_mut().unwrap_or(&mut self.frame)
     }
 }
@@ -99,7 +99,7 @@ impl EntityMap {
         Self {
             entities: SecondaryMap::new(),
             accessed_entities: RefCell::new(AccessedEntities {
-                frame: HashSet::default(),
+                frame: FxHashSet::default(),
                 scopes: Vec::new(),
             }),
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
@@ -108,7 +108,7 @@ impl EntityMap {
                 #[cfg(any(test, gpui_leak_detection))]
                 leak_detector: LeakDetector {
                     next_handle_id: 0,
-                    entity_handles: HashMap::default(),
+                    entity_handles: FxHashMap::default(),
                 },
             })),
         }
@@ -229,16 +229,16 @@ impl EntityMap {
         self.accessed_entities
             .get_mut()
             .scopes
-            .push(HashSet::default());
+            .push(FxHashSet::default());
     }
 
     /// Ends the innermost scope, adds its accessed entities to the scope
     /// around it, and returns them.
-    pub fn pop_access_scope(&mut self) -> HashSet<EntityId> {
+    pub fn pop_access_scope(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
         let Some(scope) = accessed_entities.scopes.pop() else {
             debug_assert!(false, "popped an access scope that wasn't pushed");
-            return HashSet::default();
+            return FxHashSet::default();
         };
         accessed_entities.innermost().extend(scope.iter().copied());
         scope
@@ -246,7 +246,7 @@ impl EntityMap {
 
     /// Takes every entity accessed during the draw, to be handed back with
     /// [`Self::restore_accessed`].
-    pub fn take_accessed(&mut self) -> HashSet<EntityId> {
+    pub fn take_accessed(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
         debug_assert!(
             accessed_entities.scopes.is_empty(),
@@ -255,7 +255,7 @@ impl EntityMap {
         mem::take(&mut accessed_entities.frame)
     }
 
-    pub fn restore_accessed(&mut self, entities: HashSet<EntityId>) {
+    pub fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
         self.accessed_entities.get_mut().frame = entities;
     }
 
@@ -1043,7 +1043,7 @@ pub(crate) struct HandleId {
 #[cfg(any(test, gpui_leak_detection))]
 pub(crate) struct LeakDetector {
     next_handle_id: u64,
-    entity_handles: HashMap<EntityId, EntityLeakData>,
+    entity_handles: FxHashMap<EntityId, EntityLeakData>,
 }
 
 /// A snapshot of the set of alive entities at a point in time.
@@ -1055,12 +1055,12 @@ pub(crate) struct LeakDetector {
 #[derive(Default)]
 pub struct LeakDetectorSnapshot {
     #[cfg(any(test, gpui_leak_detection))]
-    entity_ids: HashSet<EntityId>,
+    entity_ids: FxHashSet<EntityId>,
 }
 
 #[cfg(any(test, gpui_leak_detection))]
 struct EntityLeakData {
-    handles: HashMap<HandleId, Option<backtrace::Backtrace>>,
+    handles: FxHashMap<HandleId, Option<backtrace::Backtrace>>,
     type_name: &'static str,
 }
 
@@ -1083,7 +1083,7 @@ impl LeakDetector {
             .entity_handles
             .entry(entity_id)
             .or_insert_with(|| EntityLeakData {
-                handles: HashMap::default(),
+                handles: FxHashMap::default(),
                 type_name: type_name.unwrap_or("<unknown>"),
             });
         handles.handles.insert(
@@ -1298,7 +1298,7 @@ impl fmt::Debug for BacktraceFormatter {
 #[cfg(test)]
 mod test {
     use crate::EntityMap;
-    use gpui_util::collections::HashSet;
+    use gpui_util::collections::FxHashSet;
 
     struct TestEntity {
         pub i: i32,
@@ -1321,8 +1321,8 @@ mod test {
         let inner = entity_map.pop_access_scope();
         let outer = entity_map.pop_access_scope();
 
-        assert_eq!(inner, HashSet::from_iter([second.entity_id()]));
-        let both = HashSet::from_iter([first.entity_id(), second.entity_id()]);
+        assert_eq!(inner, FxHashSet::from_iter([second.entity_id()]));
+        let both = FxHashSet::from_iter([first.entity_id(), second.entity_id()]);
         assert_eq!(outer, both);
         assert_eq!(entity_map.take_accessed(), both);
 
@@ -1331,7 +1331,7 @@ mod test {
         entity_map.extend_accessed(both);
         assert_eq!(
             entity_map.take_accessed(),
-            HashSet::from_iter([first.entity_id()]),
+            FxHashSet::from_iter([first.entity_id()]),
             "a released entity shouldn't be recorded again"
         );
     }

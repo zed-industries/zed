@@ -8,7 +8,7 @@ use gpui::{
     MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
     SUBPIXEL_VARIANTS_Y, ShapedGlyph, Size, TextRenderingMode, point, px, size,
 };
-use gpui_util::collections::HashMap;
+use gpui_util::collections::FxHashMap;
 use gpui_wgpu::CosmicTextSystem;
 use parking_lot::RwLock;
 use std::{borrow::Cow, sync::Arc};
@@ -26,11 +26,11 @@ pub(crate) struct WebTextSystem {
 #[derive(Default)]
 struct State {
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
-    descriptors: HashMap<FontId, Font>,
+    descriptors: FxHashMap<FontId, Font>,
     canvas_fonts: Vec<Arc<CanvasFont>>,
-    canvas_font_ids: HashMap<FontId, FontId>,
+    canvas_font_ids: FxHashMap<FontId, FontId>,
     glyphs: GlyphCache,
-    measurements: HashMap<(FontId, GlyphId, Pixels), CanvasTextMetrics>,
+    measurements: FxHashMap<(FontId, GlyphId, Pixels), CanvasTextMetrics>,
 }
 
 struct CanvasFont {

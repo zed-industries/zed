@@ -9,7 +9,7 @@ use std::{
 
 use calloop::ping::Ping;
 use futures::channel::oneshot::Receiver;
-use gpui_util::collections::HashMap;
+use gpui_util::collections::FxHashMap;
 
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
@@ -105,14 +105,14 @@ pub struct WaylandWindowState {
     parent: Option<WaylandWindowStatePtr>,
     /// Child surfaces mapped to whether they block this window's input (dialogs
     /// block, popups don't). Children are closed before this window closes.
-    children: HashMap<ObjectId, bool>,
+    children: FxHashMap<ObjectId, bool>,
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
-    outputs: HashMap<ObjectId, Output>,
+    outputs: FxHashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
@@ -609,14 +609,14 @@ impl WaylandWindowState {
         Ok(Self {
             surface_state,
             parent,
-            children: HashMap::default(),
+            children: FxHashMap::default(),
             surface,
             app_id: options.app_id,
             kde_blur: None,
             background_effects: None,
             viewport,
             globals,
-            outputs: HashMap::default(),
+            outputs: FxHashMap::default(),
             display: None,
             renderer: Some(renderer),
             bounds: options.bounds,
@@ -1422,7 +1422,7 @@ impl WaylandWindowStatePtr {
     pub fn handle_surface_event(
         &self,
         event: wl_surface::Event,
-        outputs: HashMap<ObjectId, Output>,
+        outputs: FxHashMap<ObjectId, Output>,
     ) {
         let mut state = self.state.borrow_mut();
 

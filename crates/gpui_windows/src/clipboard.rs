@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use anyhow::Result;
-use gpui_util::collections::HashMap;
+use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use windows::Win32::{
     Foundation::{HANDLE, HGLOBAL},
@@ -37,8 +37,8 @@ static CLIPBOARD_PNG_FORMAT: LazyLock<u32> =
 static CLIPBOARD_JPG_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("JFIF")));
 
-static IMAGE_FORMATS_MAP: LazyLock<HashMap<u32, ImageFormat>> = LazyLock::new(|| {
-    let mut map = HashMap::default();
+static IMAGE_FORMATS_MAP: LazyLock<FxHashMap<u32, ImageFormat>> = LazyLock::new(|| {
+    let mut map = FxHashMap::default();
     map.insert(*CLIPBOARD_PNG_FORMAT, ImageFormat::Png);
     map.insert(*CLIPBOARD_GIF_FORMAT, ImageFormat::Gif);
     map.insert(*CLIPBOARD_JPG_FORMAT, ImageFormat::Jpeg);

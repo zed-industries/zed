@@ -9,7 +9,7 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, hash, image_cache, img,
     prelude::*, px, rgb, size,
 };
-use gpui_util::collections::HashMap;
+use gpui_util::collections::FxHashMap;
 #[cfg(not(target_family = "wasm"))]
 use reqwest_client::ReqwestClient;
 use std::sync::Arc;
@@ -170,7 +170,7 @@ impl ImageCacheProvider for SimpleLruCacheProvider {
 struct SimpleLruCache {
     max_items: usize,
     usages: Vec<u64>,
-    cache: HashMap<u64, gpui::ImageCacheItem>,
+    cache: FxHashMap<u64, gpui::ImageCacheItem>,
 }
 
 impl SimpleLruCache {
@@ -187,7 +187,7 @@ impl SimpleLruCache {
         Self {
             max_items,
             usages: Vec::with_capacity(max_items),
-            cache: HashMap::with_capacity_and_hasher(max_items, Default::default()),
+            cache: FxHashMap::with_capacity_and_hasher(max_items, Default::default()),
         }
     }
 }

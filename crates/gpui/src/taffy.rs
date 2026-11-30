@@ -6,7 +6,7 @@ use crate::{
         round_to_device_pixel,
     },
 };
-use gpui_util::collections::{HashMap, HashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
@@ -139,10 +139,10 @@ pub struct TaffyLayoutEngine {
     /// Keeps layout nodes alive from one frame to the next, so Taffy's layout cache can
     /// skip subtrees whose styles and children didn't change.
     cache: LayoutCache,
-    absolute_layout_bounds: HashMap<LayoutId, Bounds<Pixels>>,
+    absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
     /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
-    absolute_outer_origins: HashMap<LayoutId, Point<f32>>,
-    computed_layouts: HashSet<LayoutId>,
+    absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
+    computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
 }
 
@@ -169,7 +169,7 @@ struct CachedNode {
 
 #[derive(Default)]
 struct LayoutCache {
-    scopes: HashMap<PathHash, LayoutScope>,
+    scopes: FxHashMap<PathHash, LayoutScope>,
     nodes: SecondaryMap<DefaultKey, CachedNode>,
     /// Nodes no element requested last frame, detached from the tree. A request that
     /// misses reuses one before allocating, and those still unused at the end of this
@@ -194,9 +194,9 @@ impl TaffyLayoutEngine {
             taffy,
             contexts: SecondaryMap::new(),
             cache: LayoutCache::default(),
-            absolute_layout_bounds: HashMap::default(),
-            absolute_outer_origins: HashMap::default(),
-            computed_layouts: HashSet::default(),
+            absolute_layout_bounds: FxHashMap::default(),
+            absolute_outer_origins: FxHashMap::default(),
+            computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
         }
     }

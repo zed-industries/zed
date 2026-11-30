@@ -1,6 +1,6 @@
 use crate::{App, EntityId, SharedString, SharedUri, Task};
 use futures::{Future, TryFutureExt};
-use gpui_util::collections::{FxBuildHasher, HashSet};
+use gpui_util::collections::{FxBuildHasher, FxHashSet};
 
 use std::cell::RefCell;
 use std::fmt::Debug;
@@ -18,13 +18,13 @@ pub(crate) struct CachedLoad<T> {
 }
 
 enum CachedLoadState<T> {
-    Loading(HashSet<EntityId>),
+    Loading(FxHashSet<EntityId>),
     Loaded(T),
 }
 
 impl<T: Clone + Send + 'static> CachedLoad<T> {
     pub(crate) fn new(future: impl Future<Output = T> + Send + 'static, cx: &App) -> Self {
-        let state = Rc::new(RefCell::new(CachedLoadState::Loading(HashSet::default())));
+        let state = Rc::new(RefCell::new(CachedLoadState::Loading(FxHashSet::default())));
         let task = cx.background_executor().spawn(future);
         let task = cx.spawn({
             let state = Rc::downgrade(&state);
