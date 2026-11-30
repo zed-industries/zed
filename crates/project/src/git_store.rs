@@ -22,7 +22,7 @@ use buffer_diff::{
 use client::ProjectId;
 use collections::HashMap;
 pub use conflict_set::{ConflictRegion, ConflictSet, ConflictSetSnapshot, ConflictSetUpdate};
-use encoding_rs::{ISO_2022_JP, UTF_16BE, UTF_16LE};
+use encoding_rs::{ISO_2022_JP, UTF_8, UTF_16BE, UTF_16LE};
 use file_content::{decode_text, encode_text};
 use fs::{Fs, RemoveOptions};
 use futures::{
@@ -2348,7 +2348,13 @@ impl GitStore {
         let line_ending = buffer.line_ending();
         let version = version.unwrap_or(buffer.version());
         let buffer_id = buffer.remote_id();
-        let head_blame = blame_at_head(repo.read(cx), repo_path.clone(), content.clone(), cx);
+        let head_blame = blame_at_head(
+            repo.read(cx),
+            repo_path.clone(),
+            buffer,
+            content.clone(),
+            cx,
+        );
 
         let repo = repo.downgrade();
         cx.spawn(async move |_, cx| {
@@ -2391,7 +2397,13 @@ impl GitStore {
         else {
             return Task::ready(Err(anyhow!("failed to find a git repository for buffer")));
         };
-        blame_at_head(repo.read(cx), repo_path, buffer.as_rope().clone(), cx)
+        blame_at_head(
+            repo.read(cx),
+            repo_path,
+            buffer,
+            buffer.as_rope().clone(),
+            cx,
+        )
     }
 
     pub fn get_permalink_to_line(
@@ -11670,9 +11682,13 @@ impl Repository {
 fn blame_at_head(
     repo: &Repository,
     repo_path: RepoPath,
+    buffer: &Buffer,
     content: Rope,
     cx: &App,
 ) -> Task<Result<Option<Blame>>> {
+    if buffer.encoding() == UTF_8 && !buffer.has_bom() {
+        return Task::ready(Ok(None));
+    }
     let is_untracked = repo
         .status_for_path(&repo_path)
         .is_some_and(|entry| entry.status.is_untracked());
@@ -11704,9 +11720,6 @@ fn blame_at_head(
         if [ISO_2022_JP, UTF_16LE, UTF_16BE].contains(&head.encoding) {
             return Ok(None);
         }
-        if head.text.is_empty() {
-            return Ok(Some(Blame::default()));
-        }
         if backend
             .has_filter_or_ident_attribute(repo_path.clone())
             .await
@@ -11715,13 +11728,20 @@ fn blame_at_head(
         {
             return Ok(None);
         }
+        if head.text.is_empty() {
+            return Ok(Some(Blame::default()));
+        }
         text::LineEnding::normalize(&mut head.text);
         let is_unchanged = content.chunks().equals_str(&head.text);
 
-        let blame = backend
+        let Some(blame) = backend
             .blame_at_revision(repo_path.clone(), revision)
             .await
-            .with_context(|| format!("Failed to blame {:?}", repo_path.as_ref()))?;
+            .with_context(|| format!("Failed to blame {:?}", repo_path.as_ref()))
+            .log_err()
+        else {
+            return Ok(None);
+        };
         let buffer_text = (!is_unchanged).then(|| content.to_string());
         let entries =
             map_head_blame_through_diff(blame.entries, &head.text, buffer_text.as_deref());
