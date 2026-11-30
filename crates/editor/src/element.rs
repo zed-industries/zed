@@ -9072,12 +9072,25 @@ impl Element for EditorElement {
                         .row()
                     });
 
+                    let offset_range_start = snapshot
+                        .display_point_to_point(DisplayPoint::new(start_row, 0), Bias::Left);
+                    let offset_range_end =
+                        snapshot.display_point_to_point(DisplayPoint::new(end_row, 0), Bias::Right);
+
                     let run_indicator_rows = self.editor.read_with(cx, |editor, cx| {
-                        editor.active_run_indicators(start_row..end_row, &snapshot, cx)
+                        editor.active_run_indicators(
+                            offset_range_start..offset_range_end,
+                            &snapshot,
+                            cx,
+                        )
                     });
 
                     let mut breakpoint_rows = self.editor.read_with(cx, |editor, cx| {
-                        editor.active_breakpoints(start_row..end_row, &snapshot, cx)
+                        editor.active_breakpoints(
+                            offset_range_start..offset_range_end,
+                            &snapshot,
+                            cx,
+                        )
                     });
 
                     for (display_row, (_, bp, state)) in &breakpoint_rows {
@@ -9741,7 +9754,7 @@ impl Element for EditorElement {
                         snapshot.show_bookmarks.unwrap_or(gutter_settings.bookmarks);
 
                     let bookmark_rows = self.editor.update(cx, |editor, cx| {
-                        let mut rows = editor.active_bookmarks(start_row..end_row, window, cx);
+                        let mut rows = editor.active_bookmarks(start_row..end_row, &snapshot, cx);
                         rows.retain(|k| !run_indicator_rows.contains(k));
                         rows.retain(|k| !breakpoint_rows.contains_key(k));
                         rows
