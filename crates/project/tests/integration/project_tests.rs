@@ -1415,6 +1415,81 @@ async fn test_excluded_settings_file_does_not_cause_rescan_loop(cx: &mut gpui::T
     });
 }
 
+#[gpui::test]
+async fn test_excluding_tasks_file_removes_tasks_from_inventory(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    TaskStore::init(None);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".zed": {
+                "tasks.json": r#"[{
+                    "label": "cargo check",
+                    "command": "cargo",
+                    "args": ["check"]
+                }]"#,
+            },
+            "src": {
+                "main.rs": "",
+            },
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    cx.run_until_parked();
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let task_contexts = Arc::new(TaskContexts {
+        active_worktree_context: Some((worktree_id, TaskContext::default())),
+        ..Default::default()
+    });
+
+    let all_tasks = cx
+        .update(|cx| get_all_tasks(&project, task_contexts.clone(), cx))
+        .await;
+    assert!(
+        all_tasks
+            .iter()
+            .any(|(_, task)| task.resolved_label == "cargo check"),
+        "worktree tasks should be loaded before exclusion"
+    );
+
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store
+            .set_user_settings(r#"{ "file_scan_exclusions": [".zed/tasks.json"] }"#, cx)
+            .unwrap();
+    });
+    cx.run_until_parked();
+
+    let all_tasks = cx
+        .update(|cx| get_all_tasks(&project, task_contexts.clone(), cx))
+        .await;
+    assert!(
+        all_tasks
+            .iter()
+            .all(|(_, task)| task.resolved_label != "cargo check"),
+        "excluding a tasks file should remove its tasks from the inventory"
+    );
+
+    fs.remove_file(path!("/dir/.zed/tasks.json").as_ref(), Default::default())
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let all_tasks = cx
+        .update(|cx| get_all_tasks(&project, task_contexts.clone(), cx))
+        .await;
+    assert!(
+        all_tasks
+            .iter()
+            .all(|(_, task)| task.resolved_label != "cargo check"),
+        "deleting an excluded tasks file should remove its tasks from the inventory"
+    );
+}
+
 #[cfg(unix)]
 #[gpui::test]
 async fn test_fifo_settings_file_does_not_block_other_settings_files(

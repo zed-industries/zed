@@ -1349,7 +1349,8 @@ impl SettingsObserver {
             let abs_path = worktree.read(cx).absolutize(path);
             settings_contents.push(async move {
                 let file_exists = fs.is_file(&abs_path).await;
-                let settings_deleted = entry_removed && !file_exists;
+                let settings_deleted = entry_removed
+                    && (kind != LocalSettingsKind::Settings || !file_exists);
                 (
                     settings_dir,
                     kind,
