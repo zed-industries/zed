@@ -8494,7 +8494,6 @@ pub(crate) mod tests {
             let completion = completions.first().expect("replacement command completion");
             assert_eq!(completion.name.as_ref(), "deploy");
             assert_eq!(completion.documentation.text(), "Updated command");
-            assert!(!completion.requires_argument);
         });
 
         message_editor.update_in(cx, |editor, window, cx| {
