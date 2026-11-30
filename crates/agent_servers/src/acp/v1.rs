@@ -3,11 +3,12 @@ use super::auth_status::{
 };
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions, FlattenAcpResult as _,
-    ForegroundWork, ReadOnlyConfigOptions, UnsupportedVersion, apply_subagent_update,
-    drain_foreground_queue, enqueue_notification, enqueue_request, first_class_terminal_auth_task,
-    handle_elicitation, handle_v2_complete_elicitation, map_acp_error,
-    mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
-    terminal_auth_task_id, transport, with_v2_client_ingress, work_dirs_from_session_info,
+    ForegroundWork, ReadOnlyConfigOptions, SessionDirectories, UnsupportedVersion,
+    apply_subagent_update, drain_foreground_queue, enqueue_notification, enqueue_request,
+    first_class_terminal_auth_task, handle_elicitation, handle_v2_complete_elicitation,
+    map_acp_error, mcp_configurations_for_project, respond_err, respond_result, runtime,
+    session_directories_from_work_dirs, session_thread, terminal_auth_task_id, transport,
+    with_v2_client_ingress, work_dirs_from_session_info,
 };
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
@@ -25,7 +26,7 @@ use agent_client_protocol::{
     v2::schema as acp_v2,
 };
 use anyhow::anyhow;
-use collections::{HashMap, HashSet};
+use collections::HashMap;
 use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
 use futures::channel::mpsc;
 use futures::future::Shared;
@@ -36,7 +37,7 @@ use project::agent_server_store::{
 use project::{AgentId, Project};
 use serde::Deserialize;
 use settings::{AgentConfigOptionValue, SettingsStore};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::{any::Any, cell::RefCell};
@@ -1279,12 +1280,6 @@ impl AcpConnection {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SessionDirectories {
-    cwd: PathBuf,
-    additional_directories: Vec<PathBuf>,
-}
-
 impl SessionDirectories {
     fn into_new_session_request(self, mcp_servers: Vec<acp::McpServer>) -> acp::NewSessionRequest {
         acp::NewSessionRequest::new(self.cwd)
@@ -1310,48 +1305,6 @@ impl SessionDirectories {
         acp::ResumeSessionRequest::new(acp::SessionId::new(session_id.0), self.cwd)
             .additional_directories(self.additional_directories)
             .mcp_servers(mcp_servers)
-    }
-}
-
-fn session_directories_from_work_dirs(
-    work_dirs: &PathList,
-    supports_additional_directories: bool,
-) -> Result<SessionDirectories> {
-    let mut ordered_paths = work_dirs.ordered_paths();
-    let cwd = ordered_paths
-        .next()
-        .map(|path| session_directory_for_path(path))
-        .ok_or_else(|| anyhow!("Working directory cannot be empty"))?;
-    let additional_directories = if supports_additional_directories {
-        // Normalizing file paths to their parents can produce duplicates
-        // (e.g. two single-file worktrees in the same directory).
-        let mut seen_directories = HashSet::from_iter([cwd.clone()]);
-        ordered_paths
-            .map(|path| session_directory_for_path(path))
-            .filter(|path| seen_directories.insert(path.clone()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    Ok(SessionDirectories {
-        cwd,
-        additional_directories,
-    })
-}
-
-/// Threads opened in a single-file workspace store the file's path as their
-/// worktree path, but sessions require a directory, so substitute the parent —
-/// the same normalization `Project::default_path_list` applies when creating
-/// new sessions. Only positively-identified local files are remapped: remote
-/// project paths can't be stat'ed locally and must pass through untouched.
-fn session_directory_for_path(path: &Path) -> PathBuf {
-    if path.is_file()
-        && let Some(parent) = path.parent()
-    {
-        parent.to_path_buf()
-    } else {
-        path.to_path_buf()
     }
 }
 

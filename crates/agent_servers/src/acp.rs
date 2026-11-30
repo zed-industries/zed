@@ -75,6 +75,54 @@ fn mcp_configurations_for_project(
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionDirectories {
+    cwd: PathBuf,
+    additional_directories: Vec<PathBuf>,
+}
+
+fn session_directories_from_work_dirs(
+    work_dirs: &PathList,
+    supports_additional_directories: bool,
+) -> Result<SessionDirectories> {
+    let mut ordered_paths = work_dirs.ordered_paths();
+    let cwd = ordered_paths
+        .next()
+        .map(|path| session_directory_for_path(path))
+        .ok_or_else(|| anyhow!("Working directory cannot be empty"))?;
+    let additional_directories = if supports_additional_directories {
+        // Normalizing file paths to their parents can produce duplicates
+        // (e.g. two single-file worktrees in the same directory).
+        let mut seen_directories = HashSet::from_iter([cwd.clone()]);
+        ordered_paths
+            .map(|path| session_directory_for_path(path))
+            .filter(|path| seen_directories.insert(path.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(SessionDirectories {
+        cwd,
+        additional_directories,
+    })
+}
+
+/// Threads opened in a single-file workspace store the file's path as their
+/// worktree path, but sessions require a directory, so substitute the parent —
+/// the same normalization `Project::default_path_list` applies when creating
+/// new sessions. Only positively-identified local files are remapped: remote
+/// project paths can't be stat'ed locally and must pass through untouched.
+fn session_directory_for_path(path: &std::path::Path) -> PathBuf {
+    if path.is_file()
+        && let Some(parent) = path.parent()
+    {
+        parent.to_path_buf()
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn work_dirs_from_session_info(cwd: PathBuf, additional_directories: Vec<PathBuf>) -> PathList {
     let mut seen_paths = HashSet::default();
     let mut paths = Vec::with_capacity(1 + additional_directories.len());
