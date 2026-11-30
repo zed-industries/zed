@@ -13217,42 +13217,54 @@ test/
             })
         });
 
-        update_outline_panel_settings(cx, |settings| {
-            settings.file_icons = Some(false);
-            settings.folder_indicator = Some(FolderIndicator::Icon);
-            settings.multi_buffer_hide_symbols = Some(true);
-            settings.auto_fold_dirs = Some(false);
-        });
-        wait_for_outline_tasks(&panel, cx).await;
+        for file_icons in [true, false] {
+            for multi_buffer_hide_symbols in [true, false] {
+                for folder_indicator in [
+                    FolderIndicator::Both,
+                    FolderIndicator::Icon,
+                    FolderIndicator::Chevron,
+                ] {
+                    update_outline_panel_settings(cx, |settings| {
+                        settings.file_icons = Some(file_icons);
+                        settings.multi_buffer_hide_symbols = Some(multi_buffer_hide_symbols);
+                        settings.folder_indicator = Some(folder_indicator);
+                    });
+                    wait_for_outline_tasks(&panel, cx).await;
 
-        let (directory, file) = panel.read_with(cx, |panel, _cx| {
-            let entries = || panel.cached_entries.iter().map(|entry| &entry.entry);
-            let directory = entries()
-                .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::Directory(_))))
-                .cloned()
-                .expect("should be able to find directory row");
-            let file = entries()
-                .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::File(_))))
-                .cloned()
-                .expect("should be able to find file row");
+                    let (directory, file) = panel.read_with(cx, |panel, _cx| {
+                        let entries = || panel.cached_entries.iter().map(|entry| &entry.entry);
+                        let directory = entries()
+                            .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::Directory(_))))
+                            .cloned()
+                            .expect("should be able to find directory row");
+                        let file = entries()
+                            .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::File(_))))
+                            .cloned()
+                            .expect("should be able to find file row");
 
-            (directory, file)
-        });
+                        (directory, file)
+                    });
 
-        render_outline_row(&panel, &directory, cx);
-        let directory_bounds = cx
-            .debug_bounds("outline-panel-entry-label")
-            .expect("should find rendered label bounds");
-        render_outline_row(&panel, &file, cx);
-        let file_bounds = cx
-            .debug_bounds("outline-panel-entry-label")
-            .expect("should find rendered label bounds");
+                    render_outline_row(&panel, &directory, cx);
+                    let directory_bounds = cx
+                        .debug_bounds("outline-panel-entry-label")
+                        .expect("should find rendered label bounds");
+                    render_outline_row(&panel, &file, cx);
+                    let file_bounds = cx
+                        .debug_bounds("outline-panel-entry-label")
+                        .expect("should find rendered label bounds");
 
-        assert_eq!(
-            directory_bounds.left(),
-            file_bounds.left(),
-            "file and directory labels should start at the same x position"
-        );
+                    assert_eq!(
+                        directory_bounds.left(),
+                        file_bounds.left(),
+                        "file and directory labels should start at the same x position \
+                         (file_icons: {file_icons}, \
+                         multi_buffer_hide_symbols: {multi_buffer_hide_symbols}, \
+                         folder_indicator: {folder_indicator:?})"
+                    );
+                }
+            }
+        }
     }
 
     struct ClickTestRow(Entity<OutlinePanel>, PanelEntry);
