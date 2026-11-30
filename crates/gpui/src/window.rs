@@ -9160,7 +9160,7 @@ mod tests {
         let window = cx
             .app
             .borrow_mut()
-            .open_window(
+            .open_window_sync(
                 WindowOptions {
                     // Keep the throttle closed without depending on short
                     // wall-clock deadlines.
