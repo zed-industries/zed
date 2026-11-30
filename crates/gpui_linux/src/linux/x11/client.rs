@@ -4,10 +4,9 @@ use calloop::{
     LoopHandle, RegistrationToken,
     generic::{FdWrapper, Generic},
 };
-use collections::HashMap;
 use core::str;
 use gpui::{Capslock, GraphicalEnvironment};
-use gpui_util::ResultExt as _;
+use gpui_util::{ResultExt as _, collections::FxHashMap};
 use http_client::Url;
 use log::Level;
 use smallvec::SmallVec;
@@ -207,7 +206,7 @@ pub struct X11ClientState {
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
-    pub(crate) windows: HashMap<xproto::Window, WindowRef>,
+    pub(crate) windows: FxHashMap<xproto::Window, WindowRef>,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
     pub(crate) xkb: xkbc::State,
@@ -226,8 +225,8 @@ pub struct X11ClientState {
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
     pub(crate) cursor_handle: cursor::Handle,
-    pub(crate) cursor_styles: HashMap<xproto::Window, CursorStyle>,
-    pub(crate) cursor_cache: HashMap<CursorStyle, Option<xproto::Cursor>>,
+    pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
+    pub(crate) cursor_cache: FxHashMap<CursorStyle, Option<xproto::Cursor>>,
     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
 
@@ -528,7 +527,7 @@ impl X11Connection {
                 x_root_index,
                 resource_database,
                 atoms,
-                windows: HashMap::default(),
+                windows: FxHashMap::default(),
                 mouse_focused_window: None,
                 keyboard_focused_window: None,
                 xkb: xkb_state,
@@ -542,8 +541,8 @@ impl X11Connection {
                 composing: false,
 
                 cursor_handle,
-                cursor_styles: HashMap::default(),
-                cursor_cache: HashMap::default(),
+                cursor_styles: FxHashMap::default(),
+                cursor_cache: FxHashMap::default(),
                 cursor_hidden_window: None,
                 invisible_cursor_cache: None,
 
@@ -2776,7 +2775,7 @@ fn legacy_get_randr_scale_factor(connection: &XCBConnection, root: u32) -> Optio
         }
     }
 
-    let mut crtc_infos: HashMap<randr::Crtc, randr::GetCrtcInfoReply> = HashMap::default();
+    let mut crtc_infos: FxHashMap<randr::Crtc, randr::GetCrtcInfoReply> = FxHashMap::default();
     let mut valid_outputs: HashSet<randr::Output> = HashSet::new();
     for (crtc, cookie) in crtc_cookies {
         if let Ok(reply) = cookie.reply()
@@ -2799,7 +2798,8 @@ fn legacy_get_randr_scale_factor(connection: &XCBConnection, root: u32) -> Optio
             output_cookies.push((output, cookie));
         }
     }
-    let mut output_infos: HashMap<randr::Output, randr::GetOutputInfoReply> = HashMap::default();
+    let mut output_infos: FxHashMap<randr::Output, randr::GetOutputInfoReply> =
+        FxHashMap::default();
     for (output, cookie) in output_cookies {
         if let Ok(reply) = cookie.reply() {
             output_infos.insert(output, reply);

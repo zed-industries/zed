@@ -1,5 +1,4 @@
 use anyhow::anyhow;
-use collections::{HashMap, HashSet};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     attributed_string::CFMutableAttributedString,
@@ -38,6 +37,7 @@ use gpui::{
     Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode,
     point, px, size, swap_rgba_pa_to_bgra,
 };
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{
     rect::{RectF, RectI},
@@ -73,10 +73,10 @@ struct AppleTextSystemState {
     memory_source: MemSource,
     system_source: SystemSource,
     fonts: Vec<FontKitFont>,
-    font_selections: HashMap<Font, FontId>,
-    font_ids_by_postscript_name: HashMap<String, FontId>,
-    font_ids_by_font_key: HashMap<FontKey, SmallVec<[FontId; 4]>>,
-    postscript_names_by_font_id: HashMap<FontId, String>,
+    font_selections: FxHashMap<Font, FontId>,
+    font_ids_by_postscript_name: FxHashMap<String, FontId>,
+    font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+    postscript_names_by_font_id: FxHashMap<FontId, String>,
 }
 
 impl AppleTextSystem {
@@ -86,10 +86,10 @@ impl AppleTextSystem {
             memory_source: MemSource::empty(),
             system_source: SystemSource::new(),
             fonts: Vec::new(),
-            font_selections: HashMap::default(),
-            font_ids_by_postscript_name: HashMap::default(),
-            font_ids_by_font_key: HashMap::default(),
-            postscript_names_by_font_id: HashMap::default(),
+            font_selections: FxHashMap::default(),
+            font_ids_by_postscript_name: FxHashMap::default(),
+            font_ids_by_font_key: FxHashMap::default(),
+            postscript_names_by_font_id: FxHashMap::default(),
         }))
     }
 }
@@ -290,7 +290,7 @@ impl AppleTextSystemState {
         let name = gpui::font_name_with_fallbacks(name, ".AppleSystemUIFont");
 
         let mut font_ids = SmallVec::new();
-        let mut postscript_names_seen = HashSet::default();
+        let mut postscript_names_seen = FxHashSet::default();
         let family = self
             .memory_source
             .select_family_by_name(name)

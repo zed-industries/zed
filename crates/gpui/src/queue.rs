@@ -467,7 +467,7 @@ impl<T> FusedIterator for TryIter<T> {}
 
 #[cfg(test)]
 mod tests {
-    use collections::HashSet;
+    use std::collections::HashSet;
 
     use super::*;
 

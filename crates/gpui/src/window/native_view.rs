@@ -6,7 +6,7 @@ use crate::{
     Style, Styled, Window, div,
 };
 use anyhow::{Context as _, Result};
-use collections::HashSet;
+use gpui_util::collections::FxHashSet;
 use std::{
     any::{Any, TypeId},
     cell::{Cell, RefCell},
@@ -76,7 +76,7 @@ pub(crate) struct NativeViewState {
     /// The hitbox of the occurrence that shows the view, which is the one
     /// painted first in a frame that paints the view more than once.
     shown_hitbox: Cell<Option<HitboxId>>,
-    reserved_actions: RefCell<HashSet<TypeId>>,
+    reserved_actions: RefCell<FxHashSet<TypeId>>,
     _attachment: Box<dyn Any>,
 }
 

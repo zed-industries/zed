@@ -38,6 +38,7 @@ use crate::{
     FocusHandle, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window,
     util::FluentBuilder, window::with_element_arena,
 };
+use gpui_util::collections::FxHasher;
 use std::{
     any::Any,
     fmt::{self, Debug, Display},
@@ -243,7 +244,7 @@ impl PathHash {
     /// The hash of this path with `id` appended.
     pub(crate) fn extend(self, id: &ElementId) -> Self {
         use std::hash::{Hash, Hasher};
-        let mut hasher = collections::FxHasher::with_seed(self.0 as usize);
+        let mut hasher = FxHasher::with_seed(self.0 as usize);
         id.hash(&mut hasher);
         Self(hasher.finish())
     }
@@ -889,7 +890,7 @@ mod global_element_id_tests {
     }
 
     fn fx_hash(value: &impl Hash) -> u64 {
-        let mut hasher = collections::FxHasher::default();
+        let mut hasher = FxHasher::default();
         value.hash(&mut hasher);
         hasher.finish()
     }
