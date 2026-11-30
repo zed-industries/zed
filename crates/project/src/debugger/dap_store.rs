@@ -543,13 +543,20 @@ impl DapStore {
 
         cx.subscribe(&session, {
             move |this: &mut DapStore, _, event: &SessionStateEvent, cx| match event {
-                SessionStateEvent::Shutdown => {
-                    this.shutdown_session(session_id, cx).detach_and_log_err(cx);
+                SessionStateEvent::Shutdown | SessionStateEvent::Terminated
+                    if this.sessions.contains_key(&session_id) =>
+                {
+                    this.remove_session(
+                        session_id,
+                        matches!(event, SessionStateEvent::Terminated),
+                        cx,
+                    )
+                    .detach_and_log_err(cx);
                 }
-                SessionStateEvent::Restart | SessionStateEvent::SpawnChildSession { .. } => {}
                 SessionStateEvent::Running => {
                     cx.emit(DapStoreEvent::DebugClientStarted(session_id));
                 }
+                _ => {}
             }
         })
         .detach();
@@ -781,6 +788,15 @@ impl DapStore {
         session_id: SessionId,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.remove_session(session_id, false, cx)
+    }
+
+    fn remove_session(
+        &mut self,
+        session_id: SessionId,
+        adapter_terminated: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         let Some(session) = self.sessions.remove(&session_id) else {
             return Task::ready(Err(anyhow!("Could not find session: {:?}", session_id)));
         };
@@ -789,7 +805,7 @@ impl DapStore {
             .read(cx)
             .child_session_ids()
             .iter()
-            .map(|session_id| self.shutdown_session(*session_id, cx))
+            .map(|session_id| self.remove_session(*session_id, adapter_terminated, cx))
             .collect::<Vec<_>>();
 
         let shutdown_parent_task = if let Some(parent_session) = session
@@ -800,7 +816,18 @@ impl DapStore {
             let shutdown_id = parent_session.update(cx, |parent_session, _| {
                 parent_session.remove_child_session_id(session_id);
 
-                if parent_session.child_session_ids().is_empty() {
+                // js-debug can replace all browser targets during navigation without ending the browser session.
+                let browser_can_spawn_replacement_targets = adapter_terminated
+                    && matches!(
+                        parent_session
+                            .binary()
+                            .and_then(|binary| binary.request_args.configuration.get("type"))
+                            .and_then(serde_json::Value::as_str),
+                        Some("pwa-chrome" | "pwa-msedge")
+                    );
+                if parent_session.child_session_ids().is_empty()
+                    && !browser_can_spawn_replacement_targets
+                {
                     Some(parent_session.session_id())
                 } else {
                     None
@@ -812,7 +839,8 @@ impl DapStore {
             None
         };
 
-        let shutdown_task = session.update(cx, |this, cx| this.shutdown(cx));
+        let shutdown_task =
+            session.update(cx, |this, cx| this.end_session(!adapter_terminated, cx));
 
         cx.emit(DapStoreEvent::DebugClientShutdown(session_id));
 
