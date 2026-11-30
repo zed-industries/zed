@@ -9744,7 +9744,7 @@ impl ThreadView {
                 if layout == ToolCallLayout::Floating {
                     this.child(
                         div()
-                            .id(("floating-tool-call-body", entry_ix))
+                            .id(("floating-tool-call-body", terminal.entity_id()))
                             .debug_selector(|| "floating-terminal-tool-call-body".to_string())
                             .max_h_40()
                             .overflow_y_scroll()
