@@ -21,8 +21,8 @@ use lsp::{LanguageServerId, LanguageServerName};
 use paths::{debug_task_file_name, task_file_name};
 use settings::{InvalidSettingsError, parse_json_with_comments};
 use task::{
-    DebugScenario, ResolvedTask, SharedTaskContext, TaskContext, TaskHook, TaskId, TaskTemplate,
-    TaskTemplates, TaskVariables, VariableName,
+    BuildTaskDefinition, DebugScenario, ResolvedTask, SharedTaskContext, TaskContext, TaskHook,
+    TaskId, TaskTemplate, TaskTemplates, TaskVariables, VariableName,
 };
 use text::{BufferId, Point, ToPoint};
 use util::{NumericPrefixWithSuffix, ResultExt as _, post_inc, rel_path::RelPath};
@@ -45,6 +45,7 @@ pub struct Inventory {
     last_scheduled_task_id: Option<TaskId>,
     last_scheduled_scenarios: VecDeque<(DebugScenario, DebugScenarioContext)>,
     templates_from_settings: InventoryFor<TaskTemplate>,
+    background_task_labels: HashMap<(WorktreeId, Arc<RelPath>), HashSet<String>>,
     scenarios_from_settings: InventoryFor<DebugScenario>,
 }
 
@@ -55,6 +56,7 @@ impl std::fmt::Debug for Inventory {
             .field("last_scheduled_task_id", &self.last_scheduled_task_id)
             .field("last_scheduled_scenarios", &self.last_scheduled_scenarios)
             .field("templates_from_settings", &self.templates_from_settings)
+            .field("background_task_labels", &self.background_task_labels)
             .field("scenarios_from_settings", &self.scenarios_from_settings)
             .finish()
     }
@@ -167,6 +169,12 @@ pub enum TaskSourceKind {
         language_name: SharedString,
         server: LanguageServerId,
     },
+}
+
+pub struct TaskTemplateMatch {
+    pub source: TaskSourceKind,
+    pub template: TaskTemplate,
+    pub is_background: bool,
 }
 
 /// A collection of task contexts, derived from the current state of the workspace.
@@ -317,6 +325,7 @@ impl Inventory {
             last_scheduled_task_id: None,
             last_scheduled_scenarios: VecDeque::default(),
             templates_from_settings: InventoryFor::default(),
+            background_task_labels: HashMap::default(),
             scenarios_from_settings: InventoryFor::default(),
         })
     }
@@ -413,13 +422,29 @@ impl Inventory {
         })
     }
 
+    pub fn is_vscode_pre_launch_task(
+        &self,
+        worktree_id: WorktreeId,
+        scenario_label: &str,
+        task_label: &str,
+    ) -> bool {
+        self.worktree_scenarios_from_settings(worktree_id)
+            .any(|(source, scenario)| {
+                matches!(source, TaskSourceKind::Worktree { directory_in_worktree, .. }
+                    if directory_in_worktree.file_name() == Some(".vscode"))
+                    && scenario.label.as_ref() == scenario_label
+                    && matches!(scenario.build, Some(BuildTaskDefinition::ByName(label))
+                        if label.as_ref() == task_label)
+            })
+    }
+
     pub fn task_template_by_label(
         &self,
         buffer: Option<Entity<Buffer>>,
         worktree_id: Option<WorktreeId>,
         label: &str,
         cx: &App,
-    ) -> Task<Option<TaskTemplate>> {
+    ) -> Task<Option<TaskTemplateMatch>> {
         let (buffer_worktree_id, language) = buffer
             .as_ref()
             .map(|buffer| {
@@ -431,14 +456,27 @@ impl Inventory {
             })
             .unwrap_or((None, None));
 
-        let tasks = self.list_tasks(buffer, language, worktree_id.or(buffer_worktree_id), cx);
+        let worktree_id = worktree_id.or(buffer_worktree_id);
+        let tasks = self.list_tasks(buffer, language, worktree_id, cx);
+        let background_task_directories: HashSet<_> = self
+            .background_task_labels
+            .iter()
+            .filter(|((id, _), labels)| Some(*id) == worktree_id && labels.contains(label))
+            .map(|((_, directory), _)| directory.clone())
+            .collect();
         let label = label.to_owned();
         cx.background_spawn(async move {
-            tasks
+            let (source, template) = tasks
                 .await
                 .into_iter()
-                .find(|(_, template)| template.label == label)
-                .map(|val| val.1)
+                .find(|(_, template)| template.label == label)?;
+            let is_background = matches!(&source, TaskSourceKind::Worktree { directory_in_worktree, .. }
+                if background_task_directories.contains(directory_in_worktree));
+            Some(TaskTemplateMatch {
+                source,
+                template,
+                is_background,
+            })
         })
     }
 
@@ -780,8 +818,16 @@ impl Inventory {
             }
         };
 
+        let is_vscode = matches!(&location, TaskSettingsLocation::Worktree(location)
+            if location.path.file_name() == Some(".vscode"));
+        let mut background_labels = HashSet::default();
         let mut validation_errors = Vec::new();
         let new_templates = raw_tasks.into_iter().filter_map(|raw_template| {
+            let is_background = is_vscode
+                && raw_template
+                    .get("isBackground")
+                    .and_then(|value| value.as_bool())
+                    == Some(true);
             let template = serde_json::from_value::<TaskTemplate>(raw_template).log_err()?;
 
             // Validate the variable names used in the `TaskTemplate`.
@@ -803,6 +849,9 @@ impl Inventory {
                 return None;
             }
 
+            if is_background {
+                background_labels.insert(template.label.clone());
+            }
             Some(template)
         });
 
@@ -841,6 +890,15 @@ impl Inventory {
                     },
                     &new_templates,
                 );
+                let directory = Arc::from(location.path);
+                let background_key = (location.worktree_id, Arc::clone(&directory));
+                if background_labels.is_empty() {
+                    self.background_task_labels.remove(&background_key);
+                } else {
+                    self.background_task_labels
+                        .insert(background_key, background_labels);
+                }
+
                 let parsed_templates = &mut self.templates_from_settings;
                 if new_templates.is_empty() {
                     if let Some(worktree_tasks) =
@@ -853,7 +911,7 @@ impl Inventory {
                         .worktree
                         .entry(location.worktree_id)
                         .or_default()
-                        .insert(Arc::from(location.path), new_templates);
+                        .insert(directory, new_templates);
                 }
             }
         }

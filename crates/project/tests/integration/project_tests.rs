@@ -1524,6 +1524,141 @@ async fn test_project_tasks_and_debug_scenarios_require_trust(cx: &mut gpui::Tes
     assert_eq!(scenarios[0].1.label, "debug");
 }
 
+#[gpui::test]
+async fn test_vscode_background_task_lookup(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".vscode": {
+                "tasks.json": r#"{"tasks": [
+                    {"label": "watch", "type": "shell", "command": "watch", "isBackground": true},
+                    {"label": "build", "type": "shell", "command": "make", "isBackground": false},
+                    {"label": "test", "type": "shell", "command": "make test"}
+                ]}"#,
+            },
+            ".zed": {},
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    cx.run_until_parked();
+    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
+        (
+            project.visible_worktrees(cx).next().unwrap().read(cx).id(),
+            project
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .unwrap()
+                .clone(),
+        )
+    });
+    let lookup = |label, cx: &TestAppContext| {
+        inventory.read_with(cx, |inventory, cx| {
+            inventory.task_template_by_label(None, Some(worktree_id), label, cx)
+        })
+    };
+
+    assert!(lookup("watch", cx).await.unwrap().is_background);
+    assert!(!lookup("build", cx).await.unwrap().is_background);
+    assert!(!lookup("test", cx).await.unwrap().is_background);
+
+    fs.save(
+        path!("/dir/.vscode/tasks.json").as_ref(),
+        &r#"{"tasks": [
+            {"label": "watch", "type": "shell", "command": "watch", "isBackground": false},
+            {"label": "build", "type": "shell", "command": "make", "isBackground": true}
+        ]}"#
+        .into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!lookup("watch", cx).await.unwrap().is_background);
+    assert!(lookup("build", cx).await.unwrap().is_background);
+
+    fs.save(
+        path!("/dir/.zed/tasks.json").as_ref(),
+        &r#"[{"label": "build", "command": "make", "isBackground": true}]"#.into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!lookup("build", cx).await.unwrap().is_background);
+
+    fs.remove_file(path!("/dir/.zed/tasks.json").as_ref(), Default::default())
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert!(lookup("build", cx).await.unwrap().is_background);
+
+    fs.remove_file(
+        path!("/dir/.vscode/tasks.json").as_ref(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    assert!(lookup("build", cx).await.is_none());
+}
+
+#[gpui::test]
+async fn test_visible_vscode_pre_launch_task(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".vscode": {
+                "launch.json": r#"{"configurations": [{
+                    "name": "Run", "type": "node", "request": "launch",
+                    "program": "${workspaceFolder}/app.js", "preLaunchTask": "build"
+                }]}"#,
+            },
+            ".zed": {},
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    cx.run_until_parked();
+    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
+        (
+            project.visible_worktrees(cx).next().unwrap().read(cx).id(),
+            project
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .unwrap()
+                .clone(),
+        )
+    });
+
+    inventory.read_with(cx, |inventory, _| {
+        assert!(inventory.is_vscode_pre_launch_task(worktree_id, "Run", "build"));
+        assert!(!inventory.is_vscode_pre_launch_task(worktree_id, "Run", "other"));
+        assert!(!inventory.is_vscode_pre_launch_task(worktree_id, "Other", "build"));
+    });
+
+    fs.save(
+        path!("/dir/.zed/debug.json").as_ref(),
+        &r#"[{"label": "Run", "adapter": "JavaScript", "request": "launch", "build": "build"}]"#
+            .into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!inventory.read_with(cx, |inventory, _| {
+        inventory.is_vscode_pre_launch_task(worktree_id, "Run", "build")
+    }));
+}
+
 #[cfg(windows)]
 #[gpui::test]
 async fn test_debug_scenarios_load_with_differently_cased_db_trusted_path(
