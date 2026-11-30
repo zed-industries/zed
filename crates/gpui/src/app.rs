@@ -996,11 +996,12 @@ pub struct App {
     _ref_counts: Arc<RwLock<EntityRefCounts>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct WindowUpdateEntry {
     window_id: WindowId,
     bounds: WindowBounds,
     display_id: Option<DisplayId>,
+    pending_image_drops: Vec<Arc<RenderImage>>,
 }
 
 impl App {
@@ -1705,9 +1706,14 @@ impl App {
                         window_id: id,
                         bounds: window.last_window_bounds(),
                         display_id: window.display_id(),
+                        pending_image_drops: Vec::new(),
                     });
                     let root_view = build_root_view(&mut window, cx);
-                    cx.window_update_stack.pop();
+                    if let Some(entry) = cx.window_update_stack.pop() {
+                        for image in entry.pending_image_drops {
+                            window.drop_image(image).log_err();
+                        }
+                    }
                     window.root.replace(root_view.into());
                     window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
 
@@ -2300,6 +2306,9 @@ impl App {
         loop {
             self.release_dropped_entities();
             self.release_dropped_focus_handles();
+            for window in self.windows.values_mut().flatten() {
+                window.reap_dropped_images();
+            }
             if let Some(effect) = self.pending_effects.pop_front() {
                 match effect {
                     Effect::Notify { emitter } => {
@@ -3378,14 +3387,19 @@ impl App {
     /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
     /// This is a no-op if the image is not in the sprite atlas.
     pub fn drop_image(&mut self, image: Arc<RenderImage>, current_window: Option<&mut Window>) {
-        // remove the texture from all other windows
         for window in self.windows.values_mut().flatten() {
-            _ = window.drop_image(image.clone());
+            window.drop_image(image.clone()).log_err();
         }
 
-        // remove the texture from the current window
+        let current_window_id = current_window.as_ref().map(|window| window.handle.id);
+        for entry in &mut self.window_update_stack {
+            if Some(entry.window_id) != current_window_id {
+                entry.pending_image_drops.push(image.clone());
+            }
+        }
+
         if let Some(window) = current_window {
-            _ = window.drop_image(image);
+            window.drop_image(image).log_err();
         }
     }
 
@@ -3431,11 +3445,15 @@ impl App {
                 window_id: window.handle.id,
                 bounds: window.last_window_bounds(),
                 display_id: window.display_id(),
+                pending_image_drops: Vec::new(),
             });
             update(Some((root_view, &mut window, cx)));
+            if let Some(entry) = cx.window_update_stack.pop() {
+                for image in entry.pending_image_drops {
+                    window.drop_image(image).log_err();
+                }
+            }
             fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
-                cx.window_update_stack.pop();
-
                 if window.removed {
                     cx.end_platform_drag(window_id);
                     cx.window_handles.remove(&window_id);
