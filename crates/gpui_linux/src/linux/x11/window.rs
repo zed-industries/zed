@@ -12,8 +12,7 @@ use gpui::{
 };
 use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
-use collections::FxHashSet;
-use gpui_util::{ResultExt, maybe};
+use gpui_util::{ResultExt, collections::FxHashSet, maybe};
 use raw_window_handle as rwh;
 use x11rb::{
     connection::Connection,
@@ -1186,7 +1185,6 @@ impl X11WindowStatePtr {
     pub fn close(&self) {
         let state = self.state.borrow();
         let client = state.client.clone();
-        #[allow(clippy::mutable_key_type)]
         let children = state.children.clone();
         drop(state);
 

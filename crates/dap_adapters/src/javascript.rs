@@ -205,6 +205,7 @@ impl JsDebugAdapter {
                 host,
                 port,
                 timeout,
+                stdio_proxy: None,
             }),
             request_args: StartDebuggingRequestArguments {
                 configuration,
@@ -597,6 +598,14 @@ impl DebugAdapter for JsDebugAdapter {
 
     fn prefer_thread_name(&self) -> bool {
         true
+    }
+
+    fn keep_session_on_last_child_exit(&self, config: &Value) -> bool {
+        // Navigation can replace every browser target without ending the parent session.
+        matches!(
+            config.get("type").and_then(Value::as_str),
+            Some("pwa-chrome" | "pwa-msedge")
+        )
     }
 }
 
