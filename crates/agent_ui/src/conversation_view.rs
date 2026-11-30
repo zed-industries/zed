@@ -829,6 +829,7 @@ pub struct ConversationView {
     pending_selections: Vec<AgentContextSelection>,
     focus_handle: FocusHandle,
     notification_tag: Option<NotificationTag>,
+    notification_for_action: bool,
     notification_subscriptions: Vec<Subscription>,
     auth_task: Option<Task<()>>,
     loading_status: Option<SharedString>,
@@ -1170,6 +1171,7 @@ impl ConversationView {
             saved_submissions: Vec::new(),
             pending_selections: Vec::new(),
             notification_tag: None,
+            notification_for_action: false,
             notification_subscriptions: Vec::new(),
             auth_task: None,
             loading_status: None,
@@ -2096,6 +2098,7 @@ impl ConversationView {
                         active.sync_generating_indicator(cx);
                     });
                 }
+                self.dismiss_notification_if_resumed(false, cx);
             }
             AcpThreadEvent::SubmissionUpdated(submission_id) => {
                 if let Some(active) = self.thread_view(&session_id) {
@@ -2172,13 +2175,17 @@ impl ConversationView {
             // redraws them.
             AcpThreadEvent::SubagentAssociationUpdated => {}
             AcpThreadEvent::ToolAuthorizationRequested(_) => {
-                self.notify_with_sound("Waiting for tool confirmation", window, cx);
+                self.notify_for_action("Waiting for tool confirmation", window, cx);
             }
-            AcpThreadEvent::ToolAuthorizationReceived(_) => {}
+            AcpThreadEvent::ToolAuthorizationReceived(_) => {
+                self.dismiss_notification_if_resumed(true, cx);
+            }
             AcpThreadEvent::ElicitationRequested(_) => {
-                self.notify_with_sound("Waiting for input", window, cx);
+                self.notify_for_action("Waiting for input", window, cx);
             }
-            AcpThreadEvent::ElicitationResponded(_) => {}
+            AcpThreadEvent::ElicitationResponded(_) => {
+                self.dismiss_notification_if_resumed(true, cx);
+            }
             AcpThreadEvent::Retry(retry) => {
                 if let Some(active) = self.thread_view(&session_id) {
                     active.update(cx, |active, _cx| {
@@ -2202,6 +2209,9 @@ impl ConversationView {
                     || thread.read(cx).foreground_activity() != ForegroundActivity::Idle
                 {
                     return;
+                }
+                if !is_subagent {
+                    self.dismiss_notification_if_resumed(true, cx);
                 }
                 if let Some(active) = self.thread_view(&session_id) {
                     let is_generating =
@@ -3542,6 +3552,19 @@ impl ConversationView {
         self.show_notification(caption, window, cx);
     }
 
+    fn notify_for_action(
+        &mut self,
+        caption: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_notification = self.notification_tag.is_some();
+        self.notify_with_sound(caption, window, cx);
+        if !had_notification && self.notification_tag.is_some() {
+            self.notification_for_action = true;
+        }
+    }
+
     fn is_visible(&self, multi_workspace: &Entity<MultiWorkspace>, cx: &Context<Self>) -> bool {
         let Some(workspace) = self.workspace.upgrade() else {
             return false;
@@ -3638,6 +3661,55 @@ impl ConversationView {
                 window,
                 cx,
             );
+        }
+    }
+
+    fn dismiss_notification_if_resumed(&mut self, request_resolved: bool, cx: &mut Context<Self>) {
+        if self.notification_tag.is_none() {
+            return;
+        }
+        let Some(connected) = self.as_connected() else {
+            return;
+        };
+        let root_state = self.root_session_id.as_ref().and_then(|session_id| {
+            connected.threads.get(session_id).map(|view| {
+                let thread = view.read(cx).thread.read(cx);
+                (
+                    thread.foreground_activity(),
+                    thread.uses_reported_activity(),
+                )
+            })
+        });
+        // Local permission settlement can complete the turn without exposing a Running
+        // transition. A reported RequiresAction state, however, remains authoritative
+        // until the agent reports progress.
+        if !matches!(root_state, Some((ForegroundActivity::Running, _)))
+            && !(request_resolved
+                && self.notification_for_action
+                && matches!(
+                    root_state,
+                    Some((ForegroundActivity::Idle, _))
+                        | Some((ForegroundActivity::RequiresAction, false))
+                ))
+        {
+            return;
+        }
+        let still_waiting = connected.threads.values().any(|view| {
+            let thread = view.read(cx).thread.read(cx);
+            thread.uses_reported_activity()
+                && thread.foreground_activity() == ForegroundActivity::RequiresAction
+                || thread.pending_permission_requests().next().is_some()
+                || thread.entries().iter().any(|entry| {
+                    let AgentThreadEntry::Elicitation(id) = entry else {
+                        return false;
+                    };
+                    thread.elicitation(id).is_some_and(|(_, elicitation)| {
+                        matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                    })
+                })
+        });
+        if !still_waiting {
+            self.dismiss_notifications(cx);
         }
     }
 
@@ -3746,6 +3818,7 @@ impl ConversationView {
         let Some(tag) = self.notification_tag.take() else {
             return false;
         };
+        self.notification_for_action = false;
         super::system_notifications::dismiss(cx, &tag);
         self.notification_subscriptions.clear();
         true
@@ -5521,6 +5594,168 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert!(!cx.delivered_system_notifications().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_notification_rearms_on_next_turn_without_viewing_previous(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let message_editor = message_editor(&conversation_view, cx);
+        cx.deactivate_window();
+
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("First", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        let first_tag = cx.delivered_system_notifications()[0].tag.clone();
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.show_notification("Duplicate completion", window, cx);
+        });
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert!(
+            !cx.delivered_system_notifications()[0]
+                .body
+                .contains("Duplicate completion")
+        );
+
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Second", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
+
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.delivered_system_notifications()[0].tag, first_tag);
+    }
+
+    #[gpui::test]
+    async fn test_reported_action_notification_replaced_by_direct_idle(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new().with_receipt_submissions(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        cx.deactivate_window();
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::RequiresAction(acp_v2::RequiresActionStateUpdate::new()),
+                    cx,
+                )
+                .expect("reported action");
+        });
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.notify_for_action("Waiting for input", window, cx);
+        });
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert!(
+            cx.delivered_system_notifications()[0]
+                .body
+                .contains("Waiting for input")
+        );
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
+                    ),
+                    cx,
+                )
+                .expect("direct idle");
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert!(
+            !cx.delivered_system_notifications()[0]
+                .body
+                .contains("Waiting for input"),
+            "completion should replace the unresolved action notification"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_child_request_cleanup_preserves_root_completion_notification(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let root =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
+        cx.deactivate_window();
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("Finish", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        connection.end_turn(root_session_id.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        let completion = cx.delivered_system_notifications()[0].body.clone();
+        assert!(!completion.contains("Waiting for input"));
+
+        let project = conversation_view.read_with(cx, |view, _| view.project.clone());
+        let child = cx.update(|_, cx| {
+            create_test_acp_thread(
+                Some(root_session_id),
+                "child",
+                Rc::new(connection),
+                project,
+                cx,
+            )
+        });
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.add_subagent_thread_view(child.clone(), window, cx);
+        });
+        let child_session_id = child.read_with(cx, |thread, _| thread.session_id().clone());
+        let elicitation_id = child.update(cx, |thread, cx| {
+            let (id, response) = thread
+                .request_elicitation_with_id(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(child_session_id),
+                            acp_v2::ElicitationSchema::new().string("name", true),
+                        ),
+                        "Provide a name",
+                    ),
+                    cx,
+                )
+                .expect("child request");
+            response.detach();
+            id
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications()[0].body, completion);
+
+        child.update(cx, |thread, cx| {
+            thread.cancel_elicitation(&elicitation_id, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.delivered_system_notifications()[0].body, completion);
     }
 
     #[gpui::test]
@@ -9584,6 +9819,121 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert!(!cx.delivered_system_notifications().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_permission_notification_rearms_after_authorization(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let tool_call_id = acp_v2::ToolCallId::new("1");
+        let tool_call =
+            acp_v1::ToolCall::new(acp_v1::ToolCallId::new(tool_call_id.0.clone()), "Label")
+                .kind(acp_v1::ToolKind::Edit)
+                .content(vec!["hi".into()]);
+        let connection =
+            StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
+                tool_call_id,
+                PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
+                    "1",
+                    "Allow",
+                    acp_v2::PermissionOptionKind::AllowOnce,
+                )]),
+            )]));
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        cx.deactivate_window();
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("Run tool", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        let request_id = thread.read_with(cx, |thread, _| {
+            thread
+                .pending_permission_requests()
+                .next()
+                .expect("tool should require authorization")
+                .id
+        });
+        thread.update(cx, |thread, cx| {
+            thread.sync_local_action_state(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+
+        thread.update(cx, |thread, cx| {
+            thread.cancel_permission_request(request_id, cx);
+            thread.sync_local_action_state(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert!(
+            !cx.delivered_system_notifications()[0]
+                .body
+                .contains("Waiting for tool confirmation"),
+            "the old permission notification should not suppress completion"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_elicitation_notification_rearms_after_response(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        cx.deactivate_window();
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("Ask me", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        let elicitation_id = thread.update(cx, |thread, cx| {
+            let (id, task) = thread
+                .request_elicitation_with_id(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(session_id.clone()),
+                            acp_v2::ElicitationSchema::new().string("name", true),
+                        ),
+                        "Provide a name",
+                    ),
+                    cx,
+                )
+                .expect("elicitation should be accepted");
+            task.detach();
+            thread.sync_local_action_state(cx);
+            id
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+
+        thread.update(cx, |thread, cx| {
+            thread.sync_local_action_state(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+
+        thread.update(cx, |thread, cx| {
+            thread.cancel_elicitation(&elicitation_id, cx);
+            thread.sync_local_action_state(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
+
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
     }
 
     #[gpui::test]
