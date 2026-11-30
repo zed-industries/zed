@@ -1009,6 +1009,16 @@ impl WaylandConnection {
             for global in list {
                 match &global.interface[..] {
                     "wl_seat" => {
+                        // Input follows the first seat: compositors and plugins add
+                        // seats after the compositor's own, and binding the last one
+                        // leaves the window drawing with no pointer or keyboard.
+                        if seat.is_some() {
+                            log::warn!(
+                                "ignoring wl_seat global {}; input stays on the first seat",
+                                global.name
+                            );
+                            continue;
+                        }
                         seat = Some(globals.registry().bind::<wl_seat::WlSeat, _, _>(
                             global.name,
                             wl_seat_version(global.version)?,
@@ -1629,18 +1639,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 version,
             } => match &interface[..] {
                 "wl_seat" => {
-                    let Ok(version) = wl_seat_version(version) else {
-                        log::error!("ignoring wl_seat below the required version");
-                        return;
-                    };
-                    if let Some(wl_pointer) = state.wl_pointer.take() {
-                        wl_pointer.release();
-                    }
-                    if let Some(wl_keyboard) = state.wl_keyboard.take() {
-                        wl_keyboard.release();
-                    }
-                    state.wl_seat.release();
-                    state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    // A seat announced after startup is not the one the user types on.
+                    log::warn!("ignoring wl_seat global {name}; input stays on the first seat");
                 }
                 "wl_output" => {
                     let Ok(version) = wl_output_version(version) else {
