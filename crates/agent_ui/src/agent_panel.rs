@@ -15285,7 +15285,7 @@ mod tests {
                 .clone()
         });
         cx.focus(&composer);
-        cx.simulate_keystrokes("cmd-d");
+        cx.simulate_keystrokes("cmd-alt-shift-d");
         assert!(store.read_with(&cx, |store, _| {
             store.entries().all(ThreadMetadata::is_draft)
         }));
@@ -15296,8 +15296,16 @@ mod tests {
             assert!(!store.entry(source).expect("source metadata").is_draft());
             store.set_title_override(source, "Original".into(), cx);
         });
+        composer.update_in(&mut cx, |composer, window, cx| {
+            composer.set_text("word word", window, cx);
+        });
         cx.focus(&composer);
-        cx.simulate_keystrokes("cmd-d");
+        cx.simulate_keystrokes("cmd-d cmd-d");
+        let selection_count = composer.read_with(&cx, |composer, cx| {
+            composer.editor().read(cx).selections.count()
+        });
+        assert_eq!(selection_count, 2);
+        cx.simulate_keystrokes("cmd-alt-shift-d");
 
         assert_eq!(active_thread_id(&panel, &cx), source);
         store.read_with(&cx, |store, _| {
