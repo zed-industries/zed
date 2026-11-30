@@ -39,6 +39,7 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
     normalize_terminal_custom_title, terminal_title_without_prefix,
@@ -1072,7 +1073,7 @@ struct AgentTerminal {
     created_at: DateTime<Utc>,
     has_notification: bool,
     search_bar: Option<Entity<BufferSearchBar>>,
-    notification_tag: Option<SharedString>,
+    notification_tag: Option<NotificationTag>,
     notification_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -2827,8 +2828,10 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tag: SharedString =
-            format!("agent-terminal-{:?}-{terminal_id:?}", cx.entity_id()).into();
+        let tag = NotificationTag::new(format!(
+            "agent-terminal-{:?}-{terminal_id:?}",
+            cx.entity_id()
+        ));
         let workspace = self.workspace.clone();
         let panel = cx.weak_entity();
         let handle = window.window_handle().downcast::<MultiWorkspace>();

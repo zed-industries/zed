@@ -2,16 +2,25 @@ use std::collections::HashMap;
 
 use gpui::{App, Global, SharedString, SystemNotification};
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct NotificationTag(SharedString);
+
+impl NotificationTag {
+    pub(crate) fn new(tag: impl Into<SharedString>) -> Self {
+        Self(tag.into())
+    }
+}
+
 #[derive(Default)]
 struct NotificationRouter {
-    responses: HashMap<SharedString, Box<dyn FnOnce(&mut App)>>,
+    responses: HashMap<NotificationTag, Box<dyn FnOnce(&mut App)>>,
 }
 
 impl Global for NotificationRouter {}
 
 pub(crate) fn show(
     cx: &mut App,
-    tag: SharedString,
+    tag: NotificationTag,
     title: SharedString,
     body: SharedString,
     on_response: impl FnOnce(&mut App) + 'static,
@@ -22,7 +31,7 @@ pub(crate) fn show(
             let handler = cx
                 .global_mut::<NotificationRouter>()
                 .responses
-                .remove(&response.tag);
+                .remove(&NotificationTag(response.tag));
             if let Some(handler) = handler {
                 handler(cx);
             }
@@ -32,18 +41,18 @@ pub(crate) fn show(
         .responses
         .insert(tag.clone(), Box::new(on_response));
     cx.show_system_notification(SystemNotification {
-        tag,
+        tag: tag.0,
         title,
         body,
         actions: Vec::new(),
     });
 }
 
-pub(crate) fn dismiss(cx: &mut App, tag: &str) {
+pub(crate) fn dismiss(cx: &mut App, tag: &NotificationTag) {
     if cx.has_global::<NotificationRouter>() {
         cx.global_mut::<NotificationRouter>().responses.remove(tag);
     }
-    cx.dismiss_system_notification(tag).detach();
+    cx.dismiss_system_notification(&tag.0).detach();
 }
 
 #[cfg(test)]
@@ -61,11 +70,17 @@ mod tests {
             cx.set_app_identity("dev.zed.Zed", "Zed");
             for tag in ["thread", "terminal", "dismissed"] {
                 let responses = responses.clone();
-                show(cx, tag.into(), tag.into(), "".into(), move |_| {
-                    responses.borrow_mut().push(tag);
-                });
+                show(
+                    cx,
+                    NotificationTag::new(tag),
+                    tag.into(),
+                    "".into(),
+                    move |_| {
+                        responses.borrow_mut().push(tag);
+                    },
+                );
             }
-            dismiss(cx, "dismissed");
+            dismiss(cx, &NotificationTag::new("dismissed"));
         });
 
         for tag in ["terminal", "dismissed", "thread", "terminal"] {

@@ -45,6 +45,7 @@ use crate::conversation_view::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
 };
 use crate::message_editor::SessionCapabilities;
+use crate::system_notifications::NotificationTag;
 use crate::{AgentThreadSource, DEFAULT_THREAD_TITLE, resolve_agent_image};
 use lru::LruCache;
 use rope::Point;
@@ -827,7 +828,7 @@ pub struct ConversationView {
     saved_submissions: Vec<SavedSubmission>,
     pending_selections: Vec<AgentContextSelection>,
     focus_handle: FocusHandle,
-    notification_tag: Option<SharedString>,
+    notification_tag: Option<NotificationTag>,
     notification_subscriptions: Vec<Subscription>,
     auth_task: Option<Task<()>>,
     loading_status: Option<SharedString>,
@@ -3650,7 +3651,7 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tag: SharedString = format!("agent-thread-{:?}", cx.entity_id()).into();
+        let tag = NotificationTag::new(format!("agent-thread-{:?}", cx.entity_id()));
         let workspace = self.workspace.clone();
         let agent = self.connection_key.clone();
         let view = cx.weak_entity();

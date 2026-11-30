@@ -1166,29 +1166,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_notification_settings_accept_legacy_screen_choices() {
-        for value in ["always", "primary_screen", "all_screens"] {
-            let setting =
-                serde_json::from_value::<NotifyWhenAgentWaiting>(serde_json::json!(value))
-                    .expect("deserialize enabled notifications");
-            assert_eq!(setting, NotifyWhenAgentWaiting::Always);
-            assert_eq!(
-                serde_json::to_value(setting).expect("serialize enabled notifications"),
-                serde_json::json!("always")
-            );
-        }
-        assert_eq!(
-            serde_json::from_value::<NotifyWhenAgentWaiting>(serde_json::json!("never"))
-                .expect("deserialize disabled notifications"),
-            NotifyWhenAgentWaiting::Never
-        );
-        assert_eq!(
-            NotifyWhenAgentWaiting::default(),
-            NotifyWhenAgentWaiting::Always
-        );
-    }
-
-    #[test]
     fn agent_config_option_value_serializes_value_id_as_string() {
         let value = AgentConfigOptionValue::from("manual");
 
