@@ -4413,7 +4413,7 @@ mod tests {
         message_editor.update_in(&mut cx, |message_editor, window, cx| {
             assert!(buffer.read(cx).project_path(cx).is_none());
             let snapshot = buffer.read(cx).snapshot();
-            let range = snapshot.anchor_before(9)..snapshot.anchor_after(28);
+            let range = snapshot.anchor_before(14)..snapshot.anchor_after(28);
             message_editor.insert_selections(
                 AgentContextSelection::Editor(vec![(buffer, range)]),
                 window,
@@ -4431,11 +4431,10 @@ mod tests {
                 revision: historic_buffer::REVISION.into(),
                 path: historic_buffer::PATH.into(),
                 line_range: 1..=2,
+                column: Some(5),
             },
         );
-        assert!(
-            matches!(mention, Mention::Text { content, .. } if content == "line two\nline three")
-        );
+        assert!(matches!(mention, Mention::Text { content, .. } if content == "two\nline three"));
     }
 
     #[gpui::test]

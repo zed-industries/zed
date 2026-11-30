@@ -853,6 +853,7 @@ fn format_selection_for_terminal(
                         revision,
                         file.path().as_unix_str(),
                         &line_range,
+                        (point_range.start.column > 0).then_some(point_range.start.column),
                     ));
                     continue;
                 }
@@ -9811,20 +9812,19 @@ mod tests {
         cx.read(|cx| {
             assert!(buffer.read(cx).project_path(cx).is_none());
             let snapshot = buffer.read(cx).snapshot();
-            let range = snapshot.anchor_before(9)..snapshot.anchor_after(28);
-            assert_eq!(
+            let format = |start, end| {
+                let range = snapshot.anchor_before(start)..snapshot.anchor_after(end);
                 format_selection_for_terminal(
                     &AgentContextSelection::Editor(vec![(buffer.clone(), range)]),
                     &project,
                     None,
                     cx,
-                ),
-                format!(
-                    "{}:{}:2-3 ",
-                    historic_buffer::REVISION,
-                    historic_buffer::PATH
-                ),
-            );
+                )
+            };
+            let location = format!("{}:{}", historic_buffer::REVISION, historic_buffer::PATH);
+            assert_eq!(format(9, 28), format!("{location}:2-3 "));
+            assert_eq!(format(14, 17), format!("{location}:2:6 "));
+            assert_eq!(format(14, 28), format!("{location}:2-3 "));
         });
     }
 

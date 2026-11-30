@@ -596,6 +596,7 @@ impl MentionSet {
                     revision: revision.to_string(),
                     path: path.as_unix_str().to_string(),
                     line_range,
+                    column: (point_range.start.column > 0).then_some(point_range.start.column),
                 },
                 None => MentionUri::Selection {
                     abs_path,
