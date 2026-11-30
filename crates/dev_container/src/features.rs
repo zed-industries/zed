@@ -104,13 +104,15 @@ impl FeatureManifest {
     pub(crate) fn generate_dockerfile_feature_layer(
         &self,
         use_buildkit: bool,
+        use_podman: bool,
         dest: &str,
     ) -> String {
         let id = &self.consecutive_id;
         if use_buildkit {
+            let relabel = if use_podman { ",Z" } else { "" };
             format!(
                 r#"
-RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./{id},target=/tmp/build-features-src/{id} \
+RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./{id},target=/tmp/build-features-src/{id}{relabel} \
 cp -ar /tmp/build-features-src/{id} {dest} \
 && chmod -R 0755 {dest}/{id} \
 && cd {dest}/{id} \
