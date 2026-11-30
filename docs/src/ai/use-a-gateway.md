@@ -76,6 +76,8 @@ You can control how OpenRouter routes a custom model request among upstream prov
 
 Supported fields include `order`, `allow_fallbacks`, `require_parameters`, `data_collection`, `only`, `ignore`, `quantizations`, and `sort`.
 
+Set `data_collection` to `"deny"` to exclude providers that collect user data, or `"allow"` (the default) to allow them. The legacy value `"disallow"` is accepted as an alias for `"deny"`.
+
 ```json [settings]
 {
   "language_models": {
