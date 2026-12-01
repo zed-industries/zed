@@ -199,6 +199,10 @@ impl LspAdapter for VtslsLspAdapter {
         ])
     }
 
+    async fn process_completions(&self, items: &mut [lsp::CompletionItem]) {
+        crate::typescript::strip_accessor_filter_texts(items);
+    }
+
     async fn label_for_completion(
         &self,
         item: &lsp::CompletionItem,
