@@ -6,10 +6,11 @@ use crate::{
 };
 use gpui::{
     Action, Anchor, AnchoredPositionMode, AnyElement, AnyView, App, Bounds, DismissEvent, Entity,
-    EventEmitter, FocusHandle, Focusable, HoverListenerMode, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, Role, Size, Subscription, TaskExt, WeakEntity, anchored, canvas,
-    deferred, point, prelude::*, px, relative,
+    EventEmitter, FocusHandle, Focusable, HoverListenerMode, KeyContext, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, Role, Size, Subscription, TaskExt, WeakEntity,
+    anchored, canvas, deferred, point, prelude::*, px, relative,
 };
+use gpui_util::ResultExt as _;
 use menu::{SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious};
 use std::{
     cell::{Cell, RefCell},
@@ -287,6 +288,7 @@ pub struct ContextMenu {
     clicked: bool,
     end_slot_action: Option<Box<dyn Action>>,
     key_context: SharedString,
+    parent_key_context: Option<KeyContext>,
     _on_blur_subscription: Option<Subscription>,
     keep_open_on_confirm: bool,
     rebuild_parent_on_confirm: bool,
@@ -425,6 +427,7 @@ impl ContextMenu {
                     clicked: false,
                     end_slot_action: None,
                     key_context: "menu".into(),
+                    parent_key_context: None,
                     _on_blur_subscription: Some(_on_blur_subscription),
                     keep_open_on_confirm: true,
                     rebuild_parent_on_confirm: false,
@@ -468,6 +471,7 @@ impl ContextMenu {
                 clicked: false,
                 end_slot_action: None,
                 key_context: "menu".into(),
+                parent_key_context: None,
                 _on_blur_subscription: None,
                 keep_open_on_confirm: self.keep_open_on_confirm,
                 rebuild_parent_on_confirm: self.rebuild_parent_on_confirm,
@@ -520,6 +524,7 @@ impl ContextMenu {
         self.action_context = new_menu.action_context;
         self.end_slot_action = new_menu.end_slot_action;
         self.key_context = new_menu.key_context;
+        self.parent_key_context = new_menu.parent_key_context;
         self.keep_open_on_confirm = new_menu.keep_open_on_confirm;
         self.rebuild_parent_on_confirm = new_menu.rebuild_parent_on_confirm;
         self.fixed_width = new_menu.fixed_width;
@@ -983,6 +988,16 @@ impl ContextMenu {
         self
     }
 
+    /// Adds an ancestor context so the focused menu's navigation bindings take precedence.
+    pub fn parent_key_context<C, E>(mut self, context: C) -> Self
+    where
+        C: TryInto<KeyContext, Error = E>,
+        E: std::fmt::Display,
+    {
+        self.parent_key_context = context.try_into().log_err();
+        self
+    }
+
     pub fn selected_index(&self) -> Option<usize> {
         self.selected_index
     }
@@ -1398,6 +1413,7 @@ impl ContextMenu {
                 clicked: false,
                 end_slot_action: None,
                 key_context: "menu".into(),
+                parent_key_context: None,
                 _on_blur_subscription: Some(_on_blur_subscription),
                 keep_open_on_confirm: false,
                 rebuild_parent_on_confirm: false,
@@ -2283,6 +2299,7 @@ impl ContextMenu {
             clicked: false,
             end_slot_action: None,
             key_context: SharedString::from("menu"),
+            parent_key_context: None,
             _on_blur_subscription: Some(_on_blur_subscription),
             keep_open_on_confirm: false,
             rebuild_parent_on_confirm: false,
@@ -2360,6 +2377,7 @@ impl Render for ContextMenu {
                 .child((aside.render)(cx))
         };
 
+        let parent_key_context = self.parent_key_context.clone();
         let render_menu = |cx: &mut Context<Self>, window: &mut Window| {
             let bounds_cell = self.main_menu_observed_bounds.clone();
             let menu_bounds_measure = canvas(
@@ -2514,6 +2532,9 @@ impl Render for ContextMenu {
             };
 
             div()
+                .when_some(parent_key_context, |this, context| {
+                    this.key_context(context)
+                })
                 .relative()
                 .child(render_menu(cx, window))
                 // Only render the aside once we have trigger bounds to avoid flicker.
@@ -2534,6 +2555,9 @@ impl Render for ContextMenu {
                 })
         } else {
             v_flex()
+                .when_some(parent_key_context, |this, context| {
+                    this.key_context(context)
+                })
                 .w_full()
                 .relative()
                 .gap_1()
@@ -2600,6 +2624,66 @@ mod tests {
             SubmenuState::Open(open) => open.entity.clone(),
             SubmenuState::Closed => panic!("submenu should be open"),
         })
+    }
+
+    #[gpui::test]
+    fn parent_key_context_preserves_menu_navigation(cx: &mut TestAppContext) {
+        let (menu, mut visual) = submenu_test_window(cx, |window, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("down", SelectNext, Some("menu")),
+                gpui::KeyBinding::new("up", SelectPrevious, Some("menu")),
+                gpui::KeyBinding::new("down", SelectFirst, Some("ListContext")),
+                gpui::KeyBinding::new("shift-x", SelectLast, Some("ListContext")),
+            ]);
+            ContextMenu::build_persistent(window, cx, |menu, _, _| {
+                menu.parent_key_context("ListContext")
+                    .entry("First", None, |_, _| {})
+                    .entry("Second", None, |_, _| {})
+            })
+        });
+        menu.update_in(&mut visual, |menu, window, cx| {
+            menu.focus_handle(cx).focus(window, cx);
+        });
+        visual.dispatch_action(SelectFirst);
+        visual.simulate_keystrokes("down");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(1))
+        });
+
+        visual.simulate_keystrokes("up");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(0))
+        });
+
+        visual.simulate_keystrokes("shift-x");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(1))
+        });
+        visual.dispatch_action(menu::Confirm);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|window, _| {
+            assert!(
+                window
+                    .context_stack()
+                    .iter()
+                    .any(|context| context.contains("ListContext"))
+            );
+            assert!(
+                window
+                    .context_stack()
+                    .last()
+                    .expect("menu context")
+                    .contains("menu")
+            );
+        });
+        visual.simulate_keystrokes("up");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(0))
+        });
     }
 
     #[gpui::test]

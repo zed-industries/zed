@@ -856,9 +856,10 @@ impl GitPanel {
     ) -> Entity<ContextMenu> {
         let is_file_or_bulk = !matches!(target_kind, SelectionTargetKind::Directory);
         let titles = EntryMenuTitles::new(file_count);
-        ContextMenu::build(window, cx, |context_menu, _, _| {
+        ContextMenu::build(window, cx, |context_menu, _, cx| {
             context_menu
-                .context(self.focus_handle.clone())
+                .parent_key_context(Self::list_key_context(GitPanelTab::Changes, cx))
+                .context(self.list_focus_handle.clone())
                 .when(is_file_or_bulk, |context_menu| {
                     context_menu
                         .action("Open Diff", menu::Confirm.boxed_clone())

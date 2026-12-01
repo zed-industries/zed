@@ -1143,7 +1143,7 @@
     },
   },
   {
-    "context": "GitPanel && (ChangesList || HistoryList) && !GitBranchSelector && !GitRepositorySelector && !Picker",
+    "context": "GitPanel && (ChangesList || HistoryList) && !GitBranchSelector && !GitRepositorySelector",
     "use_key_equivalents": true,
     "bindings": {
       "j": "menu::SelectNext",
@@ -1152,7 +1152,7 @@
     },
   },
   {
-    "context": "GitPanel && ChangesList && !GitBranchSelector && !GitRepositorySelector && !Picker",
+    "context": "GitPanel && ChangesList && !GitBranchSelector && !GitRepositorySelector",
     "use_key_equivalents": true,
     "bindings": {
       "h": "git_panel::CollapseSelectedEntry",
