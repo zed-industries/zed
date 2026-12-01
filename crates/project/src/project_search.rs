@@ -815,9 +815,13 @@ impl RequestHandler<'_> {
         };
 
         let subrange = (range_offset > 0).then(|| range_offset..snapshot.len());
+        // The search is capped at this many ranges overall, so collecting more from a
+        // single buffer (e.g. a regex like `.` over a large file) only wastes memory.
+        // One extra match lets the results stream detect that the limit was exceeded.
+        let max_matches = Search::MAX_SEARCH_RESULT_RANGES + 1;
         let ranges = self
             .query
-            .search(&snapshot, subrange)
+            .search_with_limit(&snapshot, subrange, max_matches)
             .await
             .iter()
             .map(|range| {
