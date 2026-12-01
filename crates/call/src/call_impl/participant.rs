@@ -15,15 +15,6 @@ pub struct LocalParticipant {
     pub role: proto::ChannelRole,
 }
 
-impl LocalParticipant {
-    pub fn can_write(&self) -> bool {
-        matches!(
-            self.role,
-            proto::ChannelRole::Admin | proto::ChannelRole::Member
-        )
-    }
-}
-
 pub struct RemoteParticipant {
     pub user: Arc<User>,
     pub peer_id: proto::PeerId,
