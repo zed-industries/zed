@@ -11,6 +11,7 @@ mod serde_helper;
 mod terminal;
 mod theme;
 mod title_bar;
+mod ui_language;
 mod workspace;
 
 pub use action::{ActionName, ActionWithArguments, CommandAliasTarget};
@@ -31,6 +32,7 @@ use settings_json::parse_json_with_comments;
 pub use terminal::*;
 pub use theme::*;
 pub use title_bar::*;
+pub use ui_language::*;
 pub use workspace::*;
 
 use collections::{HashMap, IndexMap, IndexSet};
@@ -189,6 +191,9 @@ pub struct SettingsContent {
 
     #[serde(flatten)]
     pub remote: RemoteSettingsContent,
+
+    /// Language used for the user interface. Requires a restart to take effect.
+    pub ui_language: Option<UiLanguage>,
 
     /// Settings related to the command palette.
     pub command_palette: Option<CommandPaletteSettingsContent>,
@@ -413,7 +418,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
-        instrumentation,
+        instrumentation, ui_language,
     },
     defaults: {},
 });

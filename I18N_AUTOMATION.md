@@ -55,9 +55,12 @@ LK_CUSTOM_WEBRTC=/opt/webrtc/linux-x64-release ./i18n-sync.sh main
 
 ## 语言设置
 
-编译产物默认英文。切换语言：
+编译产物默认英文。切换语言有三种方式：
 
-- 环境变量：`ZED_I18N_LANG=zh-CN`（或 `zh-TW`、`ja`）
-- 设置文件：`~/.config/zed/settings.json` 中加入 `"ui_language": "zh-CN"`
+1. **图形界面**：Settings → General → General Settings → **Interface Language**，下拉选择 English / Chinese Simplified / Chinese Traditional / Japanese。**重启后生效**。
+2. 环境变量：`ZED_I18N_LANG=zh-CN`（优先级高于设置文件）
+3. 设置文件：`~/.config/zed/settings.json` 中加入 `"ui_language": "chinese_simplified"`（值来自 `UiLanguage` enum 的 snake_case 序列化）
 
-翻译表位于 `crates/zed_i18n/locales/`，新增语言需添加 JSON 文件并在 `zed_i18n.rs` 的 `LOCALES` 和 `include_str!` 分支中注册。
+UI 下拉选项由 `UiLanguage` enum（`crates/settings_content/src/ui_language.rs`）驱动，注册在 General 设置页。语言在启动时初始化一次，修改后需重启 Zed；已创建的 `SharedString` 不会自动重译。
+
+翻译表位于 `crates/zed_i18n/locales/`，新增语言需：添加 JSON 文件 → 在 `zed_i18n.rs` 的 `LOCALES` 与 `include_str!` 分支注册 → 在 `UiLanguage` enum 加变体及其 `locale()` 映射 → 在 `normalize()` 加对应的 snake_case 别名。

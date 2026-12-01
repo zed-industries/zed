@@ -42,7 +42,7 @@ pub fn initialize(settings_path: Option<&Path>) {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return;
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
+    let Ok(value) = serde_json_lenient::from_str::<serde_json::Value>(&contents) else {
         return;
     };
     if let Some(language) = value.get("ui_language").and_then(|v| v.as_str()) {
@@ -101,6 +101,15 @@ pub fn translate(source: &str) -> Cow<'_, str> {
 }
 
 fn normalize(locale: &str) -> String {
+    // Values written by the settings UI (UiLanguage serialized as snake_case).
+    match locale.trim() {
+        "chinese_simplified" => return "zh-CN".to_string(),
+        "chinese_traditional" => return "zh-TW".to_string(),
+        "japanese" => return "ja".to_string(),
+        "english" => return "en".to_string(),
+        _ => {}
+    }
+
     let uppercase = locale.trim().replace('-', "_");
     let mut parts = uppercase.split('_');
     let language = parts.next().unwrap_or_default().to_ascii_lowercase();
@@ -129,6 +138,10 @@ mod tests {
         assert_eq!(normalize("zh-Hans"), "zh-CN");
         assert_eq!(normalize("zh_TW"), "zh-TW");
         assert_eq!(normalize("ja-JP"), "ja");
+        assert_eq!(normalize("chinese_simplified"), "zh-CN");
+        assert_eq!(normalize("chinese_traditional"), "zh-TW");
+        assert_eq!(normalize("japanese"), "ja");
+        assert_eq!(normalize("english"), "en");
     }
 
     #[test]
