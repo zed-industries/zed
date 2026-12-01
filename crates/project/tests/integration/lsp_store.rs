@@ -135,8 +135,10 @@ async fn test_deleted_workspace_folders_are_removed(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     let change = server
-        .receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
-        .await;
+        .try_receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
+        .now_or_never()
+        .flatten()
+        .expect("workspace folder removal is notified");
     assert!(change.event.added.is_empty());
     assert_eq!(
         change.event.removed,
@@ -259,18 +261,74 @@ async fn test_deleted_workspace_folders_during_initialization(cx: &mut TestAppCo
     // Release initialization to reconcile the remaining workspace folders.
     tx.send(())
         .expect("should be able to send message over oneshot channel");
-
+    cx.run_until_parked();
     let change = server
-        .receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
-        .await;
-    assert!(change.event.removed.is_empty());
+        .try_receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
+        .now_or_never()
+        .flatten()
+        .expect("workspace folder changes are notified after initialization");
     assert_eq!(
         change.event.added,
         vec![lsp::workspace_folder_for_uri(second_uri.clone())]
     );
     assert_eq!(
+        change.event.removed,
+        vec![lsp::workspace_folder_for_uri(first_uri.clone())]
+    );
+    assert_eq!(
         server.server.workspace_folders(),
         BTreeSet::from([second_uri])
+    );
+    assert!(servers.next().now_or_never().is_none());
+}
+
+#[gpui::test]
+async fn test_workspace_folders_without_change_notifications(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({ "main.rs": "fn main() {}" }))
+        .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(rust_lang());
+    let mut servers = languages.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                workspace: Some(lsp::WorkspaceServerCapabilities {
+                    workspace_folders: Some(lsp::WorkspaceFoldersServerCapabilities {
+                        supported: Some(true),
+                        change_notifications: None,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/root/main.rs"), cx)
+        })
+        .await
+        .expect("Rust file opens");
+    let mut server = servers.next().await.expect("Rust server starts");
+    cx.run_until_parked();
+    let root_uri = Uri::from_file_path(path!("/root")).expect("valid workspace URI");
+    assert_eq!(
+        server.server.workspace_folders(),
+        BTreeSet::from([root_uri])
+    );
+    server.server.set_workspace_folders(BTreeSet::new());
+    cx.run_until_parked();
+    assert!(server.server.workspace_folders().is_empty());
+    assert!(
+        server
+            .try_receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
+            .now_or_never()
+            .flatten()
+            .is_none()
     );
 }
 
@@ -349,8 +407,10 @@ async fn test_removing_worktree_updates_shared_server_workspace_folders(cx: &mut
     });
     assert!(server.server.workspace_folders().is_empty());
     let change = server
-        .receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
-        .await;
+        .try_receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
+        .now_or_never()
+        .flatten()
+        .expect("workspace folder removal is notified");
     assert!(change.event.added.is_empty());
     assert_eq!(
         change.event.removed,

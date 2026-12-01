@@ -597,6 +597,11 @@ impl LocalLspStore {
             let pending_workspace_folders = pending_workspace_folders.clone();
             async move |cx| {
                 let binary = binary.await?;
+                // Snapshot the roots already registered during startup.
+                // Sharing the pending set would make later additions appear
+                // already communicated to the server, suppressing their
+                // post-initialization notifications.
+                let workspace_folders = pending_workspace_folders.lock().clone();
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(server) = lsp_store
                     .update(&mut cx.clone(), |this, cx| {
@@ -604,6 +609,7 @@ impl LocalLspStore {
                             server_id,
                             &server_name,
                             binary.clone(),
+                            workspace_folders.clone(),
                             &mut cx.to_async(),
                         )
                     })
@@ -614,11 +620,6 @@ impl LocalLspStore {
                 }
 
                 let code_action_kinds = adapter.code_action_kinds();
-                // Snapshot the roots already registered during startup.
-                // Sharing the pending set would make later additions appear
-                // already communicated to the server, suppressing their
-                // post-initialization notifications.
-                let workspace_folders = pending_workspace_folders.lock().clone();
                 lsp::LanguageServer::new(
                     stderr_capture,
                     server_id,
@@ -16789,15 +16790,7 @@ impl LanguageServerState {
                 *pending_workspace_folders.lock() = workspace_folders;
             }
             LanguageServerState::Running { server, .. } => {
-                let supports_folder_changes = server
-                    .capabilities()
-                    .workspace
-                    .and_then(|workspace| workspace.workspace_folders)
-                    .and_then(|folders| folders.change_notifications)
-                    .is_some_and(|notifications| !matches!(notifications, lsp::OneOf::Left(false)));
-                if supports_folder_changes {
-                    server.set_workspace_folders(workspace_folders);
-                }
+                server.set_workspace_folders(workspace_folders);
             }
         }
     }
