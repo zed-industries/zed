@@ -9,12 +9,12 @@ pub(crate) use header::{header_jump_data, render_buffer_header};
 use crate::{
     BUFFER_HEADER_PADDING, BlockId, ChunkRendererContext, ChunkReplacement, CodeActionSource,
     ConflictsOurs, ConflictsOursMarker, ConflictsOuter, ConflictsTheirs, ConflictsTheirsMarker,
-    ContextMenuPlacement, CursorShape, CustomBlockId, DisplayDiffHunk, DisplayPoint, DisplayRow,
-    EditDisplayMode, EditPrediction, Editor, EditorMode, EditorSettings, EditorSnapshot,
-    EditorStyle, FILE_HEADER_HEIGHT, FocusedBlock, GutterDimensions, HalfPageDown, HalfPageUp,
-    HandleInput, HoveredCursor, InlayHintRefreshReason, LineDown, LineHighlight, LineUp,
-    MAX_LINE_LEN, MINIMAP_FONT_SIZE, PageDown, PageUp, Point, RowExt, RowRangeExt, Selection,
-    SelectionDragState, SizingBehavior, SoftWrap, ToPoint,
+    ContextMenuPlacement, CursorShape, CustomBlockId, DiffHunkControlsAttachment, DisplayDiffHunk,
+    DisplayPoint, DisplayRow, EditDisplayMode, EditPrediction, Editor, EditorMode, EditorSettings,
+    EditorSnapshot, EditorStyle, FILE_HEADER_HEIGHT, FocusedBlock, GutterDimensions, HalfPageDown,
+    HalfPageUp, HandleInput, HoveredCursor, InlayHintRefreshReason, LineDown, LineHighlight,
+    LineUp, MAX_LINE_LEN, MINIMAP_FONT_SIZE, PageDown, PageUp, Point, RowExt, RowRangeExt,
+    Selection, SelectionDragState, SizingBehavior, SoftWrap, ToPoint,
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
     cursor_animation::{CursorViewport, LogicalCursorPosition, animated_corners_overlap_target},
@@ -4860,7 +4860,9 @@ impl EditorElement {
         row_range: Range<DisplayRow>,
         row_infos: &[RowInfo],
         text_hitbox: &Hitbox,
-        newest_cursor_row: Option<DisplayRow>,
+        content_origin: gpui::Point<Pixels>,
+        line_layouts: &[LineWithInvisibles],
+        newest_cursor_position: Option<DisplayPoint>,
         line_height: Pixels,
         right_margin: Pixels,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
@@ -4873,12 +4875,42 @@ impl EditorElement {
     ) -> (Vec<AnyElement>, Vec<(DisplayRow, Bounds<Pixels>)>) {
         let diff_hunk_renderer = editor.read(cx).diff_hunk_renderer();
         let hovered_diff_hunk_row = editor.read(cx).hovered_diff_hunk_row;
-        let sticky_top = text_hitbox.bounds.top() + sticky_header_height;
+        let text_top = text_hitbox.bounds.top();
+        let sticky_top = text_top + sticky_header_height;
+        let visible_bottom = text_hitbox.bounds.bottom();
 
         let mut controls = vec![];
         let mut control_bounds = vec![];
+        let mut taken_slots: Vec<Pixels> = vec![];
 
-        let active_rows = [hovered_diff_hunk_row, newest_cursor_row];
+        let row_top = |row: DisplayRow| -> Pixels {
+            (row.as_f64() * ScrollPixelOffset::from(line_height)
+                + ScrollPixelOffset::from(text_top)
+                - scroll_pixel_position.y)
+                .into()
+        };
+        let slots_overlap = |slot_top: Pixels, other_top: Pixels| {
+            slot_top < other_top + line_height && other_top < slot_top + line_height
+        };
+        // Block rows (headers, spacers) have no multibuffer row. Rows past the end of the
+        // buffer have no row info at all, and are empty space the controls can sit on.
+        let covers_only_text = |slot_top: Pixels| {
+            let first_row = (ScrollPixelOffset::from(slot_top - text_top)
+                + scroll_pixel_position.y)
+                / ScrollPixelOffset::from(line_height);
+            let rows = (first_row + 0.01).floor() as u32..(first_row + 0.99).ceil() as u32;
+            rows.into_iter().all(|row| {
+                row.checked_sub(row_range.start.0)
+                    .and_then(|index| row_infos.get(index as usize))
+                    .is_none_or(|row_info| row_info.multibuffer_row.is_some())
+            })
+        };
+        let cursor_top = newest_cursor_position.map(|position| row_top(position.row()));
+
+        let active_rows = [
+            hovered_diff_hunk_row,
+            newest_cursor_position.map(|position| position.row()),
+        ];
 
         for (hunk, _) in display_hunks {
             if let DisplayDiffHunk::Unfolded {
@@ -4926,22 +4958,26 @@ impl EditorElement {
                     .iter()
                     .any(|row| row.is_some_and(|row| display_row_range.contains(&row)))
                 {
-                    let hunk_start_y: Pixels = (display_row_range.start.as_f64()
-                        * ScrollPixelOffset::from(line_height)
-                        + ScrollPixelOffset::from(text_hitbox.bounds.top())
-                        - scroll_pixel_position.y)
-                        .into();
-
-                    let y: Pixels = if hunk_start_y >= sticky_top {
-                        hunk_start_y
-                    } else {
-                        let hunk_end_y: Pixels = hunk_start_y
-                            + (display_row_range.len() as f64
-                                * ScrollPixelOffset::from(line_height))
-                            .into();
-                        let max_y = hunk_end_y - line_height;
-                        sticky_top.min(max_y)
-                    };
+                    let hunk_top = row_top(display_row_range.start);
+                    let hunk_bottom = row_top(display_row_range.end);
+                    let slot = diff_hunk_controls_slot(
+                        hunk_top,
+                        hunk_bottom,
+                        line_height,
+                        sticky_top,
+                        visible_bottom,
+                        |slot_top| {
+                            cursor_top.is_none_or(|cursor_top| !slots_overlap(slot_top, cursor_top))
+                                && !taken_slots
+                                    .iter()
+                                    .any(|taken_top| slots_overlap(slot_top, *taken_top))
+                                && covers_only_text(slot_top)
+                        },
+                    );
+                    let (y, attachment) = slot.unwrap_or((
+                        hunk_top.max(sticky_top).min(hunk_bottom - line_height),
+                        DiffHunkControlsAttachment::Top,
+                    ));
 
                     let mut element = diff_hunk_renderer.render_hunk_controls(
                         display_row_range.start.0,
@@ -4949,6 +4985,7 @@ impl EditorElement {
                         multi_buffer_range.clone(),
                         *is_created_file,
                         line_height,
+                        attachment,
                         &editor,
                         window,
                         cx,
@@ -4956,12 +4993,33 @@ impl EditorElement {
                     let size =
                         element.layout_as_root(size(px(100.0), line_height).into(), window, cx);
 
-                    let x = text_hitbox.bounds.right() - right_margin - px(10.) - size.width;
+                    let mut x = text_hitbox.bounds.right() - right_margin - px(10.) - size.width;
 
                     if x < text_hitbox.bounds.left() {
                         continue;
                     }
 
+                    // Every slot is blocked, so the controls share the cursor's row. Keep them
+                    // off the cursor itself by moving them to the start of the line.
+                    if slot.is_none()
+                        && cursor_top.is_some_and(|cursor_top| slots_overlap(y, cursor_top))
+                        && let Some(cursor_x) = newest_cursor_position.and_then(|position| {
+                            let line_layout = line_layouts
+                                .get(position.row().0.checked_sub(row_range.start.0)? as usize)?;
+                            Some(
+                                content_origin.x
+                                    + line_layout.x_for_index(position.column() as usize)
+                                    - Pixels::from(scroll_pixel_position.x),
+                            )
+                        })
+                        && (x..=x + size.width).contains(&cursor_x)
+                    {
+                        x = content_origin.x;
+                    }
+
+                    if !size.width.is_zero() {
+                        taken_slots.push(y);
+                    }
                     let bounds = Bounds::new(gpui::Point::new(x, y), size);
                     control_bounds.push((display_row_range.start, bounds));
 
@@ -7428,6 +7486,30 @@ fn render_blame_entry(
     )
 }
 
+fn diff_hunk_controls_slot(
+    hunk_top: Pixels,
+    hunk_bottom: Pixels,
+    line_height: Pixels,
+    visible_top: Pixels,
+    visible_bottom: Pixels,
+    is_slot_free: impl Fn(Pixels) -> bool,
+) -> Option<(Pixels, DiffHunkControlsAttachment)> {
+    let first_visible_row_top = hunk_top.max(visible_top);
+    let last_visible_row_top = hunk_bottom.min(visible_bottom) - line_height;
+    [
+        (hunk_top - line_height, DiffHunkControlsAttachment::Bottom),
+        (first_visible_row_top, DiffHunkControlsAttachment::Top),
+        (last_visible_row_top, DiffHunkControlsAttachment::Bottom),
+        (hunk_bottom, DiffHunkControlsAttachment::Top),
+    ]
+    .into_iter()
+    .find(|(slot_top, _)| {
+        *slot_top >= visible_top
+            && *slot_top + line_height <= visible_bottom
+            && is_slot_free(*slot_top)
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct LineWithInvisibles {
     fragments: SmallVec<[LineFragment; 1]>,
@@ -9062,7 +9144,7 @@ impl Element for EditorElement {
 
                     // relative rows are based on newest selection, even outside the visible area
                     let editor = self.editor.read(cx);
-                    let current_selection_head = (editor.selections.count() != 0).then(|| {
+                    let newest_cursor_position = (editor.selections.count() != 0).then(|| {
                         let newest = editor
                             .selections
                             .newest::<Point>(&snapshot.display_snapshot);
@@ -9078,8 +9160,9 @@ impl Element for EditorElement {
                             None,
                         )
                         .head
-                        .row()
                     });
+                    let current_selection_head =
+                        newest_cursor_position.map(|position| position.row());
 
                     let offset_range_start = snapshot
                         .display_point_to_point(DisplayPoint::new(start_row, 0), Bias::Left);
@@ -10014,7 +10097,9 @@ impl Element for EditorElement {
                                 start_row..end_row,
                                 &row_infos,
                                 &text_hitbox,
-                                current_selection_head,
+                                content_origin,
+                                &line_layouts,
+                                newest_cursor_position,
                                 line_height,
                                 right_margin,
                                 scroll_pixel_position,
@@ -11528,6 +11613,49 @@ mod tests {
     use std::num::NonZeroU32;
     use text::PointUtf16;
     use util::test::sample_text;
+
+    #[test]
+    fn test_diff_hunk_controls_slot() {
+        use DiffHunkControlsAttachment::{Bottom, Top};
+
+        let line_height = px(10.);
+        let slot = |hunk_rows: Range<f32>, visible_rows: Range<f32>, blocked_rows: &[f32]| {
+            diff_hunk_controls_slot(
+                line_height * hunk_rows.start,
+                line_height * hunk_rows.end,
+                line_height,
+                line_height * visible_rows.start,
+                line_height * visible_rows.end,
+                |slot_top| {
+                    blocked_rows.iter().all(|row| {
+                        let row_top = line_height * *row;
+                        slot_top + line_height <= row_top || row_top + line_height <= slot_top
+                    })
+                },
+            )
+            .map(|(slot_top, attachment)| (slot_top / line_height, attachment))
+        };
+
+        // Above the hunk by default, including while the cursor is inside it.
+        assert_eq!(slot(4.0..6.0, 0.0..10.0, &[]), Some((3.0, Bottom)));
+        assert_eq!(slot(4.0..6.0, 0.0..10.0, &[5.0]), Some((3.0, Bottom)));
+        // Cursor on the row above, or the row above is a header.
+        assert_eq!(slot(4.0..6.0, 0.0..10.0, &[3.0]), Some((4.0, Top)));
+        assert_eq!(slot(0.0..2.0, 0.0..10.0, &[]), Some((0.0, Top)));
+        // No row above and the cursor is on the first row.
+        assert_eq!(slot(4.0..6.0, 0.0..10.0, &[3.0, 4.0]), Some((5.0, Bottom)));
+        // A one-line hunk falls through to the row below.
+        assert_eq!(slot(4.0..5.0, 0.0..10.0, &[3.0, 4.0]), Some((5.0, Top)));
+        assert_eq!(slot(4.0..5.0, 0.0..10.0, &[3.0, 4.0, 5.0]), None);
+        // A tall hunk scrolled under the sticky header pins to the top of its visible part.
+        assert_eq!(slot(-5.0..20.0, 2.0..10.0, &[]), Some((2.0, Top)));
+        // With the cursor there, it pins to the bottom of the viewport instead.
+        assert_eq!(slot(-5.0..20.0, 2.0..10.0, &[2.0]), Some((9.0, Bottom)));
+        // Or to the hunk's last line, once that's on screen.
+        assert_eq!(slot(-5.0..6.0, 2.0..10.0, &[2.0]), Some((5.0, Bottom)));
+        // A sticky header that isn't row-aligned makes the pinned slot straddle the cursor's row.
+        assert_eq!(slot(-3.0..8.0, 2.5..10.0, &[2.0]), Some((7.0, Bottom)));
+    }
 
     // Regression test for https://github.com/zed-industries/zed/issues/65453.
     #[gpui::test]

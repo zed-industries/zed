@@ -22,6 +22,22 @@ struct ResolvedDiffHunks {
     hunks: Vec<ResolvedDiffHunk>,
 }
 
+/// Which side of the hunk controls sits flush against the hunk edge they're attached to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffHunkControlsAttachment {
+    Top,
+    Bottom,
+}
+
+impl DiffHunkControlsAttachment {
+    pub fn style<E: Styled>(self, element: E) -> E {
+        match self {
+            Self::Top => element.border_b_1().rounded_b_lg(),
+            Self::Bottom => element.border_t_1().rounded_t_lg(),
+        }
+    }
+}
+
 pub trait DiffHunkRenderer {
     fn render_hunk_controls(
         &self,
@@ -30,6 +46,7 @@ pub trait DiffHunkRenderer {
         hunk_range: Range<Anchor>,
         is_created_file: bool,
         line_height: Pixels,
+        attachment: DiffHunkControlsAttachment,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
@@ -50,6 +67,7 @@ impl DiffHunkRenderer for DefaultDiffHunkRenderer {
         hunk_range: Range<Anchor>,
         is_created_file: bool,
         line_height: Pixels,
+        attachment: DiffHunkControlsAttachment,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
@@ -60,6 +78,7 @@ impl DiffHunkRenderer for DefaultDiffHunkRenderer {
             hunk_range,
             is_created_file,
             line_height,
+            attachment,
             editor,
             window,
             cx,
@@ -77,6 +96,7 @@ impl DiffHunkRenderer for HiddenDiffHunkRenderer {
         _hunk_range: Range<Anchor>,
         _is_created_file: bool,
         _line_height: Pixels,
+        _attachment: DiffHunkControlsAttachment,
         _editor: &Entity<Editor>,
         _window: &mut Window,
         _cx: &mut App,
@@ -95,6 +115,7 @@ impl DiffHunkRenderer for HiddenUnstagedDiffHunkRenderer {
         _hunk_range: Range<Anchor>,
         _is_created_file: bool,
         _line_height: Pixels,
+        _attachment: DiffHunkControlsAttachment,
         _editor: &Entity<Editor>,
         _window: &mut Window,
         _cx: &mut App,
@@ -3019,6 +3040,7 @@ pub fn render_diff_hunk_controls(
     hunk_range: Range<Anchor>,
     is_created_file: bool,
     line_height: Pixels,
+    attachment: DiffHunkControlsAttachment,
     editor: &Entity<Editor>,
     _window: &mut Window,
     cx: &mut App,
@@ -3053,20 +3075,18 @@ pub fn render_diff_hunk_controls(
     h_flex()
         .h(line_height)
         .mr_1()
-        .gap_1()
+        .gap_0p5()
         .px_0p5()
-        .pb_1()
         .border_x_1()
-        .border_b_1()
+        .map(|this| attachment.style(this))
         .border_color(cx.theme().colors().border_variant)
-        .rounded_b_lg()
         .bg(cx.theme().colors().editor_background)
-        .gap_1()
         .block_mouse_except_scroll()
         .shadow_md()
         .when(show_stage_or_unstage, |el| {
             el.child(if status.has_secondary_hunk() {
                 Button::new(("stage", row as u64), "Stage")
+                    .size(ButtonSize::Compact)
                     .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
@@ -3094,6 +3114,7 @@ pub fn render_diff_hunk_controls(
                     })
             } else {
                 Button::new(("unstage", row as u64), "Unstage")
+                    .size(ButtonSize::Compact)
                     .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
@@ -3124,6 +3145,7 @@ pub fn render_diff_hunk_controls(
         .when(show_restore, |el| {
             el.child(
                 Button::new(("restore", row as u64), "Restore")
+                    .size(ButtonSize::Compact)
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
                         move |_window, cx| {
@@ -3151,6 +3173,7 @@ pub fn render_diff_hunk_controls(
         .when(show_hunk_navigation, |el| {
             el.child(
                 IconButton::new(("next-hunk", row as u64), IconName::ArrowDown)
+                    .size(ButtonSize::Compact)
                     .shape(IconButtonShape::Square)
                     .icon_size(IconSize::Small)
                     // .disabled(!has_multiple_hunks)
@@ -3181,6 +3204,7 @@ pub fn render_diff_hunk_controls(
             )
             .child(
                 IconButton::new(("prev-hunk", row as u64), IconName::ArrowUp)
+                    .size(ButtonSize::Compact)
                     .shape(IconButtonShape::Square)
                     .icon_size(IconSize::Small)
                     // .disabled(!has_multiple_hunks)

@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkStatus;
 use editor::{
-    DiffHunkRenderer, Editor, EditorEvent, SplittableEditor,
+    DiffHunkControlsAttachment, DiffHunkRenderer, Editor, EditorEvent, SplittableEditor,
     actions::{GoToHunk, GoToPreviousHunk},
 };
 use git::{StageAll, StageAndNext};
@@ -43,6 +43,7 @@ impl DiffHunkRenderer for UnstagedDiffHunkRenderer {
         hunk_range: Range<editor::Anchor>,
         is_created_file: bool,
         line_height: Pixels,
+        attachment: DiffHunkControlsAttachment,
         editor: &Entity<Editor>,
         _window: &mut Window,
         cx: &mut App,
@@ -58,18 +59,17 @@ impl DiffHunkRenderer for UnstagedDiffHunkRenderer {
         h_flex()
             .h(line_height)
             .mr_1()
-            .gap_1()
+            .gap_0p5()
             .px_0p5()
-            .pb_1()
             .border_x_1()
-            .border_b_1()
+            .map(|this| attachment.style(this))
             .border_color(cx.theme().colors().border_variant)
-            .rounded_b_lg()
             .bg(cx.theme().colors().editor_background)
             .block_mouse_except_scroll()
             .shadow_md()
             .child(
                 Button::new(("stage", row as u64), "Stage")
+                    .size(ButtonSize::Compact)
                     .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                     .tooltip(Tooltip::text("Stage Hunk"))
                     .on_click({
@@ -88,6 +88,7 @@ impl DiffHunkRenderer for UnstagedDiffHunkRenderer {
             )
             .child(
                 Button::new(("restore", row as u64), "Restore")
+                    .size(ButtonSize::Compact)
                     .tooltip(Tooltip::text("Restore Hunk"))
                     .on_click({
                         let editor = editor.clone();

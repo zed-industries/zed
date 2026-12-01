@@ -6,8 +6,8 @@ use anyhow::Result;
 use buffer_diff::DiffHunkStatus;
 use collections::{HashMap, HashSet};
 use editor::{
-    DiffHunkRenderer, Direction, Editor, EditorEvent, EditorSettings, MultiBuffer,
-    MultiBufferSnapshot, SelectionEffects, SplittableEditor, ToPoint,
+    DiffHunkControlsAttachment, DiffHunkRenderer, Direction, Editor, EditorEvent, EditorSettings,
+    MultiBuffer, MultiBufferSnapshot, SelectionEffects, SplittableEditor, ToPoint,
     actions::{GoToHunk, GoToPreviousHunk},
     multibuffer_context_lines,
     scroll::Autoscroll,
@@ -762,6 +762,7 @@ impl DiffHunkRenderer for AgentDiffHunkRenderer {
         hunk_range: Range<editor::Anchor>,
         is_created_file: bool,
         line_height: Pixels,
+        attachment: DiffHunkControlsAttachment,
         editor: &Entity<Editor>,
         _window: &mut Window,
         cx: &mut App,
@@ -772,6 +773,7 @@ impl DiffHunkRenderer for AgentDiffHunkRenderer {
             hunk_range,
             is_created_file,
             line_height,
+            attachment,
             &self.thread,
             editor,
             self.workspace.clone(),
@@ -790,6 +792,7 @@ fn render_diff_hunk_controls(
     hunk_range: Range<editor::Anchor>,
     is_created_file: bool,
     line_height: Pixels,
+    attachment: DiffHunkControlsAttachment,
     thread: &Entity<AcpThread>,
     editor: &Entity<Editor>,
     workspace: WeakEntity<Workspace>,
@@ -803,19 +806,20 @@ fn render_diff_hunk_controls(
     h_flex()
         .h(line_height)
         .mr_0p5()
-        .gap_1()
+        .gap_0p5()
         .px_0p5()
-        .pb_1()
         .border_x_1()
-        .border_b_1()
+        .map(|this| match attachment {
+            DiffHunkControlsAttachment::Top => this.border_b_1().rounded_b_md(),
+            DiffHunkControlsAttachment::Bottom => this.border_t_1().rounded_t_md(),
+        })
         .border_color(cx.theme().colors().border)
-        .rounded_b_md()
         .bg(cx.theme().colors().editor_background)
-        .gap_1()
         .block_mouse_except_scroll()
         .when(opaque_window, |this| this.shadow_md())
         .children(vec![
             Button::new(("reject", row as u64), "Reject")
+                .size(ButtonSize::Compact)
                 .disabled(is_created_file)
                 .key_binding(
                     KeyBinding::for_action_in(&Reject, &editor.read(cx).focus_handle(cx), cx)
@@ -840,6 +844,7 @@ fn render_diff_hunk_controls(
                     }
                 }),
             Button::new(("keep", row as u64), "Keep")
+                .size(ButtonSize::Compact)
                 .key_binding(
                     KeyBinding::for_action_in(&Keep, &editor.read(cx).focus_handle(cx), cx)
                         .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -867,6 +872,7 @@ fn render_diff_hunk_controls(
             |el| {
                 el.child(
                     IconButton::new(("next-hunk", row as u64), IconName::ArrowDown)
+                        .size(ButtonSize::Compact)
                         .shape(IconButtonShape::Square)
                         .icon_size(IconSize::Small)
                         // .disabled(!has_multiple_hunks)
@@ -898,6 +904,7 @@ fn render_diff_hunk_controls(
                 )
                 .child(
                     IconButton::new(("prev-hunk", row as u64), IconName::ArrowUp)
+                        .size(ButtonSize::Compact)
                         .shape(IconButtonShape::Square)
                         .icon_size(IconSize::Small)
                         // .disabled(!has_multiple_hunks)

@@ -35,8 +35,8 @@ use workspace::{
 };
 
 use crate::{
-    Autoscroll, DefaultDiffHunkRenderer, DiffHunkRenderer, Editor, EditorEvent, EditorSettings,
-    ToggleSoftWrap,
+    Autoscroll, DefaultDiffHunkRenderer, DiffHunkControlsAttachment, DiffHunkRenderer, Editor,
+    EditorEvent, EditorSettings, ToggleSoftWrap,
     actions::{DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, ToggleBreakpoint},
     display_map::Companion,
 };
@@ -161,6 +161,7 @@ impl DiffHunkRenderer for SplitLhsDiffHunkRenderer {
         hunk_range: Range<Anchor>,
         is_created_file: bool,
         line_height: Pixels,
+        attachment: DiffHunkControlsAttachment,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
@@ -175,6 +176,7 @@ impl DiffHunkRenderer for SplitLhsDiffHunkRenderer {
             hunk_range,
             is_created_file,
             line_height,
+            attachment,
             editor,
             window,
             cx,
