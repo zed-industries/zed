@@ -723,6 +723,11 @@ pub trait AgentModelSelector: 'static {
     /// A task resolving to `Ok(())` on success or an error.
     fn select_model(&self, model_id: AgentModelId, cx: &mut App) -> Task<Result<()>>;
 
+    /// Makes the session thread-only: from then on, the models selected in it
+    /// are no longer saved as the user's default. Agents that never save one
+    /// have nothing to do.
+    fn mark_thread_only(&self, _cx: &mut App) {}
+
     /// Retrieves the currently selected model for a specific session (thread).
     ///
     /// # Parameters
@@ -899,16 +904,6 @@ impl PermissionOptions {
                 })
             }
         }
-    }
-
-    pub fn allow_once_option_id(&self) -> Option<acp_v2::PermissionOptionId> {
-        self.first_option_of_kind(acp_v2::PermissionOptionKind::AllowOnce)
-            .map(|option| option.option_id.clone())
-    }
-
-    pub fn deny_once_option_id(&self) -> Option<acp_v2::PermissionOptionId> {
-        self.first_option_of_kind(acp_v2::PermissionOptionKind::RejectOnce)
-            .map(|option| option.option_id.clone())
     }
 
     /// Build a `SelectedPermissionOutcome` for the `DropdownWithPatterns`

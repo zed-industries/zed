@@ -276,17 +276,6 @@ impl ProjectDiff {
             .update(cx, |diff, cx| diff.move_to_entry(entry, window, cx));
     }
 
-    pub fn move_to_project_path(
-        &mut self,
-        project_path: &ProjectPath,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.diff.update(cx, |diff, cx| {
-            diff.move_to_project_path(project_path, window, cx)
-        });
-    }
-
     fn move_to_beginning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.diff
             .update(cx, |diff, cx| diff.move_to_beginning(window, cx));

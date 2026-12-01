@@ -9,8 +9,8 @@
 //! A single worker owns the center so those waits never block the UI, while
 //! preserving the order of posting and dismissing notifications.
 
+use gpui_util::collections::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::{Sender, channel};
 
@@ -165,7 +165,7 @@ struct NotificationCenter {
     /// by notifications with identical actions because macOS replaces the
     /// entire registered set whenever a category is added.
     categories:
-        HashMap<Vec<SystemNotificationAction>, (SharedString, Retained<UNNotificationCategory>)>,
+        FxHashMap<Vec<SystemNotificationAction>, (SharedString, Retained<UNNotificationCategory>)>,
     authorization_requested: bool,
 }
 
@@ -173,7 +173,7 @@ impl NotificationCenter {
     fn new() -> Self {
         Self {
             center: UNUserNotificationCenter::currentNotificationCenter(),
-            categories: HashMap::new(),
+            categories: FxHashMap::default(),
             authorization_requested: false,
         }
     }
