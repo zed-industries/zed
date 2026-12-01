@@ -3031,6 +3031,9 @@ To interpret all `.c` files as C++, files called `MyLockFile` as TOML and files 
 
 ## Diagnostics
 
+Configure `diagnostics` in your user `settings.json`. It isn't supported in a
+project's `.zed/settings.json`.
+
 - Description: Configuration for diagnostics-related features.
 - Setting: `diagnostics`
 - Default:
@@ -3186,6 +3189,41 @@ These settings belong inside the `git` object.
 | `file_diff.show_full_file`   | `true`              | Show the full file when opening a file diff, rather than changes only. |
 | `path_style`                 | `"file_name_first"` | Use `"file_name_first"` or `"file_path_first"` in Git views.           |
 | `show_stage_restore_buttons` | `true`              | Show stage and restore buttons on diff hunks.                          |
+
+### Git Dates
+
+In the Settings Editor, open **Version Control** to set **Date Format** and each
+view's **Date Style**. The Git Panel's date style is under **Panels**.
+
+`git.date_format` controls absolute dates across Git views:
+
+- `"locale"` (default): keep each view's existing date format.
+- `"iso"`: `YYYY-MM-DD HH:MM`.
+- A [strftime format](https://man7.org/linux/man-pages/man3/strftime.3.html), such as
+  `"%Y-%m-%d %H:%M:%S %z"`.
+
+Dates use your local time zone. Empty or invalid formats fall back to `"locale"`.
+Hovers, tooltips, and commit views always show absolute dates using this format.
+
+Each view has its own `date_style`, either `"relative"` or `"absolute"`. The default
+is `"relative"` for blame, inline blame (including the status bar), branch and stash
+pickers, and Git Panel history. Git Graph rows default to `"absolute"`.
+
+Or add this to your settings.json:
+
+```json [settings]
+{
+  "git": {
+    "date_format": "%Y-%m-%d %H:%M",
+    "blame": { "date_style": "relative" },
+    "inline_blame": { "date_style": "relative" },
+    "branch_picker": { "date_style": "relative" },
+    "stash_picker": { "date_style": "relative" }
+  },
+  "git_panel": { "date_style": "relative" },
+  "git_graph": { "date_style": "absolute" }
+}
+```
 
 ### Git Gutter
 
@@ -4660,7 +4698,7 @@ These settings belong inside the `file_finder` object.
 
 - Description: Prefill the file finder query with text selected in the focused item, such as an editor or terminal.
 - Setting: `prefill_query_from_selection`
-- Default: `true`
+- Default: `false`
 
 **Options**
 
@@ -4716,7 +4754,7 @@ These settings belong inside the `file_finder` object.
 
 ## Preferred Line Length
 
-- Description: The column at which to soft-wrap lines, for buffers where soft-wrap is enabled.
+- Description: The column at which to soft-wrap lines, for buffers where soft-wrap is enabled. The {#action editor::Rewrap} action also wraps to this column by default, whether or not soft-wrap is enabled.
 - Setting: `preferred_line_length`
 - Default: `80`
 
@@ -6275,7 +6313,6 @@ Kernels you pick in the UI and matching Python environments take precedence over
 
 - `output_max_height_lines`: Maximum visible output lines before scrolling, or `0` for no height limit.
 
-The default settings file also lists `output_max_width_columns`, but Zed ignores it.
 Image output width follows `max_columns`.
 
 ## Text Rendering Mode {#text-rendering-mode}
@@ -6407,6 +6444,7 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 ```json [settings]
 {
   "title_bar": {
+    "show": "always",
     "show_branch_status_icon": false,
     "show_branch_name": true,
     "show_worktree_name": true,
@@ -6424,6 +6462,7 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 
 **Options**
 
+- `show`: When to show the title bar: `"always"` (default), `"never"`, or `"hide_in_full_screen"`.
 - `show_branch_status_icon`: Whether to show git status indicators on the branch icon in the titlebar
 - `show_branch_name`: Whether to show the branch name button in the titlebar
 - `show_worktree_name`: Whether to show the worktree name button in the titlebar
