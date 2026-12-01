@@ -120,6 +120,58 @@ impl Settings for RemoteSettings {
     }
 }
 
+/// Finds a window that can present the remote connection modal.
+///
+/// The worktree trust modal and an in-flight remote connection modal refuse to
+/// be dismissed until the user acts. `Workspace::toggle_modal` silently
+/// declines to replace such a modal, so installing the connection prompt in
+/// that window would drop the remote open request. Skip windows with a modal
+/// that cannot be dismissed and use another existing multi-workspace window
+/// instead; `None` means a new window should be opened.
+fn find_window_for_remote_connection(
+    requested_window: WindowHandle<MultiWorkspace>,
+    cx: &mut AsyncApp,
+) -> Option<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
+    let candidates = cx.update(|cx| {
+        let active_window = cx
+            .active_window()
+            .and_then(|window| window.downcast::<MultiWorkspace>());
+        let mut candidates: Vec<WindowHandle<MultiWorkspace>> = Vec::new();
+        for window in std::iter::once(requested_window)
+            .chain(active_window)
+            .chain(
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|window| window.downcast::<MultiWorkspace>()),
+            )
+        {
+            if !candidates.contains(&window) {
+                candidates.push(window);
+            }
+        }
+        candidates
+    });
+
+    candidates.into_iter().find_map(|candidate| {
+        candidate
+            .update(cx, |multi_workspace, window, cx| {
+                // The requested window is always an acceptable target, even
+                // when multi-workspace mode is disabled. Other windows are only
+                // fallbacks when their sidebar can retain the current project.
+                if candidate != requested_window && !multi_workspace.multi_workspace_enabled(cx) {
+                    return None;
+                }
+                let workspace = multi_workspace.workspace().clone();
+                let can_show_modal = workspace.update(cx, |workspace, cx| {
+                    !workspace.has_active_modal(window, cx) || workspace.hide_modal(window, cx)
+                });
+                can_show_modal.then_some((candidate, workspace))
+            })
+            .ok()
+            .flatten()
+    })
+}
+
 pub async fn open_remote_project(
     connection_options: RemoteConnectionOptions,
     paths: Vec<PathBuf>,
@@ -127,8 +179,6 @@ pub async fn open_remote_project(
     open_options: workspace::OpenOptions,
     cx: &mut AsyncApp,
 ) -> Result<WindowHandle<MultiWorkspace>> {
-    let created_new_window = open_options.requesting_window.is_none();
-
     let existing = find_existing_workspace(
         &paths,
         &open_options,
@@ -216,11 +266,14 @@ pub async fn open_remote_project(
         );
     }
 
-    let (window, initial_workspace) = if let Some(window) = open_options.requesting_window {
-        let workspace = window.update(cx, |multi_workspace, _, _| {
-            multi_workspace.workspace().clone()
-        })?;
-        (window, workspace)
+    let usable_window = open_options
+        .requesting_window
+        .and_then(|window| find_window_for_remote_connection(window, cx));
+
+    let (window, initial_workspace, created_new_window) = if let Some((window, workspace)) =
+        usable_window
+    {
+        (window, workspace, false)
     } else {
         let workspace_position = cx
             .update(|cx| {
@@ -257,7 +310,7 @@ pub async fn open_remote_project(
         let workspace = window.update(cx, |multi_workspace, _, _cx| {
             multi_workspace.workspace().clone()
         })?;
-        (window, workspace)
+        (window, workspace, true)
     };
 
     loop {
@@ -300,7 +353,16 @@ pub async fn open_remote_project(
             }
         })?;
 
-        let Some(delegate) = delegate else { break };
+        let Some(delegate) = delegate else {
+            if created_new_window {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            }
+            anyhow::bail!(
+                "cannot show the remote connection prompt: the window has a modal that cannot be dismissed"
+            );
+        };
 
         let connection = remote::connect(connection_options.clone(), delegate.clone(), cx);
         let connection = select! {
@@ -540,6 +602,7 @@ async fn wait_while_reconnecting(remote_client: &Entity<RemoteClient>, cx: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disconnected_overlay::DisconnectedOverlay;
     use extension::ExtensionHostProxy;
     use fs::FakeFs;
     use gpui::{AppContext, Entity, TestAppContext};
@@ -1288,6 +1351,18 @@ mod tests {
 
         executor.run_until_parked();
 
+        // Clicking "Reconnect" finishes the overlay before calling
+        // `open_remote_project`; do the same here so the target window is free
+        // to host the connection prompt.
+        let disconnected_overlay = window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.active_modal::<DisconnectedOverlay>(cx)
+            })
+            .unwrap()
+            .expect("server failure should show the disconnected overlay");
+        disconnected_overlay.update(cx, |overlay, cx| overlay.finish(cx));
+        cx.run_until_parked();
+
         // Register a new mock server under the same options so the reconnect
         // path can establish a fresh connection.
         let (server_session_2, connect_guard_2) =
@@ -1414,6 +1489,96 @@ mod tests {
                 .read_with(cx, |client, _| client.connection_state()),
             ConnectionState::Connected
         );
+    }
+
+    #[gpui::test]
+    async fn test_remote_open_leaves_blocking_modal_window(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            project::trusted_worktrees::init(Default::default(), cx);
+        });
+
+        let untrusted_root = Path::new(path!("/untrusted"));
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(untrusted_root, json!({ "main.rs": "fn main() {}" }))
+            .await;
+        let local_project =
+            Project::test_with_worktree_trust(app_state.fs.clone(), [untrusted_root], cx).await;
+
+        let blocked_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+        let blocked_workspace = blocked_window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+
+        // Leave the "Unrecognized Project" prompt unanswered. It refuses to be
+        // dismissed, so it must not steal the remote connection prompt.
+        blocked_window
+            .update(cx, |_, window, cx| {
+                blocked_workspace.update(cx, |workspace, cx| {
+                    workspace.show_worktree_trust_security_modal(true, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            blocked_workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<workspace::security_modal::SecurityModal>(cx)
+                    .is_some()
+            }),
+            "untrusted local project should show a dismiss-refusing security modal"
+        );
+
+        let (opts, _headless) = init_remote_server(cx, server_cx).await;
+        let opened_window = open_remote_project(
+            opts,
+            vec![PathBuf::from(path!("/project"))],
+            app_state,
+            workspace::OpenOptions {
+                requesting_window: Some(blocked_window),
+                add_dirs_to_sidebar: true,
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("remote project should open instead of being dropped by the blocked window");
+
+        cx.executor().run_until_parked();
+
+        assert_ne!(
+            opened_window, blocked_window,
+            "the remote project must not be silently dropped by the blocked window"
+        );
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        assert!(
+            blocked_workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<workspace::security_modal::SecurityModal>(cx)
+                    .is_some()
+            }),
+            "the unanswered security modal should stay open"
+        );
+        opened_window
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .project()
+                        .read(cx)
+                        .is_remote(),
+                    "remote project should open in the fallback window"
+                );
+            })
+            .unwrap();
     }
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {

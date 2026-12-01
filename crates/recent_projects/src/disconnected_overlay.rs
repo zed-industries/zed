@@ -90,8 +90,7 @@ impl DisconnectedOverlay {
     }
 
     fn handle_reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.finished = true;
-        cx.emit(DismissEvent);
+        self.finish(cx);
 
         if let Host::RemoteServerProject(remote_connection_options, _) = &self.host {
             self.reconnect_to_remote_project(remote_connection_options.clone(), window, cx);
@@ -138,8 +137,12 @@ impl DisconnectedOverlay {
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        self.finish(cx);
+    }
+
+    pub(crate) fn finish(&mut self, cx: &mut Context<Self>) {
         self.finished = true;
-        cx.emit(DismissEvent)
+        cx.emit(DismissEvent);
     }
 }
 
