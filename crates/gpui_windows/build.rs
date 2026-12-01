@@ -1,17 +1,41 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
+use std::{env, fs, path::PathBuf};
+
+/// Release builds that target Windows embed precompiled HLSL shaders.
+///
+/// On Windows they are compiled with `fxc.exe`. Other hosts (e.g. cross-compiling
+/// with `cargo-xwin`) have no `fxc.exe`, so set `GPUI_SHADERS_BYTES` to the
+/// `shaders_bytes.rs` produced by a Windows build from the same `shaders.hlsl`.
 fn main() {
-    #[cfg(not(all(target_os = "windows", not(debug_assertions))))]
     println!("cargo:rerun-if-changed=build.rs");
-    #[cfg(target_os = "windows")]
-    {
-        // Compile HLSL shaders
-        #[cfg(not(debug_assertions))]
-        compile_shaders();
+    println!("cargo:rerun-if-env-changed=GPUI_SHADERS_BYTES");
+
+    let targets_windows = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
+    let debug_assertions = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
+    if !targets_windows || debug_assertions {
+        return;
     }
+
+    if let Ok(path) = env::var("GPUI_SHADERS_BYTES") {
+        println!("cargo:rerun-if-changed={path}");
+        let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("shaders_bytes.rs");
+        fs::copy(&path, &out)
+            .unwrap_or_else(|e| panic!("Failed to copy GPUI_SHADERS_BYTES ({path}): {e}"));
+        return;
+    }
+
+    #[cfg(windows)]
+    compile_shaders();
+
+    #[cfg(not(windows))]
+    panic!(
+        "Release builds for Windows compile shaders with fxc.exe, which only runs on Windows. \
+         Set GPUI_SHADERS_BYTES to a shaders_bytes.rs taken from a Windows build's OUT_DIR."
+    );
 }
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
+#[cfg(windows)]
 mod shader_compilation {
     use std::{
         fs,
@@ -228,5 +252,5 @@ mod shader_compilation {
     }
 }
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
+#[cfg(windows)]
 use shader_compilation::compile_shaders;

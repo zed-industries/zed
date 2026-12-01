@@ -138,9 +138,9 @@ Zed's plans offer hosted versions of major LLMs with higher rate limits than dir
 | Gemini 4 Hydrogen | Google    | Input               | $1.50                        | $1.65                   |
 |                   | Google    | Output              | $7.50                        | $8.25                   |
 |                   | Google    | Cached Input        | $0.075                       | $0.0825                 |
-| Gemini 4 Argon    | Google    | Input               | $2.00                        | $2.20                   |
-|                   | Google    | Output              | $10.00                       | $11.00                  |
-|                   | Google    | Cached Input        | $0.10                        | $0.11                   |
+| Gemini 4 Argon    | Google    | Input               | $4.00                        | $4.40                   |
+|                   | Google    | Output              | $20.00                       | $22.00                  |
+|                   | Google    | Cached Input        | $0.20                        | $0.22                   |
 | Gemini 3.1 Pro    | Google    | Input               | $2.00                        | $2.20                   |
 |                   | Google    | Output              | $12.00                       | $13.20                  |
 | Gemini 3.8 Flash  | Google    | Input               | $0.75                        | $0.825                  |

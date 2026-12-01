@@ -4,18 +4,12 @@ ignore-hidden = false
 extend-exclude = [
     ".git/",
 
-    # Typewriter model names used for agent branch names aren't typos.
-    "crates/agent_ui/src/branch_names.rs",
-
     # Contributor names aren't typos.
     ".mailmap",
 
     # File suffixes aren't typos.
     "crates/extension_suggest/src/extension_suggest.rs",
     "crates/theme/src/icon_theme.rs",
-
-    # Some mock data is flagged as typos.
-    "crates/assistant_tools/src/web_search_tool.rs",
 
     # Suppress false positives in database schema.
     "crates/collab/migrations/20251208000000_test_schema.sql",
@@ -61,8 +55,6 @@ extend-exclude = [
     "crates/project_panel/benches/linux_repo_snapshot.txt",
     # Some multibuffer test cases have word fragments that register as typos
     "crates/multi_buffer/src/multi_buffer_tests.rs",
-    # Macos apis
-    "crates/gpui_macos/src/dispatcher.rs",
     # Tests contain partially incomplete words (by design)
     "crates/edit_prediction_cli/src/split_commit.rs",
     "crates/edit_prediction_metrics/src/kept_rate.rs",
@@ -77,15 +69,12 @@ extend-ignore-re = [
     # PNG is a file format, not a typo
     "PNG",
     'cl\[ist]',
-    '\[lan\]guage',
     '"ba"',
     "doas",
     # ProtoLS crate with tree-sitter Protobuf grammar.
     "protols",
     # x11rb SelectionNotifyEvent struct field
     "requestor",
-    # macOS version
-    "Big Sur",
     # Not an actual typo but an intentionally invalid color, in `color_extractor`
     "#fof",
     # Stripped version of reserved keyword `type`
