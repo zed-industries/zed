@@ -2560,6 +2560,9 @@ pub(crate) fn handle_lsp_show_document(
         request.respond(false);
         return Task::ready(());
     };
+    let active_editor_id = workspace
+        .active_item_as::<Editor>(cx)
+        .map(|editor| editor.entity_id());
     let open_task = workspace.open_abs_path(
         abs_path,
         OpenOptions {
@@ -2573,24 +2576,31 @@ pub(crate) fn handle_lsp_show_document(
     cx.spawn_in(window, async move |_, cx| {
         let success = match open_task.await {
             Ok(item) => match item.downcast::<Editor>().zip(request.selection) {
-                Some((editor, selection)) => editor
-                    .update_in(cx, |editor, window, cx| {
-                        let snapshot = editor.buffer().read(cx).snapshot(cx);
-                        let range = language::range_from_lsp(selection);
-                        let start = snapshot.point_utf16_to_offset(
-                            snapshot.clip_point_utf16(range.start, Bias::Left),
-                        );
-                        let end = snapshot.point_utf16_to_offset(
-                            snapshot.clip_point_utf16(range.end, Bias::Left),
-                        );
-                        editor.change_selections(
-                            SelectionEffects::scroll(Autoscroll::center()),
-                            window,
-                            cx,
-                            |selections| selections.select_ranges([start..end]),
-                        );
-                    })
-                    .is_ok(),
+                Some((editor, selection)) => {
+                    let autoscroll = if active_editor_id == Some(editor.entity_id()) {
+                        Autoscroll::fit()
+                    } else {
+                        Autoscroll::center()
+                    };
+                    editor
+                        .update_in(cx, |editor, window, cx| {
+                            let snapshot = editor.buffer().read(cx).snapshot(cx);
+                            let range = language::range_from_lsp(selection);
+                            let start = snapshot.point_utf16_to_offset(
+                                snapshot.clip_point_utf16(range.start, Bias::Left),
+                            );
+                            let end = snapshot.point_utf16_to_offset(
+                                snapshot.clip_point_utf16(range.end, Bias::Left),
+                            );
+                            editor.change_selections(
+                                SelectionEffects::scroll(autoscroll),
+                                window,
+                                cx,
+                                |selections| selections.select_ranges([start..end]),
+                            );
+                        })
+                        .is_ok()
+                }
                 None => true,
             },
             Err(error) => {
