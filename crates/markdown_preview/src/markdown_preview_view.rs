@@ -2151,10 +2151,13 @@ impl SearchableItem for MarkdownPreviewView {
             query
                 .search_str(rendered_search_text.text())
                 .into_iter()
-                .map(|rendered_range| {
-                    rendered_search_text.source_range_for_rendered_range(rendered_range)
+                .filter_map(|rendered_range| {
+                    let source_range = rendered_search_text
+                        .source_range_for_rendered_range(rendered_range.clone());
+                    // Visible text with no source of its own, such as the spaces a tab expands
+                    // to, can't be highlighted; zero-width matches are kept.
+                    (rendered_range.is_empty() || !source_range.is_empty()).then_some(source_range)
                 })
-                .filter(|range| !range.is_empty())
                 .collect()
         })
     }
@@ -3341,6 +3344,111 @@ mod tests {
                 .await;
             assert!(matches.is_empty(), "{query:?} matched {matches:?}");
         }
+    }
+
+    #[gpui::test]
+    async fn preview_find_matches_maps_to_exact_source_ranges(cx: &mut TestAppContext) {
+        let source = "| h |\n|---|\n| `a\\|éz` |\n\né &lt;tag&gt;\n\nfoo\n\nbar\n\nx <span>inline</span> tail\n\ny <code>end code</code>\n\n  ```\n\tX\n  ```\n\n\"q\"![alt](i.png)\n\n| `Vec<A\\|B>` |\n|---|\n\n[link](u)\\\nbreak\n\nAT&amp;T &#x34;2\n";
+        let (multi_workspace, _editor) = open_markdown_file(cx, "notes.md", source).await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let mut find = async |query: Arc<SearchQuery>| {
+            preview
+                .update_in(cx, |preview, window, cx| {
+                    preview.find_matches(query, window, cx)
+                })
+                .await
+        };
+        let regex = |query: &str| {
+            Arc::new(
+                SearchQuery::regex(
+                    query,
+                    false,
+                    false,
+                    false,
+                    false,
+                    PathMatcher::default(),
+                    PathMatcher::default(),
+                    false,
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+        let range_of = |text: &str, from: usize| {
+            let start = from + source[from..].find(text).unwrap();
+            start..start + text.len()
+        };
+
+        let first_e = range_of("é", 0);
+        let second_e = range_of("é", first_e.end);
+        assert_eq!(
+            find(rendered_search_query("é")).await,
+            vec![first_e, second_e]
+        );
+        assert_eq!(
+            find(rendered_search_query("<tag>")).await,
+            vec![range_of("&lt;tag&gt;", 0)]
+        );
+        let bar = range_of("bar", 0);
+        assert_eq!(find(regex("(?=bar)")).await, vec![bar.start..bar.start]);
+        assert_eq!(
+            find(regex("foo\\nbar")).await,
+            vec![range_of("foo", 0).start..bar.end]
+        );
+        assert_eq!(
+            find(regex("foo\\n")).await,
+            vec![range_of("foo", 0).start..bar.start]
+        );
+        assert_eq!(
+            find(rendered_search_query("inline")).await,
+            vec![range_of("inline", 0)]
+        );
+        assert!(
+            find(rendered_search_query(">"))
+                .await
+                .contains(&range_of("&gt;", 0))
+        );
+        assert_eq!(
+            find(rendered_search_query("end code")).await,
+            vec![range_of("end code", 0)]
+        );
+        assert!(find(rendered_search_query("  ")).await.is_empty());
+        let generic = range_of("<A\\|B>", 0);
+        assert!(
+            find(rendered_search_query("B>"))
+                .await
+                .contains(&(generic.end - "B>".len()..generic.end))
+        );
+        assert_eq!(
+            find(rendered_search_query("link")).await,
+            vec![range_of("link", 0)]
+        );
+        assert_eq!(
+            find(rendered_search_query("AT&T 42")).await,
+            vec![range_of("AT&amp;T &#x34;2", 0)]
+        );
+        assert_eq!(
+            find(rendered_search_query("&")).await,
+            vec![range_of("&amp;", 0)]
+        );
+        assert_eq!(
+            find(rendered_search_query("4")).await,
+            vec![range_of("&#x34;", 0)]
+        );
+        let escaped_pipe = range_of("A\\|B", 0).start + "A\\".len();
+        assert!(
+            find(rendered_search_query("|"))
+                .await
+                .contains(&(escaped_pipe..escaped_pipe + 1))
+        );
+        assert_eq!(
+            find(rendered_search_query("\u{201d}")).await,
+            vec![range_of("\"!", 0).start..range_of("\"!", 0).start + 1]
+        );
     }
 
     #[gpui::test]

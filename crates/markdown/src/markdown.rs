@@ -2718,6 +2718,7 @@ impl Element for MarkdownElement {
             self.style.syntax.clone(),
             highlights,
             parsed_markdown.first_rendered_block_start(),
+            parsed_markdown.source.clone(),
         );
         let markdown_end = if let Some(last) = parsed_markdown.events.last() {
             last.0.end
@@ -2866,21 +2867,31 @@ impl Element for MarkdownElement {
                                     } => *copy_button_visibility,
                                     _ => CopyButtonVisibility::VisibleOnHover,
                                 };
+                                let code = &mermaid_diagram.contents.contents;
+                                let code_start = mermaid_diagram.content_range.start;
+                                let diagram = render_mermaid_diagram(
+                                    mermaid_diagram,
+                                    &mermaid_state,
+                                    &self.style,
+                                    self.markdown.clone(),
+                                    range.start,
+                                    showing_code,
+                                    zoom,
+                                    copy_button_visibility,
+                                    self.on_mermaid_zoom.clone(),
+                                    &mut || {
+                                        builder.render_detached_text(
+                                            code,
+                                            code_start..code_start + code.len(),
+                                            self.style.code_block.text.clone(),
+                                        )
+                                    },
+                                    window,
+                                    cx,
+                                );
                                 builder.push_sourced_element(
                                     mermaid_diagram.content_range.clone(),
-                                    render_mermaid_diagram(
-                                        mermaid_diagram,
-                                        &mermaid_state,
-                                        &self.style,
-                                        self.markdown.clone(),
-                                        range.start,
-                                        showing_code,
-                                        zoom,
-                                        copy_button_visibility,
-                                        self.on_mermaid_zoom.clone(),
-                                        window,
-                                        cx,
-                                    ),
+                                    diagram,
                                 );
                                 rendered_mermaid_block = true;
                                 continue;
@@ -3504,16 +3515,20 @@ impl Element for MarkdownElement {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         rendered_markdown.element.prepaint(window, cx);
         self.autoscroll(&rendered_markdown.text, window, cx);
-        self.markdown.update(cx, |markdown, cx| {
-            if markdown.options.searchable
-                && markdown.rendered_search_text.is_none()
-                && !markdown.is_parsing()
-            {
+        let markdown = self.markdown.read(cx);
+        if markdown.options.searchable
+            && !markdown.is_parsing()
+            && !markdown
+                .rendered_search_text
+                .as_ref()
+                .is_some_and(|search_text| search_text.is_built_from(&rendered_markdown.text))
+        {
+            self.markdown.update(cx, |markdown, cx| {
                 markdown.rendered_search_text =
                     Some(Arc::new(RenderedSearchText::new(&rendered_markdown.text)));
                 cx.emit(RenderedSearchTextChanged);
-            }
-        });
+            });
+        }
         hitbox
     }
 
@@ -3894,6 +3909,7 @@ struct MarkdownElementBuilder {
     table: TableState,
     syntax_theme: Arc<SyntaxTheme>,
     highlights: MarkdownHighlights,
+    source: SharedString,
 }
 
 struct MarkdownHighlights {
@@ -3991,6 +4007,7 @@ impl MarkdownElementBuilder {
         syntax_theme: Arc<SyntaxTheme>,
         highlights: MarkdownHighlights,
         first_block_start: usize,
+        source: SharedString,
     ) -> Self {
         Self {
             div_stack: vec![{
@@ -4015,6 +4032,7 @@ impl MarkdownElementBuilder {
             table: TableState::default(),
             syntax_theme,
             highlights,
+            source,
         }
     }
 
@@ -4197,6 +4215,26 @@ impl MarkdownElementBuilder {
         self.append_child(div);
     }
 
+    // Renders text outside the current div, for elements that place it themselves, while still
+    // recording its rendered lines for selection and search.
+    fn render_detached_text(
+        &mut self,
+        text: &str,
+        source_range: Range<usize>,
+        style: TextStyleRefinement,
+    ) -> AnyElement {
+        self.flush_text();
+        self.div_stack.push(DivStackEntry::new(div().w_full()));
+        self.push_text_style(style);
+        self.push_text(text, source_range);
+        self.pop_text_style();
+        self.flush_text();
+        self.div_stack.pop().map_or_else(
+            || div().into_any_element(),
+            |entry| entry.div.into_any_element(),
+        )
+    }
+
     fn push_sourced_element(&mut self, source_range: Range<usize>, element: impl Into<AnyElement>) {
         self.flush_text();
         let anchor = self.render_source_anchor(source_range);
@@ -4269,10 +4307,30 @@ impl MarkdownElementBuilder {
         highlights: Option<&ResolvedHighlights>,
     ) {
         let rendered_start = self.pending_line.text.len();
-        self.pending_line.source_mappings.push(SourceMapping {
+        let is_shortened = !text.is_empty() && text.len() < source_range.len();
+        let mut aligned_mappings = Vec::new();
+        if is_shortened && let Some(source) = self.source.get(source_range.clone()) {
+            aligned_mappings = align_shortened_text(source, text).unwrap_or_default();
+        }
+        let start_source_offset = match aligned_mappings.first() {
+            Some(&(0, source_offset)) => source_offset,
+            _ => 0,
+        };
+        let start_mapping = SourceMapping {
             rendered_index: rendered_start,
-            source_index: source_range.start,
-        });
+            source_index: source_range.start + start_source_offset,
+        };
+        let follows_end_marker = self
+            .pending_line
+            .source_mappings
+            .last()
+            .is_some_and(|mapping| {
+                mapping.rendered_index == start_mapping.rendered_index
+                    && mapping.source_index == start_mapping.source_index
+            });
+        if !follows_end_marker {
+            self.pending_line.source_mappings.push(start_mapping);
+        }
         // Within a mapping, a rendered index and its source index advance together. Text
         // longer than its source, such as dashes substituted for a run of hyphens, would
         // run out of source that way, so each of its characters gets a mapping of its own.
@@ -4289,6 +4347,22 @@ impl MarkdownElementBuilder {
                     previous_source_index = source_index;
                 }
             }
+            self.pending_line.source_mappings.push(SourceMapping {
+                rendered_index: rendered_start + text.len(),
+                source_index: source_range.end,
+            });
+        } else if is_shortened {
+            let skip_start = usize::from(start_source_offset > 0);
+            for &(text_offset, source_offset) in aligned_mappings.iter().skip(skip_start) {
+                self.pending_line.source_mappings.push(SourceMapping {
+                    rendered_index: rendered_start + text_offset,
+                    source_index: source_range.start + source_offset,
+                });
+            }
+            self.pending_line.source_mappings.push(SourceMapping {
+                rendered_index: rendered_start + text.len(),
+                source_index: source_range.end,
+            });
         }
         self.pending_line.text.push_str(text);
         self.current_source_index = source_range.end;
@@ -4880,6 +4954,15 @@ struct LineMapping<'a> {
 }
 
 impl LineMapping<'_> {
+    fn rendered_range_for_source_range(&self, range: &Range<usize>) -> Range<usize> {
+        let start = match self.source_mappings.first() {
+            Some(first_mapping) if range.start < first_mapping.source_index => 0,
+            _ => self.rendered_index_for_source_index(range.start),
+        };
+        let end = self.rendered_index_for_source_index(range.end.min(self.source_end));
+        start..end
+    }
+
     fn rendered_index_for_source_index(&self, source_index: usize) -> usize {
         if source_index >= self.source_end {
             return self.rendered_len;
@@ -5002,48 +5085,54 @@ impl RenderedSearchText {
         Self { text, lines }
     }
 
+    // Which lines are rendered changes without a reparse, e.g. when a mermaid diagram switches
+    // between its code and its image.
+    fn is_built_from(&self, rendered_text: &RenderedText) -> bool {
+        fn source_span(mappings: &[SourceMapping], source_end: usize) -> (Option<usize>, usize) {
+            (
+                mappings.first().map(|mapping| mapping.source_index),
+                source_end,
+            )
+        }
+        self.lines
+            .iter()
+            .map(|line| source_span(&line.source_mappings, line.source_end))
+            .eq(rendered_text
+                .lines
+                .iter()
+                .filter(|line| !line.is_source_anchor)
+                .map(|line| source_span(&line.source_mappings, line.source_end)))
+    }
+
     /// The rendered text that search queries run against.
     pub fn text(&self) -> &str {
         &self.text
     }
 
     fn text_for_source_range(&self, range: Range<usize>) -> String {
-        let mut pieces = Vec::new();
+        let mut accumulator = String::new();
         for line in &self.lines {
-            let Some(line_source_start) = line
-                .source_mappings
-                .first()
-                .map(|mapping| mapping.source_index)
-            else {
-                continue;
-            };
-            if range.start >= line.source_end || range.end <= line_source_start {
+            if range.start > line.source_end {
                 continue;
             }
-            let start = if range.start <= line_source_start {
-                0
-            } else {
-                line.mapping().rendered_index_for_source_index(range.start)
+            let Some(line_source_start) = line.source_mappings.first() else {
+                continue;
             };
-            let end = if range.end >= line.source_end {
-                line.rendered_len
-            } else {
-                line.mapping().rendered_index_for_source_index(range.end)
-            };
-            let Some(line_text) = self
+            if range.end < line_source_start.source_index {
+                break;
+            }
+            let text = self
                 .text
                 .get(line.rendered_start..line.rendered_start + line.rendered_len)
-            else {
-                continue;
-            };
-            let end = line_text.floor_char_boundary(end.min(line_text.len()));
-            let start = line_text.floor_char_boundary(start).min(end);
-            let Some(piece) = line_text.get(start..end) else {
-                continue;
-            };
-            pieces.push(piece);
+                .unwrap_or_default();
+            let rendered_range = line.mapping().rendered_range_for_source_range(&range);
+            let end = text.floor_char_boundary(rendered_range.end);
+            let start = text.floor_char_boundary(rendered_range.start).min(end);
+            accumulator.push_str(text.get(start..end).unwrap_or_default());
+            accumulator.push('\n');
         }
-        pieces.join("\n")
+        accumulator.pop();
+        accumulator
     }
 
     /// Maps a range of the rendered text back to the source range it was rendered from.
@@ -5054,17 +5143,27 @@ impl RenderedSearchText {
     }
 
     fn source_index_for_rendered_offset(&self, offset: usize, is_exclusive_end: bool) -> usize {
-        let line_count = if is_exclusive_end {
-            self.lines
-                .partition_point(|line| line.rendered_start < offset)
-        } else {
-            self.lines
-                .partition_point(|line| line.rendered_start <= offset)
-        };
+        let line_count = self
+            .lines
+            .partition_point(|line| line.rendered_start <= offset);
         let Some(line) = line_count.checked_sub(1).and_then(|ix| self.lines.get(ix)) else {
             return 0;
         };
         let local_offset = offset - line.rendered_start;
+        // `source_end` would include syntax hidden after the line's last character, such as
+        // `</code>`, which a match ending there does not cover.
+        if is_exclusive_end && local_offset >= line.rendered_len {
+            return line
+                .source_mappings
+                .last()
+                .map_or(line.source_end, |last_mapping| {
+                    (last_mapping.source_index
+                        + line
+                            .rendered_len
+                            .saturating_sub(last_mapping.rendered_index))
+                    .min(line.source_end)
+                });
+        }
         if is_exclusive_end {
             line.mapping()
                 .source_index_for_exclusive_rendered_end(local_offset)
@@ -5072,6 +5171,56 @@ impl RenderedSearchText {
             line.mapping().source_index_for_rendered_index(local_offset)
         }
     }
+}
+
+/// Aligns `text` to the `source` it was rendered from, which is longer because of escapes or
+/// character references, returning `(text offset, source offset)` mappings wherever the source
+/// jumps.
+fn align_shortened_text(source: &str, text: &str) -> Option<Vec<(usize, usize)>> {
+    let mut mappings = Vec::new();
+    let mut source_offset = 0;
+    let mut expected_source_offset = Some(0);
+    for (text_offset, character) in text.char_indices() {
+        let remaining_text = text.get(text_offset..)?;
+        let matched_len = loop {
+            let remaining_source = source.get(source_offset..)?;
+            if let Some(reference_len) = decoded_reference_len(remaining_source, remaining_text) {
+                break reference_len;
+            }
+            let source_character = remaining_source.chars().next()?;
+            if source_character == character
+                || (source_character.is_whitespace() && character.is_whitespace())
+            {
+                break source_character.len_utf8();
+            }
+            source_offset += source_character.len_utf8();
+        };
+        if expected_source_offset != Some(source_offset) {
+            mappings.push((text_offset, source_offset));
+        }
+        source_offset += matched_len;
+        // A source gap after a mapping reads as hidden syntax, so the mapping after a
+        // character reference is repeated to mark where the reference's source ends.
+        let is_reference = matched_len != character.len_utf8();
+        if is_reference {
+            mappings.push((text_offset + character.len_utf8(), source_offset));
+        }
+        expected_source_offset = (!is_reference).then_some(source_offset);
+    }
+    Some(mappings)
+}
+
+/// The length of the character reference, such as `&amp;` or `&#38;`, that `source` starts with,
+/// unless `text` contains it verbatim because it was not decoded.
+fn decoded_reference_len(source: &str, text: &str) -> Option<usize> {
+    let name = source.strip_prefix('&')?;
+    let name_len =
+        name.find(|character: char| !(character.is_ascii_alphanumeric() || character == '#'))?;
+    if name_len == 0 || !name.get(name_len..)?.starts_with(';') {
+        return None;
+    }
+    let reference = source.get(..name_len + 2)?;
+    (!text.starts_with(reference)).then_some(reference.len())
 }
 
 fn source_range_for_rendered(
@@ -5392,20 +5541,11 @@ impl RenderedText {
 
             let text = line.layout.text();
 
-            let start = if range.start < line_source_start {
-                0
-            } else {
-                line.rendered_index_for_source_index(range.start)
-            };
-            let end = if range.end > line.source_end {
-                line.rendered_index_for_source_index(line.source_end)
-            } else {
-                line.rendered_index_for_source_index(range.end)
-            };
+            let rendered_range = line.mapping().rendered_range_for_source_range(&range);
             // A source index can map into the middle of a rendered character: rendered text
             // can differ from its source, and a selection can outlive the source it was made in.
-            let end = text.floor_char_boundary(end);
-            let start = text.floor_char_boundary(start).min(end);
+            let end = text.floor_char_boundary(rendered_range.end);
+            let start = text.floor_char_boundary(rendered_range.start).min(end);
 
             accumulator.push_str(&text[start..end]);
             accumulator.push('\n');
@@ -6505,6 +6645,16 @@ mod tests {
             search_text.text_for_source_range(bold_start..bold_start + bold.len()),
             "bar"
         );
+
+        let source = "  ```\n\tX\n  ```";
+        let rendered = render_markdown(source, cx);
+        let x_start = source.find('X').unwrap();
+        let x_range = x_start..x_start + 1;
+        assert_eq!(rendered.text_for_range(x_range.clone()), "X");
+        assert_eq!(
+            RenderedSearchText::new(&rendered).text_for_source_range(x_range),
+            "X"
+        );
     }
 
     #[gpui::test]
@@ -6555,14 +6705,23 @@ mod tests {
         );
         assert_eq!(search_text(&plain, cx), None);
 
+        let change_count = Rc::new(Cell::new(0));
+        let _subscription = cx.update(|_, cx| {
+            let change_count = change_count.clone();
+            cx.subscribe(&searchable, move |_, _: &RenderedSearchTextChanged, _| {
+                change_count.set(change_count.get() + 1)
+            })
+        });
         searchable.update(cx, |markdown, cx| {
             markdown.reset("next **steps**".into(), cx)
         });
         cx.run_until_parked();
         assert_eq!(search_text(&searchable, cx), None);
+        assert_eq!(change_count.get(), 1);
 
         draw(cx);
         assert_eq!(search_text(&searchable, cx).as_deref(), Some("next steps"));
+        assert_eq!(change_count.get(), 2);
     }
 
     #[gpui::test]

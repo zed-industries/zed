@@ -2,7 +2,7 @@ use collections::HashMap;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, Entity, ImageSource,
     ParsedSvg, RenderImage, SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollEvent, ScrollHandle, Size,
-    Stateful, StyledText, Task, Window, img, pulsating_between, size,
+    Stateful, Task, Window, img, pulsating_between, size,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -569,6 +569,7 @@ pub(crate) fn render_mermaid_diagram(
     zoom: f32,
     copy_button_visibility: CopyButtonVisibility,
     on_zoom: Option<MermaidZoomCallback>,
+    code_view: &mut dyn FnMut() -> AnyElement,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -584,7 +585,7 @@ pub(crate) fn render_mermaid_diagram(
     match render_result {
         Some(Ok(render_image)) => {
             let body = if showing_code {
-                render_mermaid_code_view(&parsed.contents.contents)
+                code_view()
             } else {
                 let rasterized_scale = cached.map_or(1.0, |cached| cached.rasterized_scale);
                 let image_element =
@@ -630,7 +631,7 @@ pub(crate) fn render_mermaid_diagram(
         Some(Err(_)) => {
             // Render failed — show the source code without tabs
             container
-                .child(render_mermaid_code_view(&parsed.contents.contents))
+                .child(code_view())
                 .when(show_interactive, |container| {
                     container.child(render_mermaid_overlay_controls(
                         source_offset,
@@ -702,7 +703,7 @@ pub(crate) fn render_mermaid_diagram(
             } else {
                 // No fallback — show the code so the user has something to look at
                 container
-                    .child(render_mermaid_code_view(&parsed.contents.contents))
+                    .child(code_view())
                     .child(
                         div().absolute().top_1().right_2().child(
                             Label::new("Rendering...")
@@ -940,13 +941,6 @@ fn render_mermaid_copy_button(
         })
 }
 
-fn render_mermaid_code_view(contents: &SharedString) -> AnyElement {
-    div()
-        .w_full()
-        .child(StyledText::new(contents.clone()))
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1038,6 +1032,52 @@ mod tests {
             rendered_text.expect("markdown element should have been laid out"),
             autoscroll,
         )
+    }
+
+    #[gpui::test]
+    fn test_mermaid_code_tab_is_searchable(cx: &mut TestAppContext) {
+        struct TestWindow;
+
+        impl Render for TestWindow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        ensure_theme_initialized(cx);
+        let source = "```mermaid\ngraph TD; A[Needle] --> B[Done];\n```";
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                source.into(),
+                None,
+                None,
+                MarkdownOptions {
+                    searchable: true,
+                    render_mermaid_diagrams: true,
+                    ..MarkdownOptions::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let needle_source = |cx: &mut gpui::VisualTestContext| {
+            draw_markdown_element(markdown.clone(), cx);
+            markdown.read_with(cx, |markdown, _| {
+                let search_text = markdown.rendered_search_text()?;
+                let start = search_text.text().find("Needle")?;
+                let range = search_text.source_range_for_rendered_range(start..start + 6);
+                Some(source[range].to_string())
+            })
+        };
+
+        assert_eq!(needle_source(cx), None);
+
+        markdown.update(cx, |markdown, _| markdown.toggle_mermaid_tab(0));
+        assert_eq!(needle_source(cx).as_deref(), Some("Needle"));
+
+        markdown.update(cx, |markdown, _| markdown.toggle_mermaid_tab(0));
+        assert_eq!(needle_source(cx), None);
     }
 
     fn render_markdown_with_options(
