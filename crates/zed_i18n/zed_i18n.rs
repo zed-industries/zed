@@ -104,7 +104,12 @@ fn normalize(locale: &str) -> String {
     let uppercase = locale.trim().replace('-', "_");
     let mut parts = uppercase.split('_');
     let language = parts.next().unwrap_or_default().to_ascii_lowercase();
-    let region = parts.next().map(str::to_ascii_uppercase);
+    let region = parts.next().map(|part| {
+        part.split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+    });
 
     match (language.as_str(), region.as_deref()) {
         ("zh", Some("CN") | None | Some("HANS")) => "zh-CN".to_string(),
