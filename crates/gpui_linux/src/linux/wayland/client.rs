@@ -18,9 +18,8 @@ use calloop::{
     timer::{TimeoutAction, Timer},
 };
 use calloop_wayland_source::WaylandSource;
-use collections::HashMap;
 use filedescriptor::Pipe;
-use gpui_util::ResultExt as _;
+use gpui_util::{ResultExt as _, collections::FxHashMap};
 use http_client::Url;
 use smallvec::SmallVec;
 use wayland_backend::client::ObjectId;
@@ -376,15 +375,15 @@ pub(crate) struct WaylandClientState {
     composing: bool,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
-    windows: HashMap<ObjectId, WaylandWindowStatePtr>,
+    windows: FxHashMap<ObjectId, WaylandWindowStatePtr>,
     // Output to scale mapping
-    outputs: HashMap<ObjectId, Output>,
+    outputs: FxHashMap<ObjectId, Output>,
     // Kept after each `done`, since outputs only resend the properties that
     // changed before the next one.
-    in_progress_outputs: HashMap<ObjectId, InProgressOutput>,
-    wl_outputs: HashMap<ObjectId, wl_output::WlOutput>,
+    in_progress_outputs: FxHashMap<ObjectId, InProgressOutput>,
+    wl_outputs: FxHashMap<ObjectId, wl_output::WlOutput>,
     // Registry global names of the outputs, for `global_remove`.
-    output_globals: HashMap<u32, ObjectId>,
+    output_globals: FxHashMap<u32, ObjectId>,
     keyboard_layout: LinuxKeyboardLayout,
     keymap_state: Option<xkb::State>,
     compose_state: Option<xkb::compose::State>,
@@ -1001,10 +1000,10 @@ impl WaylandConnection {
 
         let mut seat: Option<wl_seat::WlSeat> = None;
         #[allow(clippy::mutable_key_type)]
-        let mut in_progress_outputs = HashMap::default();
+        let mut in_progress_outputs = FxHashMap::default();
         #[allow(clippy::mutable_key_type)]
-        let mut wl_outputs: HashMap<ObjectId, wl_output::WlOutput> = HashMap::default();
-        let mut output_globals: HashMap<u32, ObjectId> = HashMap::default();
+        let mut wl_outputs: FxHashMap<ObjectId, wl_output::WlOutput> = FxHashMap::default();
+        let mut output_globals: FxHashMap<u32, ObjectId> = FxHashMap::default();
         globals.contents().with_list(|list| -> anyhow::Result<()> {
             for global in list {
                 match &global.interface[..] {
@@ -1080,11 +1079,11 @@ impl WaylandConnection {
             ime_pre_edit: None,
             composing: false,
             last_ime_cursor_rectangle: None,
-            outputs: HashMap::default(),
+            outputs: FxHashMap::default(),
             in_progress_outputs,
             output_globals,
             wl_outputs,
-            windows: HashMap::default(),
+            windows: FxHashMap::default(),
             common,
             keyboard_layout: LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
             keymap_state: None,
@@ -1193,6 +1192,27 @@ impl WaylandConnection {
                         if let Some(client) = client.0.upgrade() {
                             let mut client = client.borrow_mut();
                             client.cursor.set_size(size);
+                        }
+                    }
+                    XDPEvent::TextScaleFactor(scale) => {
+                        if let Some(client) = client.0.upgrade() {
+                            let common = client.borrow().common.clone();
+                            let callback = {
+                                let mut common = common.borrow_mut();
+                                if common.text_scale_factor == scale {
+                                    None
+                                } else {
+                                    common.text_scale_factor = scale;
+                                    common.callbacks.text_scale_factor_change.take()
+                                }
+                            };
+                            if let Some(mut callback) = callback {
+                                callback();
+                                let mut common = common.borrow_mut();
+                                if common.callbacks.text_scale_factor_change.is_none() {
+                                    common.callbacks.text_scale_factor_change = Some(callback);
+                                }
+                            }
                         }
                     }
                 }

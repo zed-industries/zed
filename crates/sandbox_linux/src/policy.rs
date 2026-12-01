@@ -115,6 +115,11 @@ pub struct NetRule {
     pub tcp: bool,
     pub udp: bool,
     pub connect: Access,
+    /// Whether a name this rule allows may resolve to a local-network
+    /// address. Without it, such an address needs a rule of its own, so a
+    /// granted name can't be pointed at the local network (DNS rebinding).
+    /// Loopback addresses need a rule of their own either way.
+    pub local_network: bool,
 }
 
 impl NetRule {
@@ -126,7 +131,15 @@ impl NetRule {
             tcp: true,
             udp: true,
             connect,
+            local_network: false,
         }
+    }
+
+    /// Lets names this rule allows resolve to local-network addresses, for a
+    /// host the user knows is on their network.
+    pub fn reaching_local_network(mut self) -> Self {
+        self.local_network = true;
+        self
     }
 
     pub fn ports(mut self, ports: PortSet) -> Self {
@@ -607,6 +620,7 @@ pub(crate) struct WireNetRule {
     pub tcp: bool,
     pub udp: bool,
     pub connect: WireAccess,
+    pub local_network: bool,
 }
 
 impl WireNetRule {
@@ -659,6 +673,17 @@ impl WirePolicy {
                 .find(|rule| rule.covers(*port, *protocol) && rule.target.matches(host))
                 .map_or(WireAccess::Deny, |rule| rule.connect),
         }
+    }
+
+    /// Whether `name` may reach a local-network address it resolves to on
+    /// `port`: the rule that decides the name allows it, and says so.
+    pub fn name_reaches_local_network(&self, name: &str, port: u16, protocol: Protocol) -> bool {
+        let host = NetHost::Domain(name.to_owned());
+        self.net
+            .iter()
+            .rev()
+            .find(|rule| rule.covers(port, protocol) && rule.target.matches(&host))
+            .is_some_and(|rule| matches!(rule.connect, WireAccess::Allow) && rule.local_network)
     }
 
     /// Approximate: an `Allow` for some ports that a later `Deny` shadows
@@ -773,6 +798,7 @@ impl NetRule {
             tcp: self.tcp,
             udp: self.udp,
             connect: self.connect.to_wire(register),
+            local_network: self.local_network,
         }
     }
 }
@@ -793,7 +819,8 @@ impl FsRule {
 /// An absolute host path pattern. A pattern matches a path and everything
 /// beneath it. Components may contain `*` (any run of characters other than
 /// `/`) and `?` (one character), and a whole component of `**` matches any
-/// number of components.
+/// number of components. A component ending in `!(literal)` matches its
+/// literal prefix followed by any suffix except `literal`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct PathPattern {
@@ -805,6 +832,7 @@ pub struct PathPattern {
 enum Segment {
     Literal(Vec<u8>),
     Wildcard(Vec<u8>),
+    ExceptSuffix { prefix: Vec<u8>, excluded: Vec<u8> },
     AnyDepth,
 }
 
@@ -813,6 +841,9 @@ impl Segment {
         match self {
             Segment::Literal(name) => name == component,
             Segment::Wildcard(pattern) => wildcard_matches(pattern, component),
+            Segment::ExceptSuffix { prefix, excluded } => component
+                .strip_prefix(prefix.as_slice())
+                .is_some_and(|suffix| suffix != excluded),
             Segment::AnyDepth => true,
         }
     }
@@ -886,6 +917,21 @@ impl PathPattern {
             segments.push(match component {
                 "." | ".." => bail!("path pattern `{source}` must not contain `.` or `..`"),
                 "**" => Segment::AnyDepth,
+                _ if let Some((prefix, rest)) = component.split_once("!(") => {
+                    let Some(excluded) = rest.strip_suffix(')') else {
+                        bail!("negation must end its component in path pattern `{source}`");
+                    };
+                    if prefix.contains(['*', '?'])
+                        || excluded.is_empty()
+                        || excluded.contains(['*', '?', '(', ')'])
+                    {
+                        bail!("negation needs a literal prefix and a nonempty literal exclusion in path pattern `{source}`");
+                    }
+                    Segment::ExceptSuffix {
+                        prefix: prefix.as_bytes().to_vec(),
+                        excluded: excluded.as_bytes().to_vec(),
+                    }
+                }
                 _ if component.contains("**") => {
                     bail!("`**` must be a whole component in path pattern `{source}`")
                 }
@@ -903,10 +949,15 @@ impl PathPattern {
         let Some(source) = path.to_str() else {
             bail!("path {} is not valid UTF-8", path.display());
         };
-        if source.contains(['*', '?']) {
-            bail!("path {source} contains wildcard characters");
+        if Self::contains_pattern_syntax(source) {
+            bail!("path {source} contains pattern characters");
         }
         Self::new(source)
+    }
+
+    /// Whether the string contains syntax reserved for path patterns.
+    pub fn contains_pattern_syntax(source: &str) -> bool {
+        source.contains(['*', '?']) || source.contains("!(")
     }
 
     fn root() -> Self {
@@ -986,16 +1037,10 @@ impl PathPattern {
                     Segment::AnyDepth => {
                         next.insert(position);
                     }
-                    Segment::Literal(name) => {
-                        if component == name.as_slice() {
-                            next.insert(position + 1);
-                        }
+                    segment if segment.matches(component) => {
+                        next.insert(position + 1);
                     }
-                    Segment::Wildcard(pattern) => {
-                        if wildcard_matches(pattern, component) {
-                            next.insert(position + 1);
-                        }
-                    }
+                    _ => {}
                 }
             }
             positions = self.closure(next);
@@ -1061,6 +1106,9 @@ fn wildcard_matches(pattern: &[u8], text: &[u8]) -> bool {
     }
     pattern[position..].iter().all(|byte| *byte == b'*')
 }
+
+#[cfg(test)]
+mod negated_suffix_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1375,6 +1423,33 @@ mod tests {
     }
 
     #[test]
+    fn test_names_reaching_local_network() {
+        let domain = |source: &str| NetTarget::Domain(DomainPattern::new(source).unwrap());
+        let policy = wire_net(vec![
+            NetRule::new(domain("*.lan"), Access::Ask(Handler::new(|_, _| {}))),
+            NetRule::new(domain("home.lan"), Allow)
+                .ports(PortSet::single(80))
+                .tcp_only()
+                .reaching_local_network(),
+            NetRule::new(domain("example.com"), Allow),
+            NetRule::new(domain("printer.lan"), Allow)
+                .reaching_local_network()
+                .ports(PortSet::single(631)),
+            NetRule::new(domain("printer.lan"), Deny).ports(PortSet::single(631)),
+        ]);
+        use Protocol::*;
+        assert!(policy.name_reaches_local_network("home.lan", 80, Tcp));
+        assert!(!policy.name_reaches_local_network("home.lan", 443, Tcp));
+        assert!(!policy.name_reaches_local_network("home.lan", 80, Udp));
+        // Allowed, but not for the local network.
+        assert!(!policy.name_reaches_local_network("example.com", 80, Tcp));
+        // Only asked about, so the address is asked about too.
+        assert!(!policy.name_reaches_local_network("other.lan", 80, Tcp));
+        // A later rule decides the name.
+        assert!(!policy.name_reaches_local_network("printer.lan", 631, Tcp));
+    }
+
+    #[test]
     fn test_address_classes() {
         let class = |address: &str| AddressClass::of(address.parse().unwrap());
         assert_eq!(class("127.0.0.53"), AddressClass::Loopback);
@@ -1435,11 +1510,28 @@ mod tests {
     }
 
     #[test]
+    fn negated_suffix_matches_consistently_for_access_and_directory_moves() {
+        let pattern = pattern("/**/.env.!(example)");
+        for (path, expected) in [
+            ("/project/.env.example/child", false),
+            ("/project/.env.local/child", true),
+            ("/project/.env.example.local", true),
+            ("/project/.env.", true),
+            ("/project/env.local", false),
+        ] {
+            let path = Path::new(path);
+            assert_eq!(pattern.matches(path), expected, "{path:?}");
+            assert_eq!(pattern.state_after(path) == MatchState::Matched, expected);
+        }
+    }
+
+    #[test]
     fn test_pattern_validation() {
         assert!(PathPattern::new("relative").is_err());
         assert!(PathPattern::new("/a/../b").is_err());
         assert!(PathPattern::new("/a/b**").is_err());
         assert!(PathPattern::literal(Path::new("/a/b*")).is_err());
+        assert!(PathPattern::literal(Path::new("/a/!(b)")).is_err());
     }
 
     #[test]

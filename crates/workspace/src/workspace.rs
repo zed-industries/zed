@@ -162,7 +162,7 @@ pub use workspace_settings::{
     RestoreOnStartupBehavior, StatusBarSettings, TabBarSettings, WorkspaceSettings,
     closing_last_window_quits_app, observe_accessible_mode,
 };
-use zed_actions::{Spawn, feedback::FileBugReport, theme::ToggleMode};
+use zed_actions::{Spawn, auto_update::Check, feedback::FileBugReport, theme::ToggleMode};
 
 use crate::{dock::PanelSizeState, item::ItemBufferKind, notifications::NotificationId};
 use crate::{
@@ -171,6 +171,7 @@ use crate::{
         model::{SerializedItem, SerializedPane, SerializedPaneGroup, add_saved_rows},
     },
     security_modal::SecurityModal,
+    workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError},
 };
 
 pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
@@ -1569,7 +1570,6 @@ pub enum Event {
         item: Box<dyn WeakItemHandle>,
         save_intent: SaveIntent,
     },
-    ContactRequestedJoin(u64),
     WorkspaceCreated(WeakEntity<Workspace>),
     OpenBundledFile {
         text: Cow<'static, str>,
@@ -4603,7 +4603,13 @@ impl Workspace {
         }
     }
 
-    /// Closes the active item across all panes.
+    /// Closes the active item, along with every other item for the same file,
+    /// across all panes.
+    ///
+    /// Items are matched across panes by `single_file_project_path`, so only
+    /// items that stand for a single file are closed together.
+    /// Any other item, such as a multibuffer, whose project path is just the
+    /// file under its cursor, is closed on its own in the active pane.
     pub fn close_item_in_all_panes(
         &mut self,
         action: &CloseItemInAllPanes,
@@ -4617,7 +4623,7 @@ impl Workspace {
         let save_intent = action.save_intent.unwrap_or(SaveIntent::Close);
         let close_pinned = action.close_pinned;
 
-        if let Some(project_path) = active_item.project_path(cx) {
+        if let Some(project_path) = active_item.single_file_project_path(cx) {
             self.close_items_with_project_path(
                 &project_path,
                 save_intent,
@@ -6631,11 +6637,10 @@ impl Workspace {
 
     pub fn focused_pane(&self, window: &Window, cx: &App) -> Entity<Pane> {
         for dock in self.all_docks() {
-            if dock.focus_handle(cx).contains_focused(window, cx)
-                && let Some(pane) = dock
-                    .read(cx)
-                    .active_panel()
-                    .and_then(|panel| panel.pane(cx))
+            // A zoomed panel renders outside its dock.
+            if let Some(panel) = dock.read(cx).active_panel()
+                && panel.panel_focus_handle(cx).contains_focused(window, cx)
+                && let Some(pane) = panel.pane(cx)
             {
                 return pane;
             }
@@ -9996,27 +10001,44 @@ fn notify_if_database_failed(window: WindowHandle<MultiWorkspace>, cx: &mut Asyn
         .update(cx, |multi_workspace, _, cx| {
             let workspace = multi_workspace.workspace().clone();
             workspace.update(cx, |workspace, cx| {
-                if (*db::ALL_FILE_DB_FAILED).load(std::sync::atomic::Ordering::Acquire) {
-                    struct DatabaseFailedNotification;
-
-                    workspace.show_notification(
-                        NotificationId::unique::<DatabaseFailedNotification>(),
-                        cx,
-                        |cx| {
-                            cx.new(|cx| {
-                                MessageNotification::new("Failed to load the database file.", cx)
-                                    .primary_message("File an Issue")
-                                    .primary_icon(IconName::Plus)
-                                    .primary_on_click(|window, cx| {
-                                        window.dispatch_action(Box::new(FileBugReport), cx)
-                                    })
-                            })
-                        },
-                    );
+                if let Some(failure) = db::file_db_failure() {
+                    workspace.show_error(failure, cx);
                 }
             });
         })
         .log_err();
+}
+
+impl WorkspaceError for db::FileDbFailure {
+    fn primary_message(&self) -> SharedString {
+        match self {
+            Self::NewerVersion => "A newer version of Zed changed the database.",
+            Self::Other => "Failed to load the database file.",
+        }
+        .into()
+    }
+
+    fn secondary_message(&self) -> Option<SharedString> {
+        match self {
+            Self::NewerVersion => {
+                Some("Update Zed to restore your workspace; until then, nothing is saved.".into())
+            }
+            Self::Other => None,
+        }
+    }
+
+    fn primary_action(&self) -> ErrorAction {
+        match self {
+            Self::NewerVersion => ErrorAction::new("Check for Updates", Check),
+            Self::Other => {
+                ErrorAction::new("File an Issue", FileBugReport).with_icon(IconName::Plus)
+            }
+        }
+    }
+
+    fn severity(&self) -> ErrorSeverity {
+        ErrorSeverity::Critical
+    }
 }
 
 fn px_with_ui_font_fallback(val: u32, cx: &Context<Workspace>) -> Pixels {
@@ -12642,9 +12664,6 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
         }
     }
 
-    struct GlobalResizeEdge(ResizeEdge);
-    impl Global for GlobalResizeEdge {}
-
     div()
         .id("window-backdrop")
         .bg(transparent_black())
@@ -12664,24 +12683,7 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
                     div.pr(theme::CLIENT_SIDE_DECORATION_SHADOW)
                 })
                 .when(is_resizable, |div| {
-                    div.on_mouse_move(move |e, window, cx| {
-                        let size = window.window_bounds().get_bounds().size;
-                        let pos = e.position;
-
-                        let new_edge =
-                            resize_edge(pos, theme::CLIENT_SIDE_DECORATION_SHADOW, size, tiling);
-
-                        let edge = cx.try_global::<GlobalResizeEdge>();
-                        if new_edge != edge.map(|edge| edge.0) {
-                            window
-                                .window_handle()
-                                .update(cx, |workspace, _, cx| {
-                                    cx.notify(workspace.entity_id());
-                                })
-                                .ok();
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Left, move |e, window, _| {
+                    div.on_mouse_down(MouseButton::Left, move |e, window, _| {
                         let size = window.window_bounds().get_bounds().size;
                         let pos = e.position;
 
@@ -12744,40 +12746,24 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
         .map(|div| match decorations {
             Decorations::Server => div,
             Decorations::Client { tiling, .. } if is_resizable => div.child(
+                // Cursor requests are resolved against hitboxes on every mouse move, so each
+                // resize region needs its own hitbox. Choosing one from the pointer position at
+                // paint time leaves the cursor stale until the next frame, because moving the
+                // pointer within the window does not necessarily invalidate it.
                 canvas(
-                    |_bounds, window, _| {
-                        window.insert_hitbox(
-                            Bounds::new(
-                                point(px(0.0), px(0.0)),
-                                window.window_bounds().get_bounds().size,
-                            ),
-                            HitboxBehavior::Normal,
-                        )
-                    },
-                    move |_bounds, hitbox, window, cx| {
-                        let mouse = window.mouse_position();
+                    move |_bounds, window, _| {
                         let size = window.window_bounds().get_bounds().size;
-                        let Some(edge) =
-                            resize_edge(mouse, theme::CLIENT_SIDE_DECORATION_SHADOW, size, tiling)
-                        else {
-                            return;
-                        };
-                        cx.set_global(GlobalResizeEdge(edge));
-                        window.set_cursor_style(
-                            match edge {
-                                ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
-                                ResizeEdge::Left | ResizeEdge::Right => {
-                                    CursorStyle::ResizeLeftRight
-                                }
-                                ResizeEdge::TopLeft | ResizeEdge::BottomRight => {
-                                    CursorStyle::ResizeUpLeftDownRight
-                                }
-                                ResizeEdge::TopRight | ResizeEdge::BottomLeft => {
-                                    CursorStyle::ResizeUpRightDownLeft
-                                }
-                            },
-                            &hitbox,
-                        );
+                        resize_edge_regions(size, theme::CLIENT_SIDE_DECORATION_SHADOW, tiling)
+                            .map(|(bounds, edge)| {
+                                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                                (hitbox, resize_edge_cursor(edge))
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    |_bounds, resize_hitboxes, window, _| {
+                        for (hitbox, cursor) in resize_hitboxes {
+                            window.set_cursor_style(cursor, &hitbox);
+                        }
                     },
                 )
                 .size_full()
@@ -12801,54 +12787,74 @@ fn resize_edge(
     window_size: Size<Pixels>,
     tiling: Tiling,
 ) -> Option<ResizeEdge> {
-    let bounds = Bounds::new(Point::default(), window_size).inset(shadow_size * 1.5);
-    if bounds.contains(&pos) {
-        return None;
-    }
+    resize_edge_regions(window_size, shadow_size, tiling)
+        .rfind(|(bounds, _)| bounds.contains(&pos))
+        .map(|(_, edge)| edge)
+}
 
+fn resize_edge_cursor(edge: ResizeEdge) -> CursorStyle {
+    match edge {
+        ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+        ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+    }
+}
+
+/// Regions are in hitbox registration order: the last match wins for both hover and drag.
+fn resize_edge_regions(
+    window_size: Size<Pixels>,
+    shadow_size: Pixels,
+    tiling: Tiling,
+) -> impl DoubleEndedIterator<Item = (Bounds<Pixels>, ResizeEdge)> {
+    [
+        (ResizeEdge::Top, !tiling.top),
+        (ResizeEdge::Bottom, !tiling.bottom),
+        (ResizeEdge::Left, !tiling.left),
+        (ResizeEdge::Right, !tiling.right),
+        (ResizeEdge::TopLeft, !tiling.top),
+        (ResizeEdge::TopRight, !tiling.top),
+        (ResizeEdge::BottomLeft, !tiling.bottom),
+        (ResizeEdge::BottomRight, !tiling.bottom),
+    ]
+    .into_iter()
+    .filter(|(_, enabled)| *enabled)
+    .map(move |(edge, _)| (resize_edge_bounds(edge, window_size, shadow_size), edge))
+}
+
+fn resize_edge_bounds(
+    edge: ResizeEdge,
+    window_size: Size<Pixels>,
+    shadow_size: Pixels,
+) -> Bounds<Pixels> {
     let corner_size = size(shadow_size * 1.5, shadow_size * 1.5);
-    let top_left_bounds = Bounds::new(Point::new(px(0.), px(0.)), corner_size);
-    if !tiling.top && top_left_bounds.contains(&pos) {
-        return Some(ResizeEdge::TopLeft);
-    }
-
-    let top_right_bounds = Bounds::new(
-        Point::new(window_size.width - corner_size.width, px(0.)),
-        corner_size,
-    );
-    if !tiling.top && top_right_bounds.contains(&pos) {
-        return Some(ResizeEdge::TopRight);
-    }
-
-    let bottom_left_bounds = Bounds::new(
-        Point::new(px(0.), window_size.height - corner_size.height),
-        corner_size,
-    );
-    if !tiling.bottom && bottom_left_bounds.contains(&pos) {
-        return Some(ResizeEdge::BottomLeft);
-    }
-
-    let bottom_right_bounds = Bounds::new(
-        Point::new(
-            window_size.width - corner_size.width,
-            window_size.height - corner_size.height,
+    match edge {
+        ResizeEdge::Top => Bounds::new(Point::default(), size(window_size.width, shadow_size)),
+        ResizeEdge::Bottom => Bounds::new(
+            point(px(0.), window_size.height - shadow_size),
+            size(window_size.width, shadow_size),
         ),
-        corner_size,
-    );
-    if !tiling.bottom && bottom_right_bounds.contains(&pos) {
-        return Some(ResizeEdge::BottomRight);
-    }
-
-    if !tiling.top && pos.y < shadow_size {
-        Some(ResizeEdge::Top)
-    } else if !tiling.bottom && pos.y > window_size.height - shadow_size {
-        Some(ResizeEdge::Bottom)
-    } else if !tiling.left && pos.x < shadow_size {
-        Some(ResizeEdge::Left)
-    } else if !tiling.right && pos.x > window_size.width - shadow_size {
-        Some(ResizeEdge::Right)
-    } else {
-        None
+        ResizeEdge::Left => Bounds::new(Point::default(), size(shadow_size, window_size.height)),
+        ResizeEdge::Right => Bounds::new(
+            point(window_size.width - shadow_size, px(0.)),
+            size(shadow_size, window_size.height),
+        ),
+        ResizeEdge::TopLeft => Bounds::new(Point::default(), corner_size),
+        ResizeEdge::TopRight => Bounds::new(
+            point(window_size.width - corner_size.width, px(0.)),
+            corner_size,
+        ),
+        ResizeEdge::BottomLeft => Bounds::new(
+            point(px(0.), window_size.height - corner_size.height),
+            corner_size,
+        ),
+        ResizeEdge::BottomRight => Bounds::new(
+            point(
+                window_size.width - corner_size.width,
+                window_size.height - corner_size.height,
+            ),
+            corner_size,
+        ),
     }
 }
 
@@ -13175,6 +13181,65 @@ mod tests {
     use settings::{SettingsStore, SplicingVec};
     use util::path;
     use util::rel_path::rel_path;
+
+    #[test]
+    fn test_resize_edge_corners_and_tiling() {
+        let shadow_size = theme::CLIENT_SIDE_DECORATION_SHADOW;
+        let window_size = size(px(60.), px(60.));
+        let untiled = Tiling::default();
+        let tiled_top = Tiling {
+            top: true,
+            ..untiled
+        };
+        for (x, y, tiling, expected) in [
+            (5., 5., untiled, Some(ResizeEdge::TopLeft)),
+            (14.5, 14.5, untiled, Some(ResizeEdge::TopLeft)),
+            (15., 5., untiled, Some(ResizeEdge::Top)),
+            (15., 15., untiled, None),
+            (55., 5., untiled, Some(ResizeEdge::TopRight)),
+            (5., 55., untiled, Some(ResizeEdge::BottomLeft)),
+            (55., 55., untiled, Some(ResizeEdge::BottomRight)),
+            (5., 5., tiled_top, Some(ResizeEdge::Left)),
+            (30., 5., tiled_top, None),
+            (55., 55., Tiling::tiled(), None),
+        ] {
+            assert_eq!(
+                resize_edge(point(px(x), px(y)), shadow_size, window_size, tiling),
+                expected,
+                "resize edge at ({x}, {y}) with {tiling:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resize_edge_includes_bottom_and_right_boundaries() {
+        let window_size = size(px(800.), px(600.));
+        let shadow_size = theme::CLIENT_SIDE_DECORATION_SHADOW;
+        let tiling = Tiling::default();
+
+        assert_eq!(
+            resize_edge(point(px(400.), px(0.)), shadow_size, window_size, tiling),
+            Some(ResizeEdge::Top)
+        );
+        assert_eq!(
+            resize_edge(
+                point(px(400.), window_size.height - shadow_size),
+                shadow_size,
+                window_size,
+                tiling
+            ),
+            Some(ResizeEdge::Bottom)
+        );
+        assert_eq!(
+            resize_edge(
+                point(window_size.width - shadow_size, px(300.)),
+                shadow_size,
+                window_size,
+                tiling
+            ),
+            Some(ResizeEdge::Right)
+        );
+    }
 
     #[test]
     fn test_render_window_title_format_omits_empty_segments() {
@@ -19016,6 +19081,67 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_close_item_in_all_panes_closes_invalid_items(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "file.bin": "" }))
+            .await;
+
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+
+        let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let pane_b =
+            workspace.update_in(cx, |workspace, window, cx| workspace.add_pane(window, cx));
+
+        assert_eq!(pane_a.read_with(cx, |pane, _| pane.items_len()), 0);
+        assert_eq!(pane_b.read_with(cx, |pane, _| pane.items_len()), 0);
+
+        let invalid_item_view = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let absolute_path = path!("/root/file.bin").as_ref();
+                let (worktree, path) = project.read(cx).find_worktree(absolute_path, cx).unwrap();
+                let worktree_id = worktree.read(cx).id();
+                let project_path = ProjectPath { worktree_id, path };
+
+                cx.new(|cx| {
+                    InvalidItemView::new(
+                        absolute_path,
+                        true,
+                        &anyhow::anyhow!("binary file"),
+                        window,
+                        cx,
+                    )
+                    .with_project_path(worktree, project_path)
+                })
+            })
+        };
+
+        let item = invalid_item_view(cx);
+        pane_a.update_in(cx, |pane, window, cx| {
+            pane.add_item(Box::new(item), true, true, None, window, cx)
+        });
+
+        let item = invalid_item_view(cx);
+        pane_b.update_in(cx, |pane, window, cx| {
+            pane.add_item(Box::new(item), true, true, None, window, cx)
+        });
+
+        assert_eq!(pane_a.read_with(cx, |pane, _| pane.items_len()), 1);
+        assert_eq!(pane_b.read_with(cx, |pane, _| pane.items_len()), 1);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_item_in_all_panes(&CloseItemInAllPanes::default(), window, cx)
+        });
+        cx.executor().run_until_parked();
+
+        assert_eq!(pane_a.read_with(cx, |pane, _| pane.items_len()), 0);
+        assert_eq!(pane_b.read_with(cx, |pane, _| pane.items_len()), 0);
+    }
+
+    #[gpui::test]
     async fn test_restoring_pinned_tabs_when_items_fail_to_deserialize(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
@@ -19075,6 +19201,42 @@ mod tests {
             pinned_count, 2,
             "an unpinned item failing to restore should not unpin anything"
         );
+    }
+
+    #[gpui::test]
+    async fn test_restoring_pinned_tabs_past_max_tabs(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            register_serializable_item::<TestItem>(cx);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.max_tabs = std::num::NonZero::new(1);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "test.txt": "" })).await;
+        let project = Project::test(fs, ["root".as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let (item, missing) = ("TestItem", "Unrestorable");
+        for (kinds, pinned_count, expected) in [
+            (vec![item; 3], 3, (3, 3)),
+            // A pinned item that fails to restore must not shield the tab that shifts into its place.
+            (vec![missing, item, item, item], 1, (1, 0)),
+        ] {
+            let children = kinds
+                .iter()
+                .enumerate()
+                .map(|(id, kind)| SerializedItem::new(kind, id as u64, false, false))
+                .collect();
+            let serialized_pane = SerializedPane::new(children, true, pinned_count);
+            let pane = restore_pane(&workspace, serialized_pane, cx).await;
+            let restored = pane.read_with(cx, |pane, _| (pane.items_len(), pane.pinned_count()));
+            assert_eq!(restored, expected);
+        }
     }
 
     #[gpui::test]

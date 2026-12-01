@@ -344,6 +344,59 @@ fn test_syntax_map_languages_match_layers_for_range(cx: &mut App) {
 }
 
 #[gpui::test]
+fn test_contains_wrap_characters(cx: &mut App) {
+    let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+    let markdown = markdown_lang();
+    registry.add(markdown.clone());
+    registry.add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "Ruby".into(),
+            matcher: (LanguageMatcher {
+                path_suffixes: vec!["rb".into()],
+                ..Default::default()
+            })
+            .into(),
+            wrap_characters: Some(crate::WrapCharactersConfig {
+                start_prefix: "<".into(),
+                start_suffix: ">".into(),
+                end_prefix: "</".into(),
+                end_suffix: ">".into(),
+            }),
+            ..Default::default()
+        },
+        Some(tree_sitter_ruby::LANGUAGE.into()),
+    )));
+
+    let mut buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        r#"
+            This is a code block:
+
+            ```txt
+            a = 1
+            ```
+        "#
+        .unindent(),
+    );
+
+    let mut syntax_map = SyntaxMap::new(&buffer);
+    syntax_map.set_language_registry(registry);
+    syntax_map.reparse(markdown.clone(), &buffer);
+    assert!(!syntax_map.contains_wrap_characters());
+
+    buffer.edit([(range_for_text(&buffer, "txt"), "rb")]);
+    syntax_map.interpolate(&buffer);
+    syntax_map.reparse(markdown.clone(), &buffer);
+    assert!(syntax_map.contains_wrap_characters());
+
+    buffer.edit([(range_for_text(&buffer, "rb"), "txt")]);
+    syntax_map.interpolate(&buffer);
+    syntax_map.reparse(markdown, &buffer);
+    assert!(!syntax_map.contains_wrap_characters());
+}
+
+#[gpui::test]
 fn test_dynamic_language_injection(cx: &mut App) {
     let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
     let markdown = markdown_lang();
@@ -1344,6 +1397,40 @@ fn test_injection_grouped_by_host(cx: &mut App) {
                 &["SELECT col1 FROM tbl WHERE col2 = '", "'"],
                 &["INSERT INTO tbl VALUES ('", "')"],
             ],
+        ),
+        (
+            indoc! {r#"
+                class Queries:
+                    # sql
+                    FIRST = "SELECT first FROM tbl"
+                    # sql
+                    SECOND = "SELECT second FROM tbl"
+            "#},
+            &[&["SELECT first FROM tbl"], &["SELECT second FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                def query():
+                    # sql
+                    cmd = "SELECT col1 FROM tbl"
+            "#},
+            &[&["SELECT col1 FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                if condition:
+                    # sql
+                    cmd = "SELECT col1 FROM tbl"
+            "#},
+            &[&["SELECT col1 FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                class Queries:
+                    # not sql
+                    FIRST = "SELECT first FROM tbl"
+            "#},
+            &[],
         ),
     ];
 
