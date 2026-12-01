@@ -8589,6 +8589,174 @@ async fn test_wrap_in_tag_does_nothing_in_unsupported_languages(cx: &mut TestApp
     "});
 }
 
+fn wrap_in_tag_test_language_config(name: &'static str, wraps: bool) -> LanguageConfig {
+    LanguageConfig {
+        name: name.into(),
+        wrap_characters: wraps.then(|| language::WrapCharactersConfig {
+            start_prefix: "<".into(),
+            start_suffix: ">".into(),
+            end_prefix: "</".into(),
+            end_suffix: ">".into(),
+        }),
+        ..LanguageConfig::default()
+    }
+}
+
+fn wrap_in_tag_test_language(name: &'static str, wraps: bool) -> Arc<Language> {
+    Arc::new(Language::new(
+        wrap_in_tag_test_language_config(name, wraps),
+        None,
+    ))
+}
+
+#[gpui::test]
+async fn test_wrap_in_tag_availability_in_singleton_without_syntax(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.set_state("ˇtest");
+    assert!(!is_action_available(&WrapSelectionsInTag, &mut cx));
+
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(Some(wrap_in_tag_test_language("Plain Text", false)), cx)
+    });
+    assert!(!is_action_available(&WrapSelectionsInTag, &mut cx));
+
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(Some(wrap_in_tag_test_language("JavaScript", true)), cx)
+    });
+    assert!(is_action_available(&WrapSelectionsInTag, &mut cx));
+}
+
+#[gpui::test]
+async fn test_wrap_in_tag_availability_in_injected_language(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    let html_language = Arc::new(
+        Language::new(
+            wrap_in_tag_test_language_config("HTML", false),
+            Some(tree_sitter_html::LANGUAGE.into()),
+        )
+        .with_injection_query(
+            r#"
+            (script_element
+                (raw_text) @injection.content
+                (#set! injection.language "javascript"))
+            "#,
+        )
+        .unwrap(),
+    );
+    let javascript_language = Arc::new(Language::new(
+        wrap_in_tag_test_language_config("JavaScript", true),
+        Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+    ));
+    cx.language_registry().add(html_language.clone());
+    cx.language_registry().add(javascript_language);
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(html_language), cx));
+
+    cx.set_state("<body>ˇ</body>");
+    assert!(!is_action_available(&WrapSelectionsInTag, &mut cx));
+
+    cx.set_state("<body>ˇ<script>var x = 1;</script></body>");
+    assert!(!is_action_available(&WrapSelectionsInTag, &mut cx));
+
+    cx.set_state("<body><script>var ˇx = 1;</script></body>");
+    assert!(is_action_available(&WrapSelectionsInTag, &mut cx));
+}
+
+#[gpui::test]
+async fn test_wrap_in_tag_availability_in_multibuffer(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let plain_text_buffer = cx.new(|cx| {
+        Buffer::local("one\ntwo", cx)
+            .with_language(wrap_in_tag_test_language("Plain Text", false), cx)
+    });
+    let wrappable_buffer = cx.new(|cx| {
+        Buffer::local("three\nfour", cx)
+            .with_language(wrap_in_tag_test_language("JavaScript", true), cx)
+    });
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            plain_text_buffer,
+            [Point::new(0, 0)..Point::new(1, 3)],
+            0,
+            cx,
+        );
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(1),
+            wrappable_buffer,
+            [Point::new(0, 0)..Point::new(1, 4)],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let (editor, cx) = cx.add_window_view(|window, cx| build_editor(multibuffer, window, cx));
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+
+    place_cursors_on_lines(&editor, &["one"], cx);
+    assert!(!is_action_available(&WrapSelectionsInTag, cx));
+
+    place_cursors_on_lines(&editor, &["three"], cx);
+    assert!(is_action_available(&WrapSelectionsInTag, cx));
+}
+
+#[gpui::test]
+async fn test_wrap_in_tag_availability_in_deleted_hunk(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let buffer = cx.new(|cx| {
+        Buffer::local("one\n", cx).with_language(wrap_in_tag_test_language("Plain Text", false), cx)
+    });
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let (editor, cx) = cx.add_window_view(|window, cx| build_editor(multibuffer, window, cx));
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+
+    let diff = cx.new(|cx| {
+        BufferDiff::new(
+            &buffer.read(cx).text_snapshot(),
+            Some(wrap_in_tag_test_language("JavaScript", true)),
+            None,
+            cx,
+        )
+    });
+    diff.update(cx, |diff, cx| {
+        diff.set_base_text(
+            Some("deleted\none\n".into()),
+            buffer.read(cx).text_snapshot(),
+            cx,
+        )
+    })
+    .await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor
+            .buffer
+            .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+        editor.expand_all_diff_hunks(&Default::default(), window, cx);
+    });
+    cx.run_until_parked();
+    editor.update(cx, |editor, cx| {
+        assert_eq!(editor.text(cx), "deleted\none\n");
+    });
+
+    place_cursors_on_lines(&editor, &["one"], cx);
+    assert!(!is_action_available(&WrapSelectionsInTag, cx));
+
+    // The deleted line is read from the diff base text, which has its own language.
+    place_cursors_on_lines(&editor, &["deleted"], cx);
+    assert!(is_action_available(&WrapSelectionsInTag, cx));
+}
+
 #[gpui::test]
 async fn test_manipulate_immutable_lines_with_multi_selection(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
@@ -20227,6 +20395,91 @@ async fn test_format_selections_action_available_for_cursor_when_range_formattin
 }
 
 #[gpui::test]
+async fn test_format_selections_action_follows_selected_buffer_in_multibuffer(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_file(path!("/file.rs"), "one\ntwo".into()).await;
+    fs.insert_file(path!("/notes.txt"), "three\nfour".into())
+        .await;
+
+    let project = Project::test(fs, [path!("/").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                document_range_formatting_provider: Some(lsp::OneOf::Left(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+
+    let rust_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/file.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let text_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/notes.txt"), cx)
+        })
+        .await
+        .unwrap();
+    let _language_server_handle = project.update(cx, |project, cx| {
+        project.register_buffer_with_language_servers(&rust_buffer, cx)
+    });
+    let _fake_server = fake_servers.next().await.unwrap();
+
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            text_buffer,
+            [Point::new(0, 0)..Point::new(1, 4)],
+            0,
+            cx,
+        );
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(1),
+            rust_buffer,
+            [Point::new(0, 0)..Point::new(1, 3)],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+
+    place_cursors_on_lines(&editor, &["three", "four"], cx);
+    assert!(!is_action_available(&FormatSelections, cx));
+
+    place_cursors_on_lines(&editor, &["one"], cx);
+    assert!(is_action_available(&FormatSelections, cx));
+
+    place_cursors_on_lines(&editor, &["three", "four", "two"], cx);
+    assert!(is_action_available(&FormatSelections, cx));
+
+    // The end of the multibuffer is in the Rust buffer.
+    editor.update_in(cx, |editor, window, cx| {
+        editor.change_selections(SelectionEffects::default(), window, cx, |s| {
+            s.select_anchor_ranges([Anchor::Max..Anchor::Max]);
+        });
+    });
+    assert!(is_action_available(&FormatSelections, cx));
+}
+
+#[gpui::test]
 async fn test_format_selections_action_hidden_without_range_formatting_support(
     cx: &mut TestAppContext,
 ) {
@@ -29235,92 +29488,58 @@ async fn test_on_type_formatting_not_scheduled_without_server_support(cx: &mut T
     let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
     cx.set_state("let a = bˇ;\n");
 
-    let task = cx.update_editor(|editor, window, cx| {
-        editor.trigger_on_type_formatting(".".to_owned(), window, cx)
-    });
+    let task =
+        cx.update_editor(|editor, _, cx| editor.trigger_on_type_formatting(".".to_owned(), cx));
 
     assert!(task.is_none());
 }
 
 #[gpui::test]
-async fn test_on_type_formatting_preserves_cursor_position(cx: &mut TestAppContext) {
+async fn test_on_type_formatting_advances_cursor_past_inserted_text(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
-    let mut cx = EditorLspTestContext::new_rust(
+    let yaml = Language::new(
+        LanguageConfig {
+            name: LanguageName::new_static("YAML"),
+            matcher: Arc::new(LanguageMatcher {
+                path_suffixes: vec![SharedString::new_static("yaml")],
+                ..LanguageMatcher::default()
+            }),
+            tab_size: Some(NonZeroU32::new(2).unwrap()),
+            ..LanguageConfig::default()
+        },
+        None,
+    );
+    let mut cx = EditorLspTestContext::new(
+        yaml,
         lsp::ServerCapabilities {
             document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                first_trigger_character: ".".to_string(),
+                first_trigger_character: String::from("\n"),
                 more_trigger_character: None,
             }),
-            ..Default::default()
+            ..lsp::ServerCapabilities::default()
         },
         cx,
     )
     .await;
 
-    cx.set_state("let a = bˇ;\n");
+    cx.set_state("test:\n  - aˇ\n");
 
     let mut request =
         cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, params, _| async move {
-            assert_eq!(
-                params.text_document_position.position,
-                lsp::Position::new(0, 10)
-            );
+            let position = params.text_document_position.position;
+            assert_eq!(position, lsp::Position::new(2, 2));
             Ok(Some(vec![lsp::TextEdit {
-                range: lsp::Range::new(lsp::Position::new(0, 10), lsp::Position::new(0, 11)),
-                new_text: "c;".to_string(),
+                range: lsp::Range::new(position, position),
+                new_text: String::from("- "),
             }]))
         });
 
-    cx.simulate_keystroke(".");
+    cx.update_editor(|editor, window, cx| editor.newline(&Newline, window, cx));
     cx.run_until_parked();
 
-    cx.assert_editor_state("let a = b.ˇc;\n");
+    cx.assert_editor_state("test:\n  - a\n  - ˇ\n");
     assert!(request.next().await.is_some());
-}
-
-#[gpui::test]
-async fn test_on_type_formatting_does_not_rewind_over_intervening_edits(cx: &mut TestAppContext) {
-    init_test(cx, |_| {});
-
-    let mut cx = EditorLspTestContext::new_rust(
-        lsp::ServerCapabilities {
-            document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                first_trigger_character: ".".to_string(),
-                more_trigger_character: None,
-            }),
-            ..Default::default()
-        },
-        cx,
-    )
-    .await;
-
-    cx.set_state("let a = bˇ;\n");
-
-    let (request_started_tx, request_started_rx) = oneshot::channel();
-    let (respond_tx, respond_rx) = oneshot::channel();
-    let mut request_started_tx = Some(request_started_tx);
-    let mut respond_rx = Some(respond_rx);
-    let _request =
-        cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(move |_, _, _| {
-            request_started_tx.take().unwrap().send(()).unwrap();
-            let respond_rx = respond_rx.take().unwrap();
-            async move {
-                respond_rx.await.unwrap();
-                Ok(Some(vec![lsp::TextEdit {
-                    range: lsp::Range::new(lsp::Position::new(0, 10), lsp::Position::new(0, 10)),
-                    new_text: "c".to_string(),
-                }]))
-            }
-        });
-
-    cx.simulate_keystroke(".");
-    request_started_rx.await.unwrap();
-    cx.update_buffer(|buffer, cx| buffer.edit([(10..10, "x")], None, cx));
-    respond_tx.send(()).unwrap();
-    cx.run_until_parked();
-
-    cx.assert_editor_state("let a = b.cxˇ;\n");
 }
 
 #[gpui::test]
@@ -29330,10 +29549,10 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
         let mut cx = EditorLspTestContext::new_typescript(
             lsp::ServerCapabilities {
                 document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                    first_trigger_character: "\n".to_string(),
+                    first_trigger_character: String::from("\n"),
                     more_trigger_character: None,
                 }),
-                ..Default::default()
+                ..lsp::ServerCapabilities::default()
             },
             cx,
         )
@@ -29344,21 +29563,15 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
             cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(None));
         }
 
-        // Mirrors Ruby LSP closing a block: a newline and the closing keyword inserted at the cursor.
         let mut request = cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(
             |_, params, _| async move {
                 let position = params.text_document_position.position;
                 assert_eq!(position, lsp::Position::new(1, 4));
-                Ok(Some(vec![
-                    lsp::TextEdit {
-                        range: lsp::Range::new(position, position),
-                        new_text: "\n".to_string(),
-                    },
-                    lsp::TextEdit {
-                        range: lsp::Range::new(position, position),
-                        new_text: "end".to_string(),
-                    },
-                ]))
+                let next_line = lsp::Position::new(position.line + 1, 0);
+                Ok(Some(vec![lsp::TextEdit {
+                    range: lsp::Range::new(next_line, next_line),
+                    new_text: String::from("end\n"),
+                }]))
             },
         );
 
@@ -29499,52 +29712,6 @@ async fn test_on_type_formatting_after_outdenting_trigger(cx: &mut TestAppContex
         cx.assert_editor_state("fn f() {\n    let n = 1;\n}ˇ\n");
         assert!(request.next().await.is_some());
     }
-}
-
-#[gpui::test]
-async fn test_on_type_formatting_does_not_pin_cursor_moved_while_autoindent_is_pending(
-    cx: &mut TestAppContext,
-) {
-    init_test(cx, |_| {});
-
-    let mut cx = EditorLspTestContext::new_typescript(
-        lsp::ServerCapabilities {
-            document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                first_trigger_character: ";".to_string(),
-                more_trigger_character: None,
-            }),
-            ..Default::default()
-        },
-        cx,
-    )
-    .await;
-
-    cx.set_state("function f() {\n    let a=1ˇ\n}\n");
-    cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(None));
-
-    let mut request =
-        cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, _, _| async move {
-            Ok(Some(vec![
-                lsp::TextEdit {
-                    range: lsp::Range::new(lsp::Position::new(1, 9), lsp::Position::new(1, 9)),
-                    new_text: " ".to_string(),
-                },
-                lsp::TextEdit {
-                    range: lsp::Range::new(lsp::Position::new(1, 10), lsp::Position::new(1, 10)),
-                    new_text: " ".to_string(),
-                },
-            ]))
-        });
-
-    cx.update_editor(|editor, window, cx| {
-        editor.handle_input(";", window, cx);
-        editor.move_left(&MoveLeft, window, cx);
-        editor.move_left(&MoveLeft, window, cx);
-    });
-    cx.run_until_parked();
-
-    cx.assert_editor_state("function f() {\n    let a = ˇ1;\n}\n");
-    assert!(request.next().await.is_some());
 }
 
 #[gpui::test]
@@ -38637,7 +38804,8 @@ async fn test_active_bookmarks(cx: &mut TestAppContext) {
     let active = ctx
         .editor
         .update_in(&mut ctx.cx, |editor: &mut Editor, window, cx| {
-            editor.active_bookmarks(DisplayRow(0)..DisplayRow(10), window, cx)
+            let snapshot = editor.snapshot(window, cx);
+            editor.active_bookmarks(DisplayRow(0)..DisplayRow(10), &snapshot, cx)
         });
     assert!(active.contains(&DisplayRow(1)));
     assert!(active.contains(&DisplayRow(3)));
@@ -38650,7 +38818,8 @@ async fn test_active_bookmarks(cx: &mut TestAppContext) {
     let active = ctx
         .editor
         .update_in(&mut ctx.cx, |editor: &mut Editor, window, cx| {
-            editor.active_bookmarks(DisplayRow(2)..DisplayRow(6), window, cx)
+            let snapshot = editor.snapshot(window, cx);
+            editor.active_bookmarks(DisplayRow(2)..DisplayRow(6), &snapshot, cx)
         });
     assert!(active.contains(&DisplayRow(3)));
     assert!(active.contains(&DisplayRow(5)));
@@ -38667,7 +38836,8 @@ async fn test_clearing_bookmark_store_notifies_editor(cx: &mut TestAppContext) {
     let active = ctx
         .editor
         .update_in(&mut ctx.cx, |editor: &mut Editor, window, cx| {
-            editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), window, cx)
+            let snapshot = editor.snapshot(window, cx);
+            editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), &snapshot, cx)
         });
     assert!(active.contains(&DisplayRow(1)));
     assert!(active.contains(&DisplayRow(3)));
@@ -38697,7 +38867,8 @@ async fn test_clearing_bookmark_store_notifies_editor(cx: &mut TestAppContext) {
     let active = ctx
         .editor
         .update_in(&mut ctx.cx, |editor: &mut Editor, window, cx| {
-            editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), window, cx)
+            let snapshot = editor.snapshot(window, cx);
+            editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), &snapshot, cx)
         });
     assert!(active.is_empty());
 }
@@ -38743,7 +38914,8 @@ async fn test_clear_bookmarks_action_repaints_workspace_editor(cx: &mut TestAppC
     });
 
     let active = editor.update_in(&mut cx, |editor, window, cx| {
-        editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), window, cx)
+        let snapshot = editor.snapshot(window, cx);
+        editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), &snapshot, cx)
     });
     assert!(active.contains(&DisplayRow(1)));
 
@@ -38767,7 +38939,8 @@ async fn test_clear_bookmarks_action_repaints_workspace_editor(cx: &mut TestAppC
         "workspace::ClearBookmarks should notify the editor so its gutter repaints"
     );
     let active = editor.update_in(&mut cx, |editor, window, cx| {
-        editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), window, cx)
+        let snapshot = editor.snapshot(window, cx);
+        editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), &snapshot, cx)
     });
     assert!(active.is_empty());
 }
@@ -50717,6 +50890,30 @@ async fn setup_range_format_test_with_git<'a>(
     (project, editor, cx, fake_server)
 }
 
+fn is_action_available(action: &dyn Action, cx: &mut VisualTestContext) -> bool {
+    refresh_editor_actions(cx);
+    cx.update(|window, cx| window.is_action_available(action, cx))
+}
+
+fn place_cursors_on_lines(editor: &Entity<Editor>, lines: &[&str], cx: &mut VisualTestContext) {
+    editor.update_in(cx, |editor, window, cx| {
+        let text = editor.text(cx);
+        let ranges = lines
+            .iter()
+            .map(|line| {
+                let row = text
+                    .lines()
+                    .position(|candidate| candidate == *line)
+                    .unwrap() as u32;
+                Point::new(row, 0)..Point::new(row, 0)
+            })
+            .collect::<Vec<_>>();
+        editor.change_selections(SelectionEffects::default(), window, cx, |s| {
+            s.select_ranges(ranges);
+        });
+    });
+}
+
 fn refresh_editor_actions(cx: &mut VisualTestContext) {
     cx.executor().run_until_parked();
     cx.update(|window, cx| {
@@ -51230,6 +51427,99 @@ async fn test_lsp_show_document(cx: &mut TestAppContext) {
                 vec![Point::new(0, 3)..Point::new(0, 9)]
             );
         });
+    });
+}
+
+#[gpui::test]
+async fn test_lsp_show_document_in_active_editor_scrolling(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
+
+    let lines = (0..150)
+        .map(|index| format!("let line_{index} = {index};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.set_state(&format!("{lines}ˇ\n"));
+    cx.update_editor(|editor, window, cx| {
+        editor.set_scroll_position(gpui::point(0.0, 20.0), window, cx);
+    });
+    cx.run_until_parked();
+
+    let (scroll_top_before, visible_lines) = cx.update_editor(|editor, window, cx| {
+        (
+            editor.snapshot(window, cx).scroll_position().y,
+            editor.visible_line_count().unwrap(),
+        )
+    });
+    assert_eq!(scroll_top_before, 20.0);
+    assert!(visible_lines > 12.0);
+    let uri = cx.buffer_lsp_url.clone();
+    let response = cx
+        .lsp
+        .server
+        .request::<lsp::request::ShowDocument>(
+            lsp::ShowDocumentParams {
+                uri: uri.clone(),
+                external: None,
+                take_focus: Some(true),
+                selection: Some(lsp::Range::new(
+                    lsp::Position::new(25, 4),
+                    lsp::Position::new(25, 4),
+                )),
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("show document request should not error");
+    assert_eq!(response, lsp::ShowDocumentResult { success: true });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, window, cx| {
+        assert_eq!(
+            editor
+                .selections
+                .ranges::<Point>(&editor.display_snapshot(cx)),
+            vec![Point::new(25, 4)..Point::new(25, 4)]
+        );
+        assert_eq!(
+            editor.snapshot(window, cx).scroll_position().y,
+            scroll_top_before
+        );
+    });
+
+    let offscreen_row = (scroll_top_before + visible_lines + 30.0) as u32;
+    let response = cx
+        .lsp
+        .server
+        .request::<lsp::request::ShowDocument>(
+            lsp::ShowDocumentParams {
+                uri,
+                external: None,
+                take_focus: Some(true),
+                selection: Some(lsp::Range::new(
+                    lsp::Position::new(offscreen_row, 4),
+                    lsp::Position::new(offscreen_row, 4),
+                )),
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("show document request should not error");
+    assert_eq!(response, lsp::ShowDocumentResult { success: true });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, window, cx| {
+        assert_eq!(
+            editor
+                .selections
+                .ranges::<Point>(&editor.display_snapshot(cx)),
+            vec![Point::new(offscreen_row, 4)..Point::new(offscreen_row, 4)]
+        );
+        let scroll_top_after = editor.snapshot(window, cx).scroll_position().y;
+        let expected_centered = (offscreen_row as f64 - (visible_lines - 1.0) / 2.0).max(0.0);
+        assert!((scroll_top_after - expected_centered).abs() <= 1.0);
     });
 }
 

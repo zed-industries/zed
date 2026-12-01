@@ -708,6 +708,7 @@ mod tests {
     use crate::{
         ContentMask, Outline, PaintedPath, Path, PathBuilder, Pixels, Scene, black, px, size,
     };
+    use gpui_util::collections::FxHashMap;
 
     /// A rectangle spanning many cells is four edge strips, four corners and
     /// one interior, however many cells it covers.
@@ -810,7 +811,7 @@ mod tests {
             ("dashed stroke", dashed),
         ] {
             let (curves, _) = builder.outline().unwrap();
-            let mut balance = collections::HashMap::<(u32, u32), i32>::default();
+            let mut balance = FxHashMap::<(u32, u32), i32>::default();
             for curve in &curves {
                 for (endpoint, step) in curve.endpoints() {
                     *balance

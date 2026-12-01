@@ -1310,10 +1310,6 @@ impl LanguageScope {
         self.language.config.name.clone()
     }
 
-    pub fn collapsed_placeholder(&self) -> &str {
-        self.language.config.collapsed_placeholder.as_ref()
-    }
-
     /// Returns line prefix that is inserted in e.g. line continuations or
     /// in `toggle comments` action.
     pub fn line_comment_prefixes(&self) -> &[Arc<str>] {
@@ -2024,6 +2020,22 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&first_highlights.runs, &second_highlights.runs),
             "texts over the cache entry cap must not be memoized"
+        );
+    }
+
+    #[test]
+    fn test_text_highlight_cache_does_not_keep_grammar_alive() {
+        let language = rust_lang();
+        let grammar = Arc::downgrade(language.grammar().unwrap());
+        let code = "fn main() {}";
+        let highlights = language.highlight_text_resolved(code, 0..code.len());
+        let memoized = language.highlight_text_resolved(code, 0..code.len());
+        assert!(Arc::ptr_eq(&highlights.runs, &memoized.runs));
+
+        drop((highlights, memoized, language));
+        assert!(
+            grammar.upgrade().is_none(),
+            "cached highlights must not keep their grammar alive"
         );
     }
 
