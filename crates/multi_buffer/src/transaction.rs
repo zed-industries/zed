@@ -441,25 +441,6 @@ impl MultiBuffer {
         self.history.finalize_last_transaction();
     }
 
-    /// Returns whether this multibuffer's history holds a transaction made of exactly these
-    /// buffer transactions, as recorded by [`Self::push_transaction`].
-    pub fn has_transaction<'a, T>(&self, buffer_transactions: T, cx: &App) -> bool
-    where
-        T: IntoIterator<Item = (&'a Entity<Buffer>, &'a language::Transaction)>,
-    {
-        let buffer_transactions = buffer_transactions
-            .into_iter()
-            .map(|(buffer, transaction)| (buffer.read(cx).remote_id(), transaction.id))
-            .collect::<HashMap<_, _>>();
-        !buffer_transactions.is_empty()
-            && self
-                .history
-                .undo_stack
-                .iter()
-                .chain(&self.history.redo_stack)
-                .any(|transaction| transaction.buffer_transactions == buffer_transactions)
-    }
-
     pub fn group_until_transaction(
         &mut self,
         transaction_id: TransactionId,

@@ -1123,6 +1123,9 @@ pub struct Editor {
     editor_actions: Rc<
         RefCell<BTreeMap<EditorActionId, Box<dyn Fn(&Editor, &mut Window, &mut Context<Self>)>>>,
     >,
+    /// The project transaction this editor was opened to show, as a fixed identity: unlike
+    /// the multibuffer's undo history, it does not change when the edits are undone or redone.
+    shown_project_transaction: Option<HashMap<BufferId, TransactionId>>,
     use_autoclose: bool,
     use_auto_surround: bool,
     use_selection_highlight: bool,
@@ -1922,6 +1925,7 @@ impl Editor {
         clone.needs_initial_data_update = self.enable_lsp_data;
         clone.enable_runnables = self.enable_runnables;
         clone.enable_code_lens = self.enable_code_lens;
+        clone.shown_project_transaction = self.shown_project_transaction.clone();
         if let Some(bookmarks_tab_state) = self.bookmarks_tab_state.clone() {
             clone.set_bookmarks_tab_state(bookmarks_tab_state, cx);
         }
@@ -2478,6 +2482,7 @@ impl Editor {
             expects_character_input: !is_minimap,
             use_modal_editing: full_mode,
             read_only: is_minimap,
+            shown_project_transaction: None,
             use_autoclose: true,
             use_auto_surround: true,
             use_selection_highlight: true,
@@ -3723,33 +3728,43 @@ impl Editor {
             }
         }
 
+        let shown_project_transaction = cx.update(|_, cx| {
+            entries
+                .iter()
+                .map(|(buffer, transaction)| (buffer.read(cx).remote_id(), transaction.id))
+                .collect::<HashMap<_, _>>()
+        })?;
+
         // A language server command's `workspace/applyEdit` reaches the user twice: through
         // `WorkspaceEditApplied` and as the command's returned transaction. Reuse the view that
         // already shows this exact transaction instead of opening a duplicate one.
         let already_shown = workspace.update_in(cx, |workspace, window, cx| {
-            // Formatting also pushes project transactions into file editors' histories, so only
-            // consider multi-buffer views like the ones created below.
-            let existing_view = workspace.items_of_type::<Editor>(cx).find(|editor| {
-                let multibuffer = editor.read(cx).buffer().read(cx);
-                !multibuffer.is_singleton()
-                    && multibuffer.has_transaction(
-                        entries
-                            .iter()
-                            .map(|(buffer, transaction)| (buffer, transaction)),
-                        cx,
-                    )
-            });
-            match existing_view {
-                Some(existing_view) => {
-                    if retitle_existing_view {
-                        existing_view.update(cx, |existing_view, cx| {
-                            existing_view.buffer().update(cx, |multibuffer, cx| {
-                                multibuffer.set_title(title.clone(), cx)
-                            });
-                            cx.emit(EditorEvent::TitleChanged);
+            // Splitting a view clones it, so the transaction may be shown in several panes.
+            let existing_views = workspace
+                .items_of_type::<Editor>(cx)
+                .filter(|editor| {
+                    editor.read(cx).shown_project_transaction.as_ref()
+                        == Some(&shown_project_transaction)
+                })
+                .collect::<Vec<_>>();
+            if retitle_existing_view {
+                for existing_view in &existing_views {
+                    existing_view.update(cx, |existing_view, cx| {
+                        existing_view.buffer().update(cx, |multibuffer, cx| {
+                            multibuffer.set_title(title.clone(), cx)
                         });
-                    }
-                    workspace.activate_item(&existing_view, true, true, window, cx);
+                        cx.emit(EditorEvent::TitleChanged);
+                    });
+                }
+            }
+            let active_pane = workspace.active_pane().read(cx);
+            let view_to_activate = existing_views
+                .iter()
+                .find(|existing_view| active_pane.index_for_item(*existing_view).is_some())
+                .or(existing_views.first());
+            match view_to_activate {
+                Some(view_to_activate) => {
+                    workspace.activate_item(view_to_activate, true, true, window, cx);
                     true
                 }
                 None => false,
@@ -3793,6 +3808,7 @@ impl Editor {
                 cx.new(|cx| Editor::for_multibuffer(excerpt_buffer, Some(project), window, cx));
             workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
             editor.update(cx, |editor, cx| {
+                editor.shown_project_transaction = Some(shown_project_transaction);
                 editor.highlight_background(
                     HighlightKey::Editor,
                     &ranges_to_highlight,
