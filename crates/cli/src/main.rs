@@ -13,7 +13,7 @@ use crate::completions::Shell;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory, Parser};
-use cli::{CliRequest, CliResponse, IpcHandshake, ipc::IpcOneShotServer};
+use cli::{CliRequest, IpcHandshake, ipc::IpcOneShotServer};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -696,27 +696,15 @@ fn run() -> Result<()> {
                 } else {
                     open_request
                 })?;
-                let mut tx = Some(tx);
 
-                while let Ok(response) = rx.recv() {
-                    match response {
-                        CliResponse::Ping => {}
-                        CliResponse::Stdout { message } => println!("{message}"),
-                        CliResponse::Stderr { message } => eprintln!("{message}"),
-                        CliResponse::Exit { status } => {
-                            exit_status.lock().replace(status);
-                            return Ok(());
-                        }
-                        CliResponse::PromptOpenBehavior => {
-                            if let Some(behavior) = prompt_open_behavior()
-                                && let Some(tx) = &tx
-                            {
-                                tx.send(CliRequest::SetOpenBehavior { behavior })?;
-                            } else {
-                                drop(tx.take());
-                            }
-                        }
-                    }
+                if let Some(status) = cli::run_cli_response_loop(
+                    tx,
+                    || rx.recv().ok(),
+                    |message| println!("{message}"),
+                    |message| eprintln!("{message}"),
+                    prompt_open_behavior,
+                )? {
+                    exit_status.lock().replace(status);
                 }
 
                 Ok(())

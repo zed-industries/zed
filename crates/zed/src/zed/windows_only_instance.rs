@@ -1,7 +1,7 @@
 use std::{sync::Arc, thread::JoinHandle};
 
 use anyhow::Context;
-use cli::{CliRequest, CliResponse, IpcHandshake, ipc::IpcOneShotServer};
+use cli::{CliRequest, IpcHandshake, ipc::IpcOneShotServer};
 use parking_lot::Mutex;
 use release_channel::app_identifier;
 use util::{ResultExt, paths::parse_path_with_position};
@@ -178,19 +178,16 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
                 let (tx, rx) = (handshake.requests, handshake.responses);
 
                 tx.send(request)?;
-                let mut tx = Some(tx);
 
-                while let Ok(response) = rx.recv() {
-                    match response {
-                        CliResponse::Ping => {}
-                        CliResponse::Stdout { message } => log::info!("{message}"),
-                        CliResponse::Stderr { message } => log::error!("{message}"),
-                        CliResponse::Exit { status } => {
-                            exit_status.lock().replace(status);
-                            return Ok(());
-                        }
-                        CliResponse::PromptOpenBehavior => drop(tx.take()),
-                    }
+                // There is no terminal to prompt in, so no open behavior is chosen.
+                if let Some(status) = cli::run_cli_response_loop(
+                    tx,
+                    || rx.recv().ok(),
+                    |message| log::info!("{message}"),
+                    |message| log::error!("{message}"),
+                    || None,
+                )? {
+                    exit_status.lock().replace(status);
                 }
                 Ok(())
             }

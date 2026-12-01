@@ -1196,6 +1196,16 @@ mod tests {
         }
     }
 
+    struct AsyncRequestSender(mpsc::UnboundedSender<CliRequest>);
+
+    impl cli::CliRequestSink for AsyncRequestSender {
+        fn send(&self, request: CliRequest) -> anyhow::Result<()> {
+            self.0
+                .unbounded_send(request)
+                .map_err(|error| anyhow::anyhow!("{error}"))
+        }
+    }
+
     fn assert_ssh_parse(
         cx: &mut TestAppContext,
         input: &str,
@@ -2771,24 +2781,17 @@ mod tests {
                 .unbounded_send(open_request)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
 
-            while let Ok(response) = response_rx.recv() {
-                match response {
-                    CliResponse::Ping => {}
-                    CliResponse::Stdout { .. } | CliResponse::Stderr { .. } => {}
-                    CliResponse::Exit { status } => return Ok(status),
-                    CliResponse::PromptOpenBehavior => {
-                        prompt_called_for_thread.store(true, std::sync::atomic::Ordering::SeqCst);
-                        match prompt_response {
-                            Some(behavior) => request_tx
-                                .unbounded_send(CliRequest::SetOpenBehavior { behavior })
-                                .map_err(|error| anyhow::anyhow!("{error}"))?,
-                            None => request_tx.close_channel(),
-                        }
-                    }
-                }
-            }
-
-            anyhow::bail!("CLI response channel closed without Exit")
+            cli::run_cli_response_loop(
+                AsyncRequestSender(request_tx),
+                || response_rx.recv().ok(),
+                |_| {},
+                |_| {},
+                || {
+                    prompt_called_for_thread.store(true, std::sync::atomic::Ordering::SeqCst);
+                    prompt_response
+                },
+            )?
+            .context("CLI response channel closed without Exit")
         });
 
         while !cli_thread.is_finished() {

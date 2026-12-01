@@ -105,3 +105,126 @@ impl CliResponseSink for ipc::IpcSender<CliResponse> {
         ipc::IpcSender::send(self, response).map_err(|error| anyhow::anyhow!("{error}"))
     }
 }
+
+/// Abstracts the transport for sending CLI requests (CLI → Zed).
+///
+/// Dropping the sink must close the request channel.
+pub trait CliRequestSink {
+    fn send(&self, request: CliRequest) -> Result<()>;
+}
+
+impl CliRequestSink for ipc::IpcSender<CliRequest> {
+    fn send(&self, request: CliRequest) -> Result<()> {
+        ipc::IpcSender::send(self, request).map_err(|error| anyhow::anyhow!("{error}"))
+    }
+}
+
+/// Handles Zed's responses on the CLI side until Zed sends `Exit`.
+///
+/// Returns the exit status, or `None` if the response channel closed first.
+/// When Zed asks how to open paths and `prompt` makes no choice, the request
+/// channel is closed instead of sending a default, so Zed opens with its
+/// default behavior without saving it to the settings.
+pub fn run_cli_response_loop(
+    requests: impl CliRequestSink,
+    mut next_response: impl FnMut() -> Option<CliResponse>,
+    mut on_stdout: impl FnMut(String),
+    mut on_stderr: impl FnMut(String),
+    mut prompt: impl FnMut() -> Option<CliBehaviorSetting>,
+) -> Result<Option<i32>> {
+    let mut requests = Some(requests);
+    while let Some(response) = next_response() {
+        match response {
+            CliResponse::Ping => {}
+            CliResponse::Stdout { message } => on_stdout(message),
+            CliResponse::Stderr { message } => on_stderr(message),
+            CliResponse::Exit { status } => return Ok(Some(status)),
+            CliResponse::PromptOpenBehavior => {
+                if let Some(behavior) = prompt()
+                    && let Some(requests) = &requests
+                {
+                    requests.send(CliRequest::SetOpenBehavior { behavior })?;
+                } else {
+                    requests = None;
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Default)]
+    struct Recorded {
+        requests: Vec<CliRequest>,
+        closed: bool,
+    }
+
+    struct RecordingSink(Rc<RefCell<Recorded>>);
+
+    impl CliRequestSink for RecordingSink {
+        fn send(&self, request: CliRequest) -> Result<()> {
+            self.0.borrow_mut().requests.push(request);
+            Ok(())
+        }
+    }
+
+    impl Drop for RecordingSink {
+        fn drop(&mut self) {
+            self.0.borrow_mut().closed = true;
+        }
+    }
+
+    /// Returns the exit status, the recorded requests and whether the request
+    /// channel was already closed when Zed sent `Exit`.
+    fn run(prompt_choice: Option<CliBehaviorSetting>) -> (Option<i32>, Vec<CliRequest>, bool) {
+        let recorded = Rc::new(RefCell::new(Recorded::default()));
+        let mut closed_before_exit = false;
+        let mut responses = vec![
+            CliResponse::PromptOpenBehavior,
+            CliResponse::Exit { status: 0 },
+        ]
+        .into_iter();
+        let status = run_cli_response_loop(
+            RecordingSink(recorded.clone()),
+            || {
+                let response = responses.next();
+                if matches!(response, Some(CliResponse::Exit { .. })) {
+                    closed_before_exit = recorded.borrow().closed;
+                }
+                response
+            },
+            |_| {},
+            |_| {},
+            || prompt_choice,
+        )
+        .unwrap();
+        let requests = std::mem::take(&mut recorded.borrow_mut().requests);
+        (status, requests, closed_before_exit)
+    }
+
+    #[test]
+    fn test_declined_prompt_closes_channel_without_saving() {
+        let (status, requests, closed_before_exit) = run(None);
+        assert_eq!(status, Some(0));
+        assert!(requests.is_empty());
+        assert!(closed_before_exit);
+    }
+
+    #[test]
+    fn test_chosen_prompt_sends_behavior() {
+        let (status, requests, closed_before_exit) = run(Some(CliBehaviorSetting::NewWindow));
+        assert_eq!(status, Some(0));
+        assert!(matches!(
+            requests.as_slice(),
+            [CliRequest::SetOpenBehavior {
+                behavior: CliBehaviorSetting::NewWindow
+            }]
+        ));
+        assert!(!closed_before_exit);
+    }
+}
