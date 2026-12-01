@@ -1,5 +1,8 @@
 {
   "$schema": "zed://schemas/settings",
+  // Language used for Zed's interface. Requires a restart to take effect.
+  // One of: "english", "chinese_simplified", "chinese_traditional", "japanese".
+  "ui_language": "english",
   // The name of the Zed theme to use for the UI.
   //
   // `mode` is one of:

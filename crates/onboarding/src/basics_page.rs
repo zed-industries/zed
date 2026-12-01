@@ -5,12 +5,16 @@ use client::{Client, TelemetrySettings, UserStore, zed_urls};
 use cloud_api_types::Plan;
 use collections::HashMap;
 use fs::Fs;
-use gpui::{Action, Animation, AnimationExt, App, Entity, IntoElement, TaskExt, pulsating_between};
+use gpui::{
+    Action, Animation, AnimationExt, App, Entity, IntoElement, ReadGlobal as _, TaskExt,
+    pulsating_between,
+};
 use project::agent_server_store::AllAgentServersSettings;
 use project::project_settings::ProjectSettings;
 use project::{AgentRegistryStore, RegistryAgent};
 use settings::{
-    BaseKeymap, CustomAgentServerSettings, Settings, SettingsStore, update_settings_file,
+    BaseKeymap, CustomAgentServerSettings, Settings, SettingsContent, SettingsStore, UiLanguage,
+    update_settings_file,
 };
 use theme::{Appearance, SystemAppearance, ThemeRegistry};
 use theme_settings::{ThemeAppearanceMode, ThemeName, ThemeSelection, ThemeSettings};
@@ -239,6 +243,62 @@ fn render_theme_section(tab_index: &mut isize, cx: &mut App) -> impl IntoElement
             ),
         });
     }
+}
+
+fn render_language_section(tab_index: &mut isize, cx: &App) -> impl IntoElement {
+    const LANGUAGES: [UiLanguage; 4] = [
+        UiLanguage::English,
+        UiLanguage::ChineseSimplified,
+        UiLanguage::ChineseTraditional,
+        UiLanguage::Japanese,
+    ];
+    const LANGUAGE_LABELS: [SharedString; 4] = [
+        SharedString::new_static("English"),
+        SharedString::new_static("简体中文"),
+        SharedString::new_static("繁體中文"),
+        SharedString::new_static("日本語"),
+    ];
+
+    let store = SettingsStore::global(cx);
+    let current = store
+        .get_content_for_file(settings::SettingsFile::User)
+        .and_then(|content| content.ui_language)
+        .or_else(|| store.raw_default_settings().ui_language)
+        .unwrap_or(UiLanguage::English);
+    let selected_index = LANGUAGES
+        .iter()
+        .position(|language| *language == current)
+        .unwrap_or(0);
+
+    v_flex()
+        .gap_2()
+        .child(Label::new("Interface Language"))
+        .child(
+            Label::new("Choose the language used by Zed's interface. You can change this later in Settings. Requires a restart.")
+                .color(Color::Muted),
+        )
+        .child(
+            ToggleButtonGroup::single_row(
+                "language-selector-onboarding",
+                LANGUAGES.map(|language| {
+                    let index = LANGUAGES
+                        .iter()
+                        .position(|item| *item == language)
+                        .unwrap_or(0);
+                    ToggleButtonSimple::new(LANGUAGE_LABELS[index].clone(), move |_, _, cx| {
+                        let fs = <dyn Fs>::global(cx);
+                        update_settings_file(fs, cx, move |settings: &mut SettingsContent, _| {
+                            settings.ui_language = Some(language);
+                        });
+                    })
+                }),
+            )
+            .size(ToggleButtonGroupSize::Medium)
+            .tab_index(tab_index)
+            .selected_index(selected_index)
+            .style(ui::ToggleButtonGroupStyle::Outlined)
+            .width(rems_from_px(4.0_f32 * 72.0_f32)),
+        )
 }
 
 fn render_telemetry_section(tab_index: &mut isize, cx: &App) -> impl IntoElement {
@@ -719,6 +779,7 @@ pub(crate) fn render_basics_page(user_store: &Entity<UserStore>, cx: &mut App) -
         .id("basics-page")
         .gap_6()
         .child(render_theme_section(&mut tab_index, cx))
+        .child(render_language_section(&mut tab_index, cx))
         .child(render_base_keymap_section(&mut tab_index, cx))
         .child(render_ai_section(user_store, cx))
         .child(render_import_settings_section(&mut tab_index, cx))

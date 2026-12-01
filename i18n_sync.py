@@ -155,6 +155,46 @@ def reapply(report: Report) -> None:
     ensure_contains("crates/settings_ui/src/settings_ui.rs", "add_basic_renderer::<settings::UiLanguage>", report, "settings_ui:renderer")
     ensure_contains("crates/settings_ui/src/page_data.rs", "Interface Language", report, "page_data:setting")
     ensure_contains("crates/settings/src/vscode_import.rs", "ui_language: None", report, "vscode_import:literal")
+    ensure_contains("assets/settings/default.json", '"ui_language": "english"', report, "default.json:ui_language")
+
+    # Welcome page: if upstream rewrote basics_page.rs and dropped the language
+    # section, restore just that function from the vendored copy rather than
+    # overwriting the whole file (which would erase upstream improvements).
+    onboarding = ROOT / "crates/onboarding/src/basics_page.rs"
+    content = onboarding.read_text(encoding="utf-8")
+    if "render_language_section" in content:
+        report.ok("onboarding:language-section", "intact")
+    else:
+        vendored = ROOT / "i18n-patches/basics_page.rs"
+        if not vendored.exists():
+            report.error("onboarding:language-section", "missing and no backup")
+        else:
+            backup = vendored.read_text(encoding="utf-8")
+            start = backup.index("fn render_language_section")
+            end = backup.index("fn render_telemetry_section", start)
+            function = backup[start:end]
+            # Insert before the telemetry section in the current file.
+            anchor = "fn render_telemetry_section"
+            if anchor not in content:
+                report.error("onboarding:language-section", "anchor missing in current file")
+            else:
+                idx = content.index(anchor)
+                write("crates/onboarding/src/basics_page.rs", content[:idx] + function + content[idx:])
+                report.injected("onboarding:language-section", "restored function from backup")
+
+    # Ensure the page actually calls the language section.
+    onboarding = ROOT / "crates/onboarding/src/basics_page.rs"
+    content = onboarding.read_text(encoding="utf-8")
+    anchor_call = ".child(render_theme_section(&mut tab_index, cx))"
+    call_line = "\n        .child(render_language_section(&mut tab_index, cx))"
+    if "render_language_section(&mut tab_index" in content:
+        report.ok("onboarding:page-call", "present")
+    elif anchor_call in content:
+        idx = content.index(anchor_call) + len(anchor_call)
+        write("crates/onboarding/src/basics_page.rs", content[:idx] + call_line + content[idx:])
+        report.injected("onboarding:page-call")
+    else:
+        report.error("onboarding:page-call", "anchor missing")
 
     # 7. Cargo.lock: upstream's version is kept by `-X theirs`. zed_i18n is a
     #    path dependency, so cargo registers it on the next build. Only touching
