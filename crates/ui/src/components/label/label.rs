@@ -51,9 +51,14 @@ impl Label {
     /// let my_label = Label::new("Hello, World!");
     /// ```
     pub fn new(label: impl Into<SharedString>) -> Self {
+        let label: SharedString = label.into();
+        // Translate again here: some callers build the SharedString with
+        // `new_static`, which bypasses the `From<&str>` translation hook.
+        // Translation is idempotent for already-translated text.
+        let translated: SharedString = zed_i18n::translate(label.as_str()).as_ref().into();
         Self {
             base: LabelLike::new(),
-            label: label.into(),
+            label: translated,
             render_code_spans: false,
         }
     }
@@ -335,6 +340,17 @@ fn parse_backtick_spans(text: &str) -> Option<(SharedString, Vec<Range<usize>>)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_new_static_label_is_translated() {
+        zed_i18n::set_locale("zh-CN");
+        let label = Label::new(SharedString::new_static("Cancel"));
+        assert_eq!(label.label, "取消");
+        // Already-translated text stays unchanged (idempotent).
+        let label = Label::new(SharedString::new_static("取消"));
+        assert_eq!(label.label, "取消");
+        zed_i18n::set_locale("en");
+    }
 
     #[test]
     fn test_single_line_replaces_control_characters() {

@@ -119,6 +119,8 @@ def reapply(report: Report) -> None:
     # 2. Crate dependencies
     ensure_contains("crates/gpui_shared_string/Cargo.toml", "zed_i18n.workspace = true", report)
     ensure_contains("crates/zed/Cargo.toml", "zed_i18n.workspace = true", report)
+    ensure_contains("crates/ui/Cargo.toml", "zed_i18n.workspace = true", report)
+    ensure_contains("crates/ui/src/components/label/label.rs", "zed_i18n::translate(label.as_str())", report, "label:translate")
 
     # 3. gpui_shared_string: import + translate calls are inside the preserved
     #    source file; if upstream rewrote it, we restore from the vendored copy.

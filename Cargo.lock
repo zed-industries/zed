@@ -19528,6 +19528,7 @@ dependencies = [
  "theme_settings",
  "ui_macros",
  "web-time",
+ "zed_i18n",
 ]
 
 [[package]]
