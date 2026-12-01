@@ -1,0 +1,15 @@
+[package]
+name = "zed_i18n"
+version = "0.1.0"
+publish.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+
+[lib]
+path = "zed_i18n.rs"
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -279,6 +279,10 @@ fn main() {
         Vec::new()
     };
 
+    // Initialize UI localization before any windows are built so that every
+    // SharedString created during startup uses the requested language.
+    zed_i18n::initialize(Some(paths::settings_file()));
+
     #[cfg(target_os = "windows")]
     match util::get_zed_cli_path() {
         Ok(path) => askpass::set_askpass_program(path),

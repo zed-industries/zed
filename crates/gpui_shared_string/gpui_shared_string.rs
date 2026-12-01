@@ -7,6 +7,7 @@ use std::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use zed_i18n::translate;
 
 /// A shared string is an immutable string that can be cheaply cloned in GPUI
 /// tasks. Essentially an abstraction over an `Arc<str>` and `&'static str`,
@@ -43,7 +44,8 @@ impl SharedString {
 
     /// Creates a [`SharedString`].
     pub fn new(str: impl AsRef<str>) -> Self {
-        SharedString(SmolStr::new(str))
+        let text = str.as_ref();
+        SharedString(SmolStr::from(translate(text).as_ref()))
     }
 
     /// Get a &str from the underlying string.
@@ -130,7 +132,7 @@ impl From<&SharedString> for SharedString {
 impl From<&str> for SharedString {
     #[inline]
     fn from(s: &str) -> SharedString {
-        SharedString(SmolStr::from(s))
+        SharedString(SmolStr::from(translate(s).as_ref()))
     }
 }
 
@@ -144,49 +146,49 @@ impl From<char> for SharedString {
 impl From<&mut str> for SharedString {
     #[inline]
     fn from(s: &mut str) -> SharedString {
-        SharedString(SmolStr::from(s))
+        SharedString(SmolStr::from(translate(s).as_ref()))
     }
 }
 
 impl From<&String> for SharedString {
     #[inline]
     fn from(s: &String) -> SharedString {
-        SharedString(SmolStr::from(s))
+        SharedString(SmolStr::from(translate(s).as_ref()))
     }
 }
 
 impl From<String> for SharedString {
     #[inline(always)]
     fn from(text: String) -> Self {
-        SharedString(SmolStr::from(text))
+        SharedString(SmolStr::from(translate(&text).as_ref()))
     }
 }
 
 impl From<Box<str>> for SharedString {
     #[inline]
     fn from(s: Box<str>) -> SharedString {
-        SharedString(SmolStr::from(s))
+        SharedString(SmolStr::from(translate(s.as_ref()).as_ref()))
     }
 }
 
 impl From<Arc<str>> for SharedString {
     #[inline]
     fn from(s: Arc<str>) -> SharedString {
-        SharedString(SmolStr::from(s))
+        SharedString(SmolStr::from(translate(s.as_ref()).as_ref()))
     }
 }
 
 impl From<&Arc<str>> for SharedString {
     #[inline]
     fn from(s: &Arc<str>) -> SharedString {
-        SharedString(SmolStr::from(s.clone()))
+        SharedString(SmolStr::from(translate(s.as_ref()).as_ref()))
     }
 }
 
 impl<'a> From<Cow<'a, str>> for SharedString {
     #[inline]
     fn from(s: Cow<'a, str>) -> SharedString {
-        SharedString(SmolStr::from(s))
+        SharedString(SmolStr::from(translate(s.as_ref()).as_ref()))
     }
 }
 

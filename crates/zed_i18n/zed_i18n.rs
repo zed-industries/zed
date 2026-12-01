@@ -1,0 +1,134 @@
+//! Minimal UI localization layer for Zed.
+//!
+//! The translation hook lives here instead of in `gpui_shared_string` so that
+//! the string primitive stays independent of any particular locale data.
+//! `gpui_shared_string` calls [`translate`] when converting text into a
+//! `SharedString`; with the default `en` locale this is a single relaxed atomic
+//! load and returns the original string unchanged.
+
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    path::Path,
+    sync::atomic::{AtomicU8, Ordering},
+};
+
+/// Ordered list of locales understood by the runtime. English is index 0 so
+/// the default path never touches a translation table.
+const LOCALES: [&str; 4] = ["en", "zh-CN", "zh-TW", "ja"];
+
+static LOCALE_INDEX: AtomicU8 = AtomicU8::new(0);
+
+type Table = HashMap<String, String>;
+
+static ZH_CN: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+static ZH_TW: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+static JA: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+
+/// Initialize the UI locale.
+///
+/// Precedence: `ZED_I18N_LANG` environment variable, then `ui_language` in
+/// Zed's `settings.json`. An unknown or missing value leaves the UI in English.
+pub fn initialize(settings_path: Option<&Path>) {
+    if let Ok(value) = std::env::var("ZED_I18N_LANG") {
+        if set_locale(&value) {
+            return;
+        }
+    }
+
+    let Some(path) = settings_path else {
+        return;
+    };
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return;
+    };
+    if let Some(language) = value.get("ui_language").and_then(|v| v.as_str()) {
+        set_locale(language);
+    }
+}
+
+/// Change the UI locale at runtime. Returns `false` for unsupported locales.
+pub fn set_locale(locale: &str) -> bool {
+    let normalized = normalize(locale);
+    if let Some(index) = LOCALES.iter().position(|item| *item == normalized) {
+        LOCALE_INDEX.store(index as u8, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// Currently active UI locale.
+pub fn current_locale() -> &'static str {
+    LOCALES[LOCALE_INDEX.load(Ordering::Relaxed) as usize]
+}
+
+/// Translate a UI string into the active locale.
+///
+/// Keys are the original English source strings, which keeps call sites
+/// untouched: every `Into<SharedString>` in the UI goes through this function.
+pub fn translate(source: &str) -> Cow<'_, str> {
+    let index = LOCALE_INDEX.load(Ordering::Relaxed);
+    let table = match index {
+        0 => return Cow::Borrowed(source),
+        1 => &ZH_CN,
+        2 => &ZH_TW,
+        3 => &JA,
+        _ => return Cow::Borrowed(source),
+    };
+    let table = table.get_or_init(|| {
+        let embedded = match index {
+            1 => include_str!("locales/zh-CN.json"),
+            2 => include_str!("locales/zh-TW.json"),
+            3 => include_str!("locales/ja.json"),
+            _ => "{}",
+        };
+        match serde_json::from_str::<Table>(embedded) {
+            Ok(table) => table,
+            Err(error) => {
+                eprintln!("zed_i18n: invalid bundled locale table: {error}");
+                Table::new()
+            }
+        }
+    });
+    match table.get(source) {
+        Some(translated) => Cow::Borrowed(translated.as_str()),
+        None => Cow::Borrowed(source),
+    }
+}
+
+fn normalize(locale: &str) -> String {
+    let uppercase = locale.trim().replace('-', "_");
+    let mut parts = uppercase.split('_');
+    let language = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let region = parts.next().map(str::to_ascii_uppercase);
+
+    match (language.as_str(), region.as_deref()) {
+        ("zh", Some("CN") | None | Some("HANS")) => "zh-CN".to_string(),
+        ("zh", Some("TW") | Some("HK") | Some("MO") | Some("HANT")) => "zh-TW".to_string(),
+        ("ja", _) => "ja".to_string(),
+        _ => locale.trim().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_locale_aliases() {
+        assert_eq!(normalize("zh_CN.UTF-8"), "zh-CN");
+        assert_eq!(normalize("zh-Hans"), "zh-CN");
+        assert_eq!(normalize("zh_TW"), "zh-TW");
+        assert_eq!(normalize("ja-JP"), "ja");
+    }
+
+    #[test]
+    fn default_locale_is_english() {
+        LOCALE_INDEX.store(0, Ordering::Relaxed);
+        assert_eq!(translate("Open"), "Open");
+    }
+}
