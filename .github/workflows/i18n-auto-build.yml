@@ -1,7 +1,7 @@
 name: i18n auto sync and build
 
-# Triggered on a schedule or manually. Merges upstream Zed into the i18n branch,
-# builds the release binary, and publishes it as a GitHub Release asset.
+# Merges upstream Zed into the i18n branch via the Python sync script,
+# builds the release binary, publishes it, and emails a report.
 on:
   schedule:
     - cron: '0 3 * * *'
@@ -64,8 +64,15 @@ jobs:
       - name: Sync upstream into i18n branch
         id: sync
         run: |
-          LK_CUSTOM_WEBRTC=/opt/webrtc/linux-x64-release ./i18n-sync.sh main
-          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          set +e
+          python3 i18n_sync.py --ref main --report /tmp/i18n-report.md
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          echo "head=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          if [ $code -ne 0 ]; then
+            echo "::error::i18n sync reported errors"
+          fi
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -73,26 +80,85 @@ jobs:
           key: i18n-linux
 
       - name: Build release binary
+        id: build
         run: |
+          set +e
           LK_CUSTOM_WEBRTC=/opt/webrtc/linux-x64-release \
             cargo build --release --package zed --bin zed
+          code=$?
+          set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
 
-      - name: Package binary
+      - name: Package and publish
+        id: publish
+        if: steps.build.outputs.exit_code == '0' && steps.sync.outputs.exit_code == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p release-artifacts
           cp target/release/zed release-artifacts/zed-i18n
           chmod +x release-artifacts/zed-i18n
           tar -czf release-artifacts/zed-i18n-linux-x64.tar.gz -C release-artifacts zed-i18n
-
-      - name: Push synced i18n branch
-        run: git push origin i18n
-
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
           TAG="i18n-$(date +%Y%m%d)-${{ steps.sync.outputs.head }}"
           gh release create "$TAG" \
             --title "Zed i18n $TAG" \
-            --notes "Auto-synced from upstream. English default; set ZED_I18N_LANG=zh-CN for Chinese UI." \
+            --notes "Auto-synced from upstream. Set ZED_I18N_LANG=zh-CN or use Settings > General > Interface Language (restart required)." \
             release-artifacts/*
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          git push origin i18n
+
+      - name: Email report
+        if: always()
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          SYNC_EXIT: ${{ steps.sync.outputs.exit_code }}
+          BUILD_EXIT: ${{ steps.build.outputs.exit_code }}
+          RELEASE_TAG: ${{ steps.publish.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import os, smtplib, sys
+          from email.message import EmailMessage
+          from pathlib import Path
+
+          sync_exit = os.environ.get("SYNC_EXIT", "?")
+          build_exit = os.environ.get("BUILD_EXIT", "?")
+          tag = os.environ.get("RELEASE_TAG", "")
+          ok = sync_exit == "0" and build_exit == "0"
+          status = "SUCCESS" if ok else "FAILED"
+
+          report = Path("/tmp/i18n-report.md")
+          sync_table = report.read_text() if report.exists() else "(no sync report)"
+
+          body = "\n".join([
+              f"Zed i18n 自动同步与构建：{status}",
+              "",
+              f"同步结果：{sync_exit}",
+              f"编译结果：{build_exit}",
+              f"Release：{tag or '未发布'}",
+              f"详情：{os.environ.get('RUN_URL', '')}",
+              "",
+              "同步检查明细：",
+              sync_table,
+          ])
+          msg = EmailMessage()
+          msg["Subject"] = f"[Zed i18n] {status} - {os.environ.get('RELEASE_TAG') or 'sync report'}"
+          msg["From"] = os.environ["SMTP_USER"]
+          msg["To"] = os.environ["MAIL_TO"]
+          msg.set_content(body)
+
+          try:
+              port = int(os.environ.get("SMTP_PORT", "587"))
+              with smtplib.SMTP(os.environ["SMTP_HOST"], port, timeout=30) as smtp:
+                  smtp.starttls()
+                  smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+                  smtp.send_message(msg)
+              print("Report email sent")
+          except Exception as exc:
+              print(f"Failed to send report email: {exc}", file=sys.stderr)
+              sys.exit(1)
+          PY
