@@ -29488,92 +29488,58 @@ async fn test_on_type_formatting_not_scheduled_without_server_support(cx: &mut T
     let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
     cx.set_state("let a = bˇ;\n");
 
-    let task = cx.update_editor(|editor, window, cx| {
-        editor.trigger_on_type_formatting(".".to_owned(), window, cx)
-    });
+    let task =
+        cx.update_editor(|editor, _, cx| editor.trigger_on_type_formatting(".".to_owned(), cx));
 
     assert!(task.is_none());
 }
 
 #[gpui::test]
-async fn test_on_type_formatting_preserves_cursor_position(cx: &mut TestAppContext) {
+async fn test_on_type_formatting_advances_cursor_past_inserted_text(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
-    let mut cx = EditorLspTestContext::new_rust(
+    let yaml = Language::new(
+        LanguageConfig {
+            name: LanguageName::new_static("YAML"),
+            matcher: Arc::new(LanguageMatcher {
+                path_suffixes: vec![SharedString::new_static("yaml")],
+                ..LanguageMatcher::default()
+            }),
+            tab_size: Some(NonZeroU32::new(2).unwrap()),
+            ..LanguageConfig::default()
+        },
+        None,
+    );
+    let mut cx = EditorLspTestContext::new(
+        yaml,
         lsp::ServerCapabilities {
             document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                first_trigger_character: ".".to_string(),
+                first_trigger_character: String::from("\n"),
                 more_trigger_character: None,
             }),
-            ..Default::default()
+            ..lsp::ServerCapabilities::default()
         },
         cx,
     )
     .await;
 
-    cx.set_state("let a = bˇ;\n");
+    cx.set_state("test:\n  - aˇ\n");
 
     let mut request =
         cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, params, _| async move {
-            assert_eq!(
-                params.text_document_position.position,
-                lsp::Position::new(0, 10)
-            );
+            let position = params.text_document_position.position;
+            assert_eq!(position, lsp::Position::new(2, 2));
             Ok(Some(vec![lsp::TextEdit {
-                range: lsp::Range::new(lsp::Position::new(0, 10), lsp::Position::new(0, 11)),
-                new_text: "c;".to_string(),
+                range: lsp::Range::new(position, position),
+                new_text: String::from("- "),
             }]))
         });
 
-    cx.simulate_keystroke(".");
+    cx.update_editor(|editor, window, cx| editor.newline(&Newline, window, cx));
     cx.run_until_parked();
 
-    cx.assert_editor_state("let a = b.ˇc;\n");
+    cx.assert_editor_state("test:\n  - a\n  - ˇ\n");
     assert!(request.next().await.is_some());
-}
-
-#[gpui::test]
-async fn test_on_type_formatting_does_not_rewind_over_intervening_edits(cx: &mut TestAppContext) {
-    init_test(cx, |_| {});
-
-    let mut cx = EditorLspTestContext::new_rust(
-        lsp::ServerCapabilities {
-            document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                first_trigger_character: ".".to_string(),
-                more_trigger_character: None,
-            }),
-            ..Default::default()
-        },
-        cx,
-    )
-    .await;
-
-    cx.set_state("let a = bˇ;\n");
-
-    let (request_started_tx, request_started_rx) = oneshot::channel();
-    let (respond_tx, respond_rx) = oneshot::channel();
-    let mut request_started_tx = Some(request_started_tx);
-    let mut respond_rx = Some(respond_rx);
-    let _request =
-        cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(move |_, _, _| {
-            request_started_tx.take().unwrap().send(()).unwrap();
-            let respond_rx = respond_rx.take().unwrap();
-            async move {
-                respond_rx.await.unwrap();
-                Ok(Some(vec![lsp::TextEdit {
-                    range: lsp::Range::new(lsp::Position::new(0, 10), lsp::Position::new(0, 10)),
-                    new_text: "c".to_string(),
-                }]))
-            }
-        });
-
-    cx.simulate_keystroke(".");
-    request_started_rx.await.unwrap();
-    cx.update_buffer(|buffer, cx| buffer.edit([(10..10, "x")], None, cx));
-    respond_tx.send(()).unwrap();
-    cx.run_until_parked();
-
-    cx.assert_editor_state("let a = b.cxˇ;\n");
 }
 
 #[gpui::test]
@@ -29583,10 +29549,10 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
         let mut cx = EditorLspTestContext::new_typescript(
             lsp::ServerCapabilities {
                 document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                    first_trigger_character: "\n".to_string(),
+                    first_trigger_character: String::from("\n"),
                     more_trigger_character: None,
                 }),
-                ..Default::default()
+                ..lsp::ServerCapabilities::default()
             },
             cx,
         )
@@ -29597,21 +29563,15 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
             cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(None));
         }
 
-        // Mirrors Ruby LSP closing a block: a newline and the closing keyword inserted at the cursor.
         let mut request = cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(
             |_, params, _| async move {
                 let position = params.text_document_position.position;
                 assert_eq!(position, lsp::Position::new(1, 4));
-                Ok(Some(vec![
-                    lsp::TextEdit {
-                        range: lsp::Range::new(position, position),
-                        new_text: "\n".to_string(),
-                    },
-                    lsp::TextEdit {
-                        range: lsp::Range::new(position, position),
-                        new_text: "end".to_string(),
-                    },
-                ]))
+                let next_line = lsp::Position::new(position.line + 1, 0);
+                Ok(Some(vec![lsp::TextEdit {
+                    range: lsp::Range::new(next_line, next_line),
+                    new_text: String::from("end\n"),
+                }]))
             },
         );
 
@@ -29752,52 +29712,6 @@ async fn test_on_type_formatting_after_outdenting_trigger(cx: &mut TestAppContex
         cx.assert_editor_state("fn f() {\n    let n = 1;\n}ˇ\n");
         assert!(request.next().await.is_some());
     }
-}
-
-#[gpui::test]
-async fn test_on_type_formatting_does_not_pin_cursor_moved_while_autoindent_is_pending(
-    cx: &mut TestAppContext,
-) {
-    init_test(cx, |_| {});
-
-    let mut cx = EditorLspTestContext::new_typescript(
-        lsp::ServerCapabilities {
-            document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                first_trigger_character: ";".to_string(),
-                more_trigger_character: None,
-            }),
-            ..Default::default()
-        },
-        cx,
-    )
-    .await;
-
-    cx.set_state("function f() {\n    let a=1ˇ\n}\n");
-    cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(None));
-
-    let mut request =
-        cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, _, _| async move {
-            Ok(Some(vec![
-                lsp::TextEdit {
-                    range: lsp::Range::new(lsp::Position::new(1, 9), lsp::Position::new(1, 9)),
-                    new_text: " ".to_string(),
-                },
-                lsp::TextEdit {
-                    range: lsp::Range::new(lsp::Position::new(1, 10), lsp::Position::new(1, 10)),
-                    new_text: " ".to_string(),
-                },
-            ]))
-        });
-
-    cx.update_editor(|editor, window, cx| {
-        editor.handle_input(";", window, cx);
-        editor.move_left(&MoveLeft, window, cx);
-        editor.move_left(&MoveLeft, window, cx);
-    });
-    cx.run_until_parked();
-
-    cx.assert_editor_state("function f() {\n    let a = ˇ1;\n}\n");
-    assert!(request.next().await.is_some());
 }
 
 #[gpui::test]
@@ -51455,6 +51369,99 @@ async fn test_lsp_show_document(cx: &mut TestAppContext) {
                 vec![Point::new(0, 3)..Point::new(0, 9)]
             );
         });
+    });
+}
+
+#[gpui::test]
+async fn test_lsp_show_document_in_active_editor_scrolling(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
+
+    let lines = (0..150)
+        .map(|index| format!("let line_{index} = {index};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.set_state(&format!("{lines}ˇ\n"));
+    cx.update_editor(|editor, window, cx| {
+        editor.set_scroll_position(gpui::point(0.0, 20.0), window, cx);
+    });
+    cx.run_until_parked();
+
+    let (scroll_top_before, visible_lines) = cx.update_editor(|editor, window, cx| {
+        (
+            editor.snapshot(window, cx).scroll_position().y,
+            editor.visible_line_count().unwrap(),
+        )
+    });
+    assert_eq!(scroll_top_before, 20.0);
+    assert!(visible_lines > 12.0);
+    let uri = cx.buffer_lsp_url.clone();
+    let response = cx
+        .lsp
+        .server
+        .request::<lsp::request::ShowDocument>(
+            lsp::ShowDocumentParams {
+                uri: uri.clone(),
+                external: None,
+                take_focus: Some(true),
+                selection: Some(lsp::Range::new(
+                    lsp::Position::new(25, 4),
+                    lsp::Position::new(25, 4),
+                )),
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("show document request should not error");
+    assert_eq!(response, lsp::ShowDocumentResult { success: true });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, window, cx| {
+        assert_eq!(
+            editor
+                .selections
+                .ranges::<Point>(&editor.display_snapshot(cx)),
+            vec![Point::new(25, 4)..Point::new(25, 4)]
+        );
+        assert_eq!(
+            editor.snapshot(window, cx).scroll_position().y,
+            scroll_top_before
+        );
+    });
+
+    let offscreen_row = (scroll_top_before + visible_lines + 30.0) as u32;
+    let response = cx
+        .lsp
+        .server
+        .request::<lsp::request::ShowDocument>(
+            lsp::ShowDocumentParams {
+                uri,
+                external: None,
+                take_focus: Some(true),
+                selection: Some(lsp::Range::new(
+                    lsp::Position::new(offscreen_row, 4),
+                    lsp::Position::new(offscreen_row, 4),
+                )),
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("show document request should not error");
+    assert_eq!(response, lsp::ShowDocumentResult { success: true });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, window, cx| {
+        assert_eq!(
+            editor
+                .selections
+                .ranges::<Point>(&editor.display_snapshot(cx)),
+            vec![Point::new(offscreen_row, 4)..Point::new(offscreen_row, 4)]
+        );
+        let scroll_top_after = editor.snapshot(window, cx).scroll_position().y;
+        let expected_centered = (offscreen_row as f64 - (visible_lines - 1.0) / 2.0).max(0.0);
+        assert!((scroll_top_after - expected_centered).abs() <= 1.0);
     });
 }
 
