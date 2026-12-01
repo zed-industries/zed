@@ -1347,7 +1347,6 @@ impl SettingsObserver {
             };
 
             let entry_removed = change == &PathChange::Removed;
-            let excluded_from_worktree = worktree.read(cx).entry_for_path(path).is_none();
             let fs = fs.clone();
             let abs_path = worktree.read(cx).absolutize(path);
             let abs_path_for_watcher = abs_path.clone();
@@ -1356,9 +1355,7 @@ impl SettingsObserver {
                 let preserve_excluded_settings = entry_removed
                     && kind == LocalSettingsKind::Settings
                     && file_exists;
-                let watch_excluded_settings = entry_removed
-                    && kind == LocalSettingsKind::Settings
-                    && excluded_from_worktree;
+                let watch_excluded_settings = preserve_excluded_settings;
                 let settings_deleted = entry_removed && !preserve_excluded_settings;
                 (
                     settings_dir,
@@ -1477,8 +1474,10 @@ impl SettingsObserver {
             return;
         }
         let watch_root = worktree.read(cx).abs_path().to_path_buf();
+        let settings_path = settings_dir.join(local_settings_file_relative_path());
         let (mut contents_rx, watcher_task) =
             watch_config_file_with_replacements(cx.background_executor(), fs, abs_path, watch_root);
+        let watcher_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let _watcher_task = watcher_task;
             while let Some(contents) = contents_rx.next().await {
@@ -1493,9 +1492,10 @@ impl SettingsObserver {
                 else {
                     break;
                 };
+                let is_absence = contents.is_none();
                 this.update(cx, |this, cx| {
                     this.update_settings(
-                        worktree,
+                        worktree.clone(),
                         [(
                             LocalSettingsPath::InWorktree(settings_dir.clone()),
                             LocalSettingsKind::Settings,
@@ -1506,6 +1506,19 @@ impl SettingsObserver {
                     );
                 })
                 .log_err();
+
+                let still_excluded = worktree.read_with(cx, |worktree, _| {
+                    worktree
+                        .settings()
+                        .is_path_excluded(settings_path.as_rel_path())
+                });
+                if is_absence && !still_excluded {
+                    this.update(cx, |this, _| {
+                        this.excluded_settings_watchers.remove(&watcher_key);
+                    })
+                    .log_err();
+                    break;
+                }
             }
         });
         self.excluded_settings_watchers.insert(key, task);

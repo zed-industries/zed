@@ -128,6 +128,46 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_watch_config_file_with_replacements_skips_poll_target_parent(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let settings_path = PathBuf::from("/repo/.zed/settings.json");
+
+        fs.insert_tree(
+            Path::new("/"),
+            json!({
+                "repo": {},
+                "mnt": {
+                    "team": {
+                        "config": {
+                            "settings.json": "A"
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        fs.create_symlink(Path::new("/repo/.zed"), PathBuf::from("/mnt/team/config"))
+            .await
+            .unwrap();
+        fs.set_requires_poll_watcher("/mnt/team", true);
+
+        let (mut rx, _task) = watch_config_file_with_replacements(
+            &cx.background_executor,
+            fs.clone(),
+            settings_path,
+            PathBuf::from("/repo"),
+        );
+        assert_contents(rx.next().await, Some(Some("A")));
+
+        let watch_calls = fs.watch_calls();
+        assert!(watch_calls.contains(&PathBuf::from("/mnt/team/config")));
+        assert!(!watch_calls.contains(&PathBuf::from("/mnt/team")));
+    }
+
+    #[gpui::test]
     async fn test_watch_config_file_with_replacements_reports_presence_and_absence(
         cx: &mut TestAppContext,
     ) {
@@ -428,6 +468,7 @@ pub fn watch_config_file_with_replacements(
                     }
                     if let Some(grandparent) = parent.parent()
                         && !watch_root.starts_with(grandparent)
+                        && !fs.requires_poll_watcher(grandparent)
                     {
                         lifecycle_paths.push(grandparent.to_path_buf());
                     }

@@ -53,7 +53,7 @@ use text::LineEnding;
 #[cfg(feature = "test-support")]
 mod fake_git_repo;
 #[cfg(feature = "test-support")]
-use collections::{BTreeMap, btree_map};
+use collections::{BTreeMap, HashSet, btree_map};
 #[cfg(feature = "test-support")]
 pub use fake_git_repo::FakeBlobReadGate;
 #[cfg(feature = "test-support")]
@@ -1629,6 +1629,7 @@ struct FakeFsState {
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
     remove_dir_errors: std::collections::HashMap<PathBuf, String>,
     case_sensitive: bool,
+    poll_watcher_paths: HashSet<PathBuf>,
     // Keyed by inode because, as on a real file system, a lock belongs to the file
     // rather than its path: a file created in place of a removed one is unlocked.
     file_locks: std::collections::HashMap<u64, FakeFileLockHolders>,
@@ -2046,7 +2047,6 @@ impl FakeFsState {
     }
 }
 
-
 #[cfg(feature = "test-support")]
 struct FakeWatchBackend {
     state: Arc<Mutex<FakeFsState>>,
@@ -2105,8 +2105,7 @@ pub static FS_DOT_GIT: std::sync::LazyLock<&'static OsStr> =
 
 #[cfg(feature = "test-support")]
 impl FakeFs {
-    /// We need to use something large enough for Windows and Unix to consider this a new file.
-    /// https://doc.rust-lang.org/nightly/std/time/struct.SystemTime.html#platform-specific-behavior
+    
     const SYSTEMTIME_INTERVAL: Duration = Duration::from_nanos(100);
 
     pub fn new(executor: gpui::BackgroundExecutor) -> Arc<Self> {
@@ -2132,6 +2131,7 @@ impl FakeFs {
             trash: Mutex::new(SlotMap::with_key()),
             remove_dir_errors: Default::default(),
             case_sensitive: true,
+            poll_watcher_paths: HashSet::default(),
             file_locks: Default::default(),
             file_lock_waiters: Vec::new(),
         }));
@@ -2158,6 +2158,16 @@ impl FakeFs {
     /// Configures whether the fake filesystem reports as case-sensitive.
     pub fn set_case_sensitive(&self, case_sensitive: bool) {
         self.state.lock().case_sensitive = case_sensitive;
+    }
+
+    pub fn set_requires_poll_watcher(&self, path: impl AsRef<Path>, requires: bool) {
+        let path = normalize_path(path.as_ref());
+        let mut state = self.state.lock();
+        if requires {
+            state.poll_watcher_paths.insert(path);
+        } else {
+            state.poll_watcher_paths.remove(&path);
+        }
     }
 
     pub fn set_next_mtime(&self, next_mtime: SystemTime) {
@@ -3844,8 +3854,11 @@ impl Fs for FakeFs {
         self.state.lock().case_sensitive
     }
 
-    fn requires_poll_watcher(&self, _path: &Path) -> bool {
-        false
+    fn requires_poll_watcher(&self, path: &Path) -> bool {
+        self.state
+            .lock()
+            .poll_watcher_paths
+            .contains(&normalize_path(path))
     }
 
     fn is_fake(&self) -> bool {
@@ -3953,9 +3966,7 @@ pub async fn copy_recursive<'a>(
     Ok(())
 }
 
-/// Recursively reads all of the paths in the given directory.
-///
-/// Returns a vector of tuples of (path, is_dir).
+/
 pub async fn read_dir_items<'a>(fs: &'a dyn Fs, source: &'a Path) -> Result<Vec<(PathBuf, bool)>> {
     let mut items = Vec::new();
     read_recursive(fs, source, &mut items).await?;

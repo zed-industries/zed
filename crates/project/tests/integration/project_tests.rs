@@ -1463,6 +1463,11 @@ async fn test_deleting_excluded_settings_file_clears_settings(cx: &mut gpui::Tes
         );
     });
 
+    assert!(
+        !fs.registered_watch_paths()
+            .contains(&PathBuf::from(path!("/dir/.zed/settings.json")))
+    );
+
     fs.insert_file(
         path!("/dir/.zed/settings.json"),
         br#"{ "file_scan_exclusions": [".zed"], "tab_size": 16 }"#.to_vec(),
@@ -1492,6 +1497,58 @@ async fn test_deleting_excluded_settings_file_clears_settings(cx: &mut gpui::Tes
             2
         );
     });
+}
+
+#[gpui::test]
+async fn test_deleting_local_settings_does_not_install_watchers(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "one": {
+                ".zed": {
+                    "settings.json": r#"{ "tab_size": 2 }"#,
+                },
+            },
+            "two": {
+                ".zed": {
+                    "settings.json": r#"{ "tab_size": 3 }"#,
+                },
+            },
+        }),
+    )
+    .await;
+
+    let _project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    cx.run_until_parked();
+
+    fs.remove_file(
+        path!("/dir/one/.zed/settings.json").as_ref(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    fs.remove_file(
+        path!("/dir/two/.zed/settings.json").as_ref(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+
+    let watch_calls = fs.watch_calls();
+    assert!(
+        !watch_calls.contains(&PathBuf::from(path!("/dir/one/.zed/settings.json"))),
+        "unexpected watcher for {path:?}",
+        path = path!("/dir/one/.zed/settings.json")
+    );
+    assert!(
+        !watch_calls.contains(&PathBuf::from(path!("/dir/two/.zed/settings.json"))),
+        "unexpected watcher for {path:?}",
+        path = path!("/dir/two/.zed/settings.json")
+    );
 }
 
 #[gpui::test]
