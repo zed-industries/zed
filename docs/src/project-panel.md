@@ -29,6 +29,7 @@ to `false` to open permanent tabs with a single click or {#action project_panel:
 ({#kb project_panel::Open}).
 
 On macOS, select a local file and press `Cmd+Y` to preview it with Quick Look.
+Press `Cmd+Y` again or press `Escape` to close the preview.
 You can also choose **Quick Look** from the file's context menu.
 To use Space for Quick Look on files and keep using Space to expand or collapse
 folders, add this binding to your keymap.

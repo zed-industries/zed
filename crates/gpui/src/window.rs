@@ -3476,6 +3476,7 @@ impl Window {
     }
 
     /// Shows the system preview for a local file on platforms that support it.
+    /// On macOS, requesting the same file again from the owning window dismisses its preview.
     pub fn preview_file(&self, path: &std::path::Path) {
         self.platform_window.preview_file(path);
     }

@@ -108,7 +108,6 @@ unsafe fn build_classes() {
         VIEW_CLASS = {
             let mut decl = ClassBuilder::new(c"GPUIView", class!(NSView)).unwrap();
             decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
-            crate::quick_look::register(&mut decl);
             decl.add_method(sel!(dealloc), dealloc_view as extern "C" fn(_, Sel));
 
             decl.add_method(
@@ -273,6 +272,7 @@ unsafe fn build_classes() {
                 character_index_for_point as extern "C" fn(_, Sel, NSPoint) -> NSUInteger,
             );
             native_views::add_view_methods(&mut decl);
+            crate::quick_look::add_view_methods(&mut decl);
             decl.register()
         };
         BLURRED_VIEW_CLASS = {
@@ -2004,6 +2004,14 @@ impl PlatformWindow for MacWindow {
             return;
         };
         let this = self.0.lock();
+        // A held shortcut can keep sending key-downs to this window after the panel closes.
+        if this
+            .native_window()
+            .currentEvent()
+            .is_some_and(|event| event.r#type() == NSEventType::KeyDown && event.isARepeat())
+        {
+            return;
+        }
         let view = this.native_view;
         let closed = this.closed.clone();
         this.foreground_executor

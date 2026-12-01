@@ -1,3 +1,5 @@
+use crate::events::parse_keystroke;
+use gpui::{Keystroke, Modifiers};
 use objc2::{
     ffi::{
         OBJC_ASSOCIATION_RETAIN_NONATOMIC, class_addProtocol, objc_getAssociatedObject,
@@ -8,32 +10,28 @@ use objc2::{
     runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel},
     sel,
 };
+use objc2_app_kit::{NSEvent, NSEventType};
 use objc2_foundation::{NSBundle, NSInteger, NSURL, ns_string};
 use std::{ptr, sync::LazyLock};
 
-struct QuickLook {
-    _bundle: Retained<NSBundle>,
-    panel_class: &'static AnyClass,
-}
-
-static QUICK_LOOK: LazyLock<Option<QuickLook>> = LazyLock::new(|| {
+static PANEL_CLASS: LazyLock<Option<&'static AnyClass>> = LazyLock::new(|| {
     let bundle = NSBundle::bundleWithPath(ns_string!(
         "/System/Library/Frameworks/QuickLookUI.framework"
     ))?;
     let panel_class = bundle.classNamed(ns_string!("QLPreviewPanel"))?;
     let view_class = AnyClass::get(c"GPUIView")?;
-    let protocol = AnyProtocol::get(c"QLPreviewPanelDataSource")?;
-    // The protocol may only become available after classNamed: loads QuickLookUI.
-    // SAFETY: register installs both data source methods before GPUIView is registered.
-    if !view_class.conforms_to(protocol)
-        && !unsafe { class_addProtocol(ptr::from_ref(view_class).cast_mut(), protocol) }.as_bool()
-    {
-        return None;
+    // These protocols may only become available after classNamed: loads QuickLookUI.
+    for name in [c"QLPreviewPanelDataSource", c"QLPreviewPanelDelegate"] {
+        let protocol = AnyProtocol::get(name)?;
+        // SAFETY: add_view_methods installs the data source and delegate methods on GPUIView.
+        if !view_class.conforms_to(protocol)
+            && !unsafe { class_addProtocol(ptr::from_ref(view_class).cast_mut(), protocol) }
+                .as_bool()
+        {
+            return None;
+        }
     }
-    Some(QuickLook {
-        _bundle: bundle,
-        panel_class,
-    })
+    Some(panel_class)
 });
 
 // The view owns its file URL independently of MacWindowState. AppKit can query the
@@ -57,9 +55,9 @@ fn item(view: &AnyObject) -> *const AnyObject {
     unsafe { objc_getAssociatedObject(view, (&raw const PREVIEW_ITEM_KEY).cast()) }
 }
 
-pub(super) fn register(view: &mut ClassBuilder) {
+pub(super) fn add_view_methods(view: &mut ClassBuilder) {
     // SAFETY: the signatures below match NSResponder's preview panel control
-    // methods and the two required QLPreviewPanelDataSource methods.
+    // methods and the QLPreviewPanelDataSource and QLPreviewPanelDelegate methods.
     unsafe {
         view.add_method(
             sel!(acceptsPreviewPanelControl:),
@@ -78,7 +76,16 @@ pub(super) fn register(view: &mut ClassBuilder) {
             sel!(previewPanel:previewItemAtIndex:),
             item_at as extern "C" fn(_, _, _, _) -> _,
         );
+        view.add_method(
+            sel!(previewPanel:handleEvent:),
+            handle_event as extern "C" fn(_, _, _, _) -> _,
+        );
     }
+}
+
+fn controls_panel(view: &AnyObject, panel: &AnyObject) -> bool {
+    let controller: *const AnyObject = unsafe { msg_send![panel, currentController] };
+    ptr::eq(controller, view)
 }
 
 pub(super) fn show(view: &AnyObject, url: &NSURL) {
@@ -93,37 +100,52 @@ pub(super) fn show(view: &AnyObject, url: &NSURL) {
         if !is_key {
             return;
         }
-        let Some(quick_look) = QUICK_LOOK.as_ref() else {
+        let Some(panel_class) = *PANEL_CLASS else {
             log::warn!("Quick Look preview panel is unavailable");
             return;
         };
-        let panel: Retained<AnyObject> = msg_send![quick_look.panel_class, sharedPreviewPanel];
+        let panel: Retained<AnyObject> = msg_send![panel_class, sharedPreviewPanel];
+        let was_visible: bool = msg_send![&*panel, isVisible];
+        if was_visible
+            && controls_panel(view, &panel)
+            && item(view).cast::<NSURL>().as_ref() == Some(url)
+        {
+            let _: () = msg_send![&*panel, close];
+            return;
+        }
         set_item(view, Some(url));
         let _: () = msg_send![&*panel, updateController];
+        if was_visible && !controls_panel(view, &panel) {
+            set_item(view, None);
+            return;
+        }
+        // A hidden panel can pick its controller only when it is ordered front.
         let _: () = msg_send![&*panel, makeKeyAndOrderFront: view];
         let controller: *const AnyObject = msg_send![&*panel, currentController];
         if ptr::eq(controller, view) {
             let _: () = msg_send![&*panel, reloadData];
         } else {
             set_item(view, None);
+            if !was_visible && controller.is_null() {
+                let _: () = msg_send![&*panel, close];
+            }
         }
     }
 }
 
 pub(super) fn window_will_close(view: &AnyObject) {
-    let Some(Some(quick_look)) = LazyLock::get(&QUICK_LOOK) else {
+    let Some(&Some(panel_class)) = LazyLock::get(&PANEL_CLASS) else {
         return;
     };
     set_item(view, None);
     // SAFETY: close_window runs on the main thread while the window still owns its view.
-    // Quick Look's dataSource is an unretained pointer and the panel is shared by all windows.
+    // The shared panel's data source and delegate are unretained.
     unsafe {
-        let exists: bool = msg_send![quick_look.panel_class, sharedPreviewPanelExists];
+        let exists: bool = msg_send![panel_class, sharedPreviewPanelExists];
         if exists {
-            let panel: Retained<AnyObject> = msg_send![quick_look.panel_class, sharedPreviewPanel];
-            let controller: *const AnyObject = msg_send![&*panel, currentController];
-            if ptr::eq(controller, view) {
-                let _: () = msg_send![&*panel, setDataSource: ptr::null_mut::<AnyObject>()];
+            let panel: Retained<AnyObject> = msg_send![panel_class, sharedPreviewPanel];
+            if controls_panel(view, &panel) {
+                set_data_source_and_delegate(&panel, None);
                 // Without closing the panel, updateController can leave the empty panel
                 // visible with the closing view still installed as its controller.
                 let _: () = msg_send![&*panel, close];
@@ -138,14 +160,46 @@ extern "C" fn accepts(view: &AnyObject, _: Sel, _: &AnyObject) -> Bool {
 }
 
 extern "C" fn begin(view: &AnyObject, _: Sel, panel: &AnyObject) {
-    unsafe { msg_send![panel, setDataSource: view] }
+    set_data_source_and_delegate(panel, Some(view));
 }
 
 extern "C" fn end(view: &AnyObject, _: Sel, panel: &AnyObject) {
-    unsafe {
-        let _: () = msg_send![panel, setDataSource: ptr::null_mut::<AnyObject>()];
-    }
+    set_data_source_and_delegate(panel, None);
     set_item(view, None);
+}
+
+fn set_data_source_and_delegate(panel: &AnyObject, view: Option<&AnyObject>) {
+    unsafe {
+        let _: () = msg_send![panel, setDataSource: view];
+        let _: () = msg_send![panel, setDelegate: view];
+    }
+}
+
+extern "C" fn handle_event(view: &AnyObject, _: Sel, panel: &AnyObject, event: &NSEvent) -> Bool {
+    if event.r#type() != NSEventType::KeyDown {
+        return Bool::NO;
+    }
+    let is_key: bool = unsafe { msg_send![panel, isKeyWindow] };
+    if !is_key || !controls_panel(view, panel) {
+        return Bool::NO;
+    }
+    Bool::new(handle_dismiss_shortcut(
+        &parse_keystroke(event),
+        event.isARepeat(),
+        || unsafe {
+            let _: () = msg_send![panel, close];
+        },
+    ))
+}
+
+fn handle_dismiss_shortcut(keystroke: &Keystroke, is_repeat: bool, close: impl FnOnce()) -> bool {
+    if keystroke.modifiers != Modifiers::command() || keystroke.key != "y" {
+        return false;
+    }
+    if !is_repeat {
+        close();
+    }
+    true
 }
 
 extern "C" fn count(view: &AnyObject, _: Sel, _: &AnyObject) -> NSInteger {
@@ -165,6 +219,27 @@ extern "C" fn item_at(view: &AnyObject, _: Sel, _: &AnyObject, index: NSInteger)
 mod tests {
     use super::*;
     use objc2::{rc::autoreleasepool, runtime::NSObject};
+
+    #[test]
+    fn quick_look_dismisses_on_cmd_y_and_consumes_repeats() {
+        for (shortcut, is_repeat, expected_handled, expected_closed) in [
+            ("cmd-y", false, true, true),
+            ("cmd-y", true, true, false),
+            ("cmd-shift-y", false, false, false),
+            ("y", false, false, false),
+            ("cmd-x", false, false, false),
+            ("space", true, false, false),
+        ] {
+            let keystroke = Keystroke::parse(shortcut).expect("valid shortcut");
+            let mut closed = false;
+            let handled = handle_dismiss_shortcut(&keystroke, is_repeat, || closed = true);
+            assert_eq!(
+                (handled, closed),
+                (expected_handled, expected_closed),
+                "{shortcut}, repeat={is_repeat}"
+            );
+        }
+    }
 
     #[test]
     fn quick_look_keeps_preview_items_scoped_to_their_owner() {
@@ -187,14 +262,20 @@ mod tests {
     }
 
     #[test]
-    fn quick_look_loads_its_panel_and_registers_the_view_as_a_data_source() {
+    fn quick_look_loads_its_panel_and_registers_the_view_protocols() {
         autoreleasepool(|_| {
-            let quick_look = QUICK_LOOK.as_ref().expect("load QuickLookUI");
-            assert_eq!(quick_look.panel_class.name(), c"QLPreviewPanel");
+            let panel_class = PANEL_CLASS.expect("load QuickLookUI");
+            assert_eq!(panel_class.name(), c"QLPreviewPanel");
             let view_class = AnyClass::get(c"GPUIView").expect("GPUIView class");
-            let protocol =
-                AnyProtocol::get(c"QLPreviewPanelDataSource").expect("data source protocol");
-            assert!(view_class.conforms_to(protocol));
+            for name in [c"QLPreviewPanelDataSource", c"QLPreviewPanelDelegate"] {
+                let protocol = AnyProtocol::get(name).expect("preview panel protocol");
+                assert!(view_class.conforms_to(protocol));
+            }
+            assert!(
+                view_class
+                    .instance_method(sel!(previewPanel:handleEvent:))
+                    .is_some()
+            );
         });
     }
 }
