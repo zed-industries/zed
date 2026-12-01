@@ -149,4 +149,52 @@ mod tests {
         LOCALE_INDEX.store(0, Ordering::Relaxed);
         assert_eq!(translate("Open"), "Open");
     }
+
+    #[test]
+    fn settings_file_switches_locale_and_translates() {
+        use std::fs;
+
+        // SAFETY: single-threaded test run; ensure no env override leaks in.
+        unsafe { std::env::remove_var("ZED_I18N_LANG") };
+        let dir = std::env::temp_dir().join("zed_i18n_test_settings");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"ui_language": "chinese_simplified"}"#).unwrap();
+
+        initialize(Some(&path));
+        assert_eq!(current_locale(), "zh-CN");
+        assert_eq!(translate("Cancel"), "取消");
+        assert_eq!(translate("Open File"), "打开文件");
+        assert_eq!(translate("Interface Language"), "界面语言");
+
+        // Unknown source text passes through unchanged.
+        assert_eq!(translate("Some Untranslated Text 12345"), "Some Untranslated Text 12345");
+
+        LOCALE_INDEX.store(0, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn env_var_overrides_settings_file() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join("zed_i18n_test_env");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"ui_language": "english"}"#).unwrap();
+
+        // SAFETY: this test runs with --test-threads=1 and no other thread
+        // reads the environment during the brief window.
+        unsafe {
+            std::env::set_var("ZED_I18N_LANG", "japanese");
+        }
+        initialize(Some(&path));
+        assert_eq!(current_locale(), "ja");
+        unsafe {
+            std::env::remove_var("ZED_I18N_LANG");
+        }
+
+        LOCALE_INDEX.store(0, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
 }
