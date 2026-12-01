@@ -20,7 +20,8 @@ use terminal::{
     terminal_settings::TerminalSettings,
 };
 use util::{
-    command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
+    command::new_std_command, get_default_system_shell, get_system_shell, maybe, paths::PathStyle,
+    rel_path::RelPath,
 };
 
 use crate::{Project, ProjectPath};
@@ -146,8 +147,9 @@ impl Project {
                         .await
                         .ok();
                     let lister = language?.toolchain_lister()?;
-                    let future =
-                        cx.update(|cx| lister.activation_script(&toolchain, shell_kind, cx));
+                    let future = cx.update(|cx| {
+                        lister.activation_script(&toolchain, shell_kind, path_style, cx)
+                    });
                     return Some(future.await);
                 }
                 None
@@ -400,8 +402,8 @@ impl Project {
             } else {
                 None
             };
-            let shell_program = remote_shell.as_ref().map(Shell::program).unwrap_or(shell);
-            let shell_kind = ShellKind::new(&shell_program, path_style.is_windows());
+            let shell_kind =
+                terminal_activation_shell_kind(&shell, remote_shell.as_ref(), path_style);
             let mut env = env_task.await.unwrap_or_default();
             env.extend(settings.env);
 
@@ -415,8 +417,9 @@ impl Project {
                         .await
                         .ok();
                     let lister = language?.toolchain_lister()?;
-                    let future =
-                        cx.update(|cx| lister.activation_script(&toolchain, shell_kind, cx));
+                    let future = cx.update(|cx| {
+                        lister.activation_script(&toolchain, shell_kind, path_style, cx)
+                    });
                     return Some(future.await);
                 }
                 None
@@ -637,6 +640,19 @@ impl Project {
     }
 }
 
+fn terminal_activation_shell_kind(
+    system_shell: &str,
+    remote_shell: Option<&Shell>,
+    path_style: PathStyle,
+) -> ShellKind {
+    let program = match remote_shell {
+        Some(Shell::Program(program) | Shell::WithArguments { program, .. }) => program,
+        // A remote Shell::System uses the shell reported by the connection, not the frontend's.
+        Some(Shell::System) | None => system_shell,
+    };
+    ShellKind::new(program, path_style.is_windows())
+}
+
 fn create_remote_shell(
     spawn_command: Option<(&String, &Vec<String>)>,
     mut env: HashMap<String, String>,
@@ -753,6 +769,28 @@ mod tests {
             shell: Shell::Program("cmd.exe".to_string()),
             ..SpawnInTerminal::default()
         }
+    }
+
+    #[test]
+    fn remote_terminal_activation_uses_remote_shell() {
+        for (program, kind) in [
+            ("/bin/bash", ShellKind::Posix),
+            ("/usr/bin/fish", ShellKind::Fish),
+        ] {
+            assert_eq!(
+                terminal_activation_shell_kind(program, Some(&Shell::System), PathStyle::Unix),
+                kind,
+            );
+        }
+        let explicit_shell = Shell::WithArguments {
+            program: "/usr/bin/nu".into(),
+            args: vec!["--login".into()],
+            title_override: None,
+        };
+        assert_eq!(
+            terminal_activation_shell_kind("/usr/bin/fish", Some(&explicit_shell), PathStyle::Unix),
+            ShellKind::Nushell,
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use futures::future::BoxFuture;
 use gpui::{App, AsyncApp};
 use settings::WorktreeId;
 use task::ShellKind;
-use util::rel_path::RelPath;
+use util::{paths::PathStyle, rel_path::RelPath};
 
 use crate::LanguageName;
 
@@ -38,10 +38,12 @@ pub trait ToolchainLister: Send + Sync + 'static {
         project_env: Option<HashMap<String, String>>,
     ) -> anyhow::Result<Toolchain>;
 
+    /// Generate activation commands using the terminal's path style, which may differ from the frontend's.
     fn activation_script(
         &self,
         toolchain: &Toolchain,
         shell: ShellKind,
+        path_style: PathStyle,
         cx: &App,
     ) -> BoxFuture<'static, Vec<String>>;
 

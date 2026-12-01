@@ -360,6 +360,7 @@ mod tests {
             &self,
             _toolchain: &Toolchain,
             _shell: ShellKind,
+            _path_style: util::paths::PathStyle,
             _cx: &App,
         ) -> futures::future::BoxFuture<'static, Vec<String>> {
             Box::pin(async { Vec::new() })
