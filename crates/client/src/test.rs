@@ -266,7 +266,6 @@ pub fn make_get_authenticated_user_response(
                 },
             },
             trial_started_at: None,
-            delta_trial_started_at: None,
             is_account_too_young: false,
             has_overdue_invoices: false,
         },
