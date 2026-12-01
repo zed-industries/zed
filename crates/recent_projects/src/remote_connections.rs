@@ -175,6 +175,7 @@ fn find_window_for_remote_connection(
 async fn open_remote_project_window(
     requested_window: Option<WindowHandle<MultiWorkspace>>,
     allow_other_windows: bool,
+    request_created_window: Option<WindowHandle<MultiWorkspace>>,
     connection_options: &RemoteConnectionOptions,
     paths: &[PathBuf],
     app_state: &Arc<AppState>,
@@ -183,7 +184,8 @@ async fn open_remote_project_window(
     let usable_window = requested_window
         .and_then(|window| find_window_for_remote_connection(window, allow_other_windows, cx));
     if let Some((window, workspace)) = usable_window {
-        return Ok((window, workspace, false));
+        let is_request_created = request_created_window == Some(window);
+        return Ok((window, workspace, is_request_created));
     }
 
     let workspace_position = cx
@@ -237,6 +239,7 @@ pub async fn open_remote_project(
         &ProjectHost::Remote(&connection_options),
         cx,
     );
+    let mut reconnecting_existing_workspace = false;
 
     if let Some(existing) = existing {
         let existing_window = existing.window;
@@ -313,6 +316,7 @@ pub async fn open_remote_project(
         }
         // If the remote connection is dead (e.g. server not running after failed reconnect),
         // fall through to establish a fresh connection instead of showing an error.
+        reconnecting_existing_workspace = true;
         log::info!(
             "existing remote workspace found but connection is dead, starting fresh connection"
         );
@@ -320,20 +324,25 @@ pub async fn open_remote_project(
 
     let allow_other_windows = open_options.requesting_window.is_some();
     let mut requested_window = open_options.requesting_window;
+    let mut request_created_window = None;
 
     loop {
         // Revalidate on every attempt: another external open may have installed
         // its connection prompt in the previously selected window while we were
         // waiting for the user or for a connection to fail.
-        let (window, initial_workspace, created_new_window) = open_remote_project_window(
+        let (window, initial_workspace, is_request_created) = open_remote_project_window(
             requested_window,
             allow_other_windows,
+            request_created_window,
             &connection_options,
             &paths,
             &app_state,
             cx,
         )
         .await?;
+        if is_request_created {
+            request_created_window = Some(window);
+        }
         requested_window = Some(window);
 
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -386,7 +395,7 @@ pub async fn open_remote_project(
         })?;
 
         let Some((delegate, connection_modal)) = delegate else {
-            if created_new_window {
+            if is_request_created {
                 window
                     .update(cx, |_, window, _| window.remove_window())
                     .ok();
@@ -435,7 +444,7 @@ pub async fn open_remote_project(
                     continue;
                 }
 
-                if created_new_window {
+                if is_request_created {
                     window
                         .update(cx, |_, window, _| window.remove_window())
                         .ok();
@@ -444,12 +453,17 @@ pub async fn open_remote_project(
             }
         };
 
-        // Local folders honor the threads sidebar setting when they are added
-        // to an existing window. Do the same for a remote project so opening
-        // it with `existing_window` behaves consistently.
-        if !created_new_window {
+        // Local folders honor the threads sidebar setting only when a project
+        // is added to an existing multi-workspace window. Apply the same policy
+        // for remote projects, but leave explicit replacements and reconnects
+        // unchanged.
+        let is_project_addition = open_options.add_dirs_to_sidebar
+            && open_options.workspace_matching == workspace::WorkspaceMatching::MatchExact;
+        if is_project_addition && !is_request_created && !reconnecting_existing_workspace {
             if let Err(error) = window.update(cx, |multi_workspace, _, cx| {
-                multi_workspace.prepare_for_new_workspace(cx);
+                if multi_workspace.multi_workspace_enabled(cx) {
+                    multi_workspace.prepare_for_new_workspace(cx);
+                }
             }) {
                 log::error!("Failed to prepare window for remote project: {error:#}");
             }
@@ -502,7 +516,7 @@ pub async fn open_remote_project(
                     continue;
                 }
 
-                if created_new_window {
+                if is_request_created {
                     window
                         .update(cx, |_, window, _| window.remove_window())
                         .ok();
@@ -634,7 +648,7 @@ mod tests {
     use agent_settings::AgentSettings;
     use extension::ExtensionHostProxy;
     use fs::FakeFs;
-    use gpui::{AppContext, Entity, TestAppContext};
+    use gpui::{AppContext, Entity, TestAppContext, UpdateGlobal as _};
     use http_client::BlockedHttpClient;
     use node_runtime::NodeRuntime;
     use project::Project;
@@ -1299,6 +1313,10 @@ mod tests {
 
         cx.update(|cx| {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
+            AgentSettings::register(cx);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.threads_sidebar.auto_open = true;
+            AgentSettings::override_global(settings, cx);
         });
         server_cx.update(|cx| {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
@@ -1359,6 +1377,11 @@ mod tests {
 
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
         let window = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.close_sidebar(window, cx);
+            })
+            .unwrap();
 
         // Force the remote client into ServerNotRunning state (simulates the
         // scenario where the remote server died and reconnection failed).
@@ -1451,6 +1474,12 @@ mod tests {
                 });
             })
             .unwrap();
+        assert!(
+            !window
+                .read_with(cx, |multi_workspace, _| multi_workspace.sidebar_open())
+                .unwrap(),
+            "reconnecting an existing project must not reopen the sidebar"
+        );
     }
 
     #[gpui::test]
@@ -1802,6 +1831,116 @@ mod tests {
         );
 
         drop(pending_task);
+    }
+
+    #[gpui::test]
+    async fn test_retry_cancel_closes_request_created_window(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let failing_options =
+            RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: u64::MAX });
+        let task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    failing_options,
+                    vec![PathBuf::from(path!("/closed"))],
+                    app_state,
+                    workspace::OpenOptions::default(),
+                    &mut cx,
+                )
+                .await
+            })
+        };
+
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+
+        cx.simulate_prompt_answer("Retry");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            1,
+            "retrying must reuse the window created for the request"
+        );
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        let _ = task.await;
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            0,
+            "cancelling after a retry must close the request-created window"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_remote_replacement_retains_no_workspace_when_multi_workspace_disabled(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(true.into());
+                });
+            });
+        });
+
+        let (first_opts, _first_headless) = init_remote_server(cx, server_cx).await;
+        let paths = vec![PathBuf::from(path!("/project"))];
+        let window = open_remote_project(
+            first_opts,
+            paths.clone(),
+            app_state.clone(),
+            workspace::OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.executor().run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |multi_workspace, _| multi_workspace
+                    .workspaces()
+                    .count())
+                .unwrap(),
+            1
+        );
+
+        let (replacement_opts, _replacement_headless) = init_remote_server(cx, server_cx).await;
+        open_remote_project(
+            replacement_opts,
+            paths,
+            app_state,
+            workspace::OpenOptions {
+                requesting_window: Some(window),
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.executor().run_until_parked();
+
+        assert!(
+            !window
+                .read_with(cx, |multi_workspace, cx| multi_workspace
+                    .multi_workspace_enabled(cx))
+                .unwrap()
+        );
+        assert_eq!(
+            window
+                .read_with(cx, |multi_workspace, _| multi_workspace
+                    .workspaces()
+                    .count())
+                .unwrap(),
+            1,
+            "replacing a remote project should not retain the previous workspace"
+        );
     }
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
