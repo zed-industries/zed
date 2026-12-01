@@ -931,11 +931,6 @@ pub struct SettingsObserver {
     excluded_settings_watchers: HashMap<(WorktreeId, Arc<RelPath>), Task<()>>,
 }
 
-/// SettingsObserver observers changes to .zed/{settings, task}.json files in local worktrees
-/// (or the equivalent protobuf messages from upstream) and updates local settings
-/// and sends notifications downstream.
-/// In ssh mode it also monitors ~/.config/zed/{settings, task}.json and sends the content
-/// upstream.
 impl SettingsObserver {
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_message_handler(Self::handle_update_worktree_settings);
@@ -1479,50 +1474,107 @@ impl SettingsObserver {
             return;
         };
         let task = cx.spawn(async move |this, cx| {
-            let (mut events, _watcher) = fs.watch(&dir_path, Duration::from_millis(100)).await;
-            while let Some(event_batch) = events.next().await {
-                let should_update = event_batch.iter().any(|event| {
-                    event.path == abs_path
-                        || (event.kind == Some(PathEventKind::Rescan) && event.path == dir_path)
-                });
-                if !should_update {
-                    continue;
-                }
-                let Some(worktree) = this
-                    .read_with(cx, |this, cx| {
-                        this.worktree_store
-                            .read(cx)
-                            .worktree_for_id(worktree_id, cx)
-                    })
-                    .ok()
-                    .flatten()
-                else {
-                    continue;
-                };
-                let content = if fs.is_file(&abs_path).await {
-                    match fs.load(&abs_path).await {
-                        Ok(content) => Some(content),
-                        Err(error) => {
-                            log::error!("{error}");
-                            continue;
-                        }
-                    }
+            loop {
+                let canonical_abs_path = fs.canonicalize(&abs_path).await.ok();
+                let canonical_dir_path = fs.canonicalize(&dir_path).await.ok();
+                let (dir_events, _dir_watcher) =
+                    fs.watch(&dir_path, Duration::from_millis(100)).await;
+                let (parent_events, _parent_watcher) =
+                    if let Some(parent_dir_path) = dir_path.parent() {
+                        let (events, watcher) =
+                            fs.watch(parent_dir_path, Duration::from_millis(100)).await;
+                        (Some(events), Some(watcher))
+                    } else {
+                        (None, None)
+                    };
+                let mut events = if let Some(parent_events) = parent_events {
+                    futures::stream::select(dir_events, parent_events).boxed()
                 } else {
-                    None
+                    dir_events
                 };
-                this.update(cx, |this, cx| {
-                    this.update_settings(
-                        worktree,
-                        [(
-                            LocalSettingsPath::InWorktree(settings_dir.clone()),
-                            LocalSettingsKind::Settings,
-                            content,
-                        )],
-                        false,
-                        cx,
-                    );
-                })
-                .log_err();
+                let mut received_any = false;
+                while let Some(event_batch) = events.next().await {
+                    received_any = true;
+                    let should_update = event_batch.iter().any(|event| {
+                        if event.path == abs_path || event.path == dir_path {
+                            return true;
+                        }
+                        if canonical_abs_path
+                            .as_ref()
+                            .is_some_and(|path| *path == event.path)
+                        {
+                            return true;
+                        }
+                        if canonical_dir_path
+                            .as_ref()
+                            .is_some_and(|path| *path == event.path)
+                        {
+                            return true;
+                        }
+                        if abs_path.file_name().is_some_and(|name| {
+                            event.path.file_name() == Some(name)
+                                && (event
+                                    .path
+                                    .parent()
+                                    .is_some_and(|parent| parent == dir_path.as_path())
+                                    || canonical_dir_path.as_ref().is_some_and(|path| {
+                                        event.path.parent() == Some(path.as_path())
+                                    }))
+                        }) {
+                            return true;
+                        }
+                        if event.kind == Some(PathEventKind::Rescan)
+                            && event
+                                .path
+                                .parent()
+                                .is_some_and(|parent| parent == dir_path.as_path())
+                        {
+                            return true;
+                        }
+                        false
+                    });
+                    if !should_update {
+                        continue;
+                    }
+                    let Some(worktree) = this
+                        .read_with(cx, |this, cx| {
+                            this.worktree_store
+                                .read(cx)
+                                .worktree_for_id(worktree_id, cx)
+                        })
+                        .ok()
+                        .flatten()
+                    else {
+                        return;
+                    };
+                    let content = if fs.is_file(&abs_path).await {
+                        match fs.load(&abs_path).await {
+                            Ok(content) => Some(content),
+                            Err(error) => {
+                                log::error!("{error}");
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    this.update(cx, |this, cx| {
+                        this.update_settings(
+                            worktree,
+                            [(
+                                LocalSettingsPath::InWorktree(settings_dir.clone()),
+                                LocalSettingsKind::Settings,
+                                content,
+                            )],
+                            false,
+                            cx,
+                        );
+                    })
+                    .log_err();
+                }
+                if !received_any {
+                    return;
+                }
             }
         });
         self.excluded_settings_watchers.insert(key, task);
