@@ -1,6 +1,6 @@
 use crate::{App, EntityId, SharedString, SharedUri, Task};
-use collections::FxHashSet;
 use futures::{Future, TryFutureExt};
+use gpui_util::collections::{FxBuildHasher, FxHashSet};
 
 use std::cell::RefCell;
 use std::fmt::Debug;
@@ -137,7 +137,7 @@ where
 
 /// Use a quick, non-cryptographically secure hash function to get an identifier from data
 pub fn hash<T: Hash>(data: &T) -> u64 {
-    collections::FxBuildHasher.hash_one(data)
+    FxBuildHasher.hash_one(data)
 }
 
 #[cfg(test)]

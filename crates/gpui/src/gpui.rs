@@ -44,6 +44,7 @@ mod interactive;
 mod key_dispatch;
 mod keymap;
 mod path_builder;
+mod path_winding;
 mod platform;
 mod platform_scheduler;
 mod scene;
@@ -134,6 +135,7 @@ pub use inspector::*;
 pub use interactive::*;
 pub use keymap::*;
 pub use path_builder::*;
+pub(crate) use path_winding::*;
 pub use platform::*;
 pub use profiler::*;
 pub use refineable::*;
@@ -191,6 +193,7 @@ pub trait AppContext {
     ) -> Entity<T>;
 
     /// Update a entity in the app context.
+    #[track_caller]
     fn update_entity<T, R>(
         &mut self,
         handle: &Entity<T>,

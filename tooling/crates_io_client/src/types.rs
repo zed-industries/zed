@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use chrono::{DateTime, Utc};
 use derive_more::Display;
@@ -7,6 +7,8 @@ use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct UserId(pub i32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TeamId(pub i32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VersionId(pub i32);
 #[derive(
@@ -45,8 +47,8 @@ pub struct SiteMetadata {
     pub banner_message: Option<String>,
 }
 
-/// Filters for listing crates. crates.io ignores `user_id` when `keyword` is
-/// set.
+/// Filters for listing crates. Among `keyword`, `user_id`, and `team_id`,
+/// crates.io uses only the first filter set, in that order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CrateListQuery {
     /// Results are sorted by relevance with a search and alphabetically
@@ -56,6 +58,7 @@ pub struct CrateListQuery {
     pub category: Option<String>,
     pub keyword: Option<String>,
     pub user_id: Option<UserId>,
+    pub team_id: Option<TeamId>,
     /// Excludes crates whose versions are all yanked.
     pub exclude_yanked: bool,
 }
@@ -111,6 +114,63 @@ pub struct User {
     pub id: UserId,
     pub login: String,
     pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Team {
+    pub id: TeamId,
+    /// For example `github:zed-industries:crates-io`.
+    pub login: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Owner {
+    User(User),
+    Team(Team),
+}
+
+/// Identifies an owner to add or remove.
+#[derive(Debug, Display, Clone, PartialEq, Eq, Hash)]
+pub enum OwnerLogin {
+    /// A crates.io user, or a GitHub user when removing owners. crates.io
+    /// rejects names that match different accounts.
+    #[display("{_0}")]
+    Username(Cow<'static, str>),
+    #[display("crates.io:{_0}")]
+    CratesIoUser(Cow<'static, str>),
+    #[display("github:{_0}")]
+    GitHubUser(Cow<'static, str>),
+    #[display("github:{organization}:{team}")]
+    GitHubTeam {
+        organization: Cow<'static, str>,
+        team: Cow<'static, str>,
+    },
+}
+
+/// The outcome of adding one owner, as crates.io describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerAddition {
+    /// The user becomes an owner once they accept the invitation.
+    UserInvited {
+        username: String,
+    },
+    UserAlreadyInvited {
+        username: String,
+    },
+    /// Teams become owners immediately.
+    TeamAdded {
+        login: String,
+    },
+    /// A message this client does not recognize.
+    Other(String),
+}
+
+impl Serialize for OwnerLogin {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
