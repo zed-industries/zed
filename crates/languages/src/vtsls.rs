@@ -286,22 +286,31 @@ impl LspAdapter for VtslsLspAdapter {
             },
         });
 
+        // `.editorconfig` sections match file paths, so none of them apply to the worktree root.
+        // vtsls keeps one value per language, so rules scoped to a subdirectory can't reach it.
+        let typescript_path = RelPath::from_unix_str("file.ts")?;
+        let javascript_path = RelPath::from_unix_str("file.js")?;
         let (typescript_format, javascript_format) = cx.update(|cx| {
-            let location = Some(SettingsLocation {
-                worktree_id: delegate.worktree_id(),
-                path: RelPath::empty(),
-            });
-            let settings = AllLanguageSettings::get(location, cx);
-            let format_settings = |language_name| {
-                let settings =
-                    settings.language(location, Some(&LanguageName::new_static(language_name)), cx);
+            let format_settings = |language_name: &'static str, path: &RelPath| {
+                let location = Some(SettingsLocation {
+                    worktree_id: delegate.worktree_id(),
+                    path,
+                });
+                let language_settings = AllLanguageSettings::get(location, cx).language(
+                    location,
+                    Some(&LanguageName::new_static(language_name)),
+                    cx,
+                );
                 json!({
-                    "indentSize": settings.tab_size,
-                    "tabSize": settings.tab_size,
-                    "convertTabsToSpaces": !settings.hard_tabs,
+                    "indentSize": language_settings.tab_size,
+                    "tabSize": language_settings.tab_size,
+                    "convertTabsToSpaces": !language_settings.hard_tabs,
                 })
             };
-            (format_settings("TypeScript"), format_settings("JavaScript"))
+            (
+                format_settings("TypeScript", typescript_path),
+                format_settings("JavaScript", javascript_path),
+            )
         });
 
         let mut default_workspace_configuration = serde_json::json!({
@@ -477,6 +486,51 @@ mod tests {
         assert_eq!(javascript["indentSize"], 8);
         assert_eq!(javascript["tabSize"], 4);
         assert_eq!(javascript["convertTabsToSpaces"], false);
+    }
+
+    #[gpui::test]
+    async fn test_editorconfig_indentation_for_vtsls(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        fs.insert_tree(
+            root,
+            json!({
+                "main.ts": "",
+                ".editorconfig": "root = true\n[*.ts]\nindent_style = space\nindent_size = 2\n[*.js]\nindent_style = tab\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [root], cx).await;
+        cx.run_until_parked();
+        let delegate: Arc<dyn LspAdapterDelegate> = project.update(cx, |project, cx| {
+            let worktree = project.worktrees(cx).next().expect("test worktree");
+            project.lsp_store().update(cx, |store, cx| {
+                LocalLspAdapterDelegate::from_local_lsp(
+                    store.as_local().expect("local test project"),
+                    &worktree,
+                    cx,
+                )
+            })
+        });
+
+        let adapter = Arc::new(VtslsLspAdapter::new(NodeRuntime::unavailable(), fs));
+        let config = adapter
+            .workspace_configuration(&delegate, None, None, &mut cx.to_async())
+            .await
+            .expect("vtsls workspace configuration");
+        assert_eq!(
+            config["vtsls"]["typescript"]["format"],
+            json!({"indentSize": 2, "tabSize": 2, "convertTabsToSpaces": true})
+        );
+        assert_eq!(
+            config["vtsls"]["javascript"]["format"],
+            json!({"indentSize": 4, "tabSize": 4, "convertTabsToSpaces": false})
+        );
     }
 
     #[test]
