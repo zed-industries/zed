@@ -1024,7 +1024,13 @@ impl Inventory {
         self.last_scheduled_scenarios
             .retain_mut(|(scenario, context)| {
                 let matches_source = match (&context.launch_source, &location) {
-                    (None, _) => !is_vscode_edit,
+                    (None, TaskSettingsLocation::Global(_)) => true,
+                    (None, TaskSettingsLocation::Worktree(location)) => {
+                        !is_vscode_edit
+                            && context
+                                .worktree_id
+                                .is_none_or(|id| id == location.worktree_id)
+                    }
                     (Some(source), TaskSettingsLocation::Worktree(location)) => {
                         source.worktree_id == location.worktree_id
                             && if is_vscode_edit {

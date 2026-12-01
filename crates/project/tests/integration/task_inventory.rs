@@ -415,6 +415,7 @@ fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppContext) 
     init_test(cx);
     let inventory = cx.update(|cx| Inventory::new(cx));
     let worktree_id = WorktreeId::from_usize(0);
+    let other_worktree_id = WorktreeId::from_usize(1);
     let launch_source = VsCodeLaunchSource {
         worktree_id,
         directory: Arc::from(rel_path("a/.vscode")),
@@ -427,7 +428,7 @@ fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppContext) 
             "program": program,
         })
     };
-    let save = |directory: &str, program, cx: &mut TestAppContext| {
+    let save = |worktree_id, directory: &str, program: Option<&str>, cx: &mut TestAppContext| {
         inventory.update(cx, |inventory, _| {
             inventory
                 .update_file_based_scenarios(
@@ -435,7 +436,7 @@ fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppContext) 
                         worktree_id,
                         path: rel_path(directory),
                     }),
-                    Some(&json!([definition(program)]).to_string()),
+                    Some(&json!(program.map(definition).as_slice()).to_string()),
                 )
                 .expect("update debug scenarios");
         });
@@ -461,26 +462,41 @@ fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppContext) 
         });
     };
 
-    save("a/.vscode", "initial.js", cx);
-    save("b/.vscode", "other.js", cx);
+    save(worktree_id, "a/.vscode", Some("initial.js"), cx);
+    save(worktree_id, "b/.vscode", Some("other.js"), cx);
+    save(other_worktree_id, ".zed", Some("other-worktree.js"), cx);
     schedule("initial.js", cx);
     assert_history("initial.js", Some(&launch_source), cx);
 
-    save("a/.vscode", "edited.js", cx);
+    save(worktree_id, "a/.vscode", Some("edited.js"), cx);
     assert_history("edited.js", Some(&launch_source), cx);
 
-    save("b/.vscode", "other-edited.js", cx);
+    save(worktree_id, "b/.vscode", Some("other-edited.js"), cx);
     assert_history("edited.js", Some(&launch_source), cx);
 
-    save(".zed", "zed.js", cx);
+    save(worktree_id, ".zed", Some("zed.js"), cx);
+    assert_history("zed.js", None, cx);
+    save(
+        other_worktree_id,
+        ".zed",
+        Some("other-worktree-edited.js"),
+        cx,
+    );
     assert_history("zed.js", None, cx);
 
-    save("a/.vscode", "hidden.js", cx);
+    save(worktree_id, "a/.vscode", Some("hidden.js"), cx);
     assert_history("zed.js", None, cx);
 
     schedule("hidden.js", cx);
-    save("a/.vscode", "hidden-edited.js", cx);
+    save(worktree_id, "a/.vscode", Some("hidden-edited.js"), cx);
     assert_history("hidden.js", Some(&launch_source), cx);
+
+    save(worktree_id, ".zed", None, cx);
+    assert_history("hidden.js", Some(&launch_source), cx);
+    save(worktree_id, "a/.vscode", None, cx);
+    assert!(inventory.read_with(cx, |inventory, _| {
+        inventory.last_scheduled_scenario().is_none()
+    }));
 }
 
 #[gpui::test]
