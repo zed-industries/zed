@@ -578,6 +578,13 @@ mod tests {
                 );
             }
         }
+        let file = include_str!("../test_data/tasks-npm.json");
+        let templates =
+            TaskTemplates::try_from(serde_json_lenient::from_str::<VsCodeTaskFile>(file)?)?;
+        assert_eq!(
+            serde_json_lenient::from_str::<VsCodeTaskFile>(file)?.into_zed_tasks_json()?,
+            serde_json::to_string(&templates)?,
+        );
         Ok(())
     }
 

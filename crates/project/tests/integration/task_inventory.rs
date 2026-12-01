@@ -441,13 +441,13 @@ fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppContext) 
                 .expect("update debug scenarios");
         });
     };
-    let schedule = |program, cx: &mut TestAppContext| {
+    let schedule = |program, source: Option<&VsCodeLaunchSource>, cx: &mut TestAppContext| {
         inventory.update(cx, |inventory, _| {
             inventory.scenario_scheduled(
                 serde_json::from_value(definition(program)).expect("valid debug scenario"),
                 DebugScenarioContext {
                     worktree_id: Some(worktree_id),
-                    launch_source: Some(launch_source.clone()),
+                    launch_source: source.cloned(),
                     ..Default::default()
                 },
             );
@@ -465,13 +465,25 @@ fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppContext) 
     save(worktree_id, "a/.vscode", Some("initial.js"), cx);
     save(worktree_id, "b/.vscode", Some("other.js"), cx);
     save(other_worktree_id, ".zed", Some("other-worktree.js"), cx);
-    schedule("initial.js", cx);
+    schedule("initial.js", Some(&launch_source), cx);
     assert_history("initial.js", Some(&launch_source), cx);
 
     save(worktree_id, "a/.vscode", Some("edited.js"), cx);
     assert_history("edited.js", Some(&launch_source), cx);
 
     save(worktree_id, "b/.vscode", Some("other-edited.js"), cx);
+    assert_history("edited.js", Some(&launch_source), cx);
+
+    for program in ["global.js", "global-edited.js"] {
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_scenarios(
+                    TaskSettingsLocation::Global(paths::debug_scenarios_file()),
+                    Some(&json!([definition(program)]).to_string()),
+                )
+                .expect("update global debug scenarios");
+        });
+    }
     assert_history("edited.js", Some(&launch_source), cx);
 
     save(worktree_id, ".zed", Some("zed.js"), cx);
@@ -487,7 +499,7 @@ fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppContext) 
     save(worktree_id, "a/.vscode", Some("hidden.js"), cx);
     assert_history("zed.js", None, cx);
 
-    schedule("hidden.js", cx);
+    schedule("hidden.js", Some(&launch_source), cx);
     save(worktree_id, "a/.vscode", Some("hidden-edited.js"), cx);
     assert_history("hidden.js", Some(&launch_source), cx);
 
@@ -497,6 +509,10 @@ fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppContext) 
     assert!(inventory.read_with(cx, |inventory, _| {
         inventory.last_scheduled_scenario().is_none()
     }));
+
+    schedule("zed.js", None, cx);
+    save(worktree_id, "b/.vscode", Some("visible-edited.js"), cx);
+    assert_history("zed.js", None, cx);
 }
 
 #[gpui::test]

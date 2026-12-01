@@ -420,31 +420,45 @@ async fn assert_vscode_missing_pre_launch_task_relaunches(
     .expect("save hidden launch.json");
     cx.run_until_parked();
 
-    relaunch(workspace, cx);
-    cx.run_until_parked();
+    for from_history in [true, false] {
+        let previous_session = active_debug_session_panel(workspace, cx);
+        if from_history {
+            relaunch(workspace, cx);
+        } else {
+            cx.dispatch_action(*workspace, crate::Start);
+            cx.dispatch_action(*workspace, menu::SelectLast);
+            workspace
+                .read_with(cx, |multi, cx| {
+                    let modal = multi
+                        .active_modal::<NewProcessModal>(cx)
+                        .expect("the reopened debugger picker");
+                    assert!(!modal.read(cx).debug_picker_selected_is_recent(cx));
+                })
+                .expect("test workspace");
+            cx.dispatch_action(*workspace, menu::Confirm);
+        }
+        cx.run_until_parked();
 
-    assert_eq!(
-        launches.load(Ordering::SeqCst),
-        2,
-        "a missing Zed build task should stop the relaunch"
-    );
-    assert_ne!(
-        active_debug_session_panel(workspace, cx).entity_id(),
-        relaunched_session.entity_id(),
-    );
-    assert_debug_session_failed(
-        workspace,
-        "Couldn't find task template for ByName(\"missing build\")",
-        cx,
-    );
-    workspace
-        .read_with(cx, |multi, cx| {
-            assert!(
-                multi.workspace().read(cx).notification_ids().is_empty(),
-                "a failed relaunch should not show a pre-launch warning"
-            );
-        })
-        .expect("test workspace");
+        assert_eq!(launches.load(Ordering::SeqCst), 2);
+        assert_ne!(
+            active_debug_session_panel(workspace, cx).entity_id(),
+            previous_session.entity_id(),
+        );
+        assert_debug_session_failed(
+            workspace,
+            "Couldn't find task template for ByName(\"missing build\")",
+            cx,
+        );
+        assert!(
+            workspace
+                .read_with(cx, |multi, cx| multi
+                    .workspace()
+                    .read(cx)
+                    .notification_ids()
+                    .is_empty())
+                .expect("test workspace")
+        );
+    }
 }
 
 #[gpui::test]
