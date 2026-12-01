@@ -19,7 +19,10 @@ use gpui::{
 };
 use itertools::Itertools as _;
 use picker::{Picker, PickerDelegate, highlighted_match_with_paths::HighlightedMatch};
-use project::{DebugScenarioContext, Project, TaskContexts, TaskSourceKind, task_store::TaskStore};
+use project::{
+    DebugScenarioContext, Project, TaskContexts, TaskSourceKind,
+    task_inventory::VsCodeLaunchSource, task_store::TaskStore,
+};
 use task::{DebugScenario, RevealTarget, SharedTaskContext, VariableName, ZedDebugConfig};
 use ui::{
     ContextMenu, DropdownMenu, IconWithIndicator, Indicator, KeyBinding, ListItem, ListItemSpacing,
@@ -386,7 +389,7 @@ impl NewProcessModal {
 
             debug_panel.update_in(cx, |debug_panel, window, cx| {
                 send_telemetry(&config, TelemetrySpawnLocation::Custom, cx);
-                debug_panel.start_session(config, task_context, None, worktree_id, window, cx)
+                debug_panel.start_session(config, task_context, None, worktree_id, None, window, cx)
             })?;
             this.update(cx, |_, cx| {
                 cx.emit(DismissEvent);
@@ -1390,6 +1393,7 @@ impl PickerDelegate for DebugDelegate {
                             task_context,
                             None,
                             worktree_id,
+                            None,
                             window,
                             cx,
                         );
@@ -1418,21 +1422,25 @@ impl PickerDelegate for DebugDelegate {
         };
 
         let context = context.unwrap_or_else(|| {
-            self.task_contexts
+            let mut context = self
+                .task_contexts
                 .as_ref()
                 .and_then(|task_contexts| {
                     Some(DebugScenarioContext {
                         task_context: task_contexts.active_context().cloned()?.into(),
-                        active_buffer: None,
                         worktree_id: task_contexts.worktree(),
+                        ..Default::default()
                     })
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            context.launch_source = kind.as_ref().and_then(VsCodeLaunchSource::from_task_source);
+            context
         });
         let DebugScenarioContext {
             task_context,
             active_buffer: _,
             worktree_id,
+            launch_source,
         } = context;
 
         if secondary {
@@ -1457,6 +1465,7 @@ impl PickerDelegate for DebugDelegate {
                         task_context,
                         None,
                         worktree_id,
+                        launch_source,
                         window,
                         cx,
                     );

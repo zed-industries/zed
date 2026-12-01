@@ -61,6 +61,7 @@ use project::{
     Event, TaskContexts,
     git_store::{GitStoreEvent, Repository, RepositoryEvent, StatusEntry, pending_op},
     search::{SearchQuery, SearchResult},
+    task_inventory::VsCodeLaunchSource,
     task_store::{TaskSettingsLocation, TaskStore},
     *,
 };
@@ -92,7 +93,7 @@ use std::{
     sync::mpsc::{self, RecvTimeoutError},
 };
 use sum_tree::SumTree;
-use task::{BuildTaskDefinition, DebugScenario, ResolvedTask, ShellKind, TaskContext};
+use task::{BuildTaskDefinition, ResolvedTask, ShellKind, TaskContext};
 use text::{Anchor, PointUtf16, ReplicaId, ToOffset, Unclipped};
 use unindent::Unindent as _;
 #[cfg(unix)]
@@ -1561,7 +1562,7 @@ async fn test_vscode_background_task_lookup(cx: &mut TestAppContext) {
     });
     let lookup = |label, cx: &TestAppContext| {
         inventory.read_with(cx, |inventory, cx| {
-            inventory.task_template_by_label(None, Some(worktree_id), label, cx)
+            inventory.task_template_by_label(None, Some(worktree_id), None, label, cx)
         })
     };
 
@@ -1705,11 +1706,27 @@ async fn test_vscode_pre_launch_uses_launch_directory(cx: &mut TestAppContext) {
             "expected b/.vscode/tasks.json to supply its own build task"
         );
     };
-    assert_b_build_loaded(&list_tasks(cx).await);
+    let tasks = list_tasks(cx).await;
+    assert_b_build_loaded(&tasks);
+    assert!(
+        !tasks.iter().any(|(source, template)| {
+            matches!(source, TaskSourceKind::Worktree { directory_in_worktree, .. }
+                if directory_in_worktree.as_ref() == rel_path("a/.vscode"))
+                && template.label == "build"
+        }),
+        "the unsupported task from a/.vscode/tasks.json should not be loaded"
+    );
 
+    let launch_source = VsCodeLaunchSource::from_task_source(launch_source);
     let lookup = |cx: &TestAppContext| {
         inventory.read_with(cx, |inventory, cx| {
-            inventory.task_template_by_label(None, Some(worktree_id), "build", cx)
+            inventory.task_template_by_label(
+                None,
+                Some(worktree_id),
+                launch_source.as_ref(),
+                "build",
+                cx,
+            )
         })
     };
     let matched = lookup(cx).await;
@@ -1734,87 +1751,6 @@ async fn test_vscode_pre_launch_uses_launch_directory(cx: &mut TestAppContext) {
         .await
         .expect("build task from a/.vscode/tasks.json");
     assert_eq!(matched.template.command, "echo RIGHT_A");
-}
-
-#[gpui::test]
-async fn test_visible_vscode_pre_launch_task(cx: &mut TestAppContext) {
-    init_test(cx);
-
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(
-        path!("/dir"),
-        json!({
-            ".vscode": {
-                "launch.json": r#"{"configurations": [{
-                    "name": "Run", "type": "node", "request": "launch",
-                    "program": "${workspaceFolder}/app.js", "preLaunchTask": "build"
-                }]}"#,
-            },
-            ".zed": {},
-        }),
-    )
-    .await;
-    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
-    cx.run_until_parked();
-    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
-        (
-            project.visible_worktrees(cx).next().unwrap().read(cx).id(),
-            project
-                .task_store()
-                .read(cx)
-                .task_inventory()
-                .unwrap()
-                .clone(),
-        )
-    });
-
-    let vscode_scenario = DebugScenario {
-        label: "Run".into(),
-        adapter: "JavaScript".into(),
-        config: json!({
-            "request": "launch",
-            "program": "${ZED_WORKTREE_ROOT}/app.js",
-            "type": "node",
-        }),
-        tcp_connection: None,
-        build: Some(BuildTaskDefinition::ByName("build".into())),
-    };
-    let other_config_scenario = DebugScenario {
-        config: json!({
-            "request": "launch",
-            "program": "${ZED_WORKTREE_ROOT}/other.js",
-            "type": "node",
-        }),
-        ..vscode_scenario.clone()
-    };
-    let other_build_scenario = DebugScenario {
-        build: Some(BuildTaskDefinition::ByName("other".into())),
-        ..vscode_scenario.clone()
-    };
-    let other_label_scenario = DebugScenario {
-        label: "Other".into(),
-        ..vscode_scenario.clone()
-    };
-
-    inventory.read_with(cx, |inventory, _| {
-        assert!(inventory.is_vscode_launch_scenario(worktree_id, &vscode_scenario));
-        assert!(!inventory.is_vscode_launch_scenario(worktree_id, &other_config_scenario));
-        assert!(!inventory.is_vscode_launch_scenario(worktree_id, &other_build_scenario));
-        assert!(!inventory.is_vscode_launch_scenario(worktree_id, &other_label_scenario));
-    });
-
-    fs.save(
-        path!("/dir/.zed/debug.json").as_ref(),
-        &r#"[{"label": "Run", "adapter": "JavaScript", "request": "launch", "build": "build"}]"#
-            .into(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    cx.run_until_parked();
-    assert!(!inventory.read_with(cx, |inventory, _| {
-        inventory.is_vscode_launch_scenario(worktree_id, &vscode_scenario)
-    }));
 }
 
 #[cfg(windows)]

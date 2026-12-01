@@ -15,6 +15,7 @@ use std::{
 use crate::{
     ToggleExpandItem,
     attach_modal::{AttachModal, ModalIntent},
+    debugger_panel::DebugPanel,
     new_process_modal::resolve_path,
     persistence::{self, DebuggerPaneItem, SerializedLayout},
     session::running::memory_view::MemoryView,
@@ -41,6 +42,7 @@ use module_list::ModuleList;
 use project::{
     DebugScenarioContext, Project, WorktreeId,
     debugger::session::{self, Session, SessionEvent, SessionStateEvent, ThreadId, ThreadStatus},
+    task_inventory::VsCodeLaunchSource,
 };
 use rpc::proto::ViewId;
 use serde_json::Value;
@@ -1092,6 +1094,7 @@ impl RunningState {
         task_context: SharedTaskContext,
         buffer: Option<Entity<Buffer>>,
         worktree_id: Option<WorktreeId>,
+        launch_source: Option<VsCodeLaunchSource>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<DebugTaskDefinition>> {
@@ -1101,23 +1104,7 @@ impl RunningState {
         let project = workspace.read(cx).project().clone();
         let dap_store = project.read(cx).dap_store().downgrade();
         let dap_registry = cx.global::<DapRegistry>().clone();
-        let task_store = project.read(cx).task_store();
-        let worktree_id = worktree_id.or_else(|| {
-            let buffer = buffer.as_ref()?.read(cx);
-            buffer.file().map(|file| file.worktree_id(cx))
-        });
-        let is_vscode_launch_scenario = match worktree_id {
-            Some(worktree_id) => task_store
-                .read(cx)
-                .task_inventory()
-                .is_some_and(|inventory| {
-                    inventory
-                        .read(cx)
-                        .is_vscode_launch_scenario(worktree_id, &scenario)
-                }),
-            None => false,
-        };
-        let task_store = task_store.downgrade();
+        let task_store = project.read(cx).task_store().downgrade();
         let weak_project = project.downgrade();
         let weak_workspace = workspace.downgrade();
         let is_windows = project.read(cx).path_style(cx).is_windows();
@@ -1183,6 +1170,7 @@ impl RunningState {
                             inventory.read(cx).task_template_by_label(
                                 buffer,
                                 worktree_id,
+                                launch_source.as_ref(),
                                 task_label,
                                 cx,
                             )
@@ -1211,7 +1199,7 @@ impl RunningState {
                              supported"
                         ))?,
                         Ok(task) => Some((task.template, None)),
-                        Err(_) if is_vscode_launch_scenario => skip_task(format!(
+                        Err(_) if launch_source.is_some() => skip_task(format!(
                             "Could not find pre-launch task {task_label:?}"
                         ))?,
                         Err(error) => return Err(error),
@@ -1918,21 +1906,29 @@ impl RunningState {
                 task_context,
                 active_buffer,
                 worktree_id,
+                launch_source,
             } = context;
             let active_buffer = active_buffer.and_then(|buffer| buffer.upgrade());
 
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace.start_debug_session(
-                        scenario,
-                        task_context,
-                        active_buffer,
-                        worktree_id,
-                        window,
-                        cx,
-                    )
-                })
-                .ok();
+            let workspace = self.workspace.clone();
+            window.defer(cx, move |window, cx| {
+                if let Some(panel) = workspace
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).panel::<DebugPanel>(cx))
+                {
+                    panel.update(cx, |panel, cx| {
+                        panel.start_session(
+                            scenario,
+                            task_context,
+                            active_buffer,
+                            worktree_id,
+                            launch_source,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            });
         } else {
             self.restart_session(cx);
         }

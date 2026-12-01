@@ -37,6 +37,29 @@ pub struct DebugScenarioContext {
     pub task_context: SharedTaskContext,
     pub worktree_id: Option<WorktreeId>,
     pub active_buffer: Option<WeakEntity<Buffer>>,
+    pub launch_source: Option<VsCodeLaunchSource>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VsCodeLaunchSource {
+    pub worktree_id: WorktreeId,
+    pub directory: Arc<RelPath>,
+}
+
+impl VsCodeLaunchSource {
+    pub fn from_task_source(source: &TaskSourceKind) -> Option<Self> {
+        match source {
+            TaskSourceKind::Worktree {
+                id,
+                directory_in_worktree,
+                ..
+            } if directory_in_worktree.file_name() == Some(".vscode") => Some(Self {
+                worktree_id: *id,
+                directory: directory_in_worktree.clone(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Inventory tracks available tasks for a given project.
@@ -329,23 +352,11 @@ impl Inventory {
         })
     }
 
-    pub fn scenario_scheduled(
-        &mut self,
-        scenario: DebugScenario,
-        task_context: SharedTaskContext,
-        worktree_id: Option<WorktreeId>,
-        active_buffer: Option<WeakEntity<Buffer>>,
-    ) {
+    pub fn scenario_scheduled(&mut self, scenario: DebugScenario, context: DebugScenarioContext) {
         self.last_scheduled_scenarios
             .retain(|(s, _)| s.label != scenario.label);
-        self.last_scheduled_scenarios.push_front((
-            scenario,
-            DebugScenarioContext {
-                task_context,
-                worktree_id,
-                active_buffer,
-            },
-        ));
+        self.last_scheduled_scenarios
+            .push_front((scenario, context));
         if self.last_scheduled_scenarios.len() > 5_000 {
             self.last_scheduled_scenarios.pop_front();
         }
@@ -421,23 +432,11 @@ impl Inventory {
         })
     }
 
-    pub fn is_vscode_launch_scenario(
-        &self,
-        worktree_id: WorktreeId,
-        scenario: &DebugScenario,
-    ) -> bool {
-        self.worktree_scenarios_from_settings(worktree_id)
-            .any(|(source, candidate)| {
-                matches!(source, TaskSourceKind::Worktree { directory_in_worktree, .. }
-                    if directory_in_worktree.file_name() == Some(".vscode"))
-                    && candidate == *scenario
-            })
-    }
-
     pub fn task_template_by_label(
         &self,
         buffer: Option<Entity<Buffer>>,
         worktree_id: Option<WorktreeId>,
+        launch_source: Option<&VsCodeLaunchSource>,
         label: &str,
         cx: &App,
     ) -> Task<Option<TaskTemplateMatch>> {
@@ -452,7 +451,10 @@ impl Inventory {
             })
             .unwrap_or((None, None));
 
-        let worktree_id = worktree_id.or(buffer_worktree_id);
+        let worktree_id = launch_source
+            .map(|source| source.worktree_id)
+            .or(worktree_id)
+            .or(buffer_worktree_id);
         let tasks = self.list_tasks(buffer, language, worktree_id, cx);
         let background_task_directories: HashSet<_> = self
             .background_task_labels
@@ -461,10 +463,20 @@ impl Inventory {
             .map(|((_, directory), _)| directory.clone())
             .collect();
         let label = label.to_owned();
+        let launch_source = launch_source.cloned();
         cx.background_spawn(async move {
             let (source, template) = tasks
                 .await
                 .into_iter()
+                .filter(|(source, _)| {
+                    !matches!(
+                        (&launch_source, source),
+                        (Some(launch_source), TaskSourceKind::Worktree { id, directory_in_worktree, .. })
+                            if directory_in_worktree.file_name() == Some(".vscode")
+                                && (*id != launch_source.worktree_id
+                                    || *directory_in_worktree != launch_source.directory)
+                    )
+                })
                 .find(|(_, template)| template.label == label)?;
             let is_background = matches!(
                 &source,
@@ -971,7 +983,7 @@ impl Inventory {
             .collect();
         let previously_existing_scenarios;
 
-        match location {
+        let launch_source = match location {
             TaskSettingsLocation::Global(path) => {
                 previously_existing_scenarios = parsed_scenarios
                     .global_scenarios()
@@ -981,6 +993,7 @@ impl Inventory {
                     .global
                     .entry(path.to_owned())
                     .insert_entry(new_templates);
+                None
             }
             TaskSettingsLocation::Worktree(location) => {
                 previously_existing_scenarios = parsed_scenarios
@@ -994,26 +1007,37 @@ impl Inventory {
                     {
                         worktree_tasks.remove(location.path);
                     }
+                    None
                 } else {
+                    let directory = Arc::from(location.path);
+                    let launch_source = (location.path.file_name() == Some(".vscode")).then(|| {
+                        VsCodeLaunchSource {
+                            worktree_id: location.worktree_id,
+                            directory: Arc::clone(&directory),
+                        }
+                    });
                     parsed_scenarios
                         .worktree
                         .entry(location.worktree_id)
                         .or_default()
-                        .insert(Arc::from(location.path), new_templates);
+                        .insert(directory, new_templates);
+                    launch_source
                 }
             }
-        }
-        self.last_scheduled_scenarios.retain_mut(|(scenario, _)| {
-            if !previously_existing_scenarios.contains(&scenario.label) {
-                return true;
-            }
-            if let Some(new_definition) = new_definitions.remove(&scenario.label) {
-                *scenario = new_definition;
-                true
-            } else {
-                false
-            }
-        });
+        };
+        self.last_scheduled_scenarios
+            .retain_mut(|(scenario, context)| {
+                if !previously_existing_scenarios.contains(&scenario.label) {
+                    return true;
+                }
+                if let Some(new_definition) = new_definitions.remove(&scenario.label) {
+                    *scenario = new_definition;
+                    context.launch_source = launch_source.clone();
+                    true
+                } else {
+                    false
+                }
+            });
 
         Ok(())
     }

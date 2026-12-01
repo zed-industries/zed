@@ -26,7 +26,10 @@ use gpui::{
 use itertools::Itertools as _;
 use language::Buffer;
 use project::debugger::session::{Session, SessionQuirks, SessionState, SessionStateEvent};
-use project::{DebugScenarioContext, Fs, ProjectPath, TaskSourceKind, WorktreeId};
+use project::{
+    DebugScenarioContext, Fs, ProjectPath, TaskSourceKind, WorktreeId,
+    task_inventory::VsCodeLaunchSource,
+};
 use project::{Project, debugger::session::ThreadStatus};
 use rpc::proto::{self};
 use settings::Settings;
@@ -187,6 +190,7 @@ impl DebugPanel {
         task_context: SharedTaskContext,
         active_buffer: Option<Entity<Buffer>>,
         worktree_id: Option<WorktreeId>,
+        launch_source: Option<VsCodeLaunchSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -223,6 +227,12 @@ impl DebugPanel {
             return;
         };
 
+        let scenario_context = DebugScenarioContext {
+            task_context: task_context.clone(),
+            worktree_id,
+            active_buffer: active_buffer.as_ref().map(|buffer| buffer.downgrade()),
+            launch_source: launch_source.clone(),
+        };
         self.debug_scenario_scheduled_last = true;
         if let Some(inventory) = self
             .project
@@ -233,12 +243,7 @@ impl DebugPanel {
             .cloned()
         {
             inventory.update(cx, |inventory, _| {
-                inventory.scenario_scheduled(
-                    scenario.clone(),
-                    task_context.clone(),
-                    worktree_id,
-                    active_buffer.as_ref().map(|buffer| buffer.downgrade()),
-                );
+                inventory.scenario_scheduled(scenario.clone(), scenario_context.clone());
             })
         }
         let task = cx.spawn_in(window, {
@@ -251,19 +256,14 @@ impl DebugPanel {
                         debug_session.running_state().update(cx, |running, cx| {
                             if scenario.build.is_some() {
                                 running.scenario = Some(scenario.clone());
-                                running.scenario_context = Some(DebugScenarioContext {
-                                    active_buffer: active_buffer
-                                        .as_ref()
-                                        .map(|entity| entity.downgrade()),
-                                    task_context: task_context.clone(),
-                                    worktree_id,
-                                });
+                                running.scenario_context = Some(scenario_context);
                             };
                             running.resolve_scenario(
                                 scenario,
                                 task_context,
                                 active_buffer,
                                 worktree_id,
+                                launch_source,
                                 window,
                                 cx,
                             )
@@ -336,6 +336,7 @@ impl DebugPanel {
             task_context,
             worktree_id,
             active_buffer,
+            launch_source,
         } = context;
 
         let active_buffer = active_buffer.and_then(|buffer| buffer.upgrade());
@@ -345,6 +346,7 @@ impl DebugPanel {
             task_context,
             active_buffer,
             worktree_id,
+            launch_source,
             window,
             cx,
         );
@@ -1949,7 +1951,7 @@ impl workspace::DebuggerProvider for DebuggerProvider {
     ) {
         self.0.update(cx, |_, cx| {
             cx.defer_in(window, move |this, window, cx| {
-                this.start_session(definition, context, buffer, worktree_id, window, cx);
+                this.start_session(definition, context, buffer, worktree_id, None, window, cx);
             })
         })
     }

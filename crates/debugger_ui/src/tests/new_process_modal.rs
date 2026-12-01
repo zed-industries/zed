@@ -207,6 +207,53 @@ async fn test_vscode_missing_pre_launch_task_warns_and_launches(cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn test_vscode_pre_launch_task_ignores_other_vscode_directories(cx: &mut TestAppContext) {
+    let files = json!({
+        "a": {
+            ".vscode": {
+                "launch.json": r#"{"configurations": [{
+                    "name": "Debug app", "type": "fake-adapter", "request": "launch",
+                    "preLaunchTask": "build"
+                }]}"#,
+                "tasks.json": r#"{"tasks": [
+                    {"label": "build", "type": "process", "command": "echo UNSUPPORTED_A"}
+                ]}"#,
+            },
+        },
+        "b": {
+            ".vscode": {
+                "tasks.json": r#"{"tasks": [
+                    {"label": "build", "type": "shell", "command": "echo WRONG_B"}
+                ]}"#,
+            },
+        },
+    });
+    let (workspace, launched) = start_debug_scenario_from_inventory(files, "build", cx).await;
+
+    assert!(launched, "expected the adapter to receive a Launch request");
+    active_debug_session_panel(workspace, cx).read_with(cx, |debug_session, cx| {
+        let running = debug_session.running_state().read(cx);
+        assert!(running.debug_terminal.read(cx).terminal.is_none());
+        let session = debug_session.session(cx);
+        let session = session.read(cx);
+        let (output, _) = session.output(OutputToken(0));
+        let output = output
+            .map(|event| event.output.as_str())
+            .collect::<Vec<_>>();
+        assert!(!session.is_terminated(), "session terminated: {output:?}");
+        assert!(
+            output.iter().all(|line| !line.starts_with("error: ")),
+            "session reported a fatal error: {output:?}"
+        );
+    });
+    assert_pre_launch_warning(
+        workspace,
+        "Could not find pre-launch task \"build\", starting the debugger without it.",
+        cx,
+    );
+}
+
+#[gpui::test]
 async fn test_vscode_rerun_preserves_launch_source(cx: &mut TestAppContext) {
     init_test(cx);
     cx.update(|cx| cx.set_reduce_motion(true));
@@ -438,12 +485,11 @@ async fn start_debug_scenario_from_inventory(
             .expect("project task inventory");
         (worktree.read(cx).id(), inventory.clone())
     });
-    let task_context = TaskContext::default();
     let (_, scenarios) = inventory
         .update(cx, |inventory, cx| {
             inventory.list_debug_scenarios(
                 &TaskContexts {
-                    active_worktree_context: Some((worktree_id, task_context.clone())),
+                    active_worktree_context: Some((worktree_id, TaskContext::default())),
                     ..Default::default()
                 },
                 Vec::new(),
@@ -478,18 +524,13 @@ async fn start_debug_scenario_from_inventory(
     workspace
         .update(cx, |multi, window, cx| {
             multi.workspace().update(cx, |workspace, cx| {
-                workspace.start_debug_session(
-                    scenario,
-                    task_context.into(),
-                    None,
-                    Some(worktree_id),
-                    window,
-                    cx,
-                );
+                NewProcessModal::show(workspace, window, NewProcessMode::Debug, None, cx);
             });
         })
         .expect("test workspace");
     cx.run_until_parked();
+    cx.simulate_input(*workspace, "debug");
+    cx.dispatch_action(*workspace, menu::Confirm);
 
     (workspace, launched.load(Ordering::SeqCst))
 }
