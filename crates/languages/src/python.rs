@@ -1557,12 +1557,15 @@ impl ToolchainLister for PythonToolchainProvider {
                     }
                 }
                 Some(PythonEnvironmentKind::Pyenv) => {
+                    let environment = &toolchain.environment;
+                    // A resolved executable can point outside pyenv; PET keeps the
+                    // executable it discovered in the installation among the symlinks.
                     activation_script.extend(
-                        toolchain
-                            .environment
-                            .prefix
-                            .as_deref()
-                            .and_then(|prefix| pyenv_activation_script(prefix, shell)),
+                        environment
+                            .executable
+                            .iter()
+                            .chain(environment.symlinks.iter().flatten())
+                            .find_map(|executable| pyenv_activation_script(executable, shell)),
                     );
                 }
                 _ => {}
@@ -1572,14 +1575,19 @@ impl ToolchainLister for PythonToolchainProvider {
     }
 }
 
-fn pyenv_activation_script(prefix: &Path, shell: ShellKind) -> Option<String> {
-    // PET reports the Python runtime version, which need not match pyenv's installation name.
-    let version = prefix.file_name()?.to_str()?;
-    let versions_directory = prefix.parent()?;
-    if versions_directory.file_name()?.to_str()? != "versions" || !prefix.is_absolute() {
+fn pyenv_activation_script(executable: &Path, shell: ShellKind) -> Option<String> {
+    if !executable.is_absolute() {
         return None;
     }
-    let root = versions_directory.parent()?;
+    // PET identifies pyenv by the executable's location. The reported sys.prefix
+    // and Python version do not necessarily identify the pyenv installation.
+    let installation = executable.parent()?.ancestors().find(|ancestor| {
+        ancestor
+            .parent()
+            .is_some_and(|parent| parent.ends_with("versions"))
+    })?;
+    let version = installation.file_name()?.to_str()?;
+    let root = installation.parent()?.parent()?;
     let shims = root.join("shims");
     let quote = |value: &str| -> Option<String> {
         // Interactive terminals send this script as keystrokes, not as a shell argument.
@@ -3195,9 +3203,14 @@ mod tests {
         });
         let temporary_directory = tempfile::tempdir().expect("create pyenv test directory");
         let root = temporary_directory.path().join("custom pyenv's root");
-        let prefix = root.join("versions/3.14-dev");
-        let executable = prefix.join("bin/python3");
-        let global_bin = temporary_directory.path().join("global/bin");
+        let installation = root.join("versions/3.14-dev");
+        let executable = installation.join("bin/python3");
+        let framework_prefix =
+            installation.join("Library/Frameworks/Python.framework/Versions/3.14");
+        let framework_executable = framework_prefix.join("bin/python3");
+        let global_prefix = temporary_directory.path().join("global");
+        let global_bin = global_prefix.join("bin");
+        let global_executable = global_bin.join("python3");
         let manager = root.join("bin/pyenv");
         let write_executable = |path: &Path, script: &str| {
             fs::create_dir_all(path.parent().expect("executable has a parent"))
@@ -3210,32 +3223,16 @@ mod tests {
             &manager,
             "#!/bin/sh\necho 'pyenv: shell integration not enabled' >&2\nexit 1\n",
         );
-        write_executable(&executable, "#!/bin/sh\necho 'Python 3.14.0'\n");
-        write_executable(
-            &global_bin.join("python3"),
-            "#!/bin/sh\necho 'Python 3.13.3'\n",
-        );
+        write_executable(&framework_executable, "#!/bin/sh\necho 'Python 3.14.0'\n");
+        std::os::unix::fs::symlink(framework_prefix.join("bin"), installation.join("bin"))
+            .expect("link pyenv's bin directory to the framework's bin directory");
+        write_executable(&global_executable, "#!/bin/sh\necho 'Python 3.13.3'\n");
         write_executable(
             &root.join("shims/python3"),
             "#!/bin/sh\nexec \"$PYENV_ROOT/versions/$PYENV_VERSION/bin/python3\" \"$@\"\n",
         );
 
-        let toolchain = Toolchain {
-            name: "Python 3.14.0".into(),
-            path: executable.to_str().expect("UTF-8 path").into(),
-            language_name: language::LanguageName::new_static("Python"),
-            as_json: serde_json::json!({
-                "kind": "Pyenv",
-                "executable": executable,
-                "prefix": prefix,
-                "version": "3.14.0",
-                "manager": {"executable": manager, "tool": "Pyenv"},
-            }),
-        };
         let provider = super::PythonToolchainProvider::new(project::FakeFs::new(cx.executor()));
-        let activation = cx
-            .update(|cx| provider.activation_script(&toolchain, ShellKind::Posix, cx))
-            .await;
         let run = async |command: &str| {
             let output = new_command("/bin/sh")
                 .args(["-c", command])
@@ -3249,17 +3246,47 @@ mod tests {
             assert!(output.stderr.is_empty(), "{output:?}");
             output.stdout
         };
-        let activated = async |command: &str| {
-            run(&activation
-                .iter()
-                .map(String::as_str)
-                .chain([command])
-                .collect::<Vec<_>>()
-                .join("; "))
-            .await
-        };
-        assert!(activated("true").await.is_empty());
-        assert_eq!(activated("python3 --version").await, b"Python 3.14.0\n");
+        for (prefix, executable, symlinks) in [
+            (&installation, &executable, None),
+            (&framework_prefix, &framework_executable, None),
+            (
+                &global_prefix,
+                &global_executable,
+                Some([&framework_executable]),
+            ),
+        ] {
+            let toolchain = Toolchain {
+                name: "Python 3.14.0".into(),
+                path: executable.to_str().expect("UTF-8 path").into(),
+                language_name: language::LanguageName::new_static("Python"),
+                as_json: serde_json::json!({
+                    "kind": "Pyenv",
+                    "executable": executable,
+                    "prefix": prefix,
+                    "version": "3.14.0",
+                    "symlinks": symlinks,
+                    "manager": {"executable": manager, "tool": "Pyenv"},
+                }),
+            };
+            let activation = cx
+                .update(|cx| provider.activation_script(&toolchain, ShellKind::Posix, cx))
+                .await;
+            let activated = async |command: &str| {
+                run(&activation
+                    .iter()
+                    .map(String::as_str)
+                    .chain([command])
+                    .collect::<Vec<_>>()
+                    .join("; "))
+                .await
+            };
+            assert!(activated("true").await.is_empty());
+            assert_eq!(
+                activated("python3 --version").await,
+                b"Python 3.14.0\n",
+                "unexpected interpreter for {prefix:?}"
+            );
+        }
         assert_eq!(run("python3 --version").await, b"Python 3.13.3\n");
     }
 
