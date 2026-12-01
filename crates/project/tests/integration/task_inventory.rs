@@ -11,9 +11,8 @@ use util::rel_path::rel_path;
 
 use project::task_store::{TaskSettingsLocation, TaskStore};
 
-use project::{FakeFs, Fs as _, Project, WorktreeId, task_inventory::*};
+use project::{WorktreeId, task_inventory::*};
 use test_inventory::*;
-use util::path;
 
 mod test_inventory {
     use gpui::{AppContext as _, Entity, Task, TestAppContext};
@@ -412,61 +411,47 @@ async fn test_reloading_debug_scenarios(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppContext) {
-    crate::init_test(cx);
-    let launch_config = |program| {
-        json!({"configurations": [{
-            "name": "Run A", "type": "node", "request": "launch", "program": program,
-        }]})
-        .to_string()
-    };
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(
-        path!("/dir"),
-        json!({"a": {".vscode": {"launch.json": launch_config("initial.js")}}, ".zed": {}}),
-    )
-    .await;
-    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
-    cx.run_until_parked();
-    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
-        let worktree = project.visible_worktrees(cx).next().expect("test worktree");
-        let inventory = project
-            .task_store()
-            .read(cx)
-            .task_inventory()
-            .expect("project task inventory");
-        (worktree.read(cx).id(), inventory.clone())
-    });
-    let contexts = TaskContexts {
-        active_worktree_context: Some((worktree_id, Default::default())),
-        ..Default::default()
-    };
-    let (_, scenarios) = inventory
-        .update(cx, |inventory, cx| {
-            inventory.list_debug_scenarios(&contexts, vec![], vec![], false, cx)
-        })
-        .await;
-    let (source, scenario) = scenarios
-        .into_iter()
-        .find(|(_, scenario)| scenario.label == "Run A")
-        .expect("scenario from a/.vscode/launch.json");
+fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppContext) {
+    init_test(cx);
+    let inventory = cx.update(|cx| Inventory::new(cx));
+    let worktree_id = WorktreeId::from_usize(0);
     let launch_source = VsCodeLaunchSource {
         worktree_id,
         directory: Arc::from(rel_path("a/.vscode")),
     };
-    let source = VsCodeLaunchSource::from_task_source(&source);
-    assert_eq!(source.as_ref(), Some(&launch_source));
-    inventory.update(cx, |inventory, _| {
-        inventory.scenario_scheduled(
-            scenario,
-            DebugScenarioContext {
-                worktree_id: Some(worktree_id),
-                launch_source: source,
-                ..Default::default()
-            },
-        );
-    });
-
+    let definition = |program: &str| {
+        json!({
+            "label": "Run A",
+            "adapter": "JavaScript",
+            "request": "launch",
+            "program": program,
+        })
+    };
+    let save = |directory: &str, program, cx: &mut TestAppContext| {
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_scenarios(
+                    TaskSettingsLocation::Worktree(SettingsLocation {
+                        worktree_id,
+                        path: rel_path(directory),
+                    }),
+                    Some(&json!([definition(program)]).to_string()),
+                )
+                .expect("update debug scenarios");
+        });
+    };
+    let schedule = |program, cx: &mut TestAppContext| {
+        inventory.update(cx, |inventory, _| {
+            inventory.scenario_scheduled(
+                serde_json::from_value(definition(program)).expect("valid debug scenario"),
+                DebugScenarioContext {
+                    worktree_id: Some(worktree_id),
+                    launch_source: Some(launch_source.clone()),
+                    ..Default::default()
+                },
+            );
+        });
+    };
     let assert_history = |program, source, cx: &TestAppContext| {
         inventory.read_with(cx, |inventory, _| {
             let (scenario, context) = inventory.last_scheduled_scenario().expect("debug history");
@@ -475,32 +460,27 @@ async fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppCon
             assert_eq!(context.launch_source.as_ref(), source);
         });
     };
-    fs.save(
-        path!("/dir/a/.vscode/launch.json").as_ref(),
-        &launch_config("edited.js").into(),
-        Default::default(),
-    )
-    .await
-    .expect("edit launch.json");
-    cx.run_until_parked();
+
+    save("a/.vscode", "initial.js", cx);
+    save("b/.vscode", "other.js", cx);
+    schedule("initial.js", cx);
+    assert_history("initial.js", Some(&launch_source), cx);
+
+    save("a/.vscode", "edited.js", cx);
     assert_history("edited.js", Some(&launch_source), cx);
 
-    fs.save(
-        path!("/dir/.zed/debug.json").as_ref(),
-        &json!([{
-            "label": "Run A",
-            "adapter": "JavaScript",
-            "request": "launch",
-            "program": "zed.js",
-        }])
-        .to_string()
-        .into(),
-        Default::default(),
-    )
-    .await
-    .expect("add debug.json");
-    cx.run_until_parked();
+    save("b/.vscode", "other-edited.js", cx);
+    assert_history("edited.js", Some(&launch_source), cx);
+
+    save(".zed", "zed.js", cx);
     assert_history("zed.js", None, cx);
+
+    save("a/.vscode", "hidden.js", cx);
+    assert_history("zed.js", None, cx);
+
+    schedule("hidden.js", cx);
+    save("a/.vscode", "hidden-edited.js", cx);
+    assert_history("hidden.js", Some(&launch_source), cx);
 }
 
 #[gpui::test]

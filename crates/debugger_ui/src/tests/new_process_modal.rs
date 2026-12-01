@@ -371,27 +371,42 @@ async fn test_vscode_recent_picker_entry_preserves_launch_source(cx: &mut TestAp
 
 async fn assert_vscode_missing_pre_launch_task_relaunches(
     cx: &mut TestAppContext,
-    relaunch: impl FnOnce(WindowHandle<MultiWorkspace>, &mut TestAppContext),
+    relaunch: impl Fn(WindowHandle<MultiWorkspace>, &mut TestAppContext),
 ) {
-    let files = vscode_pre_launch_task_files("fake-adapter", "launch", "missing build");
-    let (workspace, launched) =
-        start_debug_scenario_with_build_task(files, "missing build", cx).await;
-    assert!(launched, "expected the original Launch request");
+    let mut files = vscode_pre_launch_task_files("fake-adapter", "launch", "missing build");
+    files[".zed"] = json!({});
+    let launch_config = files[".vscode"]["launch.json"]
+        .as_str()
+        .expect("launch.json fixture");
+    let edited_launch_config = format!("{launch_config}\n");
+    let StartedDebugScenario {
+        fs,
+        workspace,
+        launches,
+        launch_subscription: _subscription,
+        ..
+    } = start_debug_scenario_from_inventory(
+        files,
+        DebugScenarioCheck::BuildTask("missing build"),
+        cx,
+    )
+    .await;
+    assert_eq!(
+        launches.load(Ordering::SeqCst),
+        1,
+        "expected the original Launch request"
+    );
     let original_session = active_debug_session_panel(workspace, cx);
     let warning =
         "Could not find pre-launch task \"missing build\", starting the debugger without it.";
     assert_pre_launch_warning(workspace, warning, cx);
 
-    let launched = Arc::new(AtomicBool::new(false));
-    let _subscription = intercept_debug_launch(cx, {
-        let launched = launched.clone();
-        move || launched.store(true, Ordering::SeqCst)
-    });
     relaunch(workspace, cx);
     cx.run_until_parked();
 
-    assert!(
-        launched.load(Ordering::SeqCst),
+    assert_eq!(
+        launches.load(Ordering::SeqCst),
+        2,
         "expected a new Launch request"
     );
     let relaunched_session = active_debug_session_panel(workspace, cx);
@@ -410,6 +425,56 @@ async fn assert_vscode_missing_pre_launch_task_relaunches(
         );
     });
     assert_pre_launch_warning(workspace, warning, cx);
+
+    fs.save(
+        path!("/project/.zed/debug.json").as_ref(),
+        &json!([{
+            "label": "Debug app",
+            "adapter": "fake-adapter",
+            "request": "launch",
+            "build": "missing build"
+        }])
+        .to_string()
+        .into(),
+        Default::default(),
+    )
+    .await
+    .expect("add debug.json");
+    cx.run_until_parked();
+    fs.save(
+        path!("/project/.vscode/launch.json").as_ref(),
+        &edited_launch_config.into(),
+        Default::default(),
+    )
+    .await
+    .expect("save hidden launch.json");
+    cx.run_until_parked();
+
+    relaunch(workspace, cx);
+    cx.run_until_parked();
+
+    assert_eq!(
+        launches.load(Ordering::SeqCst),
+        2,
+        "a missing Zed build task should stop the relaunch"
+    );
+    assert_ne!(
+        active_debug_session_panel(workspace, cx).entity_id(),
+        relaunched_session.entity_id(),
+    );
+    assert_debug_session_failed(
+        workspace,
+        "Couldn't find task template for ByName(\"missing build\")",
+        cx,
+    );
+    workspace
+        .read_with(cx, |multi, cx| {
+            assert!(
+                multi.workspace().read(cx).notification_ids().is_empty(),
+                "a failed relaunch should not show a pre-launch warning"
+            );
+        })
+        .expect("test workspace");
 }
 
 #[gpui::test]
