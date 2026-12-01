@@ -1,7 +1,9 @@
 #![expect(clippy::result_large_err)]
 use dap::DapRegistry;
 use editor::Editor;
-use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{
+    BackgroundExecutor, Entity, Subscription, TestAppContext, VisualTestContext, WindowHandle,
+};
 use project::{
     FakeFs, Fs as _, Project, debugger::session::OutputToken, task_inventory::TaskContexts,
 };
@@ -178,7 +180,7 @@ async fn test_debug_session_substitutes_variables_and_relativizes_paths(
 #[gpui::test]
 async fn test_vscode_background_pre_launch_task_warns_and_launches(cx: &mut TestAppContext) {
     let files = vscode_pre_launch_task_files("fake-adapter", "launch", "watch");
-    let (workspace, launched) = start_debug_scenario_from_inventory(files, "watch", cx).await;
+    let (workspace, launched) = start_debug_scenario_with_build_task(files, "watch", cx).await;
 
     assert!(launched, "expected the adapter to receive a Launch request");
     active_debug_session_panel(workspace, cx).read_with(cx, |session, cx| {
@@ -196,7 +198,7 @@ async fn test_vscode_background_pre_launch_task_warns_and_launches(cx: &mut Test
 async fn test_vscode_missing_pre_launch_task_warns_and_launches(cx: &mut TestAppContext) {
     let files = vscode_pre_launch_task_files("fake-adapter", "launch", "missing build");
     let (workspace, launched) =
-        start_debug_scenario_from_inventory(files, "missing build", cx).await;
+        start_debug_scenario_with_build_task(files, "missing build", cx).await;
 
     assert!(launched, "expected the adapter to receive a Launch request");
     assert_pre_launch_warning(
@@ -228,7 +230,7 @@ async fn test_vscode_pre_launch_task_ignores_other_vscode_directories(cx: &mut T
             },
         },
     });
-    let (workspace, launched) = start_debug_scenario_from_inventory(files, "build", cx).await;
+    let (workspace, launched) = start_debug_scenario_with_build_task(files, "build", cx).await;
 
     assert!(launched, "expected the adapter to receive a Launch request");
     active_debug_session_panel(workspace, cx).read_with(cx, |debug_session, cx| {
@@ -255,9 +257,6 @@ async fn test_vscode_pre_launch_task_ignores_other_vscode_directories(cx: &mut T
 
 #[gpui::test]
 async fn test_vscode_rerun_preserves_launch_source(cx: &mut TestAppContext) {
-    init_test(cx);
-    cx.update(|cx| cx.set_reduce_motion(true));
-
     let launch_config = |stop_on_entry| {
         json!({
             "version": "0.2.0",
@@ -271,43 +270,14 @@ async fn test_vscode_rerun_preserves_launch_source(cx: &mut TestAppContext) {
         })
         .to_string()
     };
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(
-        path!("/project"),
-        json!({ ".vscode": { "launch.json": launch_config(false) } }),
-    )
-    .await;
-    let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-    let workspace = init_test_workspace(&project, cx).await;
-    cx.run_until_parked();
-
-    let launches = Arc::new(AtomicUsize::new(0));
-    let _subscription = project::debugger::test::intercept_debug_sessions(cx, {
-        let launches = launches.clone();
-        move |client| {
-            client.on_request::<dap::requests::Launch, _>({
-                let launches = launches.clone();
-                move |_, _| {
-                    launches.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            });
-        }
-    });
-    workspace
-        .update(cx, |multi, window, cx| {
-            multi.workspace().update(cx, |workspace, cx| {
-                NewProcessModal::show(workspace, window, NewProcessMode::Debug, None, cx);
-            });
-        })
-        .expect("test workspace");
-    cx.run_until_parked();
-    let modal = workspace
-        .read_with(cx, |multi, cx| multi.active_modal::<NewProcessModal>(cx))
-        .expect("test workspace");
-    assert!(modal.is_some(), "the new process modal should open");
-    cx.simulate_input(*workspace, "debug");
-    cx.dispatch_action(*workspace, menu::Confirm);
+    let files = json!({ ".vscode": { "launch.json": launch_config(false) } });
+    let StartedDebugScenario {
+        fs,
+        project,
+        workspace,
+        launches,
+        launch_subscription: _subscription,
+    } = start_debug_scenario_from_inventory(files, DebugScenarioCheck::PickerOpened, cx).await;
 
     assert_eq!(
         launches.load(Ordering::SeqCst),
@@ -328,27 +298,8 @@ async fn test_vscode_rerun_preserves_launch_source(cx: &mut TestAppContext) {
     .await
     .expect("update stopOnEntry in launch.json");
     cx.run_until_parked();
-    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
-        let worktree = project.visible_worktrees(cx).next().expect("test worktree");
-        let inventory = project
-            .task_store()
-            .read(cx)
-            .task_inventory()
-            .expect("project task inventory");
-        (worktree.read(cx).id(), inventory.clone())
-    });
-    let contexts = TaskContexts {
-        active_worktree_context: Some((worktree_id, TaskContext::default())),
-        ..Default::default()
-    };
-    let (_, scenarios) = inventory
-        .update(cx, |inventory, cx| {
-            inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
-        })
-        .await;
-    let (_, updated) = scenarios
-        .iter()
-        .find(|(_, scenario)| scenario.label == "Debug app")
+    let updated = debug_app_scenario(&project, cx)
+        .await
         .expect("scenario reloaded from launch.json");
     assert_eq!(updated.config.get("stopOnEntry"), Some(&json!(true)));
 
@@ -424,7 +375,7 @@ async fn assert_vscode_missing_pre_launch_task_relaunches(
 ) {
     let files = vscode_pre_launch_task_files("fake-adapter", "launch", "missing build");
     let (workspace, launched) =
-        start_debug_scenario_from_inventory(files, "missing build", cx).await;
+        start_debug_scenario_with_build_task(files, "missing build", cx).await;
     assert!(launched, "expected the original Launch request");
     let original_session = active_debug_session_panel(workspace, cx);
     let warning =
@@ -432,17 +383,9 @@ async fn assert_vscode_missing_pre_launch_task_relaunches(
     assert_pre_launch_warning(workspace, warning, cx);
 
     let launched = Arc::new(AtomicBool::new(false));
-    let _subscription = project::debugger::test::intercept_debug_sessions(cx, {
+    let _subscription = intercept_debug_launch(cx, {
         let launched = launched.clone();
-        move |client| {
-            client.on_request::<dap::requests::Launch, _>({
-                let launched = launched.clone();
-                move |_, _| {
-                    launched.store(true, Ordering::SeqCst);
-                    Ok(())
-                }
-            });
-        }
+        move || launched.store(true, Ordering::SeqCst)
     });
     relaunch(workspace, cx);
     cx.run_until_parked();
@@ -471,7 +414,7 @@ async fn assert_vscode_missing_pre_launch_task_relaunches(
 
 #[gpui::test]
 async fn test_zed_missing_debug_build_task_fails_without_launching(cx: &mut TestAppContext) {
-    let (workspace, launched) = start_debug_scenario_from_inventory(
+    let (workspace, launched) = start_debug_scenario_with_build_task(
         json!({
             ".zed": {
                 "debug.json": json!([{
@@ -501,7 +444,7 @@ async fn test_vscode_missing_pre_launch_task_with_invalid_request_fails_without_
 ) {
     let files = vscode_pre_launch_task_files("node", "invalid", "missing build");
     let (workspace, launched) =
-        start_debug_scenario_from_inventory(files, "missing build", cx).await;
+        start_debug_scenario_with_build_task(files, "missing build", cx).await;
 
     assert!(!launched, "an invalid configuration should stop the launch");
     assert_debug_session_failed(
@@ -544,19 +487,24 @@ fn vscode_pre_launch_task_files(adapter: &str, request: &str, task_label: &str) 
     })
 }
 
-async fn start_debug_scenario_from_inventory(
+async fn start_debug_scenario_with_build_task(
     files: Value,
     task_label: &str,
     cx: &mut TestAppContext,
 ) -> (WindowHandle<MultiWorkspace>, bool) {
-    init_test(cx);
-    cx.update(|cx| cx.set_reduce_motion(true));
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(path!("/project"), files).await;
-    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-    let workspace = init_test_workspace(&project, cx).await;
-    cx.run_until_parked();
+    let started =
+        start_debug_scenario_from_inventory(files, DebugScenarioCheck::BuildTask(task_label), cx)
+            .await;
+    (
+        started.workspace,
+        started.launches.load(Ordering::SeqCst) > 0,
+    )
+}
 
+async fn debug_app_scenario(
+    project: &Entity<Project>,
+    cx: &mut TestAppContext,
+) -> Option<DebugScenario> {
     let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
         let worktree = project.visible_worktrees(cx).next().expect("test worktree");
         let inventory = project
@@ -580,26 +528,68 @@ async fn start_debug_scenario_from_inventory(
             )
         })
         .await;
-    let (_, scenario) = scenarios
+    scenarios
         .into_iter()
         .find(|(_, scenario)| scenario.label == "Debug app")
-        .expect("debug scenario loaded from the project");
-    assert_eq!(
-        scenario.build,
-        Some(BuildTaskDefinition::ByName(task_label.into()))
-    );
+        .map(|(_, scenario)| scenario)
+}
 
-    let launched = Arc::new(AtomicBool::new(false));
-    let _subscription = project::debugger::test::intercept_debug_sessions(cx, {
-        let launched = launched.clone();
-        move |client| {
-            client.on_request::<dap::requests::Launch, _>({
-                let launched = launched.clone();
-                move |_, _| {
-                    launched.store(true, Ordering::SeqCst);
-                    Ok(())
-                }
-            });
+fn intercept_debug_launch(
+    cx: &mut TestAppContext,
+    on_launch: impl Fn() + Clone + Send + 'static,
+) -> Subscription {
+    project::debugger::test::intercept_debug_sessions(cx, move |client| {
+        client.on_request::<dap::requests::Launch, _>({
+            let on_launch = on_launch.clone();
+            move |_, _| {
+                on_launch();
+                Ok(())
+            }
+        });
+    })
+}
+
+struct StartedDebugScenario {
+    fs: Arc<FakeFs>,
+    project: Entity<Project>,
+    workspace: WindowHandle<MultiWorkspace>,
+    launches: Arc<AtomicUsize>,
+    launch_subscription: Subscription,
+}
+
+enum DebugScenarioCheck<'a> {
+    BuildTask(&'a str),
+    PickerOpened,
+}
+
+async fn start_debug_scenario_from_inventory(
+    files: Value,
+    check: DebugScenarioCheck<'_>,
+    cx: &mut TestAppContext,
+) -> StartedDebugScenario {
+    init_test(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), files).await;
+    let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    cx.run_until_parked();
+
+    if let DebugScenarioCheck::BuildTask(task_label) = check {
+        let scenario = debug_app_scenario(&project, cx)
+            .await
+            .expect("debug scenario loaded from the project");
+        assert_eq!(
+            scenario.build,
+            Some(BuildTaskDefinition::ByName(task_label.into()))
+        );
+    }
+
+    let launches = Arc::new(AtomicUsize::new(0));
+    let launch_subscription = intercept_debug_launch(cx, {
+        let launches = launches.clone();
+        move || {
+            launches.fetch_add(1, Ordering::SeqCst);
         }
     });
     workspace
@@ -610,10 +600,22 @@ async fn start_debug_scenario_from_inventory(
         })
         .expect("test workspace");
     cx.run_until_parked();
+    if matches!(check, DebugScenarioCheck::PickerOpened) {
+        let modal = workspace
+            .read_with(cx, |multi, cx| multi.active_modal::<NewProcessModal>(cx))
+            .expect("test workspace");
+        assert!(modal.is_some(), "the new process modal should open");
+    }
     cx.simulate_input(*workspace, "debug");
     cx.dispatch_action(*workspace, menu::Confirm);
 
-    (workspace, launched.load(Ordering::SeqCst))
+    StartedDebugScenario {
+        fs,
+        project,
+        workspace,
+        launches,
+        launch_subscription,
+    }
 }
 
 #[track_caller]

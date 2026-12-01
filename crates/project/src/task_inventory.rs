@@ -53,13 +53,31 @@ impl VsCodeLaunchSource {
                 id,
                 directory_in_worktree,
                 ..
-            } if directory_in_worktree.file_name() == Some(".vscode") => Some(Self {
+            } if is_vscode_directory(directory_in_worktree) => Some(Self {
                 worktree_id: *id,
                 directory: directory_in_worktree.clone(),
             }),
             _ => None,
         }
     }
+
+    fn excludes(&self, source: &TaskSourceKind) -> bool {
+        match source {
+            TaskSourceKind::Worktree {
+                id,
+                directory_in_worktree,
+                ..
+            } => {
+                is_vscode_directory(directory_in_worktree)
+                    && (*id != self.worktree_id || *directory_in_worktree != self.directory)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn is_vscode_directory(directory: &RelPath) -> bool {
+    directory.file_name() == Some(".vscode")
 }
 
 /// Inventory tracks available tasks for a given project.
@@ -124,9 +142,7 @@ impl<T: InventoryContents> InventoryFor<T> {
         worktree_dirs
             .into_iter()
             .flatten()
-            .filter(move |(directory, _)| {
-                !(has_zed_dir && directory.file_name().is_some_and(|name| name == ".vscode"))
-            })
+            .filter(move |(directory, _)| !(has_zed_dir && is_vscode_directory(directory)))
             .flat_map(|(directory, templates)| {
                 templates.iter().map(move |template| (directory, template))
             })
@@ -465,24 +481,11 @@ impl Inventory {
         let label = label.to_owned();
         let launch_source = launch_source.cloned();
         cx.background_spawn(async move {
-            let is_other_vscode_source = |source: &TaskSourceKind| {
-                let (
-                    Some(launch_source),
-                    TaskSourceKind::Worktree {
-                        id,
-                        directory_in_worktree,
-                        ..
-                    },
-                ) = (&launch_source, source)
-                else {
-                    return false;
-                };
-                directory_in_worktree.file_name() == Some(".vscode")
-                    && (*id != launch_source.worktree_id
-                        || *directory_in_worktree != launch_source.directory)
-            };
             let (source, template) = tasks.await.into_iter().find(|(source, template)| {
-                template.label == label && !is_other_vscode_source(source)
+                template.label == label
+                    && !launch_source
+                        .as_ref()
+                        .is_some_and(|launch| launch.excludes(source))
             })?;
             let is_background = matches!(
                 &source,
@@ -590,8 +593,7 @@ impl Inventory {
                     ..
                 } = task_kind
                 {
-                    !(worktrees_with_zed_tasks.contains(id)
-                        && dir.file_name().is_some_and(|name| name == ".vscode"))
+                    !(worktrees_with_zed_tasks.contains(id) && is_vscode_directory(dir))
                 } else {
                     true
                 }
@@ -835,7 +837,7 @@ impl Inventory {
         };
 
         let is_vscode = matches!(&location, TaskSettingsLocation::Worktree(location)
-            if location.path.file_name() == Some(".vscode"));
+            if is_vscode_directory(location.path));
         let mut seen_labels = HashSet::default();
         let mut background_labels = HashSet::default();
         let mut validation_errors = Vec::new();
@@ -1016,12 +1018,11 @@ impl Inventory {
                     None
                 } else {
                     let directory = Arc::from(location.path);
-                    let launch_source = (location.path.file_name() == Some(".vscode")).then(|| {
-                        VsCodeLaunchSource {
+                    let launch_source =
+                        is_vscode_directory(location.path).then(|| VsCodeLaunchSource {
                             worktree_id: location.worktree_id,
                             directory: Arc::clone(&directory),
-                        }
-                    });
+                        });
                     parsed_scenarios
                         .worktree
                         .entry(location.worktree_id)
