@@ -34,6 +34,21 @@ pub fn new_std_command(program: impl AsRef<OsStr>) -> std::process::Command {
 }
 
 #[cfg(target_os = "windows")]
+fn find_pwsh_msix_alias(
+    windows_apps_directory: &std::path::Path,
+    find_preview: bool,
+) -> Option<std::path::PathBuf> {
+    let executable_name = if find_preview {
+        "pwsh-preview.exe"
+    } else {
+        "pwsh.exe"
+    };
+    // A package-family executable path may not be a valid process entry point.
+    let alias_path = windows_apps_directory.join(executable_name);
+    alias_path.exists().then_some(alias_path)
+}
+
+#[cfg(target_os = "windows")]
 pub fn get_powershell() -> Option<String> {
     use std::path::PathBuf;
 
@@ -86,13 +101,7 @@ pub fn get_powershell() -> Option<String> {
     fn find_pwsh_in_msix(find_preview: bool) -> Option<PathBuf> {
         let msix_app_dir =
             PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft\\WindowsApps");
-        let package_family_name = if find_preview {
-            "Microsoft.PowerShellPreview_8wekyb3d8bbwe"
-        } else {
-            "Microsoft.PowerShell_8wekyb3d8bbwe"
-        };
-        let pwsh_exe = msix_app_dir.join(package_family_name).join("pwsh.exe");
-        pwsh_exe.exists().then_some(pwsh_exe)
+        find_pwsh_msix_alias(&msix_app_dir, find_preview)
     }
 
     fn find_pwsh_in_scoop() -> Option<PathBuf> {
