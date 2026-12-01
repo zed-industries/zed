@@ -1650,7 +1650,7 @@ mod tests {
             let underlined = DecorationRun {
                 len: 1,
                 underline: Some(style),
-                ..plain.clone()
+                ..plain
             };
             let line =
                 underline_test_line(&"a".repeat(GLYPHS), &[plain, underlined], false, window);
