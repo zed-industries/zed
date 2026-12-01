@@ -287,6 +287,12 @@ pub struct EditorSettingsContent {
     ///
     /// Default: 100
     pub minimum_split_diff_width: Option<f32>,
+
+    /// Whether to ignore whitespace changes in diffs, similar to
+    /// `git diff --ignore-all-space`.
+    ///
+    /// Default: false
+    pub diff_view_ignore_whitespace: Option<bool>,
 }
 
 #[derive(

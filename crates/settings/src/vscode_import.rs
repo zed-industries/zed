@@ -346,6 +346,7 @@ impl VsCodeSettings {
             completion_menu_item_kind: None,
             diff_view_style: None,
             minimum_split_diff_width: None,
+            diff_view_ignore_whitespace: None,
         }
     }
 
