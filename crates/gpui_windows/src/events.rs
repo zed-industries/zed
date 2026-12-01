@@ -408,16 +408,35 @@ impl WindowsWindowInner {
         }
 
         // Windows also sends a leave message when the cursor only moves between the
-        // client and the non-client area of this window, so dispatch `MouseExited`
-        // only when the cursor is over another window now. Otherwise hover state
-        // (`on_hover`, hover styles, tooltips) would stay set after the cursor left.
-        if !cursor_over_window(handle) {
+        // client and the non-client area of this window, so dispatch only when the
+        // cursor is over another window now. `MouseExited` carries the last inside
+        // position, so `on_mouse_exit` listeners of the element under it still run.
+        // Unlike macOS, Windows sends no further `WM_MOUSEMOVE` once the cursor is
+        // outside, so the window would keep hit testing that inside position and hover
+        // state (`on_hover`, hover styles, tooltips) would stay set; a move to the real
+        // outside position clears it.
+        if let Some(outside) = cursor_outside_window(handle) {
             if let Some(mut func) = self.state.callbacks.input.take() {
                 func(PlatformInput::MouseExited(MouseExitEvent {
                     position: self.state.mouse_position.get(),
                     pressed_button: None,
                     modifiers: current_modifiers(),
                 }));
+                if let Some(mut point) = outside
+                    && unsafe { ScreenToClient(handle, &mut point) }.as_bool()
+                {
+                    let position = logical_point(
+                        point.x as f32,
+                        point.y as f32,
+                        self.state.scale_factor.get(),
+                    );
+                    self.state.mouse_position.set(position);
+                    func(PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: None,
+                        modifiers: current_modifiers(),
+                    }));
+                }
                 self.state.callbacks.input.set(Some(func));
             }
         }
@@ -1815,15 +1834,20 @@ fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vkey.0 as i32) < 0 }
 }
 
-/// Whether the cursor is over `handle` (its client or non-client area) right now.
-/// When the position cannot be read, the cursor counts as gone.
-fn cursor_over_window(handle: HWND) -> bool {
+/// Where the cursor is, in screen coordinates, once it is no longer over `handle`
+/// (its client or non-client area): `None` while it is still over `handle`,
+/// `Some(None)` when its position cannot be read (it then counts as gone).
+fn cursor_outside_window(handle: HWND) -> Option<Option<POINT>> {
     let mut point = POINT::default();
     if unsafe { GetCursorPos(&mut point) }.log_err().is_none() {
-        return false;
+        return Some(None);
     }
     let hit = unsafe { WindowFromPoint(point) };
-    !hit.is_invalid() && unsafe { GetAncestor(hit, GA_ROOT) } == handle
+    if !hit.is_invalid() && unsafe { GetAncestor(hit, GA_ROOT) } == handle {
+        None
+    } else {
+        Some(Some(point))
+    }
 }
 
 #[inline]
