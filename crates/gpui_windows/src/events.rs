@@ -110,7 +110,7 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(handle),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -394,7 +394,7 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -405,6 +405,21 @@ impl WindowsWindowInner {
                 .callbacks
                 .hovered_status_change
                 .set(Some(callback));
+        }
+
+        // Windows also sends a leave message when the cursor only moves between the
+        // client and the non-client area of this window, so dispatch `MouseExited`
+        // only when the cursor is over another window now. Otherwise hover state
+        // (`on_hover`, hover styles, tooltips) would stay set after the cursor left.
+        if !cursor_over_window(handle) {
+            if let Some(mut func) = self.state.callbacks.input.take() {
+                func(PlatformInput::MouseExited(MouseExitEvent {
+                    position: self.state.mouse_position.get(),
+                    pressed_button: None,
+                    modifiers: current_modifiers(),
+                }));
+                self.state.callbacks.input.set(Some(func));
+            }
         }
 
         Some(0)
@@ -1798,6 +1813,17 @@ fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
 #[inline]
 fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vkey.0 as i32) < 0 }
+}
+
+/// Whether the cursor is over `handle` (its client or non-client area) right now.
+/// When the position cannot be read, the cursor counts as gone.
+fn cursor_over_window(handle: HWND) -> bool {
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.log_err().is_none() {
+        return false;
+    }
+    let hit = unsafe { WindowFromPoint(point) };
+    !hit.is_invalid() && unsafe { GetAncestor(hit, GA_ROOT) } == handle
 }
 
 #[inline]
