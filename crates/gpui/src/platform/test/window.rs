@@ -91,9 +91,10 @@ impl HasDisplayHandle for TestWindow {
 
 impl TestWindow {
     pub(crate) fn simulate_accessibility_activation(&self) {
-        let state = self.0.lock();
-        if let Some(callbacks) = &state.a11y_callbacks {
+        let callbacks = self.0.lock().a11y_callbacks.take();
+        if let Some(callbacks) = callbacks {
             (callbacks.activation)();
+            self.0.lock().a11y_callbacks = Some(callbacks);
         }
     }
 
