@@ -2847,6 +2847,61 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_diff_ignore_whitespace_setting(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Unified).await;
+
+        let base_text = "one\n    two\nthree\n";
+        let current_text = "one\ntwo\nTHREE\n";
+        let (buffer, diff) = buffer_with_diff(base_text, current_text, cx);
+        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+
+        editor.update(cx, |editor, cx| {
+            let ranges = vec![rope::Point::zero()..buffer_snapshot.max_point()];
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                ranges,
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let hunk_rows = |cx: &mut VisualTestContext| {
+            diff.read_with(cx, |diff, cx| {
+                diff.snapshot(cx)
+                    .hunks(&buffer_snapshot)
+                    .map(|hunk| hunk.range.start.row..hunk.range.end.row)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(hunk_rows(cx), vec![1..3]);
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_ignore_whitespace = Some(true);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| buffer_diff::DiffIgnoreWhitespace::enabled(cx)));
+        assert_eq!(hunk_rows(cx), vec![2..3]);
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_ignore_whitespace = Some(false);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| buffer_diff::DiffIgnoreWhitespace::enabled(cx)));
+        assert_eq!(hunk_rows(cx), vec![1..3]);
+    }
+
+    #[gpui::test]
     async fn test_expand_excerpt_with_hunk_before_excerpt_start(cx: &mut gpui::TestAppContext) {
         use rope::Point;
 

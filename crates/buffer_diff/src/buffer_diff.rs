@@ -2557,6 +2557,76 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_ignore_whitespace(cx: &mut TestAppContext) {
+        let diff_base = "
+            one
+                two
+            three
+            four
+            five six
+        "
+        .unindent();
+        let buffer_text = "
+            one
+            two
+            three
+            FOUR
+            fivesix
+        "
+        .unindent();
+
+        let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), buffer_text);
+        let buffer_snapshot = buffer.snapshot();
+        let diff = cx.new(|cx| BufferDiff::new_with_base_text(&diff_base, &buffer_snapshot, cx));
+        let secondary_diff =
+            cx.new(|cx| BufferDiff::new_with_base_text(&diff_base, &buffer_snapshot, cx));
+        diff.update(cx, |diff, _| {
+            diff.set_secondary_diff(secondary_diff.clone())
+        });
+
+        let all_hunks = [
+            (1..2, "    two\n", "two\n"),
+            (3..5, "four\nfive six\n", "FOUR\nfivesix\n"),
+        ];
+        let non_whitespace_hunks = [(3..4, "four\n", "FOUR\n")];
+        let assert_diff_hunks = |diff: &Entity<BufferDiff>,
+                                 expected: &[(Range<u32>, &str, &str)],
+                                 cx: &mut TestAppContext| {
+            let snapshot = diff.read_with(cx, |diff, cx| diff.snapshot(cx));
+            let actual = snapshot
+                .hunks_intersecting_range(
+                    Anchor::min_max_range_for_buffer(buffer.remote_id()),
+                    &buffer,
+                )
+                .map(|hunk| {
+                    (
+                        hunk.range.start.row..hunk.range.end.row,
+                        diff_base[hunk.diff_base_byte_range].to_string(),
+                        buffer.text_for_range(hunk.range).collect::<String>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let expected = expected
+                .iter()
+                .map(|(rows, base, current)| (rows.clone(), base.to_string(), current.to_string()))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        };
+
+        assert_diff_hunks(&diff, &all_hunks, cx);
+
+        cx.update(|cx| cx.set_global(DiffIgnoreWhitespace(true)));
+        diff.update(cx, |diff, cx| diff.recalculate(cx)).await;
+        assert_diff_hunks(&diff, &non_whitespace_hunks, cx);
+        assert_diff_hunks(&secondary_diff, &non_whitespace_hunks, cx);
+
+        cx.update(|cx| cx.set_global(DiffIgnoreWhitespace(false)));
+        diff.update(cx, |diff, cx| diff.recalculate(cx)).await;
+        assert_diff_hunks(&diff, &all_hunks, cx);
+        assert_diff_hunks(&secondary_diff, &all_hunks, cx);
+    }
+
+    #[gpui::test]
     async fn test_buffer_diff_simple(cx: &mut gpui::TestAppContext) {
         let diff_base = "
             one
