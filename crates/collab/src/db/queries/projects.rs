@@ -614,6 +614,34 @@ impl Database {
         .await
     }
 
+    pub async fn update_language_server(
+        &self,
+        update: &proto::UpdateLanguageServer,
+        connection: ConnectionId,
+    ) -> Result<TransactionGuard<Vec<ConnectionId>>> {
+        let project_id = ProjectId::from_proto(update.project_id);
+        self.project_transaction(project_id, |tx| async move {
+            self.check_project_host(project_id, connection, &tx).await?;
+
+            if let Some(proto::update_language_server::Variant::MetadataUpdated(metadata)) =
+                &update.variant
+                && let Some(capabilities) = &metadata.capabilities
+            {
+                language_server::Entity::update(language_server::ActiveModel {
+                    project_id: ActiveValue::unchanged(project_id),
+                    id: ActiveValue::unchanged(update.language_server_id as i64),
+                    capabilities: ActiveValue::set(capabilities.clone()),
+                    ..Default::default()
+                })
+                .exec(&*tx)
+                .await?;
+            }
+
+            self.project_guest_connection_ids(project_id, &tx).await
+        })
+        .await
+    }
+
     /// Updates the worktree settings for the given connection.
     pub async fn update_worktree_settings(
         &self,
@@ -1087,24 +1115,26 @@ impl Database {
         connection_id: ConnectionId,
     ) -> Result<()> {
         self.project_transaction(project_id, |tx| async move {
-            project::Entity::find()
-                .filter(
-                    Condition::all()
-                        .add(project::Column::Id.eq(project_id))
-                        .add(project::Column::HostConnectionId.eq(Some(connection_id.id as i32)))
-                        .add(
-                            project::Column::HostConnectionServerId
-                                .eq(Some(connection_id.owner_id as i32)),
-                        ),
-                )
-                .one(&*tx)
-                .await?
-                .context("failed to read project host")?;
-
-            Ok(())
+            self.check_project_host(project_id, connection_id, &tx)
+                .await
         })
         .await
         .map(|guard| guard.into_inner())
+    }
+
+    async fn check_project_host(
+        &self,
+        project_id: ProjectId,
+        connection: ConnectionId,
+        tx: &DatabaseTransaction,
+    ) -> Result<()> {
+        project::Entity::find_by_id(project_id)
+            .filter(project::Column::HostConnectionId.eq(connection.id as i32))
+            .filter(project::Column::HostConnectionServerId.eq(connection.owner_id as i32))
+            .one(tx)
+            .await?
+            .context("failed to read project host")?;
+        Ok(())
     }
 
     /// Returns the current project if the given user is authorized to access it with the specified capability.

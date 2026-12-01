@@ -3,7 +3,7 @@ use crate::test_both_dbs;
 use collab::db::RoomId;
 use collab::db::*;
 use pretty_assertions::assert_eq;
-use rpc::ConnectionId;
+use rpc::{ConnectionId, proto};
 use std::sync::Arc;
 
 test_both_dbs!(
@@ -226,4 +226,123 @@ async fn test_project_count(db: &Arc<Database>) {
         .await
         .unwrap();
     assert_eq!(db.project_count_excluding_admins().await.unwrap(), 0);
+}
+
+test_both_dbs!(
+    test_language_server_updates_from_non_hosts_are_rejected,
+    test_language_server_updates_from_non_hosts_are_rejected_postgres,
+    test_language_server_updates_from_non_hosts_are_rejected_sqlite
+);
+
+async fn test_language_server_updates_from_non_hosts_are_rejected(db: &Arc<Database>) {
+    use proto::update_language_server::Variant;
+
+    let host_user = super::new_test_user(db).await;
+    let guest_user = super::new_test_user(db).await;
+    let host = ConnectionId {
+        owner_id: db.create_server("test").await.expect("create server").0 as u32,
+        id: 1,
+    };
+    let guest = ConnectionId { id: 2, ..host };
+    let same_id_on_another_server = ConnectionId {
+        owner_id: db
+            .create_server("test")
+            .await
+            .expect("create second server")
+            .0 as u32,
+        ..host
+    };
+    let channel = db
+        .create_root_channel("test", host_user)
+        .await
+        .expect("create channel");
+    db.set_channel_visibility(channel, ChannelVisibility::Public, host_user)
+        .await
+        .expect("make channel public");
+    let (room, _, _) = db
+        .join_channel(channel, host_user, host)
+        .await
+        .expect("host joins channel");
+    let room_id = RoomId::from_proto(room.room.id);
+    let (project_id, _) = db
+        .share_project(room_id, host, &[], false, false, &[])
+        .await
+        .expect("share project")
+        .into_inner();
+    let (_, _, role) = db
+        .join_channel(channel, guest_user, guest)
+        .await
+        .expect("guest joins channel");
+    assert_eq!(role, ChannelRole::Guest);
+    db.join_project(project_id, guest, guest_user, None, None)
+        .await
+        .expect("guest joins project");
+
+    let language_server_id = 1;
+    let update = |variant| proto::UpdateLanguageServer {
+        project_id: project_id.to_proto(),
+        language_server_id,
+        variant: Some(variant),
+        ..Default::default()
+    };
+    let metadata = |capabilities: &str| {
+        Variant::MetadataUpdated(proto::ServerMetadataUpdated {
+            capabilities: Some(capabilities.to_owned()),
+            ..Default::default()
+        })
+    };
+    db.start_language_server(
+        &proto::StartLanguageServer {
+            project_id: project_id.to_proto(),
+            server: Some(proto::LanguageServer {
+                id: language_server_id,
+                name: "test".into(),
+                ..Default::default()
+            }),
+            capabilities: "{}".into(),
+        },
+        host,
+    )
+    .await
+    .expect("start language server");
+
+    let host_capabilities = r#"{"hoverProvider":true}"#;
+    let recipients = db
+        .update_language_server(&update(metadata(host_capabilities)), host)
+        .await
+        .expect("host updates capabilities")
+        .into_inner();
+    assert_eq!(recipients, [guest]);
+
+    let metadata_update = update(metadata("{}"));
+    let removal = update(Variant::Removed(proto::ServerRemoved {}));
+    for connection in [guest, same_id_on_another_server] {
+        for update in [&metadata_update, &removal] {
+            assert!(db.update_language_server(update, connection).await.is_err());
+        }
+    }
+    db.set_room_participant_role(host_user, room_id, guest_user, ChannelRole::Member)
+        .await
+        .expect("promote guest to member");
+    assert!(
+        db.update_language_server(&metadata_update, guest)
+            .await
+            .is_err()
+    );
+
+    db.leave_project(project_id, guest)
+        .await
+        .expect("guest leaves project");
+    let (project, _) = db
+        .join_project(project_id, guest, guest_user, None, None)
+        .await
+        .expect("guest rejoins project")
+        .into_inner();
+    assert_eq!(
+        project
+            .language_servers
+            .first()
+            .map(|server| server.capabilities.as_str()),
+        Some(host_capabilities)
+    );
 }
