@@ -1,6 +1,6 @@
 use crate::{
-    CollaboratorId, DelayedDebouncedEditAction, FollowableViewRegistry, ItemNavHistory,
-    SerializableItemRegistry, ToolbarItemLocation, ViewId, Workspace, WorkspaceId,
+    CollaboratorId, FollowableViewRegistry, ItemNavHistory, SerializableItemRegistry,
+    ToolbarItemLocation, ViewId, Workspace, WorkspaceId,
     invalid_item_view::InvalidItemView,
     pane::{self, Pane},
     persistence::model::ItemId,
@@ -588,7 +588,11 @@ pub trait ItemHandle: 'static + Send {
     ) -> Vec<(SharedString, Box<dyn Action>)>;
     fn can_autosave(&self, cx: &App) -> bool {
         let is_deleted = self.project_entry_ids(cx).is_empty();
-        self.is_dirty(cx) && !self.has_conflict(cx) && self.can_save(cx) && !is_deleted
+        // A conflict in one buffer of a multibuffer must not keep the others
+        // from autosaving; saving with `autosave` skips the conflicted ones.
+        let blocked_by_conflict =
+            self.buffer_kind(cx) == ItemBufferKind::Singleton && self.has_conflict(cx);
+        self.is_dirty(cx) && !blocked_by_conflict && self.can_save(cx) && !is_deleted
     }
 }
 
@@ -794,7 +798,6 @@ impl<T: Item> ItemHandle for Entity<T> {
         }
 
         if old_item_pane.is_none() {
-            let mut pending_autosave = DelayedDebouncedEditAction::new();
             let (pending_update_tx, mut pending_update_rx) = mpsc::unbounded();
             let pending_update = Rc::new(RefCell::new(None));
 
@@ -951,20 +954,36 @@ impl<T: Item> ItemHandle for Entity<T> {
                             let autosave = item.workspace_settings(cx).autosave;
 
                             if let AutosaveSetting::AfterDelay { milliseconds } = autosave {
-                                let delay = Duration::from_millis(milliseconds.0);
-                                let item = item.clone();
-                                pending_autosave.fire_new(
-                                    delay,
-                                    window,
-                                    cx,
+                                let deadline = cx.background_executor().now()
+                                    + Duration::from_millis(milliseconds.0);
+                                let item_id = item.item_id();
+                                let project_item_ids = item.project_item_model_ids(cx);
+                                // A weak handle, so that a pending autosave does not
+                                // keep a closed item alive until the delay expires.
+                                let item = item.downgrade();
+                                workspace.schedule_autosave(
+                                    item_id,
+                                    project_item_ids,
+                                    deadline,
                                     move |workspace, window, cx| {
-                                        Pane::autosave_item(
+                                        let item = item.upgrade()?;
+                                        // The setting may have changed since the edit.
+                                        if !matches!(
+                                            item.workspace_settings(cx).autosave,
+                                            AutosaveSetting::AfterDelay { .. }
+                                        ) {
+                                            return None;
+                                        }
+                                        let save = Pane::autosave_item(
                                             &item,
                                             workspace.project().clone(),
                                             window,
                                             cx,
-                                        )
+                                        );
+                                        Some((Box::new(item) as Box<dyn ItemHandle>, save))
                                     },
+                                    window,
+                                    cx,
                                 );
                             }
                             pane.update(cx, |pane, cx| pane.handle_item_edit(item.item_id(), cx));
@@ -1012,8 +1031,9 @@ impl<T: Item> ItemHandle for Entity<T> {
 
             let item_id = self.item_id();
             workspace.update_item_dirty_state(self, window, cx);
-            cx.observe_release_in(self, window, move |workspace, _, _, _| {
+            cx.observe_release_in(self, window, move |workspace, _, window, cx| {
                 workspace.panes_by_item.remove(&item_id);
+                workspace.transfer_pending_autosave(item_id, window, cx);
                 event_subscription.take();
                 send_follower_updates.take();
             })

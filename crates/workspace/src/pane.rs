@@ -2007,6 +2007,19 @@ impl Pane {
                 }
             }
 
+            // The items are discarded one after the other; until each one's
+            // turn, its pending autosave must not write the edits to discard.
+            let _discard_barriers = if save_intent == SaveIntent::Skip {
+                workspace.update(cx, |workspace, cx| {
+                    items_to_close
+                        .iter()
+                        .map(|item| workspace.block_autosaves(item.as_ref(), cx))
+                        .collect::<Vec<_>>()
+                })?
+            } else {
+                Vec::new()
+            };
+
             for item_to_close in items_to_close {
                 let mut should_close = true;
                 let mut should_save = true;
@@ -2051,7 +2064,15 @@ impl Pane {
                                 )
                             })?;
                             match answer.await {
-                                Ok(0) => {}
+                                Ok(0) => {
+                                    workspace
+                                        .update(cx, |workspace, _| {
+                                            workspace
+                                                .pending_autosaves
+                                                .remove(&item_to_close.item_id());
+                                        })
+                                        .ok();
+                                }
                                 Ok(1..) | Err(_) => should_close = false,
                             }
                         }
@@ -2180,6 +2201,7 @@ impl Pane {
         }
 
         let item = self.items.remove(item_index);
+        crate::hold_while_autosaving(item.boxed_clone(), cx);
 
         cx.emit(Event::RemovedItem { item: item.clone() });
         if self.items.is_empty() {
@@ -2239,6 +2261,39 @@ impl Pane {
         save_intent: SaveIntent,
         cx: &mut AsyncWindowContext,
     ) -> Result<bool> {
+        // An autosave that finishes while waiting below leaves the item clean,
+        // but it did not format, so the save on close still has to run.
+        let (was_autosavable, project_item_ids) = cx.update(|_window, cx| {
+            (
+                item.is_dirty(cx) && item.can_autosave(cx),
+                item.project_item_model_ids(cx),
+            )
+        })?;
+        let workspace = pane.read_with(cx, |pane, _| pane.workspace.clone());
+        let autosave_barrier =
+            Workspace::finish_autosaves(&workspace, Some(item.item_id()), project_item_ids, cx)
+                .await?;
+        let saved =
+            Self::save_item_after_autosaves(project, pane, item, save_intent, was_autosavable, cx)
+                .await;
+        if matches!(saved, Ok(true)) {
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.supersede_pending_autosaves(&autosave_barrier, window, cx)
+                })
+                .ok();
+        }
+        saved
+    }
+
+    async fn save_item_after_autosaves(
+        project: Entity<Project>,
+        pane: Entity<Pane>,
+        item: &dyn ItemHandle,
+        save_intent: SaveIntent,
+        was_autosavable: bool,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<bool> {
         const CONFLICT_MESSAGE: &str = "This file has changed on disk since you started editing it. Do you want to overwrite it?";
 
         const DELETED_MESSAGE: &str = "This file has been deleted on disk since you started editing it. Do you want to recreate it?";
@@ -2255,6 +2310,7 @@ impl Pane {
             }
             return Ok(true);
         };
+
         let Some(item_ix) = pane.read_with(cx, |pane, _| pane.index_for_item(item)) else {
             return Ok(true);
         };
@@ -2284,6 +2340,8 @@ impl Pane {
                 item.has_deleted_file(cx),
             )
         })?;
+
+        is_dirty |= was_autosavable;
 
         // when saving a single buffer, we ignore whether or not it's dirty.
         if save_intent == SaveIntent::Save
@@ -2379,7 +2437,7 @@ impl Pane {
         } else if is_dirty && (can_save || can_save_as) {
             if save_intent == SaveIntent::Close {
                 let will_autosave = cx.update(|_window, cx| {
-                    item.can_autosave(cx)
+                    (item.can_autosave(cx) || was_autosavable)
                         && item.workspace_settings(cx).autosave.should_save_on_close()
                 })?;
                 if !will_autosave {
@@ -2479,10 +2537,29 @@ impl Pane {
                         })
                         .ok()
                 });
+                let mut autosave_barrier = None;
                 let save_task = if let Some(project_path) = project_path {
                     let (worktree, path) = project_path.await?;
                     let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
                     let new_path = ProjectPath { worktree_id, path };
+
+                    // An autosave of the file being replaced, from any view of
+                    // it, would overwrite the new contents if it finished later.
+                    let replaced_buffer_ids = project.read_with(cx, |project, cx| {
+                        project
+                            .get_open_buffer(&new_path, cx)
+                            .map(|buffer| buffer.entity_id())
+                            .into_iter()
+                            .collect::<smallvec::SmallVec<[EntityId; 3]>>()
+                    });
+                    if !replaced_buffer_ids.is_empty() {
+                        let workspace = pane.read_with(cx, |pane, _| pane.workspace.clone());
+                        autosave_barrier = Some((
+                            Workspace::finish_autosaves(&workspace, None, replaced_buffer_ids, cx)
+                                .await?,
+                            workspace,
+                        ));
+                    }
 
                     pane.update_in(cx, |pane, window, cx| {
                         if let Some(item) = pane.item_for_path(new_path.clone(), cx) {
@@ -2511,6 +2588,14 @@ impl Pane {
                         )
                     })?
                     .await?;
+                }
+                // Older edits of the replaced file must not overwrite it later.
+                if let Some((autosave_barrier, workspace)) = autosave_barrier {
+                    workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            workspace.supersede_pending_autosaves(&autosave_barrier, window, cx)
+                        })
+                        .ok();
                 }
                 return Ok(true);
             }

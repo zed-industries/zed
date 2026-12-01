@@ -52142,3 +52142,733 @@ fn document_color_rows(
     rows.sort();
     rows
 }
+
+/// A window on `/dir` with `autosave: after_delay`, for the autosave tests.
+struct AutosaveTest {
+    fs: Arc<FakeFs>,
+    workspace: Entity<Workspace>,
+    worktree_id: project::WorktreeId,
+    cx: VisualTestContext,
+    _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl AutosaveTest {
+    async fn new(delay_ms: u64, files: serde_json::Value, cx: &mut TestAppContext) -> Self {
+        init_test(cx, |_| {});
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.autosave = Some(settings::AutosaveSetting::AfterDelay {
+                        milliseconds: delay_ms.into(),
+                    });
+                });
+            });
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), files).await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let worktree_id = project.read_with(cx, |project, cx| {
+            let worktree = project.worktrees(cx).next().expect("a worktree");
+            worktree.read(cx).id()
+        });
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .expect("reading the window");
+        let cx = VisualTestContext::from_window(*window, cx);
+        Self {
+            fs,
+            workspace,
+            worktree_id,
+            cx,
+            _subscriptions: Vec::new(),
+        }
+    }
+
+    async fn open(&mut self, file_name: &str) -> Entity<Editor> {
+        let path = (self.worktree_id, rel_path(file_name));
+        self.workspace
+            .update_in(&mut self.cx, |workspace, window, cx| {
+                workspace.open_path(path, None, true, window, cx)
+            })
+            .await
+            .expect("opening the file")
+            .downcast::<Editor>()
+            .expect("an editor")
+    }
+
+    fn type_text(&mut self, editor: &Entity<Editor>, text: &str) {
+        editor.update_in(&mut self.cx, |editor, window, cx| {
+            editor.handle_input(text, window, cx)
+        });
+    }
+
+    fn undo_to_clean(&mut self, editor: &Entity<Editor>) {
+        editor.update_in(&mut self.cx, |editor, window, cx| {
+            editor.undo(&Undo, window, cx);
+            assert!(!editor.is_dirty(cx));
+        });
+    }
+
+    fn advance(&mut self, ms: u64) {
+        self.cx.executor().advance_clock(Duration::from_millis(ms));
+        self.cx.run_until_parked();
+    }
+
+    async fn file(&self, file_name: &str) -> String {
+        let path = PathBuf::from(path!("/dir")).join(file_name);
+        self.fs.load(&path).await.expect("loading a file")
+    }
+
+    async fn assert_external_write_survives(&mut self, file_name: &str) {
+        let path = PathBuf::from(path!("/dir")).join(file_name);
+        self.fs
+            .write(&path, b"external\n")
+            .await
+            .expect("writing externally");
+        self.advance(2000);
+        assert_eq!(self.file(file_name).await, "external\n");
+    }
+
+    /// Blocks the next save of a file before it writes. Returns whether it is
+    /// blocked by now, and a sender that unblocks it.
+    fn block_next_save(&self, file_name: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (unblock_tx, unblock_rx) = oneshot::channel::<()>();
+        self.fs.before_save(
+            PathBuf::from(path!("/dir")).join(file_name),
+            Box::pin(async move {
+                entered_tx.send(()).ok();
+                unblock_rx.await.ok();
+            }),
+        );
+        (entered_rx, unblock_tx)
+    }
+
+    /// Types into `editor` and lets its autosave start and block before
+    /// writing. Returns a sender that unblocks it.
+    fn start_blocked_autosave(
+        &mut self,
+        editor: &Entity<Editor>,
+        file_name: &str,
+        text: &str,
+    ) -> oneshot::Sender<()> {
+        self.type_text(editor, text);
+        let (mut blocked, unblock) = self.block_next_save(file_name);
+        self.advance(500);
+        assert_eq!(blocked.try_recv(), Ok(Some(())));
+        unblock
+    }
+
+    /// Mirrors what `zed --wait` waits for.
+    fn observe_release(&mut self, editor: &Entity<Editor>) -> Arc<AtomicBool> {
+        let released = Arc::new(AtomicBool::new(false));
+        let subscription = self.cx.update(|_, cx| {
+            editor.on_release(
+                cx,
+                Box::new({
+                    let released = released.clone();
+                    move |_| released.store(true, atomic::Ordering::SeqCst)
+                }),
+            )
+        });
+        self._subscriptions.push(subscription);
+        released
+    }
+
+    fn pane(&mut self) -> Entity<Pane> {
+        self.workspace
+            .read_with(&self.cx, |workspace, _| workspace.active_pane().clone())
+    }
+
+    fn close(
+        &mut self,
+        pane: &Entity<Pane>,
+        editor: Entity<Editor>,
+        save_intent: workspace::SaveIntent,
+    ) -> Task<anyhow::Result<()>> {
+        let editor_id = editor.entity_id();
+        drop(editor);
+        pane.update_in(&mut self.cx, |pane, window, cx| {
+            pane.close_item_by_id(editor_id, save_intent, window, cx)
+        })
+    }
+
+    async fn split(&mut self, pane: &Entity<Pane>) -> (Entity<Pane>, Entity<Editor>) {
+        let pane = pane.clone();
+        let split_pane = self
+            .workspace
+            .update_in(&mut self.cx, |workspace, window, cx| {
+                workspace.split_and_clone(pane, SplitDirection::Right, window, cx)
+            })
+            .await
+            .expect("splitting the pane");
+        let split_editor = split_pane.read_with(&self.cx, |pane, _| {
+            pane.active_item()
+                .and_then(|item| item.downcast::<Editor>())
+                .expect("an editor")
+        });
+        (split_pane, split_editor)
+    }
+
+    fn split_empty_pane(&mut self) {
+        let pane = self.pane();
+        self.workspace
+            .update_in(&mut self.cx, |workspace, window, cx| {
+                let split_pane = workspace.split_pane(pane, SplitDirection::Right, window, cx);
+                window.focus(&split_pane.focus_handle(cx), cx);
+            });
+    }
+
+    fn set_max_tabs(&mut self, max_tabs: usize) {
+        self.cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.max_tabs = std::num::NonZeroUsize::new(max_tabs);
+                });
+            });
+        });
+    }
+
+    /// Starts a Save As of the active item to `/dir/{file_name}`.
+    fn save_as(&mut self, file_name: &str) -> Task<anyhow::Result<()>> {
+        let save_as = self
+            .workspace
+            .update_in(&mut self.cx, |workspace, window, cx| {
+                workspace.save_active_item(workspace::SaveIntent::SaveAs, window, cx)
+            });
+        self.cx.run_until_parked();
+        let path = PathBuf::from(path!("/dir")).join(file_name);
+        self.cx.simulate_new_path_selection(|_| Some(path));
+        save_as
+    }
+
+    fn prepare_to_close(&mut self) -> Task<anyhow::Result<bool>> {
+        self.workspace
+            .update_in(&mut self.cx, |workspace, window, cx| {
+                workspace.prepare_to_close(workspace::CloseIntent::Quit, window, cx)
+            })
+    }
+
+    /// Starts an autosave of `file.txt` that blocks before writing, then
+    /// leaves only a clean view of it, split off after the edit.
+    async fn leave_clean_view_while_autosave_runs(
+        &mut self,
+    ) -> (Entity<Pane>, Entity<Editor>, oneshot::Sender<()>) {
+        let editor = self.open("file.txt").await;
+        let unblock = self.start_blocked_autosave(&editor, "file.txt", "b");
+        let pane = self.pane();
+        let (split_pane, split_editor) = self.split(&pane).await;
+        self.close(&pane, editor, workspace::SaveIntent::Close)
+            .await
+            .expect("closing the original view");
+        self.undo_to_clean(&split_editor);
+        (split_pane, split_editor, unblock)
+    }
+
+    /// Shows `file.txt`, `unrelated.txt` and optionally an untitled buffer in
+    /// a multibuffer only, and edits them all.
+    async fn edit_in_multibuffer_only(&mut self, with_untitled: bool) -> Vec<Entity<Buffer>> {
+        let project = self
+            .workspace
+            .read_with(&self.cx, |workspace, _| workspace.project().clone());
+        let mut buffers = Vec::new();
+        for file_name in ["file.txt", "unrelated.txt"] {
+            let path = (self.worktree_id, rel_path(file_name));
+            let buffer = project
+                .update(&mut self.cx, |project, cx| project.open_buffer(path, cx))
+                .await
+                .expect("opening a buffer");
+            buffers.push(buffer);
+        }
+        if with_untitled {
+            buffers.push(project.update(&mut self.cx, |project, cx| {
+                project.create_local_buffer("z\n", None, false, cx)
+            }));
+        }
+        let multi_buffer = self.cx.new(|cx| {
+            let mut multi_buffer = MultiBuffer::new(ReadWrite);
+            for (index, buffer) in buffers.iter().enumerate() {
+                multi_buffer.set_excerpts_for_path(
+                    PathKey::sorted(index as u64),
+                    buffer.clone(),
+                    [Point::new(0, 0)..Point::new(1, 0)],
+                    0,
+                    cx,
+                );
+            }
+            multi_buffer
+        });
+        let editor = self.cx.new_window_entity(|window, cx| {
+            Editor::for_multibuffer(multi_buffer, Some(project.clone()), window, cx)
+        });
+        self.workspace
+            .update_in(&mut self.cx, |workspace, window, cx| {
+                workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+            });
+        for buffer in &buffers {
+            buffer.update(&mut self.cx, |buffer, cx| {
+                buffer.edit([(0..0, "edit ")], None, cx)
+            });
+        }
+        buffers
+    }
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_closing_item_releases_it_before_the_delay(cx: &mut TestAppContext) {
+    let mut t = AutosaveTest::new(5000, json!({ "file.txt": "a\n" }), cx).await;
+    let editor = t.open("file.txt").await;
+    t.type_text(&editor, "b");
+    let released = t.observe_release(&editor);
+    let pane = t.pane();
+    t.close(&pane, editor, workspace::SaveIntent::Close)
+        .await
+        .expect("closing");
+    // Workspace serialization holds on to an item for a moment after an edit.
+    t.advance(500);
+    assert!(released.load(atomic::Ordering::SeqCst));
+    assert_eq!(t.file("file.txt").await, "ba\n");
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_closing_split_moves_pending_autosave_to_remaining_view(
+    cx: &mut TestAppContext,
+) {
+    let mut t = AutosaveTest::new(1000, json!({ "file.txt": "a\n" }), cx).await;
+    let editor = t.open("file.txt").await;
+    // Formatting on save would remove the trailing whitespace.
+    t.type_text(&editor, "b \n");
+    let pane = t.pane();
+    // The split is made after the edit, so it has no timer of its own.
+    let (_, split_editor) = t.split(&pane).await;
+    let released = t.observe_release(&editor);
+    t.close(&pane, editor, workspace::SaveIntent::Close)
+        .await
+        .expect("closing");
+    t.advance(500);
+    assert!(released.load(atomic::Ordering::SeqCst));
+    assert_eq!(t.file("file.txt").await, "a\n");
+    t.advance(600);
+    assert_eq!(t.file("file.txt").await, "b \na\n");
+    split_editor.update(&mut t.cx, |editor, cx| assert!(!editor.is_dirty(cx)));
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_closing_all_panes(cx: &mut TestAppContext) {
+    for save_fails in [false, true] {
+        let mut t = AutosaveTest::new(60_000, json!({ "file.txt": "a\n" }), cx).await;
+        let editor = t.open("file.txt").await;
+        t.type_text(&editor, "b \n");
+        let pane = t.pane();
+        t.split(&pane).await;
+        drop(editor);
+        if save_fails {
+            // Saving fails while a directory is in place of the file.
+            t.fs.pause_events();
+            let path = PathBuf::from(path!("/dir/file.txt"));
+            t.fs.remove_file(&path, Default::default())
+                .await
+                .expect("removing");
+            t.fs.create_dir(&path).await.expect("creating a directory");
+        }
+        t.workspace.update_in(&mut t.cx, |workspace, window, cx| {
+            let action = workspace::CloseAllItemsAndPanes { save_intent: None };
+            workspace.close_all_items_and_panes(&action, window, cx)
+        });
+        t.cx.run_until_parked();
+        let items = t
+            .workspace
+            .read_with(&t.cx, |workspace, cx| workspace.items(cx).count());
+        if save_fails {
+            assert!(t.cx.has_pending_prompt());
+            assert_eq!(items, 1, "the last view stays until the error is resolved");
+        } else {
+            assert!(!t.cx.has_pending_prompt());
+            assert_eq!(items, 0);
+            // As before, the last view's close saves the file, with formatting.
+            assert_eq!(t.file("file.txt").await, "b\na\n");
+        }
+    }
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_evicted_item_waits_for_its_running_autosave(cx: &mut TestAppContext) {
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n", "other.txt": "x\n" }), cx).await;
+    let editor = t.open("file.txt").await;
+    let unblock = t.start_blocked_autosave(&editor, "file.txt", "b");
+    t.set_max_tabs(1);
+    t.undo_to_clean(&editor);
+    let released = t.observe_release(&editor);
+    drop(editor);
+    t.open("other.txt").await;
+    t.advance(500);
+    assert!(!released.load(atomic::Ordering::SeqCst));
+
+    // Closing the window waits for it too, though the item is in no pane.
+    let mut close = t.prepare_to_close();
+    t.cx.run_until_parked();
+    assert!(futures::poll!(&mut close).is_pending());
+
+    unblock.send(()).expect("unblocking");
+    t.cx.run_until_parked();
+    assert!(close.await.expect("preparing to close"));
+    assert!(released.load(atomic::Ordering::SeqCst));
+    assert_eq!(t.file("file.txt").await, "ba\n");
+    t.assert_external_write_survives("file.txt").await;
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_closing_last_view_waits_for_running_and_queued_autosaves(
+    cx: &mut TestAppContext,
+) {
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n" }), cx).await;
+    let editor = t.open("file.txt").await;
+    let unblock_first = t.start_blocked_autosave(&editor, "file.txt", "b");
+    // Queues a second autosave, which would not remove the trailing whitespace.
+    t.type_text(&editor, " \n");
+    t.advance(500);
+    let released = t.observe_release(&editor);
+    let pane = t.pane();
+    let close = t.close(&pane, editor, workspace::SaveIntent::Close);
+    t.cx.run_until_parked();
+    assert!(!released.load(atomic::Ordering::SeqCst));
+
+    let (mut next_blocked, unblock_next) = t.block_next_save("file.txt");
+    unblock_first.send(()).expect("unblocking");
+    t.cx.run_until_parked();
+    assert_eq!(next_blocked.try_recv(), Ok(Some(())));
+    assert_eq!(t.file("file.txt").await, "ba\n");
+    unblock_next.send(()).expect("unblocking");
+    close.await.expect("closing");
+    t.advance(500);
+    assert!(released.load(atomic::Ordering::SeqCst));
+    assert_eq!(
+        t.file("file.txt").await,
+        "b\na\n",
+        "only the close saves after it"
+    );
+    t.assert_external_write_survives("file.txt").await;
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_clean_last_view_is_released_after_running_autosave(cx: &mut TestAppContext) {
+    for evict in [false, true] {
+        let mut t =
+            AutosaveTest::new(500, json!({ "file.txt": "a\n", "other.txt": "x\n" }), cx).await;
+        let (split_pane, split_editor, unblock) = t.leave_clean_view_while_autosave_runs().await;
+        let released = t.observe_release(&split_editor);
+        if evict {
+            drop(split_editor);
+            t.set_max_tabs(1);
+            t.open("other.txt").await;
+        } else {
+            // The tab closes at once, so nothing can be edited while waiting.
+            t.close(&split_pane, split_editor, workspace::SaveIntent::Close)
+                .await
+                .expect("closing");
+        }
+        t.advance(500);
+        assert_eq!(
+            split_pane.read_with(&t.cx, |pane, _| pane.items_len()),
+            evict as usize
+        );
+        assert!(!released.load(atomic::Ordering::SeqCst));
+        unblock.send(()).expect("unblocking");
+        t.cx.run_until_parked();
+        assert!(released.load(atomic::Ordering::SeqCst));
+        t.assert_external_write_survives("file.txt").await;
+    }
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_discarding_last_view_waits_for_running_autosave(cx: &mut TestAppContext) {
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n" }), cx).await;
+    let (split_pane, split_editor, unblock) = t.leave_clean_view_while_autosave_runs().await;
+    t.type_text(&split_editor, "c");
+    let released = t.observe_release(&split_editor);
+    let close = t.close(&split_pane, split_editor, workspace::SaveIntent::Skip);
+    t.advance(500);
+    assert!(!released.load(atomic::Ordering::SeqCst));
+    assert_eq!(t.file("file.txt").await, "a\n");
+    unblock.send(()).expect("unblocking");
+    close.await.expect("discarding");
+    t.advance(500);
+    assert!(released.load(atomic::Ordering::SeqCst));
+    t.assert_external_write_survives("file.txt").await;
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_closing_window_waits_for_running_autosave(cx: &mut TestAppContext) {
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n" }), cx).await;
+    let (_, split_editor, unblock) = t.leave_clean_view_while_autosave_runs().await;
+    let mut close = t.prepare_to_close();
+    t.cx.run_until_parked();
+    assert!(futures::poll!(&mut close).is_pending());
+    unblock.send(()).expect("unblocking");
+    t.cx.run_until_parked();
+    assert!(close.await.expect("preparing to close"));
+    t.cx.run_until_parked();
+    // The view either reloads what the autosave wrote or, if it differs from
+    // it, is saved on close; either way nothing is left unsaved.
+    let (is_dirty, text) = split_editor.update(&mut t.cx, |editor, cx| {
+        (editor.is_dirty(cx), editor.text(cx))
+    });
+    assert!(!is_dirty);
+    assert_eq!(t.file("file.txt").await, text);
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_closing_after_running_autosave_formats_without_prompt(
+    cx: &mut TestAppContext,
+) {
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n" }), cx).await;
+    let editor = t.open("file.txt").await;
+    // Formatting on save removes the trailing whitespace; the autosave does not.
+    let unblock = t.start_blocked_autosave(&editor, "file.txt", "b \n");
+    let pane = t.pane();
+    let close = t.close(&pane, editor, workspace::SaveIntent::Close);
+    t.cx.run_until_parked();
+    unblock.send(()).expect("unblocking");
+    t.cx.run_until_parked();
+    assert!(!t.cx.has_pending_prompt());
+    close.await.expect("closing");
+    assert_eq!(pane.read_with(&t.cx, |pane, _| pane.items_len()), 0);
+    assert_eq!(t.file("file.txt").await, "b\na\n");
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_save_as_over_file_waits_for_its_running_autosave(cx: &mut TestAppContext) {
+    // The destination is open in the same pane, or only in another one.
+    for in_other_pane in [false, true] {
+        let mut t =
+            AutosaveTest::new(500, json!({ "file.txt": "a\n", "other.txt": "\n" }), cx).await;
+        let editor = t.open("file.txt").await;
+        let unblock = t.start_blocked_autosave(&editor, "file.txt", "b");
+        drop(editor);
+        if in_other_pane {
+            t.split_empty_pane();
+        }
+        let other_editor = t.open("other.txt").await;
+        t.type_text(&other_editor, "replacement");
+        let save_as = t.save_as("file.txt");
+        t.cx.run_until_parked();
+        assert_eq!(t.file("file.txt").await, "a\n");
+        unblock.send(()).expect("unblocking");
+        save_as.await.expect("Save As");
+        t.advance(2000);
+        assert_eq!(t.file("file.txt").await, "replacement\n");
+    }
+}
+
+#[gpui::test]
+async fn test_autosave_close_with_save_as_over_own_file_does_not_deadlock(cx: &mut TestAppContext) {
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n" }), cx).await;
+    let editor = t.open("file.txt").await;
+    t.type_text(&editor, "b");
+    let pane = t.pane();
+    let close = pane.update_in(&mut t.cx, |pane, window, cx| {
+        let action = CloseActiveItem {
+            save_intent: Some(workspace::SaveIntent::SaveAs),
+            close_pinned: false,
+        };
+        pane.close_active_item(&action, window, cx)
+    });
+    t.cx.run_until_parked();
+    t.cx.simulate_new_path_selection(|_| Some(PathBuf::from(path!("/dir/file.txt"))));
+    close.await.expect("closing");
+    t.cx.run_until_parked();
+    assert_eq!(t.file("file.txt").await, "ba\n");
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_cancelled_save_as_keeps_pending_autosave(cx: &mut TestAppContext) {
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n" }), cx).await;
+    let editor = t.open("file.txt").await;
+    t.type_text(&editor, "b");
+    let save_as = t.workspace.update_in(&mut t.cx, |workspace, window, cx| {
+        workspace.save_active_item(workspace::SaveIntent::SaveAs, window, cx)
+    });
+    t.advance(600);
+    assert_eq!(t.file("file.txt").await, "a\n", "it waits for the Save As");
+    t.cx.simulate_new_path_selection(|_| None);
+    save_as.await.expect("cancelling");
+    t.cx.run_until_parked();
+    assert_eq!(t.file("file.txt").await, "ba\n");
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_save_as_holds_destination_through_formatting(cx: &mut TestAppContext) {
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n", "other.txt": "\n" }), cx).await;
+    // The file being replaced stays visible in the first pane.
+    let destination_editor = t.open("file.txt").await;
+    t.split_empty_pane();
+    let source_editor = t.open("other.txt").await;
+    t.type_text(&source_editor, "replacement ");
+    // Lets the Save As write, then blocks the formatted save after it.
+    let (unblock_format, format_blocked) = oneshot::channel::<()>();
+    let (entered_tx, mut entered) = oneshot::channel();
+    let fs = t.fs.clone();
+    t.fs.before_save(
+        path!("/dir/file.txt"),
+        Box::pin(async move {
+            fs.before_save(
+                path!("/dir/file.txt"),
+                Box::pin(async move {
+                    entered_tx.send(()).ok();
+                    format_blocked.await.ok();
+                }),
+            )
+        }),
+    );
+    let save_as = t.save_as("file.txt");
+    t.cx.run_until_parked();
+    assert_eq!(entered.try_recv(), Ok(Some(())));
+    t.type_text(&destination_editor, "stale");
+    t.advance(600);
+    assert_eq!(t.file("file.txt").await, "replacement \n");
+    unblock_format.send(()).expect("unblocking");
+    save_as.await.expect("Save As");
+    t.advance(2000);
+    assert_eq!(t.file("file.txt").await, "replacement\n");
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_save_as_over_multibuffer_file_keeps_autosave_of_its_others(
+    cx: &mut TestAppContext,
+) {
+    // The other file is also shown on its own, or only in the multibuffer,
+    // which also has an untitled buffer that cannot be saved.
+    for standalone in [true, false] {
+        let mut t = AutosaveTest::new(
+            500,
+            json!({ "file.txt": "a\n", "unrelated.txt": "y\n", "other.txt": "\n" }),
+            cx,
+        )
+        .await;
+        t.edit_in_multibuffer_only(!standalone).await;
+        if standalone {
+            t.open("unrelated.txt").await;
+        }
+        let source_editor = t.open("other.txt").await;
+        t.type_text(&source_editor, "replacement");
+        t.save_as("file.txt").await.expect("Save As");
+        t.advance(2000);
+        assert_eq!(t.file("file.txt").await, "replacement\n");
+        assert_eq!(t.file("unrelated.txt").await, "edit y\n");
+    }
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_multibuffer_saves_its_files_despite_a_conflict_in_another(
+    cx: &mut TestAppContext,
+) {
+    let mut t = AutosaveTest::new(
+        500,
+        json!({ "file.txt": "a\n", "unrelated.txt": "y\n" }),
+        cx,
+    )
+    .await;
+    let buffers = t.edit_in_multibuffer_only(false).await;
+    t.fs.write(path!("/dir/file.txt").as_ref(), b"external\n")
+        .await
+        .expect("writing externally");
+    t.cx.run_until_parked();
+    assert!(buffers[0].read_with(&t.cx, |buffer, _| buffer.has_conflict()));
+    t.advance(2000);
+    assert_eq!(t.file("unrelated.txt").await, "edit y\n");
+    assert_eq!(t.file("file.txt").await, "external\n");
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_save_all_and_discard_all_wait_for_running_autosave(cx: &mut TestAppContext) {
+    // Saving all waits for the older autosave, so it cannot overwrite the save.
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n" }), cx).await;
+    let editor = t.open("file.txt").await;
+    let unblock = t.start_blocked_autosave(&editor, "file.txt", "b");
+    t.type_text(&editor, " \n");
+    t.cx.dispatch_action(workspace::SaveAll { save_intent: None });
+    t.cx.run_until_parked();
+    assert_eq!(t.file("file.txt").await, "a\n");
+    unblock.send(()).expect("unblocking");
+    t.advance(2000);
+    assert_eq!(t.file("file.txt").await, "b\na\n");
+
+    // Discarding several items keeps the later ones from autosaving meanwhile.
+    let mut t = AutosaveTest::new(500, json!({ "a.txt": "a\n", "b.txt": "b\n" }), cx).await;
+    let first = t.open("a.txt").await;
+    let unblock = t.start_blocked_autosave(&first, "a.txt", "x");
+    let second = t.open("b.txt").await;
+    t.type_text(&second, "y");
+    let pane = t.pane();
+    let close = pane.update_in(&mut t.cx, |pane, window, cx| {
+        pane.close_items(window, cx, workspace::SaveIntent::Skip, &|_| true)
+    });
+    t.advance(600);
+    assert_eq!(t.file("b.txt").await, "b\n");
+    unblock.send(()).expect("unblocking");
+    close.await.expect("closing");
+    t.advance(2000);
+    assert_eq!(t.file("b.txt").await, "b\n");
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_closing_window_saves_edits_made_while_closing(cx: &mut TestAppContext) {
+    // A clean view is edited while closing waits for an autosave.
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n", "other.txt": "x\n" }), cx).await;
+    let other_editor = t.open("other.txt").await;
+    let editor = t.open("file.txt").await;
+    let unblock = t.start_blocked_autosave(&editor, "file.txt", "b");
+    let close = t.prepare_to_close();
+    t.cx.run_until_parked();
+    t.type_text(&other_editor, "y");
+    unblock.send(()).expect("unblocking");
+    t.cx.run_until_parked();
+    assert!(!t.cx.has_pending_prompt());
+    assert!(close.await.expect("preparing to close"));
+    assert_eq!(t.file("other.txt").await, "yx\n");
+
+    // An item is edited again after the save on close took its snapshot.
+    let mut t = AutosaveTest::new(60_000, json!({ "file.txt": "a\n" }), cx).await;
+    let editor = t.open("file.txt").await;
+    t.type_text(&editor, "b");
+    let (mut blocked, unblock) = t.block_next_save("file.txt");
+    let close = t.prepare_to_close();
+    t.cx.run_until_parked();
+    assert_eq!(blocked.try_recv(), Ok(Some(())));
+    t.type_text(&editor, "c");
+    unblock.send(()).expect("unblocking");
+    t.cx.run_until_parked();
+    assert!(close.await.expect("preparing to close"));
+    assert_eq!(t.file("file.txt").await, "bca\n");
+
+    // A discarded item is edited while another one is discarded.
+    let mut t = AutosaveTest::new(500, json!({ "a.txt": "a\n", "b.txt": "b\n" }), cx).await;
+    let first = t.open("a.txt").await;
+    let second = t.open("b.txt").await;
+    let unblock = t.start_blocked_autosave(&second, "b.txt", "y");
+    t.type_text(&first, "x");
+    let close = t.prepare_to_close();
+    t.cx.run_until_parked();
+    t.cx.simulate_prompt_answer("Discard all");
+    t.cx.run_until_parked();
+    first.update(&mut t.cx, |editor, cx| assert!(!editor.is_dirty(cx)));
+    t.type_text(&first, "z");
+    unblock.send(()).expect("unblocking");
+    t.cx.run_until_parked();
+    assert!(!t.cx.has_pending_prompt());
+    assert!(close.await.expect("preparing to close"));
+    let first_file = t.file("a.txt").await;
+    assert!(first_file.contains('z') && !first_file.contains('x'));
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_autosave_does_not_start_after_window_is_ready_to_close(cx: &mut TestAppContext) {
+    let mut t = AutosaveTest::new(500, json!({ "file.txt": "a\n" }), cx).await;
+    let editor = t.open("file.txt").await;
+    assert!(t.prepare_to_close().await.expect("preparing to close"));
+    // Nothing waits for a write that starts while the window goes away.
+    t.type_text(&editor, "b");
+    t.advance(2000);
+    assert_eq!(t.file("file.txt").await, "a\n");
+}
