@@ -101,11 +101,21 @@ impl RefreshLlmTokenListener {
     fn refresh(&self, mode: TokenRefreshMode, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let llm_api_token = self.llm_api_token.clone();
-        let organization_id = self
-            .user_store
-            .read(cx)
+        let user_store = self.user_store.read(cx);
+        let organization_id = user_store
             .current_organization()
             .map(|organization| organization.id.clone());
+
+        // The Free plan doesn't include access to the LLM service, so there is no token to obtain.
+        // A token cached for a previous organization must still be discarded.
+        if user_store.is_on_free_plan() {
+            if matches!(mode, TokenRefreshMode::ClearAndRefresh) {
+                cx.background_spawn(async move { llm_api_token.clear().await })
+                    .detach();
+            }
+            return;
+        }
+
         cx.spawn(async move |this, cx| {
             let organization_id =
                 organization_id.ok_or_else(|| anyhow!("No organization selected."))?;

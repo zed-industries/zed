@@ -900,7 +900,7 @@
     //   "icon"
     // 2. A disclosure chevron:
     //   "chevron"
-    // 3. A disclosure chevron followed by a folder icon:
+    // 3. A disclosure chevron followed by a folder icon, with no chevron on empty folders in local projects:
     //   "both"
     "folder_indicator": "icon",
     // Whether to show the git status in the project panel.
@@ -1262,7 +1262,9 @@
       // Global default permission when no tool-specific rules match.
       // "allow" - Auto-approve without prompting
       // "deny" - Auto-reject
-      // "confirm" - Always prompt (default)
+      // "confirm" - Prompt for approval (default). The edit_file and
+      //   write_file tools don't prompt for files inside the project unless
+      //   an "always_confirm" pattern matches.
       "default": "confirm",
       // Per-tool permission rules. Regex patterns match against tool input text.
       // The per-tool "default" also applies to MCP tools.
@@ -1368,13 +1370,12 @@
         "tools": {},
       },
     },
-    // Where to show notifications when the agent has either completed
+    // Whether to show operating system notifications when a hidden agent has completed
     // its response, or else needs confirmation before it can run a
     // tool action.
-    // "primary_screen" - Show the notification only on your primary screen (default)
-    // "all_screens" - Show these notifications on all screens
+    // "always" - Show notifications using the operating system (default)
     // "never" - Never show these notifications
-    "notify_when_agent_waiting": "primary_screen",
+    "notify_when_agent_waiting": "always",
     // When to play a sound when the agent has either completed
     // its response, or needs user input.
     // "never" - Never play the sound
@@ -2892,9 +2893,6 @@
     // Maximum number of lines of output to display before scrolling.
     // Set to 0 to disable output height limits.
     "output_max_height_lines": 0,
-    // Maximum number of columns of output to display before scaling images.
-    // Set to 0 to disable output width limits.
-    "output_max_width_columns": 0,
   },
   // Vim settings
   "vim": {
