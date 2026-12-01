@@ -127,19 +127,19 @@ struct InventoryFor<T> {
 }
 
 impl<T: InventoryContents> InventoryFor<T> {
+    fn worktree_has_zed_dir(&self, worktree: WorktreeId) -> bool {
+        self.worktree
+            .get(&worktree)
+            .is_some_and(|dirs| dirs.keys().any(|dir| dir.file_name() == Some(".zed")))
+    }
+
     fn worktree_scenarios(
         &self,
         worktree: WorktreeId,
     ) -> impl '_ + Iterator<Item = (TaskSourceKind, T)> {
-        let worktree_dirs = self.worktree.get(&worktree);
-        let has_zed_dir = worktree_dirs
-            .map(|dirs| {
-                dirs.keys()
-                    .any(|dir| dir.file_name().is_some_and(|name| name == ".zed"))
-            })
-            .unwrap_or(false);
-
-        worktree_dirs
+        let has_zed_dir = self.worktree_has_zed_dir(worktree);
+        self.worktree
+            .get(&worktree)
             .into_iter()
             .flatten()
             .filter(move |(directory, _)| !(has_zed_dir && is_vscode_directory(directory)))
@@ -991,7 +991,7 @@ impl Inventory {
             .collect();
         let previously_existing_scenarios;
 
-        let launch_source = match location {
+        let (is_vscode_edit, has_zed_dir) = match &location {
             TaskSettingsLocation::Global(path) => {
                 previously_existing_scenarios = parsed_scenarios
                     .global_scenarios()
@@ -999,9 +999,9 @@ impl Inventory {
                     .collect::<HashSet<_>>();
                 parsed_scenarios
                     .global
-                    .entry(path.to_owned())
+                    .entry(path.to_path_buf())
                     .insert_entry(new_templates);
-                None
+                (false, false)
             }
             TaskSettingsLocation::Worktree(location) => {
                 previously_existing_scenarios = parsed_scenarios
@@ -1015,31 +1015,44 @@ impl Inventory {
                     {
                         worktree_tasks.remove(location.path);
                     }
-                    None
                 } else {
-                    let directory = Arc::from(location.path);
-                    let launch_source =
-                        is_vscode_directory(location.path).then(|| VsCodeLaunchSource {
-                            worktree_id: location.worktree_id,
-                            directory: Arc::clone(&directory),
-                        });
                     parsed_scenarios
                         .worktree
                         .entry(location.worktree_id)
                         .or_default()
-                        .insert(directory, new_templates);
-                    launch_source
+                        .insert(Arc::from(location.path), new_templates);
                 }
+                (
+                    is_vscode_directory(location.path),
+                    parsed_scenarios.worktree_has_zed_dir(location.worktree_id),
+                )
             }
         };
+        if is_vscode_edit && has_zed_dir {
+            return Ok(());
+        }
         self.last_scheduled_scenarios
             .retain_mut(|(scenario, context)| {
-                if !previously_existing_scenarios.contains(&scenario.label) {
+                let matches_source = match (&context.launch_source, &location) {
+                    (None, _) => !is_vscode_edit,
+                    (Some(source), TaskSettingsLocation::Worktree(location)) => {
+                        source.worktree_id == location.worktree_id
+                            && if is_vscode_edit {
+                                source.directory.as_ref() == location.path
+                            } else {
+                                has_zed_dir
+                            }
+                    }
+                    (Some(_), TaskSettingsLocation::Global(_)) => false,
+                };
+                if !matches_source || !previously_existing_scenarios.contains(&scenario.label) {
                     return true;
                 }
                 if let Some(new_definition) = new_definitions.remove(&scenario.label) {
                     *scenario = new_definition;
-                    context.launch_source = launch_source.clone();
+                    if !is_vscode_edit {
+                        context.launch_source = None;
+                    }
                     true
                 } else {
                     false
