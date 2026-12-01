@@ -1325,6 +1325,130 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_no_runnables_in_markdown_code_blocks(cx: &mut TestAppContext) {
+        // Test settings omit `languages` from `default.json`, so set the
+        // Markdown default explicitly.
+        init_test(cx, |settings| {
+            settings.languages.0.insert(
+                "Markdown".into(),
+                settings::LanguageSettingsContent {
+                    tasks: Some(settings::LanguageTaskSettingsContent {
+                        enabled: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                "README.md": indoc! {"
+                    ```rust
+                    #[test]
+                    fn test_in_markdown() {
+                        assert!(true);
+                    }
+                    ```
+                "},
+                "main.rs": indoc! {"
+                    #[test]
+                    fn test_in_rust() {
+                        assert!(true);
+                    }
+                "},
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(rust_lang_with_task_context());
+        language_registry.add(language::markdown_lang());
+
+        let markdown_buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/README.md"), cx)
+            })
+            .await
+            .expect("open markdown buffer");
+        let markdown_buffer_id = markdown_buffer.read_with(cx, |buffer, _| buffer.remote_id());
+
+        let markdown_multi_buffer = cx.new(|cx| MultiBuffer::singleton(markdown_buffer, cx));
+        let markdown_editor = cx.add_window(|window, cx| {
+            build_editor_with_project(project.clone(), markdown_multi_buffer, window, cx)
+        });
+        markdown_editor
+            .update(cx, |editor, window, cx| {
+                editor.refresh_runnables(None, window, cx);
+            })
+            .expect("editor update");
+        cx.executor().advance_clock(UPDATE_DEBOUNCE);
+        cx.executor().run_until_parked();
+
+        assert!(
+            markdown_editor
+                .update(cx, |editor, _, _| collect_runnable_labels(editor))
+                .expect("editor update")
+                .is_empty(),
+            "runnables must not be detected inside fenced code blocks in Markdown"
+        );
+
+        // Re-enabling tasks for Markdown should bring the gutter markers back.
+        crate::editor_tests::update_test_language_settings(cx, &|settings| {
+            settings.languages.0.insert(
+                "Markdown".into(),
+                settings::LanguageSettingsContent {
+                    tasks: Some(settings::LanguageTaskSettingsContent {
+                        enabled: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+        });
+        cx.executor().advance_clock(UPDATE_DEBOUNCE);
+        cx.executor().run_until_parked();
+
+        assert_eq!(
+            markdown_editor
+                .update(cx, |editor, _, _| collect_runnable_labels(editor))
+                .expect("editor update"),
+            vec![(markdown_buffer_id, 2, vec!["Run test".to_string()])],
+            "Markdown runnables should follow the language's `tasks.enabled` setting"
+        );
+
+        let rust_buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/main.rs"), cx)
+            })
+            .await
+            .expect("open rust buffer");
+        let rust_buffer_id = rust_buffer.read_with(cx, |buffer, _| buffer.remote_id());
+        let rust_multi_buffer = cx.new(|cx| MultiBuffer::singleton(rust_buffer, cx));
+        let rust_editor = cx.add_window(|window, cx| {
+            build_editor_with_project(project.clone(), rust_multi_buffer, window, cx)
+        });
+        rust_editor
+            .update(cx, |editor, window, cx| {
+                editor.refresh_runnables(None, window, cx);
+            })
+            .expect("editor update");
+        cx.executor().advance_clock(UPDATE_DEBOUNCE);
+        cx.executor().run_until_parked();
+
+        assert_eq!(
+            rust_editor
+                .update(cx, |editor, _, _| collect_runnable_labels(editor))
+                .expect("editor update"),
+            vec![(rust_buffer_id, 1, vec!["Run test".to_string()])],
+            "runnables should still be detected in Rust files"
+        );
+    }
+
     // Verifies that a shell runnable from rust-analyzer produces
     // a task template that uses the shell program and args.
     #[gpui::test]

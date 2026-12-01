@@ -10295,6 +10295,9 @@ impl Editor {
                     self.applicable_language_settings = new_language_settings;
                     cx.notify();
                 }
+                // Runnable detection depends on the language's `tasks.enabled`
+                // setting, which is not part of the buffer's text version.
+                self.refresh_runnables(Some(*buffer_id), window, cx);
             }
             multi_buffer::Event::DirtyChanged => cx.emit(EditorEvent::DirtyChanged),
             multi_buffer::Event::Saved => cx.emit(EditorEvent::Saved),

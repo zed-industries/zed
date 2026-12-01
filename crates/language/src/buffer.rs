@@ -5233,7 +5233,13 @@ impl BufferSnapshot {
         &self,
         offset_range: Range<usize>,
     ) -> impl Iterator<Item = RunnableRange> + '_ {
-        runnable::runnable_ranges(self, offset_range)
+        let tasks_enabled = self
+            .resolved_settings()
+            .is_none_or(|settings| settings.tasks.enabled);
+        tasks_enabled
+            .then(|| runnable::runnable_ranges(self, offset_range))
+            .into_iter()
+            .flatten()
     }
 
     /// Returns selections for remote peers intersecting the given range.

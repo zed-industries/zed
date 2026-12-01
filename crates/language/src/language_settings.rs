@@ -1124,6 +1124,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_markdown_tasks_disabled_by_default(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &settings::default_settings());
+        store.register_setting::<AllLanguageSettings>();
+        let settings = store.get::<AllLanguageSettings>(None);
+
+        let markdown = settings
+            .languages
+            .get(&LanguageName("Markdown".into()))
+            .expect("Markdown should have default settings");
+        assert!(
+            !markdown.tasks.enabled,
+            "Markdown fenced code blocks must not offer runnable tasks"
+        );
+
+        let rust = settings
+            .languages
+            .get(&LanguageName("Rust".into()))
+            .expect("Rust should have default settings");
+        assert!(
+            rust.tasks.enabled,
+            "other languages should keep tasks enabled by default"
+        );
+    }
+
+    #[gpui::test]
     fn test_edit_predictions_disabled_in_language_overrides(cx: &mut App) {
         let mut store = SettingsStore::new(cx, &settings::default_settings());
         store.register_setting::<AllLanguageSettings>();

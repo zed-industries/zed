@@ -2601,6 +2601,12 @@
       "completions": {
         "words": "disabled",
       },
+      // Fenced code blocks are parsed with their respective languages, but
+      // their tasks cannot be run from the Markdown buffer, so don't offer
+      // runnable gutter markers there.
+      "tasks": {
+        "enabled": false,
+      },
       "prettier": {
         "allowed": true,
       },

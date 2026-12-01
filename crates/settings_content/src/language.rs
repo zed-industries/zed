@@ -1289,6 +1289,9 @@ pub struct IndentGuideSettingsContent {
 pub struct LanguageTaskSettingsContent {
     /// Extra task variables to set for a particular language.
     pub variables: Option<HashMap<String, String>>,
+    /// Whether tasks are enabled for this language.
+    ///
+    /// Default: true
     pub enabled: Option<bool>,
     /// Use LSP tasks over Zed language extension ones.
     /// If no LSP tasks are returned due to error/timeout or regular execution,
