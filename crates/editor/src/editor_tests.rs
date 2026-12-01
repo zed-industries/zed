@@ -29488,9 +29488,8 @@ async fn test_on_type_formatting_not_scheduled_without_server_support(cx: &mut T
     let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
     cx.set_state("let a = bˇ;\n");
 
-    let task = cx.update_editor(|editor, window, cx| {
-        editor.trigger_on_type_formatting(".".to_owned(), window, cx)
-    });
+    let task =
+        cx.update_editor(|editor, _, cx| editor.trigger_on_type_formatting(".".to_owned(), cx));
 
     assert!(task.is_none());
 }
@@ -51374,11 +51373,11 @@ async fn test_lsp_show_document(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_lsp_show_document_in_active_editor_does_not_recenter(cx: &mut TestAppContext) {
+async fn test_lsp_show_document_in_active_editor_scrolling(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
 
-    let lines = (0..100)
+    let lines = (0..150)
         .map(|index| format!("let line_{index} = {index};"))
         .collect::<Vec<_>>()
         .join("\n");
@@ -51402,7 +51401,7 @@ async fn test_lsp_show_document_in_active_editor_does_not_recenter(cx: &mut Test
         .server
         .request::<lsp::request::ShowDocument>(
             lsp::ShowDocumentParams {
-                uri,
+                uri: uri.clone(),
                 external: None,
                 take_focus: Some(true),
                 selection: Some(lsp::Range::new(
@@ -51429,6 +51428,40 @@ async fn test_lsp_show_document_in_active_editor_does_not_recenter(cx: &mut Test
             editor.snapshot(window, cx).scroll_position().y,
             scroll_top_before
         );
+    });
+
+    let offscreen_row = (scroll_top_before + visible_lines + 30.0) as u32;
+    let response = cx
+        .lsp
+        .server
+        .request::<lsp::request::ShowDocument>(
+            lsp::ShowDocumentParams {
+                uri,
+                external: None,
+                take_focus: Some(true),
+                selection: Some(lsp::Range::new(
+                    lsp::Position::new(offscreen_row, 4),
+                    lsp::Position::new(offscreen_row, 4),
+                )),
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("show document request should not error");
+    assert_eq!(response, lsp::ShowDocumentResult { success: true });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, window, cx| {
+        assert_eq!(
+            editor
+                .selections
+                .ranges::<Point>(&editor.display_snapshot(cx)),
+            vec![Point::new(offscreen_row, 4)..Point::new(offscreen_row, 4)]
+        );
+        let scroll_top_after = editor.snapshot(window, cx).scroll_position().y;
+        let expected_centered = (offscreen_row as f64 - (visible_lines - 1.0) / 2.0).max(0.0);
+        assert!((scroll_top_after - expected_centered).abs() <= 1.0);
     });
 }
 

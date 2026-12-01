@@ -193,7 +193,6 @@ impl Editor {
     pub(super) fn trigger_on_type_formatting(
         &self,
         input: String,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
         if input.chars().count() != 1 {
@@ -228,7 +227,7 @@ impl Editor {
             )
         })?;
 
-        Some(cx.spawn_in(window, async move |editor, cx| {
+        Some(cx.spawn(async move |editor, cx| {
             if let Some(transaction) = on_type_formatting.await? {
                 if push_to_client_history {
                     buffer.update(cx, |buffer, _| {
