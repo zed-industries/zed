@@ -413,6 +413,30 @@ fn patch_for_excerpt(
 #[action(namespace = editor)]
 pub struct ToggleSplitDiff;
 
+/// Toggles whether whitespace changes are ignored in diffs.
+#[derive(Clone, Copy, PartialEq, Eq, Action, Default)]
+#[action(namespace = editor)]
+pub struct ToggleDiffIgnoreWhitespace;
+
+pub(crate) fn init_diff_ignore_whitespace(cx: &mut App) {
+    fn sync(cx: &mut App) {
+        let ignore_whitespace = EditorSettings::try_get(cx)
+            .is_some_and(|settings| settings.diff_view_ignore_whitespace);
+        if DiffIgnoreWhitespace::enabled(cx) != ignore_whitespace {
+            cx.set_global(DiffIgnoreWhitespace(ignore_whitespace));
+        }
+    }
+
+    sync(cx);
+    cx.observe_global::<SettingsStore>(sync).detach();
+    cx.on_action(|_: &ToggleDiffIgnoreWhitespace, cx| {
+        let ignore_whitespace = !DiffIgnoreWhitespace::enabled(cx);
+        update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+            settings.editor.diff_view_ignore_whitespace = Some(ignore_whitespace);
+        });
+    });
+}
+
 /// Unified/split diff view toggle buttons, shared by the toolbars of every
 /// diff view (project diff, branch diff, solo diff) so they can't drift apart.
 #[derive(gpui::IntoElement)]
@@ -533,9 +557,12 @@ impl RenderOnce for DiffStyleControls {
                 IconButton::new("diff-ignore-whitespace", IconName::Space)
                     .icon_size(IconSize::Small)
                     .toggle_state(ignore_whitespace)
-                    .tooltip(Tooltip::text("Ignore Whitespace"))
-                    .on_click(move |_, _, cx| {
-                        cx.set_global(DiffIgnoreWhitespace(!ignore_whitespace));
+                    .tooltip(Tooltip::for_action_title(
+                        "Ignore Whitespace",
+                        &ToggleDiffIgnoreWhitespace,
+                    ))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(ToggleDiffIgnoreWhitespace.boxed_clone(), cx);
                     }),
             )
     }

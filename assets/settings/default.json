@@ -424,6 +424,11 @@
   //
   // Default: 100
   "minimum_split_diff_width": 100,
+  // Whether to ignore whitespace changes in diffs, similar to
+  // `git diff --ignore-all-space`.
+  //
+  // Default: false
+  "diff_view_ignore_whitespace": false,
   // Show method signatures in the editor, when inside parentheses.
   "auto_signature_help": false,
   // Whether to automatically detect the language of an untitled buffer from its contents.

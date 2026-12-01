@@ -71,6 +71,7 @@ pub struct EditorSettings {
     pub completion_menu_item_kind: CompletionMenuItemKind,
     pub diff_view_style: DiffViewStyle,
     pub minimum_split_diff_width: f32,
+    pub diff_view_ignore_whitespace: bool,
     pub commit_view: CommitViewSettings,
     pub file_diff: FileDiffSettings,
 }
@@ -354,6 +355,7 @@ impl Settings for EditorSettings {
             completion_menu_item_kind: editor.completion_menu_item_kind.unwrap(),
             diff_view_style: editor.diff_view_style.unwrap(),
             minimum_split_diff_width: editor.minimum_split_diff_width.unwrap(),
+            diff_view_ignore_whitespace: editor.diff_view_ignore_whitespace.unwrap(),
             commit_view: CommitViewSettings {
                 expand_description: commit_view.expand_description.unwrap(),
                 expand_files: commit_view.expand_files.unwrap(),
