@@ -7,7 +7,7 @@ use project::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use task::{
     BuildTaskDefinition, DebugRequest, DebugScenario, LaunchRequest, SharedTaskContext,
@@ -21,6 +21,7 @@ use workspace::{
 };
 
 use crate::NewProcessMode;
+use crate::debugger_panel::DebugPanel;
 use crate::new_process_modal::NewProcessModal;
 use crate::tests::{active_debug_session_panel, init_test, init_test_workspace};
 
@@ -203,6 +204,141 @@ async fn test_vscode_missing_pre_launch_task_warns_and_launches(cx: &mut TestApp
         "Could not find pre-launch task \"missing build\", starting the debugger without it.",
         cx,
     );
+}
+
+#[gpui::test]
+async fn test_vscode_rerun_preserves_launch_source(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    let launch_config = |stop_on_entry| {
+        json!({
+            "version": "0.2.0",
+            "configurations": [{
+                "name": "Debug app",
+                "type": "fake-adapter",
+                "request": "launch",
+                "stopOnEntry": stop_on_entry,
+                "preLaunchTask": "missing build"
+            }]
+        })
+        .to_string()
+    };
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({ ".vscode": { "launch.json": launch_config(false) } }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    cx.run_until_parked();
+
+    let launches = Arc::new(AtomicUsize::new(0));
+    let _subscription = project::debugger::test::intercept_debug_sessions(cx, {
+        let launches = launches.clone();
+        move |client| {
+            client.on_request::<dap::requests::Launch, _>({
+                let launches = launches.clone();
+                move |_, _| {
+                    launches.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        }
+    });
+    workspace
+        .update(cx, |multi, window, cx| {
+            multi.workspace().update(cx, |workspace, cx| {
+                NewProcessModal::show(workspace, window, NewProcessMode::Debug, None, cx);
+            });
+        })
+        .expect("test workspace");
+    cx.run_until_parked();
+    let modal = workspace
+        .read_with(cx, |multi, cx| multi.active_modal::<NewProcessModal>(cx))
+        .expect("test workspace");
+    assert!(modal.is_some(), "the new process modal should open");
+    cx.simulate_input(*workspace, "debug");
+    cx.dispatch_action(*workspace, menu::Confirm);
+
+    assert_eq!(
+        launches.load(Ordering::SeqCst),
+        1,
+        "the picker should start the original session"
+    );
+    let warning =
+        "Could not find pre-launch task \"missing build\", starting the debugger without it.";
+    assert_pre_launch_warning(workspace, warning, cx);
+    let original_running = active_debug_session_panel(workspace, cx)
+        .read_with(cx, |session, _| session.running_state().clone());
+
+    fs.save(
+        path!("/project/.vscode/launch.json").as_ref(),
+        &launch_config(true).into(),
+        Default::default(),
+    )
+    .await
+    .expect("update stopOnEntry in launch.json");
+    cx.run_until_parked();
+    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
+        let worktree = project.visible_worktrees(cx).next().expect("test worktree");
+        let inventory = project
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .expect("project task inventory");
+        (worktree.read(cx).id(), inventory.clone())
+    });
+    let contexts = TaskContexts {
+        active_worktree_context: Some((worktree_id, TaskContext::default())),
+        ..Default::default()
+    };
+    let (_, scenarios) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
+        })
+        .await;
+    let (_, updated) = scenarios
+        .iter()
+        .find(|(_, scenario)| scenario.label == "Debug app")
+        .expect("scenario reloaded from launch.json");
+    assert_eq!(updated.config.get("stopOnEntry"), Some(&json!(true)));
+
+    workspace
+        .update(cx, |_, window, cx| {
+            original_running.update(cx, |running, cx| running.rerun_session(window, cx));
+        })
+        .expect("test workspace");
+    cx.run_until_parked();
+
+    let rerun = workspace
+        .read_with(cx, |multi, cx| {
+            let panel = multi.workspace().read(cx).panel::<DebugPanel>(cx)?;
+            let newest = panel
+                .read(cx)
+                .sessions()
+                .max_by_key(|session| session.read(cx).session_id(cx))?;
+            Some(newest.read(cx).session(cx))
+        })
+        .expect("test workspace")
+        .expect("rerun session");
+    rerun.read_with(cx, |session, _| {
+        let (output, _) = session.output(OutputToken(0));
+        let output = output.map(|event| event.output.as_str()).collect::<Vec<_>>();
+        let terminated = session.is_terminated();
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            2,
+            "rerunning the original VS Code session should send Launch #2; terminated: {terminated}, output: {output:?}",
+        );
+        assert!(!terminated, "rerun session terminated: {output:?}");
+        assert!(
+            output.iter().all(|line| !line.contains("Couldn't find task template")),
+            "rerun reported a fatal task error: {output:?}",
+        );
+    });
+    assert_pre_launch_warning(workspace, warning, cx);
 }
 
 #[gpui::test]

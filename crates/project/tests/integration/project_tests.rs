@@ -1628,6 +1628,115 @@ async fn test_vscode_background_task_lookup(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_vscode_pre_launch_uses_launch_directory(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "a": {
+                ".vscode": {
+                    "launch.json": r#"{"configurations": [{
+                        "name": "Run A", "type": "node", "request": "launch",
+                        "program": "app.js", "preLaunchTask": "build"
+                    }]}"#,
+                    "tasks.json": r#"{"tasks": [
+                        {"label": "build", "type": "process", "command": "echo UNSUPPORTED_A"}
+                    ]}"#,
+                },
+            },
+            "b": {
+                ".vscode": {
+                    "tasks.json": r#"{"tasks": [
+                        {"label": "build", "type": "shell", "command": "echo WRONG_B"}
+                    ]}"#,
+                },
+            },
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    cx.run_until_parked();
+    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
+        let worktree = project.visible_worktrees(cx).next().expect("test worktree");
+        let inventory = project
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .expect("project task inventory");
+        (worktree.read(cx).id(), inventory.clone())
+    });
+    let contexts = TaskContexts {
+        active_worktree_context: Some((worktree_id, TaskContext::default())),
+        ..Default::default()
+    };
+    let (_, scenarios) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
+        })
+        .await;
+    let (launch_source, scenario) = scenarios
+        .iter()
+        .find(|(_, scenario)| scenario.label == "Run A")
+        .expect("scenario from a/.vscode/launch.json");
+    assert!(
+        matches!(launch_source, TaskSourceKind::Worktree { directory_in_worktree, .. }
+        if directory_in_worktree.as_ref() == rel_path("a/.vscode"))
+    );
+    assert_eq!(
+        scenario.build,
+        Some(BuildTaskDefinition::ByName("build".into()))
+    );
+
+    let list_tasks = |cx: &TestAppContext| {
+        inventory.read_with(cx, |inventory, cx| {
+            inventory.list_tasks(None, None, Some(worktree_id), cx)
+        })
+    };
+    let assert_b_build_loaded = |tasks: &[(TaskSourceKind, task::TaskTemplate)]| {
+        assert!(
+            tasks.iter().any(|(source, template)| {
+                matches!(source, TaskSourceKind::Worktree { directory_in_worktree, .. }
+                if directory_in_worktree.as_ref() == rel_path("b/.vscode"))
+                    && template.label == "build"
+                    && template.command == "echo WRONG_B"
+            }),
+            "expected b/.vscode/tasks.json to supply its own build task"
+        );
+    };
+    assert_b_build_loaded(&list_tasks(cx).await);
+
+    let lookup = |cx: &TestAppContext| {
+        inventory.read_with(cx, |inventory, cx| {
+            inventory.task_template_by_label(None, Some(worktree_id), "build", cx)
+        })
+    };
+    let matched = lookup(cx).await;
+    assert!(
+        matched.is_none(),
+        "expected no pre-launch build task for a/.vscode/launch.json, got {:?}",
+        matched
+            .as_ref()
+            .map(|matched| matched.template.command.as_str()),
+    );
+
+    fs.save(
+        path!("/dir/a/.vscode/tasks.json").as_ref(),
+        &r#"{"tasks": [{"label": "build", "type": "shell", "command": "echo RIGHT_A"}]}"#.into(),
+        Default::default(),
+    )
+    .await
+    .expect("update a/.vscode/tasks.json");
+    cx.run_until_parked();
+    assert_b_build_loaded(&list_tasks(cx).await);
+    let matched = lookup(cx)
+        .await
+        .expect("build task from a/.vscode/tasks.json");
+    assert_eq!(matched.template.command, "echo RIGHT_A");
+}
+
+#[gpui::test]
 async fn test_visible_vscode_pre_launch_task(cx: &mut TestAppContext) {
     init_test(cx);
 
