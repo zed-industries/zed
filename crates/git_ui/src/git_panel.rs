@@ -15861,6 +15861,78 @@ mod tests {
         })
     }
 
+    /// The panel's list shortcuts must not match while a picker rendered inside
+    /// the panel has focus. Otherwise typing `i`, `j`, or `x` in the commit
+    /// message model picker's search field dispatches the list action instead
+    /// of inserting the character.
+    #[gpui::test]
+    fn test_list_shortcuts_do_not_match_in_pickers(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let keymap = cx.update(|cx| {
+            let mut key_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("default keymap should load");
+            key_bindings.extend(
+                settings::KeymapFile::load_asset_allow_partial_failure(
+                    settings::VIM_KEYMAP_PATH,
+                    cx,
+                )
+                .expect("vim keymap should load"),
+            );
+            gpui::Keymap::new(key_bindings)
+        });
+
+        let actions_for = |keystroke: &'static str, context_stack: &str| {
+            let contexts = context_stack
+                .split(" > ")
+                .map(|context| gpui::KeyContext::parse(context).unwrap())
+                .collect::<Vec<_>>();
+            keymap
+                .bindings_for_input(&[gpui::Keystroke::parse(keystroke).unwrap()], &contexts)
+                .0
+                .iter()
+                .map(|binding| binding.action().name().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let list_context = "GitPanel menu ChangesList";
+        for (keystroke, action) in [
+            ("i", "git_panel::FocusEditor"),
+            ("j", "menu::SelectNext"),
+            ("x", "git::ToggleStaged"),
+            ("space", "git::ToggleStaged"),
+            ("backspace", "git::RestoreFile"),
+            ("delete", "git::RestoreFile"),
+            ("tab", "git_panel::FocusEditor"),
+        ] {
+            let actions = actions_for(keystroke, list_context);
+            assert!(
+                actions.iter().any(|resolved| resolved == action),
+                "`{keystroke}` should resolve to `{action}` in the changes list, got {actions:?}"
+            );
+        }
+
+        let picker_context = "GitPanel menu ChangesList > Picker > Editor";
+        for (keystroke, action) in [
+            ("i", "git_panel::FocusEditor"),
+            ("j", "menu::SelectNext"),
+            ("x", "git::ToggleStaged"),
+            ("space", "git::ToggleStaged"),
+            ("backspace", "git::RestoreFile"),
+            ("delete", "git::RestoreFile"),
+            ("tab", "git_panel::FocusEditor"),
+        ] {
+            let actions = actions_for(keystroke, picker_context);
+            assert!(
+                !actions.iter().any(|resolved| resolved == action),
+                "`{keystroke}` should not resolve to `{action}` while a picker is focused, got {actions:?}"
+            );
+        }
+    }
+
     #[gpui::test]
     async fn test_commit_editor_context_menu_clipboard_actions(cx: &mut TestAppContext) {
         init_test(cx);
