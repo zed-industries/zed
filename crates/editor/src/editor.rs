@@ -1693,6 +1693,14 @@ pub(crate) struct FocusedBlock {
     focus_handle: WeakFocusHandle,
 }
 
+/// Where an editor opened from a multibuffer should scroll: the buffer offset to reveal
+/// and how many lines below the top of the viewport it should appear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenExcerptsScrollTarget {
+    pub offset: BufferOffset,
+    pub line_offset_from_top: u32,
+}
+
 #[derive(Clone, Debug)]
 pub enum JumpData {
     MultiBufferRow {
@@ -10575,12 +10583,16 @@ impl Editor {
                     } else {
                         buffer_snapshot.clip_point(*position, Bias::Left)
                     };
-                    let jump_to_offset = buffer_snapshot.point_to_offset(jump_to_point);
+                    let jump_to_offset =
+                        BufferOffset(buffer_snapshot.point_to_offset(jump_to_point));
                     new_selections_by_buffer.insert(
                         buffer,
                         (
-                            vec![BufferOffset(jump_to_offset)..BufferOffset(jump_to_offset)],
-                            Some(*line_offset_from_top),
+                            vec![jump_to_offset..jump_to_offset],
+                            Some(OpenExcerptsScrollTarget {
+                                offset: jump_to_offset,
+                                line_offset_from_top: *line_offset_from_top,
+                            }),
                         ),
                     );
                 }
@@ -10593,63 +10605,78 @@ impl Editor {
                 if let Some((buffer, buffer_point)) =
                     self.buffer.read(cx).point_to_buffer_point(point, cx)
                 {
-                    let buffer_offset = buffer.read(cx).point_to_offset(buffer_point);
+                    let buffer_offset = BufferOffset(buffer.read(cx).point_to_offset(buffer_point));
                     new_selections_by_buffer
                         .entry(buffer)
-                        .or_insert((Vec::new(), Some(*line_offset_from_top)))
+                        .or_insert((
+                            Vec::new(),
+                            Some(OpenExcerptsScrollTarget {
+                                offset: buffer_offset,
+                                line_offset_from_top: *line_offset_from_top,
+                            }),
+                        ))
                         .0
-                        .push(BufferOffset(buffer_offset)..BufferOffset(buffer_offset))
+                        .push(buffer_offset..buffer_offset)
                 }
             }
             None => {
                 let display_snapshot = self.display_snapshot(cx);
-                let newest_selection = self.selections.newest_display(&display_snapshot);
+                let newest_head = self
+                    .selections
+                    .newest::<MultiBufferOffset>(&display_snapshot)
+                    .head();
+                // Only keep the cursor's height on screen when the cursor is actually visible;
+                // otherwise the opened editor falls back to revealing it.
                 let newest_line_offset_from_top = self.visible_line_count().and_then(|visible| {
                     let scroll_top = self.scroll_position(cx).y.max(0.);
-                    let row = newest_selection.start.row().as_f64();
+                    let row = newest_head
+                        .to_display_point(&display_snapshot)
+                        .row()
+                        .as_f64();
                     (row >= scroll_top.floor() && row + 1. <= scroll_top + visible)
                         .then(|| (row - scroll_top.floor()) as u32)
                 });
-                let mut selections = self.selections.all::<MultiBufferOffset>(&display_snapshot);
-                // The newest selection's range must come last for each buffer, so the opened
-                // editor can anchor the preserved scroll offset to it.
-                selections.sort_by_key(|selection| selection.id == newest_selection.id);
+                let selections = self.selections.all::<MultiBufferOffset>(&display_snapshot);
                 let multi_buffer = self.buffer.read(cx);
                 let multi_buffer_snapshot = multi_buffer.snapshot(cx);
-                for selection in selections {
-                    let line_offset_from_top =
-                        newest_line_offset_from_top.filter(|_| selection.id == newest_selection.id);
-                    for (snapshot, range, anchor) in multi_buffer_snapshot
-                        .range_to_buffer_ranges_with_deleted_hunks(selection.range())
-                    {
-                        let (buffer_handle, range) = if let Some((text_anchor, _)) = anchor
-                            .and_then(|anchor| {
+                let buffer_ranges = |range: Range<MultiBufferOffset>| {
+                    multi_buffer_snapshot
+                        .range_to_buffer_ranges_with_deleted_hunks(range)
+                        .filter_map(|(snapshot, range, anchor)| {
+                            if let Some((text_anchor, _)) = anchor.and_then(|anchor| {
                                 multi_buffer_snapshot.anchor_to_buffer_anchor(anchor)
                             }) {
-                            let Some(buffer_handle) = multi_buffer.buffer(text_anchor.buffer_id)
-                            else {
-                                continue;
-                            };
-                            let offset = text::ToOffset::to_offset(
-                                &text_anchor,
-                                &buffer_handle.read(cx).snapshot(),
-                            );
-                            (buffer_handle, BufferOffset(offset)..BufferOffset(offset))
-                        } else {
-                            let Some(buffer_handle) = multi_buffer.buffer(snapshot.remote_id())
-                            else {
-                                continue;
-                            };
-                            (buffer_handle, range)
-                        };
-                        let (ranges, scroll_offset) = new_selections_by_buffer
+                                let buffer_handle = multi_buffer.buffer(text_anchor.buffer_id)?;
+                                let offset = BufferOffset(text::ToOffset::to_offset(
+                                    &text_anchor,
+                                    &buffer_handle.read(cx).snapshot(),
+                                ));
+                                Some((buffer_handle, offset..offset))
+                            } else {
+                                Some((multi_buffer.buffer(snapshot.remote_id())?, range))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                };
+                for selection in selections {
+                    for (buffer_handle, range) in buffer_ranges(selection.range()) {
+                        new_selections_by_buffer
                             .entry(buffer_handle)
-                            .or_insert((Vec::new(), None));
-                        ranges.push(range);
-                        if line_offset_from_top.is_some() {
-                            *scroll_offset = line_offset_from_top;
-                        }
+                            .or_insert((Vec::new(), None))
+                            .0
+                            .push(range);
                     }
+                }
+                if let Some(line_offset_from_top) = newest_line_offset_from_top
+                    && let Some((buffer_handle, range)) =
+                        buffer_ranges(newest_head..newest_head).into_iter().next()
+                    && let Some((_, scroll_target)) =
+                        new_selections_by_buffer.get_mut(&buffer_handle)
+                {
+                    *scroll_target = Some(OpenExcerptsScrollTarget {
+                        offset: range.start,
+                        line_offset_from_top,
+                    });
                 }
             }
         }
@@ -10693,7 +10720,7 @@ impl Editor {
         workspace: WeakEntity<Workspace>,
         new_selections_by_buffer: HashMap<
             Entity<language::Buffer>,
-            (Vec<Range<BufferOffset>>, Option<u32>),
+            (Vec<Range<BufferOffset>>, Option<OpenExcerptsScrollTarget>),
         >,
         split: bool,
         window: &mut Window,
@@ -10711,7 +10738,7 @@ impl Editor {
                         workspace.active_pane().clone()
                     };
 
-                    for (buffer, (ranges, scroll_offset)) in new_selections_by_buffer {
+                    for (buffer, (ranges, scroll_target)) in new_selections_by_buffer {
                         let buffer_read = buffer.read(cx);
                         let (has_file, is_project_file) = if let Some(file) = buffer_read.file() {
                             (true, project::File::from_dyn(Some(file)).is_some())
@@ -10775,24 +10802,19 @@ impl Editor {
                             let Some(buffer_snapshot) = multibuffer_snapshot.as_singleton() else {
                                 return;
                             };
-                            let fits_viewport = |scroll_offset: u32| {
-                                editor.visible_line_count().is_none_or(|visible| {
-                                    (scroll_offset as ScrollOffset) + 1. <= visible
+                            let autoscroll = scroll_target
+                                .and_then(|target| {
+                                    let anchor = multibuffer_snapshot.anchor_in_excerpt(
+                                        buffer_snapshot.anchor_before(target.offset),
+                                    )?;
+                                    Some(
+                                        Autoscroll::top_relative(
+                                            target.line_offset_from_top as ScrollOffset,
+                                        )
+                                        .for_anchor(anchor),
+                                    )
                                 })
-                            };
-                            let newest_anchor = ranges.last().and_then(|range| {
-                                multibuffer_snapshot
-                                    .anchor_in_excerpt(buffer_snapshot.anchor_before(range.start))
-                            });
-                            let autoscroll = match (scroll_offset, newest_anchor) {
-                                (Some(scroll_offset), Some(newest_anchor))
-                                    if fits_viewport(scroll_offset) =>
-                                {
-                                    Autoscroll::top_relative(scroll_offset as ScrollOffset)
-                                        .for_anchor(newest_anchor)
-                                }
-                                _ => Autoscroll::newest(),
-                            };
+                                .unwrap_or_else(Autoscroll::newest);
                             editor.change_selections(
                                 SelectionEffects::scroll(autoscroll),
                                 window,
@@ -12774,7 +12796,8 @@ pub enum EditorEvent {
         direction: ExpandExcerptDirection,
     },
     OpenExcerptsRequested {
-        selections_by_buffer: HashMap<BufferId, (Vec<Range<BufferOffset>>, Option<u32>)>,
+        selections_by_buffer:
+            HashMap<BufferId, (Vec<Range<BufferOffset>>, Option<OpenExcerptsScrollTarget>)>,
         split: bool,
     },
     /// Emitted when an underlying buffer changes, including edits made through another editor.

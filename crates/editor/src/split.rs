@@ -36,7 +36,7 @@ use workspace::{
 
 use crate::{
     Autoscroll, DefaultDiffHunkRenderer, DiffHunkRenderer, Editor, EditorEvent, EditorSettings,
-    ToggleSoftWrap,
+    OpenExcerptsScrollTarget, ToggleSoftWrap,
     actions::{DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, ToggleBreakpoint},
     display_map::Companion,
 };
@@ -84,19 +84,24 @@ fn buffer_range_to_base_text_range(
 }
 
 fn translate_lhs_selections_to_rhs(
-    selections_by_buffer: &HashMap<BufferId, (Vec<Range<BufferOffset>>, Option<u32>)>,
+    selections_by_buffer: &HashMap<
+        BufferId,
+        (Vec<Range<BufferOffset>>, Option<OpenExcerptsScrollTarget>),
+    >,
     splittable: &SplittableEditor,
     cx: &App,
-) -> HashMap<Entity<Buffer>, (Vec<Range<BufferOffset>>, Option<u32>)> {
+) -> HashMap<Entity<Buffer>, (Vec<Range<BufferOffset>>, Option<OpenExcerptsScrollTarget>)> {
     let Some(lhs) = &splittable.lhs else {
         return HashMap::default();
     };
     let lhs_snapshot = lhs.multibuffer.read(cx).snapshot(cx);
 
-    let mut translated: HashMap<Entity<Buffer>, (Vec<Range<BufferOffset>>, Option<u32>)> =
-        HashMap::default();
+    let mut translated: HashMap<
+        Entity<Buffer>,
+        (Vec<Range<BufferOffset>>, Option<OpenExcerptsScrollTarget>),
+    > = HashMap::default();
 
-    for (lhs_buffer_id, (ranges, scroll_offset)) in selections_by_buffer {
+    for (lhs_buffer_id, (ranges, scroll_target)) in selections_by_buffer {
         let Some(diff) = lhs_snapshot.diff_for_buffer_id(*lhs_buffer_id) else {
             continue;
         };
@@ -127,23 +132,22 @@ fn translate_lhs_selections_to_rhs(
         let base_text_buffer = diff.read(cx).base_text_buffer();
         let base_text_snapshot = base_text_buffer.read(cx).snapshot();
 
+        let translate_offset = |offset: BufferOffset| {
+            let point = base_text_snapshot.offset_to_point(offset.0);
+            let rhs_point =
+                diff_snapshot.base_text_point_to_buffer_point(point, &rhs_buffer_snapshot);
+            BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_point))
+        };
         let translated_ranges: Vec<Range<BufferOffset>> = ranges
             .iter()
-            .map(|range| {
-                let start_point = base_text_snapshot.offset_to_point(range.start.0);
-                let end_point = base_text_snapshot.offset_to_point(range.end.0);
-
-                let rhs_start = diff_snapshot
-                    .base_text_point_to_buffer_point(start_point, &rhs_buffer_snapshot);
-                let rhs_end =
-                    diff_snapshot.base_text_point_to_buffer_point(end_point, &rhs_buffer_snapshot);
-
-                BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_start))
-                    ..BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_end))
-            })
+            .map(|range| translate_offset(range.start)..translate_offset(range.end))
             .collect();
+        let translated_scroll_target = scroll_target.map(|target| OpenExcerptsScrollTarget {
+            offset: translate_offset(target.offset),
+            ..target
+        });
 
-        translated.insert(rhs_buffer, (translated_ranges, *scroll_offset));
+        translated.insert(rhs_buffer, (translated_ranges, translated_scroll_target));
     }
 
     translated

@@ -4027,6 +4027,24 @@ async fn test_autoscroll_relative(cx: &mut TestAppContext) {
             gpui::Point::new(0., 0.0)
         );
     });
+
+    // An offset that does not fit the 6 visible lines would leave the cursor
+    // below the viewport, so the cursor is revealed instead.
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(
+            SelectionEffects::scroll(Autoscroll::top_relative(8.0)),
+            window,
+            cx,
+            |selections| selections.select_ranges([Point::new(12, 0)..Point::new(12, 0)]),
+        );
+    });
+    cx.update_editor(|editor, window, cx| {
+        let scroll_top = editor.snapshot(window, cx).scroll_position().y;
+        assert!(
+            (scroll_top..scroll_top + 6.).contains(&12.),
+            "row 12 should be visible, scroll top {scroll_top}"
+        );
+    });
 }
 
 #[gpui::test]
@@ -31697,9 +31715,10 @@ async fn test_multibuffer_in_navigation_history(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_open_excerpts_keeps_cursor_line_offset_from_top(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
-    let result =
-        open_excerpts_with_cursors(cx, &[55], |newest_row, _| newest_row as ScrollOffset - 7.)
-            .await;
+    let result = open_excerpts_with_selections(cx, &[(55, 55)], |newest_row, _| {
+        newest_row as ScrollOffset - 7.
+    })
+    .await;
     assert_eq!(result.newest_row, 55);
     assert_eq!(
         result.newest_row as ScrollOffset - result.scroll_top,
@@ -31713,7 +31732,7 @@ async fn test_open_excerpts_keeps_newest_cursor_line_offset_with_multiple_cursor
     cx: &mut TestAppContext,
 ) {
     init_test(cx, |_| {});
-    let result = open_excerpts_with_cursors(cx, &[45, 55], |newest_row, _| {
+    let result = open_excerpts_with_selections(cx, &[(45, 45), (55, 55)], |newest_row, _| {
         newest_row as ScrollOffset - 7.
     })
     .await;
@@ -31728,7 +31747,7 @@ async fn test_open_excerpts_keeps_newest_cursor_line_offset_with_multiple_cursor
 #[gpui::test]
 async fn test_open_excerpts_reveals_cursor_scrolled_out_of_view(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
-    let result = open_excerpts_with_cursors(cx, &[95], |newest_row, visible_lines| {
+    let result = open_excerpts_with_selections(cx, &[(95, 95)], |newest_row, visible_lines| {
         assert!(
             newest_row as ScrollOffset >= visible_lines,
             "the cursor should start below the viewport"
@@ -31747,15 +31766,109 @@ async fn test_open_excerpts_reveals_cursor_scrolled_out_of_view(cx: &mut TestApp
     );
 }
 
+#[gpui::test]
+async fn test_open_excerpts_reveals_selection_head_scrolled_out_of_view(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let result = open_excerpts_with_selections(cx, &[(55, 95)], |newest_row, visible_lines| {
+        let scroll_top = (newest_row - 40) as ScrollOffset - 7.;
+        assert!(
+            newest_row as ScrollOffset >= scroll_top + visible_lines,
+            "the selection head should start below the viewport"
+        );
+        scroll_top
+    })
+    .await;
+    assert_eq!(result.newest_row, 95);
+    let newest_row = result.newest_row as ScrollOffset;
+    assert!(
+        newest_row >= result.scroll_top
+            && newest_row + 1. <= result.scroll_top + result.visible_lines,
+        "the selection head should be visible after opening, row {newest_row}, scroll top {}, visible lines {}",
+        result.scroll_top,
+        result.visible_lines,
+    );
+}
+
+#[gpui::test]
+async fn test_open_excerpts_keeps_range_order_when_delegated(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let text = (0..30)
+        .map(|row| format!("line {row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let buffer = cx.new(|cx| Buffer::local(text, cx));
+    let multi_buffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer.clone(),
+            [Point::new(0, 0)..Point::new(29, 0)],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let mut editor = Editor::new(EditorMode::full(), multi_buffer, None, window, cx);
+        editor.set_delegate_open_excerpts(true);
+        editor
+    });
+    let requested = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = cx.update(|_, cx| {
+        let requested = requested.clone();
+        cx.subscribe(&editor, move |_, event: &EditorEvent, _| {
+            if let EditorEvent::OpenExcerptsRequested {
+                selections_by_buffer,
+                ..
+            } = event
+            {
+                requested
+                    .borrow_mut()
+                    .extend(selections_by_buffer.values().cloned());
+            }
+        })
+    });
+
+    editor.update_in(cx, |editor, window, cx| {
+        let anchor_for_row = |row: u32, cx: &mut Context<Editor>| {
+            editor.buffer().update(cx, |multibuffer, cx| {
+                multibuffer
+                    .buffer_point_to_anchor(&buffer, Point::new(row, 0), cx)
+                    .expect("buffer row maps to a multibuffer anchor")
+            })
+        };
+        let older = anchor_for_row(20, cx);
+        let newest = anchor_for_row(10, cx);
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+            s.select_anchor_ranges([older..older]);
+        });
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+            s.insert_range(newest..newest);
+        });
+        editor.open_excerpts(&OpenExcerpts, window, cx);
+    });
+
+    let requested = requested.borrow();
+    assert_eq!(requested.len(), 1);
+    let rows = buffer.read_with(cx, |buffer, _| {
+        requested[0]
+            .0
+            .iter()
+            .map(|range| buffer.offset_to_point(range.start.0).row)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(rows, vec![10, 20], "ranges should stay in buffer order");
+}
+
 struct OpenedExcerptScroll {
     newest_row: u32,
     scroll_top: ScrollOffset,
     visible_lines: ScrollOffset,
 }
 
-async fn open_excerpts_with_cursors(
+async fn open_excerpts_with_selections(
     cx: &mut TestAppContext,
-    cursor_buffer_rows: &[u32],
+    selection_buffer_rows: &[(u32, u32)],
     scroll_top_for_newest_row: impl FnOnce(u32, ScrollOffset) -> ScrollOffset,
 ) -> OpenedExcerptScroll {
     let text = (0..100)
@@ -31811,18 +31924,21 @@ async fn open_excerpts_with_cursors(
     cx.executor().run_until_parked();
 
     multi_buffer_editor.update_in(cx, |editor, window, cx| {
-        let anchors = cursor_buffer_rows
+        let anchor_ranges = selection_buffer_rows
             .iter()
-            .map(|row| {
+            .map(|(tail_row, head_row)| {
                 editor.buffer().update(cx, |multibuffer, cx| {
-                    multibuffer
-                        .buffer_point_to_anchor(&buffer, Point::new(*row, 0), cx)
-                        .expect("buffer row maps to a multibuffer anchor")
+                    let anchor_for_row = |row: u32| {
+                        multibuffer
+                            .buffer_point_to_anchor(&buffer, Point::new(row, 0), cx)
+                            .expect("buffer row maps to a multibuffer anchor")
+                    };
+                    anchor_for_row(*tail_row)..anchor_for_row(*head_row)
                 })
             })
             .collect::<Vec<_>>();
         editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-            s.select_anchor_ranges(anchors.into_iter().map(|anchor| anchor..anchor))
+            s.select_anchor_ranges(anchor_ranges)
         });
         let display_snapshot = editor.display_snapshot(cx);
         let newest_display_row = editor
