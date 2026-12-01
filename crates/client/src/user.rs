@@ -136,7 +136,6 @@ pub enum Event {
     ShowContacts,
     ParticipantIndicesChanged,
     PrivateUserInfoUpdated,
-    PlanUpdated,
     OrganizationChanged,
 }
 
@@ -448,12 +447,6 @@ impl UserStore {
 
     pub fn contacts(&self) -> &[Arc<Contact>] {
         &self.contacts
-    }
-
-    pub fn has_contact(&self, user: &Arc<User>) -> bool {
-        self.contacts
-            .binary_search_by_key(&&user.username, |contact| &contact.user.username)
-            .is_ok()
     }
 
     pub fn incoming_contact_requests(&self) -> &[Arc<User>] {

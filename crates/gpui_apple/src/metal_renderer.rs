@@ -537,10 +537,14 @@ impl MetalRenderer {
         )?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures)));
+        let atlas_frame = self.sprite_atlas.begin_frame();
+        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                if let Some((instance_buffer, _surface_textures)) = frame_resources.take() {
+                if let Some((instance_buffer, _surface_textures, atlas_frame)) =
+                    frame_resources.take()
+                {
+                    drop(atlas_frame);
                     instance_buffer_pool.lock().release(instance_buffer);
                 }
             },
