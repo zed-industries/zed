@@ -2920,3 +2920,201 @@ async fn test_following_with_multibuffer_excerpts_at_unobserved_lamport(
         active_text(&workspace_b, cx_b)
     );
 }
+
+#[gpui::test]
+async fn test_following_result_view_receives_command_title(
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    use futures::StreamExt as _;
+
+    let executor = cx_a.executor();
+    let mut server = TestServer::start(executor.clone()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    cx_a.update(editor::init);
+    cx_b.update(editor::init);
+
+    let active_call_a = cx_a.read(ActiveCall::global);
+    let active_call_b = cx_b.read(ActiveCall::global);
+
+    client_a.language_registry().add(language::rust_lang());
+    let mut fake_language_servers = client_a.language_registry().register_fake_lsp(
+        "Rust",
+        language::FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                    commands: vec!["_the/command".to_string()],
+                    ..lsp::ExecuteCommandOptions::default()
+                }),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..language::FakeLspAdapter::default()
+        },
+    );
+
+    client_a
+        .fs()
+        .insert_tree(
+            path!("/a"),
+            json!({
+                "main.rs": "fn main() {}\n",
+                "other.rs": "fn other() {}\n",
+            }),
+        )
+        .await;
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/a"), cx_a).await;
+    active_call_a
+        .update(cx_a, |call, cx| call.set_location(Some(&project_a), cx))
+        .await
+        .unwrap();
+    let project_id = active_call_a
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    active_call_b
+        .update(cx_b, |call, cx| call.set_location(Some(&project_b), cx))
+        .await
+        .unwrap();
+
+    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+
+    let editor_a = workspace_a
+        .update_in(cx_a, |workspace, window, cx| {
+            workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
+        })
+        .await
+        .unwrap()
+        .downcast::<Editor>()
+        .unwrap();
+    let fake_server = fake_language_servers.next().await.unwrap();
+    project_a
+        .update(cx_a, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("other.rs")), cx)
+        })
+        .await
+        .unwrap();
+    workspace_b.update_in(cx_b, |workspace, window, cx| {
+        workspace.follow(client_a.peer_id().unwrap(), window, cx)
+    });
+    executor.run_until_parked();
+
+    fake_server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(|_, _| async move {
+        Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+            lsp::CodeAction {
+                title: "Run the command".to_string(),
+                command: Some(lsp::Command {
+                    title: "Run the command".to_string(),
+                    command: "_the/command".to_string(),
+                    arguments: None,
+                }),
+                ..lsp::CodeAction::default()
+            },
+        )]))
+    });
+    // The command finishes only when the test says so, so that B can receive the "LSP Edit" view
+    // for its `workspace/applyEdit` first.
+    let (finish_command, command_finished) = futures::channel::oneshot::channel::<()>();
+    let command_finished = std::sync::Arc::new(futures::lock::Mutex::new(Some(command_finished)));
+    fake_server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+        let fake_server = fake_server.clone();
+        move |_, _| {
+            let fake_server = fake_server.clone();
+            let command_finished = command_finished.clone();
+            async move {
+                fake_server
+                    .server
+                    .request::<lsp::request::ApplyWorkspaceEdit>(
+                        lsp::ApplyWorkspaceEditParams {
+                            label: None,
+                            edit: lsp::WorkspaceEdit {
+                                changes: Some(
+                                    [(
+                                        lsp::Uri::from_file_path(path!("/a/other.rs")).unwrap(),
+                                        vec![lsp::TextEdit::new(
+                                            lsp::Range::new(
+                                                lsp::Position::new(0, 0),
+                                                lsp::Position::new(0, 0),
+                                            ),
+                                            "// edited\n".to_string(),
+                                        )],
+                                    )]
+                                    .into_iter()
+                                    .collect(),
+                                ),
+                                ..lsp::WorkspaceEdit::default()
+                            },
+                        },
+                        lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+                    )
+                    .await
+                    .into_response()
+                    .unwrap();
+                if let Some(command_finished) = command_finished.lock().await.take() {
+                    command_finished.await.ok();
+                }
+                Ok(None)
+            }
+        }
+    });
+
+    editor_a.update_in(cx_a, |editor, window, cx| {
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([MultiBufferOffset(1)..MultiBufferOffset(1)])
+        });
+    });
+    executor.advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
+    executor.run_until_parked();
+    editor_a.update_in(cx_a, |editor, window, cx| {
+        editor.toggle_code_actions(
+            &editor::actions::ToggleCodeActions {
+                deployed_from: None,
+                quick_launch: false,
+            },
+            window,
+            cx,
+        );
+    });
+    executor.run_until_parked();
+    let confirm = editor_a
+        .update_in(cx_a, |editor, window, cx| {
+            editor.confirm_code_action(
+                &editor::actions::ConfirmCodeAction { item_ix: Some(0) },
+                window,
+                cx,
+            )
+        })
+        .expect("code action menu should be open");
+    executor.run_until_parked();
+
+    let active_title = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .unwrap()
+                .tab_content_text(0, cx)
+                .to_string()
+        })
+    };
+    assert_eq!(active_title(&workspace_a, cx_a), "LSP Edit");
+    assert_eq!(active_title(&workspace_b, cx_b), "LSP Edit");
+
+    finish_command.send(()).unwrap();
+    confirm.await.unwrap();
+    executor.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
+    executor.run_until_parked();
+
+    assert_eq!(active_title(&workspace_a, cx_a), "Run the command");
+    assert_eq!(
+        active_title(&workspace_b, cx_b),
+        "Run the command",
+        "the follower's view should be renamed with the leader's"
+    );
+}

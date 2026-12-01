@@ -3747,6 +3747,16 @@ impl Editor {
                         == Some(&shown_project_transaction)
                 })
                 .collect::<Vec<_>>();
+            let active_pane = workspace.active_pane().read(cx);
+            let Some(view_to_activate) = existing_views
+                .iter()
+                .find(|existing_view| active_pane.index_for_item(*existing_view).is_some())
+                .or(existing_views.first())
+            else {
+                return false;
+            };
+            workspace.activate_item(view_to_activate, true, true, window, cx);
+            // Followers only receive updates from the focused item, so retitle after focusing.
             if retitle_existing_view {
                 for existing_view in &existing_views {
                     existing_view.update(cx, |existing_view, cx| {
@@ -3757,18 +3767,7 @@ impl Editor {
                     });
                 }
             }
-            let active_pane = workspace.active_pane().read(cx);
-            let view_to_activate = existing_views
-                .iter()
-                .find(|existing_view| active_pane.index_for_item(*existing_view).is_some())
-                .or(existing_views.first());
-            match view_to_activate {
-                Some(view_to_activate) => {
-                    workspace.activate_item(view_to_activate, true, true, window, cx);
-                    true
-                }
-                None => false,
-            }
+            true
         })?;
         if already_shown {
             return Ok(());

@@ -313,6 +313,13 @@ impl FollowableItem for Editor {
                     update.scroll_y = scroll_anchor.offset.y;
                     true
                 }
+                EditorEvent::TitleChanged => {
+                    let Some(title) = self.buffer.read(cx).explicit_title() else {
+                        return false;
+                    };
+                    update.title = Some(title.to_owned());
+                    true
+                }
                 EditorEvent::SelectionsChanged { .. } => {
                     update.selections = self
                         .selections
@@ -414,6 +421,14 @@ async fn update_editor_from_message(
 
     // Update the editor's excerpts.
     let buffer_snapshot = this.update(cx, |editor, cx| {
+        if let Some(title) = message.title
+            && editor.buffer.read(cx).explicit_title() != Some(title.as_str())
+        {
+            editor
+                .buffer
+                .update(cx, |multibuffer, cx| multibuffer.set_title(title, cx));
+            cx.emit(EditorEvent::TitleChanged);
+        }
         editor.buffer.update(cx, |multibuffer, cx| {
             for (path_key, buffer_id, ranges) in updated_paths {
                 let Some(buffer) = project.read(cx).buffer_for_id(buffer_id, cx) else {

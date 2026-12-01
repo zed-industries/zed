@@ -372,6 +372,7 @@ message UpdateView {
     double scroll_y = 9;
     repeated PathExcerpts updated_paths = 10;
     repeated uint64 deleted_buffers = 11;
+    optional string title = 12;
   }
 }
 
