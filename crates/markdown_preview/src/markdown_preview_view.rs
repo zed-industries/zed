@@ -23,7 +23,7 @@ use gpui::{
 use language::{Buffer, LanguageRegistry};
 use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
-    MarkdownOptions, MarkdownStyle,
+    MarkdownOptions, MarkdownStyle, RenderedSearchTextChanged,
 };
 use project::search::SearchQuery;
 use project::{Project, ProjectPath, image_store};
@@ -75,6 +75,7 @@ pub struct MarkdownPreviewView {
     focus_handle: FocusHandle,
     markdown: Entity<Markdown>,
     _markdown_subscription: Subscription,
+    _markdown_search_subscription: Subscription,
     active_source_index: Option<usize>,
     scroll_handle: ScrollHandle,
     image_cache: Entity<RetainAllImageCache>,
@@ -82,9 +83,6 @@ pub struct MarkdownPreviewView {
     pending_update_task: Option<Task<Result<()>>>,
     hovered_url: Option<SharedString>,
     mode: MarkdownPreviewMode,
-    /// Search results depend on the parsed markdown, which lags behind the source while a
-    /// background parse is in flight. Tracked so matches can be invalidated once it lands.
-    markdown_parse_pending: bool,
     nav_history: Option<ItemNavHistory>,
 }
 
@@ -398,6 +396,7 @@ impl MarkdownPreviewView {
                         render_mermaid_diagrams: true,
                         parse_heading_slugs: true,
                         render_metadata_blocks: true,
+                        searchable: true,
                         ..Default::default()
                     },
                     cx,
@@ -410,13 +409,17 @@ impl MarkdownPreviewView {
                 self_handle: cx.weak_entity(),
                 _markdown_subscription: cx.observe(
                     &markdown,
-                    |this: &mut Self, markdown: Entity<Markdown>, cx| {
+                    |this: &mut Self, _markdown: Entity<Markdown>, cx| {
                         this.sync_active_root_block(cx);
-                        let is_parsing = markdown.read(cx).is_parsing();
-                        if this.markdown_parse_pending && !is_parsing {
-                            cx.emit(SearchEvent::MatchesInvalidated);
-                        }
-                        this.markdown_parse_pending = is_parsing;
+                    },
+                ),
+                _markdown_search_subscription: cx.subscribe(
+                    &markdown,
+                    |_this: &mut Self,
+                     _markdown: Entity<Markdown>,
+                     _: &RenderedSearchTextChanged,
+                     cx| {
+                        cx.emit(SearchEvent::MatchesInvalidated);
                     },
                 ),
                 markdown,
@@ -427,7 +430,6 @@ impl MarkdownPreviewView {
                 pending_update_task: None,
                 hovered_url: None,
                 mode,
-                markdown_parse_pending: false,
                 nav_history: None,
             };
 
@@ -710,9 +712,7 @@ impl MarkdownPreviewView {
                     view.markdown.update(cx, |markdown, cx| {
                         markdown.reset(contents, cx);
                     });
-                    view.markdown_parse_pending = view.markdown.read(cx).is_parsing();
                     view.sync_preview_to_source_index(selection_start, should_reveal_selection, cx);
-                    cx.emit(SearchEvent::MatchesInvalidated);
                 }
                 view.pending_update_task = None;
                 cx.notify();
@@ -2151,11 +2151,17 @@ impl SearchableItem for MarkdownPreviewView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Vec<Self::Match>> {
-        let markdown = self.markdown.read(cx);
-        let source = markdown.source().to_string();
-        let non_rendered_ranges = markdown.non_rendered_source_ranges();
+        let Some(rendered_search_text) = self.markdown.read(cx).rendered_search_text() else {
+            return Task::ready(Vec::new());
+        };
         cx.background_spawn(async move {
-            filter_non_rendered_matches(query.search_str(&source), &non_rendered_ranges)
+            query
+                .search_str(rendered_search_text.text())
+                .into_iter()
+                .map(|rendered_range| {
+                    rendered_search_text.source_range_for_rendered_range(rendered_range)
+                })
+                .collect()
         })
     }
 
@@ -2190,25 +2196,6 @@ impl SearchableItem for MarkdownPreviewView {
                 .or(Some(matches.len().saturating_sub(1))),
         }
     }
-}
-
-/// `non_rendered_ranges` must be sorted by start and disjoint, as returned by
-/// [`Markdown::non_rendered_source_ranges`]. Matches may arrive in any order.
-fn filter_non_rendered_matches(
-    matches: Vec<Range<usize>>,
-    non_rendered_ranges: &[Range<usize>],
-) -> Vec<Range<usize>> {
-    matches
-        .into_iter()
-        .filter(|match_range| {
-            let candidate =
-                non_rendered_ranges.partition_point(|range| range.end <= match_range.start);
-
-            !non_rendered_ranges
-                .get(candidate)
-                .is_some_and(|range| range.start < match_range.end)
-        })
-        .collect()
 }
 
 impl SerializableItem for MarkdownPreviewView {
@@ -2389,31 +2376,7 @@ mod tests {
         WorkspaceId, open_paths,
     };
 
-    use super::{
-        MarkdownPreviewView, filter_non_rendered_matches, open_preview_url,
-        reset_persisted_font_size,
-    };
-
-    #[test]
-    fn filters_matches_in_non_rendered_link_source() {
-        let matches = vec![1..9, 30..37, 58..65];
-        let non_rendered_ranges = vec![0..1, 9..38];
-
-        assert_eq!(
-            filter_non_rendered_matches(matches, &non_rendered_ranges),
-            vec![1..9, 58..65]
-        );
-    }
-
-    #[test]
-    fn filters_matches_regardless_of_match_order() {
-        let non_rendered_ranges = vec![0..1, 9..38];
-
-        assert_eq!(
-            filter_non_rendered_matches(vec![58..65, 1..9, 30..37], &non_rendered_ranges),
-            vec![58..65, 1..9]
-        );
-    }
+    use super::{MarkdownPreviewView, open_preview_url, reset_persisted_font_size};
 
     #[gpui::test]
     async fn preview_tab_tooltip_matches_source_file_path(cx: &mut TestAppContext) {

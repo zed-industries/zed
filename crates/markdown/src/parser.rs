@@ -40,9 +40,6 @@ pub(crate) struct ParsedMarkdownData {
     pub metadata_blocks: BTreeMap<usize, ParsedMetadataBlock>,
     pub heading_slugs: HashMap<SharedString, usize>,
     pub footnote_definitions: HashMap<SharedString, usize>,
-    /// Source spans of link reference definitions (`[id]: https://example.com`), which are
-    /// consumed by the parser and never appear in any event range.
-    pub link_definition_spans: Vec<Range<usize>>,
     pub has_untagged_code_block: bool,
 }
 
@@ -312,12 +309,6 @@ pub(crate) fn parse_markdown_with_options(
     }
     let body_start = frontmatter.last().map_or(0, |(_, range)| range.end);
     let parser = Parser::new_ext(&text[body_start..], PARSE_OPTIONS);
-    let mut link_definition_spans = parser
-        .reference_definitions()
-        .iter()
-        .map(|(_, definition)| definition.span.start + body_start..definition.span.end + body_start)
-        .collect::<Vec<_>>();
-    link_definition_spans.sort_by_key(|span| span.start);
     let mut parser = frontmatter
         .into_iter()
         .chain(
@@ -748,7 +739,6 @@ pub(crate) fn parse_markdown_with_options(
         metadata_blocks,
         heading_slugs,
         footnote_definitions,
-        link_definition_spans,
         has_untagged_code_block,
     }
 }
@@ -1163,14 +1153,6 @@ mod tests {
                     })
                     .count(),
                 2
-            );
-            assert_eq!(
-                parsed
-                    .link_definition_spans
-                    .iter()
-                    .map(|range| &source[range.clone()])
-                    .collect::<Vec<_>>(),
-                vec!["[target]: https://example.com"]
             );
             for (range, _) in &parsed.events {
                 assert!(source.get(range.clone()).is_some());

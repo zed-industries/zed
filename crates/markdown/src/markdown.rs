@@ -33,8 +33,8 @@ use std::time::Duration;
 use collections::{HashMap, HashSet};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Edges, Entity,
-    FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla, Image,
-    ImageFormat, ImageSource, InputHandler, KeyContext, Length, MouseButton, MouseDownEvent,
+    EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla,
+    Image, ImageFormat, ImageSource, InputHandler, KeyContext, Length, MouseButton, MouseDownEvent,
     MouseEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Stateful,
     StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextAlign,
     TextLayout, TextRun, TextStyle, TextStyleRefinement, UTF16Selection, WrappedLineLayout,
@@ -526,7 +526,12 @@ pub struct Markdown {
     context_menu_selected_markdown: Option<SharedString>,
     search_highlights: Rc<[Range<usize>]>,
     active_search_highlight: Option<usize>,
+    rendered_search_text: Option<Arc<RenderedSearchText>>,
 }
+
+pub struct RenderedSearchTextChanged;
+
+impl EventEmitter<RenderedSearchTextChanged> for Markdown {}
 
 #[derive(Clone, Copy, Default)]
 pub struct MarkdownOptions {
@@ -538,6 +543,7 @@ pub struct MarkdownOptions {
     /// Defers parsing until the first [`MarkdownElement`] layout or [`Markdown::ensure_parsed`].
     /// After parsing starts, source updates parse eagerly even when off-screen.
     pub defer_parsing: bool,
+    pub searchable: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -742,6 +748,7 @@ impl Markdown {
             context_menu_selected_markdown: None,
             search_highlights: Rc::default(),
             active_search_highlight: None,
+            rendered_search_text: None,
         };
         this.parse(cx);
         this
@@ -949,7 +956,12 @@ impl Markdown {
         self.code_block_scroll_handles.clear();
     }
 
-    fn autoscroll_code_block(&self, source_index: usize, cursor_position: Point<Pixels>) {
+    fn autoscroll_code_block(
+        &self,
+        source_index: usize,
+        cursor_position: Point<Pixels>,
+        margin: Pixels,
+    ) {
         let Some((_, scroll_handle)) = self
             .code_block_scroll_handles
             .range(..=source_index)
@@ -963,10 +975,10 @@ impl Markdown {
             return;
         }
 
-        let horizontal_delta = if cursor_position.x < bounds.left() {
-            bounds.left() - cursor_position.x
-        } else if cursor_position.x > bounds.right() {
-            bounds.right() - cursor_position.x
+        let horizontal_delta = if cursor_position.x - margin < bounds.left() {
+            bounds.left() - (cursor_position.x - margin)
+        } else if cursor_position.x + margin > bounds.right() {
+            bounds.right() - (cursor_position.x + margin)
         } else {
             return;
         };
@@ -1001,12 +1013,8 @@ impl Markdown {
         &self.source
     }
 
-    pub fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
-        if self.source != self.parsed_markdown.source {
-            return Vec::new();
-        }
-
-        self.parsed_markdown.non_rendered_source_ranges()
+    pub fn rendered_search_text(&self) -> Option<Arc<RenderedSearchText>> {
+        self.rendered_search_text.clone()
     }
 
     pub fn first_code_block_language(&self) -> Option<Arc<Language>> {
@@ -1260,6 +1268,7 @@ impl Markdown {
                 source: self.source.clone(),
                 ..Default::default()
             };
+            self.rendered_search_text = None;
             self.active_root_block = None;
             self.images_by_source_offset.clear();
             self.mermaid_state.clear(cx);
@@ -1299,7 +1308,6 @@ impl Markdown {
                         mermaid_diagrams: BTreeMap::default(),
                         heading_slugs: HashMap::default(),
                         footnote_definitions: HashMap::default(),
-                        link_definition_spans: Arc::default(),
                         fallback_code_block_language: None,
                         code_block_highlights: Arc::default(),
                     },
@@ -1321,7 +1329,6 @@ impl Markdown {
             let metadata_blocks = parsed.metadata_blocks;
             let heading_slugs = parsed.heading_slugs;
             let footnote_definitions = parsed.footnote_definitions;
-            let link_definition_spans = parsed.link_definition_spans;
             let has_untagged_code_block = parsed.has_untagged_code_block;
             let mermaid_diagrams = if should_render_mermaid_diagrams {
                 extract_mermaid_diagrams(&source, &events)
@@ -1396,7 +1403,6 @@ impl Markdown {
                 mermaid_diagrams,
                 heading_slugs,
                 footnote_definitions,
-                link_definition_spans: Arc::from(link_definition_spans),
                 fallback_code_block_language,
                 code_block_highlights: Arc::default(),
             };
@@ -1409,6 +1415,7 @@ impl Markdown {
 
             this.update(cx, |this, cx| {
                 this.parsed_markdown = parsed;
+                this.rendered_search_text = None;
                 this.images_by_source_offset = images_by_source_offset;
                 if this.active_root_block.is_some_and(|block_index| {
                     block_index >= this.parsed_markdown.root_block_starts.len()
@@ -1553,7 +1560,6 @@ pub struct ParsedMarkdown {
     pub(crate) mermaid_diagrams: BTreeMap<usize, ParsedMarkdownMermaidDiagram>,
     pub heading_slugs: HashMap<SharedString, usize>,
     pub footnote_definitions: HashMap<SharedString, usize>,
-    pub(crate) link_definition_spans: Arc<[Range<usize>]>,
     pub(crate) fallback_code_block_language: Option<Arc<Language>>,
     pub(crate) code_block_highlights: Arc<CodeBlockHighlights>,
 }
@@ -1600,74 +1606,6 @@ impl ParsedMarkdown {
             }
         }
         0
-    }
-
-    fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
-        let mut ranges = Vec::new();
-        let mut active_link = None;
-        let mut active_image: Option<Range<usize>> = None;
-
-        for (event_range, event) in self.events.iter() {
-            // An image renders as an image, so nothing between its start and end is text on
-            // screen - not the alt text, and not the destination. Skipping these events also
-            // keeps the alt text from advancing the enclosing link's cursor, which would
-            // otherwise carve it out of the link's non-rendered span.
-            if let Some(image_range) = &active_image {
-                if matches!(event, MarkdownEvent::End(MarkdownTagEnd::Image))
-                    && event_range.end >= image_range.end
-                {
-                    active_image = None;
-                }
-                continue;
-            }
-
-            match event {
-                MarkdownEvent::Start(MarkdownTag::Image { .. }) => {
-                    active_image = Some(event_range.clone());
-                    if active_link.is_none() {
-                        ranges.push(event_range.clone());
-                    }
-                }
-                MarkdownEvent::Start(MarkdownTag::Link { .. }) => {
-                    active_link = Some((event_range.clone(), event_range.start));
-                }
-                MarkdownEvent::Text
-                | MarkdownEvent::SubstitutedText(_)
-                | MarkdownEvent::Code
-                | MarkdownEvent::SubstitutedCode(_) => {
-                    let Some((link_range, cursor)) = active_link.as_mut() else {
-                        continue;
-                    };
-                    let visible_start = event_range.start.max(link_range.start);
-                    let visible_end = event_range.end.min(link_range.end);
-                    if visible_start > *cursor {
-                        ranges.push(*cursor..visible_start);
-                    }
-                    *cursor = (*cursor).max(visible_end);
-                }
-                MarkdownEvent::End(MarkdownTagEnd::Link) => {
-                    if let Some((link_range, cursor)) = active_link.take()
-                        && cursor < link_range.end
-                    {
-                        ranges.push(cursor..link_range.end);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        ranges.extend(self.link_definition_spans.iter().cloned());
-        // Callers binary search these ranges, which requires them to be sorted and disjoint.
-        ranges.sort_by_key(|range| range.start);
-        ranges.dedup_by(|next, previous| {
-            if next.start <= previous.end {
-                previous.end = previous.end.max(next.end);
-                true
-            } else {
-                false
-            }
-        });
-        ranges
     }
 
     pub fn root_block_for_source_index(&self, source_index: usize) -> Option<usize> {
@@ -2546,7 +2484,7 @@ impl MarkdownElement {
                         Ok(ix) | Err(ix) => ix,
                     };
                     markdown.selection.set_head(source_index, &rendered_text);
-                    markdown.autoscroll_code_block(source_index, event.position);
+                    markdown.autoscroll_code_block(source_index, event.position, Pixels::ZERO);
                     markdown.autoscroll_request = Some(source_index);
                     cx.notify();
                 } else {
@@ -2635,6 +2573,9 @@ impl MarkdownElement {
             Some(source_index)
         })?;
         let (position, line_height) = rendered_text.position_for_source_index(autoscroll_index)?;
+        self.markdown
+            .read(cx)
+            .autoscroll_code_block(autoscroll_index, position, line_height * 3.);
 
         match &self.autoscroll {
             AutoscrollBehavior::Controlled(scroll_handle) => {
@@ -3538,6 +3479,17 @@ impl Element for MarkdownElement {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         rendered_markdown.element.prepaint(window, cx);
         self.autoscroll(&rendered_markdown.text, window, cx);
+        let markdown = self.markdown.read(cx);
+        if markdown.options.searchable
+            && markdown.rendered_search_text.is_none()
+            && !markdown.has_pending_render()
+        {
+            let rendered_search_text = Arc::new(RenderedSearchText::new(&rendered_markdown.text));
+            self.markdown.update(cx, |markdown, cx| {
+                markdown.rendered_search_text = Some(rendered_search_text);
+                cx.emit(RenderedSearchTextChanged);
+            });
+        }
         hitbox
     }
 
@@ -4803,23 +4755,12 @@ impl RenderedLine {
     /// Rendered text can be longer than its source, so the result is kept within the source of
     /// the segment containing the index.
     fn source_index_for_rendered_index(&self, rendered_index: usize) -> usize {
-        if rendered_index >= self.layout.len() {
-            return self.source_end;
-        }
-
-        let mapping_ix = match self
-            .source_mappings
-            .binary_search_by_key(&rendered_index, |probe| probe.rendered_index)
-        {
-            Ok(ix) => ix,
-            Err(ix) => ix - 1,
-        };
-        let mapping = &self.source_mappings[mapping_ix];
-        let segment_source_end = self
-            .source_mappings
-            .get(mapping_ix + 1)
-            .map_or(self.source_end, |next_mapping| next_mapping.source_index);
-        (mapping.source_index + (rendered_index - mapping.rendered_index)).min(segment_source_end)
+        source_index_for_rendered_index(
+            &self.source_mappings,
+            self.source_end,
+            self.layout.len(),
+            rendered_index,
+        )
     }
 
     /// Returns the source index for use as an exclusive range end at a word/selection boundary.
@@ -4827,30 +4768,12 @@ impl RenderedLine {
     /// segment (e.g., after stripped markdown syntax like backticks), this returns the end of the
     /// previous segment rather than the start of the current one.
     fn source_index_for_exclusive_rendered_end(&self, rendered_index: usize) -> usize {
-        if rendered_index >= self.layout.len() {
-            return self.source_end;
-        }
-
-        let ix = match self
-            .source_mappings
-            .binary_search_by_key(&rendered_index, |probe| probe.rendered_index)
-        {
-            Ok(ix) => ix,
-            Err(_) => return self.source_index_for_rendered_index(rendered_index),
-        };
-
-        // Exact match at the start of a segment. Check if there's a gap from the previous segment.
-        if ix > 0 {
-            let prev_mapping = &self.source_mappings[ix - 1];
-            let mapping = &self.source_mappings[ix];
-            let prev_segment_len = mapping.rendered_index - prev_mapping.rendered_index;
-            let prev_source_end = prev_mapping.source_index + prev_segment_len;
-            if prev_source_end < mapping.source_index {
-                return prev_source_end;
-            }
-        }
-
-        self.source_mappings[ix].source_index
+        source_index_for_exclusive_rendered_end(
+            &self.source_mappings,
+            self.source_end,
+            self.layout.len(),
+            rendered_index,
+        )
     }
 
     fn alignment_offset_for_segment(
@@ -4938,6 +4861,148 @@ impl RenderedLine {
 struct SourceMapping {
     rendered_index: usize,
     source_index: usize,
+}
+
+/// Returns the source index for a rendered index.
+///
+/// Rendered text can be longer than its source, so the result is kept within the source of
+/// the segment containing the index.
+fn source_index_for_rendered_index(
+    source_mappings: &[SourceMapping],
+    source_end: usize,
+    rendered_len: usize,
+    rendered_index: usize,
+) -> usize {
+    if rendered_index >= rendered_len {
+        return source_end;
+    }
+    let next_mapping_ix =
+        source_mappings.partition_point(|mapping| mapping.rendered_index <= rendered_index);
+    let Some(mapping) = next_mapping_ix
+        .checked_sub(1)
+        .and_then(|mapping_ix| source_mappings.get(mapping_ix))
+    else {
+        return source_mappings
+            .first()
+            .map_or(source_end, |mapping| mapping.source_index);
+    };
+    let segment_source_end = source_mappings
+        .get(next_mapping_ix)
+        .map_or(source_end, |next_mapping| next_mapping.source_index);
+    (mapping.source_index + (rendered_index - mapping.rendered_index)).min(segment_source_end)
+}
+
+/// When the index is exactly at the start of a segment with a gap from the previous segment
+/// (e.g., after stripped markdown syntax like backticks), this returns the end of the previous
+/// segment rather than the start of the current one.
+fn source_index_for_exclusive_rendered_end(
+    source_mappings: &[SourceMapping],
+    source_end: usize,
+    rendered_len: usize,
+    rendered_index: usize,
+) -> usize {
+    if rendered_index >= rendered_len {
+        return source_end;
+    }
+    let next_mapping_ix =
+        source_mappings.partition_point(|mapping| mapping.rendered_index <= rendered_index);
+    let Some(mapping) = next_mapping_ix
+        .checked_sub(1)
+        .and_then(|mapping_ix| source_mappings.get(mapping_ix))
+        .filter(|mapping| mapping.rendered_index == rendered_index)
+    else {
+        return source_index_for_rendered_index(
+            source_mappings,
+            source_end,
+            rendered_len,
+            rendered_index,
+        );
+    };
+    if let Some(prev_mapping) = next_mapping_ix
+        .checked_sub(2)
+        .and_then(|prev_ix| source_mappings.get(prev_ix))
+    {
+        let prev_segment_len = mapping
+            .rendered_index
+            .saturating_sub(prev_mapping.rendered_index);
+        let prev_source_end = prev_mapping.source_index + prev_segment_len;
+        if prev_source_end < mapping.source_index {
+            return prev_source_end;
+        }
+    }
+    mapping.source_index
+}
+
+pub struct RenderedSearchText {
+    text: String,
+    lines: Vec<RenderedSearchLine>,
+}
+
+struct RenderedSearchLine {
+    rendered_start: usize,
+    rendered_len: usize,
+    source_mappings: Vec<SourceMapping>,
+    source_end: usize,
+}
+
+impl RenderedSearchText {
+    fn new(rendered_text: &RenderedText) -> Self {
+        let mut text = String::new();
+        let mut lines = Vec::with_capacity(rendered_text.lines.len());
+        for (line_ix, line) in rendered_text.lines.iter().enumerate() {
+            if line_ix > 0 {
+                text.push('\n');
+            }
+            let line_text = line.layout.text();
+            lines.push(RenderedSearchLine {
+                rendered_start: text.len(),
+                rendered_len: line_text.len(),
+                source_mappings: line.source_mappings.clone(),
+                source_end: line.source_end,
+            });
+            text.push_str(&line_text);
+        }
+        Self { text, lines }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn source_range_for_rendered_range(&self, range: Range<usize>) -> Range<usize> {
+        let start = self.source_index_for_rendered_offset(range.start, false);
+        let end = self.source_index_for_rendered_offset(range.end, true);
+        start..end.max(start)
+    }
+
+    fn source_index_for_rendered_offset(&self, offset: usize, is_exclusive_end: bool) -> usize {
+        let line_count = if is_exclusive_end {
+            self.lines
+                .partition_point(|line| line.rendered_start < offset)
+        } else {
+            self.lines
+                .partition_point(|line| line.rendered_start <= offset)
+        };
+        let Some(line) = line_count.checked_sub(1).and_then(|ix| self.lines.get(ix)) else {
+            return 0;
+        };
+        let local_offset = offset - line.rendered_start;
+        if is_exclusive_end {
+            source_index_for_exclusive_rendered_end(
+                &line.source_mappings,
+                line.source_end,
+                line.rendered_len,
+                local_offset,
+            )
+        } else {
+            source_index_for_rendered_index(
+                &line.source_mappings,
+                line.source_end,
+                line.rendered_len,
+                local_offset,
+            )
+        }
+    }
 }
 
 fn source_range_for_rendered(
@@ -5793,88 +5858,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_non_rendered_source_ranges(cx: &mut TestAppContext) {
-        let source = "[@octocat](https://github.com/octocat) https://github.com/octocat";
-        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
-        cx.run_until_parked();
-
-        assert_eq!(
-            markdown.read_with(cx, |markdown, _| markdown.non_rendered_source_ranges()),
-            vec![0..1, 9..38]
-        );
-    }
-
-    #[gpui::test]
-    fn test_non_rendered_source_ranges_for_reference_definitions(cx: &mut TestAppContext) {
-        let source = "[@octocat][octocat]\n\n[octocat]: https://github.com/octocat";
-        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
-        cx.run_until_parked();
-
-        assert_eq!(
-            markdown.read_with(cx, |markdown, _| markdown.non_rendered_source_ranges()),
-            vec![0..1, 9..19, 21..58]
-        );
-    }
-
-    #[gpui::test]
-    fn test_non_rendered_source_ranges_for_images(cx: &mut TestAppContext) {
-        let source = "![alt](https://example.com/img.png \"title\")";
-        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
-        cx.run_until_parked();
-
-        assert_eq!(
-            markdown.read_with(cx, |markdown, _| markdown.non_rendered_source_ranges()),
-            vec![0..source.len()]
-        );
-    }
-
-    #[gpui::test]
-    fn test_non_rendered_source_ranges_for_linked_images(cx: &mut TestAppContext) {
-        let source = "[![alt](https://example.com/img.png)](https://example.com/dest)";
-        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
-        cx.run_until_parked();
-
-        assert_eq!(
-            markdown.read_with(cx, |markdown, _| markdown.non_rendered_source_ranges()),
-            vec![0..source.len()]
-        );
-    }
-
-    #[gpui::test]
-    fn test_non_rendered_source_ranges_for_image_between_link_text(cx: &mut TestAppContext) {
-        let source = "[before ![alt](https://example.com/img.png) after](https://example.com/dest)";
-        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
-        cx.run_until_parked();
-
-        let ranges = markdown.read_with(cx, |markdown, _| markdown.non_rendered_source_ranges());
-        assert_eq!(ranges, vec![0..1, 8..43, 49..source.len()]);
-        assert_eq!(&source[1..8], "before ");
-        assert_eq!(&source[43..49], " after");
-    }
-
-    #[gpui::test]
-    fn test_non_rendered_source_ranges_are_empty_while_parsing(cx: &mut TestAppContext) {
-        let markdown =
-            cx.new(|cx| Markdown::new("[a](https://example.com)".into(), None, None, cx));
-        cx.run_until_parked();
-
-        markdown.update(cx, |markdown, cx| {
-            markdown.reset("[bb](https://example.com)".into(), cx);
-            assert!(markdown.is_parsing());
-            assert_eq!(
-                markdown.non_rendered_source_ranges(),
-                Vec::<Range<usize>>::new()
-            );
-        });
-
-        cx.run_until_parked();
-        markdown.update(cx, |markdown, _| {
-            assert!(!markdown.is_parsing());
-            assert_eq!(markdown.non_rendered_source_ranges(), vec![0..1, 3..25]);
-        });
-    }
-
-    #[gpui::test]
     fn test_wrapped_code_block_has_no_scroll_handle(cx: &mut TestAppContext) {
         let markdown =
             cx.new(|cx| Markdown::new("```rust\nlet value = 1;\n```".into(), None, None, cx));
@@ -6342,6 +6325,26 @@ mod tests {
             "caption should render below the image for hard-style soft breaks; \
              top with break: {caption_top_with_break:?}, top without break: {caption_top_without_break:?}"
         );
+    }
+
+    #[gpui::test]
+    fn test_rendered_search_text(cx: &mut TestAppContext) {
+        let source = "foo **bar** `baz` [link](https://example.com)\n\nnext";
+        let rendered = render_markdown(source, cx);
+        let search_text = RenderedSearchText::new(&rendered);
+        assert_eq!(search_text.text(), "foo bar baz link\nnext");
+
+        let source_text = |rendered_query: &str| {
+            let start = search_text.text().find(rendered_query).unwrap_or_default();
+            let range =
+                search_text.source_range_for_rendered_range(start..start + rendered_query.len());
+            source[range].to_string()
+        };
+        assert_eq!(source_text("bar"), "bar");
+        assert_eq!(source_text("baz"), "baz");
+        assert_eq!(source_text("link"), "link");
+        assert_eq!(source_text("foo bar"), "foo **bar");
+        assert_eq!(source_text("next"), "next");
     }
 
     #[gpui::test]
