@@ -565,23 +565,19 @@ mod tests {
                 expected_marker.as_ref(),
                 "{attribute}",
             );
-            assert_eq!(
-                TaskTemplates(vec![serde_json::from_value::<TaskTemplate>(row)?]),
-                templates,
-            );
+            if expected_marker.is_none() {
+                assert_eq!(
+                    serialized,
+                    serde_json::to_string(&templates)?,
+                    "{attribute}"
+                );
+            } else {
+                assert_eq!(
+                    TaskTemplates(vec![serde_json::from_value::<TaskTemplate>(row)?]),
+                    templates,
+                );
+            }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn foreground_tasks_serialize_unchanged() -> anyhow::Result<()> {
-        const NPM_TASKS: &str = include_str!("../test_data/tasks-npm.json");
-        let templates =
-            TaskTemplates::try_from(serde_json_lenient::from_str::<VsCodeTaskFile>(NPM_TASKS)?)?;
-        let serialized =
-            serde_json_lenient::from_str::<VsCodeTaskFile>(NPM_TASKS)?.into_zed_tasks_json()?;
-
-        assert_eq!(serialized, serde_json::to_string(&templates)?);
         Ok(())
     }
 

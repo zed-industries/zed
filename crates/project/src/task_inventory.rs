@@ -60,20 +60,6 @@ impl VsCodeLaunchSource {
             _ => None,
         }
     }
-
-    fn excludes(&self, source: &TaskSourceKind) -> bool {
-        match source {
-            TaskSourceKind::Worktree {
-                id,
-                directory_in_worktree,
-                ..
-            } => {
-                is_vscode_directory(directory_in_worktree)
-                    && (*id != self.worktree_id || *directory_in_worktree != self.directory)
-            }
-            _ => false,
-        }
-    }
 }
 
 fn is_vscode_directory(directory: &RelPath) -> bool {
@@ -142,7 +128,9 @@ impl<T: InventoryContents> InventoryFor<T> {
             .get(&worktree)
             .into_iter()
             .flatten()
-            .filter(move |(directory, _)| !(has_zed_dir && is_vscode_directory(directory)))
+            .filter(move |(directory, _)| {
+                !(has_zed_dir && directory.file_name().is_some_and(|name| name == ".vscode"))
+            })
             .flat_map(|(directory, templates)| {
                 templates.iter().map(move |template| (directory, template))
             })
@@ -483,9 +471,10 @@ impl Inventory {
         cx.background_spawn(async move {
             let (source, template) = tasks.await.into_iter().find(|(source, template)| {
                 template.label == label
-                    && !launch_source
-                        .as_ref()
-                        .is_some_and(|launch| launch.excludes(source))
+                    && launch_source.as_ref().is_none_or(|launch| {
+                        VsCodeLaunchSource::from_task_source(source)
+                            .is_none_or(|source| source == *launch)
+                    })
             })?;
             let is_background = matches!(
                 &source,
@@ -593,7 +582,8 @@ impl Inventory {
                     ..
                 } = task_kind
                 {
-                    !(worktrees_with_zed_tasks.contains(id) && is_vscode_directory(dir))
+                    !(worktrees_with_zed_tasks.contains(id)
+                        && dir.file_name().is_some_and(|name| name == ".vscode"))
                 } else {
                     true
                 }
@@ -991,7 +981,7 @@ impl Inventory {
             .collect();
         let previously_existing_scenarios;
 
-        let (is_vscode_edit, has_zed_dir) = match &location {
+        let (is_vscode_edit, has_zed_dir) = match location {
             TaskSettingsLocation::Global(path) => {
                 previously_existing_scenarios = parsed_scenarios
                     .global_scenarios()
@@ -999,7 +989,7 @@ impl Inventory {
                     .collect::<HashSet<_>>();
                 parsed_scenarios
                     .global
-                    .entry(path.to_path_buf())
+                    .entry(path.to_owned())
                     .insert_entry(new_templates);
                 (false, false)
             }

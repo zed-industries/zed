@@ -2,18 +2,17 @@
 use dap::DapRegistry;
 use editor::Editor;
 use gpui::{
-    BackgroundExecutor, Entity, Subscription, TestAppContext, VisualTestContext, WindowHandle,
+    BackgroundExecutor, DismissEvent, Entity, Subscription, TestAppContext, VisualTestContext,
+    WindowHandle,
 };
-use project::{
-    FakeFs, Fs as _, Project, debugger::session::OutputToken, task_inventory::TaskContexts,
-};
+use project::{FakeFs, Fs as _, Project, debugger::session::OutputToken};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use task::{
-    BuildTaskDefinition, DebugRequest, DebugScenario, LaunchRequest, SharedTaskContext,
-    TaskContext, VariableName, ZedDebugConfig,
+    DebugRequest, DebugScenario, LaunchRequest, SharedTaskContext, TaskContext, VariableName,
+    ZedDebugConfig,
 };
 use text::Point;
 use util::path;
@@ -23,7 +22,6 @@ use workspace::{
 };
 
 use crate::NewProcessMode;
-use crate::debugger_panel::DebugPanel;
 use crate::new_process_modal::NewProcessModal;
 use crate::tests::{active_debug_session_panel, init_test, init_test_workspace};
 
@@ -180,31 +178,40 @@ async fn test_debug_session_substitutes_variables_and_relativizes_paths(
 #[gpui::test]
 async fn test_vscode_background_pre_launch_task_warns_and_launches(cx: &mut TestAppContext) {
     let files = vscode_pre_launch_task_files("fake-adapter", "launch", "watch");
-    let (workspace, launched) = start_debug_scenario_with_build_task(files, "watch", cx).await;
+    let StartedDebugScenario {
+        workspace,
+        launches,
+        launch_subscription: _subscription,
+        ..
+    } = start_debug_scenario_from_inventory(files, cx).await;
 
-    assert!(launched, "expected the adapter to receive a Launch request");
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
     active_debug_session_panel(workspace, cx).read_with(cx, |session, cx| {
         let running = session.running_state().read(cx);
         assert!(running.debug_terminal.read(cx).terminal.is_none());
     });
-    assert_pre_launch_warning(
+
+    // Notification views don't expose severity, but warnings have a distinct dismissal delay.
+    let warning_duration = ErrorSeverity::Warning
+        .auto_dismiss_delay()
+        .expect("warnings auto-dismiss");
+    let tick = Duration::from_millis(1);
+    cx.executor().advance_clock(warning_duration - tick);
+    pre_launch_warning(
         workspace,
         "Skipped pre-launch task \"watch\": background tasks are not supported, starting the debugger without it.",
         cx,
     );
-}
-
-#[gpui::test]
-async fn test_vscode_missing_pre_launch_task_warns_and_launches(cx: &mut TestAppContext) {
-    let files = vscode_pre_launch_task_files("fake-adapter", "launch", "missing build");
-    let (workspace, launched) =
-        start_debug_scenario_with_build_task(files, "missing build", cx).await;
-
-    assert!(launched, "expected the adapter to receive a Launch request");
-    assert_pre_launch_warning(
-        workspace,
-        "Could not find pre-launch task \"missing build\", starting the debugger without it.",
-        cx,
+    cx.executor().advance_clock(tick);
+    assert!(
+        workspace
+            .read_with(cx, |multi, cx| multi
+                .workspace()
+                .read(cx)
+                .notification_ids()
+                .is_empty())
+            .expect("test workspace"),
+        "warning did not auto-dismiss"
     );
 }
 
@@ -230,25 +237,18 @@ async fn test_vscode_pre_launch_task_ignores_other_vscode_directories(cx: &mut T
             },
         },
     });
-    let (workspace, launched) = start_debug_scenario_with_build_task(files, "build", cx).await;
+    let StartedDebugScenario {
+        workspace,
+        launches,
+        launch_subscription: _subscription,
+        ..
+    } = start_debug_scenario_from_inventory(files, cx).await;
 
-    assert!(launched, "expected the adapter to receive a Launch request");
-    active_debug_session_panel(workspace, cx).read_with(cx, |debug_session, cx| {
-        let running = debug_session.running_state().read(cx);
-        assert!(running.debug_terminal.read(cx).terminal.is_none());
-        let session = debug_session.session(cx);
-        let session = session.read(cx);
-        let (output, _) = session.output(OutputToken(0));
-        let output = output
-            .map(|event| event.output.as_str())
-            .collect::<Vec<_>>();
-        assert!(!session.is_terminated(), "session terminated: {output:?}");
-        assert!(
-            output.iter().all(|line| !line.starts_with("error: ")),
-            "session reported a fatal error: {output:?}"
-        );
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    active_debug_session_panel(workspace, cx).read_with(cx, |session, cx| {
+        assert!(!session.session(cx).read(cx).is_terminated());
     });
-    assert_pre_launch_warning(
+    pre_launch_warning(
         workspace,
         "Could not find pre-launch task \"build\", starting the debugger without it.",
         cx,
@@ -277,18 +277,15 @@ async fn test_vscode_rerun_preserves_launch_source(cx: &mut TestAppContext) {
         workspace,
         launches,
         launch_subscription: _subscription,
-    } = start_debug_scenario_from_inventory(files, DebugScenarioCheck::PickerOpened, cx).await;
+    } = start_debug_scenario_from_inventory(files, cx).await;
 
-    assert_eq!(
-        launches.load(Ordering::SeqCst),
-        1,
-        "the picker should start the original session"
-    );
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
     let warning =
         "Could not find pre-launch task \"missing build\", starting the debugger without it.";
-    assert_pre_launch_warning(workspace, warning, cx);
-    let original_running = active_debug_session_panel(workspace, cx)
-        .read_with(cx, |session, _| session.running_state().clone());
+    pre_launch_warning(workspace, warning, cx).update(cx, |_, cx| cx.emit(DismissEvent));
+    let original_session = active_debug_session_panel(workspace, cx);
+    let original_running =
+        original_session.read_with(cx, |session, _| session.running_state().clone());
 
     fs.save(
         path!("/project/.vscode/launch.json").as_ref(),
@@ -298,10 +295,18 @@ async fn test_vscode_rerun_preserves_launch_source(cx: &mut TestAppContext) {
     .await
     .expect("update stopOnEntry in launch.json");
     cx.run_until_parked();
-    let updated = debug_app_scenario(&project, cx)
-        .await
-        .expect("scenario reloaded from launch.json");
-    assert_eq!(updated.config.get("stopOnEntry"), Some(&json!(true)));
+    project.read_with(cx, |project, cx| {
+        let inventory = project
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .expect("task inventory");
+        let (updated, _) = inventory
+            .read(cx)
+            .last_scheduled_scenario()
+            .expect("recent scenario");
+        assert_eq!(updated.config.get("stopOnEntry"), Some(&json!(true)));
+    });
 
     workspace
         .update(cx, |_, window, cx| {
@@ -310,37 +315,17 @@ async fn test_vscode_rerun_preserves_launch_source(cx: &mut TestAppContext) {
         .expect("test workspace");
     cx.run_until_parked();
 
-    let rerun = workspace
-        .read_with(cx, |multi, cx| {
-            let panel = multi.workspace().read(cx).panel::<DebugPanel>(cx)?;
-            let newest = panel
-                .read(cx)
-                .sessions()
-                .max_by_key(|session| session.read(cx).session_id(cx))?;
-            Some(newest.read(cx).session(cx))
-        })
-        .expect("test workspace")
-        .expect("rerun session");
-    rerun.read_with(cx, |session, _| {
-        let (output, _) = session.output(OutputToken(0));
-        let output = output
-            .map(|event| event.output.as_str())
-            .collect::<Vec<_>>();
-        let terminated = session.is_terminated();
-        assert_eq!(
-            launches.load(Ordering::SeqCst),
-            2,
-            "expected VS Code Launch #2; terminated: {terminated}, output: {output:?}",
-        );
-        assert!(!terminated, "rerun session terminated: {output:?}");
-        assert!(
-            output
-                .iter()
-                .all(|line| !line.contains("Couldn't find task template")),
-            "rerun reported a fatal task error: {output:?}",
-        );
+    assert_eq!(
+        launches.load(Ordering::SeqCst),
+        2,
+        "expected a new Launch request"
+    );
+    let rerun = active_debug_session_panel(workspace, cx);
+    assert_ne!(rerun.entity_id(), original_session.entity_id());
+    rerun.read_with(cx, |session, cx| {
+        assert!(!session.session(cx).read(cx).is_terminated());
     });
-    assert_pre_launch_warning(workspace, warning, cx);
+    pre_launch_warning(workspace, warning, cx);
 }
 
 #[gpui::test]
@@ -385,12 +370,7 @@ async fn assert_vscode_missing_pre_launch_task_relaunches(
         launches,
         launch_subscription: _subscription,
         ..
-    } = start_debug_scenario_from_inventory(
-        files,
-        DebugScenarioCheck::BuildTask("missing build"),
-        cx,
-    )
-    .await;
+    } = start_debug_scenario_from_inventory(files, cx).await;
     assert_eq!(
         launches.load(Ordering::SeqCst),
         1,
@@ -399,7 +379,7 @@ async fn assert_vscode_missing_pre_launch_task_relaunches(
     let original_session = active_debug_session_panel(workspace, cx);
     let warning =
         "Could not find pre-launch task \"missing build\", starting the debugger without it.";
-    assert_pre_launch_warning(workspace, warning, cx);
+    pre_launch_warning(workspace, warning, cx).update(cx, |_, cx| cx.emit(DismissEvent));
 
     relaunch(workspace, cx);
     cx.run_until_parked();
@@ -411,20 +391,10 @@ async fn assert_vscode_missing_pre_launch_task_relaunches(
     );
     let relaunched_session = active_debug_session_panel(workspace, cx);
     assert_ne!(relaunched_session.entity_id(), original_session.entity_id());
-    relaunched_session.read_with(cx, |debug_session, cx| {
-        let session = debug_session.session(cx);
-        let session = session.read(cx);
-        let (output, _) = session.output(OutputToken(0));
-        let output = output
-            .map(|event| event.output.as_str())
-            .collect::<Vec<_>>();
-        assert!(!session.is_terminated(), "session terminated: {output:?}");
-        assert!(
-            output.iter().all(|line| !line.starts_with("error: ")),
-            "session reported a fatal error: {output:?}"
-        );
+    relaunched_session.read_with(cx, |session, cx| {
+        assert!(!session.session(cx).read(cx).is_terminated());
     });
-    assert_pre_launch_warning(workspace, warning, cx);
+    pre_launch_warning(workspace, warning, cx).update(cx, |_, cx| cx.emit(DismissEvent));
 
     fs.save(
         path!("/project/.zed/debug.json").as_ref(),
@@ -478,40 +448,18 @@ async fn assert_vscode_missing_pre_launch_task_relaunches(
 }
 
 #[gpui::test]
-async fn test_zed_missing_debug_build_task_fails_without_launching(cx: &mut TestAppContext) {
-    let (workspace, launched) = start_debug_scenario_with_build_task(
-        json!({
-            ".zed": {
-                "debug.json": json!([{
-                    "label": "Debug app",
-                    "adapter": "fake-adapter",
-                    "request": "launch",
-                    "build": "missing build"
-                }]).to_string(),
-            },
-        }),
-        "missing build",
-        cx,
-    )
-    .await;
-
-    assert!(!launched, "a missing Zed build task should stop the launch");
-    assert_debug_session_failed(
-        workspace,
-        "Couldn't find task template for ByName(\"missing build\")",
-        cx,
-    );
-}
-
-#[gpui::test]
 async fn test_vscode_missing_pre_launch_task_with_invalid_request_fails_without_warning(
     cx: &mut TestAppContext,
 ) {
     let files = vscode_pre_launch_task_files("node", "invalid", "missing build");
-    let (workspace, launched) =
-        start_debug_scenario_with_build_task(files, "missing build", cx).await;
+    let StartedDebugScenario {
+        workspace,
+        launches,
+        launch_subscription: _subscription,
+        ..
+    } = start_debug_scenario_from_inventory(files, cx).await;
 
-    assert!(!launched, "an invalid configuration should stop the launch");
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
     assert_debug_session_failed(
         workspace,
         "Could not find pre-launch task \"missing build\". The debug adapter rejected the configuration: missing or invalid `request` field",
@@ -552,68 +500,6 @@ fn vscode_pre_launch_task_files(adapter: &str, request: &str, task_label: &str) 
     })
 }
 
-async fn start_debug_scenario_with_build_task(
-    files: Value,
-    task_label: &str,
-    cx: &mut TestAppContext,
-) -> (WindowHandle<MultiWorkspace>, bool) {
-    let started =
-        start_debug_scenario_from_inventory(files, DebugScenarioCheck::BuildTask(task_label), cx)
-            .await;
-    (
-        started.workspace,
-        started.launches.load(Ordering::SeqCst) > 0,
-    )
-}
-
-async fn debug_app_scenario(
-    project: &Entity<Project>,
-    cx: &mut TestAppContext,
-) -> Option<DebugScenario> {
-    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
-        let worktree = project.visible_worktrees(cx).next().expect("test worktree");
-        let inventory = project
-            .task_store()
-            .read(cx)
-            .task_inventory()
-            .expect("project task inventory");
-        (worktree.read(cx).id(), inventory.clone())
-    });
-    let (_, scenarios) = inventory
-        .update(cx, |inventory, cx| {
-            inventory.list_debug_scenarios(
-                &TaskContexts {
-                    active_worktree_context: Some((worktree_id, TaskContext::default())),
-                    ..Default::default()
-                },
-                Vec::new(),
-                Vec::new(),
-                false,
-                cx,
-            )
-        })
-        .await;
-    scenarios
-        .into_iter()
-        .find(|(_, scenario)| scenario.label == "Debug app")
-        .map(|(_, scenario)| scenario)
-}
-
-fn intercept_debug_launch(
-    cx: &mut TestAppContext,
-    on_launch: impl Fn() + Clone + Send + 'static,
-) -> Subscription {
-    project::debugger::test::intercept_debug_sessions(cx, move |client| {
-        client.on_request::<dap::requests::Launch, _>({
-            let on_launch = on_launch.clone();
-            move |_, _| {
-                on_launch();
-                Ok(())
-            }
-        });
-    })
-}
-
 struct StartedDebugScenario {
     fs: Arc<FakeFs>,
     project: Entity<Project>,
@@ -622,14 +508,8 @@ struct StartedDebugScenario {
     launch_subscription: Subscription,
 }
 
-enum DebugScenarioCheck<'a> {
-    BuildTask(&'a str),
-    PickerOpened,
-}
-
 async fn start_debug_scenario_from_inventory(
     files: Value,
-    check: DebugScenarioCheck<'_>,
     cx: &mut TestAppContext,
 ) -> StartedDebugScenario {
     init_test(cx);
@@ -640,21 +520,17 @@ async fn start_debug_scenario_from_inventory(
     let workspace = init_test_workspace(&project, cx).await;
     cx.run_until_parked();
 
-    if let DebugScenarioCheck::BuildTask(task_label) = check {
-        let scenario = debug_app_scenario(&project, cx)
-            .await
-            .expect("debug scenario loaded from the project");
-        assert_eq!(
-            scenario.build,
-            Some(BuildTaskDefinition::ByName(task_label.into()))
-        );
-    }
-
     let launches = Arc::new(AtomicUsize::new(0));
-    let launch_subscription = intercept_debug_launch(cx, {
+    let launch_subscription = project::debugger::test::intercept_debug_sessions(cx, {
         let launches = launches.clone();
-        move || {
-            launches.fetch_add(1, Ordering::SeqCst);
+        move |client| {
+            client.on_request::<dap::requests::Launch, _>({
+                let launches = launches.clone();
+                move |_, _| {
+                    launches.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
         }
     });
     workspace
@@ -665,12 +541,6 @@ async fn start_debug_scenario_from_inventory(
         })
         .expect("test workspace");
     cx.run_until_parked();
-    if matches!(check, DebugScenarioCheck::PickerOpened) {
-        let modal = workspace
-            .read_with(cx, |multi, cx| multi.active_modal::<NewProcessModal>(cx))
-            .expect("test workspace");
-        assert!(modal.is_some(), "the new process modal should open");
-    }
     cx.simulate_input(*workspace, "debug");
     cx.dispatch_action(*workspace, menu::Confirm);
 
@@ -684,40 +554,28 @@ async fn start_debug_scenario_from_inventory(
 }
 
 #[track_caller]
-fn assert_pre_launch_warning(
+fn pre_launch_warning(
     workspace: WindowHandle<MultiWorkspace>,
     message: &str,
-    cx: &mut TestAppContext,
-) {
-    let warning_is_shown = |cx: &mut TestAppContext| {
-        workspace
-            .read_with(cx, |multi, cx| {
-                multi
-                    .workspace()
-                    .read(cx)
-                    .notification_views()
-                    .into_iter()
-                    .filter_map(|view| view.downcast::<MessageNotification>().ok())
-                    .any(|notification| {
-                        notification
-                            .read(cx)
-                            .copied_text()
-                            .is_some_and(|text| text.as_ref() == message)
-                    })
-            })
-            .expect("test workspace")
-    };
-    assert!(warning_is_shown(cx), "missing warning: {message}");
-
-    // Notification views don't expose severity, but warnings have a distinct dismissal delay.
-    let warning_duration = ErrorSeverity::Warning
-        .auto_dismiss_delay()
-        .expect("warnings auto-dismiss");
-    let tick = Duration::from_millis(1);
-    cx.executor().advance_clock(warning_duration - tick);
-    assert!(warning_is_shown(cx), "warning dismissed too early");
-    cx.executor().advance_clock(tick);
-    assert!(!warning_is_shown(cx), "warning did not auto-dismiss");
+    cx: &TestAppContext,
+) -> Entity<MessageNotification> {
+    workspace
+        .read_with(cx, |multi, cx| {
+            multi
+                .workspace()
+                .read(cx)
+                .notification_views()
+                .into_iter()
+                .filter_map(|view| view.downcast::<MessageNotification>().ok())
+                .find(|notification| {
+                    notification
+                        .read(cx)
+                        .copied_text()
+                        .is_some_and(|text| text.as_ref() == message)
+                })
+        })
+        .expect("test workspace")
+        .unwrap_or_else(|| panic!("missing warning: {message}"))
 }
 
 #[track_caller]

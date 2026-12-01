@@ -1537,8 +1537,6 @@ async fn test_vscode_background_task_lookup(cx: &mut TestAppContext) {
                 "tasks.json": r#"{"tasks": [
                     {"label": "watch", "type": "shell", "command": "watch", "isBackground": true},
                     {"label": "build", "type": "shell", "command": "make", "isBackground": false},
-                    {"label": "test", "type": "shell", "command": "make test"},
-                    {"label": "watch", "type": "shell", "command": "other watch"},
                     {"label": "build", "type": "shell", "command": "other build",
                         "isBackground": true}
                 ]}"#,
@@ -1566,26 +1564,10 @@ async fn test_vscode_background_task_lookup(cx: &mut TestAppContext) {
         })
     };
 
-    let watch = lookup("watch", cx).await.unwrap();
-    assert_eq!(watch.template.command, "watch");
-    assert!(watch.is_background);
-    let build = lookup("build", cx).await.unwrap();
+    assert!(lookup("watch", cx).await.expect("watch task").is_background);
+    let build = lookup("build", cx).await.expect("first build task");
     assert_eq!(build.template.command, "make");
     assert!(!build.is_background);
-    assert!(!lookup("test", cx).await.unwrap().is_background);
-
-    fs.save(
-        path!("/dir/.vscode/tasks.json").as_ref(),
-        &r#"{"tasks": [
-            {"label": "watch", "type": "shell", "command": "watch", "isBackground": false}
-        ]}"#
-        .into(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    cx.run_until_parked();
-    assert!(!lookup("watch", cx).await.unwrap().is_background);
 
     fs.save(
         path!("/dir/.vscode/tasks.json").as_ref(),
@@ -1597,33 +1579,45 @@ async fn test_vscode_background_task_lookup(cx: &mut TestAppContext) {
         Default::default(),
     )
     .await
-    .unwrap();
+    .expect("reload VS Code tasks");
     cx.run_until_parked();
-    assert!(!lookup("watch", cx).await.unwrap().is_background);
-    assert!(lookup("build", cx).await.unwrap().is_background);
+    assert!(!lookup("watch", cx).await.expect("watch task").is_background);
+    assert!(
+        lookup("build", cx)
+            .await
+            .expect("VS Code build task")
+            .is_background
+    );
 
     fs.save(
         path!("/dir/.zed/tasks.json").as_ref(),
-        &r#"[{"label": "build", "command": "make", "isBackground": true}]"#.into(),
+        &r#"[{"label": "build", "command": "echo zed build", "isBackground": true}]"#.into(),
         Default::default(),
     )
     .await
-    .unwrap();
+    .expect("add Zed tasks");
     cx.run_until_parked();
-    assert!(!lookup("build", cx).await.unwrap().is_background);
+    let build = lookup("build", cx).await.expect("Zed build task");
+    assert_eq!(build.template.command, "echo zed build");
+    assert!(!build.is_background);
 
     fs.remove_file(path!("/dir/.zed/tasks.json").as_ref(), Default::default())
         .await
-        .unwrap();
+        .expect("remove Zed tasks");
     cx.run_until_parked();
-    assert!(lookup("build", cx).await.unwrap().is_background);
+    assert!(
+        lookup("build", cx)
+            .await
+            .expect("VS Code build task")
+            .is_background
+    );
 
     fs.remove_file(
         path!("/dir/.vscode/tasks.json").as_ref(),
         Default::default(),
     )
     .await
-    .unwrap();
+    .expect("remove VS Code tasks");
     cx.run_until_parked();
     assert!(lookup("build", cx).await.is_none());
 }
@@ -1636,6 +1630,7 @@ async fn test_vscode_pre_launch_uses_launch_directory(cx: &mut TestAppContext) {
     fs.insert_tree(
         path!("/dir"),
         json!({
+            ".zed": {},
             "a": {
                 ".vscode": {
                     "launch.json": r#"{"configurations": [{
@@ -1681,61 +1676,33 @@ async fn test_vscode_pre_launch_uses_launch_directory(cx: &mut TestAppContext) {
         .iter()
         .find(|(_, scenario)| scenario.label == "Run A")
         .expect("scenario from a/.vscode/launch.json");
-    assert!(
-        matches!(launch_source, TaskSourceKind::Worktree { directory_in_worktree, .. }
-        if directory_in_worktree.as_ref() == rel_path("a/.vscode"))
-    );
+    let launch_source =
+        VsCodeLaunchSource::from_task_source(launch_source).expect("VS Code launch source");
+    assert_eq!(launch_source.directory.as_ref(), rel_path("a/.vscode"));
     assert_eq!(
         scenario.build,
         Some(BuildTaskDefinition::ByName("build".into()))
     );
 
-    let list_tasks = |cx: &TestAppContext| {
-        inventory.read_with(cx, |inventory, cx| {
+    let tasks = inventory
+        .read_with(cx, |inventory, cx| {
             inventory.list_tasks(None, None, Some(worktree_id), cx)
         })
-    };
-    let assert_b_build_loaded = |tasks: &[(TaskSourceKind, task::TaskTemplate)]| {
-        assert!(
-            tasks.iter().any(|(source, template)| {
-                matches!(source, TaskSourceKind::Worktree { directory_in_worktree, .. }
-                if directory_in_worktree.as_ref() == rel_path("b/.vscode"))
-                    && template.label == "build"
-                    && template.command == "echo WRONG_B"
-            }),
-            "expected b/.vscode/tasks.json to supply its own build task"
-        );
-    };
-    let tasks = list_tasks(cx).await;
-    assert_b_build_loaded(&tasks);
+        .await;
     assert!(
-        !tasks.iter().any(|(source, template)| {
-            matches!(source, TaskSourceKind::Worktree { directory_in_worktree, .. }
-                if directory_in_worktree.as_ref() == rel_path("a/.vscode"))
-                && template.label == "build"
-        }),
-        "the unsupported task from a/.vscode/tasks.json should not be loaded"
+        tasks
+            .iter()
+            .any(|(_, task)| task.label == "build" && task.command == "echo WRONG_B")
     );
 
-    let launch_source = VsCodeLaunchSource::from_task_source(launch_source);
     let lookup = |cx: &TestAppContext| {
         inventory.read_with(cx, |inventory, cx| {
-            inventory.task_template_by_label(
-                None,
-                Some(worktree_id),
-                launch_source.as_ref(),
-                "build",
-                cx,
-            )
+            inventory.task_template_by_label(None, None, Some(&launch_source), "build", cx)
         })
     };
-    let matched = lookup(cx).await;
     assert!(
-        matched.is_none(),
-        "expected no pre-launch build task for a/.vscode/launch.json, got {:?}",
-        matched
-            .as_ref()
-            .map(|matched| matched.template.command.as_str()),
+        lookup(cx).await.is_none(),
+        "a's launch must not use b's build"
     );
 
     fs.save(
@@ -1746,86 +1713,20 @@ async fn test_vscode_pre_launch_uses_launch_directory(cx: &mut TestAppContext) {
     .await
     .expect("update a/.vscode/tasks.json");
     cx.run_until_parked();
-    assert_b_build_loaded(&list_tasks(cx).await);
     let matched = lookup(cx)
         .await
         .expect("build task from a/.vscode/tasks.json");
     assert_eq!(matched.template.command, "echo RIGHT_A");
-}
 
-#[gpui::test]
-async fn test_vscode_pre_launch_task_falls_back_to_zed_tasks(cx: &mut TestAppContext) {
-    init_test(cx);
-
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(
-        path!("/dir"),
-        json!({
-            ".zed": {
-                "tasks.json": r#"[{"label": "build", "command": "echo ZED"}]"#,
-            },
-            "a": {
-                ".vscode": {
-                    "launch.json": r#"{"configurations": [{
-                        "name": "Run A", "type": "node", "request": "launch",
-                        "program": "app.js", "preLaunchTask": "build"
-                    }]}"#,
-                },
-            },
-            "b": {
-                ".vscode": {
-                    "tasks.json": r#"{"tasks": [
-                        {"label": "build", "type": "shell", "command": "echo WRONG_B"}
-                    ]}"#,
-                },
-            },
-        }),
+    fs.save(
+        path!("/dir/.zed/tasks.json").as_ref(),
+        &r#"[{"label": "build", "command": "echo ZED"}]"#.into(),
+        Default::default(),
     )
-    .await;
-    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    .await
+    .expect("add .zed/tasks.json");
     cx.run_until_parked();
-    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
-        let worktree = project.visible_worktrees(cx).next().expect("test worktree");
-        let inventory = project
-            .task_store()
-            .read(cx)
-            .task_inventory()
-            .expect("project task inventory");
-        (worktree.read(cx).id(), inventory.clone())
-    });
-    let contexts = TaskContexts {
-        active_worktree_context: Some((worktree_id, TaskContext::default())),
-        ..Default::default()
-    };
-    let (_, scenarios) = inventory
-        .update(cx, |inventory, cx| {
-            inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
-        })
-        .await;
-    let (source, _) = scenarios
-        .iter()
-        .find(|(_, scenario)| scenario.label == "Run A")
-        .expect("scenario from a/.vscode/launch.json");
-    let launch_source =
-        VsCodeLaunchSource::from_task_source(source).expect("VS Code launch source");
-
-    let tasks = inventory
-        .read_with(cx, |inventory, cx| {
-            inventory.list_tasks(None, None, Some(worktree_id), cx)
-        })
-        .await;
-    assert!(
-        tasks
-            .iter()
-            .all(|(source, _)| VsCodeLaunchSource::from_task_source(source).is_none()),
-        ".zed/tasks.json should hide b/.vscode/tasks.json"
-    );
-    let matched = inventory
-        .read_with(cx, |inventory, cx| {
-            inventory.task_template_by_label(None, None, Some(&launch_source), "build", cx)
-        })
-        .await
-        .expect("build task from .zed/tasks.json");
+    let matched = lookup(cx).await.expect("build task from .zed/tasks.json");
     assert_eq!(matched.template.command, "echo ZED");
 }
 

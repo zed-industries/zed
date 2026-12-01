@@ -171,128 +171,59 @@ mod tests {
     }
 
     #[test]
-    fn test_node_launch_with_pre_launch_task() {
-        let raw = r#"
-            {
-                "version": "0.2.0",
-                "configurations": [
-                    {
-                        "type": "node",
-                        "request": "launch",
-                        "name": "Run",
-                        "program": "${workspaceFolder}/app.js",
-                        "preLaunchTask": "build"
-                    },
-                    {
-                        "name": "Debug after build",
-                        "request": "launch",
-                        "type": "node",
-                        "program": "${workspaceFolder}/xyz.js",
-                        "preLaunchTask": "  build  "
-                    },
-                    {
-                        "name": "Debug without build",
-                        "request": "launch",
-                        "type": "node",
-                        "program": "${workspaceFolder}/xyz.js"
-                    }
-                ]
-            }
-        "#;
-        let parsed: VsCodeDebugTaskFile =
-            serde_json_lenient::from_str(raw).expect("deserializing launch.json");
-        let zed = DebugTaskFile::try_from(parsed).expect("converting to Zed debug templates");
-        pretty_assertions::assert_eq!(
-            zed,
-            DebugTaskFile(vec![
-                DebugScenario {
-                    label: "Run".into(),
-                    adapter: "JavaScript".into(),
-                    config: json!({
-                        "type": "node",
-                        "request": "launch",
-                        "program": "${ZED_WORKTREE_ROOT}/app.js",
-                    }),
-                    tcp_connection: None,
-                    build: Some(BuildTaskDefinition::ByName("build".into())),
-                },
-                DebugScenario {
-                    label: "Debug after build".into(),
-                    adapter: "JavaScript".into(),
-                    config: json!({
-                        "request": "launch",
-                        "program": "${ZED_WORKTREE_ROOT}/xyz.js",
-                        "type": "node",
-                    }),
-                    tcp_connection: None,
-                    build: Some(BuildTaskDefinition::ByName("  build  ".into())),
-                },
-                DebugScenario {
-                    label: "Debug without build".into(),
-                    adapter: "JavaScript".into(),
-                    config: json!({
-                        "request": "launch",
-                        "program": "${ZED_WORKTREE_ROOT}/xyz.js",
-                        "type": "node",
-                    }),
-                    tcp_connection: None,
-                    build: None,
-                },
-            ])
-        );
-    }
-
-    #[test]
-    fn test_forwarding_unsupported_pre_launch_tasks() {
-        for (input, expected) in [
-            (json!(""), json!("")),
-            (json!("${defaultBuildTask}"), json!("${defaultBuildTask}")),
+    fn test_pre_launch_tasks() -> anyhow::Result<()> {
+        for (input, build, forwarded) in [
+            (json!("build"), Some("build"), None),
+            (json!("  build  "), Some("  build  "), None),
+            (json!(""), None, Some(json!(""))),
             (
-                json!("build ${workspaceFolder}"),
-                json!("build ${ZED_WORKTREE_ROOT}"),
+                json!("${defaultBuildTask}"),
+                None,
+                Some(json!("${defaultBuildTask}")),
             ),
             (
-                json!({"type": "npm", "script": "build"}),
-                json!({"type": "npm", "script": "build"}),
+                json!("build ${workspaceFolder}"),
+                None,
+                Some(json!("build ${ZED_WORKTREE_ROOT}")),
+            ),
+            (
+                json!({"type": "npm", "script": "build", "path": "${workspaceFolder}"}),
+                None,
+                Some(json!({"type": "npm", "script": "build", "path": "${ZED_WORKTREE_ROOT}"})),
             ),
             (
                 json!(["${workspaceFolder}"]),
-                json!(["${ZED_WORKTREE_ROOT}"]),
+                None,
+                Some(json!(["${ZED_WORKTREE_ROOT}"])),
             ),
-            (json!(42), json!(42)),
-            (json!(false), json!(false)),
-            (json!(null), json!(null)),
+            (json!(42), None, Some(json!(42))),
+            (json!(false), None, Some(json!(false))),
+            (json!(null), None, Some(json!(null))),
         ] {
-            let raw = format!(
-                r#"{{
-                    "configurations": [
-                        {{
-                            "name": "Run",
-                            "type": "node",
-                            "request": "launch",
-                            "preLaunchTask": {input}
-                        }}
-                    ]
-                }}"#
+            let parsed = serde_json::from_value::<VsCodeDebugTaskFile>(json!({
+                "configurations": [{
+                    "name": "Run",
+                    "type": "node",
+                    "request": "launch",
+                    "preLaunchTask": input,
+                }],
+            }))?;
+            let DebugTaskFile(scenarios) = DebugTaskFile::try_from(parsed)?;
+            let [scenario] = scenarios.as_slice() else {
+                panic!("expected one scenario for {input}, got {scenarios:?}");
+            };
+            assert_eq!(
+                scenario.build,
+                build.map(|label| BuildTaskDefinition::ByName(label.into())),
+                "{input}",
             );
-            let parsed: VsCodeDebugTaskFile =
-                serde_json_lenient::from_str(&raw).expect("deserializing launch.json");
-            let zed = DebugTaskFile::try_from(parsed).expect("converting to Zed debug templates");
-            pretty_assertions::assert_eq!(
-                zed,
-                DebugTaskFile(vec![DebugScenario {
-                    label: "Run".into(),
-                    adapter: "JavaScript".into(),
-                    config: json!({
-                        "type": "node",
-                        "request": "launch",
-                        "preLaunchTask": expected,
-                    }),
-                    tcp_connection: None,
-                    build: None,
-                }])
+            assert_eq!(
+                scenario.config.get("preLaunchTask"),
+                forwarded.as_ref(),
+                "{input}"
             );
         }
+        Ok(())
     }
 
     #[test]
