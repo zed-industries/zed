@@ -7726,6 +7726,7 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "smol_str",
+ "zed_i18n",
 ]
 
 [[package]]
@@ -22907,6 +22908,7 @@ dependencies = [
  "zed_actions",
  "zed_credentials_provider",
  "zed_env_vars",
+ "zed_i18n",
  "zlog",
  "zlog_settings",
  "ztracing",
@@ -23086,6 +23088,13 @@ name = "zed_html"
 version = "0.3.2"
 dependencies = [
  "zed_extension_api 0.7.0",
+]
+
+[[package]]
+name = "zed_i18n"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
