@@ -1,0 +1,98 @@
+name: i18n auto sync and build
+
+# Triggered on a schedule or manually. Merges upstream Zed into the i18n branch,
+# builds the release binary, and publishes it as a GitHub Release asset.
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: i18n-auto-build
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+  WEBRTC_TAG: webrtc-0001d84-4
+  WEBRTC_URL: https://github.com/zed-industries/livekit-rust-sdks/releases/download/webrtc-0001d84-4/webrtc-linux-x64-release.zip
+
+jobs:
+  sync-build-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout i18n branch
+        uses: actions/checkout@v4
+        with:
+          ref: i18n
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "i18n-bot"
+          git config user.email "i18n-bot@users.noreply.github.com"
+
+      - name: Add upstream remote
+        run: |
+          git remote add upstream https://github.com/zed-industries/zed.git || true
+          git fetch upstream main
+
+      - name: Install system dependencies
+        run: ./script/linux
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache WebRTC prebuilt
+        id: webrtc-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/webrtc
+          key: webrtc-${{ env.WEBRTC_TAG }}-linux-x64
+
+      - name: Download WebRTC prebuilt
+        if: steps.webrtc-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -L --retry 5 --retry-all-errors -o /tmp/webrtc.zip "$WEBRTC_URL"
+          mkdir -p /opt/webrtc
+          unzip -q /tmp/webrtc.zip -d /opt/webrtc
+          rm /tmp/webrtc.zip
+
+      - name: Sync upstream into i18n branch
+        id: sync
+        run: |
+          LK_CUSTOM_WEBRTC=/opt/webrtc/linux-x64-release ./i18n-sync.sh main
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: i18n-linux
+
+      - name: Build release binary
+        run: |
+          LK_CUSTOM_WEBRTC=/opt/webrtc/linux-x64-release \
+            cargo build --release --package zed --bin zed
+
+      - name: Package binary
+        run: |
+          mkdir -p release-artifacts
+          cp target/release/zed release-artifacts/zed-i18n
+          chmod +x release-artifacts/zed-i18n
+          tar -czf release-artifacts/zed-i18n-linux-x64.tar.gz -C release-artifacts zed-i18n
+
+      - name: Push synced i18n branch
+        run: git push origin i18n
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="i18n-$(date +%Y%m%d)-${{ steps.sync.outputs.head }}"
+          gh release create "$TAG" \
+            --title "Zed i18n $TAG" \
+            --notes "Auto-synced from upstream. English default; set ZED_I18N_LANG=zh-CN for Chinese UI." \
+            release-artifacts/*
