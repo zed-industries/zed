@@ -1484,6 +1484,17 @@ impl MultiWorkspace {
         cx.notify();
     }
 
+    /// Applies the window policy for adding a workspace: auto-open the threads
+    /// sidebar when configured, otherwise retain the current workspace so the
+    /// window keeps both projects.
+    pub fn prepare_for_new_workspace(&mut self, cx: &mut Context<Self>) {
+        if AgentSettings::get_global(cx).threads_sidebar.auto_open {
+            self.open_sidebar(cx);
+        } else {
+            self.retain_active_workspace(cx);
+        }
+    }
+
     /// Promotes the currently active workspace to persistent if it is
     /// transient, so it is retained across workspace switches even when
     /// the sidebar is closed. No-op if the workspace is already persistent.

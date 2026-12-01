@@ -130,23 +130,23 @@ impl Settings for RemoteSettings {
 /// instead; `None` means a new window should be opened.
 fn find_window_for_remote_connection(
     requested_window: WindowHandle<MultiWorkspace>,
+    allow_other_windows: bool,
     cx: &mut AsyncApp,
 ) -> Option<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
     let candidates = cx.update(|cx| {
-        let active_window = cx
-            .active_window()
-            .and_then(|window| window.downcast::<MultiWorkspace>());
-        let mut candidates: Vec<WindowHandle<MultiWorkspace>> = Vec::new();
-        for window in std::iter::once(requested_window)
-            .chain(active_window)
-            .chain(
+        let mut candidates: Vec<WindowHandle<MultiWorkspace>> = vec![requested_window];
+        if allow_other_windows {
+            let active_window = cx
+                .active_window()
+                .and_then(|window| window.downcast::<MultiWorkspace>());
+            for window in active_window.into_iter().chain(
                 cx.windows()
                     .into_iter()
                     .filter_map(|window| window.downcast::<MultiWorkspace>()),
-            )
-        {
-            if !candidates.contains(&window) {
-                candidates.push(window);
+            ) {
+                if !candidates.contains(&window) {
+                    candidates.push(window);
+                }
             }
         }
         candidates
@@ -170,6 +170,58 @@ fn find_window_for_remote_connection(
             .ok()
             .flatten()
     })
+}
+
+async fn open_remote_project_window(
+    requested_window: Option<WindowHandle<MultiWorkspace>>,
+    allow_other_windows: bool,
+    connection_options: &RemoteConnectionOptions,
+    paths: &[PathBuf],
+    app_state: &Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> Result<(WindowHandle<MultiWorkspace>, Entity<Workspace>, bool)> {
+    let usable_window = requested_window
+        .and_then(|window| find_window_for_remote_connection(window, allow_other_windows, cx));
+    if let Some((window, workspace)) = usable_window {
+        return Ok((window, workspace, false));
+    }
+
+    let workspace_position = cx
+        .update(|cx| {
+            workspace::remote_workspace_position_from_db(connection_options.clone(), paths, cx)
+        })
+        .await
+        .context("fetching remote workspace position from db")?;
+
+    let mut options =
+        cx.update(|cx| (app_state.build_window_options)(workspace_position.display, cx));
+    options.window_bounds = workspace_position.window_bounds;
+
+    let window = cx.open_window(options, |window, cx| {
+        let project = project::Project::local(
+            app_state.client.clone(),
+            app_state.node_runtime.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            None,
+            project::LocalProjectFlags {
+                init_worktree_trust: false,
+                ..Default::default()
+            },
+            cx,
+        );
+        let workspace = cx.new(|cx| {
+            let mut workspace = Workspace::new(None, project, app_state.clone(), window, cx);
+            workspace.centered_layout = workspace_position.centered_layout;
+            workspace
+        });
+        cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
+    })?;
+    let workspace = window.update(cx, |multi_workspace, _, _cx| {
+        multi_workspace.workspace().clone()
+    })?;
+    Ok((window, workspace, true))
 }
 
 pub async fn open_remote_project(
@@ -266,54 +318,24 @@ pub async fn open_remote_project(
         );
     }
 
-    let usable_window = open_options
-        .requesting_window
-        .and_then(|window| find_window_for_remote_connection(window, cx));
-
-    let (window, initial_workspace, created_new_window) = if let Some((window, workspace)) =
-        usable_window
-    {
-        (window, workspace, false)
-    } else {
-        let workspace_position = cx
-            .update(|cx| {
-                workspace::remote_workspace_position_from_db(connection_options.clone(), &paths, cx)
-            })
-            .await
-            .context("fetching remote workspace position from db")?;
-
-        let mut options =
-            cx.update(|cx| (app_state.build_window_options)(workspace_position.display, cx));
-        options.window_bounds = workspace_position.window_bounds;
-
-        let window = cx.open_window(options, |window, cx| {
-            let project = project::Project::local(
-                app_state.client.clone(),
-                app_state.node_runtime.clone(),
-                app_state.user_store.clone(),
-                app_state.languages.clone(),
-                app_state.fs.clone(),
-                None,
-                project::LocalProjectFlags {
-                    init_worktree_trust: false,
-                    ..Default::default()
-                },
-                cx,
-            );
-            let workspace = cx.new(|cx| {
-                let mut workspace = Workspace::new(None, project, app_state.clone(), window, cx);
-                workspace.centered_layout = workspace_position.centered_layout;
-                workspace
-            });
-            cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
-        })?;
-        let workspace = window.update(cx, |multi_workspace, _, _cx| {
-            multi_workspace.workspace().clone()
-        })?;
-        (window, workspace, true)
-    };
+    let allow_other_windows = open_options.requesting_window.is_some();
+    let mut requested_window = open_options.requesting_window;
 
     loop {
+        // Revalidate on every attempt: another external open may have installed
+        // its connection prompt in the previously selected window while we were
+        // waiting for the user or for a connection to fail.
+        let (window, initial_workspace, created_new_window) = open_remote_project_window(
+            requested_window,
+            allow_other_windows,
+            &connection_options,
+            &paths,
+            &app_state,
+            cx,
+        )
+        .await?;
+        requested_window = Some(window);
+
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         let delegate = window.update(cx, {
             let paths = paths.clone();
@@ -322,38 +344,48 @@ pub async fn open_remote_project(
             move |_multi_workspace: &mut MultiWorkspace, window, cx| {
                 window.activate_window();
                 initial_workspace.update(cx, |workspace, cx| {
+                    let previous_modal_id = workspace
+                        .active_modal::<RemoteConnectionModal>(cx)
+                        .map(|modal| modal.entity_id());
+
                     workspace.hide_modal(window, cx);
                     workspace.toggle_modal(window, cx, |window, cx| {
                         RemoteConnectionModal::new(&connection_options, paths, window, cx)
                     });
 
-                    let ui = workspace
-                        .active_modal::<RemoteConnectionModal>(cx)?
-                        .read(cx)
-                        .prompt
-                        .clone();
+                    // `active_modal` also returns a pre-existing prompt when
+                    // replacing the modal failed. Only use the prompt this
+                    // attempt installed, otherwise setting the cancellation
+                    // sender would cancel the other open.
+                    let modal = workspace
+                        .active_modal::<RemoteConnectionModal>(cx)
+                        .filter(|modal| Some(modal.entity_id()) != previous_modal_id)?;
+                    let ui = modal.read(cx).prompt.clone();
 
                     ui.update(cx, |ui, _cx| {
                         ui.set_cancellation_tx(cancel_tx);
                     });
 
-                    Some(Arc::new(RemoteClientDelegate::new(
-                        window.window_handle(),
-                        ui.downgrade(),
-                        if let RemoteConnectionOptions::Ssh(options) = &connection_options {
-                            options
-                                .password
-                                .as_deref()
-                                .and_then(|pw| EncryptedPassword::try_from(pw).ok())
-                        } else {
-                            None
-                        },
-                    )))
+                    Some((
+                        Arc::new(RemoteClientDelegate::new(
+                            window.window_handle(),
+                            ui.downgrade(),
+                            if let RemoteConnectionOptions::Ssh(options) = &connection_options {
+                                options
+                                    .password
+                                    .as_deref()
+                                    .and_then(|pw| EncryptedPassword::try_from(pw).ok())
+                            } else {
+                                None
+                            },
+                        )),
+                        modal,
+                    ))
                 })
             }
         })?;
 
-        let Some(delegate) = delegate else {
+        let Some((delegate, connection_modal)) = delegate else {
             if created_new_window {
                 window
                     .update(cx, |_, window, _| window.remove_window())
@@ -367,24 +399,15 @@ pub async fn open_remote_project(
         let connection = remote::connect(connection_options.clone(), delegate.clone(), cx);
         let connection = select! {
             _ = cancel_rx => {
-                initial_workspace.update(cx, |workspace, cx| {
-                    if let Some(ui) = workspace.active_modal::<RemoteConnectionModal>(cx) {
-                        ui.update(cx, |modal, cx| modal.finished(cx))
-                    }
-                });
-
-                break;
+                connection_modal.update(cx, |modal, cx| modal.finished(cx));
+                return Ok(window);
             },
             result = connection.fuse() => result,
         };
         let remote_connection = match connection {
             Ok(connection) => connection,
             Err(e) => {
-                initial_workspace.update(cx, |workspace, cx| {
-                    if let Some(ui) = workspace.active_modal::<RemoteConnectionModal>(cx) {
-                        ui.update(cx, |modal, cx| modal.finished(cx))
-                    }
-                });
+                connection_modal.update(cx, |modal, cx| modal.finished(cx));
                 log::error!("Failed to open project: {e:#}");
                 let response = window
                     .update(cx, |_, window, cx| {
@@ -421,6 +444,17 @@ pub async fn open_remote_project(
             }
         };
 
+        // Local folders honor the threads sidebar setting when they are added
+        // to an existing window. Do the same for a remote project so opening
+        // it with `existing_window` behaves consistently.
+        if !created_new_window {
+            if let Err(error) = window.update(cx, |multi_workspace, _, cx| {
+                multi_workspace.prepare_for_new_workspace(cx);
+            }) {
+                log::error!("Failed to prepare window for remote project: {error:#}");
+            }
+        }
+
         let (paths, paths_with_positions) =
             determine_paths_with_positions(&remote_connection, paths.clone()).await;
 
@@ -438,11 +472,7 @@ pub async fn open_remote_project(
             })
             .await;
 
-        initial_workspace.update(cx, |workspace, cx| {
-            if let Some(ui) = workspace.active_modal::<RemoteConnectionModal>(cx) {
-                ui.update(cx, |modal, cx| modal.finished(cx))
-            }
-        });
+        connection_modal.update(cx, |modal, cx| modal.finished(cx));
 
         match opened {
             Err(e) => {
@@ -493,10 +523,8 @@ pub async fn open_remote_project(
             }
         }
 
-        break;
+        return Ok(window);
     }
-
-    Ok(window)
 }
 
 pub fn navigate_to_positions(
@@ -603,6 +631,7 @@ async fn wait_while_reconnecting(remote_client: &Entity<RemoteClient>, cx: &mut 
 mod tests {
     use super::*;
     use crate::disconnected_overlay::DisconnectedOverlay;
+    use agent_settings::AgentSettings;
     use extension::ExtensionHostProxy;
     use fs::FakeFs;
     use gpui::{AppContext, Entity, TestAppContext};
@@ -1579,6 +1608,200 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_remote_open_applies_sidebar_auto_open_only_when_adding_project(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/local"), json!({ "file.txt": "" }))
+            .await;
+        let local_project =
+            Project::test(app_state.fs.clone(), [path!("/local").as_ref()], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            AgentSettings::register(cx);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.threads_sidebar.auto_open = true;
+            AgentSettings::override_global(settings, cx);
+        });
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.close_sidebar(window, cx);
+            })
+            .unwrap();
+
+        let (opts, _headless) = init_remote_server(cx, server_cx).await;
+        let paths = vec![PathBuf::from(path!("/project"))];
+        let opened_window = open_remote_project(
+            opts.clone(),
+            paths.clone(),
+            app_state.clone(),
+            workspace::OpenOptions {
+                requesting_window: Some(window),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(opened_window, window);
+        assert!(
+            window
+                .read_with(cx, |multi_workspace, _| multi_workspace.sidebar_open())
+                .unwrap(),
+            "adding a remote project should honor `threads_sidebar.auto_open`"
+        );
+
+        // Merely focusing an already-open remote project must not open it.
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.close_sidebar(window, cx);
+            })
+            .unwrap();
+        open_remote_project(
+            opts,
+            paths,
+            app_state,
+            workspace::OpenOptions {
+                requesting_window: Some(window),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !window
+                .read_with(cx, |multi_workspace, _| multi_workspace.sidebar_open())
+                .unwrap(),
+            "focusing an already-open project should not open the sidebar"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_retry_does_not_hijack_pending_connection_modal(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        for root in [path!("/local"), path!("/first"), path!("/second")] {
+            app_state
+                .fs
+                .as_fake()
+                .insert_tree(root, json!({ "file.txt": "" }))
+                .await;
+        }
+
+        let local_project =
+            Project::test(app_state.fs.clone(), [path!("/local").as_ref()], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+        cx.run_until_parked();
+
+        let failing_options =
+            RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: u64::MAX });
+        let failing_task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    failing_options,
+                    vec![PathBuf::from(path!("/first"))],
+                    app_state,
+                    workspace::OpenOptions {
+                        requesting_window: Some(window),
+                        ..Default::default()
+                    },
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        cx.run_until_parked();
+        assert!(
+            cx.has_pending_prompt(),
+            "the failing connection should show its Retry / Cancel prompt"
+        );
+
+        let (pending_options, _pending_session, _pending_guard) =
+            RemoteClient::fake_server(cx, server_cx);
+        let pending_task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    pending_options,
+                    vec![PathBuf::from(path!("/second"))],
+                    app_state,
+                    workspace::OpenOptions {
+                        requesting_window: Some(window),
+                        ..Default::default()
+                    },
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        cx.run_until_parked();
+        let pending_modal = window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.active_modal::<RemoteConnectionModal>(cx)
+            })
+            .unwrap()
+            .expect("the second open should install its connection modal");
+        assert!(cx.has_pending_prompt());
+
+        // Retry the first connection while the second one is still waiting for
+        // its connection. The retry must move to another window instead of
+        // reusing the second request's prompt.
+        cx.simulate_prompt_answer("Retry");
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            2,
+            "the retry should move to a new window"
+        );
+        assert_eq!(
+            window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .active_modal::<RemoteConnectionModal>(cx)
+                        .map(|modal| modal.entity_id())
+                })
+                .unwrap(),
+            Some(pending_modal.entity_id()),
+            "the retry must not replace the pending connection's prompt"
+        );
+        assert!(
+            cx.has_pending_prompt(),
+            "the retried connection should show its own Retry / Cancel prompt"
+        );
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        let _ = failing_task.await;
+        assert_eq!(
+            window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .active_modal::<RemoteConnectionModal>(cx)
+                        .map(|modal| modal.entity_id())
+                })
+                .unwrap(),
+            Some(pending_modal.entity_id()),
+            "cancelling the retry must leave the pending connection alone"
+        );
+
+        drop(pending_task);
     }
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
