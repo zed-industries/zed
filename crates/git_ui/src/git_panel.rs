@@ -7192,6 +7192,7 @@ impl GitPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_collapsed = self.commit_editor_layout.is_collapsed();
         self.commit_editor_layout = match self.commit_editor_layout {
             CommitEditorLayout::Expanded => CommitEditorLayout::Embedded,
             CommitEditorLayout::Embedded | CommitEditorLayout::Collapsed => {
@@ -7201,6 +7202,10 @@ impl GitPanel {
         self.commit_editor.update(cx, |editor, _cx| {
             editor.set_mode(self.commit_editor_layout.editor_mode())
         });
+        if was_collapsed {
+            self.commit_editor_toggled = true;
+            self.serialize(cx);
+        }
         cx.notify();
     }
 
@@ -16044,6 +16049,51 @@ mod tests {
                 panel.commit_editor.read(cx).mode().clone(),
                 EditorMode::Full { .. }
             ));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_toggle_fill_commit_editor_from_collapsed_persists_visibility(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            "/root",
+            json!({ "project": { ".git": {}, "src": { "main.rs": "fn main() {}" } } }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/root/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        workspace.update(cx, |workspace, _cx| {
+            workspace.set_random_database_id();
+        });
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.executor().run_until_parked();
+
+        let panel = workspace.update_in(cx, GitPanel::new);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
+            panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
+            panel.focus_editor(&FocusEditor, window, cx);
+        });
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let restored_panel = GitPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("panel load should succeed");
+        cx.run_until_parked();
+
+        restored_panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
         });
     }
 
