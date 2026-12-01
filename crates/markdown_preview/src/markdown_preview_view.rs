@@ -409,16 +409,13 @@ impl MarkdownPreviewView {
                 self_handle: cx.weak_entity(),
                 _markdown_subscription: cx.observe(
                     &markdown,
-                    |this: &mut Self, _markdown: Entity<Markdown>, cx| {
+                    |this: &mut Self, _: Entity<Markdown>, cx| {
                         this.sync_active_root_block(cx);
                     },
                 ),
                 _markdown_search_subscription: cx.subscribe(
                     &markdown,
-                    |_this: &mut Self,
-                     _markdown: Entity<Markdown>,
-                     _: &RenderedSearchTextChanged,
-                     cx| {
+                    |_, _, _: &RenderedSearchTextChanged, cx| {
                         cx.emit(SearchEvent::MatchesInvalidated);
                     },
                 ),
@@ -2102,11 +2099,7 @@ impl SearchableItem for MarkdownPreviewView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        self.markdown
-            .read(cx)
-            .selected_source()
-            .unwrap_or_default()
-            .to_string()
+        self.markdown.read(cx).selected_text().unwrap_or_default()
     }
 
     fn activate_match(
@@ -2161,6 +2154,7 @@ impl SearchableItem for MarkdownPreviewView {
                 .map(|rendered_range| {
                     rendered_search_text.source_range_for_rendered_range(rendered_range)
                 })
+                .filter(|range| !range.is_empty())
                 .collect()
         })
     }
@@ -2359,18 +2353,22 @@ mod tests {
         MouseUpEvent, TestAppContext, VisualTestContext, WindowHandle, px,
     };
     use language::{Buffer, DiskState, Point};
+    use project::search::SearchQuery;
     use project::{Project, ProjectPath};
     use serde_json::json;
+    use std::cell::Cell;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::time::Duration;
     use util::path;
-    use util::paths::{PathStyle, PathWithPosition};
+    use util::paths::{PathMatcher, PathStyle, PathWithPosition};
     use util::rel_path::{RelPath, rel_path};
     use util::test::TempTree;
     use workspace::SplitDirection;
     use workspace::item::{Item, ItemHandle, SerializableItem};
     use workspace::path_link::{OpenTarget, OpenTargetFoundBy};
+    use workspace::searchable::{SearchEvent, SearchableItem};
     use workspace::{
         AppState, ItemId, MultiWorkspace, OpenOptions, OpenVisible, Pane, SaveIntent, Workspace,
         WorkspaceId, open_paths,
@@ -3268,6 +3266,122 @@ mod tests {
                 .unwrap(),
             "- [x] Finish work\n"
         );
+    }
+
+    fn rendered_search_query(query: &str) -> Arc<SearchQuery> {
+        Arc::new(
+            SearchQuery::text(
+                query,
+                false,
+                false,
+                false,
+                PathMatcher::default(),
+                PathMatcher::default(),
+                false,
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[gpui::test]
+    async fn preview_find_matches_searches_rendered_text(cx: &mut TestAppContext) {
+        let source = "foo **bar** `baz` [link](https://example.com/hidden)\n\nhidden bar\n";
+        let (multi_workspace, _editor) = open_markdown_file(cx, "notes.md", source).await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let matches = preview
+            .update_in(cx, |preview, window, cx| {
+                preview.find_matches(rendered_search_query("foo bar baz"), window, cx)
+            })
+            .await;
+        assert_eq!(matches, vec![0..source.find("` [link").unwrap()]);
+        assert_eq!(&source[matches[0].clone()], "foo **bar** `baz");
+
+        let matches = preview
+            .update_in(cx, |preview, window, cx| {
+                preview.find_matches(rendered_search_query("hidden"), window, cx)
+            })
+            .await;
+        let hidden_start = source.rfind("hidden").unwrap();
+        assert_eq!(matches, vec![hidden_start..hidden_start + "hidden".len()]);
+
+        let matches = preview
+            .update_in(cx, |preview, window, cx| {
+                preview.find_matches(rendered_search_query("**"), window, cx)
+            })
+            .await;
+        assert!(matches.is_empty());
+    }
+
+    #[gpui::test]
+    async fn preview_find_matches_skips_link_and_image_sources(cx: &mut TestAppContext) {
+        let source = "[visible][ref]\n\n[ref]: https://example.com/hidden\n\n![alt text](https://example.com/img.png \"title text\")\n\n[![linked alt](img.png)](https://example.com/dest)\n";
+        let (multi_workspace, _editor) = open_markdown_file(cx, "notes.md", source).await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let matches = preview
+            .update_in(cx, |preview, window, cx| {
+                preview.find_matches(rendered_search_query("visible"), window, cx)
+            })
+            .await;
+        assert_eq!(matches.len(), 1);
+
+        for query in ["example.com", "title text", "img.png", "dest"] {
+            let matches = preview
+                .update_in(cx, |preview, window, cx| {
+                    preview.find_matches(rendered_search_query(query), window, cx)
+                })
+                .await;
+            assert!(matches.is_empty(), "{query:?} matched {matches:?}");
+        }
+    }
+
+    #[gpui::test]
+    async fn preview_invalidates_matches_after_source_edit(cx: &mut TestAppContext) {
+        let (multi_workspace, editor) = open_markdown_file(cx, "notes.md", "foo bar\n").await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let invalidations = Rc::new(Cell::new(0));
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&preview, {
+                let invalidations = invalidations.clone();
+                move |_, event: &SearchEvent, _| {
+                    if matches!(event, SearchEvent::MatchesInvalidated) {
+                        invalidations.set(invalidations.get() + 1);
+                    }
+                }
+            })
+        });
+
+        let count_matches = |preview: &Entity<MarkdownPreviewView>, cx: &mut VisualTestContext| {
+            preview.update_in(cx, |preview, window, cx| {
+                preview.find_matches(rendered_search_query("bar"), window, cx)
+            })
+        };
+        assert_eq!(count_matches(&preview, cx).await.len(), 1);
+
+        let invalidations_before_edit = invalidations.get();
+        editor.update_in(cx, |editor, _, cx| {
+            let end = editor.buffer().read(cx).snapshot(cx).len();
+            editor.edit([(end..end, "\nbar again\n")], cx);
+        });
+        cx.executor().advance_clock(super::REPARSE_DEBOUNCE);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert!(invalidations.get() > invalidations_before_edit);
+        assert_eq!(count_matches(&preview, cx).await.len(), 2);
     }
 
     #[gpui::test]
