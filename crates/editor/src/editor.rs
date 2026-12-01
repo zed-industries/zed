@@ -3767,7 +3767,6 @@ impl Editor {
                         existing_view.buffer().update(cx, |multibuffer, cx| {
                             multibuffer.set_title(title.clone(), cx)
                         });
-                        cx.emit(EditorEvent::TitleChanged);
                     });
                 }
             }
@@ -10384,9 +10383,9 @@ impl Editor {
                 cx.emit(EditorEvent::CapabilityChanged);
                 cx.notify();
             }
-            multi_buffer::Event::Reloaded | multi_buffer::Event::BufferDiffChanged => {
-                cx.emit(EditorEvent::TitleChanged)
-            }
+            multi_buffer::Event::Reloaded
+            | multi_buffer::Event::BufferDiffChanged
+            | multi_buffer::Event::TitleChanged => cx.emit(EditorEvent::TitleChanged),
             multi_buffer::Event::DiagnosticsUpdated => {
                 self.update_diagnostics_state(window, cx);
             }

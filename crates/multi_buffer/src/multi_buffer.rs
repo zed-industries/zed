@@ -128,6 +128,7 @@ pub enum Event {
     DirtyChanged,
     DiagnosticsUpdated,
     BufferDiffChanged,
+    TitleChanged,
 }
 
 /// A diff hunk, representing a range of consequent lines in a multibuffer.
@@ -2315,7 +2316,11 @@ impl MultiBuffer {
     }
 
     pub fn set_title(&mut self, title: String, cx: &mut Context<Self>) {
+        if self.title.as_ref() == Some(&title) {
+            return;
+        }
         self.title = Some(title);
+        cx.emit(Event::TitleChanged);
         cx.notify();
     }
 

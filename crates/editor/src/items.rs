@@ -253,6 +253,22 @@ impl FollowableItem for Editor {
         }))
     }
 
+    fn apply_state_proto(
+        &mut self,
+        state: &proto::view::Variant,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let proto::view::Variant::Editor(state) = state else {
+            return;
+        };
+        if let Some(title) = &state.title {
+            self.buffer.update(cx, |multibuffer, cx| {
+                multibuffer.set_title(title.clone(), cx)
+            });
+        }
+    }
+
     fn to_follow_event(event: &EditorEvent) -> Option<workspace::item::FollowEvent> {
         match event {
             EditorEvent::Edited { .. } => Some(FollowEvent::Unfollow),
@@ -434,13 +450,10 @@ async fn update_editor_from_message(
 
     // Update the editor's excerpts.
     let buffer_snapshot = this.update(cx, |editor, cx| {
-        if let Some(title) = message.title
-            && editor.buffer.read(cx).explicit_title() != Some(title.as_str())
-        {
+        if let Some(title) = message.title {
             editor
                 .buffer
                 .update(cx, |multibuffer, cx| multibuffer.set_title(title, cx));
-            cx.emit(EditorEvent::TitleChanged);
         }
         editor.buffer.update(cx, |multibuffer, cx| {
             for (path_key, buffer_id, ranges) in updated_paths {

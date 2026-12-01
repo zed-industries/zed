@@ -7396,6 +7396,14 @@ impl Workspace {
             })
         })?;
         let item = if let Some(existing_item) = existing_item {
+            // A leader that follows us may show an outdated copy of one of our own views, which
+            // must not overwrite the original.
+            let created_here = this.read_with(cx, |this, _| {
+                this.client().peer_id().map(CollaboratorId::PeerId) == Some(id.creator)
+            });
+            if !created_here && let Some(variant) = &view.variant {
+                cx.update(|window, cx| existing_item.apply_state_proto(variant, window, cx))?;
+            }
             existing_item
         } else {
             let variant = view.variant.clone();
