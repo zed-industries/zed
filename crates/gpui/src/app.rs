@@ -2,6 +2,7 @@ use scheduler::Instant;
 use std::{
     any::{TypeId, type_name},
     cell::{Cell, Ref, RefCell, RefMut},
+    cmp::Reverse,
     collections::VecDeque,
     ffi::OsString,
     marker::PhantomData,
@@ -760,9 +761,86 @@ impl SystemWindowTabController {
                 tabs.push(tab);
             }
         } else {
-            let new_group_id = controller.tab_groups.len();
+            let new_group_id = controller.next_tab_group_id();
             controller.tab_groups.insert(new_group_id, tabs);
         }
+    }
+
+    // Groups can be removed from anywhere in the map, so `len()` may already be a used key.
+    fn next_tab_group_id(&self) -> usize {
+        self.tab_groups.keys().max().map_or(0, |max| max + 1)
+    }
+
+    /// Replace the recorded tab group containing `tabs` with the group reported by the platform.
+    ///
+    /// The platform can regroup windows without going through the other methods here, for
+    /// example when the OS restores windows into the same tab group after a restart.
+    pub fn sync_tab_group(cx: &mut App, tabs: Vec<SystemWindowTab>) {
+        let controller = cx.global_mut::<SystemWindowTabController>();
+        let platform_tab_ids: Vec<WindowId> = tabs.iter().map(|tab| tab.id).collect();
+
+        // Only membership is compared: reordering tabs by dragging them is not reflected in
+        // the platform's order, so comparing order would undo the user's arrangement.
+        let already_in_sync = controller.tab_groups.values().any(|group| {
+            group.len() == platform_tab_ids.len()
+                && group.iter().all(|tab| platform_tab_ids.contains(&tab.id))
+        });
+        if already_in_sync {
+            return;
+        }
+
+        let mut tabs = tabs;
+        for tab in &mut tabs {
+            let existing_tab = controller
+                .tab_groups
+                .values()
+                .flatten()
+                .find(|existing_tab| existing_tab.id == tab.id);
+            if let Some(existing_tab) = existing_tab {
+                tab.last_active_at = existing_tab.last_active_at;
+            }
+        }
+
+        // Tabs that were already grouped together keep the user's order among themselves;
+        // tabs joining them take the positions the platform reports.
+        let shared_tab_count = |group: &Vec<SystemWindowTab>| {
+            group
+                .iter()
+                .filter(|tab| platform_tab_ids.contains(&tab.id))
+                .count()
+        };
+        let existing_order: Vec<WindowId> = controller
+            .tab_groups
+            .iter()
+            .max_by_key(|(group_id, group)| (shared_tab_count(group), Reverse(**group_id)))
+            .map(|(_, group)| {
+                group
+                    .iter()
+                    .map(|tab| tab.id)
+                    .filter(|id| platform_tab_ids.contains(id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut existing_ids = existing_order.iter();
+        let ordered_ids: Vec<WindowId> = platform_tab_ids
+            .iter()
+            .map(|id| {
+                if existing_order.contains(id) {
+                    existing_ids.next().copied().unwrap_or(*id)
+                } else {
+                    *id
+                }
+            })
+            .collect();
+        tabs.sort_by_key(|tab| ordered_ids.iter().position(|id| *id == tab.id));
+
+        controller.tab_groups.retain(|_, group| {
+            group.retain(|tab| !platform_tab_ids.contains(&tab.id));
+            !group.is_empty()
+        });
+
+        let new_group_id = controller.next_tab_group_id();
+        controller.tab_groups.insert(new_group_id, tabs);
     }
 
     /// Remove a tab from a tab group.
@@ -786,7 +864,7 @@ impl SystemWindowTabController {
         let controller = cx.global_mut::<SystemWindowTabController>();
 
         if let Some(tab) = removed_tab {
-            let new_group_id = controller.tab_groups.keys().max().map_or(0, |k| k + 1);
+            let new_group_id = controller.next_tab_group_id();
             controller.tab_groups.insert(new_group_id, vec![tab]);
         }
     }
@@ -3859,8 +3937,139 @@ mod test {
 
     use crate::{
         AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        TestAppContext, Window,
+        SystemWindowTab, SystemWindowTabController, TestAppContext, Window, WindowId,
     };
+
+    #[gpui::test]
+    fn test_sync_tab_group_follows_platform_grouping(cx: &mut TestAppContext) {
+        let first_window = cx.add_window(|_, _| Empty);
+        let second_window = cx.add_window(|_, _| Empty);
+        let first_id = first_window.window_id();
+        let second_id = second_window.window_id();
+        let first_tab = SystemWindowTab::new("first".into(), first_window.into());
+        let second_tab = SystemWindowTab::new("second".into(), second_window.into());
+
+        cx.update(|cx| {
+            SystemWindowTabController::add_tab(cx, first_id, vec![first_tab.clone()]);
+            SystemWindowTabController::add_tab(cx, second_id, vec![second_tab.clone()]);
+            assert_eq!(
+                cx.global::<SystemWindowTabController>().tab_groups().len(),
+                2
+            );
+
+            SystemWindowTabController::sync_tab_group(
+                cx,
+                vec![first_tab.clone(), second_tab.clone()],
+            );
+            let controller = cx.global::<SystemWindowTabController>();
+            assert_eq!(controller.tab_groups().len(), 1);
+            let tab_ids: Vec<_> = controller
+                .tabs(first_id)
+                .expect("first window should be in a tab group")
+                .iter()
+                .map(|tab| tab.id)
+                .collect();
+            assert_eq!(tab_ids, vec![first_id, second_id]);
+
+            SystemWindowTabController::sync_tab_group(
+                cx,
+                vec![first_tab.clone(), second_tab.clone()],
+            );
+            assert_eq!(
+                cx.global::<SystemWindowTabController>().tab_groups().len(),
+                1
+            );
+
+            SystemWindowTabController::sync_tab_group(cx, vec![second_tab.clone()]);
+            let controller = cx.global::<SystemWindowTabController>();
+            assert_eq!(controller.tab_groups().len(), 2);
+            assert_eq!(controller.tabs(first_id).map(|tabs| tabs.len()), Some(1));
+            assert_eq!(controller.tabs(second_id).map(|tabs| tabs.len()), Some(1));
+        });
+    }
+
+    fn tab_ids(controller: &SystemWindowTabController, id: WindowId) -> Vec<WindowId> {
+        controller
+            .tabs(id)
+            .expect("window should be in a tab group")
+            .iter()
+            .map(|tab| tab.id)
+            .collect()
+    }
+
+    #[gpui::test]
+    fn test_sync_tab_group_keeps_dragged_order(cx: &mut TestAppContext) {
+        let first_window = cx.add_window(|_, _| Empty);
+        let second_window = cx.add_window(|_, _| Empty);
+        let third_window = cx.add_window(|_, _| Empty);
+        let first_id = first_window.window_id();
+        let second_id = second_window.window_id();
+        let third_id = third_window.window_id();
+        let first_tab = SystemWindowTab::new("first".into(), first_window.into());
+        let second_tab = SystemWindowTab::new("second".into(), second_window.into());
+        let third_tab = SystemWindowTab::new("third".into(), third_window.into());
+
+        cx.update(|cx| {
+            SystemWindowTabController::add_tab(cx, first_id, vec![first_tab.clone()]);
+            SystemWindowTabController::add_tab(
+                cx,
+                second_id,
+                vec![first_tab.clone(), second_tab.clone()],
+            );
+            SystemWindowTabController::update_tab_position(cx, second_id, 0);
+            assert_eq!(
+                tab_ids(cx.global::<SystemWindowTabController>(), first_id),
+                vec![second_id, first_id]
+            );
+
+            // Dragging does not reorder the platform's tabs, so activation reports the old order.
+            SystemWindowTabController::sync_tab_group(
+                cx,
+                vec![first_tab.clone(), second_tab.clone()],
+            );
+            assert_eq!(
+                tab_ids(cx.global::<SystemWindowTabController>(), first_id),
+                vec![second_id, first_id]
+            );
+
+            SystemWindowTabController::add_tab(cx, third_id, vec![third_tab.clone()]);
+            SystemWindowTabController::sync_tab_group(
+                cx,
+                vec![first_tab.clone(), third_tab.clone(), second_tab.clone()],
+            );
+            let controller = cx.global::<SystemWindowTabController>();
+            assert_eq!(controller.tab_groups().len(), 1);
+            assert_eq!(
+                tab_ids(controller, first_id),
+                vec![second_id, third_id, first_id]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_add_tab_after_sync_keeps_existing_groups(cx: &mut TestAppContext) {
+        let windows: Vec<_> = (0..4).map(|_| cx.add_window(|_, _| Empty)).collect();
+        let ids: Vec<_> = windows.iter().map(|window| window.window_id()).collect();
+        let tabs: Vec<_> = windows
+            .iter()
+            .enumerate()
+            .map(|(ix, window)| SystemWindowTab::new(format!("tab {ix}").into(), (*window).into()))
+            .collect();
+
+        cx.update(|cx| {
+            for (id, tab) in ids.iter().zip(&tabs).take(3) {
+                SystemWindowTabController::add_tab(cx, *id, vec![tab.clone()]);
+            }
+            SystemWindowTabController::sync_tab_group(cx, vec![tabs[0].clone(), tabs[1].clone()]);
+            SystemWindowTabController::add_tab(cx, ids[3], vec![tabs[3].clone()]);
+
+            let controller = cx.global::<SystemWindowTabController>();
+            assert_eq!(controller.tab_groups().len(), 3);
+            assert_eq!(tab_ids(controller, ids[0]), vec![ids[0], ids[1]]);
+            assert_eq!(tab_ids(controller, ids[2]), vec![ids[2]]);
+            assert_eq!(tab_ids(controller, ids[3]), vec![ids[3]]);
+        });
+    }
 
     #[gpui::test]
     fn app_borrow_diagnostics(cx: &mut TestAppContext) {
