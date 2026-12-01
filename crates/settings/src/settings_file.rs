@@ -3,7 +3,11 @@ use collections::HashSet;
 use fs::{Fs, PathEventKind};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{App, BackgroundExecutor, ReadGlobal};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 #[cfg(test)]
 mod tests {
@@ -13,6 +17,10 @@ mod tests {
     use gpui::TestAppContext;
     use serde_json::json;
     use std::path::Path;
+
+    fn assert_contents(received: Option<Option<String>>, expected: Option<Option<&str>>) {
+        assert_eq!(received.as_ref().map(|value| value.as_deref()), expected);
+    }
 
     #[gpui::test]
     async fn test_watch_config_dir_reloads_tracked_file_on_rescan(cx: &mut TestAppContext) {
@@ -92,6 +100,179 @@ mod tests {
 
         fs.insert_file(&target_settings_path, b"B".to_vec()).await;
         assert_eq!(rx.next().await.as_deref(), Some("B"));
+    }
+
+    #[gpui::test]
+    async fn test_watch_config_file_with_replacements_watches_before_reading(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let settings_path = PathBuf::from("/root/config/settings.json");
+
+        fs.insert_tree(Path::new("/root"), json!({ "config": {} }))
+            .await;
+        fs.create_file_with_content_before_next_watch_add(
+            "/root/config",
+            &settings_path,
+            r#"{"tab_size": 8}"#.as_bytes().to_vec(),
+        );
+
+        let (mut rx, _task) = watch_config_file_with_replacements(
+            &cx.background_executor,
+            fs.clone(),
+            settings_path,
+            PathBuf::from("/root"),
+        );
+        assert_contents(rx.next().await, Some(Some(r#"{"tab_size": 8}"#)));
+    }
+
+    #[gpui::test]
+    async fn test_watch_config_file_with_replacements_reports_presence_and_absence(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let settings_path = PathBuf::from("/root/config/settings.json");
+
+        fs.insert_tree(Path::new("/root"), json!({ "config": {} }))
+            .await;
+
+        let (mut rx, _task) = watch_config_file_with_replacements(
+            &cx.background_executor,
+            fs.clone(),
+            settings_path.clone(),
+            PathBuf::from("/root"),
+        );
+        assert_contents(rx.next().await, Some(None));
+
+        fs.insert_file(&settings_path, b"{\"tab_size\": 8}".to_vec())
+            .await;
+        assert_contents(rx.next().await, Some(Some("{\"tab_size\": 8}")));
+
+        fs.remove_file(&settings_path, Default::default())
+            .await
+            .unwrap();
+        assert_contents(rx.next().await, Some(None));
+    }
+
+    #[gpui::test]
+    async fn test_watch_config_file_with_replacements_follows_symlink_retarget(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let settings_path = PathBuf::from("/root/.zed/settings.json");
+        let symlink_path = PathBuf::from("/root/.zed");
+
+        fs.insert_tree(
+            Path::new("/"),
+            json!({
+                "root": {},
+                "config-a": {
+                    "settings.json": "A"
+                },
+                "config-b": {
+                    "settings.json": "B"
+                },
+            }),
+        )
+        .await;
+        fs.create_symlink(&symlink_path, PathBuf::from("/config-a"))
+            .await
+            .unwrap();
+
+        let (mut rx, _task) = watch_config_file_with_replacements(
+            &cx.background_executor,
+            fs.clone(),
+            settings_path,
+            PathBuf::from("/root"),
+        );
+        assert_contents(rx.next().await, Some(Some("A")));
+
+        fs.pause_events();
+        fs.remove_file(&symlink_path, Default::default())
+            .await
+            .unwrap();
+        fs.create_symlink(&symlink_path, PathBuf::from("/config-b"))
+            .await
+            .unwrap();
+        fs.unpause_events_and_flush();
+        assert_contents(rx.next().await, Some(Some("B")));
+
+        fs.remove_file(Path::new("/config-b/settings.json"), Default::default())
+            .await
+            .unwrap();
+        assert_contents(rx.next().await, Some(None));
+    }
+
+    #[gpui::test]
+    async fn test_watch_config_file_with_replacements_rebuilds_replaced_dir(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let config_dir = PathBuf::from("/root/config");
+        let settings_path = PathBuf::from("/root/config/settings.json");
+
+        fs.insert_tree(
+            Path::new("/root"),
+            json!({ "config": { "settings.json": "A" } }),
+        )
+        .await;
+
+        let (mut rx, _task) = watch_config_file_with_replacements(
+            &cx.background_executor,
+            fs.clone(),
+            settings_path.clone(),
+            PathBuf::from("/root"),
+        );
+        assert_contents(rx.next().await, Some(Some("A")));
+
+        fs.pause_events();
+        fs.remove_dir(
+            &config_dir,
+            fs::RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        fs.create_dir(&config_dir).await.unwrap();
+        fs.insert_file(&settings_path, b"B".to_vec()).await;
+        fs.unpause_events_and_flush();
+        assert_contents(rx.next().await, Some(Some("B")));
+    }
+
+    #[gpui::test]
+    async fn test_watch_config_file_with_replacements_recovers_from_overflow(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let settings_path = PathBuf::from("/root/config/settings.json");
+
+        fs.insert_tree(
+            Path::new("/root"),
+            json!({ "config": { "settings.json": "A" } }),
+        )
+        .await;
+
+        let (mut rx, _task) = watch_config_file_with_replacements(
+            &cx.background_executor,
+            fs.clone(),
+            settings_path.clone(),
+            PathBuf::from("/root"),
+        );
+        assert_contents(rx.next().await, Some(Some("A")));
+
+        fs.pause_events();
+        fs.insert_file(&settings_path, b"B".to_vec()).await;
+        fs.clear_buffered_events();
+        fs.simulate_watcher_overflow("/root");
+        fs.unpause_events_and_flush();
+        assert_contents(rx.next().await, Some(Some("B")));
     }
 }
 
@@ -197,6 +378,165 @@ pub fn watch_config_file(
         }
     });
     (rx, task)
+}
+
+pub fn watch_config_file_with_replacements(
+    executor: &BackgroundExecutor,
+    fs: Arc<dyn Fs>,
+    settings_path: PathBuf,
+    watch_root: PathBuf,
+) -> (mpsc::UnboundedReceiver<Option<String>>, gpui::Task<()>) {
+    let (tx, rx) = mpsc::unbounded();
+    let task = executor.spawn({
+        let executor = executor.clone();
+        async move {
+            let case_sensitive = fs.is_path_case_sensitive(&settings_path);
+            let mut previous_watches: Vec<Arc<dyn fs::Watcher>> = Vec::new();
+            let mut backoff = Duration::from_millis(100);
+            loop {
+                let literal_parent = settings_path
+                    .parent()
+                    .unwrap_or(settings_path.as_path())
+                    .to_path_buf();
+                let mut lifecycle_paths = vec![literal_parent.clone()];
+                let mut current = literal_parent.as_path();
+                while current != watch_root.as_path() {
+                    let Some(parent) = current.parent() else {
+                        break;
+                    };
+                    lifecycle_paths.push(parent.to_path_buf());
+                    current = parent;
+                }
+                lifecycle_paths.push(watch_root.clone());
+
+                let mut registered = HashSet::default();
+                let mut streams = Vec::new();
+                let mut watches = Vec::new();
+                for path in &lifecycle_paths {
+                    if registered.insert(watch_key(path, case_sensitive)) {
+                        let (stream, watcher) = fs.watch(path, Duration::from_millis(100)).await;
+                        streams.push(stream);
+                        watches.push(watcher);
+                    }
+                }
+
+                let canonical_parent = fs.canonicalize(&literal_parent).await.ok();
+                let canonical_settings = fs.canonicalize(&settings_path).await.ok();
+                if let Some(parent) = canonical_parent.as_ref() {
+                    if parent.as_path() != literal_parent.as_path() {
+                        lifecycle_paths.push(parent.clone());
+                    }
+                    if let Some(grandparent) = parent.parent()
+                        && !watch_root.starts_with(grandparent)
+                    {
+                        lifecycle_paths.push(grandparent.to_path_buf());
+                    }
+                }
+                let mut content_paths = vec![settings_path.clone()];
+                if let Some(path) = canonical_settings
+                    && path != settings_path
+                {
+                    content_paths.push(path);
+                }
+
+                for path in lifecycle_paths.iter().chain(content_paths.iter()) {
+                    if registered.insert(watch_key(path, case_sensitive)) {
+                        let (stream, watcher) = fs.watch(path, Duration::from_millis(100)).await;
+                        streams.push(stream);
+                        watches.push(watcher);
+                    }
+                }
+
+                let lifecycle_keys: HashSet<PathBuf> = lifecycle_paths
+                    .iter()
+                    .map(|path| watch_key(path, case_sensitive))
+                    .collect();
+                let content_keys: HashSet<PathBuf> = content_paths
+                    .iter()
+                    .map(|path| watch_key(path, case_sensitive))
+                    .collect();
+
+                let initial = read_config_contents(fs.as_ref(), &settings_path).await;
+                if let Some(contents) = initial
+                    && tx.unbounded_send(contents).is_err()
+                {
+                    return;
+                }
+
+                drop(previous_watches);
+                previous_watches = watches;
+
+                let mut events = futures::stream::select_all(streams);
+                let mut invalidated = false;
+                while let Some(batch) = events.next().await {
+                    backoff = Duration::from_millis(100);
+                    let mut reload = false;
+                    for event in batch {
+                        let key = watch_key(&event.path, case_sensitive);
+                        let parent_key = event
+                            .path
+                            .parent()
+                            .map(|parent| watch_key(parent, case_sensitive));
+                        if content_keys.contains(&key) {
+                            reload = true;
+                        } else if lifecycle_keys.contains(&key)
+                            || parent_key.is_some_and(|key| lifecycle_keys.contains(&key))
+                        {
+                            invalidated = true;
+                            break;
+                        }
+                    }
+                    if invalidated {
+                        break;
+                    }
+                    if reload
+                        && let Some(contents) =
+                            read_config_contents(fs.as_ref(), &settings_path).await
+                        && tx.unbounded_send(contents).is_err()
+                    {
+                        return;
+                    }
+                }
+                drop(events);
+                if !invalidated {
+                    executor.timer(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                }
+            }
+        }
+    });
+    (rx, task)
+}
+
+fn watch_key(path: &Path, case_sensitive: bool) -> PathBuf {
+    let path = util::paths::SanitizedPath::new(path)
+        .as_path()
+        .to_path_buf();
+    if case_sensitive {
+        path
+    } else {
+        path.to_string_lossy().to_lowercase().into()
+    }
+}
+
+async fn read_config_contents(fs: &dyn Fs, path: &Path) -> Option<Option<String>> {
+    let metadata = match fs.metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            log::error!("failed to inspect {path:?}: {error:#}");
+            return None;
+        }
+    };
+    if metadata.is_none() || !fs.is_file(path).await {
+        return Some(None);
+    }
+    match fs.load(path).await {
+        Ok(contents) => Some(Some(contents)),
+        Err(error) => {
+            log::error!("failed to load {path:?}: {error:#}");
+            None
+        }
+    }
 }
 
 pub fn watch_config_dir(

@@ -2,7 +2,7 @@ use anyhow::Context as _;
 use collections::HashMap;
 use context_server::ContextServerCommand;
 use dap::adapters::DebugAdapterName;
-use fs::{Fs, PathEventKind};
+use fs::Fs;
 use futures::StreamExt as _;
 use git::repository::DEFAULT_WORKTREE_DIRECTORY;
 use gpui::{AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task};
@@ -25,6 +25,7 @@ use settings::{
     DapSettingsContent, EditorconfigEvent, InvalidSettingsError, LocalSettingsKind,
     LocalSettingsPath, RegisterSetting, SemanticTokenRules, Settings, SettingsLocation,
     SettingsStore, parse_json_with_comments, watch_config_file,
+    watch_config_file_with_replacements,
 };
 use std::{cell::OnceCell, collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use task::{DebugTaskFile, TaskTemplates, VsCodeDebugTaskFile, VsCodeTaskFile};
@@ -1260,7 +1261,7 @@ impl SettingsObserver {
         let SettingsObserverMode::Local(fs) = &self.mode else {
             return;
         };
-        let fs_for_watchers = fs.clone();
+        let fs = fs.clone();
 
         let mut settings_contents = Vec::new();
         for (path, _, change) in changes.iter() {
@@ -1346,6 +1347,7 @@ impl SettingsObserver {
             };
 
             let entry_removed = change == &PathChange::Removed;
+            let excluded_from_worktree = worktree.read(cx).entry_for_path(path).is_none();
             let fs = fs.clone();
             let abs_path = worktree.read(cx).absolutize(path);
             let abs_path_for_watcher = abs_path.clone();
@@ -1354,6 +1356,9 @@ impl SettingsObserver {
                 let preserve_excluded_settings = entry_removed
                     && kind == LocalSettingsKind::Settings
                     && file_exists;
+                let watch_excluded_settings = entry_removed
+                    && kind == LocalSettingsKind::Settings
+                    && excluded_from_worktree;
                 let settings_deleted = entry_removed && !preserve_excluded_settings;
                 (
                     settings_dir,
@@ -1406,7 +1411,7 @@ impl SettingsObserver {
                             .await,
                         )
                     },
-                    preserve_excluded_settings.then_some(abs_path_for_watcher),
+                    watch_excluded_settings.then_some(abs_path_for_watcher),
                 )
             });
         }
@@ -1444,9 +1449,9 @@ impl SettingsObserver {
                         );
                     }
                     for (settings_dir, abs_path) in watched_settings {
-                        this.watch_excluded_settings_file(
-                            fs_for_watchers.clone(),
-                            worktree_id,
+                        this.observe_excluded_settings_file(
+                            fs.clone(),
+                            worktree.clone(),
                             settings_dir,
                             abs_path,
                             cx,
@@ -1458,123 +1463,49 @@ impl SettingsObserver {
         .detach();
     }
 
-    fn watch_excluded_settings_file(
+    fn observe_excluded_settings_file(
         &mut self,
         fs: Arc<dyn Fs>,
-        worktree_id: WorktreeId,
+        worktree: Entity<Worktree>,
         settings_dir: Arc<RelPath>,
         abs_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        let worktree_id = worktree.read(cx).id();
         let key = (worktree_id, settings_dir.clone());
         if self.excluded_settings_watchers.contains_key(&key) {
             return;
         }
-        let Some(dir_path) = abs_path.parent().map(|path| path.to_path_buf()) else {
-            return;
-        };
+        let watch_root = worktree.read(cx).abs_path().to_path_buf();
+        let (mut contents_rx, watcher_task) =
+            watch_config_file_with_replacements(cx.background_executor(), fs, abs_path, watch_root);
         let task = cx.spawn(async move |this, cx| {
-            loop {
-                let canonical_abs_path = fs.canonicalize(&abs_path).await.ok();
-                let canonical_dir_path = fs.canonicalize(&dir_path).await.ok();
-                let (dir_events, _dir_watcher) =
-                    fs.watch(&dir_path, Duration::from_millis(100)).await;
-                let (parent_events, _parent_watcher) =
-                    if let Some(parent_dir_path) = dir_path.parent() {
-                        let (events, watcher) =
-                            fs.watch(parent_dir_path, Duration::from_millis(100)).await;
-                        (Some(events), Some(watcher))
-                    } else {
-                        (None, None)
-                    };
-                let mut events = if let Some(parent_events) = parent_events {
-                    futures::stream::select(dir_events, parent_events).boxed()
-                } else {
-                    dir_events
-                };
-                let mut received_any = false;
-                while let Some(event_batch) = events.next().await {
-                    received_any = true;
-                    let should_update = event_batch.iter().any(|event| {
-                        if event.path == abs_path || event.path == dir_path {
-                            return true;
-                        }
-                        if canonical_abs_path
-                            .as_ref()
-                            .is_some_and(|path| *path == event.path)
-                        {
-                            return true;
-                        }
-                        if canonical_dir_path
-                            .as_ref()
-                            .is_some_and(|path| *path == event.path)
-                        {
-                            return true;
-                        }
-                        if abs_path.file_name().is_some_and(|name| {
-                            event.path.file_name() == Some(name)
-                                && (event
-                                    .path
-                                    .parent()
-                                    .is_some_and(|parent| parent == dir_path.as_path())
-                                    || canonical_dir_path.as_ref().is_some_and(|path| {
-                                        event.path.parent() == Some(path.as_path())
-                                    }))
-                        }) {
-                            return true;
-                        }
-                        if event.kind == Some(PathEventKind::Rescan)
-                            && event
-                                .path
-                                .parent()
-                                .is_some_and(|parent| parent == dir_path.as_path())
-                        {
-                            return true;
-                        }
-                        false
-                    });
-                    if !should_update {
-                        continue;
-                    }
-                    let Some(worktree) = this
-                        .read_with(cx, |this, cx| {
-                            this.worktree_store
-                                .read(cx)
-                                .worktree_for_id(worktree_id, cx)
-                        })
-                        .ok()
-                        .flatten()
-                    else {
-                        return;
-                    };
-                    let content = if fs.is_file(&abs_path).await {
-                        match fs.load(&abs_path).await {
-                            Ok(content) => Some(content),
-                            Err(error) => {
-                                log::error!("{error}");
-                                continue;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    this.update(cx, |this, cx| {
-                        this.update_settings(
-                            worktree,
-                            [(
-                                LocalSettingsPath::InWorktree(settings_dir.clone()),
-                                LocalSettingsKind::Settings,
-                                content,
-                            )],
-                            false,
-                            cx,
-                        );
+            let _watcher_task = watcher_task;
+            while let Some(contents) = contents_rx.next().await {
+                let Some(worktree) = this
+                    .read_with(cx, |this, cx| {
+                        this.worktree_store
+                            .read(cx)
+                            .worktree_for_id(worktree_id, cx)
                     })
-                    .log_err();
-                }
-                if !received_any {
-                    return;
-                }
+                    .ok()
+                    .flatten()
+                else {
+                    break;
+                };
+                this.update(cx, |this, cx| {
+                    this.update_settings(
+                        worktree,
+                        [(
+                            LocalSettingsPath::InWorktree(settings_dir.clone()),
+                            LocalSettingsKind::Settings,
+                            contents,
+                        )],
+                        false,
+                        cx,
+                    );
+                })
+                .log_err();
             }
         });
         self.excluded_settings_watchers.insert(key, task);

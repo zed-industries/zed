@@ -1665,8 +1665,7 @@ struct FakeWatches {
     registered_paths: Vec<PathBuf>,
     watch_calls: Vec<PathBuf>,
     event_sink: Option<Box<dyn Fn(notify::Result<notify::Event>) + Send + Sync>>,
-    /// A file to create, without an event, when the given path is next watched.
-    file_to_create_on_watch: Option<(PathBuf, PathBuf)>,
+    file_to_create_on_watch: Option<(PathBuf, PathBuf, Vec<u8>)>,
 }
 
 #[cfg(feature = "test-support")]
@@ -2047,8 +2046,7 @@ impl FakeFsState {
     }
 }
 
-/// Stands in for notify at the boundary the real watcher code talks to: the
-/// fake filesystem's own mutations are the "kernel" events.
+
 #[cfg(feature = "test-support")]
 struct FakeWatchBackend {
     state: Arc<Mutex<FakeFsState>>,
@@ -2062,13 +2060,14 @@ impl fs_watcher::WatchBackend for FakeWatchBackend {
             "fake filesystem state is locked; this execution would have caused a test hang",
         );
         state.watches.watch_calls.push(path.clone());
-        if let Some((_, file_path)) = state
+        if let Some((_, file_path, content)) = state
             .watches
             .file_to_create_on_watch
-            .take_if(|(watch_path, _)| *watch_path == path)
+            .take_if(|(watch_path, _, _)| *watch_path == path)
         {
             let inode = state.get_and_increment_inode();
             let mtime = state.get_and_increment_mtime();
+            let len = content.len() as u64;
             state
                 .write_path(&file_path, |entry| {
                     let btree_map::Entry::Vacant(entry) = entry else {
@@ -2077,8 +2076,8 @@ impl fs_watcher::WatchBackend for FakeWatchBackend {
                     entry.insert(FakeFsEntry::File {
                         inode,
                         mtime,
-                        len: 0,
-                        content: Vec::new(),
+                        len,
+                        content,
                         git_dir_path: None,
                     });
                     Ok(())
@@ -2360,6 +2359,20 @@ impl FakeFs {
         self.state.lock().watches.file_to_create_on_watch = Some((
             normalize_path(watch_path.as_ref()),
             normalize_path(path.as_ref()),
+            Vec::new(),
+        ));
+    }
+
+    pub fn create_file_with_content_before_next_watch_add(
+        &self,
+        watch_path: impl AsRef<Path>,
+        path: impl AsRef<Path>,
+        content: impl Into<Vec<u8>>,
+    ) {
+        self.state.lock().watches.file_to_create_on_watch = Some((
+            normalize_path(watch_path.as_ref()),
+            normalize_path(path.as_ref()),
+            content.into(),
         ));
     }
 

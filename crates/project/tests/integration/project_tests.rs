@@ -1380,14 +1380,7 @@ async fn test_excluded_settings_file_does_not_cause_rescan_loop(cx: &mut gpui::T
     let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
     let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    let mut ticks = 0;
-    while cx.executor().tick() {
-        ticks += 1;
-        assert!(
-            ticks < 10_000,
-            "excluding the settings file caused an endless rescan loop"
-        );
-    }
+    cx.run_until_parked();
 
     cx.update(|cx| {
         let worktree = worktree.read(cx);
@@ -1436,14 +1429,7 @@ async fn test_deleting_excluded_settings_file_clears_settings(cx: &mut gpui::Tes
     let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
     let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    let mut ticks = 0;
-    while cx.executor().tick() {
-        ticks += 1;
-        assert!(
-            ticks < 10_000,
-            "excluding the settings file caused an endless rescan loop"
-        );
-    }
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -1536,14 +1522,7 @@ async fn test_deleting_excluded_settings_file_through_symlink_clears_settings(
     let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
     let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    let mut ticks = 0;
-    while cx.executor().tick() {
-        ticks += 1;
-        assert!(
-            ticks < 10_000,
-            "excluding the settings file caused an endless rescan loop"
-        );
-    }
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -1596,14 +1575,7 @@ async fn test_renaming_excluded_settings_dir_clears_settings(cx: &mut gpui::Test
     let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
     let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    let mut ticks = 0;
-    while cx.executor().tick() {
-        ticks += 1;
-        assert!(
-            ticks < 10_000,
-            "excluding the settings file caused an endless rescan loop"
-        );
-    }
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -1623,6 +1595,151 @@ async fn test_renaming_excluded_settings_dir_clears_settings(cx: &mut gpui::Test
     fs.rename(
         path!("/dir/.zed").as_ref(),
         path!("/dir/.zed-old").as_ref(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(
+            LanguageSettings::for_buffer(&buffer.read(cx), cx)
+                .tab_size
+                .get(),
+            4
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_renaming_excluded_settings_ancestor_clears_settings(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "pkg": {
+                ".zed": {
+                    "settings.json": r#"{ "file_scan_exclusions": [".zed"], "tab_size": 8 }"#,
+                },
+                "src": {
+                    "main.rs": "",
+                },
+            },
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+
+    cx.run_until_parked();
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree.read(cx).id(), rel_path("pkg/src/main.rs")), cx)
+        })
+        .await
+        .unwrap();
+    cx.update(|cx| {
+        assert_eq!(
+            LanguageSettings::for_buffer(&buffer.read(cx), cx)
+                .tab_size
+                .get(),
+            8
+        );
+    });
+
+    fs.rename(
+        path!("/dir/pkg").as_ref(),
+        path!("/outside/pkg").as_ref(),
+        fs::RenameOptions {
+            create_parents: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(
+            LanguageSettings::for_buffer(&buffer.read(cx), cx)
+                .tab_size
+                .get(),
+            4
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_retargeting_excluded_settings_symlink_clears_settings(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/"),
+        json!({
+            "dir": {
+                "src": {
+                    "main.rs": "",
+                },
+            },
+            "config-a": {
+                "settings.json": r#"{ "file_scan_exclusions": [".zed"], "tab_size": 8 }"#,
+            },
+            "config-b": {
+                "settings.json": r#"{ "file_scan_exclusions": [".zed"], "tab_size": 16 }"#,
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(path!("/dir/.zed").as_ref(), path!("/config-a").into())
+        .await
+        .unwrap();
+
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+
+    cx.run_until_parked();
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree.read(cx).id(), rel_path("src/main.rs")), cx)
+        })
+        .await
+        .unwrap();
+    cx.update(|cx| {
+        assert_eq!(
+            LanguageSettings::for_buffer(&buffer.read(cx), cx)
+                .tab_size
+                .get(),
+            8
+        );
+    });
+
+    fs.pause_events();
+    fs.remove_file(path!("/dir/.zed").as_ref(), Default::default())
+        .await
+        .unwrap();
+    fs.create_symlink(path!("/dir/.zed").as_ref(), path!("/config-b").into())
+        .await
+        .unwrap();
+    fs.unpause_events_and_flush();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(
+            LanguageSettings::for_buffer(&buffer.read(cx), cx)
+                .tab_size
+                .get(),
+            16
+        );
+    });
+
+    fs.remove_file(
+        path!("/config-b/settings.json").as_ref(),
         Default::default(),
     )
     .await
