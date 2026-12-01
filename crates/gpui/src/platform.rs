@@ -1893,11 +1893,9 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
-    fn remove_where(&self, _predicate: &mut dyn FnMut(&AtlasKey) -> bool) {}
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
 
-    fn texture_bytes(&self, _texture_id: AtlasTextureId) -> usize {
-        0
-    }
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
@@ -1917,9 +1915,7 @@ pub trait AtlasBackend {
 
     fn remove(&mut self, tile: AtlasTile);
 
-    fn texture_bytes(&self, _texture_id: AtlasTextureId) -> usize {
-        0
-    }
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
 }
 
 #[doc(hidden)]
@@ -3848,6 +3844,10 @@ mod atlas_tests {
 
         fn remove(&mut self, tile: AtlasTile) {
             self.removed_tiles.push(tile);
+        }
+
+        fn texture_bytes(&self, _texture_id: AtlasTextureId) -> usize {
+            0
         }
     }
 

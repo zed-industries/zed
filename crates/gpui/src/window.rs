@@ -11798,6 +11798,10 @@ mod tests {
             self.keys.lock().remove(key);
         }
 
+        fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+            self.keys.lock().retain(|key, _| !predicate(key));
+        }
+
         fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
             let has_tile = self
                 .keys

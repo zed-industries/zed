@@ -2306,9 +2306,6 @@ impl App {
         loop {
             self.release_dropped_entities();
             self.release_dropped_focus_handles();
-            for window in self.windows.values_mut().flatten() {
-                window.reap_dropped_images();
-            }
             if let Some(effect) = self.pending_effects.pop_front() {
                 match effect {
                     Effect::Notify { emitter } => {
@@ -2358,7 +2355,8 @@ impl App {
                 }
 
                 if self.pending_effects.is_empty() {
-                    for window in self.windows.values().filter_map(|window| window.as_deref()) {
+                    for window in self.windows.values_mut().flatten() {
+                        window.reap_dropped_images();
                         if window.invalidator.is_dirty()
                             || window.needs_present.get()
                             || !window.next_frame_callbacks.borrow().is_empty()
