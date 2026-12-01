@@ -7,8 +7,8 @@ use anyhow::Result;
 use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use editor::{
-    EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, actions::GoToHunk,
-    multibuffer_context_lines, scroll::Autoscroll,
+    DiffStyleControls, EditorEvent, EditorSettings, SelectionEffects, SplittableEditor,
+    actions::GoToHunk, multibuffer_context_lines, scroll::Autoscroll,
 };
 use futures::{FutureExt as _, StreamExt as _, stream};
 use futures_lite::future::yield_now;
@@ -17,7 +17,10 @@ use gpui::{
     App, AppContext as _, AsyncWindowContext, Entity, EventEmitter, FocusHandle, Focusable, Render,
     SharedString, Subscription, Task, WeakEntity,
 };
-use language::{Anchor, Buffer, BufferId, Capability, OffsetRangeExt};
+use language::{
+    Anchor, Buffer, BufferId, Capability, OffsetRangeExt,
+    language_settings::{LanguageSettings, WhitespaceDiffMode},
+};
 use multi_buffer::{MultiBuffer, PathKey};
 use project::{
     ConflictSet, Project, ProjectPath,
@@ -153,6 +156,7 @@ impl DiffMultibuffer {
             was_group_by = group_by;
             was_tree_view = tree_view;
             was_collapse_untracked_diff = is_collapse_untracked_diff;
+            cx.notify();
         })
         .detach();
 
@@ -177,6 +181,29 @@ impl DiffMultibuffer {
                 Subscription::join(editor_subscription, review_comment_subscription),
             ),
         }
+    }
+
+    pub(crate) fn has_hidden_whitespace_changes(&self, cx: &App) -> bool {
+        self.multibuffer.read(cx).is_empty()
+            && self.buffer_subscriptions.values().any(|subscription| {
+                let snapshot = subscription._diff.read(cx).snapshot(cx);
+                !snapshot.is_empty() && snapshot.is_empty_for_whitespace(true)
+            })
+    }
+
+    pub(crate) fn is_whitespace_filtering_active(&self, cx: &App) -> bool {
+        let settings = if let Some(subscription) = self.buffer_subscriptions.values().next() {
+            let buffer = subscription.display_buffer.read(cx);
+            let language_name = buffer.language().map(|language| language.name());
+            LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx)
+        } else {
+            LanguageSettings::resolve(None, None, cx)
+        };
+        settings.whitespace_diff_mode != WhitespaceDiffMode::None
+            || self.buffer_subscriptions.values().any(|subscription| {
+                subscription._diff.read(cx).snapshot(cx).whitespace_diff_mode()
+                    != WhitespaceDiffMode::None
+            })
     }
 
     pub(crate) fn diff_base<'a>(&'a self, cx: &'a App) -> &'a DiffBase {
@@ -486,12 +513,17 @@ impl DiffMultibuffer {
         let diff_snapshot = diff.read(cx).snapshot(cx);
 
         let excerpt_ranges = {
-            let diff_hunk_ranges = diff_snapshot
-                .hunks_intersecting_range(
+            let mut diff_hunk_ranges: Vec<std::ops::Range<language::Point>> = diff_snapshot
+                .hunks_intersecting_range_for_whitespace(
                     Anchor::min_max_range_for_buffer(snapshot.remote_id()),
                     &snapshot,
+                    true,
                 )
-                .map(|diff_hunk| diff_hunk.buffer_range.to_point(&snapshot));
+                .map(|diff_hunk| diff_hunk.buffer_range.to_point(&snapshot))
+                .collect();
+            if diff_hunk_ranges.is_empty() && file_status.is_deleted() {
+                diff_hunk_ranges.push(language::Point::zero()..snapshot.max_point());
+            }
             let conflict_ranges = conflict_set.as_ref().and_then(|conflict_set| {
                 let conflicts = conflict_set.read(cx).snapshot();
                 let conflicts = conflicts
@@ -502,7 +534,7 @@ impl DiffMultibuffer {
                 (!conflicts.is_empty()).then_some(conflicts)
             });
 
-            conflict_ranges.unwrap_or_else(|| diff_hunk_ranges.collect())
+            conflict_ranges.unwrap_or(diff_hunk_ranges)
         };
 
         let buffer_id = snapshot.text.remote_id();
@@ -567,6 +599,7 @@ impl DiffMultibuffer {
             self.move_to_path(path_key, window, cx);
         }
 
+        cx.notify();
         needs_fold.then_some(buffer_id)
     }
 
@@ -922,17 +955,39 @@ impl Render for DiffMultibuffer {
                 } else {
                     None
                 };
+                let has_hidden_whitespace_changes = self.has_hidden_whitespace_changes(cx);
+                let empty_message = if has_hidden_whitespace_changes {
+                    SharedString::from("No visible changes (whitespace changes are hidden)")
+                } else {
+                    empty_label
+                };
                 el.child(
                     v_flex()
                         .gap_1()
-                        .child(h_flex().justify_around().child(Label::new(empty_label)))
-                        .map(|el| match remote_button {
-                            Some(button) => el.child(h_flex().justify_around().child(button)),
-                            None => el.child(
-                                h_flex()
-                                    .justify_around()
-                                    .child(Label::new("Remote up to date")),
-                            ),
+                        .child(h_flex().justify_around().child(Label::new(empty_message)))
+                        .when(has_hidden_whitespace_changes, |el| {
+                            el.child(
+                                h_flex().justify_around().child(
+                                    Button::new("show-all-changes", "Show All Changes").on_click(
+                                        |_, _, cx| {
+                                            DiffStyleControls::set_whitespace_diff_mode(
+                                                WhitespaceDiffMode::None,
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                ),
+                            )
+                        })
+                        .when(!has_hidden_whitespace_changes, |el| {
+                            el.map(|el| match remote_button {
+                                Some(button) => el.child(h_flex().justify_around().child(button)),
+                                None => el.child(
+                                    h_flex()
+                                        .justify_around()
+                                        .child(Label::new("Remote up to date")),
+                                ),
+                            })
                         })
                         .child(
                             h_flex().justify_around().mt_1().child(

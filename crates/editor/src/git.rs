@@ -5,7 +5,7 @@ use ::git::{
     Oid, Restore, blame::BlameEntry, commit::ParsedCommitMessage, repository::RepoPath,
     status::FileStatus,
 };
-use buffer_diff::{BufferDiff, DiffHunkStatus, DiffHunkStatusKind};
+use buffer_diff::{BufferDiff, DiffHunkSelection, DiffHunkStatus, DiffHunkStatusKind};
 use project::git_store::Repository;
 
 #[derive(Clone)]
@@ -20,6 +20,21 @@ struct ResolvedDiffHunks {
     diff: Entity<BufferDiff>,
     buffer: Option<Entity<Buffer>>,
     hunks: Vec<ResolvedDiffHunk>,
+    use_whitespace_diff_mode: bool,
+}
+
+fn diff_hunk_selections(
+    hunks: &[ResolvedDiffHunk],
+    use_whitespace_diff_mode: bool,
+) -> Vec<DiffHunkSelection> {
+    hunks
+        .iter()
+        .map(|hunk| DiffHunkSelection {
+            buffer_range: hunk.buffer_range.clone(),
+            diff_base_byte_range: hunk.diff_base_byte_range.clone(),
+            use_whitespace_diff_mode,
+        })
+        .collect()
 }
 
 pub trait DiffHunkRenderer {
@@ -271,6 +286,7 @@ impl Editor {
         cx: &App,
     ) -> Vec<ResolvedDiffHunks> {
         let multibuffer = self.buffer().read(cx);
+        let use_whitespace_diff_mode = multibuffer.use_whitespace_diff_mode();
         let chunk_by = hunks.into_iter().chunk_by(|hunk| hunk.buffer_id);
         let mut resolved = Vec::new();
 
@@ -299,9 +315,10 @@ impl Editor {
                     let diff_base_byte_range =
                         hunk.diff_base_byte_range.start.0..hunk.diff_base_byte_range.end.0;
                     let Some(hunk) = diff_snapshot
-                        .hunks_intersecting_base_text_range(
+                        .hunks_intersecting_base_text_range_for_whitespace(
                             diff_base_byte_range.clone(),
                             diff_snapshot.buffer_snapshot(),
+                            use_whitespace_diff_mode,
                         )
                         .find(|hunk| hunk.diff_base_byte_range == diff_base_byte_range)
                     else {
@@ -330,6 +347,7 @@ impl Editor {
                     diff,
                     buffer,
                     hunks: resolved_hunks,
+                    use_whitespace_diff_mode,
                 });
             }
         }
@@ -491,8 +509,17 @@ impl Editor {
         }
     }
 
+    pub(crate) fn can_restore_diff_hunks(&self, cx: &App) -> bool {
+        !self.read_only(cx)
+            || self
+                .diff_hunk_action_target
+                .as_ref()
+                .and_then(|target| target.upgrade())
+                .is_some_and(|target| !target.read(cx).read_only(cx))
+    }
+
     pub fn git_restore(&mut self, _: &Restore, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only(cx) {
+        if !self.can_restore_diff_hunks(cx) {
             return;
         }
         let selections = self
@@ -868,7 +895,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only(cx) {
+        if !self.can_restore_diff_hunks(cx) {
             return;
         }
         let mut buffer_ids = HashSet::default();
@@ -897,7 +924,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only(cx) {
+        if !self.can_restore_diff_hunks(cx) {
             return;
         }
         let selections = self
@@ -1675,15 +1702,11 @@ impl Editor {
                     .iter()
                     .any(|hunk| hunk.status.has_secondary_hunk())
             };
-            let ranges = hunks
-                .hunks
-                .into_iter()
-                .map(|hunk| hunk.buffer_range)
-                .collect();
+            let selections = diff_hunk_selections(&hunks.hunks, hunks.use_whitespace_diff_mode);
             if stage {
-                operations.stage(hunks.diff, hunks.buffer, ranges, cx);
+                operations.stage(hunks.diff, hunks.buffer, selections, cx);
             } else {
-                operations.unstage(hunks.diff, hunks.buffer, ranges, cx);
+                operations.unstage(hunks.diff, hunks.buffer, selections, cx);
             }
         }
     }
@@ -1725,15 +1748,11 @@ impl Editor {
             {
                 continue;
             }
-            let ranges = hunks
-                .hunks
-                .into_iter()
-                .map(|hunk| hunk.buffer_range)
-                .collect();
+            let selections = diff_hunk_selections(&hunks.hunks, hunks.use_whitespace_diff_mode);
             if stage {
-                operations.stage(hunks.diff, hunks.buffer, ranges, cx);
+                operations.stage(hunks.diff, hunks.buffer, selections, cx);
             } else {
-                operations.unstage(hunks.diff, hunks.buffer, ranges, cx);
+                operations.unstage(hunks.diff, hunks.buffer, selections, cx);
             }
         }
     }
@@ -1751,7 +1770,10 @@ impl Editor {
         if let Some(target) = self.diff_hunk_action_target.clone() {
             target
                 .update(cx, |editor, cx| {
+                    let was_suppressed = editor.suppress_selection_callback;
+                    editor.set_suppress_selection_callback(true);
                     editor.restore_resolved_diff_hunks(hunks, window, cx);
+                    editor.set_suppress_selection_callback(was_suppressed);
                 })
                 .log_err();
             return;
@@ -1777,12 +1799,8 @@ impl Editor {
                 continue;
             }
             if operations.supports_unstaging() {
-                let ranges = hunks
-                    .hunks
-                    .iter()
-                    .map(|hunk| hunk.buffer_range.clone())
-                    .collect();
-                operations.unstage(hunks.diff.clone(), hunks.buffer.clone(), ranges, cx);
+                let selections = diff_hunk_selections(&hunks.hunks, hunks.use_whitespace_diff_mode);
+                operations.unstage(hunks.diff.clone(), hunks.buffer.clone(), selections, cx);
             }
             restorable_hunks.push(hunks);
         }
@@ -2994,10 +3012,11 @@ impl EditorSnapshot {
             for hunk in self.buffer_snapshot().diff_hunks_in_range(
                 Point::new(query_rows.start.0, 0)..Point::new(query_rows.end.0, 0),
             ) {
-                // Include deleted hunks that are adjacent to the query range, because
+                // Include empty hunks (deleted hunks on RHS, or pure insertions on
+                // split LHS) that are adjacent to the query range, because
                 // otherwise they would be missed.
                 let mut intersects_range = hunk.row_range.overlaps(&query_rows);
-                if hunk.status().is_deleted() {
+                if hunk.row_range.is_empty() {
                     intersects_range |= hunk.row_range.start == query_rows.end;
                     intersects_range |= hunk.row_range.end == query_rows.start;
                 }

@@ -18,12 +18,13 @@ use git::{
 use gpui::{
     AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
-    PromptLevel, Render, ScrollHandle, StatefulInteractiveElement as _, Styled, Task, WeakEntity,
-    Window, actions,
+    PromptLevel, Render, ScrollHandle, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    WeakEntity, Window, actions,
 };
 use language::{
     Buffer, BufferId, Capability, DiskState, File, LanguageRegistry, LineEnding,
     OffsetRangeExt as _, ReplicaId, Rope, TextBuffer,
+    language_settings::{LanguageSettings, WhitespaceDiffMode},
 };
 use markdown::{Markdown, MarkdownElement, MarkdownStyle};
 use multi_buffer::PathKey;
@@ -31,7 +32,7 @@ use project::{
     Project, ProjectPath, WorktreeId,
     git_store::{CommitDiff, CommitFile, Repository, UnshallowState},
 };
-use settings::{DiffViewStyle, Settings};
+use settings::{DiffViewStyle, Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
     path::PathBuf,
@@ -90,7 +91,22 @@ pub struct CommitView {
     is_shallow_boundary: bool,
     file_filter: Option<RepoPath>,
     reveal_file: Option<RepoPath>,
+    loaded_files: Vec<CommitLoadedFile>,
+    _settings_subscription: Subscription,
+    _recalculate_diffs_task: Task<()>,
     _load_diff_task: Task<Result<()>>,
+}
+
+#[derive(Clone)]
+struct CommitLoadedFile {
+    path: PathKey,
+    buffer: Entity<Buffer>,
+    diff: Entity<BufferDiff>,
+    old_text: Option<String>,
+    is_binary: bool,
+    is_deleted: bool,
+    last_whitespace_diff_mode: WhitespaceDiffMode,
+    last_word_diff_enabled: bool,
 }
 
 pub(crate) struct GitBlob {
@@ -449,6 +465,8 @@ impl CommitView {
             })
         });
 
+        let settings_subscription = Self::observe_settings(cx);
+
         Self {
             commit,
             editor,
@@ -464,7 +482,118 @@ impl CommitView {
             is_shallow_boundary,
             file_filter,
             reveal_file,
+            loaded_files: Vec::new(),
+            _settings_subscription: settings_subscription,
+            _recalculate_diffs_task: Task::ready(()),
             _load_diff_task: load_diff_task,
+        }
+    }
+
+    fn observe_settings(cx: &mut Context<Self>) -> Subscription {
+        cx.observe_global::<SettingsStore>(|_, cx| {
+            let commit_view = cx.weak_entity();
+            // Run after the current SettingsStore notification wave so every Buffer has
+            // refreshed its cached resolved_settings before we resolve and re-diff.
+            cx.defer(move |cx| {
+                let Some(commit_view) = commit_view.upgrade() else {
+                    return;
+                };
+                commit_view.update(cx, |this, cx| {
+                    this.recalculate_diffs_for_current_settings(cx);
+                });
+            });
+        })
+    }
+
+    fn recalculate_diffs_for_current_settings(&mut self, cx: &mut Context<Self>) {
+        let mut files_to_update = Vec::new();
+        for file in &self.loaded_files {
+            if file.is_binary {
+                continue;
+            }
+            let buffer = file.buffer.read(cx);
+            let language_name = buffer.language().map(|language| language.name());
+            let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
+            if settings.whitespace_diff_mode != file.last_whitespace_diff_mode
+                || settings.word_diff_enabled != file.last_word_diff_enabled
+            {
+                files_to_update.push((
+                    file.clone(),
+                    settings.whitespace_diff_mode,
+                    settings.word_diff_enabled,
+                ));
+            }
+        }
+        if files_to_update.is_empty() {
+            return;
+        }
+        self._recalculate_diffs_task = cx.spawn(async move |commit_view, cx| {
+            let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
+            for (file, whitespace_diff_mode, word_diff_enabled) in files_to_update {
+                let (old_text_arc, buffer_snapshot) = cx.update(|cx| {
+                    (
+                        file.old_text.as_deref().map(Arc::<str>::from),
+                        file.buffer.read(cx).snapshot(),
+                    )
+                });
+                let update_task = file.diff.update(cx, |diff, cx| {
+                    diff.set_base_text(old_text_arc, buffer_snapshot.text.clone(), cx)
+                });
+                update_task.await;
+                let Ok(()) = commit_view.update(cx, |commit_view, cx| {
+                    let snapshot = file.buffer.read(cx).snapshot();
+                    let ranges = Self::excerpt_ranges_for_file(
+                        &snapshot,
+                        &file.diff,
+                        file.is_binary,
+                        file.is_deleted,
+                        cx,
+                    );
+                    commit_view.editor.update(cx, |editor, cx| {
+                        editor.update_excerpts_for_path(
+                            file.path.clone(),
+                            file.buffer.clone(),
+                            ranges,
+                            context_lines,
+                            file.diff.clone(),
+                            cx,
+                        );
+                    });
+                    if let Some(loaded_file) = commit_view
+                        .loaded_files
+                        .iter_mut()
+                        .find(|loaded| loaded.diff.entity_id() == file.diff.entity_id())
+                    {
+                        loaded_file.last_whitespace_diff_mode = whitespace_diff_mode;
+                        loaded_file.last_word_diff_enabled = word_diff_enabled;
+                    }
+                    cx.notify();
+                }) else {
+                    break;
+                };
+            }
+        });
+    }
+
+    fn excerpt_ranges_for_file(
+        snapshot: &language::BufferSnapshot,
+        buffer_diff: &Entity<BufferDiff>,
+        is_binary: bool,
+        is_deleted: bool,
+        cx: &App,
+    ) -> Vec<std::ops::Range<language::Point>> {
+        if is_binary || is_deleted {
+            vec![language::Point::zero()..snapshot.max_point()]
+        } else {
+            let diff_snapshot = buffer_diff.read(cx).snapshot(cx);
+            if diff_snapshot.is_empty() {
+                vec![language::Point::zero()..snapshot.max_point()]
+            } else {
+                diff_snapshot
+                    .hunks_for_whitespace(snapshot, true)
+                    .map(|hunk| hunk.buffer_range.to_point(snapshot))
+                    .collect()
+            }
         }
     }
 
@@ -526,6 +655,7 @@ impl CommitView {
             worktree_status: StatusCode::Unmodified,
         });
 
+        let old_text_for_reload = old_text.clone();
         let buffer_diff = if is_binary {
             cx.update(|_window, cx| {
                 let snapshot = buffer.read(cx).snapshot();
@@ -543,29 +673,44 @@ impl CommitView {
             build_buffer_diff(old_text, &buffer, language_registry, cx).await?
         };
 
-        let (excerpt_ranges, path) = cx.update(|_window, cx| {
-            let snapshot = buffer.read(cx).snapshot();
-            let path = PathKey::with_sort_prefix(
-                FILE_NAMESPACE_SORT_PREFIX,
-                snapshot.file().unwrap().path().clone(),
-            );
-
-            let ranges = if is_binary {
-                vec![language::Point::zero()..snapshot.max_point()]
-            } else {
+        let (excerpt_ranges, path, last_whitespace_diff_mode, last_word_diff_enabled) =
+            cx.update(|_window, cx| {
+                let buffer_ref = buffer.read(cx);
+                let snapshot = buffer_ref.snapshot();
                 let diff_snapshot = buffer_diff.read(cx).snapshot(cx);
-                let mut hunks = diff_snapshot.hunks(&snapshot).peekable();
+                let path = PathKey::with_sort_prefix(
+                    FILE_NAMESPACE_SORT_PREFIX,
+                    snapshot.file().unwrap().path().clone(),
+                );
 
-                if hunks.peek().is_none() {
-                    vec![language::Point::zero()..snapshot.max_point()]
-                } else {
-                    hunks
-                        .map(|hunk| hunk.buffer_range.to_point(&snapshot))
-                        .collect::<Vec<_>>()
-                }
-            };
+                let ranges = Self::excerpt_ranges_for_file(
+                    &snapshot,
+                    &buffer_diff,
+                    is_binary,
+                    is_deleted,
+                    cx,
+                );
 
-            (ranges, path)
+                (
+                    ranges,
+                    path,
+                    diff_snapshot.whitespace_diff_mode(),
+                    diff_snapshot.word_diff_enabled(),
+                )
+            })?;
+
+        commit_view.update_in(cx, |commit_view, _, cx| {
+            commit_view.loaded_files.push(CommitLoadedFile {
+                path: path.clone(),
+                buffer: buffer.clone(),
+                diff: buffer_diff.clone(),
+                old_text: old_text_for_reload,
+                is_binary,
+                is_deleted,
+                last_whitespace_diff_mode,
+                last_word_diff_enabled,
+            });
+            commit_view.recalculate_diffs_for_current_settings(cx);
         })?;
 
         // Batch the insertion of excerpts and yield between batches, to avoid
@@ -1305,8 +1450,12 @@ async fn build_buffer_diff(
     let language = cx.update(|_, cx| buffer.read(cx).language().cloned())?;
     let buffer = cx.update(|_, cx| buffer.read(cx).snapshot())?;
 
-    let diff =
-        cx.new(|cx| BufferDiff::new(&buffer.text, language, Some(language_registry.clone()), cx));
+    let diff = cx.new(|cx| {
+        let mut diff =
+            BufferDiff::new(&buffer.text, language, Some(language_registry.clone()), cx);
+        diff.set_file(buffer.file().cloned());
+        diff
+    });
 
     diff.update(cx, |diff, cx| {
         diff.set_base_text(
@@ -1471,6 +1620,7 @@ impl Item for CommitView {
         let multibuffer = self.multibuffer.clone();
         Task::ready(Some(cx.new(|cx| {
             let commit_view = cx.weak_entity();
+            let settings_subscription = Self::observe_settings(cx);
             let editor = cx.new({
                 let file_statuses = file_statuses.clone();
                 let project = project.clone();
@@ -1507,6 +1657,7 @@ impl Item for CommitView {
                     cx,
                 )
             });
+            let loaded_files = self.loaded_files.clone();
             Self {
                 editor,
                 message,
@@ -1522,6 +1673,9 @@ impl Item for CommitView {
                 is_shallow_boundary: self.is_shallow_boundary,
                 file_filter: self.file_filter.clone(),
                 reveal_file: self.reveal_file.clone(),
+                loaded_files,
+                _settings_subscription: settings_subscription,
+                _recalculate_diffs_task: Task::ready(()),
                 _load_diff_task: Task::ready(Ok(())),
             }
         })))
@@ -1550,11 +1704,17 @@ impl Render for CommitView {
 
 pub struct CommitViewToolbar {
     commit_view: Option<WeakEntity<CommitView>>,
+    _commit_view_subscription: Option<Subscription>,
 }
 
 impl CommitViewToolbar {
-    pub fn new() -> Self {
-        Self { commit_view: None }
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
+        Self {
+            commit_view: None,
+            _commit_view_subscription: None,
+        }
     }
 }
 
@@ -1654,9 +1814,11 @@ impl ToolbarItemView for CommitViewToolbar {
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
         if let Some(entity) = active_pane_item.and_then(|i| i.act_as::<CommitView>(cx)) {
+            self._commit_view_subscription = Some(cx.observe(&entity, |_, _, cx| cx.notify()));
             self.commit_view = Some(entity.downgrade());
             return ToolbarItemLocation::PrimaryRight;
         }
+        self._commit_view_subscription = None;
         self.commit_view = None;
         ToolbarItemLocation::Hidden
     }
@@ -2265,5 +2427,233 @@ mod tests {
         )
         .with_highlights_query("(emphasis) @emphasis")
         .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_commit_view_whitespace_diff_modes_and_case_15b(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".git": {} })).await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+
+        let commit = CommitDetails {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            message: "Whitespace diff test".into(),
+            ..Default::default()
+        };
+        let commit_diff = CommitDiff {
+            files: vec![
+                CommitFile {
+                    path: RepoPath::new("a_whitespace.rs").unwrap(),
+                    old_text: Some("fn foo() {}\n".into()),
+                    new_text: Some("    fn foo() {}  \n".into()),
+                    is_binary: false,
+                },
+                CommitFile {
+                    path: RepoPath::new("b_process.rs").unwrap(),
+                    old_text: Some(
+                        "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n"
+                            .into(),
+                    ),
+                    new_text: Some(
+                        "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\n"
+                            .into(),
+                    ),
+                    is_binary: false,
+                },
+                CommitFile {
+                    path: RepoPath::new("c_deleted_empty.rs").unwrap(),
+                    old_text: Some("".into()),
+                    new_text: None,
+                    is_binary: false,
+                },
+            ],
+            is_shallow_boundary: false,
+        };
+
+        let commit_view = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let commit_view = cx.new(|cx| {
+                CommitView::new(
+                    commit,
+                    commit_diff,
+                    repository,
+                    project.clone(),
+                    workspace_entity,
+                    CommitViewOptions::default(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(commit_view.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            commit_view
+        });
+        cx.run_until_parked();
+
+        // In default `None` mode: all 3 files present, 1+3=4 additions, 1+3=4 deletions.
+        commit_view.read_with(cx, |view, cx| {
+            assert_eq!(view.calculate_changed_lines(cx), (4, 4));
+            assert_eq!(view.multibuffer.read(cx).all_buffers().len(), 3);
+        });
+
+        // Switch to `TrimWhitespace`: a_whitespace.rs hides, b_process.rs narrows to (1, 1),
+        // and c_deleted_empty.rs stays visible (Case 15b).
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(WhitespaceDiffMode::TrimWhitespace);
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        commit_view.read_with(cx, |view, cx| {
+            assert_eq!(view.calculate_changed_lines(cx), (1, 1));
+            let mut paths = view
+                .multibuffer
+                .read(cx)
+                .all_buffers()
+                .into_iter()
+                .filter_map(|buffer| {
+                    buffer
+                        .read(cx)
+                        .file()
+                        .map(|file| file.path().as_unix_str().to_string())
+                })
+                .collect::<Vec<_>>();
+            paths.sort();
+            assert_eq!(
+                paths,
+                vec!["b_process.rs".to_string(), "c_deleted_empty.rs".to_string()]
+            );
+        });
+
+        // Switching back to `None` restores `a_whitespace.rs`.
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(WhitespaceDiffMode::None);
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        commit_view.read_with(cx, |view, cx| {
+            assert_eq!(view.calculate_changed_lines(cx), (4, 4));
+            assert_eq!(view.multibuffer.read(cx).all_buffers().len(), 3);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_view_settings_change_during_initial_load(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".git": {} })).await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+
+        let commit = CommitDetails {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            message: "Whitespace diff race test".into(),
+            ..Default::default()
+        };
+        let commit_diff = CommitDiff {
+            files: vec![
+                CommitFile {
+                    path: RepoPath::new("ws.rs").unwrap(),
+                    old_text: Some("fn foo() {}\n".into()),
+                    new_text: Some("    fn foo() {}  \n".into()),
+                    is_binary: false,
+                },
+                CommitFile {
+                    path: RepoPath::new("mixed.rs").unwrap(),
+                    old_text: Some("let a = 1;\nlet b = 2;\n".into()),
+                    new_text: Some("  let a = 1;\n  let b = 20;\n".into()),
+                    is_binary: false,
+                },
+            ],
+            is_shallow_boundary: false,
+        };
+
+        let commit_view = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let commit_view = cx.new(|cx| {
+                CommitView::new(
+                    commit,
+                    commit_diff,
+                    repository,
+                    project.clone(),
+                    workspace_entity,
+                    CommitViewOptions::default(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(commit_view.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            commit_view
+        });
+
+        // Toggle `whitespace_diff_mode` immediately while `append_commit_file` tasks are in flight.
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(WhitespaceDiffMode::TrimWhitespace);
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        commit_view.read_with(cx, |view, cx| {
+            assert_eq!(view.calculate_changed_lines(cx), (1, 1));
+            let paths: Vec<_> = view
+                .multibuffer
+                .read(cx)
+                .all_buffers()
+                .into_iter()
+                .filter_map(|buffer| {
+                    buffer
+                        .read(cx)
+                        .file()
+                        .map(|file| file.path().as_unix_str().to_string())
+                })
+                .collect();
+            assert_eq!(paths, vec!["mixed.rs".to_string()]);
+        });
     }
 }

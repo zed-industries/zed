@@ -26,7 +26,7 @@ use project::{
         diff_buffer_list::{self, DiffBase},
     },
 };
-use settings::{GitDiffBaseSetting, Settings};
+use settings::{GitDiffBaseSetting, Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
     sync::Arc,
@@ -697,11 +697,17 @@ impl SerializableItem for BranchDiff {
 
 pub struct BranchDiffToolbar {
     branch_diff: Option<WeakEntity<BranchDiff>>,
+    _branch_diff_subscription: Option<Subscription>,
 }
 
 impl BranchDiffToolbar {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
-        Self { branch_diff: None }
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
+        Self {
+            branch_diff: None,
+            _branch_diff_subscription: None,
+        }
     }
 
     fn branch_diff(&self, _: &App) -> Option<Entity<BranchDiff>> {
@@ -731,9 +737,12 @@ impl ToolbarItemView for BranchDiffToolbar {
         self.branch_diff = active_pane_item
             .and_then(|item| item.act_as::<BranchDiff>(cx))
             .map(|entity| entity.downgrade());
-        if self.branch_diff.is_some() {
+        if let Some(branch_diff) = self.branch_diff(cx) {
+            let diff = branch_diff.read(cx).diff.clone();
+            self._branch_diff_subscription = Some(cx.observe(&diff, |_, _, cx| cx.notify()));
             ToolbarItemLocation::PrimaryRight
         } else {
+            self._branch_diff_subscription = None;
             ToolbarItemLocation::Hidden
         }
     }
@@ -1259,5 +1268,104 @@ mod tests {
 
         assert_eq!(active_base_ref, "origin/main");
         assert_eq!(base_refs, vec!["origin/main", "topic"]);
+    }
+
+    #[gpui::test]
+    async fn test_branch_diff_whitespace_filtering_and_case_15b(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "whitespace.rs": "    fn spaced() {}  \n",
+                "edited.rs": "fn run() {\n    let x = foo(\n        a,\n        b\n    );\n    let y = 20;\n}\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        cx.focus(&workspace);
+        cx.update(|window, cx| {
+            window.dispatch_action(DeployBranchDiff.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        fs.set_head_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("whitespace.rs", "fn spaced() {}\n".into()),
+                (
+                    "edited.rs",
+                    "fn run() {\n    let x = foo(a, b);\n    let y = 10;\n}\n".into(),
+                ),
+            ],
+            "sha",
+        );
+        fs.set_merge_base_content_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("whitespace.rs", "fn spaced() {}\n".into()),
+                (
+                    "edited.rs",
+                    "fn run() {\n    let x = foo(a, b);\n    let y = 10;\n}\n".into(),
+                ),
+                ("deleted_empty.rs", "".into()),
+            ],
+        );
+        cx.run_until_parked();
+
+        let branch_diff = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<BranchDiff>(cx).unwrap()
+        });
+        branch_diff.read_with(cx, |diff, cx| {
+            let paths = diff
+                .diff
+                .read(cx)
+                .excerpt_paths(cx)
+                .into_iter()
+                .map(|path| path.as_unix_str().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                vec![
+                    "deleted_empty.rs".to_string(),
+                    "edited.rs".to_string(),
+                    "whitespace.rs".to_string()
+                ]
+            );
+        });
+
+        // Under `IgnoreWhitespaceAndEmptyLines`, whitespace.rs hides while deleted_empty.rs remains visible (Case 15b),
+        // and edited.rs narrows to Case 11's single edited line.
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode = Some(
+                        language::language_settings::WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+                    );
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        branch_diff.read_with(cx, |diff, cx| {
+            let paths = diff
+                .diff
+                .read(cx)
+                .excerpt_paths(cx)
+                .into_iter()
+                .map(|path| path.as_unix_str().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                vec!["deleted_empty.rs".to_string(), "edited.rs".to_string()]
+            );
+            assert_eq!(diff.diff.read(cx).calculate_changed_lines(cx), (1, 1));
+        });
     }
 }

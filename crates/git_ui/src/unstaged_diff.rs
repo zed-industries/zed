@@ -19,7 +19,7 @@ use project::{
     git_store::diff_buffer_list::{DiffBase, DiffBufferList},
     project_settings::ProjectSettings,
 };
-use settings::Settings;
+use settings::{Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
     ops::Range,
@@ -534,7 +534,9 @@ pub struct UnstagedDiffToolbar {
 }
 
 impl UnstagedDiffToolbar {
-    pub fn new(workspace: &Workspace, _: &mut Context<Self>) -> Self {
+    pub fn new(workspace: &Workspace, cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
         Self {
             unstaged_diff: None,
             workspace: workspace.weak_handle(),
@@ -654,6 +656,7 @@ impl Render for UnstagedDiffToolbar {
         let diff = unstaged_diff.read(cx).diff.read(cx);
         let (additions, deletions) = diff.calculate_changed_lines(cx);
         let is_multibuffer_empty = diff.multibuffer().read(cx).is_empty();
+        let whitespace_filtering_active = diff.is_whitespace_filtering_active(cx);
 
         h_flex()
             .my_neg_1()
@@ -737,24 +740,184 @@ impl Render for UnstagedDiffToolbar {
                     ),
             )
             .child(Divider::vertical())
-            .child(
+            .child({
+                let stage_all_tooltip = if whitespace_filtering_active {
+                    "Stage All Changes (Including Filtered Whitespace)"
+                } else {
+                    "Stage All Changes"
+                };
                 Button::new("stage-all", "Stage All")
                     .width(rems_from_px(80_f32))
                     .disabled(!button_states.stage_all)
                     .tooltip(Tooltip::for_action_title_in(
-                        "Stage All Changes",
+                        stage_all_tooltip,
                         &StageAll,
                         &focus_handle,
                     ))
-                    .on_click(cx.listener(|this, _, window, cx| this.stage_all(window, cx))),
-            )
+                    .on_click(cx.listener(|this, _, window, cx| this.stage_all(window, cx)))
+            })
             .child(Divider::vertical())
-            .child(
-                Button::new("restore-all", "Restore All")
-                    .width(rems_from_px(80_f32))
+            .child({
+                let (restore_label, restore_tooltip, restore_width) = if whitespace_filtering_active
+                {
+                    (
+                        "Restore Visible",
+                        "Restore All Visible Changes",
+                        rems_from_px(108_f32),
+                    )
+                } else {
+                    ("Restore All", "Restore All Changes", rems_from_px(80_f32))
+                };
+                Button::new("restore-all", restore_label)
+                    .width(restore_width)
                     .disabled(!button_states.restore_all)
-                    .tooltip(Tooltip::text("Restore All Changes"))
-                    .on_click(cx.listener(|this, _, window, cx| this.restore_all(window, cx))),
-            )
+                    .tooltip(Tooltip::text(restore_tooltip))
+                    .on_click(cx.listener(|this, _, window, cx| this.restore_all(window, cx)))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use project::FakeFs;
+    use serde_json::json;
+    use settings::{DiffViewStyle, SettingsStore};
+    use std::path::Path;
+    use unindent::Unindent as _;
+    use util::path;
+    use workspace::MultiWorkspace;
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Unified);
+                });
+            });
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            crate::init(cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_whitespace_diff_unstaged_diff_restore_visible_and_case_15b(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let index_contents = r#"
+            fn process() {
+                let a = 1;
+                let b = 2;
+                let c = 3;
+            }
+        "#
+        .unindent();
+        let worktree_contents = r#"
+            fn process() {
+                    let a = 1;
+                    let b = 20;
+                    let c = 3;
+            }
+        "#
+        .unindent();
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "process.rs": worktree_contents,
+                "whitespace_only.rs": "  fn space_only() {}  \n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("process.rs", index_contents),
+                ("whitespace_only.rs", "fn space_only() {}\n".into()),
+                ("deleted_empty.rs", "".into()),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(language::language_settings::WhitespaceDiffMode::TrimWhitespace);
+                });
+            });
+        });
+
+        let unstaged_diff = cx.new_window_entity(|window, cx| {
+            UnstagedDiff::new(project_test_project(&workspace, cx), workspace.clone(), window, cx)
+        });
+        cx.run_until_parked();
+
+        // Deleted empty file stays visible; whitespace_only.rs is hidden; Restore Visible reverts only row 2..3.
+        unstaged_diff.read_with(cx, |diff, cx| {
+            assert!(diff.diff.read(cx).is_whitespace_filtering_active(cx));
+            let paths = diff
+                .diff
+                .read(cx)
+                .excerpt_paths(cx)
+                .into_iter()
+                .map(|path| path.as_unix_str().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                vec!["deleted_empty.rs".to_string(), "process.rs".to_string()]
+            );
+        });
+
+        let toolbar = workspace.update(cx, |workspace, cx| {
+            cx.new(|cx| UnstagedDiffToolbar::new(workspace, cx))
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(unstaged_diff.clone()), None, true, window, cx);
+        });
+        cx.run_until_parked();
+
+        let project_for_save = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let active_item = workspace.active_item(cx);
+            toolbar.update(cx, |toolbar, cx| {
+                toolbar.set_active_pane_item(active_item.as_deref(), window, cx);
+                toolbar.restore_all(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        unstaged_diff
+            .update_in(cx, |diff, window, cx| {
+                diff.save(SaveOptions::default(), project_for_save, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        // Row 2..3 reverted; re-indented rows 1 and 3 and whitespace_only.rs are untouched!
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync("/project/process.rs").unwrap()).unwrap(),
+            "fn process() {\n        let a = 1;\n    let b = 2;\n        let c = 3;\n}\n"
+        );
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync("/project/whitespace_only.rs").unwrap()).unwrap(),
+            "  fn space_only() {}  \n"
+        );
+    }
+
+    fn project_test_project(workspace: &Entity<Workspace>, cx: &App) -> Entity<Project> {
+        workspace.read(cx).project().clone()
     }
 }

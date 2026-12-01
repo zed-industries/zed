@@ -431,6 +431,16 @@
   //
   // Default: 100
   "minimum_split_diff_width": 100,
+  // Controls how whitespace differences are handled in dedicated diff views.
+  //
+  // Options:
+  // - "none": Treat all whitespace as significant.
+  // - "trim_whitespace": Ignore leading and trailing spaces and tabs on each line.
+  // - "ignore_whitespace": Ignore horizontal whitespace differences anywhere within lines.
+  // - "ignore_whitespace_and_empty_lines": Ignore all horizontal whitespace, empty lines, and token-preserving line wraps/joins.
+  //
+  // Default: "none"
+  "whitespace_diff_mode": "none",
   // Show method signatures in the editor, when inside parentheses.
   "auto_signature_help": false,
   // Whether to automatically detect the language of an untitled buffer from its contents.

@@ -18,7 +18,10 @@ use gpui::{
     Action, App, AppContext as _, AsyncApp, Context, Empty, Entity, EventEmitter, FocusHandle,
     Focusable, HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
 };
-use language::{Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point};
+use language::{
+    Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point,
+    language_settings::{LanguageSettings, WhitespaceDiffMode},
+};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
 use project::{
     Project, ProjectPath,
@@ -66,6 +69,9 @@ pub struct SoloDiffView {
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     load_diff_base_task: Option<LoadDiffTask>,
+    last_whitespace_diff_mode: WhitespaceDiffMode,
+    had_visible_hunks: bool,
+    _diff_subscription: Subscription,
     _settings_subscription: Subscription,
 }
 
@@ -238,6 +244,9 @@ impl SoloDiffView {
             editor
         });
 
+        let (last_whitespace_diff_mode, had_visible_hunks, diff_subscription) =
+            Self::subscribe_to_diff(&loaded_diff_buffer.diff, cx);
+
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
@@ -263,6 +272,9 @@ impl SoloDiffView {
             workspace: workspace.downgrade(),
             showing_full_file,
             load_diff_base_task: None,
+            last_whitespace_diff_mode,
+            had_visible_hunks,
+            _diff_subscription: diff_subscription,
             _settings_subscription: settings_subscription,
         }
     }
@@ -314,20 +326,22 @@ impl SoloDiffView {
         let buffer = buffer.read(cx);
         diff.read(cx)
             .snapshot(cx)
-            .hunks_intersecting_range(
+            .hunks_intersecting_range_for_whitespace(
                 Anchor::min_for_buffer(buffer.remote_id())
                     ..Anchor::max_for_buffer(buffer.remote_id()),
                 buffer,
+                true,
             )
             .map(|diff_hunk| diff_hunk.buffer_range.to_point(buffer))
             .collect()
     }
 
-    fn set_showing_full_file(&mut self, showing_full_file: bool, cx: &mut Context<Self>) {
-        if self.showing_full_file == showing_full_file {
-            return;
-        }
-
+    fn refresh_excerpts(
+        &mut self,
+        showing_full_file: bool,
+        reset_excerpts: bool,
+        cx: &mut Context<Self>,
+    ) {
         let display_buffer = self.loaded_diff_buffer.display_buffer.clone();
         let diff = self.loaded_diff_buffer.diff.clone();
         let (ranges, context_line_count) =
@@ -335,19 +349,31 @@ impl SoloDiffView {
 
         self.editor.update(cx, |editor, cx| {
             let path = PathKey::for_buffer(&display_buffer, cx);
-            editor.remove_excerpts_for_path(path.clone(), cx);
-            editor.update_excerpts_for_path(
-                path,
-                display_buffer,
-                ranges,
-                context_line_count,
-                diff,
-                cx,
-            );
+            if reset_excerpts || ranges.is_empty() {
+                editor.remove_excerpts_for_path(path.clone(), cx);
+            }
+            if !ranges.is_empty() {
+                editor.update_excerpts_for_path(
+                    path,
+                    display_buffer,
+                    ranges,
+                    context_line_count,
+                    diff,
+                    cx,
+                );
+            }
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
             });
         });
+    }
+
+    fn set_showing_full_file(&mut self, showing_full_file: bool, cx: &mut Context<Self>) {
+        if self.showing_full_file == showing_full_file {
+            return;
+        }
+
+        self.refresh_excerpts(showing_full_file, true, cx);
 
         self.showing_full_file = showing_full_file;
         cx.notify();
@@ -535,14 +561,16 @@ impl SoloDiffView {
 
         self.editor.update(cx, |editor, cx| {
             editor.remove_excerpts_for_path(previous_path, cx);
-            editor.update_excerpts_for_path(
-                PathKey::for_buffer(&display_buffer, cx),
-                display_buffer,
-                ranges,
-                context_line_count,
-                diff,
-                cx,
-            );
+            if !ranges.is_empty() {
+                editor.update_excerpts_for_path(
+                    PathKey::for_buffer(&display_buffer, cx),
+                    display_buffer,
+                    ranges,
+                    context_line_count,
+                    diff,
+                    cx,
+                );
+            }
             editor.set_diff_hunk_renderer(Some(renderer), cx);
             editor.rhs_editor().update(cx, |editor, cx| {
                 let snapshot = editor.snapshot(window, cx);
@@ -559,10 +587,45 @@ impl SoloDiffView {
             })
         });
 
+        let (last_whitespace_diff_mode, had_visible_hunks, diff_subscription) =
+            Self::subscribe_to_diff(&loaded_diff_buffer.diff, cx);
         self.diff_base = diff_base;
         self.loaded_diff_buffer = loaded_diff_buffer;
+        self.last_whitespace_diff_mode = last_whitespace_diff_mode;
+        self.had_visible_hunks = had_visible_hunks;
+        self._diff_subscription = diff_subscription;
 
         cx.notify();
+    }
+
+    fn subscribe_to_diff(
+        diff: &Entity<buffer_diff::BufferDiff>,
+        cx: &mut Context<Self>,
+    ) -> (WhitespaceDiffMode, bool, Subscription) {
+        let (last_whitespace_diff_mode, had_visible_hunks) = {
+            let snapshot = diff.read(cx).snapshot(cx);
+            (
+                snapshot.whitespace_diff_mode(),
+                !snapshot.is_empty_for_whitespace(true),
+            )
+        };
+        let subscription = cx.subscribe(diff, |this, diff, event, cx| {
+            if matches!(event, buffer_diff::BufferDiffEvent::DiffChanged(_)) {
+                let snapshot = diff.read(cx).snapshot(cx);
+                let next_whitespace_diff_mode = snapshot.whitespace_diff_mode();
+                let has_visible_hunks = !snapshot.is_empty_for_whitespace(true);
+                let should_refresh = !this.showing_full_file
+                    && (next_whitespace_diff_mode != this.last_whitespace_diff_mode
+                        || has_visible_hunks != this.had_visible_hunks);
+                this.last_whitespace_diff_mode = next_whitespace_diff_mode;
+                this.had_visible_hunks = has_visible_hunks;
+                if should_refresh {
+                    this.refresh_excerpts(false, false, cx);
+                }
+                cx.notify();
+            }
+        });
+        (last_whitespace_diff_mode, had_visible_hunks, subscription)
     }
 
     /// Loads the diff for the given [`DiffBase`] and, once ready, applies it to
@@ -655,6 +718,41 @@ impl SoloDiffView {
             None => {
                 solo_diff_view.update(cx, |view, cx| view.load_diff_base(diff_base, window, cx))
             }
+        }
+    }
+
+    pub(crate) fn is_whitespace_filtering_active(&self, cx: &App) -> bool {
+        let buffer = self.loaded_diff_buffer.main_buffer.read(cx);
+        let language_name = buffer.language().map(|language| language.name());
+        LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx).whitespace_diff_mode
+            != WhitespaceDiffMode::None
+            || self
+                .loaded_diff_buffer
+                .diff
+                .read(cx)
+                .snapshot(cx)
+                .whitespace_diff_mode()
+                != WhitespaceDiffMode::None
+    }
+
+    pub(crate) fn toolbar_diff_stat(&self, cx: &App) -> Option<(usize, usize)> {
+        if self.is_whitespace_filtering_active(cx) {
+            let (added, deleted) = self
+                .loaded_diff_buffer
+                .diff
+                .read(cx)
+                .changed_row_counts_for_whitespace(true);
+            ((added, deleted) != (0, 0)).then_some((added as usize, deleted as usize))
+        } else {
+            self.repository
+                .read(cx)
+                .status_for_path(&self.repo_path)
+                .and_then(|entry| match self.diff_base {
+                    DiffBase::Staged => entry.staged_diff_stat,
+                    DiffBase::Index => entry.unstaged_diff_stat,
+                    _ => entry.diff_stat,
+                })
+                .map(|stat| (stat.added as usize, stat.deleted as usize))
         }
     }
 }
@@ -860,8 +958,34 @@ impl Item for SoloDiffView {
 }
 
 impl Render for SoloDiffView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.editor.clone()
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_empty = self.editor.read(cx).rhs_editor().read(cx).is_empty(cx);
+        let diff_snapshot = self.loaded_diff_buffer.diff.read(cx).snapshot(cx);
+        let has_hidden_whitespace_changes = !self.showing_full_file
+            && is_empty
+            && !diff_snapshot.is_empty()
+            && diff_snapshot.is_empty_for_whitespace(true);
+        if has_hidden_whitespace_changes {
+            let focus_handle = self.editor.focus_handle(cx);
+            return v_flex()
+                .track_focus(&focus_handle)
+                .key_context("EmptyPane")
+                .bg(cx.theme().colors().editor_background)
+                .size_full()
+                .justify_center()
+                .items_center()
+                .gap_1()
+                .child(Label::new(
+                    "No visible changes (whitespace changes are hidden)",
+                ))
+                .child(
+                    Button::new("show-all-changes", "Show All Changes").on_click(|_, _, cx| {
+                        DiffStyleControls::set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
+                    }),
+                )
+                .into_any_element();
+        }
+        self.editor.clone().into_any_element()
     }
 }
 
@@ -871,10 +995,13 @@ pub struct SoloDiffStyleToolbar {
 
 pub struct SoloDiffGitToolbar {
     solo_diff: Option<WeakEntity<SoloDiffView>>,
+    _solo_diff_subscription: Option<Subscription>,
 }
 
 impl SoloDiffStyleToolbar {
-    pub fn new(_: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
         Self { solo_diff: None }
     }
 
@@ -961,8 +1088,13 @@ impl Render for SoloDiffStyleToolbar {
 }
 
 impl SoloDiffGitToolbar {
-    pub fn new(_: &mut Context<Self>) -> Self {
-        Self { solo_diff: None }
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
+        Self {
+            solo_diff: None,
+            _solo_diff_subscription: None,
+        }
     }
 
     fn solo_diff(&self) -> Option<Entity<SoloDiffView>> {
@@ -1006,9 +1138,11 @@ impl ToolbarItemView for SoloDiffGitToolbar {
         self.solo_diff = active_pane_item
             .and_then(|item| item.act_as::<SoloDiffView>(cx))
             .map(|entity| entity.downgrade());
-        if self.solo_diff.is_some() {
+        if let Some(solo_diff) = self.solo_diff() {
+            self._solo_diff_subscription = Some(cx.observe(&solo_diff, |_, _, cx| cx.notify()));
             ToolbarItemLocation::PrimaryRight
         } else {
+            self._solo_diff_subscription = None;
             ToolbarItemLocation::Hidden
         }
     }
@@ -1443,24 +1577,17 @@ impl Render for SoloDiffGitToolbar {
         let diff_base_picker = render_diff_base_picker(&solo_diff, cx);
         let solo_diff = solo_diff.read(cx);
         let button_states = solo_diff.button_states(cx);
-        let status_entry = solo_diff
-            .repository
-            .read(cx)
-            .status_for_path(&solo_diff.repo_path);
-        let diff_stat = status_entry.and_then(|entry| match solo_diff.diff_base {
-            DiffBase::Staged => entry.staged_diff_stat,
-            DiffBase::Index => entry.unstaged_diff_stat,
-            _ => entry.diff_stat,
-        });
+        let whitespace_filtering_active = solo_diff.is_whitespace_filtering_active(cx);
+        let diff_stat = solo_diff.toolbar_diff_stat(cx);
         h_flex()
             .my_neg_1()
             .py_1()
             .gap_1p5()
             .flex_wrap()
             .justify_between()
-            .children(diff_stat.map(|stat| {
-                DiffStat::new("solo-diff-stat", stat.added as usize, stat.deleted as usize)
-            }))
+            .children(
+                diff_stat.map(|(added, deleted)| DiffStat::new("solo-diff-stat", added, deleted)),
+            )
             .child(Divider::vertical().ml_1())
             .child(diff_base_picker)
             .child(Divider::vertical())
@@ -1551,21 +1678,31 @@ impl Render for SoloDiffGitToolbar {
             )
             .child(Divider::vertical())
             .child(h_group_sm().child(if button_states.show_stage_file {
+                let stage_all_tooltip = if whitespace_filtering_active {
+                    "Stage All Changes (Including Filtered Whitespace)"
+                } else {
+                    "Stage All"
+                };
                 Button::new("stage-file", "Stage All")
                     .width(rems_from_px(80_f32))
                     .disabled(!button_states.file_action_enabled)
                     .tooltip(Tooltip::for_action_title_in(
-                        "Stage All",
+                        stage_all_tooltip,
                         &StageFile,
                         &focus_handle,
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.stage_file(window, cx)))
             } else {
+                let unstage_all_tooltip = if whitespace_filtering_active {
+                    "Unstage All Changes (Including Filtered Whitespace)"
+                } else {
+                    "Unstage All"
+                };
                 Button::new("unstage-file", "Unstage All")
                     .width(rems_from_px(80_f32))
                     .disabled(!button_states.file_action_enabled)
                     .tooltip(Tooltip::for_action_title_in(
-                        "Unstage All",
+                        unstage_all_tooltip,
                         &UnstageFile,
                         &focus_handle,
                     ))

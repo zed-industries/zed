@@ -11,9 +11,9 @@ use gpui::{
     App, AppContext as _, AsyncApp, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
     Font, IntoElement, Render, Task, WeakEntity, Window,
 };
-use language::{Buffer, HighlightedText, Point};
+use language::{Buffer, HighlightedText, Point, language_settings::LanguageSettings};
 use project::{Project, ProjectPath};
-use settings::Settings;
+use settings::{Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
     path::PathBuf,
@@ -177,6 +177,39 @@ impl FileDiffView {
             .detach();
         }
 
+        let (last_whitespace_diff_mode, last_word_diff_enabled) = {
+            let buffer = new_buffer.read(cx);
+            let language_name = buffer.language().map(|language| language.name());
+            let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
+            (settings.whitespace_diff_mode, settings.word_diff_enabled)
+        };
+        let last_settings =
+            std::rc::Rc::new(std::cell::Cell::new((last_whitespace_diff_mode, last_word_diff_enabled)));
+        cx.observe_global::<SettingsStore>(move |_, cx| {
+            let file_diff_view = cx.weak_entity();
+            let last_settings = last_settings.clone();
+            // Run after the current SettingsStore notification wave so new_buffer has
+            // refreshed its cached resolved_settings.
+            cx.defer(move |cx| {
+                let Some(file_diff_view) = file_diff_view.upgrade() else {
+                    return;
+                };
+                file_diff_view.update(cx, |this, cx| {
+                    let buffer = this.new_buffer.read(cx);
+                    let language_name = buffer.language().map(|language| language.name());
+                    let settings =
+                        LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
+                    let next_settings =
+                        (settings.whitespace_diff_mode, settings.word_diff_enabled);
+                    if next_settings != last_settings.get() {
+                        last_settings.set(next_settings);
+                        this.buffer_changes_tx.send(()).ok();
+                    }
+                });
+            });
+        })
+        .detach();
+
         Self {
             editor,
             buffer_changes_tx,
@@ -236,6 +269,7 @@ pub async fn build_buffer_diff(
             language_registry,
             cx,
         );
+        diff.set_file(new_buffer_snapshot.file().cloned());
         diff.set_operations(Arc::new(buffer_diff::RestoreDiffOperations));
         diff
     });
@@ -416,7 +450,9 @@ pub struct FileDiffStyleToolbar {
 }
 
 impl FileDiffStyleToolbar {
-    pub fn new(_: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
         Self { file_diff: None }
     }
 

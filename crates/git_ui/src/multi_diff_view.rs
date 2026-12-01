@@ -9,10 +9,13 @@ use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FocusHandle, Focusable, Font,
     IntoElement, Render, SharedString, Subscription, Task, Window,
 };
-use language::{Buffer, Capability, HighlightedText, OffsetRangeExt};
+use language::{
+    Buffer, Capability, HighlightedText, OffsetRangeExt, language_settings::LanguageSettings,
+    language_settings::WhitespaceDiffMode,
+};
 use multi_buffer::PathKey;
 use project::{Project, ProjectPath};
-use settings::Settings;
+use settings::{Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
     path::{Path, PathBuf},
@@ -29,24 +32,30 @@ use workspace::{
 
 pub struct MultiDiffView {
     editor: Entity<SplittableEditor>,
+    entries: Vec<Entry>,
     file_count: usize,
     _editor_event_subscription: Subscription,
     _buffer_language_subscription: Subscription,
+    _settings_subscription: Subscription,
+    _recalculate_task: Task<()>,
 }
 
+#[derive(Clone)]
 struct Entry {
-    index: usize,
-    new_path: PathBuf,
+    path_key: PathKey,
+    old_buffer: Entity<Buffer>,
     new_buffer: Entity<Buffer>,
     diff: Entity<BufferDiff>,
+    last_whitespace_diff_mode: WhitespaceDiffMode,
+    last_word_diff_enabled: bool,
 }
 
 async fn load_entries(
     diff_pairs: Vec<[String; 2]>,
     project: &Entity<Project>,
     cx: &mut AsyncApp,
-) -> Result<(Vec<Entry>, Option<PathBuf>)> {
-    let mut entries = Vec::with_capacity(diff_pairs.len());
+) -> Result<Vec<Entry>> {
+    let mut loaded = Vec::with_capacity(diff_pairs.len());
     let mut all_paths = Vec::with_capacity(diff_pairs.len());
 
     for (ix, pair) in diff_pairs.into_iter().enumerate() {
@@ -61,68 +70,97 @@ async fn load_entries(
             .await?;
 
         let diff = build_buffer_diff(&old_buffer, &new_buffer, cx).await?;
+        let (last_whitespace_diff_mode, last_word_diff_enabled) = diff.read_with(cx, |diff, cx| {
+            let snapshot = diff.snapshot(cx);
+            (snapshot.whitespace_diff_mode(), snapshot.word_diff_enabled())
+        });
 
         all_paths.push(new_path.clone());
-        entries.push(Entry {
-            index: ix,
+        loaded.push((
+            ix,
             new_path,
-            new_buffer: new_buffer.clone(),
+            old_buffer,
+            new_buffer,
             diff,
-        });
+            last_whitespace_diff_mode,
+            last_word_diff_enabled,
+        ));
     }
 
     let common_root = common_prefix(&all_paths);
-    Ok((entries, common_root))
+    let entries = loaded
+        .into_iter()
+        .map(
+            |(
+                index,
+                new_path,
+                old_buffer,
+                new_buffer,
+                diff,
+                last_whitespace_diff_mode,
+                last_word_diff_enabled,
+            )| {
+                let display_rel = common_root
+                    .as_ref()
+                    .and_then(|root| new_path.strip_prefix(root).ok())
+                    .map(|rel| {
+                        RelPath::new(rel, PathStyle::local())
+                            .map(|r| r.into_owned().into())
+                            .unwrap_or_else(|_| {
+                                RelPath::new(Path::new(MultiBuffer::DEFAULT_TITLE), PathStyle::Unix)
+                                    .unwrap()
+                                    .into_owned()
+                                    .into()
+                            })
+                    })
+                    .unwrap_or_else(|| {
+                        new_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .and_then(|s| RelPath::new(Path::new(s), PathStyle::Unix).ok())
+                            .map(|r| r.into_owned().into())
+                            .unwrap_or_else(|| {
+                                RelPath::new(Path::new(MultiBuffer::DEFAULT_TITLE), PathStyle::Unix)
+                                    .unwrap()
+                                    .into_owned()
+                                    .into()
+                            })
+                    });
+
+                Entry {
+                    path_key: PathKey::with_sort_prefix(index as u64, display_rel),
+                    old_buffer,
+                    new_buffer,
+                    diff,
+                    last_whitespace_diff_mode,
+                    last_word_diff_enabled,
+                }
+            },
+        )
+        .collect();
+    Ok(entries)
+}
+
+fn entry_excerpt_ranges(entry: &Entry, cx: &App) -> Vec<std::ops::Range<language::Point>> {
+    let snapshot = entry.new_buffer.read(cx).snapshot();
+    let diff_snapshot = entry.diff.read(cx).snapshot(cx);
+    diff_snapshot
+        .hunks_for_whitespace(&snapshot, true)
+        .map(|hunk| hunk.buffer_range.to_point(&snapshot))
+        .collect()
 }
 
 fn register_entry(
     multibuffer: &Entity<MultiBuffer>,
-    entry: Entry,
-    common_root: &Option<PathBuf>,
+    entry: &Entry,
     context_lines: u32,
     cx: &mut Context<Workspace>,
 ) {
-    let snapshot = entry.new_buffer.read(cx).snapshot();
-    let diff_snapshot = entry.diff.read(cx).snapshot(cx);
-
-    let ranges: Vec<std::ops::Range<language::Point>> = diff_snapshot
-        .hunks(&snapshot)
-        .map(|hunk| hunk.buffer_range.to_point(&snapshot))
-        .collect();
-
-    let display_rel = common_root
-        .as_ref()
-        .and_then(|root| entry.new_path.strip_prefix(root).ok())
-        .map(|rel| {
-            RelPath::new(rel, PathStyle::local())
-                .map(|r| r.into_owned().into())
-                .unwrap_or_else(|_| {
-                    RelPath::new(Path::new(MultiBuffer::DEFAULT_TITLE), PathStyle::Unix)
-                        .unwrap()
-                        .into_owned()
-                        .into()
-                })
-        })
-        .unwrap_or_else(|| {
-            entry
-                .new_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|s| RelPath::new(Path::new(s), PathStyle::Unix).ok())
-                .map(|r| r.into_owned().into())
-                .unwrap_or_else(|| {
-                    RelPath::new(Path::new(MultiBuffer::DEFAULT_TITLE), PathStyle::Unix)
-                        .unwrap()
-                        .into_owned()
-                        .into()
-                })
-        });
-
-    let path_key = PathKey::with_sort_prefix(entry.index as u64, display_rel);
+    let ranges = entry_excerpt_ranges(entry, cx);
 
     multibuffer.update(cx, |multibuffer, cx| {
         multibuffer.set_excerpts_for_path(
-            path_key,
+            entry.path_key.clone(),
             entry.new_buffer.clone(),
             ranges,
             context_lines,
@@ -159,7 +197,7 @@ impl MultiDiffView {
         let context_lines = multibuffer_context_lines(cx);
 
         window.spawn(cx, async move |cx| {
-            let (entries, common_root) = load_entries(diff_pairs, &project, cx).await?;
+            let entries = load_entries(diff_pairs, &project, cx).await?;
 
             workspace.update_in(cx, |workspace, window, cx| {
                 let multibuffer = cx.new(|cx| {
@@ -169,14 +207,15 @@ impl MultiDiffView {
                 });
 
                 let file_count = entries.len();
-                for entry in entries {
-                    register_entry(&multibuffer, entry, &common_root, context_lines, cx);
+                for entry in &entries {
+                    register_entry(&multibuffer, entry, context_lines, cx);
                 }
 
                 let workspace_handle = cx.entity();
                 let diff_view = cx.new(|cx| {
                     Self::new(
                         multibuffer.clone(),
+                        entries,
                         project.clone(),
                         file_count,
                         window,
@@ -202,6 +241,7 @@ impl MultiDiffView {
 
     fn new(
         multibuffer: Entity<MultiBuffer>,
+        entries: Vec<Entry>,
         project: Entity<Project>,
         file_count: usize,
         window: &mut Window,
@@ -250,12 +290,91 @@ impl MultiDiffView {
                 });
             });
 
-        Self {
+        let settings_subscription = cx.observe_global::<SettingsStore>(|_, cx| {
+            let diff_view = cx.weak_entity();
+            // Run after the current SettingsStore notification wave so every Buffer has
+            // refreshed its cached resolved_settings before we resolve and re-diff.
+            cx.defer(move |cx| {
+                let Some(diff_view) = diff_view.upgrade() else {
+                    return;
+                };
+                diff_view.update(cx, |this, cx| {
+                    this.recalculate_entries_for_current_settings(cx);
+                });
+            });
+        });
+
+        let mut this = Self {
             editor,
+            entries,
             file_count,
             _editor_event_subscription: editor_event_subscription,
             _buffer_language_subscription: buffer_language_subscription,
+            _settings_subscription: settings_subscription,
+            _recalculate_task: Task::ready(()),
+        };
+        this.recalculate_entries_for_current_settings(cx);
+        this
+    }
+
+    fn recalculate_entries_for_current_settings(&mut self, cx: &mut Context<Self>) {
+        let mut entries_to_update = Vec::new();
+        for entry in &self.entries {
+            let buffer = entry.new_buffer.read(cx);
+            let language_name = buffer.language().map(|language| language.name());
+            let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
+            if settings.whitespace_diff_mode != entry.last_whitespace_diff_mode
+                || settings.word_diff_enabled != entry.last_word_diff_enabled
+            {
+                entries_to_update.push((
+                    entry.clone(),
+                    settings.whitespace_diff_mode,
+                    settings.word_diff_enabled,
+                ));
+            }
         }
+        if entries_to_update.is_empty() {
+            return;
+        }
+        self._recalculate_task = cx.spawn(async move |diff_view, cx| {
+            let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
+            for (entry, whitespace_diff_mode, word_diff_enabled) in entries_to_update {
+                let (old_text, new_text) = cx.update(|cx| {
+                    (
+                        entry.old_buffer.read(cx).text(),
+                        entry.new_buffer.read(cx).snapshot().text,
+                    )
+                });
+                let update_task = entry.diff.update(cx, |diff, cx| {
+                    diff.set_base_text(Some(old_text.into()), new_text, cx)
+                });
+                update_task.await;
+                let Ok(()) = diff_view.update(cx, |diff_view, cx| {
+                    let ranges = entry_excerpt_ranges(&entry, cx);
+                    diff_view.editor.update(cx, |editor, cx| {
+                        editor.update_excerpts_for_path(
+                            entry.path_key.clone(),
+                            entry.new_buffer.clone(),
+                            ranges,
+                            context_lines,
+                            entry.diff.clone(),
+                            cx,
+                        );
+                    });
+                    if let Some(loaded_entry) = diff_view
+                        .entries
+                        .iter_mut()
+                        .find(|candidate| candidate.diff.entity_id() == entry.diff.entity_id())
+                    {
+                        loaded_entry.last_whitespace_diff_mode = whitespace_diff_mode;
+                        loaded_entry.last_word_diff_enabled = word_diff_enabled;
+                    }
+                    cx.notify();
+                }) else {
+                    break;
+                };
+            }
+        });
     }
 
     fn title(&self) -> SharedString {
