@@ -338,7 +338,6 @@ impl ReportEditorEvent {
 }
 
 pub enum ActiveDebugLine {}
-pub enum DebugStackFrameLine {}
 
 pub enum ConflictsOuter {}
 pub enum ConflictsOurs {}
@@ -421,8 +420,6 @@ pub fn init(cx: &mut App) {
     });
     _ = multi_buffer::EXCERPT_CONTEXT_LINES.set(multibuffer_context_lines);
 }
-
-pub struct SearchWithinRange;
 
 trait InvalidationRegion {
     fn ranges(&self) -> &[Range<Anchor>];
@@ -8992,17 +8989,6 @@ impl Editor {
         self.buffer.read(cx).read(cx).is_empty()
     }
 
-    pub fn text_option(&self, cx: &App) -> Option<String> {
-        let text = self.text(cx);
-        let text = text.trim();
-
-        if text.is_empty() {
-            return None;
-        }
-
-        Some(text.to_string())
-    }
-
     pub fn set_text(
         &mut self,
         text: impl Into<Arc<str>>,
@@ -11266,10 +11252,6 @@ impl Editor {
             em_advance,
             line_height,
         }
-    }
-
-    pub fn wait_for_diff_to_load(&self) -> Option<Shared<Task<()>>> {
-        self.load_diff_task.clone()
     }
 
     fn read_metadata_from_db(

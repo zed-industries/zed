@@ -1310,10 +1310,6 @@ impl LanguageScope {
         self.language.config.name.clone()
     }
 
-    pub fn collapsed_placeholder(&self) -> &str {
-        self.language.config.collapsed_placeholder.as_ref()
-    }
-
     /// Returns line prefix that is inserted in e.g. line continuations or
     /// in `toggle comments` action.
     pub fn line_comment_prefixes(&self) -> &[Arc<str>] {

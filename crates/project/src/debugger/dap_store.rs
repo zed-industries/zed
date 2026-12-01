@@ -22,7 +22,6 @@ use dap::{
     },
     client::SessionId,
     inline_value::VariableLookupKind,
-    messages::Message,
 };
 use fs::{Fs, RemoveOptions};
 use futures::{
@@ -58,14 +57,8 @@ use worktree::Worktree;
 #[derive(Debug)]
 pub enum DapStoreEvent {
     DebugClientStarted(SessionId),
-    DebugSessionInitialized(SessionId),
     DebugClientShutdown(SessionId),
-    DebugClientEvent {
-        session_id: SessionId,
-        message: Message,
-    },
     Notification(String),
-    RemoteHasInitialized,
 }
 
 enum DapStoreMode {
