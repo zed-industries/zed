@@ -33,7 +33,7 @@ use dap::{
 use futures::{SinkExt, channel::mpsc};
 use gpui::{
     Action as _, AnyView, App, AppContext, Axis, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, NoAction, Pixels, Point, Subscription, Task, TaskExt, WeakEntity,
+    Focusable, NoAction, Pixels, Point, SharedString, Subscription, Task, TaskExt, WeakEntity,
 };
 use language::Buffer;
 use loaded_source_list::LoadedSourceList;
@@ -61,11 +61,31 @@ use util::ResultExt;
 use variable_list::VariableList;
 use workspace::{
     ActivePaneDecorator, DraggedTab, Item, ItemHandle, Member, Pane, PaneGroup, SplitDirection,
-    Workspace, item::TabContentParams, move_item, pane::Event,
+    Workspace,
+    item::TabContentParams,
+    move_item,
+    pane::Event,
+    workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError},
 };
 
 static PROCESS_ID_PLACEHOLDER: LazyLock<String> =
     LazyLock::new(|| task::VariableName::PickProcessId.template_value());
+
+struct PreLaunchTaskWarning(SharedString);
+
+impl WorkspaceError for PreLaunchTaskWarning {
+    fn primary_message(&self) -> SharedString {
+        self.0.clone()
+    }
+
+    fn primary_action(&self) -> ErrorAction {
+        ErrorAction::dismiss()
+    }
+
+    fn severity(&self) -> ErrorSeverity {
+        ErrorSeverity::Warning
+    }
+}
 
 pub struct RunningState {
     session: Entity<Session>,
@@ -1085,7 +1105,23 @@ impl RunningState {
         let project = workspace.read(cx).project().clone();
         let dap_store = project.read(cx).dap_store().downgrade();
         let dap_registry = cx.global::<DapRegistry>().clone();
-        let task_store = project.read(cx).task_store().downgrade();
+        let task_store = project.read(cx).task_store();
+        let worktree_id = worktree_id.or_else(|| {
+            let buffer = buffer.as_ref()?.read(cx);
+            buffer.file().map(|file| file.worktree_id(cx))
+        });
+        let is_vscode_launch_scenario = match worktree_id {
+            Some(worktree_id) => task_store
+                .read(cx)
+                .task_inventory()
+                .is_some_and(|inventory| {
+                    inventory
+                        .read(cx)
+                        .is_vscode_launch_scenario(worktree_id, &scenario)
+                }),
+            None => false,
+        };
+        let task_store = task_store.downgrade();
         let weak_project = project.downgrade();
         let weak_workspace = workspace.downgrade();
         let is_windows = project.read(cx).path_style(cx).is_windows();
@@ -1140,31 +1176,55 @@ impl RunningState {
 
 
             let config_is_valid = request_type.is_ok();
-            let mut extra_config = Value::Null;
-            let build_output = if let Some(build) = build {
-                let (task_template, locator_name) = match build {
-                    BuildTaskDefinition::Template {
-                        task_template,
-                        locator_name,
-                    } => (task_template, locator_name),
-                    BuildTaskDefinition::ByName(ref label) => {
-                        let task = task_store.update(cx, |this, cx| {
-                            this.task_inventory().map(|inventory| {
-                                inventory.read(cx).task_template_by_label(
-                                    buffer,
-                                    worktree_id,
-                                    label,
-                                    cx,
-                                )
-                            })
-                        })?;
-                        let task = match task {
-                            Some(task) => task.await,
-                            None => None,
-                        }.with_context(|| format!("Couldn't find task template for {build:?}"))?;
-                        (task, None)
+            let build_task = match build {
+                Some(BuildTaskDefinition::Template {
+                    task_template,
+                    locator_name,
+                }) => Some((task_template, locator_name)),
+                Some(ref build @ BuildTaskDefinition::ByName(ref task_label)) => {
+                    let task = task_store.update(cx, |this, cx| {
+                        this.task_inventory().map(|inventory| {
+                            inventory.read(cx).task_template_by_label(
+                                buffer,
+                                worktree_id,
+                                task_label,
+                                cx,
+                            )
+                        })
+                    })?;
+                    let task = match task {
+                        Some(task) => task.await,
+                        None => None,
+                    }.with_context(|| format!("Couldn't find task template for {build:?}"));
+                    let mut skip_task = |message: String| {
+                        if let Err(error) = &request_type {
+                            bail!(
+                                "{message}. The debug adapter rejected the configuration: {error}"
+                            );
+                        }
+                        let warning = format!("{message}, starting the debugger without it.");
+                        log::warn!("{warning}");
+                        weak_workspace.update(cx, |workspace, cx| {
+                            workspace.show_error(PreLaunchTaskWarning(warning.into()), cx);
+                        }).ok();
+                        Ok(None)
+                    };
+                    match task {
+                        Ok(task) if task.is_background => skip_task(format!(
+                            "Skipped pre-launch task {task_label:?}: background tasks are not \
+                             supported"
+                        ))?,
+                        Ok(task) => Some((task.template, None)),
+                        Err(_) if is_vscode_launch_scenario => skip_task(format!(
+                            "Could not find pre-launch task {task_label:?}"
+                        ))?,
+                        Err(error) => return Err(error),
                     }
-                };
+                }
+                None => None,
+            };
+            let mut extra_config = Value::Null;
+            let build_output = if let Some((task_template, locator_name)) = build_task {
                 let Some(mut task) = task_template.resolve_task("debug-build-task", &task_context) else {
                     anyhow::bail!("Could not resolve task variables within a debug scenario");
                 };

@@ -1,6 +1,6 @@
 use anyhow::bail;
 use collections::HashMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use util::ResultExt;
 
 use crate::{EnvVariableReplacer, TaskTemplate, TaskTemplates, VariableName};
@@ -86,11 +86,19 @@ fn generate_label(command: &Option<Command>) -> String {
     }
 }
 
+#[derive(Serialize)]
+struct ConvertedVsCodeTask {
+    #[serde(flatten)]
+    template: TaskTemplate,
+    #[serde(rename = "isBackground", skip_serializing_if = "std::ops::Not::not")]
+    is_background: bool,
+}
+
 impl VsCodeTaskDefinition {
     fn into_zed_format(
         self,
         replacer: &EnvVariableReplacer,
-    ) -> anyhow::Result<Option<TaskTemplate>> {
+    ) -> anyhow::Result<Option<ConvertedVsCodeTask>> {
         if self.other_attributes.contains_key("dependsOn") {
             log::warn!(
                 "Skipping deserializing of a task `{}` with the unsupported `dependsOn` key",
@@ -133,7 +141,14 @@ impl VsCodeTaskDefinition {
             }
             template.env = options.env;
         }
-        Ok(Some(template))
+        let is_background = matches!(
+            self.other_attributes.get("isBackground"),
+            Some(serde_json_lenient::Value::Bool(true))
+        );
+        Ok(Some(ConvertedVsCodeTask {
+            template,
+            is_background,
+        }))
     }
 }
 
@@ -143,10 +158,12 @@ pub struct VsCodeTaskFile {
     tasks: Vec<VsCodeTaskDefinition>,
 }
 
-impl TryFrom<VsCodeTaskFile> for TaskTemplates {
-    type Error = anyhow::Error;
+impl VsCodeTaskFile {
+    pub fn into_zed_tasks_json(self) -> serde_json::Result<String> {
+        serde_json::to_string(&self.into_zed_tasks().collect::<Vec<_>>())
+    }
 
-    fn try_from(value: VsCodeTaskFile) -> Result<Self, Self::Error> {
+    fn into_zed_tasks(self) -> impl Iterator<Item = ConvertedVsCodeTask> {
         let replacer = EnvVariableReplacer::new(HashMap::from_iter([
             (
                 "workspaceFolder".to_owned(),
@@ -159,17 +176,22 @@ impl TryFrom<VsCodeTaskFile> for TaskTemplates {
                 VariableName::SelectedText.to_string(),
             ),
         ]));
-        let templates = value
-            .tasks
-            .into_iter()
-            .filter_map(|vscode_definition| {
-                vscode_definition
-                    .into_zed_format(&replacer)
-                    .log_err()
-                    .flatten()
-            })
-            .collect();
-        Ok(Self(templates))
+        self.tasks.into_iter().filter_map(move |vscode_definition| {
+            vscode_definition
+                .into_zed_format(&replacer)
+                .log_err()
+                .flatten()
+        })
+    }
+}
+
+impl TryFrom<VsCodeTaskFile> for TaskTemplates {
+    type Error = anyhow::Error;
+
+    fn try_from(value: VsCodeTaskFile) -> Result<Self, Self::Error> {
+        Ok(Self(
+            value.into_zed_tasks().map(|task| task.template).collect(),
+        ))
     }
 }
 
@@ -516,6 +538,51 @@ mod tests {
         ];
         let tasks: TaskTemplates = vscode_definitions.try_into().unwrap();
         assert_eq!(tasks.0, expected);
+    }
+
+    #[test]
+    fn serializes_only_boolean_true_as_background() -> anyhow::Result<()> {
+        for (attribute, expected_marker) in [
+            ("", None),
+            (r#", "isBackground": false"#, None),
+            (r#", "isBackground": "true""#, None),
+            (
+                r#", "isBackground": true"#,
+                Some(serde_json::Value::Bool(true)),
+            ),
+        ] {
+            let file = format!(
+                r#"{{"tasks": [{{"type": "shell", "command": "echo hello"{attribute}}}]}}"#
+            );
+            let templates =
+                TaskTemplates::try_from(serde_json_lenient::from_str::<VsCodeTaskFile>(&file)?)?;
+            let serialized =
+                serde_json_lenient::from_str::<VsCodeTaskFile>(&file)?.into_zed_tasks_json()?;
+            let [row] = serde_json::from_str::<[serde_json::Value; 1]>(&serialized)?;
+
+            assert_eq!(
+                row.get("isBackground"),
+                expected_marker.as_ref(),
+                "{attribute}",
+            );
+            assert_eq!(
+                TaskTemplates(vec![serde_json::from_value::<TaskTemplate>(row)?]),
+                templates,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn foreground_tasks_serialize_unchanged() -> anyhow::Result<()> {
+        const NPM_TASKS: &str = include_str!("../test_data/tasks-npm.json");
+        let templates =
+            TaskTemplates::try_from(serde_json_lenient::from_str::<VsCodeTaskFile>(NPM_TASKS)?)?;
+        let serialized =
+            serde_json_lenient::from_str::<VsCodeTaskFile>(NPM_TASKS)?.into_zed_tasks_json()?;
+
+        assert_eq!(serialized, serde_json::to_string(&templates)?);
+        Ok(())
     }
 
     #[test]

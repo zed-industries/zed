@@ -1,21 +1,28 @@
 #![expect(clippy::result_large_err)]
 use dap::DapRegistry;
 use editor::Editor;
-use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
-use project::{FakeFs, Fs as _, Project};
-use serde_json::json;
+use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext, WindowHandle};
+use project::{
+    FakeFs, Fs as _, Project, debugger::session::OutputToken, task_inventory::TaskContexts,
+};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use task::{
-    DebugRequest, DebugScenario, LaunchRequest, SharedTaskContext, TaskContext, VariableName,
-    ZedDebugConfig,
+    BuildTaskDefinition, DebugRequest, DebugScenario, LaunchRequest, SharedTaskContext,
+    TaskContext, VariableName, ZedDebugConfig,
 };
 use text::Point;
 use util::path;
+use workspace::{
+    MultiWorkspace, notifications::simple_message_notification::MessageNotification,
+    workspace_error::ErrorSeverity,
+};
 
 use crate::NewProcessMode;
 use crate::new_process_modal::NewProcessModal;
-use crate::tests::{init_test, init_test_workspace};
+use crate::tests::{active_debug_session_panel, init_test, init_test_workspace};
 
 #[gpui::test]
 async fn test_debug_session_substitutes_variables_and_relativizes_paths(
@@ -165,6 +172,251 @@ async fn test_debug_session_substitutes_variables_and_relativizes_paths(
         assert!(called_launch.load(Ordering::SeqCst));
         called_launch.store(false, Ordering::SeqCst);
     }
+}
+
+#[gpui::test]
+async fn test_vscode_background_pre_launch_task_warns_and_launches(cx: &mut TestAppContext) {
+    let files = vscode_pre_launch_task_files("fake-adapter", "launch", "watch");
+    let (workspace, launched) = start_debug_scenario_from_inventory(files, "watch", cx).await;
+
+    assert!(launched, "expected the adapter to receive a Launch request");
+    active_debug_session_panel(workspace, cx).read_with(cx, |session, cx| {
+        let running = session.running_state().read(cx);
+        assert!(running.debug_terminal.read(cx).terminal.is_none());
+    });
+    assert_pre_launch_warning(
+        workspace,
+        "Skipped pre-launch task \"watch\": background tasks are not supported, starting the debugger without it.",
+        cx,
+    );
+}
+
+#[gpui::test]
+async fn test_vscode_missing_pre_launch_task_warns_and_launches(cx: &mut TestAppContext) {
+    let files = vscode_pre_launch_task_files("fake-adapter", "launch", "missing build");
+    let (workspace, launched) =
+        start_debug_scenario_from_inventory(files, "missing build", cx).await;
+
+    assert!(launched, "expected the adapter to receive a Launch request");
+    assert_pre_launch_warning(
+        workspace,
+        "Could not find pre-launch task \"missing build\", starting the debugger without it.",
+        cx,
+    );
+}
+
+#[gpui::test]
+async fn test_zed_missing_debug_build_task_fails_without_launching(cx: &mut TestAppContext) {
+    let (workspace, launched) = start_debug_scenario_from_inventory(
+        json!({
+            ".zed": {
+                "debug.json": json!([{
+                    "label": "Debug app",
+                    "adapter": "fake-adapter",
+                    "request": "launch",
+                    "build": "missing build"
+                }]).to_string(),
+            },
+        }),
+        "missing build",
+        cx,
+    )
+    .await;
+
+    assert!(!launched, "a missing Zed build task should stop the launch");
+    assert_debug_session_failed(
+        workspace,
+        "Couldn't find task template for ByName(\"missing build\")",
+        cx,
+    );
+}
+
+#[gpui::test]
+async fn test_vscode_missing_pre_launch_task_with_invalid_request_fails_without_warning(
+    cx: &mut TestAppContext,
+) {
+    let files = vscode_pre_launch_task_files("node", "invalid", "missing build");
+    let (workspace, launched) =
+        start_debug_scenario_from_inventory(files, "missing build", cx).await;
+
+    assert!(!launched, "an invalid configuration should stop the launch");
+    assert_debug_session_failed(
+        workspace,
+        "Could not find pre-launch task \"missing build\". The debug adapter rejected the configuration: missing or invalid `request` field",
+        cx,
+    );
+    workspace
+        .read_with(cx, |multi, cx| {
+            assert!(
+                multi.workspace().read(cx).notification_ids().is_empty(),
+                "a failed launch should report the error without a pre-launch warning"
+            );
+        })
+        .expect("test workspace");
+}
+
+fn vscode_pre_launch_task_files(adapter: &str, request: &str, task_label: &str) -> Value {
+    json!({
+        ".vscode": {
+            "tasks.json": json!({
+                "version": "2.0.0",
+                "tasks": [{
+                    "label": "watch",
+                    "type": "shell",
+                    "command": "echo watching",
+                    "isBackground": true
+                }]
+            }).to_string(),
+            "launch.json": json!({
+                "version": "0.2.0",
+                "configurations": [{
+                    "name": "Debug app",
+                    "type": adapter,
+                    "request": request,
+                    "preLaunchTask": task_label
+                }]
+            }).to_string(),
+        },
+    })
+}
+
+async fn start_debug_scenario_from_inventory(
+    files: Value,
+    task_label: &str,
+    cx: &mut TestAppContext,
+) -> (WindowHandle<MultiWorkspace>, bool) {
+    init_test(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), files).await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    cx.run_until_parked();
+
+    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
+        let worktree = project.visible_worktrees(cx).next().expect("test worktree");
+        let inventory = project
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .expect("project task inventory");
+        (worktree.read(cx).id(), inventory.clone())
+    });
+    let task_context = TaskContext::default();
+    let (_, scenarios) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(
+                &TaskContexts {
+                    active_worktree_context: Some((worktree_id, task_context.clone())),
+                    ..Default::default()
+                },
+                Vec::new(),
+                Vec::new(),
+                false,
+                cx,
+            )
+        })
+        .await;
+    let (_, scenario) = scenarios
+        .into_iter()
+        .find(|(_, scenario)| scenario.label == "Debug app")
+        .expect("debug scenario loaded from the project");
+    assert_eq!(
+        scenario.build,
+        Some(BuildTaskDefinition::ByName(task_label.into()))
+    );
+
+    let launched = Arc::new(AtomicBool::new(false));
+    let _subscription = project::debugger::test::intercept_debug_sessions(cx, {
+        let launched = launched.clone();
+        move |client| {
+            client.on_request::<dap::requests::Launch, _>({
+                let launched = launched.clone();
+                move |_, _| {
+                    launched.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        }
+    });
+    workspace
+        .update(cx, |multi, window, cx| {
+            multi.workspace().update(cx, |workspace, cx| {
+                workspace.start_debug_session(
+                    scenario,
+                    task_context.into(),
+                    None,
+                    Some(worktree_id),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .expect("test workspace");
+    cx.run_until_parked();
+
+    (workspace, launched.load(Ordering::SeqCst))
+}
+
+#[track_caller]
+fn assert_pre_launch_warning(
+    workspace: WindowHandle<MultiWorkspace>,
+    message: &str,
+    cx: &mut TestAppContext,
+) {
+    let warning_is_shown = |cx: &mut TestAppContext| {
+        workspace
+            .read_with(cx, |multi, cx| {
+                multi
+                    .workspace()
+                    .read(cx)
+                    .notification_views()
+                    .into_iter()
+                    .filter_map(|view| view.downcast::<MessageNotification>().ok())
+                    .any(|notification| {
+                        notification
+                            .read(cx)
+                            .copied_text()
+                            .is_some_and(|text| text.as_ref() == message)
+                    })
+            })
+            .expect("test workspace")
+    };
+    assert!(warning_is_shown(cx), "missing warning: {message}");
+
+    // Notification views don't expose severity, but warnings have a distinct dismissal delay.
+    let warning_duration = ErrorSeverity::Warning
+        .auto_dismiss_delay()
+        .expect("warnings auto-dismiss");
+    let tick = Duration::from_millis(1);
+    cx.executor().advance_clock(warning_duration - tick);
+    assert!(warning_is_shown(cx), "warning dismissed too early");
+    cx.executor().advance_clock(tick);
+    assert!(!warning_is_shown(cx), "warning did not auto-dismiss");
+}
+
+#[track_caller]
+fn assert_debug_session_failed(
+    workspace: WindowHandle<MultiWorkspace>,
+    expected_error: &str,
+    cx: &mut TestAppContext,
+) {
+    active_debug_session_panel(workspace, cx).read_with(cx, |debug_session, cx| {
+        let session = debug_session.session(cx);
+        let session = session.read(cx);
+        assert!(session.is_terminated());
+        assert!(session.adapter_client().is_none());
+        let (output, _) = session.output(OutputToken(0));
+        let output = output
+            .map(|event| event.output.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            output
+                .iter()
+                .any(|line| line.starts_with("error: ") && line.contains(expected_error)),
+            "expected session error {expected_error:?}, got {output:?}"
+        );
+    });
 }
 
 #[gpui::test]
