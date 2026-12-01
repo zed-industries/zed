@@ -14,7 +14,7 @@ use git::{
 };
 use gpui::{
     App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    SharedString, Subscription, Task, WeakEntity, Window,
+    KeyContext, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use menu::{Cancel, Confirm};
 use notifications::status_toast::StatusToast;
@@ -972,6 +972,7 @@ fn render_remote_button(
     id: impl Into<SharedString>,
     branch: &Branch,
     keybinding_target: Option<FocusHandle>,
+    menu_key_context: KeyContext,
     show_fetch_button: bool,
     in_progress_operation: Option<RemoteOperationKind>,
     menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -985,6 +986,7 @@ fn render_remote_button(
         }) => match (*ahead, *behind) {
             (0, 0) if show_fetch_button => Some(remote_button::render_fetch_button(
                 keybinding_target,
+                menu_key_context,
                 id,
                 in_progress_operation,
                 menu_handle,
@@ -992,6 +994,7 @@ fn render_remote_button(
             (0, 0) => None,
             (ahead, 0) => Some(remote_button::render_push_button(
                 keybinding_target,
+                menu_key_context,
                 id,
                 ahead,
                 in_progress_operation,
@@ -999,6 +1002,7 @@ fn render_remote_button(
             )),
             (ahead, behind) => Some(remote_button::render_pull_button(
                 keybinding_target,
+                menu_key_context,
                 id,
                 ahead,
                 behind,
@@ -1011,12 +1015,14 @@ fn render_remote_button(
             ..
         }) => Some(remote_button::render_republish_button(
             keybinding_target,
+            menu_key_context,
             id,
             in_progress_operation,
             menu_handle,
         )),
         None => Some(remote_button::render_publish_button(
             keybinding_target,
+            menu_key_context,
             id,
             in_progress_operation,
             menu_handle,
@@ -1026,7 +1032,7 @@ fn render_remote_button(
 
 mod remote_button {
     use crate::git_panel::RemoteOperationKind;
-    use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle};
+    use gpui::{Action, Anchor, AnyView, ClickEvent, FocusHandle, KeyContext};
     use ui::{
         ButtonLike, CommonAnimationExt, ContextMenu, ElevationIndex, PopoverMenu,
         PopoverMenuHandle, SplitButton, Tooltip, prelude::*,
@@ -1034,6 +1040,7 @@ mod remote_button {
 
     pub fn render_fetch_button(
         keybinding_target: Option<FocusHandle>,
+        menu_key_context: KeyContext,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
         menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1045,6 +1052,7 @@ mod remote_button {
             0,
             Some(IconName::ArrowCircle),
             keybinding_target.clone(),
+            menu_key_context,
             in_progress_operation,
             menu_handle,
             move |_, window, cx| {
@@ -1064,6 +1072,7 @@ mod remote_button {
 
     pub fn render_push_button(
         keybinding_target: Option<FocusHandle>,
+        menu_key_context: KeyContext,
         id: SharedString,
         ahead: u32,
         in_progress_operation: Option<RemoteOperationKind>,
@@ -1076,6 +1085,7 @@ mod remote_button {
             0,
             None,
             keybinding_target.clone(),
+            menu_key_context,
             in_progress_operation,
             menu_handle,
             move |_, window, cx| {
@@ -1095,6 +1105,7 @@ mod remote_button {
 
     pub fn render_pull_button(
         keybinding_target: Option<FocusHandle>,
+        menu_key_context: KeyContext,
         id: SharedString,
         ahead: u32,
         behind: u32,
@@ -1108,6 +1119,7 @@ mod remote_button {
             behind as usize,
             None,
             keybinding_target.clone(),
+            menu_key_context,
             in_progress_operation,
             menu_handle,
             move |_, window, cx| {
@@ -1127,6 +1139,7 @@ mod remote_button {
 
     pub fn render_publish_button(
         keybinding_target: Option<FocusHandle>,
+        menu_key_context: KeyContext,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
         menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1138,6 +1151,7 @@ mod remote_button {
             0,
             Some(IconName::ExpandUp),
             keybinding_target.clone(),
+            menu_key_context,
             in_progress_operation,
             menu_handle,
             move |_, window, cx| {
@@ -1157,6 +1171,7 @@ mod remote_button {
 
     pub fn render_republish_button(
         keybinding_target: Option<FocusHandle>,
+        menu_key_context: KeyContext,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
         menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1168,6 +1183,7 @@ mod remote_button {
             0,
             Some(IconName::ExpandUp),
             keybinding_target.clone(),
+            menu_key_context,
             in_progress_operation,
             menu_handle,
             move |_, window, cx| {
@@ -1213,6 +1229,7 @@ mod remote_button {
     fn render_git_action_menu(
         id: impl Into<ElementId>,
         keybinding_target: Option<FocusHandle>,
+        menu_key_context: KeyContext,
         menu_handle: PopoverMenuHandle<ContextMenu>,
     ) -> impl IntoElement {
         let menu_open = menu_handle.is_deployed();
@@ -1226,6 +1243,7 @@ mod remote_button {
             .menu(move |window, cx| {
                 Some(ContextMenu::build(window, cx, |context_menu, _, _| {
                     context_menu
+                        .parent_key_context(menu_key_context.clone())
                         .when_some(keybinding_target.clone(), |el, keybinding_target| {
                             el.context(keybinding_target)
                         })
@@ -1253,6 +1271,7 @@ mod remote_button {
         behind_count: usize,
         left_icon: Option<IconName>,
         keybinding_target: Option<FocusHandle>,
+        menu_key_context: KeyContext,
         in_progress_operation: Option<RemoteOperationKind>,
         menu_handle: PopoverMenuHandle<ContextMenu>,
         left_on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1324,6 +1343,7 @@ mod remote_button {
         let right = render_git_action_menu(
             format!("split-button-right-{}", id),
             keybinding_target,
+            menu_key_context,
             menu_handle,
         )
         .into_any_element();
