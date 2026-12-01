@@ -954,16 +954,26 @@ mod tests {
     }
 
     #[test]
-    fn test_layout_line_sets_each_font_size_once() {
+    fn test_layout_line_reuses_sized_fonts() {
+        use core_foundation::base::TCFType;
+
         let fonts = AppleTextSystem::new();
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
         let runs = [FontRun { font_id, len: 2 }, FontRun { font_id, len: 3 }];
-        let first = fonts.layout_line("fi fl", px(16.), &runs);
-        let second = fonts.layout_line("fi fl", px(16.), &runs);
-        assert_eq!(first.width, second.width);
-        assert_eq!(first.runs.len(), second.runs.len());
+        fonts.layout_line("fi fl", px(16.), &runs);
+        let first = fonts.0.read().sized_fonts.clone();
+        fonts.layout_line("fi fl", px(16.), &runs);
+        let second = fonts.0.read().sized_fonts.clone();
+
         // The exact size and its `next_up()` neighbour for the second run.
-        assert_eq!(fonts.0.read().sized_fonts.len(), 2);
+        assert_eq!(first.len(), 2);
+        for (key, font) in &first {
+            // `CTFont`'s `==` is `CFEqual`, which holds for a rebuilt copy too.
+            assert_eq!(
+                font.as_concrete_TypeRef(),
+                second[key].as_concrete_TypeRef()
+            );
+        }
     }
 
     #[test]
