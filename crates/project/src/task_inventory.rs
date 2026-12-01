@@ -465,19 +465,25 @@ impl Inventory {
         let label = label.to_owned();
         let launch_source = launch_source.cloned();
         cx.background_spawn(async move {
-            let (source, template) = tasks
-                .await
-                .into_iter()
-                .filter(|(source, _)| {
-                    !matches!(
-                        (&launch_source, source),
-                        (Some(launch_source), TaskSourceKind::Worktree { id, directory_in_worktree, .. })
-                            if directory_in_worktree.file_name() == Some(".vscode")
-                                && (*id != launch_source.worktree_id
-                                    || *directory_in_worktree != launch_source.directory)
-                    )
-                })
-                .find(|(_, template)| template.label == label)?;
+            let is_other_vscode_source = |source: &TaskSourceKind| {
+                let (
+                    Some(launch_source),
+                    TaskSourceKind::Worktree {
+                        id,
+                        directory_in_worktree,
+                        ..
+                    },
+                ) = (&launch_source, source)
+                else {
+                    return false;
+                };
+                directory_in_worktree.file_name() == Some(".vscode")
+                    && (*id != launch_source.worktree_id
+                        || *directory_in_worktree != launch_source.directory)
+            };
+            let (source, template) = tasks.await.into_iter().find(|(source, template)| {
+                template.label == label && !is_other_vscode_source(source)
+            })?;
             let is_background = matches!(
                 &source,
                 TaskSourceKind::Worktree { directory_in_worktree, .. }

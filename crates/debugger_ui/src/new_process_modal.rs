@@ -1422,19 +1422,22 @@ impl PickerDelegate for DebugDelegate {
         };
 
         let context = context.unwrap_or_else(|| {
-            let mut context = self
+            let (task_context, worktree_id) = self
                 .task_contexts
                 .as_ref()
                 .and_then(|task_contexts| {
-                    Some(DebugScenarioContext {
-                        task_context: task_contexts.active_context().cloned()?.into(),
-                        worktree_id: task_contexts.worktree(),
-                        ..Default::default()
-                    })
+                    Some((
+                        task_contexts.active_context().cloned()?.into(),
+                        task_contexts.worktree(),
+                    ))
                 })
                 .unwrap_or_default();
-            context.launch_source = kind.as_ref().and_then(VsCodeLaunchSource::from_task_source);
-            context
+            DebugScenarioContext {
+                task_context,
+                worktree_id,
+                launch_source: kind.as_ref().and_then(VsCodeLaunchSource::from_task_source),
+                ..Default::default()
+            }
         });
         let DebugScenarioContext {
             task_context,
@@ -1657,6 +1660,13 @@ impl NewProcessModal {
                 _ => ToggleState::Unselected,
             }
         })
+    }
+
+    pub(crate) fn debug_picker_selected_is_recent(&self, cx: &App) -> bool {
+        let delegate = &self.debug_picker.read(cx).delegate;
+        delegate
+            .divider_index
+            .is_some_and(|index| delegate.selected_index <= index)
     }
 
     pub(crate) fn debug_picker_candidate_subtitles(&self, cx: &mut App) -> Vec<String> {

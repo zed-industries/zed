@@ -1753,6 +1753,82 @@ async fn test_vscode_pre_launch_uses_launch_directory(cx: &mut TestAppContext) {
     assert_eq!(matched.template.command, "echo RIGHT_A");
 }
 
+#[gpui::test]
+async fn test_vscode_pre_launch_task_falls_back_to_zed_tasks(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".zed": {
+                "tasks.json": r#"[{"label": "build", "command": "echo ZED"}]"#,
+            },
+            "a": {
+                ".vscode": {
+                    "launch.json": r#"{"configurations": [{
+                        "name": "Run A", "type": "node", "request": "launch",
+                        "program": "app.js", "preLaunchTask": "build"
+                    }]}"#,
+                },
+            },
+            "b": {
+                ".vscode": {
+                    "tasks.json": r#"{"tasks": [
+                        {"label": "build", "type": "shell", "command": "echo WRONG_B"}
+                    ]}"#,
+                },
+            },
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    cx.run_until_parked();
+    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
+        let worktree = project.visible_worktrees(cx).next().expect("test worktree");
+        let inventory = project
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .expect("project task inventory");
+        (worktree.read(cx).id(), inventory.clone())
+    });
+    let contexts = TaskContexts {
+        active_worktree_context: Some((worktree_id, TaskContext::default())),
+        ..Default::default()
+    };
+    let (_, scenarios) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
+        })
+        .await;
+    let (source, _) = scenarios
+        .iter()
+        .find(|(_, scenario)| scenario.label == "Run A")
+        .expect("scenario from a/.vscode/launch.json");
+    let launch_source =
+        VsCodeLaunchSource::from_task_source(source).expect("VS Code launch source");
+
+    let tasks = inventory
+        .read_with(cx, |inventory, cx| {
+            inventory.list_tasks(None, None, Some(worktree_id), cx)
+        })
+        .await;
+    assert!(
+        tasks
+            .iter()
+            .all(|(source, _)| VsCodeLaunchSource::from_task_source(source).is_none()),
+        ".zed/tasks.json should hide b/.vscode/tasks.json"
+    );
+    let matched = inventory
+        .read_with(cx, |inventory, cx| {
+            inventory.task_template_by_label(None, None, Some(&launch_source), "build", cx)
+        })
+        .await
+        .expect("build task from .zed/tasks.json");
+    assert_eq!(matched.template.command, "echo ZED");
+}
+
 #[cfg(windows)]
 #[gpui::test]
 async fn test_debug_scenarios_load_with_differently_cased_db_trusted_path(

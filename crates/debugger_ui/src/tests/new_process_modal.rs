@@ -372,17 +372,98 @@ async fn test_vscode_rerun_preserves_launch_source(cx: &mut TestAppContext) {
         .expect("rerun session");
     rerun.read_with(cx, |session, _| {
         let (output, _) = session.output(OutputToken(0));
-        let output = output.map(|event| event.output.as_str()).collect::<Vec<_>>();
+        let output = output
+            .map(|event| event.output.as_str())
+            .collect::<Vec<_>>();
         let terminated = session.is_terminated();
         assert_eq!(
             launches.load(Ordering::SeqCst),
             2,
-            "rerunning the original VS Code session should send Launch #2; terminated: {terminated}, output: {output:?}",
+            "expected VS Code Launch #2; terminated: {terminated}, output: {output:?}",
         );
         assert!(!terminated, "rerun session terminated: {output:?}");
         assert!(
-            output.iter().all(|line| !line.contains("Couldn't find task template")),
+            output
+                .iter()
+                .all(|line| !line.contains("Couldn't find task template")),
             "rerun reported a fatal task error: {output:?}",
+        );
+    });
+    assert_pre_launch_warning(workspace, warning, cx);
+}
+
+#[gpui::test]
+async fn test_vscode_rerun_last_session_preserves_launch_source(cx: &mut TestAppContext) {
+    assert_vscode_missing_pre_launch_task_relaunches(cx, |workspace, cx| {
+        cx.dispatch_action(*workspace, crate::Rerun);
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn test_vscode_recent_picker_entry_preserves_launch_source(cx: &mut TestAppContext) {
+    assert_vscode_missing_pre_launch_task_relaunches(cx, |workspace, cx| {
+        cx.dispatch_action(*workspace, crate::Start);
+        cx.dispatch_action(*workspace, menu::SelectFirst);
+        workspace
+            .read_with(cx, |multi, cx| {
+                let modal = multi
+                    .active_modal::<NewProcessModal>(cx)
+                    .expect("the reopened debugger picker");
+                assert!(modal.read(cx).debug_picker_selected_is_recent(cx));
+            })
+            .expect("test workspace");
+        cx.dispatch_action(*workspace, menu::Confirm);
+    })
+    .await;
+}
+
+async fn assert_vscode_missing_pre_launch_task_relaunches(
+    cx: &mut TestAppContext,
+    relaunch: impl FnOnce(WindowHandle<MultiWorkspace>, &mut TestAppContext),
+) {
+    let files = vscode_pre_launch_task_files("fake-adapter", "launch", "missing build");
+    let (workspace, launched) =
+        start_debug_scenario_from_inventory(files, "missing build", cx).await;
+    assert!(launched, "expected the original Launch request");
+    let original_session = active_debug_session_panel(workspace, cx);
+    let warning =
+        "Could not find pre-launch task \"missing build\", starting the debugger without it.";
+    assert_pre_launch_warning(workspace, warning, cx);
+
+    let launched = Arc::new(AtomicBool::new(false));
+    let _subscription = project::debugger::test::intercept_debug_sessions(cx, {
+        let launched = launched.clone();
+        move |client| {
+            client.on_request::<dap::requests::Launch, _>({
+                let launched = launched.clone();
+                move |_, _| {
+                    launched.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        }
+    });
+    relaunch(workspace, cx);
+    cx.run_until_parked();
+
+    assert!(
+        launched.load(Ordering::SeqCst),
+        "expected a new Launch request"
+    );
+    let relaunched_session = active_debug_session_panel(workspace, cx);
+    assert_ne!(relaunched_session.entity_id(), original_session.entity_id());
+    relaunched_session.read_with(cx, |debug_session, cx| {
+        let session = debug_session.session(cx);
+        let session = session.read(cx);
+        let (output, _) = session.output(OutputToken(0));
+        let output = output
+            .map(|event| event.output.as_str())
+            .collect::<Vec<_>>();
+        assert!(!session.is_terminated(), "session terminated: {output:?}");
+        assert!(
+            output.iter().all(|line| !line.starts_with("error: ")),
+            "session reported a fatal error: {output:?}"
         );
     });
     assert_pre_launch_warning(workspace, warning, cx);

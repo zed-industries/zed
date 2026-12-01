@@ -487,7 +487,14 @@ async fn test_debug_scenario_history_refreshes_launch_source(cx: &mut TestAppCon
 
     fs.save(
         path!("/dir/.zed/debug.json").as_ref(),
-        &r#"[{"label": "Run A", "adapter": "JavaScript", "request": "launch", "program": "zed.js"}]"#.into(),
+        &json!([{
+            "label": "Run A",
+            "adapter": "JavaScript",
+            "request": "launch",
+            "program": "zed.js",
+        }])
+        .to_string()
+        .into(),
         Default::default(),
     )
     .await
