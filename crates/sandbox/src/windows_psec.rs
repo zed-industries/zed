@@ -13,7 +13,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, VOffsetT, Vector};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, TRUE,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_DRIVE, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    TRUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
@@ -83,6 +84,10 @@ struct PolicyPaths {
 
 /// The paths that enforce `fs`. In PSEC the most specific path wins.
 fn policy_paths(fs: &FsSetup) -> PolicyPaths {
+    policy_paths_with_roots(fs, fixed_drive_roots())
+}
+
+fn policy_paths_with_roots(fs: &FsSetup, roots: Vec<PathBuf>) -> PolicyPaths {
     let paths = |locations: &[HostFilesystemLocation]| -> Vec<PathBuf> {
         locations
             .iter()
@@ -97,7 +102,6 @@ fn policy_paths(fs: &FsSetup) -> PolicyPaths {
         ancestors.iter().any(|ancestor| path.starts_with(ancestor))
     };
 
-    let roots = fixed_drive_roots();
     let mut read_write: Vec<PathBuf> = if fs.allow_fs_write {
         // A read-write grant on a volume root doesn't apply to anything inside it.
         roots
@@ -326,6 +330,10 @@ pub fn run_launcher_if_invoked() {
 
 /// Run the command after `<launcher> <flag> <spec> ` under the encoded spec.
 fn run_launcher(command_line: &str) -> Result<u32> {
+    run_launcher_in(command_line, None)
+}
+
+fn run_launcher_in(command_line: &str, current_directory: Option<&Path>) -> Result<u32> {
     let (_, rest) = command_line
         .split_once(LAUNCHER_FLAG)
         .context("missing launcher flag")?;
@@ -437,6 +445,16 @@ fn run_launcher(command_line: &str) -> Result<u32> {
     // drop everything Zed set for the command, such as the proxy variables. PSEC
     // still replaces `TEMP`, `TMP` and `LOCALAPPDATA` with the sandbox's own.
     let environment_block = unsafe { GetEnvironmentStringsW() };
+    let current_directory = current_directory.map(|directory| {
+        directory
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<u16>>()
+    });
+    let current_directory_ptr = current_directory
+        .as_deref()
+        .map_or(PCWSTR::null(), |directory| PCWSTR(directory.as_ptr()));
     let created = unsafe {
         CreateProcessW(
             PCWSTR::null(),
@@ -446,7 +464,7 @@ fn run_launcher(command_line: &str) -> Result<u32> {
             !inherited_handles.is_empty(),
             creation_flags | CREATE_UNICODE_ENVIRONMENT,
             Some(environment_block.0.cast_const().cast()),
-            PCWSTR::null(),
+            current_directory_ptr,
             &startup_info.StartupInfo,
             &mut process_information,
         )
@@ -563,7 +581,7 @@ fn current_job_limits() -> Option<u32> {
 
 fn fixed_drive_roots() -> Vec<PathBuf> {
     let drives = unsafe { GetLogicalDrives() };
-    (0..26u8)
+    let fixed_roots = (0..26u8)
         .filter(|index| drives & (1 << index) != 0)
         .map(|index| format!("{}:\\", char::from(b'A' + index)))
         .filter(|root| {
@@ -571,7 +589,56 @@ fn fixed_drive_roots() -> Vec<PathBuf> {
             unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
         })
         .map(PathBuf::from)
-        .collect()
+        .collect::<Vec<_>>();
+
+    filter_supported_fixed_drive_roots(
+        fixed_roots,
+        check_version_supported().is_ok(),
+        psec_supports_roots,
+    )
+}
+
+fn filter_supported_fixed_drive_roots(
+    fixed_roots: Vec<PathBuf>,
+    psec_available: bool,
+    mut probe: impl FnMut(&[PathBuf]) -> bool,
+) -> Vec<PathBuf> {
+    if fixed_roots.is_empty() || !psec_available {
+        return fixed_roots;
+    }
+
+    if fixed_roots.len() > 1 && probe(&fixed_roots) {
+        return fixed_roots;
+    }
+
+    let mut supported = Vec::new();
+    for root in fixed_roots {
+        if probe(std::slice::from_ref(&root)) {
+            supported.push(root);
+        } else {
+            log::warn!(
+                "[sandbox] skipping fixed drive {} because PSEC rejected it; \
+                 if this is a Dev Drive, allow the `bfs` minifilter with `fsutil devdrv setFiltersAllowed`",
+                root.display()
+            );
+        }
+    }
+    supported
+}
+
+fn psec_supports_roots(roots: &[PathBuf]) -> bool {
+    let paths = PolicyPaths {
+        read_only: roots.to_vec(),
+        ..PolicyPaths::default()
+    };
+    let Ok(spec) = encode_spec(&paths, NetworkAccess::None) else {
+        return true;
+    };
+    match SecurityEnvironment::create_raw(&spec) {
+        Ok(Ok(_environment)) => true,
+        Ok(Err(error)) if error.code() == ERROR_INVALID_DRIVE.to_hresult() => false,
+        Ok(Err(_)) | Err(_) => true,
+    }
 }
 
 fn top_level_directories(root: &Path) -> Vec<PathBuf> {
@@ -703,13 +770,28 @@ struct SecurityEnvironment(HANDLE);
 
 impl SecurityEnvironment {
     fn create(spec: &[u8]) -> Result<Self> {
+        match Self::create_raw(spec)? {
+            Ok(environment) => Ok(environment),
+            Err(error) if error.code() == ERROR_INVALID_DRIVE.to_hresult() => {
+                Err(anyhow::Error::from(error)).context(
+                    "CreateProcessSecurityEnvironment failed: a path in the sandbox policy \
+                     is on a drive unsupported by Process Security Environment \
+                     (for example, a Dev Drive without the `bfs` minifilter attached)",
+                )
+            }
+            Err(error) => {
+                Err(anyhow::Error::from(error)).context("CreateProcessSecurityEnvironment failed")
+            }
+        }
+    }
+
+    fn create_raw(spec: &[u8]) -> Result<windows_core::Result<Self>> {
         const TERMINATE_ON_CLOSE: u32 = 1;
         let size = u32::try_from(spec.len()).context("sandbox policy is too large")?;
         let mut handle = HANDLE::default();
-        unsafe { (exports()?.create)(spec.as_ptr().cast(), size, TERMINATE_ON_CLOSE, &mut handle) }
-            .ok()
-            .context("CreateProcessSecurityEnvironment failed")?;
-        Ok(Self(handle))
+        let create = exports()?.create;
+        let status = unsafe { create(spec.as_ptr().cast(), size, TERMINATE_ON_CLOSE, &mut handle) };
+        Ok(status.ok().map(|()| Self(handle)))
     }
 }
 
@@ -736,7 +818,9 @@ mod tests {
             "zed.exe {LAUNCHER_FLAG} {} cmd.exe /c {script}",
             URL_SAFE_NO_PAD.encode(spec)
         );
-        Some(run_launcher(&command_line).expect("launcher failed"))
+        let roots = fixed_drive_roots();
+        let current_directory = roots.first().map(PathBuf::as_path);
+        Some(run_launcher_in(&command_line, current_directory).expect("launcher failed"))
     }
 
     fn fs_setup(
@@ -1049,5 +1133,40 @@ mod tests {
         assert!(paths.read_only.contains(&config));
         assert!(!paths.read_only.contains(&other_git));
         assert_eq!(paths.denied, [home]);
+    }
+
+    #[test]
+    fn filter_supported_fixed_drive_roots_reflects_support_changes_without_stale_cache() {
+        let roots = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+
+        let initial = filter_supported_fixed_drive_roots(roots.clone(), true, |batch| {
+            batch.iter().all(|path| path == Path::new(r"C:\"))
+        });
+        assert_eq!(initial, vec![PathBuf::from(r"C:\")]);
+
+        let mut probe_calls = 0usize;
+        let updated = filter_supported_fixed_drive_roots(roots, true, |batch| {
+            probe_calls += 1;
+            batch.len() == 2
+        });
+        assert_eq!(probe_calls, 1);
+        assert_eq!(updated, vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")]);
+    }
+
+    #[test]
+    fn policy_paths_preserves_explicit_restrictions_when_drive_root_is_omitted() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical_root = dunce::canonicalize(root.path()).unwrap();
+        let protected = canonical_root.join("protected");
+        let private = canonical_root.join("private");
+        std::fs::create_dir(&protected).unwrap();
+        std::fs::create_dir(&private).unwrap();
+
+        let fs = fs_setup(false, &[], &[&protected], &[&private], &[]);
+        let paths = policy_paths_with_roots(&fs, Vec::new());
+
+        assert_eq!(paths.read_write, Vec::<PathBuf>::new());
+        assert_eq!(paths.read_only, vec![protected]);
+        assert_eq!(paths.denied, vec![private]);
     }
 }
