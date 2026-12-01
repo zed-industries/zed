@@ -3106,6 +3106,32 @@ async fn test_following_result_view_receives_command_title(
     assert_eq!(active_title(&workspace_a, cx_a), "LSP Edit");
     assert_eq!(active_title(&workspace_b, cx_b), "LSP Edit");
 
+    // Split the result view and visit both copies, so that B has seen both of them.
+    let left_view = workspace_a.update(cx_a, |workspace, cx| {
+        workspace.active_item_as::<Editor>(cx).unwrap()
+    });
+    let left_pane = workspace_a.read_with(cx_a, |workspace, _| workspace.active_pane().clone());
+    workspace_a
+        .update_in(cx_a, |workspace, window, cx| {
+            workspace.split_and_clone(left_pane, SplitDirection::Right, window, cx)
+        })
+        .await
+        .unwrap();
+    let right_view = workspace_a.update(cx_a, |workspace, cx| {
+        workspace.active_item_as::<Editor>(cx).unwrap()
+    });
+    assert_ne!(left_view, right_view);
+    let activate = |view: &Entity<Editor>, cx: &mut VisualTestContext| {
+        workspace_a.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(view, true, true, window, cx);
+        });
+        executor.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
+        executor.run_until_parked();
+    };
+    activate(&left_view, cx_a);
+    activate(&right_view, cx_a);
+    assert_eq!(active_title(&workspace_b, cx_b), "LSP Edit");
+
     finish_command.send(()).unwrap();
     confirm.await.unwrap();
     executor.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
@@ -3115,6 +3141,14 @@ async fn test_following_result_view_receives_command_title(
     assert_eq!(
         active_title(&workspace_b, cx_b),
         "Run the command",
-        "the follower's view should be renamed with the leader's"
+        "the follower's copy of the focused view should be renamed"
+    );
+
+    activate(&left_view, cx_a);
+    assert_eq!(active_title(&workspace_a, cx_a), "Run the command");
+    assert_eq!(
+        active_title(&workspace_b, cx_b),
+        "Run the command",
+        "the follower's copy of the unfocused view should be renamed too"
     );
 }

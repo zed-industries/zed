@@ -268,6 +268,10 @@ impl FollowableItem for Editor {
         }
     }
 
+    fn update_followers_when_unfocused(&self, event: &EditorEvent, cx: &App) -> bool {
+        matches!(event, EditorEvent::TitleChanged) && self.title_for_followers(cx).is_some()
+    }
+
     fn add_event_to_update_proto(
         &self,
         event: &EditorEvent,
@@ -314,10 +318,11 @@ impl FollowableItem for Editor {
                     true
                 }
                 EditorEvent::TitleChanged => {
-                    let Some(title) = self.buffer.read(cx).explicit_title() else {
+                    let Some(title) = self.title_for_followers(cx) else {
                         return false;
                     };
-                    update.title = Some(title.to_owned());
+                    self.title_sent_to_followers.replace(Some(title.clone()));
+                    update.title = Some(title);
                     true
                 }
                 EditorEvent::SelectionsChanged { .. } => {
@@ -389,6 +394,14 @@ impl FollowableItem for Editor {
         drop(buffer);
         self.set_selections_from_remote(vec![selection], None, window, cx);
         self.request_autoscroll_remotely(Autoscroll::focused(), cx);
+    }
+}
+
+impl Editor {
+    /// The explicit title, if followers have not received it yet.
+    fn title_for_followers(&self, cx: &App) -> Option<String> {
+        let title = self.buffer.read(cx).explicit_title()?;
+        (self.title_sent_to_followers.borrow().as_deref() != Some(title)).then(|| title.to_owned())
     }
 }
 

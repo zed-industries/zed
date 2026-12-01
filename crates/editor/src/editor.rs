@@ -1126,6 +1126,10 @@ pub struct Editor {
     /// The project transaction this editor was opened to show, as a fixed identity: unlike
     /// the multibuffer's undo history, it does not change when the edits are undone or redone.
     shown_project_transaction: Option<HashMap<BufferId, TransactionId>>,
+    /// The title last sent in a follower update, so that title updates are only sent when it
+    /// changes. Followers ignore the state of views they already know, so the title sent with a
+    /// view's state does not count.
+    title_sent_to_followers: RefCell<Option<String>>,
     use_autoclose: bool,
     use_auto_surround: bool,
     use_selection_highlight: bool,
@@ -2483,6 +2487,7 @@ impl Editor {
             use_modal_editing: full_mode,
             read_only: is_minimap,
             shown_project_transaction: None,
+            title_sent_to_followers: RefCell::new(None),
             use_autoclose: true,
             use_auto_surround: true,
             use_selection_highlight: true,
@@ -3756,7 +3761,6 @@ impl Editor {
                 return false;
             };
             workspace.activate_item(view_to_activate, true, true, window, cx);
-            // Followers only receive updates from the focused item, so retitle after focusing.
             if retitle_existing_view {
                 for existing_view in &existing_views {
                     existing_view.update(cx, |existing_view, cx| {
