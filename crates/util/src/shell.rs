@@ -791,7 +791,10 @@ mod tests {
             ("PowerShell.exe", ShellKind::PowerShell),
             ("PwSh.ExE", ShellKind::Pwsh),
             ("PwSh-PrEvIeW.ExE", ShellKind::Pwsh),
-            ("C:/Users/test/AppData/Local/Microsoft/WindowsApps/pwsh-preview.exe", ShellKind::Pwsh),
+            (
+                "C:/Users/test/AppData/Local/Microsoft/WindowsApps/pwsh-preview.exe",
+                ShellKind::Pwsh,
+            ),
             ("NU.EXE", ShellKind::Nushell),
             ("FISH.EXE", ShellKind::Fish),
             ("CSH.EXE", ShellKind::Csh),
