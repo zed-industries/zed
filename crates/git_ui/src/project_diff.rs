@@ -1960,6 +1960,127 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_dirty_restored_buffer_in_other_repo_does_not_keep_stale_excerpts(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project_a"),
+            json!({
+                ".git": {},
+                "same.txt": "CHANGED_A\n",
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            path!("/project_b"),
+            json!({
+                ".git": {},
+                "same.txt": "CHANGED_B\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project_a/.git")),
+            &[("same.txt", "original_a\n".to_string())],
+        );
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project_b/.git")),
+            &[("same.txt", "original_b\n".to_string())],
+        );
+
+        let project = Project::test(
+            fs.clone(),
+            [
+                Path::new(path!("/project_a")),
+                Path::new(path!("/project_b")),
+            ],
+            cx,
+        )
+        .await;
+
+        let (worktree_a_id, worktree_b_id) = project.read_with(cx, |project, cx| {
+            let mut worktrees: Vec<_> = project.worktrees(cx).collect();
+            worktrees.sort_by_key(|worktree| worktree.read(cx).abs_path());
+            (worktrees[0].read(cx).id(), worktrees[1].read(cx).id())
+        });
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let buffer_b = project
+            .update(cx, |project, cx| {
+                project.open_buffer((worktree_b_id, rel_path("same.txt")), cx)
+            })
+            .await
+            .unwrap();
+        buffer_b.update(cx, |buffer, cx| {
+            buffer.set_text("original_b\n", cx);
+        });
+        cx.run_until_parked();
+
+        workspace.update(cx, |workspace, cx| {
+            let git_store = workspace.project().read(cx).git_store().clone();
+            git_store.update(cx, |git_store, cx| {
+                git_store.set_active_repo_for_worktree(worktree_a_id, cx);
+            });
+        });
+        cx.focus(&workspace);
+        cx.update(|window, cx| {
+            window.dispatch_action(project_diff::Diff.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        let diff_item = workspace.update(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let editor =
+            diff_item.read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
+        let text_a = editor.update(cx, |editor, cx| editor.text(cx));
+        assert!(
+            text_a.contains("CHANGED_A"),
+            "repository A's diff should be shown, got {text_a:?}"
+        );
+
+        workspace.update(cx, |workspace, cx| {
+            let git_store = workspace.project().read(cx).git_store().clone();
+            git_store.update(cx, |git_store, cx| {
+                git_store.set_active_repo_for_worktree(worktree_b_id, cx);
+            });
+        });
+        cx.focus(&workspace);
+        cx.update(|window, cx| {
+            window.dispatch_action(project_diff::Diff.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        let text_b = editor.update(cx, |editor, cx| editor.text(cx));
+        assert!(
+            !text_b.contains("CHANGED_A"),
+            "repository A's excerpts should not survive switching to repository B, got {text_b:?}"
+        );
+        let buffer_b_id = buffer_b.read_with(cx, |buffer, _| buffer.remote_id());
+        let multibuffer = editor.read_with(cx, |editor, _| editor.buffer().clone());
+        let excerpt_buffer_ids = multibuffer.read_with(cx, |multibuffer, cx| {
+            multibuffer
+                .snapshot(cx)
+                .buffers_with_paths()
+                .map(|(buffer, _)| buffer.remote_id())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            excerpt_buffer_ids
+                .iter()
+                .all(|buffer_id| *buffer_id == buffer_b_id),
+            "only repository B's buffer may be in the diff, got {excerpt_buffer_ids:?}"
+        );
+    }
+
+    #[gpui::test]
     async fn test_scroll_to_beginning_with_deletion(cx: &mut TestAppContext) {
         init_test(cx);
 
