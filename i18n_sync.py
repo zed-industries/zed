@@ -214,17 +214,23 @@ def reapply(report: Report) -> None:
 
 def commit(report: Report) -> None:
     run(["git", "add", "-A"])
-    result = run(
-        ["git", "commit", "-m", "chore(i18n): sync upstream and re-apply i18n patches"],
-        check=False,
-        capture=True,
-    )
-    if result.returncode == 0:
-        report.ok("git commit", "created")
-    elif "nothing to commit" in (result.stdout + result.stderr):
+    # Check for staged changes by exit code, not by parsing git's message
+    # (which is localized and differs between environments).
+    pending = run(["git", "diff", "--cached", "--quiet"], check=False)
+    if pending.returncode == 1:
+        result = run(
+            ["git", "commit", "-m", "chore(i18n): sync upstream and re-apply i18n patches"],
+            check=False,
+            capture=True,
+        )
+        if result.returncode == 0:
+            report.ok("git commit", "created")
+        else:
+            report.error("git commit", "failed")
+    elif pending.returncode == 0:
         report.ok("git commit", "nothing to commit")
     else:
-        report.error("git commit", "failed")
+        report.error("git commit", "could not inspect staged changes")
 
 
 def main() -> int:
@@ -232,15 +238,41 @@ def main() -> int:
     parser.add_argument("--remote", default="upstream")
     parser.add_argument("--ref", default="main")
     parser.add_argument("--report", type=Path, help="Write markdown report to this path")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Only verify injection points; do not fetch/merge or commit. Safe for local checks.",
+    )
     args = parser.parse_args()
 
     report = Report()
-    if not sync_upstream(report, args.remote, args.ref):
-        emit(report, args.report)
-        return 1
+    if not args.check:
+        if not sync_upstream(report, args.remote, args.ref):
+            emit(report, args.report)
+            return 1
+
+    # In --check mode, snapshot tracked files so reapply's findings can be
+    # reported without leaving modifications behind.
+    snapshot: dict[str, str] = {}
+    if args.check:
+        tracked = run(["git", "ls-files"], capture=True).stdout.splitlines()
+        for path in tracked:
+            file = ROOT / path
+            if not file.is_file():
+                continue
+            try:
+                snapshot[path] = file.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                pass  # binary asset (image, font, etc.)
 
     reapply(report)
-    if not report.has_errors():
+
+    if args.check:
+        for path, content in snapshot.items():
+            current = (ROOT / path).read_text(encoding="utf-8")
+            if current != content:
+                write(path, content)
+    elif not report.has_errors():
         commit(report)
     emit(report, args.report)
     return 1 if report.has_errors() else 0
