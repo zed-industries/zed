@@ -2493,7 +2493,7 @@ impl Interactivity {
                                 element_state
                                     .tooltip_source_bounds
                                     .get_or_insert_with(Default::default)
-                                    .set(hitbox.bounds);
+                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
                             }
 
                             let scroll_offset =
@@ -4976,6 +4976,7 @@ mod tests {
         captured_active_tooltip: CapturedActiveTooltip,
         show_delay_override: Option<Duration>,
         target_top: Pixels,
+        clip_height: Option<Pixels>,
     }
 
     impl Render for TooltipOwner {
@@ -4983,6 +4984,9 @@ mod tests {
             TooltipCaptureElement {
                 child: div()
                     .size_full()
+                    .when_some(self.clip_height, |parent, height| {
+                        parent.h(height).overflow_hidden()
+                    })
                     .child(
                         div()
                             .id("target")
@@ -5164,6 +5168,7 @@ mod tests {
                 captured_active_tooltip,
                 show_delay_override,
                 target_top: px(0.),
+                clip_height: None,
             }
         });
         let any_window = window.into();
@@ -5327,6 +5332,42 @@ mod tests {
 
         move_tooltip_target(&mut test_app, any_window, px(100.));
 
+        assert!(active_tooltip.borrow().is_none());
+    }
+
+    #[test]
+    fn tooltip_hides_when_parent_clips_the_pointer() {
+        let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
+        test_app
+            .update_window(any_window, |_, window, cx| {
+                window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            })
+            .unwrap();
+        test_app
+            .dispatcher
+            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.run_until_parked();
+
+        let active_tooltip = captured_active_tooltip
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::Visible { .. })
+        ));
+
+        test_app
+            .update_window(any_window, |root_view, window, cx| {
+                root_view
+                    .downcast::<TooltipOwner>()
+                    .unwrap()
+                    .update(cx, |owner, _| owner.clip_height = Some(px(5.)));
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
         assert!(active_tooltip.borrow().is_none());
     }
 
