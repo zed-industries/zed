@@ -159,6 +159,7 @@ line_ending_selector.workspace = true
 lsp_command_selector.workspace = true
 log.workspace = true
 lsp_locations.workspace = true
+managed_resources.workspace = true
 markdown.workspace = true
 markdown_preview.workspace = true
 menu.workspace = true
@@ -272,7 +273,6 @@ gpui = { workspace = true, features = ["profiler", "test-support"] }
 image_viewer = { workspace = true, features = ["test-support"] }
 itertools.workspace = true
 language = { workspace = true, features = ["test-support"] }
-managed_resources.workspace = true
 pretty_assertions.workspace = true
 project = { workspace = true, features = ["test-support"] }
 remote = { workspace = true, features = ["test-support"] }

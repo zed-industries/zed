@@ -857,11 +857,11 @@ impl lsp::Host for WasmState {}
 mod npm_tests {
     use super::*;
     use crate::{capability_granter::CapabilityGranter, wasm_host::WasmHost};
-    use gpui::{AppContext as _, Task, TestAppContext};
+    use gpui::{AppContext as _, Task, TestAppContext, UpdateGlobal as _};
     use managed_resources::{
         ExecutionBillRoot, ManagedResourceStore, ResourcePermission, ResourcePermissionRequest,
     };
-    use node_runtime::{NodeBinaryOptions, Npm};
+    use node_runtime::Npm;
     use serde_json::json;
     use std::{cell::Cell, os::unix::fs::PermissionsExt, rc::Rc};
 
@@ -894,7 +894,6 @@ echo v22.0.0
         }
         let allow = Rc::new(Cell::new(false));
         let approvals = Rc::new(Cell::new(0));
-        let (mut options_sender, options) = watch::channel(Some(NodeBinaryOptions::default()));
         let host = cx.update(|cx| {
             let settings = ::settings::SettingsStore::test(cx);
             cx.set_global(settings);
@@ -922,12 +921,7 @@ echo v22.0.0
                     })
                 })
             });
-            node_runtime::init(
-                Arc::new(::http_client::BlockedHttpClient),
-                None,
-                options,
-                cx,
-            );
+            cx.set_http_client(Arc::new(::http_client::BlockedHttpClient));
             WasmHost::new(
                 fs::FakeFs::new(cx.background_executor().clone()),
                 Arc::new(::http_client::BlockedHttpClient),
@@ -937,6 +931,20 @@ echo v22.0.0
                 cx,
             )
         });
+        let configure = |cx: &mut TestAppContext, node: &std::path::Path, npm: &std::path::Path| {
+            cx.update(|cx| {
+                ::settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.node = Some(::settings::NodeBinarySettings {
+                            path: Some(node.to_string_lossy().into_owned()),
+                            npm_path: Some(npm.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        });
+                    });
+                })
+            });
+        };
+        configure(cx, &directory.path().join("missing-node"), &npm);
         let manifest: Arc<extension::ExtensionManifest> = Arc::new(
             serde_json::from_value(json!({
                 "id": "test-extension", "name": "Test", "version": "1.0.0", "schema_version": 1
@@ -979,12 +987,7 @@ echo v22.0.0
             "the host must acquire a runtime even when the package exists"
         );
         assert_eq!(approvals.get(), 0);
-        options_sender
-            .send(Some(NodeBinaryOptions {
-                use_paths: Some((node, npm)),
-                ..Default::default()
-            }))
-            .expect("configure runtime");
+        configure(cx, &node, &npm);
         let rejected =
             nodejs::Host::npm_install_package(&mut state, "test-package".into(), "1.2.3".into())
                 .await;
@@ -1096,9 +1099,7 @@ echo v22.0.0
                 .expect("host response")
                 .is_err()
         );
-        options_sender
-            .send(Some(NodeBinaryOptions::default()))
-            .expect("disable runtime");
+        configure(cx, &directory.path().join("missing-node"), &npm);
         assert!(
             nodejs::Host::npm_package_installed_version(&mut state, "missing-package".into())
                 .await

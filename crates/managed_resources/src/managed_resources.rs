@@ -29,6 +29,16 @@ use std::{
     sync::Arc,
 };
 
+pub struct ShellEnvironmentLoaded(pub Shared<Task<()>>);
+
+impl gpui::Global for ShellEnvironmentLoaded {}
+
+impl Default for ShellEnvironmentLoaded {
+    fn default() -> Self {
+        Self(Task::ready(()).shared())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionBillRoot {
     Extension { id: SharedString },

@@ -11514,6 +11514,8 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "settings",
+ "shellexpand",
  "smol",
  "tempfile",
  "thiserror 2.0.21",

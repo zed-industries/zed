@@ -132,9 +132,8 @@ fn main() -> Result<(), anyhow::Error> {
         settings::init(cx);
         let client = Client::production(cx);
         let http_client = FakeHttpClient::with_200_response();
-        let (_, rx) = watch::channel(None);
         let node = cx.new(|_| ManagedResourceStore::default());
-        node_runtime::init(http_client, None, rx, cx);
+        cx.set_http_client(http_client);
         let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
         let registry = Arc::new(LanguageRegistry::new(cx.background_executor().clone()));
         let fs = RealFs::new(None, cx.background_executor().clone());

@@ -6,11 +6,12 @@ use async_compression::futures::bufread::GzipDecoder;
 use async_tar::Archive;
 use chrono::{DateTime, Utc};
 use futures::{AsyncReadExt, FutureExt as _, channel::oneshot, future::Shared};
-use gpui::{App, Global, Task};
+use gpui::{App, Task};
 use http_client::{Host, HttpClient, Url};
 use log::Level;
 use managed_resources::{
     ManagedResource, ManagedResourceCommand, NpmResourceId, ResourceAcquisition, ResourceId,
+    ShellEnvironmentLoaded,
 };
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -60,52 +61,36 @@ pub struct NpmContext {
     pub options: NodeBinaryOptions,
 }
 
-#[derive(Clone)]
-struct NodeEnvironment {
-    http: Arc<dyn HttpClient>,
-    shell_env_loaded: Option<Shared<oneshot::Receiver<()>>>,
-    options: watch::Receiver<Option<NodeBinaryOptions>>,
-}
-
-impl Global for NodeEnvironment {}
-
-pub fn init(
-    http: Arc<dyn HttpClient>,
-    shell_env_loaded: Option<oneshot::Receiver<()>>,
-    options: watch::Receiver<Option<NodeBinaryOptions>>,
-    cx: &mut App,
-) {
-    cx.set_global(NodeEnvironment {
-        http,
-        shell_env_loaded: shell_env_loaded.map(|receiver| receiver.shared()),
-        options,
-    });
-}
-
 impl ManagedResource for Npm {
     type Key = String;
     type Context = NpmContext;
     type CommandKind = NpmCommandKind;
 
     fn context(cx: &mut App) -> Task<Result<std::rc::Rc<NpmContext>>> {
-        let NodeEnvironment {
-            http,
-            shell_env_loaded,
-            mut options,
-        } = cx.global::<NodeEnvironment>().clone();
+        let settings = cx
+            .global::<settings::SettingsStore>()
+            .merged_settings()
+            .node
+            .clone()
+            .unwrap_or_default();
+        let options = NodeBinaryOptions {
+            allow_path_lookup: !settings.ignore_system_version.unwrap_or(false),
+            allow_binary_download: true,
+            use_paths: settings.path.as_ref().map(|node_path| {
+                let node_path = PathBuf::from(shellexpand::tilde(node_path).as_ref());
+                let npm_path = settings
+                    .npm_path
+                    .as_ref()
+                    .map(|path| PathBuf::from(shellexpand::tilde(path).as_ref()))
+                    .unwrap_or_else(|| node_path.parent().unwrap_or(Path::new("")).join("npm"));
+                (node_path, npm_path)
+            }),
+        };
+        let http = cx.http_client();
+        let shell_env_loaded = cx.default_global::<ShellEnvironmentLoaded>().0.clone();
         cx.spawn(async move |_| {
-            let options = loop {
-                if let Some(options) = options.borrow().clone() {
-                    break options;
-                }
-                options.changed().await?;
-            };
-            if options.allow_path_lookup
-                && options.use_paths.is_none()
-                && let Some(shell_env_loaded) = shell_env_loaded
-                && let Err(error) = shell_env_loaded.await
-            {
-                log::debug!("Node shell environment loader unavailable: {error}");
+            if options.allow_path_lookup && options.use_paths.is_none() {
+                shell_env_loaded.await;
             }
             Ok(std::rc::Rc::new(NpmContext { http, options }))
         })
@@ -1617,13 +1602,91 @@ mod tests {
         select_npm_package_version,
     };
 
+    #[gpui::test]
+    async fn context_reads_global_settings_and_shares_shell_readiness(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::Npm;
+        use futures::{FutureExt as _, channel::oneshot};
+        use gpui::UpdateGlobal as _;
+        use managed_resources::ManagedResource as _;
+        use settings::SettingsStore;
+
+        let (ready, loaded) = oneshot::channel();
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            let loading = cx.spawn(async move |_| loaded.await.expect("shell loaded"));
+            cx.set_global(super::ShellEnvironmentLoaded(loading.shared()));
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        ignore_system_version: Some(false),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        let mut first = cx.update(Npm::context);
+        let mut second = cx.update(Npm::context);
+        cx.run_until_parked();
+        assert!((&mut first).now_or_never().is_none());
+        assert!((&mut second).now_or_never().is_none());
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        path: Some("~/configured/node".into()),
+                        ..Default::default()
+                    });
+                });
+            })
+        });
+        let configured = cx
+            .update(Npm::context)
+            .await
+            .expect("explicit path bypasses shell loading");
+        let node = PathBuf::from(shellexpand::tilde("~/configured/node").as_ref());
+        let npm = PathBuf::from(shellexpand::tilde("~/configured/npm").as_ref());
+        assert_eq!(configured.options.use_paths, Some((node, npm)));
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        ignore_system_version: Some(true),
+                        ..Default::default()
+                    });
+                });
+            })
+        });
+        let managed = cx
+            .update(Npm::context)
+            .await
+            .expect("managed Node bypasses shell loading");
+        assert!(!managed.options.allow_path_lookup);
+        assert!(managed.options.use_paths.is_none());
+
+        ready.send(()).expect("release shared shell readiness");
+        for pending in [first, second] {
+            let context = pending.await.expect("shell ready");
+            assert!(context.options.allow_path_lookup);
+            assert!(context.options.use_paths.is_none());
+            assert!(std::sync::Arc::ptr_eq(
+                &context.http,
+                &cx.update(|cx| cx.http_client())
+            ));
+        }
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     async fn builtin_commands_use_shared_permissions_and_configured_runtime(
         cx: &mut gpui::TestAppContext,
     ) {
-        use super::{InstalledNpmPackageVersion, NodeBinaryOptions, Npm, RunNpmSubcommand};
-        use gpui::AppContext as _;
+        use super::{InstalledNpmPackageVersion, Npm, RunNpmSubcommand};
+        use gpui::{AppContext as _, UpdateGlobal as _};
         use managed_resources::{
             ExecutionBillRoot, ManagedResource, ManagedResourceStore, ResourceAccessError,
             ResourceExecutionBill, ResourcePermissionRequest,
@@ -1705,8 +1768,25 @@ mod tests {
                 })
             })
         });
-        let (mut sender, options) = watch::channel(Some(NodeBinaryOptions::default()));
-        cx.update(|cx| super::init(Arc::new(http_client::BlockedHttpClient), None, options, cx));
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_http_client(Arc::new(http_client::BlockedHttpClient));
+        });
+        let configure = |cx: &mut gpui::TestAppContext, node: &Path, npm: &Path| {
+            cx.update(|cx| {
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.node = Some(settings::NodeBinarySettings {
+                            path: Some(node.to_string_lossy().into_owned()),
+                            npm_path: Some(npm.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        });
+                    });
+                })
+            });
+        };
+        configure(cx, &directory.path().join("missing-node"), &npm);
         let installed = || InstalledNpmPackageVersion {
             directory: directory.path().to_path_buf(),
             package: "example".into(),
@@ -1725,12 +1805,7 @@ mod tests {
             "package metadata must not bypass acquiring Node"
         );
         assert_eq!(approvals.get(), 0);
-        sender
-            .send(Some(NodeBinaryOptions {
-                use_paths: Some((node.clone(), npm.clone())),
-                ..Default::default()
-            }))
-            .expect("configure runtime");
+        configure(cx, &node, &npm);
 
         let install = || RunNpmSubcommand {
             directory: Some(directory.path().to_path_buf()),
@@ -1811,9 +1886,7 @@ mod tests {
             .expect("permission failures stay separate from command failures")
             .is_err()
         );
-        sender
-            .send(Some(NodeBinaryOptions::default()))
-            .expect("disable acquisition");
+        configure(cx, &directory.path().join("missing-node"), &npm);
         assert!(
             ManagedResourceStore::execute::<Npm, _>(
                 &store,

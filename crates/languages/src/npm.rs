@@ -158,9 +158,8 @@ impl NpmInstaller {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use gpui::{AppContext, TestAppContext};
+    use gpui::{AppContext, TestAppContext, UpdateGlobal as _};
     use managed_resources::{ManagedResourceStore, ResourcePermission, ResourcePermissionRequest};
-    use node_runtime::NodeBinaryOptions;
     use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, rc::Rc, sync::Arc};
 
     #[gpui::test]
@@ -217,16 +216,18 @@ mod tests {
             })
         });
         cx.update(|cx| {
-            node_runtime::init(
-                Arc::new(http_client::BlockedHttpClient),
-                None,
-                watch::channel(Some(NodeBinaryOptions {
-                    use_paths: Some((node.clone(), npm.clone())),
-                    ..Default::default()
-                }))
-                .1,
-                cx,
-            )
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_http_client(Arc::new(http_client::BlockedHttpClient));
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        path: Some(node.to_string_lossy().into_owned()),
+                        npm_path: Some(npm.to_string_lossy().into_owned()),
+                        ..Default::default()
+                    });
+                });
+            });
         });
         let runtime = store;
         let adapter = crate::css::CssLspAdapter::new(runtime.clone());
