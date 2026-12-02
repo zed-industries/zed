@@ -7718,7 +7718,7 @@ impl GitPanel {
                         }
                     })
                     .tooltip({
-                        let handle = commit_tooltip_focus_handle.clone();
+                        let handle = commit_tooltip_focus_handle;
                         move |_window, cx| {
                             if can_commit {
                                 Tooltip::with_meta_in(
@@ -7738,9 +7738,10 @@ impl GitPanel {
                             }
                         }
                     }),
+                // The menu's shortcuts run in the list context, so its labels must resolve there too.
                 self.render_git_commit_menu(
                     ElementId::Name(format!("split-button-right-{}", title).into()),
-                    Some(commit_tooltip_focus_handle),
+                    Some(self.list_focus_handle.clone()),
                     self.generate_commit_message_task.is_some(),
                     cx,
                 )
@@ -15771,7 +15772,13 @@ mod tests {
             .and_then(serde_json::Value::as_object)
             .expect("accessibility tree should contain nodes")
             .values()
-            .find(|node| node["aria"]["label"] == label && node["aria"]["role"] == "MenuItem")
+            .find(|node| {
+                node["aria"]["label"] == label
+                    && matches!(
+                        node["aria"]["role"].as_str(),
+                        Some("MenuItem" | "MenuItemCheckBox")
+                    )
+            })
             .expect("rendered menu should contain the requested item");
         assert_eq!(item["aria"]["keyboard_shortcut"].as_str(), expected);
     }
@@ -16182,6 +16189,145 @@ mod tests {
         draw_panel_frames(cx);
         panel.update_in(cx, |panel, window, cx| {
             assert!(panel.commit_editor.read(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_menu_shortcut_labels_match_list_context(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "first": "modified\n"}),
+            &[("first", StatusCode::Modified)],
+        )
+        .await;
+        let cx = &mut cx;
+        cx.update(|_, cx| {
+            load_default_and_vim_keymaps(cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("ctrl-alt-shift-f12", Signoff, Some("GitPanel")),
+                gpui::KeyBinding::new(
+                    "ctrl-alt-shift-f12",
+                    SkipHooks,
+                    Some("GitPanel && ChangesList"),
+                ),
+            ]);
+        });
+        mount_git_panel(&workspace, &panel, cx);
+        cx.simulate_accessibility_activation();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.focus_editor(&FocusEditor, window, cx);
+        });
+        draw_panel_frames(cx);
+
+        let skip_hooks_shortcut = panel.update_in(cx, |panel, window, cx| {
+            ui::KeyBinding::for_action_in(&SkipHooks, &panel.list_focus_handle, cx)
+                .keyboard_shortcut_text(window, cx)
+                .expect("custom Skip Hooks shortcut should resolve")
+        });
+        let first_frame = capture_first_menu_frame(cx, |window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.commit_menu_handle.show(window, cx);
+            });
+        });
+        assert_menu_shortcut(&first_frame, "Signoff", None);
+        assert_menu_shortcut(
+            &first_frame,
+            "Skip Hooks",
+            Some(skip_hooks_shortcut.as_ref()),
+        );
+        draw_panel_frames(cx);
+
+        cx.simulate_keystrokes("ctrl-alt-shift-f12");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.skip_hooks_enabled());
+            assert!(!panel.signoff_enabled());
+            assert!(!panel.commit_menu_handle.is_deployed());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_changes_mode_menu_vim_navigation_keeps_list_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "first": "modified\n",
+                "second": "modified\n",
+            }),
+            &[
+                ("first", StatusCode::Modified),
+                ("second", StatusCode::Modified),
+            ],
+        )
+        .await;
+        let cx = &mut cx;
+        cx.update(|_, cx| {
+            load_default_and_vim_keymaps(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-alt-shift-f11",
+                ShowUncommittedChanges,
+                Some("GitPanel && ChangesList"),
+            )]);
+        });
+        mount_git_panel(&workspace, &panel, cx);
+        cx.simulate_accessibility_activation();
+
+        let captured_menu = Rc::new(std::cell::RefCell::new(None));
+        let _menu_subscription = cx.update({
+            let captured_menu = captured_menu.clone();
+            move |_, cx| {
+                cx.observe_new::<ContextMenu>(move |_, _, cx| {
+                    *captured_menu.borrow_mut() = Some(cx.entity());
+                })
+            }
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.focus_changes_list(&FocusChanges, window, cx);
+        });
+        draw_panel_frames(cx);
+        let selected_entry = panel.read_with(cx, |panel, _| panel.selected_entry);
+        let uncommitted_shortcut = panel.update_in(cx, |panel, window, cx| {
+            ui::KeyBinding::for_action_in(&ShowUncommittedChanges, &panel.list_focus_handle, cx)
+                .keyboard_shortcut_text(window, cx)
+                .expect("custom ShowUncommittedChanges shortcut should resolve")
+        });
+
+        let changes_mode_menu_handle =
+            panel.read_with(cx, |panel, _| panel.changes_mode_menu_handle.clone());
+        let first_frame = capture_first_menu_frame(cx, |window, cx| {
+            changes_mode_menu_handle.show(window, cx);
+        });
+        assert_menu_shortcut(
+            &first_frame,
+            "Uncommitted",
+            Some(uncommitted_shortcut.as_ref()),
+        );
+        draw_panel_frames(cx);
+        let menu = captured_menu
+            .borrow()
+            .clone()
+            .expect("changes mode menu should be created");
+
+        cx.simulate_keystrokes("home");
+        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(0)));
+        cx.simulate_keystrokes("j");
+        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(1)));
+        cx.simulate_keystrokes("k");
+        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(0)));
+        cx.simulate_keystrokes("down");
+        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(1)));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.selected_entry, selected_entry)
+        });
+        cx.dispatch_action(menu::Cancel);
+        draw_panel_frames(cx);
+        panel.update_in(cx, |panel, window, _| {
+            assert!(panel.list_focus_handle.is_focused(window));
         });
     }
 
@@ -16740,10 +16886,17 @@ mod tests {
         drop(test);
 
         // Verify Compare Against Base embedded branch search inside a rendered GitPanel
-        // stays outside ChangesList even with a custom `i -> FocusEditor` binding.
+        // stays outside ChangesList even with a custom `i -> FocusEditor` binding,
+        // while preserving Vim parent-menu navigation, submenu cancel focus, and
+        // list focus restoration after picking a base branch.
         let (test, mut cx) = setup_branch_mode_test(cx, Some("refs/remotes/origin/main")).await;
         let cx = &mut cx;
         let panel = test.panel.clone();
+        test.fs.insert_branches(
+            Path::new(path!("/project/.git")),
+            &["feature/fix", "develop"],
+        );
+        settle_branch_mode(cx);
 
         cx.update(|_, cx| {
             load_default_and_vim_keymaps(cx);
@@ -16754,7 +16907,23 @@ mod tests {
             )]);
         });
         mount_git_panel(&test.workspace, &panel, cx);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.focus_changes_list(&FocusChanges, window, cx);
+        });
+        draw_panel_frames(cx);
 
+        let captured_menu = Rc::new(std::cell::RefCell::new(None));
+        let _observe_menu = cx.update({
+            let captured_menu = captured_menu.clone();
+            move |_, cx| {
+                cx.observe_new::<ContextMenu>(move |_, _, cx| {
+                    let mut captured_menu = captured_menu.borrow_mut();
+                    if captured_menu.is_none() {
+                        *captured_menu = Some(cx.entity());
+                    }
+                })
+            }
+        });
         let captured_branch_editor = Rc::new(std::cell::RefCell::new(None));
         let _observe_editor = cx.update({
             let captured_branch_editor = captured_branch_editor.clone();
@@ -16771,7 +16940,13 @@ mod tests {
             changes_mode_menu_handle.show(window, cx);
         });
         draw_panel_frames(cx);
-        cx.dispatch_action(menu::SelectLast);
+        let parent_menu = captured_menu
+            .borrow()
+            .clone()
+            .expect("changes mode menu should be created");
+        cx.simulate_keystrokes("home");
+        cx.simulate_keystrokes("j");
+        parent_menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(1)));
         cx.dispatch_action(menu::SelectChild);
         draw_panel_frames(cx);
 
@@ -16803,6 +16978,88 @@ mod tests {
             assert_eq!(branch_editor.read(cx).text(cx), "i");
             assert!(branch_editor.read(cx).is_focused(window));
             assert!(!panel.read(cx).commit_editor.read(cx).is_focused(window));
+        });
+
+        // Programmatic toggle while the isolated submenu holds focus closes the dropdown
+        // and restores list focus.
+        cx.update(|window, cx| changes_mode_menu_handle.toggle(window, cx));
+        draw_panel_frames(cx);
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(!panel.changes_mode_menu_handle.is_deployed());
+            assert!(
+                panel.list_focus_handle.is_focused(window),
+                "closing isolated dropdown via toggle must restore list focus"
+            );
+            assert!(!panel.commit_editor.read(cx).is_focused(window));
+        });
+
+        // Clicking the popover trigger while the isolated submenu holds focus closes the
+        // dropdown and restores list focus as well.
+        cx.update(|window, cx| changes_mode_menu_handle.show(window, cx));
+        draw_panel_frames(cx);
+        cx.dispatch_action(menu::SelectLast);
+        cx.dispatch_action(menu::SelectChild);
+        draw_panel_frames(cx);
+        let header_bounds = cx
+            .debug_bounds("git-panel-changes-header")
+            .expect("changes header should be rendered");
+        let trigger_point = gpui::point(header_bounds.left() + px(16.), header_bounds.center().y);
+        cx.simulate_click(trigger_point, Modifiers::none());
+        draw_panel_frames(cx);
+        panel.update_in(cx, |panel, window, _| {
+            assert!(!panel.changes_mode_menu_handle.is_deployed());
+            assert!(
+                panel.list_focus_handle.is_focused(window),
+                "clicking trigger while isolated submenu is focused must restore list focus"
+            );
+        });
+
+        // Re-open dropdown and submenu, then verify cancelling the submenu returns focus
+        // to the parent dropdown with Vim navigation intact.
+        *captured_menu.borrow_mut() = None;
+        cx.update(|window, cx| changes_mode_menu_handle.show(window, cx));
+        draw_panel_frames(cx);
+        let parent_menu = captured_menu
+            .borrow()
+            .clone()
+            .expect("changes mode menu should be created");
+        cx.dispatch_action(menu::SelectLast);
+        cx.dispatch_action(menu::SelectChild);
+        draw_panel_frames(cx);
+        cx.dispatch_action(menu::Cancel);
+        draw_panel_frames(cx);
+        cx.update(|window, cx| {
+            assert!(changes_mode_menu_handle.is_deployed());
+            assert!(parent_menu.focus_handle(cx).is_focused(window));
+        });
+        cx.simulate_keystrokes("k");
+        parent_menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(0)));
+
+        // Re-open Compare Against Base, type a query containing `i`, pick the branch,
+        // and verify PopoverMenu restores focus to the changes list.
+        cx.simulate_keystrokes("j");
+        cx.dispatch_action(menu::SelectChild);
+        draw_panel_frames(cx);
+        for key in ["f", "e", "a", "t", "u", "r", "e", "/", "f", "i", "x"] {
+            cx.dispatch_keystroke(
+                window_handle,
+                gpui::Keystroke::parse(key).unwrap().with_simulated_ime(),
+            );
+            cx.run_until_parked();
+        }
+        draw_panel_frames(cx);
+        cx.dispatch_action(menu::Confirm);
+        settle_branch_mode(cx);
+        draw_panel_frames(cx);
+
+        panel.update_in(cx, |panel, window, _| {
+            assert!(panel.is_branch_mode());
+            assert_eq!(
+                panel.branch_base.effective().as_deref(),
+                Some("feature/fix")
+            );
+            assert!(!panel.changes_mode_menu_handle.is_deployed());
+            assert!(panel.list_focus_handle.is_focused(window));
         });
     }
 

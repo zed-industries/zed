@@ -289,6 +289,7 @@ pub struct ContextMenu {
     end_slot_action: Option<Box<dyn Action>>,
     key_context: SharedString,
     parent_key_context: Option<KeyContext>,
+    isolate_submenu_key_context: bool,
     _on_blur_subscription: Option<Subscription>,
     keep_open_on_confirm: bool,
     rebuild_parent_on_confirm: bool,
@@ -394,6 +395,9 @@ impl ContextMenu {
                         if let SubmenuState::Open(open_submenu) = &this.submenu_state {
                             let submenu_focus = open_submenu.entity.read(cx).focus_handle.clone();
                             if submenu_focus.contains_focused(window, cx) {
+                                if this.isolate_submenu_key_context {
+                                    cx.notify();
+                                }
                                 return;
                             }
                         }
@@ -403,6 +407,13 @@ impl ContextMenu {
                 },
             );
             window.refresh();
+
+            cx.on_focus_in(&focus_handle, window, |this, _, cx| {
+                if this.isolate_submenu_key_context {
+                    cx.notify();
+                }
+            })
+            .detach();
 
             if window.is_a11y_enabled() {
                 // See the note in `ContextMenu::new_inner`: select an item when the menu
@@ -428,6 +439,7 @@ impl ContextMenu {
                     end_slot_action: None,
                     key_context: "menu".into(),
                     parent_key_context: None,
+                    isolate_submenu_key_context: false,
                     _on_blur_subscription: Some(_on_blur_subscription),
                     keep_open_on_confirm: true,
                     rebuild_parent_on_confirm: false,
@@ -472,6 +484,7 @@ impl ContextMenu {
                 end_slot_action: None,
                 key_context: "menu".into(),
                 parent_key_context: None,
+                isolate_submenu_key_context: false,
                 _on_blur_subscription: None,
                 keep_open_on_confirm: self.keep_open_on_confirm,
                 rebuild_parent_on_confirm: self.rebuild_parent_on_confirm,
@@ -525,6 +538,7 @@ impl ContextMenu {
         self.end_slot_action = new_menu.end_slot_action;
         self.key_context = new_menu.key_context;
         self.parent_key_context = new_menu.parent_key_context;
+        self.isolate_submenu_key_context = new_menu.isolate_submenu_key_context;
         self.keep_open_on_confirm = new_menu.keep_open_on_confirm;
         self.rebuild_parent_on_confirm = new_menu.rebuild_parent_on_confirm;
         self.fixed_width = new_menu.fixed_width;
@@ -998,6 +1012,13 @@ impl ContextMenu {
         self
     }
 
+    /// Omits the parent key context while a submenu has focus so embedded inputs
+    /// do not inherit the parent menu's shortcuts.
+    pub fn isolate_submenu_key_context(mut self) -> Self {
+        self.isolate_submenu_key_context = true;
+        self
+    }
+
     pub fn selected_index(&self) -> Option<usize> {
         self.selected_index
     }
@@ -1414,6 +1435,7 @@ impl ContextMenu {
                 end_slot_action: None,
                 key_context: "menu".into(),
                 parent_key_context: None,
+                isolate_submenu_key_context: false,
                 _on_blur_subscription: Some(_on_blur_subscription),
                 keep_open_on_confirm: false,
                 rebuild_parent_on_confirm: false,
@@ -2263,6 +2285,9 @@ impl ContextMenu {
                     if let SubmenuState::Open(open_submenu) = &context_menu.submenu_state {
                         let submenu_focus = open_submenu.entity.read(cx).focus_handle.clone();
                         if submenu_focus.contains_focused(window, cx) {
+                            if context_menu.isolate_submenu_key_context {
+                                cx.notify();
+                            }
                             return;
                         }
                     }
@@ -2272,6 +2297,13 @@ impl ContextMenu {
             },
         );
         window.refresh();
+
+        cx.on_focus_in(&focus_handle, window, |context_menu, _, cx| {
+            if context_menu.isolate_submenu_key_context {
+                cx.notify();
+            }
+        })
+        .detach();
 
         if window.is_a11y_enabled() {
             // When the menu first receives focus (i.e. when it opens), move the
@@ -2300,6 +2332,7 @@ impl ContextMenu {
             end_slot_action: None,
             key_context: SharedString::from("menu"),
             parent_key_context: None,
+            isolate_submenu_key_context: false,
             _on_blur_subscription: Some(_on_blur_subscription),
             keep_open_on_confirm: false,
             rebuild_parent_on_confirm: false,
@@ -2377,7 +2410,6 @@ impl Render for ContextMenu {
                 .child((aside.render)(cx))
         };
 
-        let parent_key_context = self.parent_key_context.clone();
         let render_menu = |cx: &mut Context<Self>, window: &mut Window| {
             let bounds_cell = self.main_menu_observed_bounds.clone();
             let menu_bounds_measure = canvas(
@@ -2514,6 +2546,17 @@ impl Render for ContextMenu {
         {
             window.focus(focus_target, cx);
         }
+
+        // Submenus stay inside `self.focus_handle` in the dispatch tree so menu
+        // hosts keep treating submenu focus as inside the menu on dismissal, while
+        // omitting `parent_key_context` while a submenu holds focus isolates it.
+        let isolate_parent_key_context = self.isolate_submenu_key_context
+            && matches!(&self.submenu_state, SubmenuState::Open(_))
+            && !self.focus_handle.is_focused(window);
+        let parent_key_context = self
+            .parent_key_context
+            .clone()
+            .filter(|_| !isolate_parent_key_context);
 
         if is_wide_window {
             let menu_bounds = self.main_menu_observed_bounds.get();
@@ -3822,5 +3865,92 @@ mod tests {
                 "Should wrap around to first selectable entry"
             );
         });
+    }
+
+    #[gpui::test]
+    fn isolate_submenu_key_context_preserves_parent_menu_and_isolates_submenu(
+        cx: &mut TestAppContext,
+    ) {
+        for isolate in [false, true] {
+            let content_focus = cx.update(|cx| cx.focus_handle());
+            let content_bounds = Rc::new(Cell::new(None));
+            let (menu, mut visual) = submenu_test_window(cx, {
+                let content_focus = content_focus.clone();
+                move |window, cx| {
+                    cx.bind_keys([
+                        gpui::KeyBinding::new("down", SelectNext, Some("menu")),
+                        gpui::KeyBinding::new("up", SelectPrevious, Some("menu")),
+                        gpui::KeyBinding::new("j", SelectNext, Some("ListContext")),
+                        gpui::KeyBinding::new("k", SelectPrevious, Some("ListContext")),
+                        gpui::KeyBinding::new("shift-x", SelectLast, Some("ListContext")),
+                    ]);
+                    ContextMenu::build(window, cx, move |menu, _, _| {
+                        let menu = menu
+                            .parent_key_context("ListContext")
+                            .entry("First", None, |_, _| {})
+                            .submenu("Search", move |submenu, _, cx| {
+                                let view = cx.new(|_| EmbeddedTestView {
+                                    focus_handle: content_focus.clone(),
+                                    bounds: content_bounds.clone(),
+                                });
+                                submenu
+                                    .embedded_view(view)
+                                    .focus_content(content_focus.clone())
+                            });
+                        if isolate {
+                            menu.isolate_submenu_key_context()
+                        } else {
+                            menu
+                        }
+                    })
+                }
+            });
+
+            menu.update_in(&mut visual, |menu, window, cx| {
+                menu.focus_handle(cx).focus(window, cx);
+            });
+            draw_frames(&mut visual);
+
+            visual.dispatch_action(SelectFirst);
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(0))
+            });
+            visual.simulate_keystrokes("j");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(1))
+            });
+            visual.simulate_keystrokes("k");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(0))
+            });
+            visual.simulate_keystrokes("shift-x");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(1))
+            });
+
+            visual.dispatch_action(SelectChild);
+            draw_frames(&mut visual);
+
+            visual.update(|window, _| {
+                assert!(content_focus.is_focused(window));
+                let stack = window.context_stack();
+                assert_eq!(
+                    stack.iter().any(|ctx| ctx.contains("ListContext")),
+                    !isolate,
+                    "unexpected ListContext presence for isolate={isolate}: {stack:?}"
+                );
+            });
+
+            visual.dispatch_action(SelectParent);
+            draw_frames(&mut visual);
+
+            visual.update(|window, cx| {
+                assert!(menu.focus_handle(cx).is_focused(window));
+            });
+            visual.simulate_keystrokes("k");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(0))
+            });
+        }
     }
 }
