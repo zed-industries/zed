@@ -52,7 +52,7 @@ use objc2_app_kit::{
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
     NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSSize, NSString, NSUInteger, NSURL,
+    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
@@ -1506,6 +1506,30 @@ fn if_window_not_closed(closed: Arc<AtomicBool>, f: impl FnOnce()) {
     }
 }
 
+/// Runs `f` on the main thread from the run loop instead of the main dispatch queue.
+/// Must be called on the main thread.
+///
+/// Use this instead of a foreground task for AppKit calls that wait in a nested event
+/// loop. The foreground executor runs on the main dispatch queue, which doesn't drain
+/// inside one of its own blocks, so nothing delivered through it can arrive during the wait.
+fn perform_on_main_run_loop(f: impl FnOnce() + 'static) {
+    let f = Cell::new(Some(f));
+    let block = RcBlock::new(move || {
+        if let Some(f) = f.take() {
+            f();
+        }
+    });
+    // SAFETY: the run loop copies the block and runs it on the main thread.
+    unsafe {
+        let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
+        let _: () = msg_send![
+            &NSRunLoop::mainRunLoop(),
+            performInModes: &*modes,
+            block: &*block
+        ];
+    }
+}
+
 impl PlatformWindow for MacWindow {
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.as_ref().lock().bounds()
@@ -2019,14 +2043,14 @@ impl PlatformWindow for MacWindow {
         }
         let view = this.native_view;
         let closed = this.closed.clone();
-        this.foreground_executor
-            .spawn(async move {
-                if_window_not_closed(closed, || {
-                    // SAFETY: the open window still owns the view, and this is the main thread.
-                    unsafe { crate::quick_look::show(view.as_ref(), &url, dismiss_keystrokes) }
-                });
-            })
-            .detach();
+        // Quick Look waits for the preview in a nested event loop when it opens. From a
+        // foreground task that wait times out, and the panel opens empty and then resizes.
+        perform_on_main_run_loop(move || {
+            if_window_not_closed(closed, || {
+                // SAFETY: the open window still owns the view, and this is the main thread.
+                unsafe { crate::quick_look::show(view.as_ref(), &url, dismiss_keystrokes) }
+            });
+        });
     }
 
     fn show_character_palette(&self) {

@@ -1,6 +1,7 @@
 use crate::events::parse_keystroke;
 use gpui::{KeybindingKeystroke, Keystroke};
 use objc2::{
+    Message,
     ffi::{
         OBJC_ASSOCIATION_RETAIN_NONATOMIC, class_addProtocol, objc_getAssociatedObject,
         objc_setAssociatedObject,
@@ -94,6 +95,10 @@ fn controls_panel(view: &AnyObject, panel: &AnyObject) -> bool {
 }
 
 pub(super) fn show(view: &AnyObject, url: &NSURL, dismiss_keystrokes: Vec<KeybindingKeystroke>) {
+    // Opening the panel runs a nested event loop, in which the window can close and
+    // release the view.
+    let view = view.retain();
+    let view = &*view;
     // SAFETY: the caller passes a live GPUIView on the main thread.
     unsafe {
         let window: *mut AnyObject = msg_send![view, window];
