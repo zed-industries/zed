@@ -4,7 +4,6 @@ use gpui::{
     prelude::*,
 };
 use language::{Buffer, BufferEvent};
-use project::trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent};
 use project::{Project, ProjectItem as _};
 use ui::{ButtonLike, ElevationIndex, KeyBinding, prelude::*};
 use util::ResultExt as _;
@@ -17,7 +16,6 @@ use crate::repl_store::ReplStore;
 fn refresh_python_kernelspecs_for_buffer(
     buffer: &Entity<Buffer>,
     project: &Entity<Project>,
-    newly_trusted: Option<&collections::HashSet<PathTrust>>,
     cx: &mut App,
 ) {
     let buffer = buffer.read(cx);
@@ -34,16 +32,9 @@ fn refresh_python_kernelspecs_for_buffer(
     };
     let store = ReplStore::global(cx);
     store.update(cx, |store, cx| {
-        let worktree_id = project_path.worktree_id;
-        if let Some(newly_trusted) = newly_trusted {
-            if newly_trusted.contains(&PathTrust::Worktree(worktree_id)) {
-                store.worktree_trusted(worktree_id, project, cx);
-            }
-        } else {
-            store
-                .refresh_python_kernelspecs(worktree_id, project, cx)
-                .detach_and_log_err(cx);
-        }
+        store
+            .refresh_python_kernelspecs(project_path.worktree_id, project, cx)
+            .detach_and_log_err(cx);
     });
 }
 
@@ -139,31 +130,11 @@ pub fn init(cx: &mut App) {
                 // still trigger a kernelspec refresh. Without this the REPL UI stays
                 // hidden until something else populates the global kernel list.
                 if let Some((buffer, project)) = buffer.zip(project) {
-                    refresh_python_kernelspecs_for_buffer(&buffer, &project, None, cx);
-
-                    if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
-                        let buffer = buffer.downgrade();
-                        let project = project.clone();
-                        let worktree_store = project.read(cx).worktree_store().downgrade();
-                        cx.subscribe(&trust, move |_, _, event, cx| {
-                            if let TrustedWorktreesEvent::Trusted(store, paths) = event
-                                && *store == worktree_store
-                                && let Some(buffer) = buffer.upgrade()
-                            {
-                                refresh_python_kernelspecs_for_buffer(
-                                    &buffer,
-                                    &project,
-                                    Some(paths),
-                                    cx,
-                                );
-                            }
-                        })
-                        .detach();
-                    }
+                    refresh_python_kernelspecs_for_buffer(&buffer, &project, cx);
 
                     cx.subscribe(&buffer, move |_editor, buffer, event, cx| {
                         if let BufferEvent::LanguageChanged(_) = event {
-                            refresh_python_kernelspecs_for_buffer(&buffer, &project, None, cx);
+                            refresh_python_kernelspecs_for_buffer(&buffer, &project, cx);
                         }
                     })
                     .detach();
@@ -353,6 +324,7 @@ mod tests {
         ToolchainList, ToolchainLister, ToolchainMetadata,
     };
     use multi_buffer::MultiBuffer;
+    use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
     use task::ShellKind;
     use util::path;
 
@@ -491,15 +463,31 @@ mod tests {
         cx.run_until_parked();
 
         let store = cx.update(|cx| ReplStore::global(cx));
-        assert!(!cx.update(|cx| store.read(cx).has_python_kernelspecs(worktree_id)));
-
-        buffer.update(cx, |buffer, cx| {
-            buffer.set_language(Some(python), cx);
-        });
-        cx.run_until_parked();
+        assert!(cx.update(|cx| {
+            store
+                .read(cx)
+                .should_discover_python_kernelspecs(worktree_id)
+        }));
 
         if restricted {
-            assert!(!cx.update(|cx| store.read(cx).has_python_kernelspecs(worktree_id)));
+            // Notebooks and the kernel toolbar request discovery without a Python buffer.
+            store
+                .update(cx, |store, cx| {
+                    store.refresh_python_kernelspecs(worktree_id, &project, cx)
+                })
+                .await
+                .expect("restricted discovery should not fail");
+            assert!(!cx.update(|cx| {
+                store
+                    .read(cx)
+                    .should_discover_python_kernelspecs(worktree_id)
+            }));
+            assert!(!cx.update(|cx| {
+                store
+                    .read(cx)
+                    .kernel_specifications_for_worktree(worktree_id)
+                    .any(|spec| matches!(spec, crate::KernelSpecification::PythonEnv(_)))
+            }));
             let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust store"));
             let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
             trust.update(cx, |trust, cx| {
@@ -509,8 +497,12 @@ mod tests {
                     cx,
                 );
             });
-            cx.run_until_parked();
+        } else {
+            buffer.update(cx, |buffer, cx| {
+                buffer.set_language(Some(python), cx);
+            });
         }
+        cx.run_until_parked();
 
         assert!(cx.update(|cx| {
             store.read(cx).kernel_specifications_for_worktree(worktree_id).any(|spec| {

@@ -288,7 +288,10 @@ impl QuickActionBar {
         };
 
         let store = repl::ReplStore::global(cx);
-        if !store.read(cx).has_python_kernelspecs(worktree_id) {
+        if store
+            .read(cx)
+            .should_discover_python_kernelspecs(worktree_id)
+        {
             if let Some(project) = editor
                 .read(cx)
                 .workspace()

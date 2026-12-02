@@ -214,6 +214,15 @@ pub enum PathTrust {
 }
 
 impl PathTrust {
+    pub fn covers_worktree(&self, worktree: &worktree::Worktree) -> bool {
+        match self {
+            Self::Worktree(id) => *id == worktree.id(),
+            Self::AbsPath(path) => worktree
+                .path_style()
+                .starts_with(&worktree.abs_path(), path),
+        }
+    }
+
     fn to_proto(&self) -> proto::PathTrust {
         match self {
             Self::Worktree(worktree_id) => proto::PathTrust {
