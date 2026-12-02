@@ -35129,6 +35129,257 @@ async fn test_diff_hunk_controls_move_aside_from_cursor(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn test_diff_hunk_controls_skip_block_at_viewport_bottom(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    cx.simulate_window_resize(cx.window, size(px(1000.), 10. * line_height));
+    cx.set_head_text("after\n");
+    cx.set_index_text("after\n");
+    let added_lines = (0..20)
+        .map(|ix| format!("added {ix}\n"))
+        .collect::<String>();
+    cx.set_state(&format!("ˇ{added_lines}after\n"));
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+        let snapshot = editor.buffer.read(cx).snapshot(cx);
+        editor.insert_blocks(
+            [BlockProperties {
+                style: BlockStyle::Fixed,
+                placement: BlockPlacement::Below(snapshot.anchor_after(Point::new(3, 0))),
+                height: Some(20),
+                render: Arc::new(|block| div().h(block.line_height * 20.).into_any()),
+                priority: 0,
+            }],
+            None,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // The cursor takes the first row and there is no row above the hunk. The last
+    // visible row is inside the block, so the controls stay on the cursor row.
+    cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        let map = editor.last_position_map.as_ref().expect("editor was drawn");
+        let [(_, controls)] = map.diff_hunk_control_bounds.as_slice() else {
+            panic!("expected controls for the added lines");
+        };
+        let controls_row = map
+            .point_for_position(controls.center())
+            .exact_unclipped
+            .row();
+        assert!(
+            !snapshot.is_block_line(controls_row),
+            "controls landed on block row {controls_row:?}"
+        );
+        assert_eq!(controls_row, DisplayRow(0));
+    });
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_skip_block_under_sticky_header(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    // A short block leaves the hunk's last visible row free for the controls.
+    assert_eq!(
+        controls_overlapping_block_under_sticky_header(cx, 3).await,
+        vec![false]
+    );
+    // A tall block covers every slot, so the controls are hidden.
+    assert_eq!(
+        controls_overlapping_block_under_sticky_header(cx, 20).await,
+        Vec::<bool>::new()
+    );
+}
+
+/// Scrolls a block inside a tall hunk to just under the sticky file header, where the
+/// controls would otherwise pin, and returns whether each drawn controls element
+/// overlaps a block row.
+async fn controls_overlapping_block_under_sticky_header(
+    cx: &mut TestAppContext,
+    block_height: u32,
+) -> Vec<bool> {
+    struct TestControls;
+
+    impl DiffHunkRenderer for TestControls {
+        fn render_hunk_controls(
+            &self,
+            _row: u32,
+            _status: &DiffHunkStatus,
+            _hunk_range: Range<Anchor>,
+            _is_created_file: bool,
+            _editor: &Entity<Editor>,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Option<AnyElement> {
+            Some(div().w(px(50.)).h(px(10.)).into_any_element())
+        }
+    }
+
+    let added_lines = (0..30)
+        .map(|ix| format!("added {ix}\n"))
+        .collect::<String>();
+    let buffer = cx.new(|cx| Buffer::local(format!("before\n{added_lines}after\n"), cx));
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer.clone(),
+            [Point::new(0, 0)..Point::new(32, 0)],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [path!("/").as_ref()], cx).await;
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        build_editor_with_project(project, multibuffer.clone(), window, cx)
+    });
+    let line_height = editor.update_in(cx, |editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    cx.simulate_resize(size(px(1000.), 10. * line_height));
+
+    let block_row = editor.update_in(cx, |editor, window, cx| {
+        editor.set_diff_hunk_renderer(Some(Arc::new(TestControls)), cx);
+        let diff = cx.new(|cx| {
+            BufferDiff::new_with_base_text("before\nafter\n", &buffer.read(cx).text_snapshot(), cx)
+        });
+        editor
+            .buffer
+            .update(cx, |buffer, cx| buffer.add_diff(diff, cx));
+        editor.expand_all_diff_hunks(&Default::default(), window, cx);
+
+        let snapshot = editor.buffer.read(cx).snapshot(cx);
+        editor.insert_blocks(
+            [BlockProperties {
+                style: BlockStyle::Fixed,
+                placement: BlockPlacement::Below(snapshot.anchor_after(Point::new(10, 0))),
+                height: Some(block_height),
+                render: Arc::new(move |block| {
+                    div().h(block.line_height * block_height as f32).into_any()
+                }),
+                priority: 0,
+            }],
+            None,
+            cx,
+        );
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([Point::new(20, 0)..Point::new(20, 0)]);
+        });
+        Point::new(10, 0)
+            .to_display_point(&editor.snapshot(window, cx))
+            .row()
+            .next_row()
+    });
+    cx.run_until_parked();
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.set_scroll_position(
+            gpui::Point::new(0., block_row.0 as f64 - FILE_HEADER_HEIGHT as f64),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    editor.update_in(cx, |editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        assert!(snapshot.is_block_line(block_row));
+        let map = editor.last_position_map.as_ref().expect("editor was drawn");
+        map.diff_hunk_control_bounds
+            .iter()
+            .map(|(_, controls)| {
+                [controls.top() + px(1.), controls.bottom() - px(1.)]
+                    .into_iter()
+                    .any(|y| {
+                        let row = map
+                            .point_for_position(gpui::point(controls.center().x, y))
+                            .exact_unclipped
+                            .row();
+                        snapshot.is_block_line(row)
+                    })
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_hide_when_both_sides_cover_cursor(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("after\n");
+    cx.set_index_text("after\n");
+    let added_line = "word ".repeat(80);
+    cx.set_state(&format!("ˇ{added_line}\nafter\n"));
+    cx.update_editor(|editor, window, cx| {
+        editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    let controls = |cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, _| {
+            let map = editor.last_position_map.as_ref().expect("editor was drawn");
+            (
+                map.text_hitbox.bounds,
+                map.diff_hunk_control_bounds
+                    .iter()
+                    .map(|(_, bounds)| *bounds)
+                    .collect::<Vec<_>>(),
+            )
+        })
+    };
+
+    // Narrow the text area so the controls take up most of it.
+    let (text_bounds, bounds) = controls(&mut cx);
+    let [controls_bounds] = bounds.as_slice() else {
+        panic!("expected controls for the added line");
+    };
+    let text_width = controls_bounds.size.width * 1.6;
+    cx.simulate_window_resize(cx.window, size(text_bounds.left() + text_width, px(300.)));
+    cx.run_until_parked();
+
+    // Put the cursor where both the right-aligned and the left-edge controls would cover it.
+    let (text_bounds, bounds) = controls(&mut cx);
+    let [controls_bounds] = bounds.as_slice() else {
+        panic!("expected controls for the added line");
+    };
+    let cursor = cx.update_editor(|editor, _, _| {
+        let map = editor.last_position_map.as_ref().expect("editor was drawn");
+        map.point_for_position(gpui::point(
+            text_bounds.left() + controls_bounds.size.width * 0.8,
+            controls_bounds.center().y,
+        ))
+        .exact_unclipped
+    });
+    assert_eq!(cursor.row(), DisplayRow(0));
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_display_ranges([cursor..cursor]);
+        });
+    });
+    cx.run_until_parked();
+
+    let (_, bounds) = controls(&mut cx);
+    assert_eq!(
+        bounds,
+        Vec::new(),
+        "controls would cover the cursor on either side"
+    );
+}
+
+#[gpui::test]
 async fn test_partially_staged_hunk(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
