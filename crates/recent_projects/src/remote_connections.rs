@@ -1,8 +1,6 @@
 use std::{
-    cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    rc::Rc,
     sync::Arc,
 };
 
@@ -10,7 +8,7 @@ use anyhow::{Context as _, Result};
 use askpass::EncryptedPassword;
 use editor::Editor;
 use futures::{FutureExt as _, channel::oneshot, select};
-use gpui::{AppContext, AsyncApp, Entity, Global, PromptLevel, WindowHandle};
+use gpui::{AppContext, AsyncApp, Entity, EntityId, Global, PromptLevel, WindowHandle};
 
 use project::{ProjectHost, trusted_worktrees};
 use remote::{
@@ -126,12 +124,16 @@ impl Settings for RemoteSettings {
 #[derive(Default)]
 struct RemoteOpenWindows(HashMap<WindowHandle<MultiWorkspace>, RemoteOpenWindow>);
 
+#[derive(Default)]
+struct PreservedWorkspaces(HashSet<EntityId>);
+
 struct RemoteOpenWindow {
     placeholder: Entity<Workspace>,
     requests: usize,
 }
 
 impl Global for RemoteOpenWindows {}
+impl Global for PreservedWorkspaces {}
 
 fn register_remote_open_window(
     window: WindowHandle<MultiWorkspace>,
@@ -186,25 +188,25 @@ fn preserve_workspace_on_ai_collapse(
     app_state: Arc<AppState>,
     cx: &mut AsyncApp,
 ) -> Option<gpui::Subscription> {
-    let preserved = Rc::new(Cell::new(false));
     window
         .update(cx, |_multi_workspace, _, cx| {
             cx.subscribe_self::<workspace::MultiWorkspaceEvent>({
                 let workspace = workspace.clone();
                 let app_state = app_state.clone();
-                let preserved = preserved.clone();
                 move |multi_workspace, event, cx| {
                     let workspace::MultiWorkspaceEvent::WorkspaceRemoved(removed_id) = event else {
                         return;
                     };
-                    if preserved.get()
-                        || *removed_id != workspace.entity_id()
+                    if *removed_id != workspace.entity_id()
                         || multi_workspace.multi_workspace_enabled(cx)
+                        || !cx
+                            .default_global::<PreservedWorkspaces>()
+                            .0
+                            .insert(workspace.entity_id())
                     {
                         return;
                     }
 
-                    preserved.set(true);
                     let workspace = workspace.clone();
                     let app_state = app_state.clone();
                     cx.spawn(async move |_, cx| {
