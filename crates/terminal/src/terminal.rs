@@ -2985,6 +2985,10 @@ impl Terminal {
         })
     }
 
+    pub fn is_remote_terminal(&self) -> bool {
+        self.is_remote_terminal
+    }
+
     pub fn working_directory(&self) -> Option<PathBuf> {
         if self.is_remote_terminal {
             // We can't yet reliably detect the working directory of a shell on the
@@ -3310,10 +3314,9 @@ impl Terminal {
     pub fn clone_builder(
         &self,
         cx: &App,
-        cwd: Option<PathBuf>,
+        working_directory: Option<PathBuf>,
         replay_activation: bool,
     ) -> Task<Result<TerminalBuilder>> {
-        let working_directory = self.working_directory().or_else(|| cwd);
         self.clone_template(replay_activation).build(
             working_directory,
             self.template.shell.clone(),

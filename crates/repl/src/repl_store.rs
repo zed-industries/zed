@@ -35,6 +35,7 @@ pub struct ReplStore {
     active_python_toolchain_for_worktree: HashMap<WorktreeId, SharedString>,
     remote_worktrees: HashSet<WorktreeId>,
     fetching_python_kernelspecs: HashSet<WorktreeId>,
+    retry_python_kernelspecs: HashSet<WorktreeId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -70,6 +71,7 @@ impl ReplStore {
             active_python_toolchain_for_worktree: HashMap::default(),
             remote_worktrees: HashSet::default(),
             fetching_python_kernelspecs: HashSet::default(),
+            retry_python_kernelspecs: HashSet::default(),
         };
         this.on_enabled_changed(cx);
         this
@@ -155,6 +157,20 @@ impl ReplStore {
         cx.notify();
     }
 
+    pub(crate) fn worktree_trusted(
+        &mut self,
+        worktree_id: WorktreeId,
+        project: &Entity<Project>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.fetching_python_kernelspecs.contains(&worktree_id) {
+            self.retry_python_kernelspecs.insert(worktree_id);
+        } else if !self.has_python_kernelspecs(worktree_id) {
+            self.refresh_python_kernelspecs(worktree_id, project, cx)
+                .detach_and_log_err(cx);
+        }
+    }
+
     pub fn refresh_python_kernelspecs(
         &mut self,
         worktree_id: WorktreeId,
@@ -183,34 +199,41 @@ impl ReplStore {
             LanguageName::new_static("Python"),
             cx,
         );
+        let project = project.downgrade();
 
         cx.spawn(async move |this, cx| {
             let kernel_specifications_res = kernel_specifications_task.await;
-
-            this.update(cx, |this, _cx| {
-                this.fetching_python_kernelspecs.remove(&worktree_id);
-            })
-            .ok();
-
-            let kernel_specifications =
-                kernel_specifications_res.context("getting python kernelspecs")?;
-
             let active_toolchain_path = active_toolchain.await.map(|toolchain| toolchain.path);
 
             this.update(cx, |this, cx| {
+                this.fetching_python_kernelspecs.remove(&worktree_id);
+                let retry = this.retry_python_kernelspecs.remove(&worktree_id);
+                let remote_changed = if is_remote && !is_wsl_remote {
+                    this.remote_worktrees.insert(worktree_id)
+                } else {
+                    this.remote_worktrees.remove(&worktree_id)
+                };
+                let Some(kernel_specifications) =
+                    kernel_specifications_res.context("getting python kernelspecs")?
+                else {
+                    if retry && let Some(project) = project.upgrade() {
+                        this.refresh_python_kernelspecs(worktree_id, &project, cx)
+                            .detach_and_log_err(cx);
+                    }
+                    if remote_changed {
+                        cx.notify();
+                    }
+                    return Ok(());
+                };
                 this.kernel_specifications_for_worktree
                     .insert(worktree_id, kernel_specifications);
                 if let Some(path) = active_toolchain_path {
                     this.active_python_toolchain_for_worktree
                         .insert(worktree_id, path);
                 }
-                if is_remote && !is_wsl_remote {
-                    this.remote_worktrees.insert(worktree_id);
-                } else {
-                    this.remote_worktrees.remove(&worktree_id);
-                }
                 cx.notify();
-            })
+                Ok(())
+            })?
         })
     }
 

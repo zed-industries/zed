@@ -1761,11 +1761,13 @@ async fn test_terminal_python_activation_requires_worktree_trust(cx: &mut gpui::
         TrustedWorktrees::try_get_global(cx).expect("worktree trust was initialized")
     });
 
-    let directory = TempTree::new(json!({}));
-    let root = directory.path();
+    let directory = TempTree::new(json!({"trusted": {}, "other": {}}));
+    let root = &directory.path().join("trusted");
+    let other = &directory.path().join("other");
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(root, json!({".venv": {}})).await;
-    let project = Project::test_with_worktree_trust(fs.clone(), [root], cx).await;
+    fs.insert_tree(other, json!({})).await;
+    let project = Project::test_with_worktree_trust(fs.clone(), [root.as_path(), other], cx).await;
     let (worktree_store, project_path) = project.read_with(cx, |project, cx| {
         project.languages().add(python_lang(fs));
         (
@@ -1831,6 +1833,41 @@ async fn test_terminal_python_activation_requires_worktree_trust(cx: &mut gpui::
             .iter()
             .any(|input| input == TEST_PYTHON_ACTIVATION.as_bytes())
     }));
+
+    assert!(cx.update(|cx| TrustedWorktrees::has_restricted_worktrees(&worktree_store, cx)));
+    let split = project
+        .update(cx, |project, cx| {
+            project.clone_terminal(&trusted_terminal, cx, Some(root.to_path_buf()))
+        })
+        .await
+        .expect("trusted terminals can split with an unrelated restricted worktree");
+    assert!(split.update(cx, |terminal, _| {
+        terminal
+            .take_pty_write_log()
+            .iter()
+            .any(|input| input == TEST_PYTHON_ACTIVATION.as_bytes())
+    }));
+
+    let other_id = project.read_with(cx, |project, cx| {
+        project
+            .project_path_for_absolute_path(other, cx)
+            .expect("other root is open")
+            .worktree_id
+    });
+    trusted_worktrees.update(cx, |store, cx| {
+        store.trust(
+            &worktree_store,
+            [PathTrust::Worktree(other_id)].into_iter().collect(),
+            cx,
+        );
+    });
+    let other_split = project
+        .update(cx, |project, cx| {
+            project.clone_terminal(&trusted_terminal, cx, Some(other.to_path_buf()))
+        })
+        .await
+        .expect("terminals can split into another worktree");
+    assert!(other_split.update(cx, |terminal, _| terminal.take_pty_write_log().is_empty()));
 
     trusted_worktrees.update(cx, |store, cx| {
         store.restrict(worktree_store.downgrade(), worktree_trust, cx)
