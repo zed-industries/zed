@@ -330,6 +330,14 @@ async fn open_buffer(
         worktree_id,
         path: rel_path(file_path).into(),
     };
+
+    assert!(
+        project.read_with(cx, |project, cx| project
+            .entry_for_path(&project_path, cx)
+            .is_some()),
+        "entry not found for path {file_path}",
+    );
+
     workspace
         .update_in(cx, move |workspace, window, cx| {
             workspace.open_path(project_path, None, true, window, cx)
@@ -600,8 +608,8 @@ async fn test_open_in_active_pane_lists_multibuffer_and_its_files(cx: &mut gpui:
     // both files and place its cursor in the `a.txt` excerpt, ensuring we have
     // two tab items open that both report the same `ProjectPath` for
     // `ItemHandle::project_path`.
-    let item_a = open_buffer("rick_astley.txt", &workspace, cx).await;
-    let item_b = open_buffer("a_ha.txt", &workspace, cx).await;
+    let item_a = open_buffer("a.txt", &workspace, cx).await;
+    let item_b = open_buffer("b.txt", &workspace, cx).await;
 
     let multibuffer_editor = cx.new_window_entity(|window, cx| {
         let editor_a = item_a.act_as::<Editor>(cx).unwrap();
