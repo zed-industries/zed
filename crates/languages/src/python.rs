@@ -2772,6 +2772,10 @@ impl LspAdapter for PyreflyLspAdapter {
         Self::SERVER_NAME
     }
 
+    fn is_opt_in_for(&self, language: &LanguageName) -> bool {
+        language == "Python"
+    }
+
     async fn process_completions(&self, _items: &mut [lsp::CompletionItem]) {}
 
     async fn label_for_completion(
