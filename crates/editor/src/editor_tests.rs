@@ -35033,6 +35033,7 @@ async fn test_display_diff_hunks(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn test_diff_hunk_controls_on_wrapped_line(cx: &mut TestAppContext) {
+    // With no room above the hunk, the controls go to its last wrapped row.
     init_test(cx, |_| {});
     update_test_language_settings(cx, &|settings| {
         settings.defaults.preferred_line_length = Some(60);
@@ -35040,8 +35041,9 @@ async fn test_diff_hunk_controls_on_wrapped_line(cx: &mut TestAppContext) {
     let mut cx = EditorTestContext::new(cx).await;
     cx.set_head_text("after\n");
     cx.set_index_text("after\n");
+    // 600 characters, so the line wraps even with `SoftWrap::None`, which wraps at
+    // `MAX_LINE_LEN / 2` (512) columns.
     let added_line = "word ".repeat(120);
-    // With no room above the hunk, the controls go to its last wrapped row.
     cx.set_state(&format!("ˇ{added_line}\nafter\n"));
     cx.run_until_parked();
     cx.update_editor(|editor, window, cx| {
@@ -35071,7 +35073,7 @@ async fn test_diff_hunk_controls_on_wrapped_line(cx: &mut TestAppContext) {
                 .point_for_position(controls.center())
                 .exact_unclipped
                 .row();
-            assert_eq!(controls_row, last_row, "toolbar placement for {wrap:?}");
+            assert_eq!(controls_row, last_row, "controls placement for {wrap:?}");
         });
     }
 }

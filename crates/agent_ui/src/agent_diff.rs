@@ -809,7 +809,7 @@ fn render_diff_hunk_controls(
         .gap_0p5()
         .px_0p5()
         .border_x_1()
-        .map(|this| attachment.style(this))
+        .map(|this| attachment.border(this))
         .border_color(cx.theme().colors().border)
         .bg(cx.theme().colors().editor_background)
         .block_mouse_except_scroll()

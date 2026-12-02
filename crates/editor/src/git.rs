@@ -22,7 +22,8 @@ struct ResolvedDiffHunks {
     hunks: Vec<ResolvedDiffHunk>,
 }
 
-/// Which side of the hunk controls sits flush against the hunk edge they're attached to.
+/// The edge of the hunk controls that stays flat, lining up with the hunk or viewport
+/// edge they're placed against. The opposite edge gets the border and rounded corners.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffHunkControlsAttachment {
     Top,
@@ -30,7 +31,7 @@ pub enum DiffHunkControlsAttachment {
 }
 
 impl DiffHunkControlsAttachment {
-    pub fn style<E: Styled>(self, element: E) -> E {
+    pub fn border<E: Styled>(self, element: E) -> E {
         match self {
             Self::Top => element.border_b_1().rounded_b_lg(),
             Self::Bottom => element.border_t_1().rounded_t_lg(),
@@ -39,6 +40,7 @@ impl DiffHunkControlsAttachment {
 
     pub fn shadow<E: Styled>(self, element: E) -> E {
         let mut element = element.shadow_md();
+        // Cast the shadow away from the attached edge, so bottom-attached controls shade upward.
         if self == Self::Bottom
             && let Some(shadows) = &mut element.style().box_shadow
         {
@@ -3090,7 +3092,7 @@ pub fn render_diff_hunk_controls(
         .gap_0p5()
         .px_0p5()
         .border_x_1()
-        .map(|this| attachment.style(this))
+        .map(|this| attachment.border(this))
         .border_color(cx.theme().colors().border_variant)
         .bg(cx.theme().colors().editor_background)
         .block_mouse_except_scroll()
