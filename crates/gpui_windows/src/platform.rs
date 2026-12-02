@@ -930,21 +930,19 @@ impl Platform for WindowsPlatform {
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         let app_identity = self.app_identity.borrow().clone();
-        self.system_notifications
-            .borrow_mut()
-            .show(
-                self.has_package_identity,
-                app_identity
-                    .as_ref()
-                    .map(|(identifier, name)| (identifier.as_str(), name.as_str())),
-                notification,
-            )
-            .log_err();
+        self.system_notifications.borrow().show(
+            &self.foreground_executor,
+            self.has_package_identity,
+            app_identity,
+            notification,
+        );
     }
 
     fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
-        self.system_notifications.borrow_mut().dismiss(tag);
-        Task::ready(())
+        self.system_notifications.borrow().dismiss(
+            &self.foreground_executor,
+            gpui::SharedString::from(tag.to_owned()),
+        )
     }
 
     fn on_system_notification_response(
