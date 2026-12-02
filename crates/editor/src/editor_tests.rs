@@ -29584,6 +29584,49 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
 }
 
 #[gpui::test]
+async fn test_on_type_formatting_newline_preserves_blank_cursor_line_indent(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
+                first_trigger_character: String::from("\n"),
+                more_trigger_character: None,
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn f() {\n    let payslip=order_payslip(ˇ);\n}\n");
+
+    let mut request =
+        cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, params, _| async move {
+            assert_eq!(
+                params.text_document_position.position,
+                lsp::Position::new(2, 8)
+            );
+            Ok(Some(vec![
+                lsp::TextEdit {
+                    range: lsp::Range::new(lsp::Position::new(1, 15), lsp::Position::new(1, 16)),
+                    new_text: String::from(" = "),
+                },
+                lsp::TextEdit {
+                    range: lsp::Range::new(lsp::Position::new(1, 30), lsp::Position::new(3, 4)),
+                    new_text: String::from("\n\n    "),
+                },
+            ]))
+        });
+
+    cx.update_editor(|editor, window, cx| editor.newline(&Newline, window, cx));
+    cx.run_until_parked();
+
+    cx.assert_editor_state("fn f() {\n    let payslip = order_payslip(\n        ˇ\n    );\n}\n");
+    assert!(request.next().await.is_some());
+}
+
+#[gpui::test]
 async fn test_on_type_formatting_after_newline_keeps_whitespace_after_cursor(
     cx: &mut TestAppContext,
 ) {
