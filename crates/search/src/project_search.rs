@@ -1833,8 +1833,8 @@ impl ProjectSearchView {
                 return Some(QuerySeed::Query(buffer_search_query));
             }
 
-            let editor = item.act_as::<Editor>(cx)?;
-            let query = editor.query_suggestion(None, window, cx);
+            let searchable_item = item.to_searchable_item_handle(cx)?;
+            let query = searchable_item.query_suggestion(None, window, cx);
             if query.is_empty() {
                 None
             } else {
