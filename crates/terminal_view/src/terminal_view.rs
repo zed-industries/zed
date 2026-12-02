@@ -5,7 +5,7 @@ mod terminal_path_like_target;
 pub mod terminal_scrollbar;
 
 use editor::{
-    Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
+    Editor, EditorSettings, MultiBuffer, actions::SelectAll, blink_manager::BlinkManager,
     ui_scrollbar_settings_from_raw,
 };
 use gpui::{
@@ -92,6 +92,8 @@ actions!(
     [
         /// Reruns the last executed task in the terminal.
         RerunTask,
+        /// Opens the terminal output in a new untitled buffer.
+        OpenOutputInEditor,
     ]
 );
 
@@ -600,6 +602,7 @@ impl TerminalView {
                     },
                 )
                 .action("Select All", Box::new(SelectAll))
+                .action("Open Output in Editor", Box::new(OpenOutputInEditor))
                 .when(
                     !self.read_only && !matches!(self.mode, TerminalMode::Embedded { .. }),
                     |menu| menu.action("Clear", Box::new(Clear)),
@@ -903,6 +906,49 @@ impl TerminalView {
     fn toggle_vi_mode(&mut self, _: &ToggleViMode, _: &mut Window, cx: &mut Context<Self>) {
         self.terminal.update(cx, |term, _| term.toggle_vi_mode());
         cx.notify();
+    }
+
+    fn open_output_in_editor(
+        &mut self,
+        _: &OpenOutputInEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+
+        let project = workspace.read(cx).project().clone();
+        let content = self.terminal.read(cx).get_content();
+
+        window
+            .spawn(cx, async move |cx| {
+                let buffer = project
+                    .update(cx, |project, cx| project.create_buffer(None, false, cx))
+                    .await?;
+
+                buffer.update(cx, |buffer, cx| {
+                    buffer.set_text(content, cx);
+                });
+
+                workspace.update_in(cx, |workspace, window, cx| {
+                    let multibuffer = cx.new(|cx| {
+                        MultiBuffer::singleton(buffer.clone(), cx)
+                            .with_title("Terminal Output".to_string())
+                    });
+                    workspace.add_item_to_active_pane(
+                        Box::new(cx.new(|cx| {
+                            Editor::for_multibuffer(multibuffer, Some(project.clone()), window, cx)
+                        })),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                })?;
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
     }
 
     pub fn should_show_cursor(&self, focused: bool, cx: &mut Context<Self>) -> bool {
@@ -1479,6 +1525,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(TerminalView::scroll_to_top))
             .on_action(cx.listener(TerminalView::scroll_to_bottom))
             .on_action(cx.listener(TerminalView::toggle_vi_mode))
+            .on_action(cx.listener(TerminalView::open_output_in_editor))
             .on_action(cx.listener(TerminalView::show_character_palette))
             .on_action(cx.listener(TerminalView::select_all))
             .on_action(cx.listener(TerminalView::rerun_task))
@@ -2400,6 +2447,40 @@ mod tests {
             assert!(view.is_read_only());
             assert!(!view.blinking_terminal_enabled);
             assert!(terminal.read(cx).matches.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn open_output_in_editor_dumps_terminal_content(cx: &mut TestAppContext) {
+        let (project, workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, _terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+
+        let expected = cx.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(b"hello\r\nworld\r\n", cx);
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+                terminal.get_content()
+            })
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(OpenOutputInEditor), cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let editor = workspace
+                .read(cx)
+                .active_item(cx)
+                .and_then(|item| item.downcast::<Editor>())
+                .expect("terminal output should be open in an editor");
+            assert_eq!(
+                editor.read(cx).buffer().read(cx).snapshot(cx).text(),
+                expected
+            );
         });
     }
 
