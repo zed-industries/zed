@@ -1045,7 +1045,7 @@ impl SshRemoteConnection {
                     self.ssh_shell_kind,
                     &dst_path.display(self.path_style()),
                     &["version"],
-                    true,
+                    false,
                 )
                 .await,
         );
