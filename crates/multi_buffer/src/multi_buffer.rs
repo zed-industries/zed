@@ -87,6 +87,8 @@ pub struct MultiBuffer {
     /// The explicit title of the multi-buffer.
     /// If `None`, it will be derived from the underlying path or content.
     title: Option<String>,
+    /// Counts changes to `title`, so that clients sharing a view can tell which title is newest.
+    title_version: u64,
     /// The writing capability of the multi-buffer.
     capability: Capability,
     /// Ids of the buffers that changed or were added since the last sync. Buffers add their ids
@@ -1355,6 +1357,7 @@ impl MultiBuffer {
             singleton: false,
             capability,
             title: None,
+            title_version: 0,
             changed_buffers: Default::default(),
             history: History::default(),
         }
@@ -1391,6 +1394,7 @@ impl MultiBuffer {
             capability: self.capability,
             history: self.history.clone(),
             title: self.title.clone(),
+            title_version: self.title_version,
             changed_buffers,
         }
     }
@@ -2316,6 +2320,26 @@ impl MultiBuffer {
     }
 
     pub fn set_title(&mut self, title: String, cx: &mut Context<Self>) {
+        if self.title.as_ref() == Some(&title) {
+            return;
+        }
+        self.title = Some(title);
+        self.title_version += 1;
+        cx.emit(Event::TitleChanged);
+        cx.notify();
+    }
+
+    pub fn title_version(&self) -> u64 {
+        self.title_version
+    }
+
+    /// Applies a title received from a copy of this multi-buffer on another client. Copies can
+    /// relay an outdated title, so a title is only taken when it is newer than the current one.
+    pub fn set_title_if_newer(&mut self, title: String, version: u64, cx: &mut Context<Self>) {
+        if self.title.is_some() && version <= self.title_version {
+            return;
+        }
+        self.title_version = version;
         if self.title.as_ref() == Some(&title) {
             return;
         }

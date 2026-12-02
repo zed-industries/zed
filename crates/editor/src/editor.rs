@@ -245,7 +245,7 @@ use snippet::Snippet;
 use std::{
     any::{Any, TypeId},
     borrow::Cow,
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     cmp::{self, Ordering, Reverse},
     collections::hash_map,
     iter::{self, Peekable},
@@ -1126,10 +1126,9 @@ pub struct Editor {
     /// The project transaction this editor was opened to show, as a fixed identity: unlike
     /// the multibuffer's undo history, it does not change when the edits are undone or redone.
     shown_project_transaction: Option<HashMap<BufferId, TransactionId>>,
-    /// The title last sent in a follower update, so that title updates are only sent when it
-    /// changes. Followers ignore the state of views they already know, so the title sent with a
-    /// view's state does not count.
-    title_sent_to_followers: RefCell<Option<String>>,
+    /// The multibuffer title version last sent in a follower update, so that each title change is
+    /// sent once, including from unfocused copies.
+    title_version_sent_to_followers: Cell<u64>,
     use_autoclose: bool,
     use_auto_surround: bool,
     use_selection_highlight: bool,
@@ -2487,7 +2486,8 @@ impl Editor {
             use_modal_editing: full_mode,
             read_only: is_minimap,
             shown_project_transaction: None,
-            title_sent_to_followers: RefCell::new(None),
+            // Whoever gets this view receives its state, which has the current title.
+            title_version_sent_to_followers: Cell::new(multi_buffer.read(cx).title_version()),
             use_autoclose: true,
             use_auto_surround: true,
             use_selection_highlight: true,
@@ -3752,15 +3752,23 @@ impl Editor {
                         == Some(&shown_project_transaction)
                 })
                 .collect::<Vec<_>>();
-            let active_pane = workspace.active_pane().read(cx);
-            let Some(view_to_activate) = existing_views
-                .iter()
-                .find(|existing_view| active_pane.index_for_item(*existing_view).is_some())
-                .or(existing_views.first())
-            else {
+            let Some(first_view) = existing_views.first() else {
                 return false;
             };
-            workspace.activate_item(view_to_activate, true, true, window, cx);
+            let active_pane = workspace.active_pane().read(cx);
+            match existing_views
+                .iter()
+                .find(|existing_view| active_pane.index_for_item(*existing_view).is_some())
+            {
+                Some(view_in_active_pane) => {
+                    workspace.activate_item(view_in_active_pane, true, true, window, cx);
+                }
+                // The user may have moved to another pane while the language server was busy, so
+                // show the view in its own pane without taking focus from where they are working.
+                None => {
+                    workspace.activate_item(first_view, false, false, window, cx);
+                }
+            }
             if retitle_existing_view {
                 for existing_view in &existing_views {
                     existing_view.update(cx, |existing_view, cx| {

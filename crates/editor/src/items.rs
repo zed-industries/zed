@@ -141,7 +141,11 @@ impl FollowableItem for Editor {
                     };
 
                     if let Some(title) = &state.title {
-                        multibuffer = multibuffer.with_title(title.clone())
+                        multibuffer.set_title_if_newer(
+                            title.clone(),
+                            state.title_version.unwrap_or_default(),
+                            cx,
+                        );
                     }
 
                     multibuffer
@@ -233,6 +237,7 @@ impl FollowableItem for Editor {
         Some(proto::view::Variant::Editor(proto::view::Editor {
             singleton: buffer.is_singleton(),
             title: buffer.explicit_title().map(ToOwned::to_owned),
+            title_version: Some(buffer.title_version()),
             excerpts: Vec::new(),
             scroll_top_anchor: Some(serialize_anchor(&scroll_anchor.anchor)),
             scroll_x: scroll_anchor.offset.x,
@@ -263,9 +268,7 @@ impl FollowableItem for Editor {
             return;
         };
         if let Some(title) = &state.title {
-            self.buffer.update(cx, |multibuffer, cx| {
-                multibuffer.set_title(title.clone(), cx)
-            });
+            self.apply_leader_title(title.clone(), state.title_version.unwrap_or_default(), cx);
         }
     }
 
@@ -334,11 +337,12 @@ impl FollowableItem for Editor {
                     true
                 }
                 EditorEvent::TitleChanged => {
-                    let Some(title) = self.title_for_followers(cx) else {
+                    let Some((title, version)) = self.title_for_followers(cx) else {
                         return false;
                     };
-                    self.title_sent_to_followers.replace(Some(title.clone()));
+                    self.title_version_sent_to_followers.set(version);
                     update.title = Some(title);
+                    update.title_version = Some(version);
                     true
                 }
                 EditorEvent::SelectionsChanged { .. } => {
@@ -414,10 +418,25 @@ impl FollowableItem for Editor {
 }
 
 impl Editor {
-    /// The explicit title, if followers have not received it yet.
-    fn title_for_followers(&self, cx: &App) -> Option<String> {
-        let title = self.buffer.read(cx).explicit_title()?;
-        (self.title_sent_to_followers.borrow().as_deref() != Some(title)).then(|| title.to_owned())
+    /// The explicit title and its version, if followers have not received that version yet.
+    fn title_for_followers(&self, cx: &App) -> Option<(String, u64)> {
+        let multibuffer = self.buffer.read(cx);
+        let version = multibuffer.title_version();
+        if version <= self.title_version_sent_to_followers.get() {
+            return None;
+        }
+        Some((multibuffer.explicit_title()?.to_owned(), version))
+    }
+
+    fn apply_leader_title(&self, title: String, version: u64, cx: &mut App) {
+        // Following deduplicates single-buffer views with the follower's own editor for that
+        // buffer, which must keep its own title.
+        if self.buffer.read(cx).is_singleton() {
+            return;
+        }
+        self.buffer.update(cx, |multibuffer, cx| {
+            multibuffer.set_title_if_newer(title, version, cx)
+        });
     }
 }
 
@@ -451,9 +470,7 @@ async fn update_editor_from_message(
     // Update the editor's excerpts.
     let buffer_snapshot = this.update(cx, |editor, cx| {
         if let Some(title) = message.title {
-            editor
-                .buffer
-                .update(cx, |multibuffer, cx| multibuffer.set_title(title, cx));
+            editor.apply_leader_title(title, message.title_version.unwrap_or_default(), cx);
         }
         editor.buffer.update(cx, |multibuffer, cx| {
             for (path_key, buffer_id, ranges) in updated_paths {

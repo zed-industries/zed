@@ -56,7 +56,7 @@ use futures::{
         mpsc::{self, UnboundedReceiver, UnboundedSender},
         oneshot,
     },
-    future::{Shared, try_join_all},
+    future::Shared,
 };
 use gpui::{
     Action, AnyEntity, AnyView, AnyWeakView, App, AppContext, AsyncApp, AsyncWindowContext, Axis,
@@ -1747,6 +1747,9 @@ pub struct FollowerState {
     dock_pane: Option<Entity<Pane>>,
     active_view_id: Option<ViewId>,
     items_by_leader_view_id: HashMap<ViewId, FollowerView>,
+    /// A title update sent for the leader's view while it is still being created when following
+    /// starts. A leftover one is harmless: titles carry versions, so an outdated one is ignored.
+    pending_title: Option<(ViewId, proto::update_view::Editor)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6716,6 +6719,7 @@ impl Workspace {
                 dock_pane: None,
                 active_view_id: None,
                 items_by_leader_view_id: Default::default(),
+                pending_title: None,
             },
         );
         cx.notify();
@@ -7310,20 +7314,29 @@ impl Workspace {
                 }
             }
             proto::update_followers::Variant::UpdateActiveView(update_active_view) => {
-                let should_add_view = this.update(cx, |this, _| {
+                let should_add_view = this.update_in(cx, |this, window, cx| {
                     if let Some(state) = this.follower_states.get_mut(&leader_id.into()) {
                         state.active_view_id = update_active_view
                             .view
                             .as_ref()
                             .and_then(|view| ViewId::from_proto(view.id?).ok());
 
-                        if state.active_view_id.is_some_and(|view_id| {
-                            !state.items_by_leader_view_id.contains_key(&view_id)
-                        }) {
-                            anyhow::Ok(true)
-                        } else {
-                            anyhow::Ok(false)
+                        let Some(view_id) = state.active_view_id else {
+                            return anyhow::Ok(false);
+                        };
+                        let Some(item) = state.items_by_leader_view_id.get(&view_id) else {
+                            return anyhow::Ok(true);
+                        };
+                        // Updates to this view may have been missed while it was loading or while
+                        // this client was not following, so catch up with the leader's state.
+                        if let Some(variant) = update_active_view
+                            .view
+                            .as_ref()
+                            .and_then(|view| view.variant.as_ref())
+                        {
+                            item.view.apply_state_proto(variant, window, cx);
                         }
+                        anyhow::Ok(false)
                     } else {
                         anyhow::Ok(false)
                     }
@@ -7336,23 +7349,39 @@ impl Workspace {
             proto::update_followers::Variant::UpdateView(update_view) => {
                 let variant = update_view.variant.context("missing update view variant")?;
                 let id = update_view.id.context("missing update view id")?;
-                let mut tasks = Vec::new();
-                this.update_in(cx, |this, window, cx| {
+                let task = this.update_in(cx, |this, window, cx| {
                     let project = this.project.clone();
-                    if let Some(state) = this.follower_states.get(&leader_id.into()) {
-                        let view_id = ViewId::from_proto(id)?;
-                        if let Some(item) = state.items_by_leader_view_id.get(&view_id) {
-                            tasks.push(item.view.apply_update_proto(
-                                &project,
-                                variant.clone(),
-                                window,
-                                cx,
-                            ));
-                        }
+                    let Some(state) = this.follower_states.get_mut(&leader_id.into()) else {
+                        return anyhow::Ok(None);
+                    };
+                    let view_id = ViewId::from_proto(id)?;
+                    if let Some(item) = state.items_by_leader_view_id.get(&view_id) {
+                        return anyhow::Ok(Some(
+                            item.view.apply_update_proto(&project, variant, window, cx),
+                        ));
                     }
-                    anyhow::Ok(())
+                    // When following starts, the leader's view is created outside this queue, so
+                    // a title sent while it is still loading would otherwise be lost.
+                    let proto::update_view::Variant::Editor(editor) = variant;
+                    if editor.title.is_some()
+                        && state
+                            .active_view_id
+                            .is_none_or(|active_view_id| active_view_id == view_id)
+                    {
+                        state.pending_title = Some((
+                            view_id,
+                            proto::update_view::Editor {
+                                title: editor.title,
+                                title_version: editor.title_version,
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    anyhow::Ok(None)
                 })??;
-                try_join_all(tasks).await.log_err();
+                if let Some(task) = task {
+                    task.await.log_err();
+                }
             }
         }
         this.update_in(cx, |this, window, cx| {
@@ -7396,12 +7425,7 @@ impl Workspace {
             })
         })?;
         let item = if let Some(existing_item) = existing_item {
-            // A leader that follows us may show an outdated copy of one of our own views, which
-            // must not overwrite the original.
-            let created_here = this.read_with(cx, |this, _| {
-                this.client().peer_id().map(CollaboratorId::PeerId) == Some(id.creator)
-            });
-            if !created_here && let Some(variant) = &view.variant {
+            if let Some(variant) = &view.variant {
                 cx.update(|window, cx| existing_item.apply_state_proto(variant, window, cx))?;
             }
             existing_item
@@ -7448,20 +7472,35 @@ impl Workspace {
             new_item
         };
 
-        this.update_in(cx, |this, window, cx| {
-            let state = this.follower_states.get_mut(&leader_id.into())?;
-            item.set_leader_id(Some(leader_id.into()), window, cx);
-            state.items_by_leader_view_id.insert(
-                id,
-                FollowerView {
-                    view: item,
-                    location: panel_id,
-                },
-            );
-
-            Some(())
-        })
-        .context("no follower state")?;
+        let pending_title_task = this
+            .update_in(cx, |this, window, cx| {
+                let project = this.project.clone();
+                let state = this.follower_states.get_mut(&leader_id.into())?;
+                item.set_leader_id(Some(leader_id.into()), window, cx);
+                let pending_title_task = state
+                    .pending_title
+                    .take_if(|(view_id, _)| *view_id == id)
+                    .map(|(_, update)| {
+                        item.apply_update_proto(
+                            &project,
+                            proto::update_view::Variant::Editor(update),
+                            window,
+                            cx,
+                        )
+                    });
+                state.items_by_leader_view_id.insert(
+                    id,
+                    FollowerView {
+                        view: item,
+                        location: panel_id,
+                    },
+                );
+                Some(pending_title_task)
+            })?
+            .context("no follower state")?;
+        if let Some(task) = pending_title_task {
+            task.await.log_err();
+        }
 
         Ok(())
     }

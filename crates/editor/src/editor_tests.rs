@@ -40774,10 +40774,9 @@ async fn test_apply_code_lens_actions_with_commands(cx: &mut gpui::TestAppContex
     );
 }
 
-/// Runs a code action whose command makes the server send one `workspace/applyEdit` per
-/// entry of `inserted_texts`, each inserting at the start of the hidden `other.rs`.
+/// Runs a code action whose command makes the server send a `workspace/applyEdit` that inserts
+/// a line at the start of the hidden `other.rs`.
 async fn run_command_code_action(
-    inserted_texts: &'static [&'static str],
     cx: &mut TestAppContext,
 ) -> (VisualTestContext, Entity<Workspace>, Entity<Buffer>) {
     init_test(cx, |_| {});
@@ -40858,37 +40857,34 @@ async fn run_command_code_action(
         move |_, _| {
             let fake_server = fake_server.clone();
             async move {
-                for inserted_text in inserted_texts {
-                    fake_server
-                        .server
-                        .request::<lsp::request::ApplyWorkspaceEdit>(
-                            lsp::ApplyWorkspaceEditParams {
-                                label: None,
-                                edit: lsp::WorkspaceEdit {
-                                    changes: Some(
-                                        [(
-                                            lsp::Uri::from_file_path(path!("/dir/other.rs"))
-                                                .unwrap(),
-                                            vec![lsp::TextEdit {
-                                                range: lsp::Range::new(
-                                                    lsp::Position::new(0, 0),
-                                                    lsp::Position::new(0, 0),
-                                                ),
-                                                new_text: inserted_text.to_string(),
-                                            }],
-                                        )]
-                                        .into_iter()
-                                        .collect(),
-                                    ),
-                                    ..lsp::WorkspaceEdit::default()
-                                },
+                fake_server
+                    .server
+                    .request::<lsp::request::ApplyWorkspaceEdit>(
+                        lsp::ApplyWorkspaceEditParams {
+                            label: None,
+                            edit: lsp::WorkspaceEdit {
+                                changes: Some(
+                                    [(
+                                        lsp::Uri::from_file_path(path!("/dir/other.rs")).unwrap(),
+                                        vec![lsp::TextEdit {
+                                            range: lsp::Range::new(
+                                                lsp::Position::new(0, 0),
+                                                lsp::Position::new(0, 0),
+                                            ),
+                                            new_text: "// edited\n".to_string(),
+                                        }],
+                                    )]
+                                    .into_iter()
+                                    .collect(),
+                                ),
+                                ..lsp::WorkspaceEdit::default()
                             },
-                            DEFAULT_LSP_REQUEST_TIMEOUT,
-                        )
-                        .await
-                        .into_response()
-                        .unwrap();
-                }
+                        },
+                        DEFAULT_LSP_REQUEST_TIMEOUT,
+                    )
+                    .await
+                    .into_response()
+                    .unwrap();
                 Ok(Some(json!(null)))
             }
         }
@@ -40932,7 +40928,7 @@ fn result_views(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Ve
 
 #[gpui::test]
 async fn test_code_action_command_workspace_edit_opens_single_view(cx: &mut TestAppContext) {
-    let (mut cx, workspace, other_buffer) = run_command_code_action(&["// edited\n"], cx).await;
+    let (mut cx, workspace, other_buffer) = run_command_code_action(cx).await;
     let cx = &mut cx;
 
     let result_views = result_views(&workspace, cx);
@@ -52545,4 +52541,132 @@ fn document_color_rows(
         .collect::<Vec<_>>();
     rows.sort();
     rows
+}
+
+#[gpui::test]
+async fn test_project_transaction_view_reuse_keeps_focus_in_other_pane(cx: &mut TestAppContext) {
+    let (mut cx, workspace, main_editor, other_buffer) = setup_transaction_views(cx).await;
+    let cx = &mut cx;
+
+    let transaction = edit_buffer(&other_buffer, 0, cx);
+    show_transaction(
+        &main_editor,
+        &workspace,
+        transaction.clone(),
+        "LSP Edit",
+        false,
+        cx,
+    )
+    .await;
+    let result_view = result_views(&workspace, cx).remove(0);
+    let left_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+    // While the language server is busy, the user splits and keeps working in the new pane.
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.activate_item(&main_editor, true, true, window, cx);
+    });
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.split_and_clone(left_pane.clone(), SplitDirection::Right, window, cx)
+        })
+        .await
+        .unwrap();
+    let right_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    assert_ne!(left_pane, right_pane);
+    let right_pane_items = right_pane.read_with(cx, |pane, _| pane.items_len());
+
+    show_transaction(
+        &main_editor,
+        &workspace,
+        transaction,
+        "Run the command",
+        true,
+        cx,
+    )
+    .await;
+
+    assert_eq!(
+        workspace.read_with(cx, |workspace, _| workspace.active_pane().clone()),
+        right_pane,
+        "the command result should not move focus to another pane"
+    );
+    assert_eq!(
+        right_pane.read_with(cx, |pane, _| pane.items_len()),
+        right_pane_items,
+        "the existing view should be reused instead of opening a new one"
+    );
+    assert_eq!(
+        left_pane.read_with(cx, |pane, _| pane.active_item().map(|item| item.item_id())),
+        Some(result_view.entity_id()),
+        "the reused view should be shown in its own pane"
+    );
+    assert_eq!(
+        result_view.read_with(cx, |view, cx| view.buffer().read(cx).title(cx).to_string()),
+        "Run the command"
+    );
+    assert_eq!(result_views(&workspace, cx).len(), 1);
+}
+
+#[gpui::test]
+async fn test_project_transaction_views_for_concurrent_commands(cx: &mut TestAppContext) {
+    const COMMAND_TITLES: [&str; 10] = [
+        "Command 0",
+        "Command 1",
+        "Command 2",
+        "Command 3",
+        "Command 4",
+        "Command 5",
+        "Command 6",
+        "Command 7",
+        "Command 8",
+        "Command 9",
+    ];
+    let (mut cx, workspace, main_editor, other_buffer) = setup_transaction_views(cx).await;
+    let cx = &mut cx;
+
+    let transactions = (0..COMMAND_TITLES.len())
+        .map(|index| edit_buffer(&other_buffer, index as u32 * 5, cx))
+        .collect::<Vec<_>>();
+    let show_all = |from_command: bool, cx: &mut VisualTestContext| {
+        let tasks = transactions
+            .iter()
+            .zip(COMMAND_TITLES)
+            .map(|(transaction, command_title)| {
+                let workspace = workspace.downgrade();
+                let transaction = transaction.clone();
+                let title = if from_command {
+                    command_title
+                } else {
+                    "LSP Edit"
+                };
+                main_editor.update_in(cx, |_, window, cx| {
+                    cx.spawn_in(window, async move |editor, cx| {
+                        Editor::show_project_transaction(
+                            &editor,
+                            workspace,
+                            transaction,
+                            title.to_string(),
+                            from_command,
+                            cx,
+                        )
+                        .await
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        cx.run_until_parked();
+        tasks
+    };
+    // Every command's `workspace/applyEdit` arrives before any command returns its transaction.
+    let edits_applied = show_all(false, cx);
+    let commands_returned = show_all(true, cx);
+    for task in edits_applied.into_iter().chain(commands_returned) {
+        task.await.unwrap();
+    }
+
+    assert_eq!(
+        result_view_titles(&workspace, cx),
+        COMMAND_TITLES,
+        "each command should get exactly one view, named after that command"
+    );
 }
