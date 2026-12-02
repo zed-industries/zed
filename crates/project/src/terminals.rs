@@ -65,7 +65,7 @@ impl Project {
 
     pub fn create_terminal_task(
         &mut self,
-        mut spawn_task: SpawnInTerminal,
+        spawn_task: SpawnInTerminal,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         let is_via_remote = self.remote_client.is_some();
@@ -136,7 +136,6 @@ impl Project {
         cx.spawn(async move |project, cx| {
             let mut env = env_task.await.unwrap_or_default();
             env.extend(settings.env);
-            env.extend(std::mem::take(&mut spawn_task.env));
 
             let activation_script = maybe!(async {
                 for toolchain in toolchains {
@@ -149,7 +148,7 @@ impl Project {
                         .ok();
                     let lister = language?.toolchain_lister()?;
                     let future = cx.update(|cx| {
-                        lister.activation_script(&toolchain, shell_kind, path_style, &env, cx)
+                        lister.activation_script(&toolchain, shell_kind, path_style, cx)
                     });
                     return Some(future.await);
                 }
@@ -172,6 +171,7 @@ impl Project {
                     let (shell, env) = {
                         let to_run =
                             (!activation_script.is_empty()).then(|| format_to_run(&spawn_task));
+                        env.extend(spawn_task.env);
                         match remote_client {
                             Some(remote_client) => match activation_script.clone() {
                                 activation_script if !activation_script.is_empty() => {
@@ -418,7 +418,7 @@ impl Project {
                         .ok();
                     let lister = language?.toolchain_lister()?;
                     let future = cx.update(|cx| {
-                        lister.activation_script(&toolchain, shell_kind, path_style, &env, cx)
+                        lister.activation_script(&toolchain, shell_kind, path_style, cx)
                     });
                     return Some(future.await);
                 }

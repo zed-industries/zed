@@ -72,7 +72,7 @@ pub(crate) struct PythonToolchainData {
     pyenv_installation: Option<PyenvInstallation>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PyenvInstallation {
     root: PathBuf,
     name: String,
@@ -1463,8 +1463,8 @@ impl ToolchainLister for PythonToolchainProvider {
         );
         let toolchain = pet::resolve::resolve_environment(&path, &locators, &environment)
             .context("Could not find a virtual environment in provided path")?;
-        let pyenv_root = environment.pyenv_root();
         let venv = toolchain.resolved.unwrap_or(toolchain.discovered);
+        let pyenv_root = environment.pyenv_root();
         venv_to_toolchain(venv, fs, pyenv_root.as_deref(), Some(&path))
             .await
             .context("Could not convert a venv into a toolchain")
@@ -1475,7 +1475,6 @@ impl ToolchainLister for PythonToolchainProvider {
         toolchain: &Toolchain,
         shell: ShellKind,
         path_style: PathStyle,
-        terminal_env: &HashMap<String, String>,
         cx: &App,
     ) -> BoxFuture<'static, Vec<String>> {
         let settings = TerminalSettings::get_global(cx);
@@ -1485,13 +1484,6 @@ impl ToolchainLister for PythonToolchainProvider {
             .map(|venv| venv.conda_manager)
             .unwrap_or(settings::CondaManager::Auto);
 
-        let terminal_pyenv_roots = [
-            configured_pyenv_root(|key| terminal_env.get(key).cloned()),
-            terminal_env
-                .get("HOME")
-                .or_else(|| terminal_env.get("USERPROFILE"))
-                .map(|home| default_pyenv_root(Path::new(home), path_style)),
-        ];
         let toolchain_clone = toolchain.clone();
         Box::pin(async move {
             let Ok(toolchain) =
@@ -1578,16 +1570,11 @@ impl ToolchainLister for PythonToolchainProvider {
                     }
                 }
                 Some(PythonEnvironmentKind::Pyenv) => {
-                    let installation = toolchain.pyenv_installation.or_else(|| {
-                        PyenvInstallation::from_legacy_toolchain(
-                            &toolchain.environment,
-                            terminal_pyenv_roots.into_iter().flatten(),
-                            path_style,
-                        )
-                    });
-                    activation_script.extend(installation.and_then(|installation| {
-                        pyenv_activation_script(&installation, shell, path_style)
-                    }));
+                    if let Some(installation) = toolchain.pyenv_installation.or_else(|| {
+                        PyenvInstallation::from_legacy(&toolchain.environment, path_style)
+                    }) {
+                        activation_script.extend(installation.activation_script(shell, path_style));
+                    }
                 }
                 _ => {}
             }
@@ -1596,66 +1583,140 @@ impl ToolchainLister for PythonToolchainProvider {
     }
 }
 
+fn pyenv_selected_executable(path: &Path, resolved: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let target = resolved.canonicalize().ok()?;
+    let matches_target = |candidate: &Path| {
+        candidate.is_file() && candidate.canonicalize().is_ok_and(|path| path == target)
+    };
+    // Keep the selected symlink, but not a shim or launcher that only reports this interpreter.
+    if matches_target(path) {
+        return Some(path.to_path_buf());
+    }
+    if path.is_dir() {
+        return ["bin/python", "bin/python3", "python", "python3"]
+            .into_iter()
+            .map(|name| path.join(name))
+            .find(|candidate| matches_target(candidate));
+    }
+    None
+}
+
 impl PyenvInstallation {
-    fn under_root<'a>(
-        root: &Path,
-        mut paths: impl Iterator<Item = &'a Path>,
-        path_style: PathStyle,
-    ) -> Option<Self> {
-        if !path_style.is_absolute(root) {
+    fn under_root(root: &Path, path: &Path) -> Option<Self> {
+        if !root.is_absolute() {
             return None;
         }
-        let versions_directory = path_style.join(root, "versions");
-        let name = paths.find_map(|path| {
-            let relative = path_style.strip_prefix(path, &versions_directory).ok()?;
-            let relative = RelPath::new(relative, path_style).ok()?;
-            Some(relative.components().next()?.to_owned())
-        })?;
+        let relative = path.strip_prefix(root.join("versions")).ok()?;
+        let mut components = relative.components();
+        let std::path::Component::Normal(name) = components.next()? else {
+            return None;
+        };
+        if components.any(|component| component == std::path::Component::ParentDir) {
+            return None;
+        }
+        let name = name.to_str()?.to_owned();
         Some(Self {
-            root: root.to_path_buf(),
+            root: root.to_owned(),
             name,
         })
     }
 
-    fn from_legacy_toolchain(
-        environment: &PythonEnvironment,
-        mut roots: impl Iterator<Item = PathBuf>,
-        path_style: PathStyle,
-    ) -> Option<Self> {
-        if let Some(installation) = roots.find_map(|root| {
-            Self::under_root(&root, pyenv_executable_paths(environment), path_style)
-        }) {
-            return Some(installation);
+    fn from_legacy(environment: &PythonEnvironment, path_style: PathStyle) -> Option<Self> {
+        if !path_style.is_posix() {
+            return None;
         }
-
-        // Older selections lack the discovery root. Without a matching root from the
-        // target environment, only activate if the saved paths identify a single installation.
-        let mut candidates = pyenv_executable_paths(environment)
-            .filter(|path| path_style.is_absolute(path))
-            .flat_map(|path| {
-                std::iter::successors(path_style.parent(path), |path| path_style.parent(path))
-            })
-            .filter_map(|installation| {
-                let versions = path_style.parent(installation)?;
-                if path_style.file_name(versions)? != "versions" {
-                    return None;
-                }
-                Some((
-                    path_style.parent(versions)?.as_os_str(),
-                    path_style.file_name(installation)?.to_str()?,
-                ))
-            });
+        let mut candidates = pyenv_executable_paths(environment).filter_map(|path| {
+            if !path_style.is_absolute(path) {
+                return None;
+            }
+            let bin = path_style.parent(path)?;
+            if path_style.file_name(bin)? != "bin" {
+                return None;
+            }
+            let prefix = path_style.parent(bin)?;
+            // Framework builds nest bin under Library/Frameworks/Python.framework/Versions/<version>.
+            let installation = path_style
+                .parent(prefix)
+                .and_then(Path::to_str)
+                .and_then(|path| path.strip_suffix("/Library/Frameworks/Python.framework/Versions"))
+                .map_or(prefix, Path::new);
+            let versions = path_style.parent(installation)?;
+            if path_style.file_name(versions)? != "versions" {
+                return None;
+            }
+            Some((
+                path_style.parent(versions)?,
+                path_style.file_name(installation)?.to_str()?,
+            ))
+        });
         let (root, name) = candidates.next()?;
         candidates.all(|other| other == (root, name)).then(|| Self {
-            root: PathBuf::from(root),
+            root: root.to_owned(),
             name: name.to_owned(),
         })
+    }
+
+    fn selector(&self) -> Cow<'_, str> {
+        // pyenv checks paths relative to versions/. `./` avoids python- normalization, the
+        // reserved system selector, and echo flags in version-name. This is an implementation
+        // detail verified with pyenv 2.7.3, 2.8.9, and 2.8.15.
+        if self.name.starts_with("python-") || self.name == "system" || self.name.starts_with('-') {
+            Cow::Owned(format!("./{}", self.name))
+        } else {
+            Cow::Borrowed(&self.name)
+        }
+    }
+
+    fn activation_script(&self, shell: ShellKind, path_style: PathStyle) -> Option<String> {
+        if !path_style.is_posix()
+            || !path_style.is_absolute(&self.root)
+            || self.name.contains('/')
+            || matches!(self.name.as_str(), "" | "." | "..")
+        {
+            return None;
+        }
+        let quote = |value: &str| -> Option<String> {
+            // PATH and PYENV_VERSION are colon-separated; interactive terminals send keystrokes.
+            if value.contains(':') || value.chars().any(char::is_control) {
+                return None;
+            }
+            if shell == ShellKind::Fish {
+                return Some(format!(
+                    "'{}'",
+                    value.replace('\\', "\\\\").replace('\'', "\\'")
+                ));
+            }
+            let value = shell.try_quote(value)?;
+            if shell == ShellKind::Nushell && matches!(value, Cow::Borrowed(_)) {
+                return Some(format!("'{value}'"));
+            }
+            Some(value.into_owned())
+        };
+        let root = quote(self.root.to_str()?)?;
+        let shims = path_style.join(&self.root, "shims");
+        let shims = quote(shims.to_str()?)?;
+        let version = quote(&self.selector())?;
+
+        // The shims consume these variables without the shell function installed by pyenv init.
+        match shell {
+            ShellKind::Posix => Some(format!(
+                r#"export PYENV_ROOT={root} PYENV_VERSION={version} PATH={shims}"${{PATH:+:$PATH}}""#
+            )),
+            ShellKind::Fish => Some(format!(
+                "set -gx PYENV_ROOT {root}; set -gx PYENV_VERSION {version}; set -gx PATH {shims} $PATH"
+            )),
+            ShellKind::Nushell => Some(format!(
+                "$env.PYENV_ROOT = {root}; $env.PYENV_VERSION = {version}; $env.PATH = ($env.PATH | prepend {shims})"
+            )),
+            _ => None,
+        }
     }
 }
 
 fn pyenv_executable_paths(environment: &PythonEnvironment) -> impl Iterator<Item = &Path> {
-    // A framework executable can resolve outside the installation. PET can still
-    // report the original path as one of its symlinks.
     environment
         .executable
         .iter()
@@ -1663,63 +1724,8 @@ fn pyenv_executable_paths(environment: &PythonEnvironment) -> impl Iterator<Item
         .map(PathBuf::as_path)
 }
 
-fn configured_pyenv_root(mut get_env: impl FnMut(&str) -> Option<String>) -> Option<PathBuf> {
-    get_env("PYENV_ROOT")
-        .or_else(|| get_env("PYENV"))
-        .map(PathBuf::from)
-}
-
-fn default_pyenv_root(home: &Path, path_style: PathStyle) -> PathBuf {
-    let root = path_style.join(home, ".pyenv");
-    if path_style.is_windows() {
-        path_style.join(root, "pyenv-win")
-    } else {
-        root
-    }
-}
-
-fn pyenv_activation_script(
-    installation: &PyenvInstallation,
-    shell: ShellKind,
-    path_style: PathStyle,
-) -> Option<String> {
-    if !path_style.is_absolute(&installation.root) {
-        return None;
-    }
-    let shims = path_style.join(&installation.root, "shims");
-    let quote = |value: &str| -> Option<String> {
-        // Interactive terminals send this script as keystrokes, not as a shell argument.
-        if value.contains(':') || value.chars().any(char::is_control) {
-            return None;
-        }
-        let quoted = shell.try_quote(value)?;
-        if shell == ShellKind::Nushell && matches!(quoted, Cow::Borrowed(_)) {
-            return Some(format!("'{quoted}'"));
-        }
-        Some(quoted.into_owned())
-    };
-    let root = quote(installation.root.to_str()?)?;
-    let version = quote(&installation.name)?;
-    let shims = quote(shims.to_str()?)?;
-
-    // `pyenv shell` is a shell function. Export its selection directly and let the shims
-    // resolve executables without depending on shell startup files.
-    match shell {
-        ShellKind::Posix => Some(format!(
-            r#"export PYENV_ROOT={root} PYENV_VERSION={version} PATH={shims}"${{PATH:+:$PATH}}""#
-        )),
-        ShellKind::Fish => Some(format!(
-            "set -gx PYENV_ROOT {root}; set -gx PYENV_VERSION {version}; set -gx PATH {shims} $PATH"
-        )),
-        ShellKind::Nushell => Some(format!(
-            "$env.PYENV_ROOT = {root}; $env.PYENV_VERSION = {version}; $env.PATH = ($env.PATH | prepend {shims})"
-        )),
-        _ => None,
-    }
-}
-
 async fn venv_to_toolchain(
-    venv: PythonEnvironment,
+    mut venv: PythonEnvironment,
     fs: &dyn Fs,
     pyenv_root: Option<&Path>,
     selected_path: Option<&Path>,
@@ -1751,16 +1757,20 @@ async fn venv_to_toolchain(
         ) => resolve_venv_activation_scripts(&venv, fs, &mut activation_scripts).await,
         _ => {}
     }
-    let pyenv_installation = if venv.kind == Some(PythonEnvironmentKind::Pyenv) {
-        pyenv_root.and_then(|root| {
-            // Prefer a manually selected alias to the executable PET resolved it to.
-            PyenvInstallation::under_root(
-                root,
-                selected_path
-                    .into_iter()
-                    .chain(pyenv_executable_paths(&venv)),
-                PathStyle::local(),
-            )
+    let pyenv_installation = if venv.kind == Some(PythonEnvironmentKind::Pyenv)
+        && let Some(root) = pyenv_root
+    {
+        let selected_installation =
+            selected_path.and_then(|path| PyenvInstallation::under_root(root, path));
+        if selected_installation.is_some()
+            && let Some(path) = selected_path
+            && let Some(executable) = venv.executable.as_deref()
+            && let Some(selected) = pyenv_selected_executable(path, executable)
+        {
+            venv.executable = Some(selected);
+        }
+        selected_installation.or_else(|| {
+            pyenv_executable_paths(&venv).find_map(|path| PyenvInstallation::under_root(root, path))
         })
     } else {
         None
@@ -1844,17 +1854,15 @@ impl<'a> EnvironmentApi<'a> {
     }
 
     fn pyenv_root(&self) -> Option<PathBuf> {
-        // Match PET's locator: it uses the configured root only if it has a versions
-        // directory, and the manager executable on PATH may be installed elsewhere.
-        configured_pyenv_root(|key| self.get_env_var(key.to_owned()))
+        if !cfg!(unix) {
+            return None;
+        }
+        // PET uses the configured versions directory when present, then the target's home.
+        self.get_env_var("PYENV_ROOT".into())
+            .or_else(|| self.get_env_var("PYENV".into()))
+            .map(PathBuf::from)
             .filter(|root| root.join("versions").exists())
-            .or_else(|| {
-                let home = self.user_home()?;
-                Some(pet_fs::path::norm_case(default_pyenv_root(
-                    &home,
-                    PathStyle::local(),
-                )))
-            })
+            .or_else(|| self.user_home().map(|home| home.join(".pyenv")))
     }
 }
 
@@ -3322,8 +3330,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_pyenv_activation_uses_target_path_style(cx: &mut TestAppContext) {
-        use collections::HashMap;
+    async fn test_pyenv_activation_uses_saved_target_root(cx: &mut TestAppContext) {
         use language::{LanguageName, Toolchain, ToolchainLister};
         use task::ShellKind;
 
@@ -3332,65 +3339,113 @@ mod tests {
             cx.set_global(settings);
         });
         let provider = super::PythonToolchainProvider::new(project::FakeFs::new(cx.executor()));
+        let activate = |executable: &str, as_json, path_style, cx: &mut TestAppContext| {
+            let toolchain = Toolchain {
+                name: "Python 3.14.0".into(),
+                path: executable.into(),
+                language_name: LanguageName::new_static("Python"),
+                as_json,
+            };
+            cx.update(|cx| provider.activation_script(&toolchain, ShellKind::Posix, path_style, cx))
+        };
         let executable = "/home/user/versions/custom-pyenv/versions/versions/bin/python3";
-        let toolchain = Toolchain {
-            name: "Python 3.14.0".into(),
-            path: executable.into(),
-            language_name: LanguageName::new_static("Python"),
-            as_json: serde_json::json!({"kind": "Pyenv", "executable": executable}),
-        };
-        let terminal_env = HashMap::from_iter([(
-            "PYENV_ROOT".into(),
-            "/home/user/versions/custom-pyenv".into(),
-        )]);
-        let activation = |toolchain, path_style, env, cx: &mut TestAppContext| {
-            cx.update(|cx| {
-                provider.activation_script(toolchain, ShellKind::Posix, path_style, env, cx)
-            })
-        };
+        let saved = serde_json::json!({
+            "kind": "Pyenv",
+            "executable": executable,
+            "pyenv_installation": {"root": "/home/user/versions/custom-pyenv", "name": "versions"},
+        });
         assert_eq!(
-            activation(&toolchain, PathStyle::Unix, &terminal_env, cx).await,
+            activate(executable, saved.clone(), PathStyle::Unix, cx).await,
             [
                 r#"export PYENV_ROOT=/home/user/versions/custom-pyenv PYENV_VERSION=versions PATH=/home/user/versions/custom-pyenv/shims"${PATH:+:$PATH}""#
             ],
         );
         assert!(
-            activation(&toolchain, PathStyle::Windows, &terminal_env, cx)
+            activate(executable, saved, PathStyle::Windows, cx)
                 .await
-                .is_empty(),
-            "the Unix path is not absolute on a Windows target"
-        );
-        let empty_env = HashMap::default();
-        assert!(
-            activation(&toolchain, PathStyle::Unix, &empty_env, cx)
-                .await
-                .is_empty(),
-            "a saved toolchain with multiple versions ancestors needs the target root"
+                .is_empty()
         );
 
-        let executable = "/opt/pyenv/versions/3.14-dev/bin/python3";
-        let unambiguous_toolchain = Toolchain {
-            name: "Python 3.14.0".into(),
-            path: executable.into(),
-            language_name: LanguageName::new_static("Python"),
-            as_json: serde_json::json!({"kind": "Pyenv", "executable": executable}),
-        };
-        assert_eq!(
-            activation(&unambiguous_toolchain, PathStyle::Unix, &empty_env, cx).await,
-            [
-                r#"export PYENV_ROOT=/opt/pyenv PYENV_VERSION=3.14-dev PATH=/opt/pyenv/shims"${PATH:+:$PATH}""#
-            ],
-        );
+        for legacy_path in [
+            "/opt/pyenv/versions/versions/bin/python3",
+            "/opt/pyenv/versions/versions/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+        ] {
+            let legacy = serde_json::json!({"kind": "Pyenv", "executable": legacy_path});
+            assert_eq!(
+                activate(legacy_path, legacy, PathStyle::Unix, cx).await,
+                [
+                    r#"export PYENV_ROOT=/opt/pyenv PYENV_VERSION=versions PATH=/opt/pyenv/shims"${PATH:+:$PATH}""#
+                ],
+            );
+        }
+        for data in [
+            serde_json::json!({}),
+            serde_json::json!({"kind": "Pyenv", "executable": executable, "symlinks": ["/other/versions/other/bin/python3"]}),
+        ] {
+            assert!(
+                activate(executable, data, PathStyle::Unix, cx)
+                    .await
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn test_pyenv_selector_preserves_literal_installation_names() {
+        use super::PyenvInstallation;
+
+        for (name, selector) in [
+            ("3.13.3", "3.13.3"),
+            ("versions", "versions"),
+            ("python-3.13.3", "./python-3.13.3"),
+            ("system", "./system"),
+            ("-n", "./-n"),
+        ] {
+            assert_eq!(
+                PyenvInstallation {
+                    root: "/pyenv".into(),
+                    name: name.into()
+                }
+                .selector(),
+                selector
+            );
+        }
+    }
+
+    #[test]
+    fn test_pyenv_activation_rejects_unrepresentable_shell_values() {
+        use super::PyenvInstallation;
+        use task::ShellKind;
+
+        for (root, name) in [
+            ("relative", "3.13.3"),
+            ("/root:other", "3.13.3"),
+            ("/root", "one:two"),
+            ("/root", "one\nclear"),
+            ("/root", "../other"),
+        ] {
+            assert!(
+                PyenvInstallation {
+                    root: root.into(),
+                    name: name.into()
+                }
+                .activation_script(ShellKind::Posix, PathStyle::Unix)
+                .is_none()
+            );
+        }
     }
 
     #[cfg(unix)]
     #[gpui::test]
-    async fn test_pyenv_activation_without_shell_integration(cx: &mut TestAppContext) {
-        use super::{PythonToolchainProvider, venv_to_toolchain};
+    async fn test_pyenv_activation_preserves_aliases(cx: &mut TestAppContext) {
+        use super::PythonToolchainProvider;
         use collections::HashMap;
         use language::ToolchainLister;
-        use pet_core::python_environment::{PythonEnvironment, PythonEnvironmentKind};
-        use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+            path::Path,
+        };
         use task::ShellKind;
         use util::{command::new_command, rel_path::RelPath};
 
@@ -3403,16 +3458,14 @@ mod tests {
         let root = temporary_directory
             .path()
             .join("versions/custom pyenv's root");
-        let installation = root.join("versions/versions");
-        let executable = installation.join("bin/python3");
-        let framework_installation = root.join("versions/3.14-dev");
+        let versions = root.join("versions");
+        let installation = versions.join("3.14-dev");
         let framework_prefix =
-            framework_installation.join("Library/Frameworks/Python.framework/Versions/3.14");
+            installation.join("Library/Frameworks/Python.framework/Versions/3.14");
         let framework_executable = framework_prefix.join("bin/python3");
-        let global_prefix = temporary_directory.path().join("global");
-        let global_bin = global_prefix.join("bin");
-        let global_executable = global_bin.join("python3");
+        let global_bin = temporary_directory.path().join("global/bin");
         let manager_bin = temporary_directory.path().join("manager/bin");
+        let aliases = [versions.join("python-3.13.3"), versions.join("versions")];
         let write_executable = |path: &Path, script: &str| {
             fs::create_dir_all(path.parent().expect("executable has a parent"))
                 .expect("create executable directory");
@@ -3434,45 +3487,36 @@ mod tests {
         let interpreter_info = ShellKind::Posix
             .try_quote(&interpreter_info)
             .expect("quote interpreter metadata");
-        // PET asks the interpreter for its reported prefix and executable when resolving a path.
         write_executable(
             &framework_executable,
             &format!(
                 "#!/bin/sh\ncase \"$1\" in\n-c) printf '%s\\n' 093385e9-59f7-4a16-a604-14bf206256fe {interpreter_info};;\n*) echo 'Python 3.14.0';;\nesac\n"
             ),
         );
-        std::os::unix::fs::symlink(
-            framework_prefix.join("bin"),
-            framework_installation.join("bin"),
-        )
-        .expect("link pyenv's bin directory to the framework's bin directory");
-        std::os::unix::fs::symlink("3.14-dev", &installation).expect("create pyenv alias");
-        write_executable(&global_executable, "#!/bin/sh\necho 'Python 3.13.3'\n");
-        write_executable(
-            &root.join("shims/python3"),
-            "#!/bin/sh\nexec \"$PYENV_ROOT/versions/$PYENV_VERSION/bin/python3\" \"$@\"\n",
-        );
+        symlink(framework_prefix.join("bin"), installation.join("bin"))
+            .expect("link pyenv's bin directory to the framework's bin directory");
+        for alias in &aliases {
+            symlink("3.14-dev", alias).expect("create pyenv alias");
+        }
+        for executable in [
+            global_bin.join("python3"),
+            versions.join("3.13.3/bin/python3"),
+        ] {
+            write_executable(&executable, "#!/bin/sh\necho 'Python 3.13.3'\n");
+        }
 
-        let fs = project::FakeFs::new(cx.executor());
-        let provider = PythonToolchainProvider::new(fs.clone());
+        let provider = PythonToolchainProvider::new(project::FakeFs::new(cx.executor()));
         let discovery_env = HashMap::from_iter([
             (
                 "PYENV_ROOT".into(),
                 root.to_str().expect("UTF-8 root").into(),
             ),
             (
-                "HOME".into(),
-                temporary_directory
-                    .path()
-                    .to_str()
-                    .expect("UTF-8 home")
-                    .into(),
-            ),
-            (
                 "PATH".into(),
                 manager_bin.to_str().expect("UTF-8 PATH").into(),
             ),
         ]);
+        let alias_executables = aliases.each_ref().map(|alias| alias.join("bin/python3"));
         let discovered = provider
             .list(
                 temporary_directory.path().join("worktree"),
@@ -3482,86 +3526,63 @@ mod tests {
             .await
             .toolchains
             .into_iter()
-            .find(|toolchain| toolchain.path.as_ref() == executable.to_str().expect("UTF-8 path"))
+            .find(|toolchain| Path::new(toolchain.path.as_ref()) == alias_executables[0])
             .expect("discover pyenv alias");
-        let resolved = provider
-            .resolve(executable.clone(), Some(discovery_env))
+        let resolved_file = provider
+            .resolve(alias_executables[0].clone(), Some(discovery_env.clone()))
             .await
-            .expect("resolve pyenv alias");
-        assert_eq!(
-            resolved.path.as_ref(),
-            framework_executable.to_str().expect("UTF-8 path")
-        );
-        let resolved_outside_root = venv_to_toolchain(
-            PythonEnvironment {
-                kind: Some(PythonEnvironmentKind::Pyenv),
-                executable: Some(global_executable),
-                prefix: Some(global_prefix),
-                symlinks: Some(vec![executable]),
-                version: Some("3.14.0".into()),
-                ..Default::default()
-            },
-            fs.as_ref(),
-            Some(&root),
-            None,
-        )
-        .await
-        .expect("convert toolchain with an executable outside the pyenv root");
+            .expect("resolve pyenv alias by executable");
+        let resolved_directory = provider
+            .resolve(aliases[1].clone(), Some(discovery_env))
+            .await
+            .expect("resolve pyenv alias by directory");
+        assert_ne!(resolved_file, resolved_directory);
+
         let shell_path = std::env::join_paths([&global_bin, &manager_bin]).expect("test PATH");
         let run = async |command: &str| {
             let output = new_command("/bin/sh")
                 .args(["-c", command])
                 .env_clear()
+                .env("HOME", temporary_directory.path())
+                .env("PYENV_ROOT", temporary_directory.path())
+                .env("PYENV_VERSION", "system")
                 .env("PATH", &shell_path)
-                .current_dir(temporary_directory.path())
                 .output()
                 .await
                 .expect("run shell without startup files");
             assert!(output.status.success(), "{output:?}");
             assert!(output.stderr.is_empty(), "{output:?}");
-            output.stdout
+            String::from_utf8(output.stdout).expect("UTF-8 stdout")
         };
-        for (scenario, toolchain) in [
-            ("discovered alias", discovered),
-            ("resolved framework executable", resolved),
-            (
-                "resolved executable outside the pyenv root",
-                resolved_outside_root,
-            ),
+        // The real shim strips `python-` unless the selector is rooted at `./`.
+        write_executable(
+            &root.join("shims/python3"),
+            "#!/bin/sh\nexec \"$PYENV_ROOT/versions/${PYENV_VERSION#python-}/bin/python3\" \"$@\"\n",
+        );
+        for (toolchain, executable, selector) in [
+            (discovered, &alias_executables[0], "./python-3.13.3"),
+            (resolved_file, &alias_executables[0], "./python-3.13.3"),
+            (resolved_directory, &alias_executables[1], "versions"),
         ] {
+            assert_eq!(Path::new(toolchain.path.as_ref()), executable);
             let activation = cx
                 .update(|cx| {
-                    provider.activation_script(
-                        &toolchain,
-                        ShellKind::Posix,
-                        PathStyle::Unix,
-                        &HashMap::default(),
-                        cx,
-                    )
+                    provider.activation_script(&toolchain, ShellKind::Posix, PathStyle::Unix, cx)
                 })
                 .await;
-            let activated = async |command: &str| {
-                run(&activation
-                    .iter()
-                    .map(String::as_str)
-                    .chain([command])
-                    .collect::<Vec<_>>()
-                    .join("; "))
-                .await
-            };
+            let activated =
+                async |command: &str| run(&format!("{}; {command}", activation.join("; "))).await;
             assert!(activated("true").await.is_empty());
             assert_eq!(
-                activated(r#"printf '%s\n' "$PYENV_ROOT" "$PYENV_VERSION""#).await,
-                format!("{}\nversions\n", root.display()).as_bytes(),
-                "unexpected pyenv root or alias for {scenario}"
+                activated("command -v python3").await.trim_end(),
+                root.join("shims/python3")
+                    .to_str()
+                    .expect("UTF-8 shim path")
             );
-            assert_eq!(
-                activated("python3 --version").await,
-                b"Python 3.14.0\n",
-                "unexpected interpreter for {scenario}"
-            );
+            assert_eq!(activated(r#"printf '%s' "$PYENV_VERSION""#).await, selector);
+            assert_eq!(activated("python3 --version").await, "Python 3.14.0\n");
         }
-        assert_eq!(run("python3 --version").await, b"Python 3.13.3\n");
+        assert_eq!(run("python3 --version").await, "Python 3.13.3\n");
     }
 
     #[gpui::test]
@@ -3624,13 +3645,7 @@ mod tests {
 
         let script = cx
             .update(|cx| {
-                provider.activation_script(
-                    &toolchain,
-                    ShellKind::Posix,
-                    PathStyle::Unix,
-                    &Default::default(),
-                    cx,
-                )
+                provider.activation_script(&toolchain, ShellKind::Posix, PathStyle::Unix, cx)
             })
             .await;
 
@@ -3701,13 +3716,7 @@ mod tests {
 
         let script = cx
             .update(|cx| {
-                provider.activation_script(
-                    &toolchain,
-                    ShellKind::Posix,
-                    PathStyle::Unix,
-                    &Default::default(),
-                    cx,
-                )
+                provider.activation_script(&toolchain, ShellKind::Posix, PathStyle::Unix, cx)
             })
             .await;
 
@@ -3779,13 +3788,7 @@ mod tests {
 
         let script = cx
             .update(|cx| {
-                provider.activation_script(
-                    &toolchain,
-                    ShellKind::Posix,
-                    PathStyle::Unix,
-                    &Default::default(),
-                    cx,
-                )
+                provider.activation_script(&toolchain, ShellKind::Posix, PathStyle::Unix, cx)
             })
             .await;
 

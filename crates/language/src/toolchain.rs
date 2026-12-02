@@ -38,13 +38,12 @@ pub trait ToolchainLister: Send + Sync + 'static {
         project_env: Option<HashMap<String, String>>,
     ) -> anyhow::Result<Toolchain>;
 
-    /// Generate activation commands using the terminal's environment and path style, which may differ from the frontend's.
+    /// Generate activation commands using the terminal's path style, which may differ from the frontend's.
     fn activation_script(
         &self,
         toolchain: &Toolchain,
         shell: ShellKind,
         path_style: PathStyle,
-        terminal_env: &HashMap<String, String>,
         cx: &App,
     ) -> BoxFuture<'static, Vec<String>>;
 

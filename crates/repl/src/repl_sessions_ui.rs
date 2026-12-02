@@ -361,7 +361,6 @@ mod tests {
             _toolchain: &Toolchain,
             _shell: ShellKind,
             _path_style: util::paths::PathStyle,
-            _terminal_env: &HashMap<String, String>,
             _cx: &App,
         ) -> futures::future::BoxFuture<'static, Vec<String>> {
             Box::pin(async { Vec::new() })

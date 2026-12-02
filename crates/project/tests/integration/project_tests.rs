@@ -22050,7 +22050,6 @@ fn python_lang(fs: Arc<FakeFs>) -> Arc<Language> {
             _: &Toolchain,
             _: ShellKind,
             _: util::paths::PathStyle,
-            _: &HashMap<String, String>,
             _: &gpui::App,
         ) -> futures::future::BoxFuture<'static, Vec<String>> {
             Box::pin(async { vec![] })
