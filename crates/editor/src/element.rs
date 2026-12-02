@@ -1180,14 +1180,16 @@ impl EditorElement {
         redacted_ranges: &[Range<DisplayPoint>],
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<CursorLayout> {
+    ) -> (Vec<CursorLayout>, Vec<(DisplayRow, Bounds<Pixels>)>) {
         let mut autoscroll_bounds = None;
+        let mut own_cursor_bounds = Vec::new();
         let cursor_layouts = self.editor.update(cx, |editor, cx| {
             let mut cursors = Vec::new();
             let mut handled_animation_cursors = HashSet::default();
             let mut request_animation_frame = false;
 
             let show_local_cursors = editor.show_local_cursors(window, cx);
+            let is_focused = editor.is_focused(window);
             let animation_settings = EditorSettings::get_global(cx).cursor_animation;
             let animation_enabled = animation_settings.enabled && !cx.reduce_motion();
             let animation_context = animation_enabled.then(|| {
@@ -1225,7 +1227,7 @@ impl EditorElement {
                     let cursor_position = selection.head;
 
                     let in_range = visible_display_row_range.contains(&cursor_position.row());
-                    if (selection.is_local && !show_local_cursors)
+                    if (selection.is_local && !is_focused)
                         || !in_range
                         || row_block_types.get(&cursor_position.row()) == Some(&true)
                     {
@@ -1315,6 +1317,26 @@ impl EditorElement {
                     let y = ((cursor_position.row().as_f64() - scroll_position.y)
                         * ScrollPixelOffset::from(line_height))
                     .into();
+                    let mut cursor = CursorLayout {
+                        color: player_color.cursor,
+                        block_width,
+                        origin: point(x, y),
+                        line_height,
+                        shape: selection.cursor_shape,
+                        block_text,
+                        cursor_name: None,
+                        animated_corners: None,
+                    };
+                    // While following, the editor's newest cursor mirrors the leader's and
+                    // isn't local. Cursors are recorded even while blinked off, so that
+                    // what avoids them doesn't flicker with the blink.
+                    if selection.is_local || selection.is_newest {
+                        own_cursor_bounds
+                            .push((cursor_position.row(), cursor.bounds(content_origin)));
+                    }
+                    if selection.is_local && !show_local_cursors {
+                        continue;
+                    }
                     if selection.is_newest {
                         editor.pixel_position_of_newest_cursor = Some(point(
                             text_hitbox.origin.x + x + block_width / 2.,
@@ -1350,16 +1372,6 @@ impl EditorElement {
                         }
                     }
 
-                    let mut cursor = CursorLayout {
-                        color: player_color.cursor,
-                        block_width,
-                        origin: point(x, y),
-                        line_height,
-                        shape: selection.cursor_shape,
-                        block_text,
-                        cursor_name: None,
-                        animated_corners: None,
-                    };
                     let cursor_name = selection.user_name.clone().map(|name| CursorName {
                         string: name,
                         color: self.style.background,
@@ -1409,7 +1421,7 @@ impl EditorElement {
             window.request_autoscroll(bounds);
         }
 
-        cursor_layouts
+        (cursor_layouts, own_cursor_bounds)
     }
 
     fn layout_navigation_overlays(
@@ -4862,10 +4874,8 @@ impl EditorElement {
         row_range: Range<DisplayRow>,
         row_infos: &[RowInfo],
         text_hitbox: &Hitbox,
-        content_origin: gpui::Point<Pixels>,
-        line_layouts: &[LineWithInvisibles],
         newest_cursor_row: Option<DisplayRow>,
-        selections: &[(PlayerColor, Vec<SelectionLayout>)],
+        own_cursor_bounds: &[(DisplayRow, Bounds<Pixels>)],
         line_height: Pixels,
         right_margin: Pixels,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
@@ -4887,29 +4897,10 @@ impl EditorElement {
             + ScrollPixelOffset::from(sticky_header_height) / pixels_per_row
             ..scroll_top + ScrollPixelOffset::from(visible_height) / pixels_per_row;
 
-        // An unfocused editor doesn't draw its cursors, so there is nothing to keep clear of.
-        let cursor_positions = if self.editor.focus_handle(cx).is_focused(window) {
-            selections
-                .iter()
-                .flat_map(|(_, selections)| selections)
-                .filter(|selection| selection.is_local)
-                .map(|selection| selection.head)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let cursor_rows = cursor_positions
+        let cursor_rows = own_cursor_bounds
             .iter()
-            .map(|position| position.row())
+            .map(|(row, _)| *row)
             .collect::<Vec<_>>();
-        let cursor_x = |position: &DisplayPoint| {
-            let line_index = position.row().0.checked_sub(row_range.start.0)?;
-            let line = line_layouts.get(line_index as usize)?;
-            Some(
-                content_origin.x + line.x_for_index(position.column() as usize)
-                    - Pixels::from(scroll_pixel_position.x),
-            )
-        };
 
         let active_rows = [hovered_diff_hunk_row, newest_cursor_row];
         let mut controls = vec![];
@@ -5019,16 +5010,17 @@ impl EditorElement {
                         continue;
                     }
 
+                    let bounds = Bounds::new(gpui::Point::new(x, y), size);
+
                     // Hide the controls rather than cover the text being edited.
-                    if cursor_positions.iter().any(|position| {
-                        diff_hunk_controls_overlap_row(top, position.row())
-                            && cursor_x(position)
-                                .is_some_and(|cursor_x| (x..=x + size.width).contains(&cursor_x))
+                    if own_cursor_bounds.iter().any(|(row, cursor_bounds)| {
+                        diff_hunk_controls_overlap_row(top, *row)
+                            && cursor_bounds.left() < bounds.right()
+                            && bounds.left() < cursor_bounds.right()
                     }) {
                         continue;
                     }
 
-                    let bounds = Bounds::new(gpui::Point::new(x, y), size);
                     control_bounds.push((display_row_range.start, bounds));
 
                     window.with_absolute_element_offset(gpui::Point::new(x, y), |window| {
@@ -9811,7 +9803,7 @@ impl Element for EditorElement {
                         );
                     });
 
-                    let visible_cursors = self.layout_visible_cursors(
+                    let (visible_cursors, own_cursor_bounds) = self.layout_visible_cursors(
                         &snapshot,
                         &selections,
                         &row_block_types,
@@ -10193,10 +10185,8 @@ impl Element for EditorElement {
                                 start_row..end_row,
                                 &row_infos,
                                 &text_hitbox,
-                                content_origin,
-                                &line_layouts,
                                 current_selection_head,
-                                &selections,
+                                &own_cursor_bounds,
                                 line_height,
                                 right_margin,
                                 scroll_pixel_position,

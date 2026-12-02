@@ -35098,6 +35098,28 @@ async fn test_diff_hunk_controls_avoid_older_cursor_row(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn test_diff_hunk_controls_avoid_followed_cursor_row(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("before\nafter\n");
+    cx.set_index_text("before\nafter\n");
+    cx.set_state("before\nˇadded one\nadded two\nafter\n");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+        // While following, the editor's cursor mirrors the leader's and isn't a local one.
+        editor.leader_id = Some(CollaboratorId::Agent);
+    });
+    cx.run_until_parked();
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(0)]);
+
+    // Unlike a local cursor, the followed one is drawn in an unfocused editor too.
+    cx.update_editor(|_, window, cx| window.blur(cx));
+    cx.run_until_parked();
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(0)]);
+}
+
+#[gpui::test]
 async fn test_diff_hunk_controls_go_below_hunk(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;
@@ -35165,6 +35187,22 @@ async fn test_diff_hunk_controls_hide_over_cursor(cx: &mut TestAppContext) {
         controls_bounds(&mut cx),
         Vec::new(),
         "controls would cover the cursor"
+    );
+
+    // A block cursor in the column the controls start in reaches under them, even though
+    // it starts to their left.
+    let straddling = DisplayPoint::new(DisplayRow(0), left.column());
+    cx.update_editor(|editor, window, cx| {
+        editor.set_cursor_shape(CursorShape::Block, cx);
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_display_ranges([straddling..straddling]);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        controls_bounds(&mut cx),
+        Vec::new(),
+        "controls would cover the block cursor"
     );
 
     // An unfocused editor draws no cursor for the controls to cover.
