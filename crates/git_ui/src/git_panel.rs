@@ -13188,6 +13188,22 @@ mod tests {
             mark_file_in_section(panel, "partial.rs", Section::Staged);
             mark_file_in_section(panel, "partial.rs", Section::Unstaged);
             mark_file_in_section(panel, "unstaged.rs", Section::Unstaged);
+
+            let targets = panel
+                .marked_solo_diff_targets()
+                .into_iter()
+                .map(|(entry, diff_base)| (entry.repo_path, diff_base))
+                .collect::<Vec<_>>();
+
+            assert_eq!(
+                targets,
+                vec![
+                    (repo_path("partial.rs"), DiffBase::Staged),
+                    (repo_path("partial.rs"), DiffBase::Index),
+                    (repo_path("unstaged.rs"), DiffBase::Index),
+                ]
+            );
+
             panel.selected_entry =
                 panel.entry_by_path_in_section(&repo_path("partial.rs"), Section::Staged);
             panel.open_solo_diff(&menu::SecondaryConfirm, window, cx);
