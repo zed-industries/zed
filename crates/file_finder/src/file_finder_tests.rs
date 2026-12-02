@@ -502,6 +502,117 @@ async fn test_exact_excluded_paths(cx: &mut TestAppContext) {
     );
 }
 
+#[cfg(target_os = "windows")]
+#[gpui::test]
+async fn test_windows_local_absolute_path_outside_project(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    bind_default_keymap(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            r"C:\",
+            json!({ "project": {}, "outside": { "external.log": "first\nsecond" } }),
+        )
+        .await;
+    let project = Project::test(app_state.fs.clone(), [Path::new(r"C:\project")], cx).await;
+    let (picker, workspace, cx) = build_find_picker(project, cx);
+    assert_eq!(
+        search_file_paths(&picker, r"C:\outside\external.log:2:3", cx).await,
+        vec![Some(PathBuf::from(r"C:\outside\external.log"))]
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let editor = workspace
+        .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .expect("a Windows local absolute path should still open");
+    editor.update(cx, |editor, cx| {
+        assert_eq!(editor.text(cx), "first\nsecond");
+        assert_eq!(
+            editor
+                .selections
+                .newest::<Point>(&editor.display_snapshot(cx))
+                .head(),
+            Point::new(1, 2)
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_remote_unix_absolute_path_outside_project(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    cx.update(|cx| release_channel::init("0.0.0".parse().unwrap(), cx));
+    server_cx.update(|cx| release_channel::init("0.0.0".parse().unwrap(), cx));
+    let app_state = init_test(cx);
+    bind_default_keymap(cx);
+    let server_app_state = init_test(server_cx);
+    let external_path = "/tmp/file-finder-external.log";
+    server_app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            "/tmp",
+            json!({ "file-finder-external.log": "external log\nsecond line" }),
+        )
+        .await;
+
+    let (options, session, _) = RemoteClient::fake_server(cx, server_cx);
+    cx.update(|cx| remote::MockConnection::set_path_style(&options, PathStyle::Unix, cx));
+    server_cx.update(HeadlessProject::init);
+    let _headless_project = server_cx.new(|cx| {
+        HeadlessProject::new(
+            HeadlessAppState {
+                session,
+                fs: server_app_state.fs.clone(),
+                http_client: server_app_state.client.http_client(),
+                node_runtime: server_app_state.node_runtime.clone(),
+                languages: server_app_state.languages.clone(),
+                extension_host_proxy: Arc::default(),
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            cx,
+        )
+    });
+    let remote = RemoteClient::connect_mock(options, cx).await;
+    let project = cx.update(|cx| {
+        Project::init(&app_state.client, cx);
+        Project::remote(
+            remote,
+            app_state.client.clone(),
+            app_state.node_runtime.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            false,
+            cx,
+        )
+    });
+    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        let workspace =
+            cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx));
+        window.focus(&workspace.read(cx).focus_handle(cx), cx);
+        MultiWorkspace::new(workspace, window, cx)
+    });
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    let picker = open_file_picker(&workspace, cx);
+    assert_eq!(
+        search_file_paths(&picker, external_path, cx).await,
+        vec![Some(PathBuf::from(external_path))]
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let editor = workspace
+        .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .expect("the external remote file should open in the existing workspace");
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.text(cx), "external log\nsecond line")
+    });
+}
+
 #[gpui::test]
 async fn test_absolute_paths_outside_project(cx: &mut TestAppContext) {
     let app_state = init_test(cx);

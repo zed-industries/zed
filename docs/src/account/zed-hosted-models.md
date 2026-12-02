@@ -138,9 +138,9 @@ Zed's plans offer hosted versions of major LLMs with higher rate limits than dir
 | Gemini 4 Hydrogen | Google    | Input               | $1.50                        | $1.65                   |
 |                   | Google    | Output              | $7.50                        | $8.25                   |
 |                   | Google    | Cached Input        | $0.075                       | $0.0825                 |
-| Gemini 4 Argon    | Google    | Input               | $2.00                        | $2.20                   |
-|                   | Google    | Output              | $10.00                       | $11.00                  |
-|                   | Google    | Cached Input        | $0.10                        | $0.11                   |
+| Gemini 4 Argon    | Google    | Input               | $4.00                        | $4.40                   |
+|                   | Google    | Output              | $20.00                       | $22.00                  |
+|                   | Google    | Cached Input        | $0.20                        | $0.22                   |
 | Gemini 3.1 Pro    | Google    | Input               | $2.00                        | $2.20                   |
 |                   | Google    | Output              | $12.00                       | $13.20                  |
 | Gemini 3.8 Flash  | Google    | Input               | $0.75                        | $0.825                  |
@@ -156,9 +156,9 @@ Zed's plans offer hosted versions of major LLMs with higher rate limits than dir
 
 Zed no longer offers the models below:
 
-- Claude Opus 4.1 → Claude Opus 4.5, Claude Opus 4.6, Claude Opus 4.7, or Claude Opus 4.8
-- Claude Sonnet 4 → Claude Sonnet 4.5 or Claude Sonnet 4.6
-- Claude Sonnet 3.7 (retired February 19, 2026) → Claude Sonnet 4.5 or Claude Sonnet 4.6
+- Claude Opus 4.1 → Claude Opus 5.5
+- Claude Sonnet 4 → Claude Sonnet 5.5
+- Claude Sonnet 3.7 (retired February 19, 2026) → Claude Sonnet 5.5
 - GPT-5.1 and GPT-5 → GPT-5.2 or GPT-5.3-Codex
 - GPT-5.2-Codex (retired July 23, 2026) → GPT-5.3-Codex
 - Gemini 2.5 Pro → Gemini 3.1 Pro

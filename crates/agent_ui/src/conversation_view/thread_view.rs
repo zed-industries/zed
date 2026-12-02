@@ -9696,6 +9696,37 @@ impl ThreadView {
         })
         .command_slot(command_element);
 
+        let terminal_content = terminal_view.filter(|_| is_expanded).map(|terminal_view| {
+            let element = if terminal_view
+                .read(cx)
+                .content_mode(window, cx)
+                .is_scrollable()
+            {
+                div()
+                    .h(rems(18. + TERMINAL_CONTENT_TOP_PADDING))
+                    .child(terminal_view)
+                    .into_any_element()
+            } else {
+                terminal_view.into_any_element()
+            };
+
+            div()
+                .border_t_1()
+                .when(tool_failed || command_failed, |card| card.border_dashed())
+                .border_color(border_color)
+                .rounded_b_md()
+                .text_ui_sm(cx)
+                .h_full()
+                .child(
+                    div()
+                        .on_action(cx.listener(|_this, _: &NewTerminal, window, cx| {
+                            window.dispatch_action(NewThread.boxed_clone(), cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(element),
+                )
+        });
+
         v_flex()
             .when(layout == ToolCallLayout::Standalone, |this| {
                 this.my_1p5()
@@ -9706,39 +9737,23 @@ impl ThreadView {
                     .rounded_md()
             })
             .overflow_hidden()
-            .child(header)
-            .when(is_expanded && terminal_view.is_some(), |this| {
-                this.child(
-                    div()
-                        .border_t_1()
-                        .when(tool_failed || command_failed, |card| card.border_dashed())
-                        .border_color(border_color)
-                        .rounded_b_md()
-                        .text_ui_sm(cx)
-                        .h_full()
-                        .children(terminal_view.map(|terminal_view| {
-                            let element = if terminal_view
-                                .read(cx)
-                                .content_mode(window, cx)
-                                .is_scrollable()
-                            {
-                                div()
-                                    .h(rems(18. + TERMINAL_CONTENT_TOP_PADDING))
-                                    .child(terminal_view)
-                                    .into_any_element()
-                            } else {
-                                terminal_view.into_any_element()
-                            };
-
-                            div()
-                                .on_action(cx.listener(|_this, _: &NewTerminal, window, cx| {
-                                    window.dispatch_action(NewThread.boxed_clone(), cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(element)
-                                .into_any_element()
-                        })),
-                )
+            .map(|this| {
+                // In the floating row, the header (which shows the full
+                // command) scrolls together with the output, so neither can
+                // push the permission buttons out of view.
+                if layout == ToolCallLayout::Floating {
+                    this.child(
+                        div()
+                            .id(("floating-tool-call-body", terminal.entity_id()))
+                            .debug_selector(|| "floating-terminal-tool-call-body".to_string())
+                            .max_h_40()
+                            .overflow_y_scroll()
+                            .child(header)
+                            .children(terminal_content),
+                    )
+                } else {
+                    this.child(header).children(terminal_content)
+                }
             })
             .when_some(permission_request, |this, request| {
                 let is_first = self.is_first_tool_call(active_session_id, &tool_call.id, cx);
@@ -13066,17 +13081,45 @@ impl ThreadView {
     fn render_zed_payment_required_error(&self, cx: &mut Context<Self>) -> Callout {
         const ERROR_MESSAGE: &str =
             "You reached your free usage limit. Upgrade to Zed Pro for more prompts.";
+        const DELTA_PLAN_ERROR_MESSAGE: &str =
+            "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.";
+
+        let is_on_delta_plan = matches!(
+            self.thread
+                .read(cx)
+                .project()
+                .read(cx)
+                .user_store()
+                .read(cx)
+                .plan(),
+            Some(cloud_api_types::Plan::DeltaTrial | cloud_api_types::Plan::DeltaPayAsYouGo)
+        );
+        let (message, action) = if is_on_delta_plan {
+            (
+                DELTA_PLAN_ERROR_MESSAGE,
+                Button::new("manage_subscription", "Manage Subscription")
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_thread_error(cx);
+                        cx.open_url(&zed_urls::account_url(cx));
+                    }))
+                    .into_any_element(),
+            )
+        } else {
+            (ERROR_MESSAGE, self.upgrade_button(cx).into_any_element())
+        };
 
         Callout::new()
             .severity(Severity::Error)
             .icon(IconName::XCircle)
             .title("Free Usage Exceeded")
-            .description(ERROR_MESSAGE)
+            .description(message)
             .actions_slot(
                 h_flex()
                     .gap_0p5()
-                    .child(self.upgrade_button(cx))
-                    .child(self.create_copy_button(ERROR_MESSAGE)),
+                    .child(action)
+                    .child(self.create_copy_button(message)),
             )
             .dismiss_action(self.dismiss_error_button(cx))
     }

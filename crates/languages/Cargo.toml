@@ -73,6 +73,7 @@ indoc.workspace = true
 language = { workspace = true, features = ["test-support"] }
 paths.workspace = true
 pretty_assertions.workspace = true
+project = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 theme = { workspace = true, features = ["test-support"] }
