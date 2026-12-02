@@ -1929,22 +1929,41 @@ impl GitPanel {
         }
     }
 
-    /// Every file in the multi-selection, in display order: files marked
-    /// directly plus the descendants of marked directories.
-    fn marked_file_entries(&self) -> Vec<GitStatusEntry> {
+    /// Every file row in the multi-selection, in display order, paired with the
+    /// section its row is in.
+    ///
+    /// Not deduplicated by path, meaning that a partially staged file marked in
+    /// both "Staged" and "Unstaged" yields two rows.
+    fn marked_file_rows(&self) -> Vec<(GitStatusEntry, Option<Section>)> {
         let mut coverage = MarkedDirectoryCoverage::default();
-        let mut marked = Vec::new();
-        let mut seen_paths = HashSet::default();
+        let mut section = None;
+        let mut rows = Vec::new();
+
         for (index, entry) in self.entries.iter().enumerate() {
+            if let GitListEntry::Header(header) = entry {
+                section = Some(header.header);
+            }
+
             let covered = coverage.observe(entry, &self.marked_directories);
             if let Some(status_entry) = entry.status_entry()
                 && (covered || self.row_is_marked(index))
-                && seen_paths.insert(status_entry.repo_path.clone())
             {
-                marked.push(status_entry.clone());
+                rows.push((status_entry.clone(), section));
             }
         }
-        marked
+
+        rows
+    }
+
+    /// Every file in the multi-selection, deduplicated by path, in display
+    /// order.
+    /// Files marked directly plus the descendants of marked directories.
+    fn marked_file_entries(&self) -> Vec<GitStatusEntry> {
+        self.marked_file_rows()
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .unique_by(|entry| entry.repo_path.clone())
+            .collect()
     }
 
     fn selection_target_kind(&self) -> Option<SelectionTargetKind> {
@@ -2104,14 +2123,7 @@ impl GitPanel {
             }
         }
 
-        // Using `unique_by` allows us to deduplicate entries by `RepoPath`
-        // ensuring that if a file is partially staged, meaning it shows up on
-        // both "Staged" and "Unstaged" sections, we still report it as a single
-        // entry and not two different ones.
         self.marked_file_entries()
-            .into_iter()
-            .unique_by(|entry| entry.repo_path.clone())
-            .collect()
     }
 
     fn effective_repo_paths(&self) -> Vec<RepoPath> {
@@ -2994,23 +3006,12 @@ impl GitPanel {
         let Some(repository) = self.active_repository.clone() else {
             return;
         };
-        let targets = if self.use_selected_entry() {
-            let diff_base = Self::diff_base_for_section(
-                self.selected_entry
-                    .and_then(|index| self.section_for_entry_index(index)),
-            );
-            self.effective_status_entries()
-                .into_iter()
-                .map(|entry| (entry, diff_base.clone()))
-                .collect()
-        } else {
-            self.marked_solo_diff_targets()
-        };
-        for (entry, diff_base) in targets {
+
+        for (entry, section) in self.effective_file_rows() {
             SoloDiffView::open_or_focus(
                 entry,
                 repository.clone(),
-                diff_base,
+                Self::diff_base_for_section(section),
                 self.workspace.clone(),
                 window,
                 cx,
@@ -3019,24 +3020,29 @@ impl GitPanel {
         }
     }
 
-    /// Unlike `effective_status_entries`, a partially staged file marked in
-    /// both the "Staged" and "Unstaged" sections yields both diffs.
-    fn marked_solo_diff_targets(&self) -> Vec<(GitStatusEntry, DiffBase)> {
-        let mut coverage = MarkedDirectoryCoverage::default();
-        let mut section = None;
-        let mut targets = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate() {
-            if let GitListEntry::Header(header) = entry {
-                section = Some(header.header);
-            }
-            let covered = coverage.observe(entry, &self.marked_directories);
-            if let Some(status_entry) = entry.status_entry()
-                && (covered || self.row_is_marked(index))
-            {
-                targets.push((status_entry.clone(), Self::diff_base_for_section(section)));
-            }
+    /// The file rows a section-aware operation should act on, each paired with
+    /// the section its row is in. The marked rows when a multi-selection
+    /// exists, the selected entry otherwise.
+    ///
+    /// Unlike `effective_status_entries`, a multi-selection is not deduplicated
+    /// by path, so a partially staged file marked in both "Staged" and
+    /// "Unstaged" yields two rows. Without a multi-selection, every entry is
+    /// paired with the selected row's section, including the descendants of a
+    /// selected directory.
+    fn effective_file_rows(&self) -> Vec<(GitStatusEntry, Option<Section>)> {
+        if self.use_selected_entry() {
+            let section = self
+                .selected_entry
+                .and_then(|index| self.section_for_entry_index(index));
+
+            return self
+                .effective_status_entries()
+                .into_iter()
+                .map(|entry| (entry, section))
+                .collect();
         }
-        targets
+
+        self.marked_file_rows()
     }
 
     fn view_file(&mut self, _: &ViewFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -3180,7 +3186,7 @@ impl GitPanel {
         self.revert_entries(targets, action.skip_prompt, window, cx);
     }
 
-    /// The files a discard acts on, mirroring `effective_status_entries`.
+    /// The files a discard acts on, mirroring `effective_file_rows`.
     ///
     /// A partially staged file has a row in both the "Staged" and "Unstaged"
     /// sections; discarding through its "Unstaged" row keeps the staged half.
@@ -3193,37 +3199,14 @@ impl GitPanel {
             }
         };
 
-        if self.use_selected_entry() {
-            let scope = section_scope(
-                self.selected_entry
-                    .and_then(|index| self.section_for_entry_index(index)),
-            );
-            return self
-                .effective_status_entries()
-                .into_iter()
-                .map(|entry| DiscardTarget::new(entry, scope))
-                .collect();
-        }
-
         let mut targets: Vec<DiscardTarget> = Vec::new();
         let mut target_index_by_path: HashMap<RepoPath, usize> = HashMap::default();
-        let mut coverage = MarkedDirectoryCoverage::default();
-        let mut section = None;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if let GitListEntry::Header(header) = entry {
-                section = Some(header.header);
-            }
-            let covered = coverage.observe(entry, &self.marked_directories);
-            let Some(status_entry) = entry.status_entry() else {
-                continue;
-            };
-            if !covered && !self.row_is_marked(index) {
-                continue;
-            }
 
+        for (entry, section) in self.effective_file_rows() {
             // A file selected in both sections loses its whole diff.
             let scope = section_scope(section);
-            match target_index_by_path.get(&status_entry.repo_path) {
+
+            match target_index_by_path.get(&entry.repo_path) {
                 Some(&index) => {
                     if scope == DiscardScope::All
                         && let Some(target) = targets.get_mut(index)
@@ -3232,11 +3215,12 @@ impl GitPanel {
                     }
                 }
                 None => {
-                    target_index_by_path.insert(status_entry.repo_path.clone(), targets.len());
-                    targets.push(DiscardTarget::new(status_entry.clone(), scope));
+                    target_index_by_path.insert(entry.repo_path.clone(), targets.len());
+                    targets.push(DiscardTarget::new(entry, scope));
                 }
             }
         }
+
         targets
     }
 
@@ -13188,41 +13172,43 @@ mod tests {
             mark_file_in_section(panel, "partial.rs", Section::Staged);
             mark_file_in_section(panel, "partial.rs", Section::Unstaged);
             mark_file_in_section(panel, "unstaged.rs", Section::Unstaged);
+            panel.selected_entry =
+                panel.entry_by_path_in_section(&repo_path("partial.rs"), Section::Staged);
 
-            let targets = panel
-                .marked_solo_diff_targets()
+            let rows: Vec<(RepoPath, Option<Section>)> = panel
+                .effective_file_rows()
                 .into_iter()
-                .map(|(entry, diff_base)| (entry.repo_path, diff_base))
-                .collect::<Vec<_>>();
+                .map(|(entry, section)| (entry.repo_path, section))
+                .collect();
 
             assert_eq!(
-                targets,
-                vec![
-                    (repo_path("partial.rs"), DiffBase::Staged),
-                    (repo_path("partial.rs"), DiffBase::Index),
-                    (repo_path("unstaged.rs"), DiffBase::Index),
+                rows,
+                [
+                    (repo_path("partial.rs"), Some(Section::Staged)),
+                    (repo_path("partial.rs"), Some(Section::Unstaged)),
+                    (repo_path("unstaged.rs"), Some(Section::Unstaged)),
                 ]
             );
 
-            panel.selected_entry =
-                panel.entry_by_path_in_section(&repo_path("partial.rs"), Section::Staged);
             panel.open_solo_diff(&menu::SecondaryConfirm, window, cx);
         });
         cx.run_until_parked();
 
-        let titles = workspace.read_with(&cx, |workspace, cx| {
+        let mut titles = workspace.read_with(&cx, |workspace, cx| {
             workspace
                 .items_of_type::<SoloDiffView>(cx)
                 .map(|view| view.read(cx).tab_content_text(0, cx).to_string())
-                .collect::<HashSet<_>>()
+                .collect::<Vec<_>>()
         });
+        titles.sort();
+
         assert_eq!(
             titles,
-            HashSet::from_iter([
+            [
                 "partial.rs (Staged)".to_owned(),
                 "partial.rs (Unstaged)".to_owned(),
                 "unstaged.rs (Unstaged)".to_owned(),
-            ])
+            ]
         );
     }
 
