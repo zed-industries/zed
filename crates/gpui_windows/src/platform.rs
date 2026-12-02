@@ -1622,7 +1622,7 @@ fn file_open_dialog(
         }
 
         if let Err(error) = folder_dialog.Show(window) {
-            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+            if error.code() == ERROR_CANCELLED.to_hresult() {
                 return Ok(None);
             }
             return Err(error.into());
@@ -1684,7 +1684,7 @@ fn file_save_dialog(
             pszSpec: windows::core::w!("*.*"),
         }])?;
         if let Err(error) = dialog.Show(window) {
-            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+            if error.code() == ERROR_CANCELLED.to_hresult() {
                 return Ok(None);
             }
             return Err(error.into());
