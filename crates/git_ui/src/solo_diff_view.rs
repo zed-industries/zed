@@ -34,13 +34,15 @@ use std::{
     sync::Arc,
 };
 use ui::{ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
-use util::paths::{PathExt as _, PathStyle};
+use util::{
+    ResultExt as _,
+    paths::{PathExt as _, PathStyle},
+};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
     item::{ItemEvent, SaveOptions},
-    notifications::NotifyTaskExt,
-    pane::Pane,
+    notifications::{NotifyResultExt, NotifyTaskExt},
     searchable::SearchableItemHandle,
 };
 
@@ -54,6 +56,7 @@ pub struct SoloDiffView {
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     _settings_subscription: Subscription,
+    _load_diff_base_task: Task<()>,
 }
 
 impl SoloDiffView {
@@ -65,34 +68,22 @@ impl SoloDiffView {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
-        Self::open_or_focus_replacing(entry, repository, diff_base, workspace, None, window, cx)
-    }
-
-    fn open_or_focus_replacing(
-        entry: GitStatusEntry,
-        repository: Entity<Repository>,
-        diff_base: DiffBase,
-        workspace: WeakEntity<Workspace>,
-        replaced_view: Option<WeakEntity<Self>>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Entity<Self>>> {
-        let Some(workspace_entity) = workspace.upgrade() else {
+        let Some(workspace) = workspace.upgrade() else {
             return Task::ready(Err(anyhow::anyhow!("workspace was dropped")));
         };
 
-        let existing = workspace_entity
-            .read(cx)
-            .items_of_type::<SoloDiffView>(cx)
-            .find(|item| {
-                item.read(cx)
-                    .matches(&repository, &entry.repo_path, &diff_base, cx)
-            });
+        let existing = Self::find_existing(
+            workspace.read(cx),
+            &repository,
+            &entry.repo_path,
+            &diff_base,
+            cx,
+        );
+
         if let Some(existing) = existing {
-            workspace_entity.update(cx, |workspace, cx| {
+            workspace.update(cx, |workspace, cx| {
                 workspace.activate_item(&existing, true, true, window, cx);
             });
-            existing.focus_handle(cx).focus(window, cx);
             return Task::ready(Ok(existing));
         }
 
@@ -106,7 +97,7 @@ impl SoloDiffView {
             )));
         };
 
-        let project = workspace_entity.read(cx).project().clone();
+        let project = workspace.read(cx).project().clone();
         let repo_path = entry.repo_path;
         window.spawn(cx, async move |cx| {
             let buffer = project
@@ -117,7 +108,7 @@ impl SoloDiffView {
             let loaded_diff_buffer =
                 Self::buffer_diff_for_diff_base(&project, buffer, &diff_base, cx).await?;
 
-            workspace_entity.update_in(cx, |workspace, window, cx| {
+            workspace.update_in(cx, |workspace, window, cx| {
                 let workspace_handle = cx.entity();
                 let view = cx.new(|cx| {
                     Self::new(
@@ -132,46 +123,11 @@ impl SoloDiffView {
                     )
                 });
 
-                let replaced = replaced_view
-                    .and_then(|replaced_view| replaced_view.upgrade())
-                    .and_then(|replaced_view| {
-                        Some((workspace.pane_for(&replaced_view)?, replaced_view))
-                    });
-                match replaced {
-                    Some((pane, replaced_view)) => {
-                        pane.update(cx, |pane, cx| {
-                            Self::replace_in_pane(pane, &replaced_view, view.clone(), window, cx);
-                        });
-                    }
-                    None => {
-                        workspace.add_item_to_active_pane(
-                            Box::new(view.clone()),
-                            None,
-                            true,
-                            window,
-                            cx,
-                        );
-                    }
-                }
+                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+
                 view
             })
         })
-    }
-
-    fn replace_in_pane(
-        pane: &mut Pane,
-        replaced_view: &Entity<Self>,
-        view: Entity<Self>,
-        window: &mut Window,
-        cx: &mut Context<Pane>,
-    ) {
-        let index = pane.index_for_item(replaced_view);
-        let pinned_count = pane.pinned_count();
-        // Removing first frees a slot under `max_tabs`.
-        pane.remove_item(replaced_view.entity_id(), false, false, window, cx);
-        pane.add_item(Box::new(view), true, true, index, window, cx);
-        // `remove_item` unpins the replaced tab, so the new tab takes its pin.
-        pane.set_pinned_count(pinned_count);
     }
 
     async fn buffer_diff_for_diff_base(
@@ -236,6 +192,7 @@ impl SoloDiffView {
         let showing_full_file = EditorSettings::get_global(cx).file_diff.show_full_file;
         let multibuffer = cx.new(|cx| {
             Self::build_multibuffer(
+                loaded_diff_buffer.main_buffer.clone(),
                 loaded_diff_buffer.display_buffer.clone(),
                 loaded_diff_buffer.diff.clone(),
                 showing_full_file,
@@ -296,20 +253,29 @@ impl SoloDiffView {
             workspace: workspace.downgrade(),
             showing_full_file,
             _settings_subscription: settings_subscription,
+            _load_diff_base_task: Task::ready(()),
         }
     }
 
     fn build_multibuffer(
-        buffer: Entity<Buffer>,
+        worktree_buffer: Entity<Buffer>,
+        display_buffer: Entity<Buffer>,
         diff: Entity<buffer_diff::BufferDiff>,
         showing_full_file: bool,
         cx: &mut Context<MultiBuffer>,
     ) -> MultiBuffer {
         let (ranges, context_line_count) =
-            Self::excerpt_ranges(&buffer, &diff, showing_full_file, cx);
+            Self::excerpt_ranges(&display_buffer, &diff, showing_full_file, cx);
 
-        let mut multibuffer = MultiBuffer::without_headers(buffer.read(cx).capability());
-        multibuffer.set_excerpts_for_buffer(buffer, ranges, context_line_count, cx);
+        // The capability comes from the worktree buffer rather than the display
+        // buffer, so that a view opened on the read-only index buffer can become
+        // editable when switched to another diff base.
+        // If the worktree buffer's capability changes while the staged diff is
+        // shown, the multibuffer does not pick that up, since that buffer is
+        // not one of its excerpts at the time. Known limitation but feels
+        // unlikely to be hit.
+        let mut multibuffer = MultiBuffer::without_headers(worktree_buffer.read(cx).capability());
+        multibuffer.set_excerpts_for_buffer(display_buffer, ranges, context_line_count, cx);
         multibuffer.add_diff(diff, cx);
         multibuffer
     }
@@ -400,41 +366,6 @@ impl SoloDiffView {
         } else {
             None
         }
-    }
-
-    fn open_diff_base(
-        solo_diff: &Entity<Self>,
-        diff_base: DiffBase,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let replaced_view = solo_diff.downgrade();
-        let solo_diff = solo_diff.read(cx);
-        let Some(status_entry) = solo_diff
-            .repository
-            .read(cx)
-            .status_for_path(&solo_diff.repo_path)
-        else {
-            return;
-        };
-        let entry = GitStatusEntry {
-            repo_path: solo_diff.repo_path.clone(),
-            status: status_entry.status,
-            staging: status_entry.status.staging(),
-            diff_stat: status_entry.diff_stat,
-        };
-        let repository = solo_diff.repository.clone();
-        let workspace = solo_diff.workspace.clone();
-        Self::open_or_focus_replacing(
-            entry,
-            repository,
-            diff_base,
-            workspace.clone(),
-            Some(replaced_view),
-            window,
-            cx,
-        )
-        .detach_and_notify_err(workspace, window, cx);
     }
 
     /// Returns the project path of the buffer's file, if it has one. Unlike
@@ -558,6 +489,139 @@ impl SoloDiffView {
                 })
         });
         task.detach_and_notify_err(workspace, window, cx);
+    }
+
+    /// Attempts to find an existing [`SoloDiffView`] for the given repository
+    /// path and diff base.
+    fn find_existing(
+        workspace: &Workspace,
+        repository: &Entity<Repository>,
+        repo_path: &RepoPath,
+        diff_base: &DiffBase,
+        cx: &App,
+    ) -> Option<Entity<Self>> {
+        workspace
+            .items_of_type::<Self>(cx)
+            .find(|view| view.read(cx).matches(repository, repo_path, diff_base, cx))
+    }
+
+    /// Applies the given [`LoadedDiffBuffer`] to this view as its new
+    /// [`DiffBase`], replacing its excerpts, hunk renderer and read-only state
+    /// in place.
+    fn set_diff_base(
+        &mut self,
+        diff_base: DiffBase,
+        loaded_diff_buffer: LoadedDiffBuffer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_path = PathKey::for_buffer(&self.loaded_diff_buffer.display_buffer, cx);
+        let display_buffer = loaded_diff_buffer.display_buffer.clone();
+        let diff = loaded_diff_buffer.diff.clone();
+        let (ranges, context_line_count) =
+            Self::excerpt_ranges(&display_buffer, &diff, self.showing_full_file, cx);
+        let renderer = Self::diff_hunk_renderer_for_diff_base(&diff_base);
+        let is_read_only = diff_base == DiffBase::Staged;
+
+        self.editor.update(cx, |editor, cx| {
+            editor.remove_excerpts_for_path(previous_path, cx);
+            editor.update_excerpts_for_path(
+                PathKey::for_buffer(&display_buffer, cx),
+                display_buffer,
+                ranges,
+                context_line_count,
+                diff,
+                cx,
+            );
+            editor.set_diff_hunk_renderer(Some(renderer), cx);
+            editor.rhs_editor().update(cx, |editor, cx| {
+                let snapshot = editor.snapshot(window, cx);
+
+                editor.set_read_only(is_read_only);
+                editor.go_to_hunk_before_or_after_position(
+                    &snapshot,
+                    Point::new(0, 0),
+                    Direction::Next,
+                    true,
+                    window,
+                    cx,
+                );
+            })
+        });
+
+        self.diff_base = diff_base;
+        self.loaded_diff_buffer = loaded_diff_buffer;
+
+        cx.notify();
+    }
+
+    /// Loads the diff for the given [`DiffBase`] and, once ready, applies it to
+    /// this view.
+    ///
+    /// Starting a new load drops the one in flight, so the most recently
+    /// requested diff base is the one that ends up applied.
+    fn load_diff_base(&mut self, diff_base: DiffBase, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+
+        let project = workspace.read(cx).project().clone();
+        let buffer = self.loaded_diff_buffer.main_buffer.clone();
+        let workspace = self.workspace.clone();
+
+        self._load_diff_base_task = cx.spawn_in(window, async move |solo_diff_view, cx| {
+            let Some(loaded_diff_buffer) =
+                Self::buffer_diff_for_diff_base(&project, buffer, &diff_base, cx)
+                    .await
+                    .notify_workspace_async_err(workspace, cx)
+            else {
+                return;
+            };
+
+            solo_diff_view
+                .update_in(cx, |solo_diff_view, window, cx| {
+                    solo_diff_view.set_diff_base(diff_base, loaded_diff_buffer, window, cx);
+                })
+                .log_err();
+        });
+    }
+
+    /// Switches the [`DiffBase`] of the given [`SoloDiffView`] entity to the
+    /// one provided unless there's an existing [`SoloDiffView`] for that same
+    /// [`RepoPath`] and [`DiffBase`], in that case, that view will be focused
+    /// instead.
+    ///
+    /// Does nothing if the view already has the provided [`DiffBase`].
+    fn switch_diff_base(
+        solo_diff_view: &Entity<Self>,
+        diff_base: DiffBase,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let view = solo_diff_view.read(cx);
+
+        if view.diff_base == diff_base {
+            return;
+        }
+
+        let repository = view.repository.clone();
+        let repo_path = view.repo_path.clone();
+        let workspace = view.workspace.clone();
+
+        let Some(workspace) = workspace.upgrade() else {
+            return;
+        };
+
+        match Self::find_existing(workspace.read(cx), &repository, &repo_path, &diff_base, cx) {
+            Some(existing) => {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_item(&existing, true, true, window, cx)
+                });
+            }
+            None => {
+                solo_diff_view.update(cx, |view, cx| view.load_diff_base(diff_base, window, cx))
+            }
+        }
     }
 }
 
@@ -950,7 +1014,8 @@ mod tests {
                 cx,
             )
         });
-        let multibuffer = cx.new(|cx| SoloDiffView::build_multibuffer(buffer, diff, false, cx));
+        let multibuffer =
+            cx.new(|cx| SoloDiffView::build_multibuffer(buffer.clone(), buffer, diff, false, cx));
 
         let (is_singleton, buffer_count, has_expand_controls) =
             multibuffer.update(cx, |multibuffer, cx| {
@@ -1164,7 +1229,7 @@ mod tests {
         });
 
         cx.update(|window, cx| {
-            SoloDiffView::open_diff_base(&staged_view, DiffBase::Index, window, cx);
+            SoloDiffView::switch_diff_base(&staged_view, DiffBase::Index, window, cx);
         });
         cx.run_until_parked();
         workspace.read_with(cx, |workspace, cx| {
@@ -1183,7 +1248,7 @@ mod tests {
             });
         });
         cx.update(|window, cx| {
-            SoloDiffView::open_diff_base(&unstaged_view, DiffBase::Head, window, cx);
+            SoloDiffView::switch_diff_base(&unstaged_view, DiffBase::Head, window, cx);
         });
         cx.run_until_parked();
         workspace.read_with(cx, |workspace, cx| {
@@ -1203,11 +1268,6 @@ mod tests {
                     .all_diff_hunks_expanded()
             );
             assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 2);
-            assert!(
-                workspace
-                    .items_of_type::<SoloDiffView>(cx)
-                    .all(|item| item != unstaged_view)
-            );
             let pane = workspace.active_pane().read(cx);
             assert_eq!(pane.index_for_item(&view), Some(0));
             assert_eq!(pane.pinned_count(), 1);
@@ -1254,7 +1314,12 @@ fn render_diff_base_picker(solo_diff: &Entity<SoloDiffView>, cx: &App) -> impl I
                         IconPosition::Start,
                         None,
                         move |window, cx| {
-                            SoloDiffView::open_diff_base(&solo_diff, diff_base.clone(), window, cx);
+                            SoloDiffView::switch_diff_base(
+                                &solo_diff,
+                                diff_base.clone(),
+                                window,
+                                cx,
+                            );
                         },
                     );
                 }
