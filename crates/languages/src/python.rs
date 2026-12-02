@@ -1427,8 +1427,7 @@ impl ToolchainLister for PythonToolchainProvider {
         let pyenv_root = environment.pyenv_root();
         let mut out_toolchains = Vec::new();
         for toolchain in toolchains {
-            let Some(toolchain) =
-                venv_to_toolchain(toolchain, fs, pyenv_root.as_deref(), None).await
+            let Some(toolchain) = venv_to_toolchain(toolchain, fs, pyenv_root.as_deref()).await
             else {
                 continue;
             };
@@ -1465,7 +1464,7 @@ impl ToolchainLister for PythonToolchainProvider {
             .context("Could not find a virtual environment in provided path")?;
         let venv = toolchain.resolved.unwrap_or(toolchain.discovered);
         let pyenv_root = environment.pyenv_root();
-        venv_to_toolchain(venv, fs, pyenv_root.as_deref(), Some(&path))
+        venv_to_toolchain(venv, fs, pyenv_root.as_deref())
             .await
             .context("Could not convert a venv into a toolchain")
     }
@@ -1581,27 +1580,6 @@ impl ToolchainLister for PythonToolchainProvider {
             activation_script
         })
     }
-}
-
-fn pyenv_selected_executable(path: &Path, resolved: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let target = resolved.canonicalize().ok()?;
-    let matches_target = |candidate: &Path| {
-        candidate.is_file() && candidate.canonicalize().is_ok_and(|path| path == target)
-    };
-    // Keep the selected symlink, but not a shim or launcher that only reports this interpreter.
-    if matches_target(path) {
-        return Some(path.to_path_buf());
-    }
-    if path.is_dir() {
-        return ["bin/python", "bin/python3", "python", "python3"]
-            .into_iter()
-            .map(|name| path.join(name))
-            .find(|candidate| matches_target(candidate));
-    }
-    None
 }
 
 impl PyenvInstallation {
@@ -1725,10 +1703,9 @@ fn pyenv_executable_paths(environment: &PythonEnvironment) -> impl Iterator<Item
 }
 
 async fn venv_to_toolchain(
-    mut venv: PythonEnvironment,
+    venv: PythonEnvironment,
     fs: &dyn Fs,
     pyenv_root: Option<&Path>,
-    selected_path: Option<&Path>,
 ) -> Option<Toolchain> {
     let mut name = String::from("Python");
     if let Some(ref version) = venv.version {
@@ -1760,18 +1737,7 @@ async fn venv_to_toolchain(
     let pyenv_installation = if venv.kind == Some(PythonEnvironmentKind::Pyenv)
         && let Some(root) = pyenv_root
     {
-        let selected_installation =
-            selected_path.and_then(|path| PyenvInstallation::under_root(root, path));
-        if selected_installation.is_some()
-            && let Some(path) = selected_path
-            && let Some(executable) = venv.executable.as_deref()
-            && let Some(selected) = pyenv_selected_executable(path, executable)
-        {
-            venv.executable = Some(selected);
-        }
-        selected_installation.or_else(|| {
-            pyenv_executable_paths(&venv).find_map(|path| PyenvInstallation::under_root(root, path))
-        })
+        pyenv_executable_paths(&venv).find_map(|path| PyenvInstallation::under_root(root, path))
     } else {
         None
     };
@@ -3437,7 +3403,7 @@ mod tests {
 
     #[cfg(unix)]
     #[gpui::test]
-    async fn test_pyenv_activation_preserves_aliases(cx: &mut TestAppContext) {
+    async fn test_pyenv_activation_uses_resolved_interpreter(cx: &mut TestAppContext) {
         use super::PythonToolchainProvider;
         use collections::HashMap;
         use language::ToolchainLister;
@@ -3465,7 +3431,8 @@ mod tests {
         let framework_executable = framework_prefix.join("bin/python3");
         let global_bin = temporary_directory.path().join("global/bin");
         let manager_bin = temporary_directory.path().join("manager/bin");
-        let aliases = [versions.join("python-3.13.3"), versions.join("versions")];
+        let alias = versions.join("python-3.13.3");
+        let launcher = versions.join("3.13.3/launch-python");
         let write_executable = |path: &Path, script: &str| {
             fs::create_dir_all(path.parent().expect("executable has a parent"))
                 .expect("create executable directory");
@@ -3495,9 +3462,18 @@ mod tests {
         );
         symlink(framework_prefix.join("bin"), installation.join("bin"))
             .expect("link pyenv's bin directory to the framework's bin directory");
-        for alias in &aliases {
-            symlink("3.14-dev", alias).expect("create pyenv alias");
-        }
+        symlink("3.14-dev", &alias).expect("create pyenv alias");
+        let quoted_executable = ShellKind::Posix
+            .try_quote(
+                framework_executable
+                    .to_str()
+                    .expect("UTF-8 interpreter path"),
+            )
+            .expect("quote interpreter path");
+        write_executable(
+            &launcher,
+            &format!("#!/bin/sh\nexec {quoted_executable} \"$@\"\n"),
+        );
         for executable in [
             global_bin.join("python3"),
             versions.join("3.13.3/bin/python3"),
@@ -3516,7 +3492,7 @@ mod tests {
                 manager_bin.to_str().expect("UTF-8 PATH").into(),
             ),
         ]);
-        let alias_executables = aliases.each_ref().map(|alias| alias.join("bin/python3"));
+        let alias_executable = alias.join("bin/python3");
         let discovered = provider
             .list(
                 temporary_directory.path().join("worktree"),
@@ -3526,17 +3502,17 @@ mod tests {
             .await
             .toolchains
             .into_iter()
-            .find(|toolchain| Path::new(toolchain.path.as_ref()) == alias_executables[0])
+            .find(|toolchain| Path::new(toolchain.path.as_ref()) == alias_executable)
             .expect("discover pyenv alias");
-        let resolved_file = provider
-            .resolve(alias_executables[0].clone(), Some(discovery_env.clone()))
+        let resolved = provider
+            .resolve(launcher, Some(discovery_env))
             .await
-            .expect("resolve pyenv alias by executable");
-        let resolved_directory = provider
-            .resolve(aliases[1].clone(), Some(discovery_env))
-            .await
-            .expect("resolve pyenv alias by directory");
-        assert_ne!(resolved_file, resolved_directory);
+            .expect("resolve interpreter behind the launcher");
+        assert_eq!(Path::new(resolved.path.as_ref()), framework_executable);
+        assert_eq!(
+            resolved.as_json["pyenv_installation"],
+            serde_json::json!({"root": root, "name": "3.14-dev"}),
+        );
 
         let shell_path = std::env::join_paths([&global_bin, &manager_bin]).expect("test PATH");
         let run = async |command: &str| {
@@ -3560,9 +3536,8 @@ mod tests {
             "#!/bin/sh\nexec \"$PYENV_ROOT/versions/${PYENV_VERSION#python-}/bin/python3\" \"$@\"\n",
         );
         for (toolchain, executable, selector) in [
-            (discovered, &alias_executables[0], "./python-3.13.3"),
-            (resolved_file, &alias_executables[0], "./python-3.13.3"),
-            (resolved_directory, &alias_executables[1], "versions"),
+            (discovered, &alias_executable, "./python-3.13.3"),
+            (resolved, &framework_executable, "3.14-dev"),
         ] {
             assert_eq!(Path::new(toolchain.path.as_ref()), executable);
             let activation = cx
