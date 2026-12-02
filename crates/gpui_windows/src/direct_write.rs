@@ -65,7 +65,8 @@ struct DirectWriteState {
     font_info_cache: FxHashMap<usize, FontId>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
     layout_line_scratch: Vec<u16>,
-    glyph_utf16_starts: Vec<usize>,
+    glyph_utf16_starts_scratch: Vec<usize>,
+    run_order_scratch: Vec<(f32, usize)>,
     index_converter: StringIndexConverter,
 }
 
@@ -119,7 +120,8 @@ impl DirectWriteTextSystem {
                 font_info_cache: FxHashMap::default(),
                 tab_intervals: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
-                glyph_utf16_starts: Vec::new(),
+                glyph_utf16_starts_scratch: Vec::new(),
+                run_order_scratch: Vec::new(),
                 index_converter: StringIndexConverter::default(),
             }),
         })
@@ -608,12 +610,13 @@ impl DirectWriteState {
                 break_ligatures = !break_ligatures;
             }
 
-            let mut runs = Vec::new();
             self.index_converter.reset(text);
+            self.run_order_scratch.clear();
             let mut renderer_context = RendererContext {
                 text_system: self,
                 components,
-                runs: &mut runs,
+                runs: Vec::new(),
+                runs_in_visual_order: true,
                 layout: &text_layout,
                 width: 0.0,
             };
@@ -624,6 +627,7 @@ impl DirectWriteState {
                 0.0,
             )?;
             let width = px(renderer_context.width);
+            let runs = renderer_context.finish_runs();
 
             Ok(LineLayout {
                 font_size,
@@ -1224,9 +1228,52 @@ impl TextRenderer {
 struct RendererContext<'t, 'a, 'b> {
     text_system: &'t mut DirectWriteState,
     components: &'a DirectWriteComponents,
-    runs: &'b mut Vec<ShapedRun>,
+    runs: Vec<ShapedRun>,
+    runs_in_visual_order: bool,
     layout: &'b IDWriteTextLayout,
     width: f32,
+}
+
+impl RendererContext<'_, '_, '_> {
+    fn push_run(&mut self, left: f32, run: ShapedRun) {
+        let order = &mut self.text_system.run_order_scratch;
+        if order
+            .last()
+            .is_some_and(|(previous_left, _)| previous_left.total_cmp(&left).is_gt())
+        {
+            self.runs_in_visual_order = false;
+        }
+        order.push((left, self.runs.len()));
+        self.runs.push(run);
+    }
+
+    fn finish_runs(mut self) -> Vec<ShapedRun> {
+        if self.runs_in_visual_order {
+            return self.runs;
+        }
+
+        // A style boundary can split an RTL span into callbacks delivered rightmost first.
+        let order = &mut self.text_system.run_order_scratch;
+        order.sort_unstable_by(|(left_a, source_a), (left_b, source_b)| {
+            left_a
+                .total_cmp(left_b)
+                .then_with(|| source_a.cmp(source_b))
+        });
+        // Each entry names the source for that destination. Follow each cycle in place,
+        // marking destinations as fixed so later iterations skip them.
+        for start in 0..order.len() {
+            let mut destination = start;
+            loop {
+                let source = std::mem::replace(&mut order[destination].1, destination);
+                if source == start {
+                    break;
+                }
+                self.runs.swap(destination, source);
+                destination = source;
+            }
+        }
+        self.runs
+    }
 }
 
 #[allow(non_snake_case)]
@@ -1334,6 +1381,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             // Tabs have layout advances but no glyph advances. Keep invisible
             // glyphs so LineLayout can map their byte indices to caret positions.
             let mut glyphs = ShapedGlyphs::default();
+            let mut run_left = f32::INFINITY;
             for (offset, &character) in text.iter().enumerate() {
                 if character != u16::from(b'\t') {
                     continue;
@@ -1363,9 +1411,10 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     is_emoji: false,
                 });
                 context.width = context.width.max(metrics.left + metrics.width);
+                run_left = run_left.min(metrics.left);
             }
             if !glyphs.is_empty() {
-                context.runs.push(ShapedRun { font_id, glyphs });
+                context.push_run(run_left, ShapedRun { font_id, glyphs });
             }
         } else {
             let color_font = unsafe { font_face.IsColorFont().as_bool() };
@@ -1402,19 +1451,10 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             let glyph_utf16_starts = glyph_utf16_start_indices(
                 cluster_map,
                 glyph_count,
-                &mut context.text_system.glyph_utf16_starts,
+                &mut context.text_system.glyph_utf16_starts_scratch,
             );
-            // DirectWrite reports runs in visual order. An odd bidi level means the
-            // run is right-to-left: its glyphs are in logical order and extend
-            // leftwards from the baseline origin.
+            // At odd bidi levels the glyphs extend leftwards from the baseline origin.
             let is_rtl = glyphrun.bidiLevel % 2 == 1;
-            // The run's right edge comes from the baseline and the summed advances.
-            // Glyph offsets only move where a glyph is drawn, not the pen position.
-            let run_right = if is_rtl {
-                baselineoriginx
-            } else {
-                baselineoriginx + glyph_advances.iter().sum::<f32>()
-            };
             let mut advance = 0.0;
             let glyphs = glyph_ids.iter().enumerate().map(|(glyph_idx, glyph_id)| {
                 let id = GlyphId(*glyph_id as u32);
@@ -1451,8 +1491,13 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             } else {
                 glyphs.collect()
             };
-            context.width = context.width.max(run_right);
-            context.runs.push(ShapedRun { font_id, glyphs });
+            let (left, right) = if is_rtl {
+                (baselineoriginx - advance, baselineoriginx)
+            } else {
+                (baselineoriginx, baselineoriginx + advance)
+            };
+            context.width = context.width.max(right);
+            context.push_run(left, ShapedRun { font_id, glyphs });
         }
         Ok(())
     }
@@ -2212,6 +2257,32 @@ mod tests {
             [0]
         );
         assert_eq!(scratch.as_ptr(), allocation);
+    }
+
+    #[test]
+    fn splitting_an_rtl_run_preserves_visual_order() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let text = "aאבb";
+        for lengths in [&[text.len()][..], &["aא".len(), "בb".len()]] {
+            let runs: Vec<_> = lengths
+                .iter()
+                .map(|&len| FontRun { len, font_id })
+                .collect();
+            let layout = system.layout_line(text, px(16.), &runs);
+            let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
+            assert_eq!(
+                glyphs.iter().map(|glyph| glyph.index).collect::<Vec<_>>(),
+                [0, 3, 1, 5],
+                "font run lengths: {lengths:?}"
+            );
+            let x = (glyphs[2].position.x + glyphs[3].position.x) * 0.5;
+            assert_eq!(layout.index_for_x(x), Some(1));
+        }
+        Ok(())
     }
 
     #[test]
