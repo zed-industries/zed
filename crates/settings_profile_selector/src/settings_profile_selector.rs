@@ -1,11 +1,12 @@
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, Focusable, Render, Task, WeakEntity, Window,
+    Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, Focusable, Render, Task,
+    WeakEntity, Window,
 };
-use picker::{Picker, PickerDelegate};
+use picker::{Picker, PickerDelegate, TogglePreview};
 use settings::{ActiveSettingsProfileName, SettingsStore};
-use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
-use workspace::{ModalView, Workspace};
+use ui::{Button, Color, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, prelude::*};
+use workspace::{DismissDecision, ModalView, Workspace};
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &zed_actions::settings_profile_selector::Toggle, cx| {
@@ -30,7 +31,14 @@ pub struct SettingsProfileSelector {
     picker: Entity<Picker<SettingsProfileSelectorDelegate>>,
 }
 
-impl ModalView for SettingsProfileSelector {}
+impl ModalView for SettingsProfileSelector {
+    fn on_before_dismiss(&mut self, _: &mut Window, cx: &mut Context<Self>) -> DismissDecision {
+        self.picker.update(cx, |picker, cx| {
+            picker.delegate.preview.disable(cx);
+        });
+        DismissDecision::Dismiss(true)
+    }
+}
 
 impl EventEmitter<DismissEvent> for SettingsProfileSelector {}
 
@@ -41,8 +49,14 @@ impl Focusable for SettingsProfileSelector {
 }
 
 impl Render for SettingsProfileSelector {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        v_flex().child(self.picker.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .capture_action(cx.listener(|this, _: &picker::TogglePreview, _, cx| {
+                this.picker.update(cx, |picker, cx| {
+                    picker.delegate.toggle_preview(cx);
+                });
+            }))
+            .child(self.picker.clone())
     }
 }
 
@@ -60,12 +74,21 @@ impl SettingsProfileSelector {
 
 pub struct SettingsProfileSelectorDelegate {
     matches: Vec<StringMatch>,
-    profile_names: Vec<Option<String>>,
-    original_profile_name: Option<String>,
-    selected_profile_name: Option<String>,
+    profile_names: Vec<SettingsProfile>,
     selected_index: usize,
-    selection_completed: bool,
+    preview: ProfilePreview,
     selector: WeakEntity<SettingsProfileSelector>,
+}
+
+#[derive(Default)]
+struct ProfilePreview {
+    enabled: bool,
+    change: Option<ProfilePreviewChange>,
+}
+
+struct ProfilePreviewChange {
+    previous: SettingsProfile,
+    applied: SettingsProfile,
 }
 
 impl SettingsProfileSelectorDelegate {
@@ -75,11 +98,11 @@ impl SettingsProfileSelectorDelegate {
         cx: &mut Context<SettingsProfileSelector>,
     ) -> Self {
         let settings_store = cx.global::<SettingsStore>();
-        let mut profile_names: Vec<Option<String>> = settings_store
+        let mut profile_names: Vec<SettingsProfile> = settings_store
             .configured_settings_profiles()
-            .map(|s| Some(s.to_string()))
+            .map(|name| SettingsProfile::Named(name.to_string()))
             .collect();
-        profile_names.insert(0, None);
+        profile_names.insert(0, SettingsProfile::Disabled);
 
         let matches = profile_names
             .iter()
@@ -99,10 +122,8 @@ impl SettingsProfileSelectorDelegate {
         let mut this = Self {
             matches,
             profile_names,
-            original_profile_name: profile_name.clone(),
-            selected_profile_name: None,
             selected_index: 0,
-            selection_completed: false,
+            preview: ProfilePreview::default(),
             selector,
         };
 
@@ -121,29 +142,93 @@ impl SettingsProfileSelectorDelegate {
             .unwrap_or(self.selected_index);
     }
 
-    fn set_selected_profile(
-        &self,
-        cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
-    ) -> Option<String> {
-        let mat = self.matches.get(self.selected_index)?;
-        let profile_name = self.profile_names.get(mat.candidate_id)?;
-        Self::update_active_profile_name_global(profile_name.clone(), cx)
+    fn selected_profile_name(&self) -> Option<&SettingsProfile> {
+        let selected_match = self.matches.get(self.selected_index)?;
+        self.profile_names.get(selected_match.candidate_id)
     }
 
-    fn update_active_profile_name_global(
-        profile_name: Option<String>,
-        cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
-    ) -> Option<String> {
-        if let Some(profile_name) = profile_name {
-            cx.set_global(ActiveSettingsProfileName(profile_name.clone()));
-            return Some(profile_name);
-        }
+    fn update_preview(&mut self, cx: &mut App) {
+        let profile = self.selected_profile_name().cloned();
+        self.preview.update(profile, cx);
+    }
 
-        if cx.has_global::<ActiveSettingsProfileName>() {
+    fn toggle_preview(&mut self, cx: &mut Context<Picker<Self>>) {
+        let profile = self.selected_profile_name().cloned();
+        self.preview.toggle(profile, cx);
+        cx.notify();
+    }
+}
+
+impl ProfilePreview {
+    fn toggle(&mut self, profile: Option<SettingsProfile>, cx: &mut App) {
+        if self.enabled {
+            self.disable(cx);
+        } else {
+            self.enabled = true;
+            self.update(profile, cx);
+        }
+    }
+
+    fn disable(&mut self, cx: &mut App) {
+        self.enabled = false;
+        self.restore_preview(cx);
+    }
+
+    fn confirm(&mut self, profile: SettingsProfile, cx: &mut App) {
+        self.change = None;
+        Self::apply_profile(profile, cx);
+    }
+
+    fn active_profile(cx: &App) -> SettingsProfile {
+        cx.try_global::<ActiveSettingsProfileName>()
+            .map(|name| SettingsProfile::Named(name.0.clone()))
+            .unwrap_or(SettingsProfile::Disabled)
+    }
+
+    fn apply_profile(profile: SettingsProfile, cx: &mut App) {
+        if let SettingsProfile::Named(profile) = profile {
+            cx.set_global(ActiveSettingsProfileName(profile));
+        } else if cx.has_global::<ActiveSettingsProfileName>() {
             cx.remove_global::<ActiveSettingsProfileName>();
         }
+    }
 
-        None
+    fn restore_preview(&mut self, cx: &mut App) {
+        if let Some(preview) = self.change.take()
+            && Self::active_profile(cx) == preview.applied
+        {
+            Self::apply_profile(preview.previous, cx);
+        }
+    }
+
+    fn update(&mut self, profile: Option<SettingsProfile>, cx: &mut App) {
+        if !self.enabled {
+            return;
+        }
+        let Some(profile) = profile else {
+            self.restore_preview(cx);
+            return;
+        };
+        let active = Self::active_profile(cx);
+        if profile == active {
+            if self
+                .change
+                .as_ref()
+                .is_some_and(|preview| preview.applied != active)
+            {
+                self.change = None;
+            }
+            return;
+        }
+        let previous = match self.change.take() {
+            Some(preview) if preview.applied == active => preview.previous,
+            _ => active,
+        };
+        Self::apply_profile(profile.clone(), cx);
+        self.change = Some(ProfilePreviewChange {
+            previous,
+            applied: profile,
+        });
     }
 }
 
@@ -173,7 +258,7 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
     ) {
         self.selected_index = ix;
-        self.selected_profile_name = self.set_selected_profile(cx);
+        self.update_preview(cx);
     }
 
     fn update_matches(
@@ -221,7 +306,7 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
                     .delegate
                     .selected_index
                     .min(this.delegate.matches.len().saturating_sub(1));
-                this.delegate.selected_profile_name = this.delegate.set_selected_profile(cx);
+                this.delegate.update_preview(cx);
             })
             .ok();
         })
@@ -233,7 +318,10 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         _: &mut Window,
         cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
     ) {
-        self.selection_completed = true;
+        let Some(profile_name) = self.selected_profile_name().cloned() else {
+            return;
+        };
+        self.preview.confirm(profile_name, cx);
         self.selector
             .update(cx, |_, cx| {
                 cx.emit(DismissEvent);
@@ -246,13 +334,28 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         _: &mut Window,
         cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
     ) {
-        if !self.selection_completed {
-            SettingsProfileSelectorDelegate::update_active_profile_name_global(
-                self.original_profile_name.clone(),
-                cx,
-            );
-        }
         self.selector.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+    }
+
+    fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .w_full()
+                .p_1p5()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    Button::new("settings-profile-preview", "Preview")
+                        .when(self.preview.enabled, |button| button.color(Color::Accent))
+                        .key_binding(
+                            KeyBinding::for_action(&TogglePreview, cx).size(rems_from_px(12_f32)),
+                        )
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(picker::TogglePreview.boxed_clone(), cx);
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_match(
@@ -278,15 +381,30 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
     }
 }
 
-fn display_name(profile_name: &Option<String>) -> String {
-    profile_name.clone().unwrap_or("Disabled".into())
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SettingsProfile {
+    Disabled,
+    Named(String),
+}
+
+impl SettingsProfile {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Disabled => None,
+            Self::Named(name) => Some(name),
+        }
+    }
+}
+
+fn display_name(profile: &SettingsProfile) -> String {
+    profile.name().unwrap_or("Disabled").to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{TestAppContext, UpdateGlobal, VisualTestContext};
-    use menu::{Cancel, Confirm, SelectNext, SelectPrevious};
+    use menu::{Cancel, Confirm, SelectNext};
     use project::{FakeFs, Project};
     use serde_json::json;
     use settings::Settings;
@@ -374,7 +492,10 @@ mod tests {
 
         picker.read_with(cx, |picker, cx| {
             assert_eq!(picker.delegate.matches.len(), 3);
-            assert_eq!(picker.delegate.matches[0].string, display_name(&None));
+            assert_eq!(
+                picker.delegate.matches[0].string,
+                display_name(&SettingsProfile::Disabled)
+            );
             assert_eq!(
                 picker.delegate.matches[1].string,
                 classroom_and_streaming_profile_name
@@ -383,201 +504,228 @@ mod tests {
             assert_eq!(picker.delegate.matches.get(3), None);
 
             assert_eq!(picker.delegate.selected_index, 0);
-            assert_eq!(picker.delegate.selected_profile_name, None);
 
             assert_eq!(cx.try_global::<ActiveSettingsProfileName>(), None);
             assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(10.0));
         });
 
-        cx.dispatch_action(Confirm);
-
-        cx.update(|_, cx| {
-            assert_eq!(cx.try_global::<ActiveSettingsProfileName>(), None);
-        });
-
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        let picker = active_settings_profile_picker(&workspace, cx);
         cx.dispatch_action(SelectNext);
-
         picker.read_with(cx, |picker, cx| {
             assert_eq!(picker.delegate.selected_index, 1);
-            assert_eq!(
-                picker.delegate.selected_profile_name,
-                Some(classroom_and_streaming_profile_name.clone())
-            );
-
-            assert_eq!(
-                cx.try_global::<ActiveSettingsProfileName>()
-                    .map(|p| p.0.clone()),
-                Some(classroom_and_streaming_profile_name.clone())
-            );
-
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(20.0));
+            assert_eq!(cx.try_global::<ActiveSettingsProfileName>(), None);
+            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(10.0));
         });
-
         cx.dispatch_action(Cancel);
 
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        let picker = active_settings_profile_picker(&workspace, cx);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("Demo Videos", window, cx)
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, cx| {
+            assert_eq!(picker.delegate.matches.len(), 1);
+            assert_eq!(picker.delegate.matches[0].string, demo_videos_profile_name);
+            assert_eq!(cx.try_global::<ActiveSettingsProfileName>(), None);
+            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(10.0));
+        });
+        cx.dispatch_action(Confirm);
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.try_global::<ActiveSettingsProfileName>()
+                    .map(|name| name.0.as_str()),
+                Some(demo_videos_profile_name.as_str())
+            );
+            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(15.0));
+        });
+
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        let picker = active_settings_profile_picker(&workspace, cx);
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.selected_index, 2)
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("zzzzzz", window, cx)
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| assert!(picker.delegate.matches.is_empty()));
+        cx.dispatch_action(Confirm);
+        active_settings_profile_picker(&workspace, cx);
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.try_global::<ActiveSettingsProfileName>()
+                    .map(|name| name.0.as_str()),
+                Some(demo_videos_profile_name.as_str())
+            );
+        });
+
+        picker.update_in(cx, |picker, window, cx| picker.set_query("", window, cx));
+        cx.run_until_parked();
+        cx.dispatch_action(Confirm);
         cx.update(|_, cx| {
             assert_eq!(cx.try_global::<ActiveSettingsProfileName>(), None);
             assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(10.0));
         });
+    }
+
+    #[gpui::test]
+    async fn test_settings_profile_selector_preview(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(
+            json!({
+                "profiles": {
+                    "Preview": {
+                        "settings": {}
+                    }
+                }
+            }),
+            cx,
+        )
+        .await;
+        let assert_active = |cx: &mut VisualTestContext, expected| {
+            cx.update(|_, cx| {
+                assert_eq!(ProfilePreview::active_profile(cx).name(), expected);
+            });
+        };
 
         cx.dispatch_action(settings_profile_selector::Toggle);
-        let picker = active_settings_profile_picker(&workspace, cx);
-
         cx.dispatch_action(SelectNext);
-
-        picker.read_with(cx, |picker, cx| {
-            assert_eq!(picker.delegate.selected_index, 1);
-            assert_eq!(
-                picker.delegate.selected_profile_name,
-                Some(classroom_and_streaming_profile_name.clone())
+        assert_active(cx, None);
+        cx.dispatch_action(picker::TogglePreview);
+        assert_active(cx, Some("Preview"));
+        cx.dispatch_action(picker::TogglePreview);
+        assert_active(cx, None);
+        cx.dispatch_action(picker::TogglePreview);
+        assert_active(cx, Some("Preview"));
+        cx.run_until_parked();
+        cx.simulate_click(gpui::point(px(5.), px(200.)), gpui::Modifiers::none());
+        assert_active(cx, None);
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .active_modal::<SettingsProfileSelector>(cx)
+                    .is_none()
             );
-
-            assert_eq!(
-                cx.try_global::<ActiveSettingsProfileName>()
-                    .map(|p| p.0.clone()),
-                Some(classroom_and_streaming_profile_name.clone())
-            );
-
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(20.0));
         });
 
+        cx.dispatch_action(settings_profile_selector::Toggle);
         cx.dispatch_action(SelectNext);
-
-        picker.read_with(cx, |picker, cx| {
-            assert_eq!(picker.delegate.selected_index, 2);
-            assert_eq!(
-                picker.delegate.selected_profile_name,
-                Some(demo_videos_profile_name.clone())
-            );
-
-            assert_eq!(
-                cx.try_global::<ActiveSettingsProfileName>()
-                    .map(|p| p.0.clone()),
-                Some(demo_videos_profile_name.clone())
-            );
-
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(15.0));
-        });
-
         cx.dispatch_action(Confirm);
-
-        cx.update(|_, cx| {
-            assert_eq!(
-                cx.try_global::<ActiveSettingsProfileName>()
-                    .map(|p| p.0.clone()),
-                Some(demo_videos_profile_name.clone())
-            );
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(15.0));
-        });
+        assert_active(cx, Some("Preview"));
 
         cx.dispatch_action(settings_profile_selector::Toggle);
         let picker = active_settings_profile_picker(&workspace, cx);
-
-        picker.read_with(cx, |picker, cx| {
-            assert_eq!(picker.delegate.selected_index, 2);
-            assert_eq!(
-                picker.delegate.selected_profile_name,
-                Some(demo_videos_profile_name.clone())
-            );
-
-            assert_eq!(
-                cx.try_global::<ActiveSettingsProfileName>()
-                    .map(|p| p.0.clone()),
-                Some(demo_videos_profile_name.clone())
-            );
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(15.0));
+        cx.dispatch_action(picker::TogglePreview);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("Disabled", window, cx);
         });
-
-        cx.dispatch_action(SelectPrevious);
-
-        picker.read_with(cx, |picker, cx| {
-            assert_eq!(picker.delegate.selected_index, 1);
-            assert_eq!(
-                picker.delegate.selected_profile_name,
-                Some(classroom_and_streaming_profile_name.clone())
-            );
-
-            assert_eq!(
-                cx.try_global::<ActiveSettingsProfileName>()
-                    .map(|p| p.0.clone()),
-                Some(classroom_and_streaming_profile_name.clone())
-            );
-
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(20.0));
+        cx.run_until_parked();
+        assert_active(cx, None);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("no matching profile", window, cx);
         });
-
+        cx.run_until_parked();
+        assert_active(cx, Some("Preview"));
         cx.dispatch_action(Cancel);
+        assert_active(cx, Some("Preview"));
+    }
 
-        cx.update(|_, cx| {
-            assert_eq!(
-                cx.try_global::<ActiveSettingsProfileName>()
-                    .map(|p| p.0.clone()),
-                Some(demo_videos_profile_name.clone())
-            );
+    #[gpui::test]
+    async fn test_preview_keybindings(cx: &mut TestAppContext) {
+        let (_, cx) = init_test(
+            json!({
+                "profiles": {
+                    "Preview": {
+                        "settings": {}
+                    }
+                }
+            }),
+            cx,
+        )
+        .await;
 
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(15.0));
-        });
+        for (keymap, keystroke) in [
+            ("keymaps/specific-overrides-macos.json", "cmd-alt-p"),
+            ("keymaps/specific-overrides.json", "ctrl-alt-p"),
+        ] {
+            cx.update(|_, cx| {
+                cx.clear_key_bindings();
+                let bindings = settings::KeymapFile::load_asset_allow_partial_failure(keymap, cx)
+                    .expect("preview keymap should load");
+                cx.bind_keys(bindings);
+            });
+            cx.dispatch_action(settings_profile_selector::Toggle);
+            cx.dispatch_action(SelectNext);
+            cx.simulate_keystrokes(keystroke);
+            cx.update(|_, cx| {
+                assert_eq!(ProfilePreview::active_profile(cx).name(), Some("Preview"));
+            });
+            cx.simulate_keystrokes(keystroke);
+            cx.update(|_, cx| {
+                assert_eq!(
+                    ProfilePreview::active_profile(cx),
+                    SettingsProfile::Disabled
+                );
+            });
+            cx.dispatch_action(Cancel);
+        }
+    }
 
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        let picker = active_settings_profile_picker(&workspace, cx);
+    #[gpui::test]
+    async fn test_preview_rollback_on_dismiss(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(
+            json!({
+                "profiles": {
+                    "Preview": {
+                        "settings": {}
+                    },
+                    "External": {
+                        "settings": {}
+                    }
+                }
+            }),
+            cx,
+        )
+        .await;
 
-        picker.read_with(cx, |picker, cx| {
-            assert_eq!(picker.delegate.selected_index, 2);
-            assert_eq!(
-                picker.delegate.selected_profile_name,
-                Some(demo_videos_profile_name.clone())
-            );
+        enum Dismissal {
+            Toggle,
+            CancelAfterExternalChange,
+            Confirm,
+        }
 
-            assert_eq!(
-                cx.try_global::<ActiveSettingsProfileName>()
-                    .map(|p| p.0.clone()),
-                Some(demo_videos_profile_name)
-            );
+        for (dismissal, expected) in [
+            (Dismissal::Toggle, None),
+            (Dismissal::CancelAfterExternalChange, Some("External")),
+            (Dismissal::Confirm, Some("Preview")),
+        ] {
+            cx.update(|_, cx| ProfilePreview::apply_profile(SettingsProfile::Disabled, cx));
+            cx.dispatch_action(settings_profile_selector::Toggle);
+            cx.dispatch_action(picker::TogglePreview);
+            cx.dispatch_action(SelectNext);
+            cx.update(|_, cx| {
+                assert_eq!(ProfilePreview::active_profile(cx).name(), Some("Preview"));
+            });
 
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(15.0));
-        });
+            match dismissal {
+                Dismissal::Toggle => cx.dispatch_action(settings_profile_selector::Toggle),
+                Dismissal::CancelAfterExternalChange => {
+                    cx.update(|_, cx| {
+                        cx.set_global(ActiveSettingsProfileName("External".into()));
+                    });
+                    cx.dispatch_action(Cancel);
+                }
+                Dismissal::Confirm => cx.dispatch_action(Confirm),
+            }
 
-        cx.dispatch_action(SelectPrevious);
-
-        picker.read_with(cx, |picker, cx| {
-            assert_eq!(picker.delegate.selected_index, 1);
-            assert_eq!(
-                picker.delegate.selected_profile_name,
-                Some(classroom_and_streaming_profile_name.clone())
-            );
-
-            assert_eq!(
-                cx.try_global::<ActiveSettingsProfileName>()
-                    .map(|p| p.0.clone()),
-                Some(classroom_and_streaming_profile_name)
-            );
-
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(20.0));
-        });
-
-        cx.dispatch_action(SelectPrevious);
-
-        picker.read_with(cx, |picker, cx| {
-            assert_eq!(picker.delegate.selected_index, 0);
-            assert_eq!(picker.delegate.selected_profile_name, None);
-
-            assert_eq!(
-                cx.try_global::<ActiveSettingsProfileName>()
-                    .map(|p| p.0.clone()),
-                None
-            );
-
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(10.0));
-        });
-
-        cx.dispatch_action(Confirm);
-
-        cx.update(|_, cx| {
-            assert_eq!(cx.try_global::<ActiveSettingsProfileName>(), None);
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(10.0));
-        });
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(
+                    workspace
+                        .active_modal::<SettingsProfileSelector>(cx)
+                        .is_none()
+                );
+                assert_eq!(ProfilePreview::active_profile(cx).name(), expected);
+            });
+        }
     }
 
     #[gpui::test]
@@ -605,30 +753,38 @@ mod tests {
         let picker = active_settings_profile_picker(&workspace, cx);
         cx.dispatch_action(SelectNext);
 
-        picker.read_with(cx, |picker, cx| {
+        picker.read_with(cx, |picker, _| {
             assert_eq!(
-                picker.delegate.selected_profile_name.as_deref(),
+                picker
+                    .delegate
+                    .selected_profile_name()
+                    .and_then(SettingsProfile::name),
                 Some("Explicit User")
             );
+        });
+        cx.dispatch_action(Confirm);
+        cx.update(|_, cx| {
             assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(20.0));
         });
-
-        cx.dispatch_action(Confirm);
 
         // Select "Implicit User" (index 2) — no base specified, same behavior.
         cx.dispatch_action(settings_profile_selector::Toggle);
         let picker = active_settings_profile_picker(&workspace, cx);
         cx.dispatch_action(SelectNext);
 
-        picker.read_with(cx, |picker, cx| {
+        picker.read_with(cx, |picker, _| {
             assert_eq!(
-                picker.delegate.selected_profile_name.as_deref(),
+                picker
+                    .delegate
+                    .selected_profile_name()
+                    .and_then(SettingsProfile::name),
                 Some("Implicit User")
             );
+        });
+        cx.dispatch_action(Confirm);
+        cx.update(|_, cx| {
             assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(20.0));
         });
-
-        cx.dispatch_action(Confirm);
     }
 
     #[gpui::test]
@@ -660,25 +816,35 @@ mod tests {
         let picker = active_settings_profile_picker(&workspace, cx);
         cx.dispatch_action(SelectNext);
 
-        picker.read_with(cx, |picker, cx| {
+        picker.read_with(cx, |picker, _| {
             assert_eq!(
-                picker.delegate.selected_profile_name.as_deref(),
+                picker
+                    .delegate
+                    .selected_profile_name()
+                    .and_then(SettingsProfile::name),
                 Some("Clean Slate")
             );
+        });
+        cx.dispatch_action(Confirm);
+        cx.update(|_, cx| {
             assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(15.0));
         });
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        let picker = active_settings_profile_picker(&workspace, cx);
 
         // "Custom on Defaults" has base: "default" with buffer_font_size: 30,
         // so the profile's override (30) applies on top of the factory default,
         // not on top of the user's value (10).
         cx.dispatch_action(SelectNext);
 
-        picker.read_with(cx, |picker, cx| {
+        picker.read_with(cx, |picker, _| {
             assert_eq!(
-                picker.delegate.selected_profile_name.as_deref(),
+                picker
+                    .delegate
+                    .selected_profile_name()
+                    .and_then(SettingsProfile::name),
                 Some("Custom on Defaults")
             );
-            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(30.0));
         });
 
         cx.dispatch_action(Confirm);
@@ -714,7 +880,10 @@ mod tests {
 
         picker.read_with(cx, |picker, _| {
             assert_eq!(picker.delegate.matches.len(), 11);
-            assert_eq!(picker.delegate.matches[0].string, display_name(&None));
+            assert_eq!(
+                picker.delegate.matches[0].string,
+                display_name(&SettingsProfile::Disabled)
+            );
             assert_eq!(picker.delegate.matches[1].string, "z");
             assert_eq!(picker.delegate.matches[2].string, "e");
             assert_eq!(picker.delegate.matches[3].string, "d");

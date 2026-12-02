@@ -2,6 +2,8 @@
 
 #[path = "../example_support/fonts.rs"]
 mod example_support;
+#[path = "../example_support/image_http.rs"]
+mod image_http;
 
 use std::fs;
 use std::path::PathBuf;
@@ -13,8 +15,6 @@ use gpui::{
     SharedString, SharedUri, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
     img, prelude::*, px, rgb, size,
 };
-#[cfg(not(target_family = "wasm"))]
-use reqwest_client::ReqwestClient;
 
 struct Assets {
     base: PathBuf,
@@ -79,6 +79,10 @@ struct ImageShowcase {
 
 impl Render for ImageShowcase {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_family = "wasm")]
+        let badge = "https://github.com/zed-industries/zed/actions/workflows/ci.yml/badge.svg";
+        #[cfg(not(target_family = "wasm"))]
+        let badge = image_http::fixture_url(2);
         div()
             .id("main")
             .bg(gpui::white())
@@ -92,9 +96,7 @@ impl Render for ImageShowcase {
                     .justify_center()
                     .items_center()
                     .gap_8()
-                    .child(img(
-                        "https://github.com/zed-industries/zed/actions/workflows/ci.yml/badge.svg",
-                    ))
+                    .child(img(badge))
                     .child(
                         div()
                             .flex()
@@ -107,7 +109,11 @@ impl Render for ImageShowcase {
                                 self.local_resource.clone(),
                             ))
                             .child(ImageContainer::new(
-                                "Image loaded from a remote resource",
+                                if cfg!(target_family = "wasm") {
+                                    "Image loaded from a remote resource"
+                                } else {
+                                    "Image loaded from a fixture-backed URL"
+                                },
                                 self.remote_resource.clone(),
                             ))
                             .child(ImageContainer::new(
@@ -124,13 +130,13 @@ impl Render for ImageShowcase {
                                 div()
                                     .flex_col()
                                     .child("Auto Width")
-                                    .child(img("https://picsum.photos/800/400").h(px(180.))),
+                                    .child(img(self.remote_resource.clone()).h(px(180.))),
                             )
                             .child(
                                 div()
                                     .flex_col()
                                     .child("Auto Height")
-                                    .child(img("https://picsum.photos/800/400").w(px(180.))),
+                                    .child(img(self.remote_resource.clone()).w(px(180.))),
                             ),
                     )
                     .child(
@@ -143,7 +149,7 @@ impl Render for ImageShowcase {
                             .border_1()
                             .border_color(rgb(0xC0C0C0))
                             .child("image with max width 100%")
-                            .child(img("https://picsum.photos/800/400").max_w_full()),
+                            .child(img(self.remote_resource.clone()).max_w_full()),
                     ),
             )
     }
@@ -154,13 +160,7 @@ actions!(image, [Quit]);
 fn run_example() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
-    let app = gpui_platform::application();
-    #[cfg(not(target_family = "wasm"))]
-    let http_client =
-        ReqwestClient::user_agent("gpui example").expect("failed to create HTTP client");
-    #[cfg(target_family = "wasm")]
-    let http_client = gpui_web::FetchHttpClient::new(app.foreground_executor().to_send());
-    let app = app.with_http_client(Arc::new(http_client));
+    let app = image_http::with_client(gpui_platform::application());
     app.with_assets(Assets {
         base: manifest_dir.join("examples"),
     })
@@ -198,7 +198,10 @@ fn run_example() {
                 local_resource: manifest_dir
                     .join("examples/image/exif-orientation-rotate-180.jpg")
                     .into(),
+                #[cfg(target_family = "wasm")]
                 remote_resource: "https://picsum.photos/800/400".into(),
+                #[cfg(not(target_family = "wasm"))]
+                remote_resource: image_http::fixture_url(0).into(),
                 asset_resource: "image/color.svg".into(),
             })
         })

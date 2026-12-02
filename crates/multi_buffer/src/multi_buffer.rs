@@ -51,7 +51,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use sum_tree::{Bias, Cursor, Dimension, Dimensions, SumTree, TreeMap};
+use sum_tree::{Bias, Cursor, Dimension, Dimensions, SumTree, TreeMap, TreeSet};
 use text::{
     BufferId, Edit, LineIndent, TextSummary,
     subscription::{Subscription, Topic},
@@ -726,6 +726,9 @@ impl BufferStatusCounts {
 struct BufferStateSnapshots {
     snapshots: TreeMap<BufferId, BufferStateSnapshot>,
     status_counts: BufferStatusCounts,
+    /// Paths of the buffers that have selections from another replica, so that
+    /// `selections_in_range` can skip every other buffer.
+    paths_with_remote_selections: TreeSet<PathKey>,
 }
 
 impl std::ops::Deref for BufferStateSnapshots {
@@ -739,14 +742,29 @@ impl std::ops::Deref for BufferStateSnapshots {
 impl BufferStateSnapshots {
     fn insert(&mut self, buffer_id: BufferId, buffer_state: BufferStateSnapshot) {
         self.status_counts.add(buffer_state.status);
+        let path_with_remote_selections = buffer_state
+            .buffer_snapshot
+            .has_remote_selections()
+            .then(|| buffer_state.path_key.clone());
         if let Some(old_buffer_state) = self.snapshots.insert_or_replace(buffer_id, buffer_state) {
             self.status_counts.remove(old_buffer_state.status);
+            if old_buffer_state.buffer_snapshot.has_remote_selections() {
+                self.paths_with_remote_selections
+                    .remove(&old_buffer_state.path_key);
+            }
+        }
+        if let Some(path_key) = path_with_remote_selections {
+            self.paths_with_remote_selections.insert(path_key);
         }
     }
 
     fn remove(&mut self, buffer_id: &BufferId) {
         if let Some(buffer_state) = self.snapshots.remove(buffer_id) {
             self.status_counts.remove(buffer_state.status);
+            if buffer_state.buffer_snapshot.has_remote_selections() {
+                self.paths_with_remote_selections
+                    .remove(&buffer_state.path_key);
+            }
         }
     }
 }
@@ -2415,13 +2433,6 @@ impl MultiBuffer {
         self.snapshot.get_mut().use_extended_diff_range = use_extended;
     }
 
-    pub fn has_multiple_hunks(&self, cx: &App) -> bool {
-        self.read(cx)
-            .diff_hunks_in_range(Anchor::Min..Anchor::Max)
-            .nth(1)
-            .is_some()
-    }
-
     pub fn single_hunk_is_expanded(&self, range: Range<Anchor>, cx: &App) -> bool {
         let snapshot = self.read(cx);
         let mut cursor = snapshot.diff_transforms.cursor::<MultiBufferOffset>(());
@@ -3436,6 +3447,7 @@ impl MultiBuffer {
         snapshot.check_invariants();
 
         let mut status_counts = BufferStatusCounts::default();
+        let mut paths_with_remote_selections = Vec::new();
         for (buffer_id, buffer_state) in &self.buffers {
             let buffer = buffer_state.buffer.read(cx);
             let buffer_state_snapshot = snapshot
@@ -3453,8 +3465,24 @@ impl MultiBuffer {
                 "stale status for buffer {buffer_id:?}"
             );
             status_counts.add(buffer_state_snapshot.status);
+            if buffer_state_snapshot
+                .buffer_snapshot
+                .has_remote_selections()
+            {
+                paths_with_remote_selections.push(buffer_state_snapshot.path_key.clone());
+            }
         }
         assert_eq!(snapshot.buffers.status_counts, status_counts);
+        paths_with_remote_selections.sort();
+        assert_eq!(
+            snapshot
+                .buffers
+                .paths_with_remote_selections
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            paths_with_remote_selections
+        );
     }
 }
 
@@ -6417,15 +6445,6 @@ impl MultiBufferSnapshot {
             .unwrap_or_default()
     }
 
-    pub fn language_indent_size_at<T: ToOffset>(
-        &self,
-        position: T,
-        cx: &App,
-    ) -> Option<IndentSize> {
-        let (buffer_snapshot, offset) = self.point_to_buffer_offset(position)?;
-        Some(buffer_snapshot.language_indent_size_at(offset, cx))
-    }
-
     pub fn is_dirty(&self) -> bool {
         self.buffers.status_counts.dirty > 0
     }
@@ -6690,7 +6709,24 @@ impl MultiBufferSnapshot {
     ) -> impl 'a + Iterator<Item = (ReplicaId, bool, CursorShape, Selection<Anchor>)> {
         let mut cursor = self.excerpts.cursor::<ExcerptSummary>(());
         cursor.seek(&range.start.seek_target(self), Bias::Left);
-        cursor
+        let paths_with_remote_selections = &self.buffers.paths_with_remote_selections;
+        let excerpts = iter::from_fn(move || {
+            if !include_local {
+                // Only buffers with selections from another replica can contribute, so jump
+                // to the next one instead of visiting every excerpt in between.
+                let path_key = &cursor.item()?.path_key;
+                let next_path_key = paths_with_remote_selections.iter_from(path_key).next()?;
+                if next_path_key != path_key {
+                    cursor.seek_forward(next_path_key, Bias::Left);
+                }
+            }
+            let excerpt = cursor.item()?;
+            cursor.next();
+            #[cfg(test)]
+            multi_buffer_tests::SELECTIONS_IN_RANGE_STEPS.with(|steps| steps.set(steps.get() + 1));
+            Some(excerpt)
+        });
+        excerpts
             .take_while(move |excerpt| {
                 let excerpt_start =
                     Anchor::in_buffer(excerpt.path_key_index, excerpt.range.context.start);

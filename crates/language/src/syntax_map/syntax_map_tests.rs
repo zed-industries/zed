@@ -1398,6 +1398,40 @@ fn test_injection_grouped_by_host(cx: &mut App) {
                 &["INSERT INTO tbl VALUES ('", "')"],
             ],
         ),
+        (
+            indoc! {r#"
+                class Queries:
+                    # sql
+                    FIRST = "SELECT first FROM tbl"
+                    # sql
+                    SECOND = "SELECT second FROM tbl"
+            "#},
+            &[&["SELECT first FROM tbl"], &["SELECT second FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                def query():
+                    # sql
+                    cmd = "SELECT col1 FROM tbl"
+            "#},
+            &[&["SELECT col1 FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                if condition:
+                    # sql
+                    cmd = "SELECT col1 FROM tbl"
+            "#},
+            &[&["SELECT col1 FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                class Queries:
+                    # not sql
+                    FIRST = "SELECT first FROM tbl"
+            "#},
+            &[],
+        ),
     ];
 
     let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));

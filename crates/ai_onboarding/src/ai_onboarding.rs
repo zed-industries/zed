@@ -292,6 +292,29 @@ impl ZedAiOnboarding {
         }
     }
 
+    fn render_delta_plan_state(&self) -> AnyElement {
+        v_flex()
+            .w_full()
+            .relative()
+            .gap_1()
+            .child(Headline::new("Welcome to Zed AI"))
+            .child(
+                Label::new(
+                    "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.",
+                )
+                .color(Color::Muted)
+                .mb_2(),
+            )
+            .child(
+                Button::new("manage_subscription", "Manage Subscription")
+                    .full_width()
+                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                    .on_click(|_, _window, cx| cx.open_url(&zed_urls::account_url(cx))),
+            )
+            .children(self.render_dismiss_button())
+            .into_any_element()
+    }
+
     fn render_trial_state(&self, cx: &mut App) -> AnyElement {
         v_flex()
             .w_full()
@@ -384,6 +407,7 @@ impl RenderOnce for ZedAiOnboarding {
             match self.plan {
                 None => self.render_free_plan_state(cx),
                 Some(Plan::ZedFree) => self.render_free_plan_state(cx),
+                Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo) => self.render_delta_plan_state(),
                 Some(Plan::ZedProTrial) => self.render_trial_state(cx),
                 Some(Plan::ZedPro) => self.render_pro_plan_state(cx),
                 Some(Plan::ZedBusiness) => self.render_business_plan_state(cx),

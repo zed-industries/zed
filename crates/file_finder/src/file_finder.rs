@@ -2259,6 +2259,7 @@ impl PickerDelegate for FileFinderDelegate {
                 .store(false, atomic::Ordering::Release);
             Task::ready(())
         } else {
+            let path_style = self.project.read(cx).path_style(cx);
             let raw_query = raw_query.to_owned();
             let search_in_flight = self.search_in_flight.clone();
             let was_in_flight = search_in_flight.swap(true, atomic::Ordering::Relaxed);
@@ -2297,7 +2298,7 @@ impl PickerDelegate for FileFinderDelegate {
                         return anyhow::Ok(());
                     }
                     let query = parse_file_search_query(raw_query);
-                    let is_absolute_path = query.path_position.path.is_absolute();
+                    let is_absolute_path = path_style.is_absolute(&query.path_position.path);
                     let did_resolve_abs_path = is_absolute_path
                         && picker
                             .update_in(cx, |picker, window, cx| {
