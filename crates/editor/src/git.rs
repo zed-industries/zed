@@ -120,6 +120,15 @@ impl DisplayDiffHunk {
             } => display_row_range.start,
         }
     }
+
+    pub(super) fn end_row(&self) -> DisplayRow {
+        match self {
+            Self::Folded { display_row } => display_row.next_row(),
+            Self::Unfolded {
+                display_row_range, ..
+            } => display_row_range.end,
+        }
+    }
 }
 
 #[derive(Clone)]

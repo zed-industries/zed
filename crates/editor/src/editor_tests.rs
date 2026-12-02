@@ -35058,10 +35058,10 @@ async fn test_diff_hunk_controls_avoid_cursor_row(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    // The cursor is on the hunk's first row, so the controls sit on the line above.
+    // The cursor is on the hunk's first row.
     assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(0)]);
 
-    // A block above the hunk takes that row, so the controls go to the hunk's last row.
+    // A block takes the row above the hunk.
     cx.update_editor(|editor, _, cx| {
         let snapshot = editor.buffer.read(cx).snapshot(cx);
         editor.insert_blocks(
@@ -35101,8 +35101,7 @@ async fn test_diff_hunk_controls_go_below_hunk(cx: &mut TestAppContext) {
 async fn test_diff_hunk_controls_hide_over_cursor(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;
-    // The next hunk starts right after the row below the added line, so the
-    // controls can't go below it.
+    // The next hunk starts too close for the controls to go below this one.
     cx.set_head_text("after\nold\n");
     cx.set_index_text("after\nold\n");
     let added_line = "word ".repeat(80);
@@ -35187,9 +35186,103 @@ async fn test_diff_hunk_controls_skip_block_at_viewport_bottom(cx: &mut TestAppC
     });
     cx.run_until_parked();
 
-    // The cursor takes the first row and there is no row above the hunk. The last
-    // visible row is inside the block, so the controls stay on the cursor row.
+    // There is no row above the hunk, and its last visible row is inside the block.
     assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(0)]);
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_with_block_at_viewport_top(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    cx.simulate_window_resize(cx.window, size(px(1000.), 10. * line_height));
+    cx.set_head_text("after\n");
+    cx.set_index_text("after\n");
+    let added_lines = (0..30)
+        .map(|ix| {
+            let cursor = if ix == 8 { "ˇ" } else { "" };
+            format!("{cursor}added {ix}\n")
+        })
+        .collect::<String>();
+    cx.set_state(&format!("{added_lines}after\n"));
+    cx.run_until_parked();
+    let block_row = cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+        let snapshot = editor.buffer.read(cx).snapshot(cx);
+        editor.insert_blocks(
+            [BlockProperties {
+                style: BlockStyle::Fixed,
+                placement: BlockPlacement::Below(snapshot.anchor_after(Point::new(3, 0))),
+                height: Some(1),
+                render: Arc::new(|block| div().h(block.line_height).into_any()),
+                priority: 0,
+            }],
+            None,
+            cx,
+        );
+        Point::new(3, 0)
+            .to_display_point(&editor.snapshot(window, cx))
+            .row()
+            .next_row()
+    });
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.set_scroll_position(gpui::Point::new(0., block_row.0 as f64), window, cx);
+    });
+    cx.run_until_parked();
+
+    // The block inside the hunk is the first row on screen.
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.snapshot(window, cx).is_block_line(block_row));
+    });
+    assert_eq!(
+        diff_hunk_controls_rows(&mut cx),
+        [DisplayRow(block_row.0 + 9)]
+    );
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_skip_previous_hunk_row(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("fn old() {\n    body\n}\nafter\n");
+    cx.set_index_text("fn old() {\n    body\n}\nafter\n");
+    cx.set_state("fn new() {\n    body\n}\nˇadded one\nadded two\nafter\n");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        // Folding the unchanged body into the changed line leaves no row between the hunks.
+        editor.fold_creases(
+            vec![Crease::simple(
+                Point::new(0, 10)..Point::new(2, 1),
+                FoldPlaceholder::test(),
+            )],
+            false,
+            window,
+            cx,
+        );
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    let hunks = cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        snapshot
+            .display_diff_hunks_for_rows(DisplayRow(0)..DisplayRow(u32::MAX), &Default::default())
+            .map(|hunk| hunk.start_row()..hunk.end_row())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        hunks,
+        [DisplayRow(0)..DisplayRow(2), DisplayRow(2)..DisplayRow(4)]
+    );
+
+    // The row above the cursor belongs to the first hunk.
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(3)]);
 }
 
 #[gpui::test]
@@ -35207,9 +35300,8 @@ async fn test_diff_hunk_controls_skip_block_under_sticky_header(cx: &mut TestApp
     );
 }
 
-/// Scrolls a block inside a tall hunk to just under the sticky file header, where the
-/// controls would otherwise pin, and returns whether each drawn controls element
-/// overlaps a block row.
+/// Scrolls a block inside a tall hunk to just under the sticky file header, and returns
+/// whether each drawn controls element overlaps a block row.
 async fn controls_overlapping_block_under_sticky_header(
     cx: &mut TestAppContext,
     block_height: u32,
