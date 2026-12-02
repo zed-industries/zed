@@ -159,6 +159,47 @@ This is where the real-Zed win comes from.
    - **Risk:** font fallback state and missing-glyph reporting must stay
      consistent across threads.
 
+6. **Cheaper full rebuilds of big single views** (from the `BoundsTree`
+   subthread's full re-render investigation; local branch
+   `gpui-retained-repaint`, profile `/tmp/zed-profiles/table-refresh-3000.trace`).
+   - **Fixture:** `dashboard_table`, 3,000 rows (about 36k elements) in one
+     view, culling on: 13.7 ms per full re-render, about 380 ns per element,
+     of which only about 35 ns is layout math.
+   - **Breakdown:** `request_layout` walk on the GPUI side 52% (7.1 ms),
+     render building `Div`s 24% (3.3 ms), drop plus arena clear 11% (1.5 ms),
+     Taffy `compute_layout` 9% (1.3 ms), prepaint plus paint 4%. Frame records
+     and the layout cache don't help: there's one dirty view, and layout math
+     was never the cost.
+   - **Items, highest value first:**
+     1. **Lazy `Interactivity`.** After #66723 every `div()` still
+        arena-allocates and default-initializes a >1 KB `Interactivity`
+        (`InteractivityBox::new`) and runs its drop glue, about 2 ms per
+        frame here. Keep `base_style` and small flags inline; put listeners,
+        hover/active/focus styles, tooltip and drag/drop behind
+        `Option<ArenaBox<..>>`, created by the builder methods that need them.
+        About 10 of 12 elements per row would skip it. Pairs with the
+        `ArenaBox` generalization in the Div/prepaint PR stack.
+     2. **Compute `Div` style once per frame.** `compute_style_internal` runs
+        in request_layout, prepaint and paint, each time doing
+        `Style::default()`, a full `refine(base_style)` and the
+        hover/focus/active checks, and moving a large `Style` by value: about
+        2 ms per frame (~55 ns per `Div`). Cache it in frame state, recompute
+        only when hover/active/focus styles exist, and skip `refine` for empty
+        refinements.
+     3. **No element state or global ID for `Div`s without an ID:** skip the
+        element-state lookup and the `Arc<[ElementId]>` allocation (~0.8 ms).
+     4. **Cheaper style comparison in Taffy `acquire_node`**
+        (`taffy.rs` ~327), about 1 ms by itself.
+     5. **Offscreen culling in `Div` prepaint and paint** (prototyped on
+        `gpui-retained-repaint`, −45% on big lists), plus `Rc` listeners
+        (no behavior change; a prerequisite for retained repaint).
+     6. **Retained repaint for hover and scroll** (prototype: 29.6 ms to
+        0.22 ms at 3k rows). Needs per-view retained arenas before it applies
+        to Zed; composes with frame records.
+   - **Target:** about 100–150 ns per element on a full rebuild (zgui's
+     range). Items 1–3 should roughly halve today's cost, to about 7 ms
+     (around Iced).
+
 ## Stage 3: cheaper, correct `cached()` views
 
 Zed already uses `cached()`, so these change existing behavior only by making
