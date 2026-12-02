@@ -816,7 +816,7 @@ fn render_diff_hunk_controls(
         .border_color(cx.theme().colors().border)
         .bg(cx.theme().colors().editor_background)
         .block_mouse_except_scroll()
-        .when(opaque_window, |this| this.shadow_md())
+        .when(opaque_window, |this| attachment.shadow(this))
         .children(vec![
             Button::new(("reject", row as u64), "Reject")
                 .size(ButtonSize::Compact)

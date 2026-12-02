@@ -35032,6 +35032,50 @@ async fn test_display_diff_hunks(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_diff_hunk_controls_on_wrapped_line(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    update_test_language_settings(cx, &|settings| {
+        settings.defaults.preferred_line_length = Some(60);
+    });
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("before\nafter\n");
+    cx.set_index_text("before\nafter\n");
+    let added_line = "word ".repeat(120);
+    cx.set_state(&format!("before\nˇ{added_line}\nafter\n"));
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+
+    for wrap in [
+        language_settings::SoftWrap::EditorWidth,
+        language_settings::SoftWrap::Bounded,
+        language_settings::SoftWrap::None,
+    ] {
+        cx.update_editor(|editor, _, cx| editor.set_soft_wrap_mode(wrap, cx));
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| {
+            let map = editor.last_position_map.as_ref().expect("editor was drawn");
+            let [(hunk_start, controls)] = map.diff_hunk_control_bounds.as_slice() else {
+                panic!("expected controls for the added line");
+            };
+            let last_row = Point::new(1, added_line.len() as u32)
+                .to_display_point(&map.snapshot)
+                .row();
+            assert!(
+                last_row > *hunk_start,
+                "expected a wrapped line for {wrap:?}"
+            );
+            let controls_row = map
+                .point_for_position(controls.center())
+                .exact_unclipped
+                .row();
+            assert_eq!(controls_row, last_row, "toolbar placement for {wrap:?}");
+        });
+    }
+}
+
+#[gpui::test]
 async fn test_partially_staged_hunk(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

@@ -31,10 +31,23 @@ pub enum DiffHunkControlsAttachment {
 
 impl DiffHunkControlsAttachment {
     pub fn style<E: Styled>(self, element: E) -> E {
+        let element = self.shadow(element);
         match self {
             Self::Top => element.border_b_1().rounded_b_lg(),
             Self::Bottom => element.border_t_1().rounded_t_lg(),
         }
+    }
+
+    pub fn shadow<E: Styled>(self, element: E) -> E {
+        let mut element = element.shadow_md();
+        if self == Self::Bottom
+            && let Some(shadows) = &mut element.style().box_shadow
+        {
+            for shadow in shadows {
+                shadow.offset.y = -shadow.offset.y;
+            }
+        }
+        element
     }
 }
 
@@ -3082,7 +3095,6 @@ pub fn render_diff_hunk_controls(
         .border_color(cx.theme().colors().border_variant)
         .bg(cx.theme().colors().editor_background)
         .block_mouse_except_scroll()
-        .shadow_md()
         .when(show_stage_or_unstage, |el| {
             el.child(if status.has_secondary_hunk() {
                 Button::new(("stage", row as u64), "Stage")
