@@ -4880,7 +4880,7 @@ impl EditorElement {
         let visible_bottom = text_hitbox.bounds.bottom();
 
         let mut controls = vec![];
-        let mut control_bounds: Vec<(DisplayRow, Bounds<Pixels>)> = vec![];
+        let mut control_bounds = vec![];
 
         let row_top = |row: DisplayRow| -> Pixels {
             (row.as_f64() * ScrollPixelOffset::from(line_height)
@@ -4983,16 +4983,7 @@ impl EditorElement {
                         sticky_top,
                         visible_bottom,
                         cursor_top,
-                        |slot_top| {
-                            !control_bounds.iter().any(|(_, bounds)| {
-                                !bounds.size.width.is_zero()
-                                    && hunk_control_slots_overlap(
-                                        slot_top,
-                                        bounds.top(),
-                                        line_height,
-                                    )
-                            }) && avoids_block_rows(slot_top)
-                        },
+                        &avoids_block_rows,
                     );
 
                     let mut element = diff_hunk_renderer.render_hunk_controls(
@@ -7510,23 +7501,21 @@ fn diff_hunk_controls_placement(
             && is_slot_free(top)
     };
 
-    if first_visible_row_top <= last_visible_row_top {
-        if fits(first_visible_row_top) {
-            return (first_visible_row_top, DiffHunkControlsAttachment::Top);
-        }
-        if fits(last_visible_row_top) {
-            return (last_visible_row_top, DiffHunkControlsAttachment::Bottom);
-        }
+    let has_visible_row = first_visible_row_top <= last_visible_row_top;
+    if has_visible_row && fits(first_visible_row_top) {
+        return (first_visible_row_top, DiffHunkControlsAttachment::Top);
     }
-    // Only move outside the hunk to make room for the cursor.
-    if overlaps_cursor(first_visible_row_top) {
-        if fits(hunk_top - line_height) {
-            return (hunk_top - line_height, DiffHunkControlsAttachment::Bottom);
-        }
-        if fits(hunk_bottom) {
-            return (hunk_bottom, DiffHunkControlsAttachment::Top);
-        }
+    // Hunks are always separated by an unchanged line, so the row above a hunk
+    // never belongs to another hunk.
+    let above_hunk_top = hunk_top - line_height;
+    if fits(above_hunk_top) {
+        return (above_hunk_top, DiffHunkControlsAttachment::Bottom);
     }
+    if has_visible_row && fits(last_visible_row_top) {
+        return (last_visible_row_top, DiffHunkControlsAttachment::Bottom);
+    }
+    // Usually only one row of the hunk is visible here. The caller moves the
+    // controls sideways if they would cover the cursor.
     (
         first_visible_row_top.min(hunk_bottom - line_height),
         DiffHunkControlsAttachment::Top,
@@ -11668,19 +11657,13 @@ mod tests {
         assert_eq!(slot(4.0..6.0, 0.0..10.0, Some(8.0), &[]), (4.0, Top));
         assert_eq!(slot(4.0..6.0, 0.0..10.0, Some(5.0), &[]), (4.0, Top));
 
-        // With the cursor on the first row, stay inside the hunk on its last row.
-        assert_eq!(slot(4.0..6.0, 0.0..10.0, Some(4.0), &[]), (5.0, Bottom));
+        // With the cursor on the first row, sit above the hunk, then on its last row.
+        assert_eq!(slot(4.0..6.0, 0.0..10.0, Some(4.0), &[]), (3.0, Bottom));
+        assert_eq!(slot(4.0..6.0, 0.0..10.0, Some(4.0), &[3.0]), (5.0, Bottom));
 
-        // For a one-line hunk, try above, then below, then fall back to the hunk row.
-        assert_eq!(slot(4.0..5.0, 0.0..10.0, Some(4.0), &[]), (3.0, Bottom));
-        assert_eq!(slot(4.0..5.0, 0.0..10.0, Some(4.0), &[3.0]), (5.0, Top));
-        assert_eq!(
-            slot(4.0..5.0, 0.0..10.0, Some(4.0), &[3.0, 5.0]),
-            (4.0, Top)
-        );
-
-        // A blocked first row without a cursor collision keeps the toolbar inside the hunk.
-        assert_eq!(slot(4.0..6.0, 0.0..10.0, None, &[4.0]), (5.0, Bottom));
+        // A one-line hunk with no room above stays on the cursor row.
+        assert_eq!(slot(4.0..5.0, 0.0..10.0, Some(4.0), &[3.0]), (4.0, Top));
+        assert_eq!(slot(0.0..1.0, 0.0..10.0, Some(0.0), &[]), (0.0, Top));
 
         // A hunk taller than the viewport uses its visible edges.
         assert_eq!(slot(-5.0..20.0, 2.0..10.0, None, &[]), (2.0, Top));

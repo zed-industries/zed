@@ -65,6 +65,7 @@ impl DiffHunkRenderer for StagedDiffHunkRenderer {
             .border_color(cx.theme().colors().border_variant)
             .bg(cx.theme().colors().editor_background)
             .block_mouse_except_scroll()
+            .map(|this| attachment.shadow(this))
             .child(
                 Button::new(("unstage", row as u64), "Unstage")
                     .size(ButtonSize::Compact)

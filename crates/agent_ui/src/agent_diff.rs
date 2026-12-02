@@ -809,10 +809,7 @@ fn render_diff_hunk_controls(
         .gap_0p5()
         .px_0p5()
         .border_x_1()
-        .map(|this| match attachment {
-            DiffHunkControlsAttachment::Top => this.border_b_1().rounded_b_md(),
-            DiffHunkControlsAttachment::Bottom => this.border_t_1().rounded_t_md(),
-        })
+        .map(|this| attachment.style(this))
         .border_color(cx.theme().colors().border)
         .bg(cx.theme().colors().editor_background)
         .block_mouse_except_scroll()

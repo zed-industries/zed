@@ -35038,10 +35038,11 @@ async fn test_diff_hunk_controls_on_wrapped_line(cx: &mut TestAppContext) {
         settings.defaults.preferred_line_length = Some(60);
     });
     let mut cx = EditorTestContext::new(cx).await;
-    cx.set_head_text("before\nafter\n");
-    cx.set_index_text("before\nafter\n");
+    cx.set_head_text("after\n");
+    cx.set_index_text("after\n");
     let added_line = "word ".repeat(120);
-    cx.set_state(&format!("before\nˇ{added_line}\nafter\n"));
+    // With no room above the hunk, the controls go to its last wrapped row.
+    cx.set_state(&format!("ˇ{added_line}\nafter\n"));
     cx.run_until_parked();
     cx.update_editor(|editor, window, cx| {
         editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
@@ -35059,7 +35060,7 @@ async fn test_diff_hunk_controls_on_wrapped_line(cx: &mut TestAppContext) {
             let [(hunk_start, controls)] = map.diff_hunk_control_bounds.as_slice() else {
                 panic!("expected controls for the added line");
             };
-            let last_row = Point::new(1, added_line.len() as u32)
+            let last_row = Point::new(0, added_line.len() as u32)
                 .to_display_point(&map.snapshot)
                 .row();
             assert!(
@@ -35073,6 +35074,56 @@ async fn test_diff_hunk_controls_on_wrapped_line(cx: &mut TestAppContext) {
             assert_eq!(controls_row, last_row, "toolbar placement for {wrap:?}");
         });
     }
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_move_aside_from_cursor(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("after\n");
+    cx.set_index_text("after\n");
+    let added_line = "word ".repeat(80);
+    cx.set_state(&format!("ˇ{added_line}\nafter\n"));
+    cx.update_editor(|editor, window, cx| {
+        editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    let controls_bounds = |cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, _| {
+            let map = editor.last_position_map.as_ref().expect("editor was drawn");
+            let [(_, controls)] = map.diff_hunk_control_bounds.as_slice() else {
+                panic!("expected controls for the added line");
+            };
+            let column_at = |x| {
+                map.point_for_position(gpui::point(x, controls.center().y))
+                    .exact_unclipped
+            };
+            (column_at(controls.left()), column_at(controls.right()))
+        })
+    };
+
+    // The hunk is one row at the top of the buffer, so the controls stay on the cursor row.
+    let (left, right) = controls_bounds(&mut cx);
+    assert_eq!(left.row(), DisplayRow(0));
+    assert!(left.column() > 0, "controls start right-aligned");
+
+    let covered = DisplayPoint::new(DisplayRow(0), (left.column() + right.column()) / 2);
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_display_ranges([covered..covered]);
+        });
+    });
+    cx.run_until_parked();
+
+    let (left, right) = controls_bounds(&mut cx);
+    assert_eq!(left.row(), DisplayRow(0));
+    assert_eq!(left.column(), 0, "controls move to the left edge");
+    assert!(
+        right.column() < covered.column(),
+        "controls no longer cover the cursor"
+    );
 }
 
 #[gpui::test]
