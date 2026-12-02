@@ -1045,7 +1045,7 @@ mod tests {
         }
 
         ensure_theme_initialized(cx);
-        let source = "```mermaid\ngraph TD; A[Needle] --> B[Done];\n```";
+        let source = "```mermaid\ngraph TD; A[Needle] --> B[Done];\n```\n\nafter";
         let (_, cx) = cx.add_window_view(|_, _| TestWindow);
         let markdown = cx.new(|cx| {
             Markdown::new_with_options(
@@ -1075,6 +1075,24 @@ mod tests {
 
         markdown.update(cx, |markdown, _| markdown.toggle_mermaid_tab(0));
         assert_eq!(needle_source(cx).as_deref(), Some("Needle"));
+        let (rendered_text, _) = draw_markdown_element(markdown.clone(), cx);
+        for word in ["Needle", "graph", "after"] {
+            let start = source.find(word).unwrap();
+            assert_eq!(
+                rendered_text.text_for_range(start..start + word.len()),
+                word
+            );
+            let utf16_start = rendered_text.utf16_index_for_source_index(start);
+            let utf16_end = rendered_text.utf16_index_for_source_index(start + word.len());
+            assert_eq!(
+                rendered_text.source_index_for_utf16_index(utf16_start),
+                start
+            );
+            assert_eq!(
+                rendered_text.text_for_utf16_range(utf16_start..utf16_end, &mut None),
+                word
+            );
+        }
 
         markdown.update(cx, |markdown, _| markdown.toggle_mermaid_tab(0));
         assert_eq!(needle_source(cx), None);

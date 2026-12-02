@@ -26,14 +26,76 @@ impl HtmlSourceAllocator {
         }
     }
 
-    pub(crate) fn allocate(&mut self, requested_len: usize) -> Range<usize> {
-        let remaining = self.source_range.end.saturating_sub(self.next_source_index);
-        let len = requested_len.min(remaining);
-        let start = self.next_source_index;
-        let end = start + len;
-        self.next_source_index = end;
-        start..end
+    /// Maps `text` to where it appears next in `source`, outside tags. The HTML parser has no
+    /// source positions, so text that can't be found, such as text rendered out of source order,
+    /// gets the next `text.len()` bytes.
+    pub(crate) fn allocate(&mut self, source: &str, text: &str) -> Range<usize> {
+        let range = self.find(source, text).unwrap_or_else(|| {
+            let start = self.next_source_index;
+            let end = (start + text.len()).min(self.source_range.end);
+            start..source.floor_char_boundary(end).max(start)
+        });
+        self.next_source_index = range.end;
+        range
     }
+
+    fn find(&self, source: &str, text: &str) -> Option<Range<usize>> {
+        // Bounded so that text that never matches doesn't rescan the rest of a large block.
+        const MAX_SKIPPED_SOURCE_LEN: usize = 1024;
+        let block = source.get(self.next_source_index..self.source_range.end)?;
+        let mut offset = 0;
+        while offset <= MAX_SKIPPED_SOURCE_LEN {
+            let remaining = block.get(offset..)?;
+            if let Some(len) = source_len_of_text(remaining, text) {
+                let start = self.next_source_index + offset;
+                return Some(start..start + len);
+            }
+            offset +=
+                crate::tag_len(remaining).or_else(|| Some(remaining.chars().next()?.len_utf8()))?;
+        }
+        None
+    }
+}
+
+/// The length of the source that `source` starts with and that renders as `text`: tags, which
+/// come first since rendered text can contain a decoded `<`, render as nothing, a run of whitespace as one space or nothing, and a character reference as the
+/// character it decodes to.
+fn source_len_of_text(source: &str, text: &str) -> Option<usize> {
+    let mut source_offset = 0;
+    let mut previous_was_whitespace = false;
+    for (text_offset, character) in text.char_indices() {
+        loop {
+            let remaining_source = source.get(source_offset..)?;
+            if let Some(tag_len) = crate::tag_len(remaining_source) {
+                source_offset += tag_len;
+                continue;
+            }
+            if let Some(reference_len) =
+                crate::decoded_reference_len(remaining_source, text.get(text_offset..)?)
+            {
+                source_offset += reference_len;
+                break;
+            }
+            if character.is_whitespace() {
+                let whitespace_len = remaining_source.len() - remaining_source.trim_start().len();
+                if whitespace_len > 0 || previous_was_whitespace {
+                    source_offset += whitespace_len;
+                    break;
+                }
+            } else if remaining_source.starts_with(character) {
+                source_offset += character.len_utf8();
+                break;
+            }
+            // The HTML minifier collapses or drops whitespace around tags.
+            let whitespace_len = remaining_source.len() - remaining_source.trim_start().len();
+            if whitespace_len == 0 {
+                return None;
+            }
+            source_offset += whitespace_len;
+        }
+        previous_was_whitespace = character.is_whitespace();
+    }
+    Some(source_offset)
 }
 
 impl MarkdownElement {
@@ -45,6 +107,7 @@ impl MarkdownElement {
         cx: &mut App,
     ) {
         let mut source_allocator = HtmlSourceAllocator::new(block.source_range.clone());
+        builder.rendering_html_block = true;
         self.render_html_elements(
             &block.children,
             &mut source_allocator,
@@ -52,6 +115,7 @@ impl MarkdownElement {
             markdown_end,
             cx,
         );
+        builder.rendering_html_block = false;
     }
 
     fn render_html_elements(
@@ -377,9 +441,6 @@ impl MarkdownElement {
             return;
         }
 
-        let allocated_range = source_allocator.allocate(text_contents.len());
-        let allocated_len = allocated_range.end.saturating_sub(allocated_range.start);
-
         let mut boundaries = vec![0, text_contents.len()];
         for (range, _) in &text.highlights {
             boundaries.push(range.start);
@@ -397,11 +458,10 @@ impl MarkdownElement {
                 continue;
             }
 
-            let source_start = allocated_range.start + start.min(allocated_len);
-            let source_end = allocated_range.start + end.min(allocated_len);
-            if source_start >= source_end {
+            let Some(piece) = text_contents.get(start..end) else {
                 continue;
-            }
+            };
+            let source_range = source_allocator.allocate(&builder.source, piece);
 
             let mut refinement = TextStyleRefinement::default();
             let mut has_refinement = false;
@@ -422,7 +482,7 @@ impl MarkdownElement {
             });
 
             if let Some(link) = link.as_ref() {
-                builder.push_link(link.clone(), source_start..source_end);
+                builder.push_link(link.clone(), source_range.clone());
                 let link_style = self
                     .style
                     .link_callback
@@ -436,7 +496,7 @@ impl MarkdownElement {
                 builder.push_text_style(refinement);
             }
 
-            builder.push_text(&text_contents[start..end], source_start..source_end);
+            builder.push_text(piece, source_range);
 
             if has_refinement {
                 builder.pop_text_style();

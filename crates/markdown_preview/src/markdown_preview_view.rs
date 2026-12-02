@@ -3348,7 +3348,10 @@ mod tests {
 
     #[gpui::test]
     async fn preview_find_matches_maps_to_exact_source_ranges(cx: &mut TestAppContext) {
-        let source = "| h |\n|---|\n| `a\\|éz` |\n\né &lt;tag&gt;\n\nfoo\n\nbar\n\nx <span>inline</span> tail\n\ny <code>end code</code>\n\n  ```\n\tX\n  ```\n\n\"q\"![alt](i.png)\n\n| `Vec<A\\|B>` |\n|---|\n\n[link](u)\\\nbreak\n\nAT&amp;T &#x34;2\n";
+        let long_comment = "x".repeat(2000);
+        let source = &format!(
+            "| h |\n|---|\n| `a\\|éz` |\n\né &lt;tag&gt;\n\nfoo\n\nbar\n\nx <span>inline</span> tail\n\ny <code>end code</code>\n\n  ```\n\tX\n  ```\n\n\"q\"![alt](i.png)\n\n| `Vec<A\\|B>` |\n|---|\n\n[link](u)\\\nbreak\n\nAT&amp;T &#x34;2\n\n<p>needle needle</p>\n\n<div title=\"needle\"><b>needle</b> post</div>\n\n<p>\n<a href=\"a\">One</a>\n<a href=\"b\">Two</a>\n<a href=\"c\">Six seven</a>\n</p>\n\n<p>multi\n  line &amp; word</p>\n\n<p>pre<br>brk <code>cdx</code> after&nbsp;wrd <!-- c > d --> cmt</p>\n\n<div><!--{long_comment}-->\n<p>Line one<br>\n  lnb</p></div>\n\n<p>See <code>&lt;details&gt;</code> tag</p>\n"
+        );
         let (multi_workspace, _editor) = open_markdown_file(cx, "notes.md", source).await;
         let preview = open_preview_for_active_editor(cx, &multi_workspace);
         let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
@@ -3417,6 +3420,34 @@ mod tests {
             vec![range_of("end code", 0)]
         );
         assert!(find(rendered_search_query("  ")).await.is_empty());
+        let html_links = range_of("<p>\n<a", 0).start;
+        for (query, source_text) in [
+            ("Two", "Two"),
+            ("Six seven", "Six seven"),
+            ("multi line & word", "multi\n  line &amp; word"),
+            ("&", "&amp;"),
+            ("brk", "brk"),
+            ("cdx", "cdx"),
+            ("wrd", "wrd"),
+            ("cmt", "cmt"),
+            ("lnb", "lnb"),
+            ("See <details> tag", "See <code>&lt;details&gt;</code> tag"),
+        ] {
+            assert_eq!(
+                find(rendered_search_query(query)).await.last(),
+                Some(&range_of(source_text, html_links))
+            );
+        }
+        let first_needle = range_of("needle", 0);
+        let second_needle = range_of("needle", first_needle.end);
+        assert_eq!(
+            find(rendered_search_query("needle")).await,
+            vec![
+                first_needle,
+                second_needle.clone(),
+                range_of("needle</b>", 0).start..range_of("needle</b>", 0).start + "needle".len()
+            ]
+        );
         let generic = range_of("<A\\|B>", 0);
         assert!(
             find(rendered_search_query("B>"))
@@ -3431,9 +3462,10 @@ mod tests {
             find(rendered_search_query("AT&T 42")).await,
             vec![range_of("AT&amp;T &#x34;2", 0)]
         );
-        assert_eq!(
-            find(rendered_search_query("&")).await,
-            vec![range_of("&amp;", 0)]
+        assert!(
+            find(rendered_search_query("&"))
+                .await
+                .contains(&range_of("&amp;", 0))
         );
         assert_eq!(
             find(rendered_search_query("4")).await,

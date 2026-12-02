@@ -3900,6 +3900,8 @@ struct MarkdownElementBuilder {
     /// The source offset of the first rendered block, whose top margin is removed.
     first_block_start: usize,
     html_comment: bool,
+    /// Text in an HTML block comes from source that also contains the block's tags.
+    rendering_html_block: bool,
     rendered_footnote_separator: bool,
     base_text_style: TextStyle,
     text_style_stack: Vec<TextStyleRefinement>,
@@ -4023,6 +4025,7 @@ impl MarkdownElementBuilder {
             current_source_index: 0,
             first_block_start,
             html_comment: false,
+            rendering_html_block: false,
             rendered_footnote_separator: false,
             base_text_style,
             text_style_stack: Vec::new(),
@@ -4310,7 +4313,8 @@ impl MarkdownElementBuilder {
         let is_shortened = !text.is_empty() && text.len() < source_range.len();
         let mut aligned_mappings = Vec::new();
         if is_shortened && let Some(source) = self.source.get(source_range.clone()) {
-            aligned_mappings = align_shortened_text(source, text).unwrap_or_default();
+            aligned_mappings =
+                align_shortened_text(source, text, self.rendering_html_block).unwrap_or_default();
         }
         let start_source_offset = match aligned_mappings.first() {
             Some(&(0, source_offset)) => source_offset,
@@ -5065,11 +5069,7 @@ impl RenderedSearchText {
     fn new(rendered_text: &RenderedText) -> Self {
         let mut text = String::new();
         let mut lines = Vec::with_capacity(rendered_text.lines.len());
-        for line in rendered_text
-            .lines
-            .iter()
-            .filter(|line| !line.is_source_anchor)
-        {
+        for line in rendered_text.visible_lines() {
             if !lines.is_empty() {
                 text.push('\n');
             }
@@ -5098,9 +5098,7 @@ impl RenderedSearchText {
             .iter()
             .map(|line| source_span(&line.source_mappings, line.source_end))
             .eq(rendered_text
-                .lines
-                .iter()
-                .filter(|line| !line.is_source_anchor)
+                .visible_lines()
                 .map(|line| source_span(&line.source_mappings, line.source_end)))
     }
 
@@ -5175,8 +5173,9 @@ impl RenderedSearchText {
 
 /// Aligns `text` to the `source` it was rendered from, which is longer because of escapes or
 /// character references, returning `(text offset, source offset)` mappings wherever the source
-/// jumps.
-fn align_shortened_text(source: &str, text: &str) -> Option<Vec<(usize, usize)>> {
+/// jumps. Tags are skipped only in HTML source: elsewhere, such as in `` `Vec<A\|B>` ``, they
+/// are text.
+fn align_shortened_text(source: &str, text: &str, skips_tags: bool) -> Option<Vec<(usize, usize)>> {
     let mut mappings = Vec::new();
     let mut source_offset = 0;
     let mut expected_source_offset = Some(0);
@@ -5184,6 +5183,10 @@ fn align_shortened_text(source: &str, text: &str) -> Option<Vec<(usize, usize)>>
         let remaining_text = text.get(text_offset..)?;
         let matched_len = loop {
             let remaining_source = source.get(source_offset..)?;
+            if skips_tags && let Some(tag_len) = tag_len(remaining_source) {
+                source_offset += tag_len;
+                continue;
+            }
             if let Some(reference_len) = decoded_reference_len(remaining_source, remaining_text) {
                 break reference_len;
             }
@@ -5208,6 +5211,18 @@ fn align_shortened_text(source: &str, text: &str) -> Option<Vec<(usize, usize)>>
         expected_source_offset = (!is_reference).then_some(source_offset);
     }
     Some(mappings)
+}
+
+/// The length of the HTML tag or comment that `source` starts with.
+fn tag_len(source: &str) -> Option<usize> {
+    if source.starts_with("<!--") {
+        return Some(source.find("-->")? + "-->".len());
+    }
+    let name = source.strip_prefix('<')?;
+    if !name.starts_with(|next: char| next.is_ascii_alphabetic() || "/!?".contains(next)) {
+        return None;
+    }
+    Some(source.find('>')? + 1)
 }
 
 /// The length of the character reference, such as `&amp;` or `&#38;`, that `source` starts with,
@@ -5311,6 +5326,12 @@ impl RenderedText {
         all_bounds
     }
 
+    /// Source anchors are invisible placeholders, such as a mermaid diagram's, so they are not
+    /// part of the text.
+    fn visible_lines(&self) -> impl Iterator<Item = &Rc<RenderedLine>> {
+        self.lines.iter().filter(|line| !line.is_source_anchor)
+    }
+
     fn utf16_index_for_source_index(&self, source_index: usize) -> usize {
         self.text_for_range(0..source_index).encode_utf16().count()
     }
@@ -5323,7 +5344,8 @@ impl RenderedText {
         let mut line_start_utf16 = 0;
         let mut last_source_end = 0;
 
-        for (line_index, line) in self.lines.iter().enumerate() {
+        let mut lines = self.visible_lines().peekable();
+        while let Some(line) = lines.next() {
             let line_text = line.layout.text();
             let line_utf16_len = line_text.encode_utf16().count();
             let line_end_utf16 = line_start_utf16 + line_utf16_len;
@@ -5339,7 +5361,7 @@ impl RenderedText {
             }
 
             line_start_utf16 = line_end_utf16;
-            if line_index + 1 < self.lines.len() {
+            if lines.peek().is_some() {
                 line_start_utf16 += 1;
             }
         }
@@ -5358,7 +5380,7 @@ impl RenderedText {
         adjusted_range: &mut Option<Range<usize>>,
     ) -> String {
         let mut rendered_text = String::new();
-        for (line_index, line) in self.lines.iter().enumerate() {
+        for (line_index, line) in self.visible_lines().enumerate() {
             if line_index > 0 {
                 rendered_text.push('\n');
             }
@@ -5530,7 +5552,7 @@ impl RenderedText {
     fn text_for_range(&self, range: Range<usize>) -> String {
         let mut accumulator = String::new();
 
-        for line in self.lines.iter() {
+        for line in self.visible_lines() {
             if range.start > line.source_end {
                 continue;
             }
