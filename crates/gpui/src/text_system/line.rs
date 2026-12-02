@@ -972,8 +972,8 @@ fn aligned_origin_x(
 mod tests {
     use super::*;
     use crate::{
-        AppContext as _, Context, FontId, GlyphId, IntoElement, Render, ShapedGlyph, ShapedRun,
-        Styled, TestAppContext, TextRun, Underline, canvas, font, hsla,
+        AppContext as _, Context, FontId, GlyphId, IntoElement, Render, ShapedGlyph, ShapedGlyphs,
+        ShapedRun, Styled, TestAppContext, TextRun, Underline, canvas, font, hsla,
     };
     use std::rc::Rc;
 
@@ -985,7 +985,7 @@ mod tests {
         width: f32,
         decorations: &[DecorationRun],
     ) -> ShapedLine {
-        let shaped_glyphs: Vec<ShapedGlyph> = glyphs
+        let shaped_glyphs = glyphs
             .iter()
             .map(|&(index, x)| ShapedGlyph {
                 id: GlyphId(0),
@@ -1388,7 +1388,7 @@ mod tests {
                 runs: vec![
                     ShapedRun {
                         font_id: FontId(0),
-                        glyphs: vec![
+                        glyphs: ShapedGlyphs::from_vec(vec![
                             ShapedGlyph {
                                 id: GlyphId(0),
                                 position: point(px(0.0), px(0.0)),
@@ -1407,11 +1407,11 @@ mod tests {
                                 index: 2,
                                 is_emoji: false,
                             },
-                        ],
+                        ]),
                     },
                     ShapedRun {
                         font_id: FontId(1),
-                        glyphs: vec![
+                        glyphs: ShapedGlyphs::from_vec(vec![
                             ShapedGlyph {
                                 id: GlyphId(0),
                                 position: point(px(30.0), px(0.0)),
@@ -1430,7 +1430,7 @@ mod tests {
                                 index: 5,
                                 is_emoji: false,
                             },
-                        ],
+                        ]),
                     },
                 ],
                 len: 6,
@@ -1599,8 +1599,8 @@ mod tests {
         let mut runs = layout.runs.clone();
         // Multiplied, not summed, like the shaper positions glyphs exactly.
         let mut glyph_count = 0;
-        for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
-            glyph.position.x = advance * glyph_count as f32;
+        for position in runs.iter_mut().flat_map(|run| run.glyphs.positions_mut()) {
+            position.x = advance * glyph_count as f32;
             glyph_count += 1;
         }
         let width = advance * glyph_count as f32;
@@ -1684,7 +1684,7 @@ mod tests {
                 runs: vec![
                     ShapedRun {
                         font_id: FontId(3),
-                        glyphs: vec![
+                        glyphs: ShapedGlyphs::from_vec(vec![
                             ShapedGlyph {
                                 id: GlyphId(11),
                                 position: point(px(0.0), px(1.0)),
@@ -1703,11 +1703,11 @@ mod tests {
                                 index: 1,
                                 is_emoji: false,
                             },
-                        ],
+                        ]),
                     },
                     ShapedRun {
                         font_id: FontId(8),
-                        glyphs: vec![
+                        glyphs: ShapedGlyphs::from_vec(vec![
                             ShapedGlyph {
                                 id: GlyphId(21),
                                 position: point(px(25.0), px(1.0)),
@@ -1720,7 +1720,7 @@ mod tests {
                                 index: 7,
                                 is_emoji: false,
                             },
-                        ],
+                        ]),
                     },
                 ],
                 len: 10,

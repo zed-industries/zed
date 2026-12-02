@@ -65,6 +65,8 @@ struct DirectWriteState {
     font_info_cache: FxHashMap<usize, FontId>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
     layout_line_scratch: Vec<u16>,
+    glyph_utf16_starts: Vec<usize>,
+    index_converter: StringIndexConverter,
 }
 
 impl DirectWriteTextSystem {
@@ -117,6 +119,8 @@ impl DirectWriteTextSystem {
                 font_info_cache: FxHashMap::default(),
                 tab_intervals: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
+                glyph_utf16_starts: Vec::new(),
+                index_converter: StringIndexConverter::default(),
             }),
         })
     }
@@ -487,10 +491,7 @@ impl DirectWriteState {
                 tab_interval,
             )?;
             for mut run in segment_layout.runs {
-                for glyph in &mut run.glyphs {
-                    glyph.index += text_offset;
-                    glyph.position.x += layout.width;
-                }
+                run.glyphs.translate(text_offset, layout.width);
                 if let Some(last) = layout.runs.last_mut()
                     && last.font_id == run.font_id
                 {
@@ -608,10 +609,10 @@ impl DirectWriteState {
             }
 
             let mut runs = Vec::new();
+            self.index_converter.reset(text);
             let mut renderer_context = RendererContext {
                 text_system: self,
                 components,
-                index_converter: StringIndexConverter::new(text),
                 runs: &mut runs,
                 layout: &text_layout,
                 width: 0.0,
@@ -1223,7 +1224,6 @@ impl TextRenderer {
 struct RendererContext<'t, 'a, 'b> {
     text_system: &'t mut DirectWriteState,
     components: &'a DirectWriteComponents,
-    index_converter: StringIndexConverter,
     runs: &'b mut Vec<ShapedRun>,
     layout: &'b IDWriteTextLayout,
     width: f32,
@@ -1333,7 +1333,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
             // glyphs so LineLayout can map their byte indices to caret positions.
-            let mut glyphs = Vec::new();
+            let mut glyphs = ShapedGlyphs::default();
             for (offset, &character) in text.iter().enumerate() {
                 if character != u16::from(b'\t') {
                     continue;
@@ -1357,6 +1357,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     id: GlyphId(u32::from(space)),
                     position: point(px(metrics.left), px(0.0)),
                     index: context
+                        .text_system
                         .index_converter
                         .utf8_ix_for_utf16_ix(position as usize),
                     is_emoji: false,
@@ -1398,22 +1399,24 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 )?
             };
 
-            let glyph_utf16_starts = glyph_utf16_start_indices(cluster_map, glyph_count);
+            let glyph_utf16_starts = glyph_utf16_start_indices(
+                cluster_map,
+                glyph_count,
+                &mut context.text_system.glyph_utf16_starts,
+            );
             // DirectWrite reports runs in visual order. An odd bidi level means the
             // run is right-to-left: its glyphs are in logical order and extend
             // leftwards from the baseline origin.
             let is_rtl = glyphrun.bidiLevel % 2 == 1;
-            let run_advance = glyph_advances.iter().sum::<f32>();
             // The run's right edge comes from the baseline and the summed advances.
             // Glyph offsets only move where a glyph is drawn, not the pen position.
             let run_right = if is_rtl {
                 baselineoriginx
             } else {
-                baselineoriginx + run_advance
+                baselineoriginx + glyph_advances.iter().sum::<f32>()
             };
             let mut advance = 0.0;
-            let mut glyphs = Vec::with_capacity(glyph_count);
-            for (glyph_idx, glyph_id) in glyph_ids.iter().enumerate() {
+            let glyphs = glyph_ids.iter().enumerate().map(|(glyph_idx, glyph_id)| {
                 let id = GlyphId(*glyph_id as u32);
                 let is_emoji =
                     color_font && is_color_glyph(font_face, id, &context.components.factory);
@@ -1425,20 +1428,29 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     baselineoriginx + advance + offset.advanceOffset
                 };
                 let utf16_idx = desc.textPosition as usize + glyph_utf16_starts[glyph_idx];
-                glyphs.push(ShapedGlyph {
+                advance += glyph_advance;
+                ShapedGlyph {
                     id,
                     position: point(px(x), px(-offset.ascenderOffset)),
-                    index: context.index_converter.utf8_ix_for_utf16_ix(utf16_idx),
+                    index: context
+                        .text_system
+                        .index_converter
+                        .utf8_ix_for_utf16_ix(utf16_idx),
                     is_emoji,
-                });
-                advance += glyph_advance;
-            }
-            glyphs.sort_by(|a, b| {
-                a.position
-                    .x
-                    .partial_cmp(&b.position.x)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                }
             });
+            let glyphs = if is_rtl {
+                let mut glyphs: Vec<_> = glyphs.collect();
+                glyphs.sort_by(|a, b| {
+                    a.position
+                        .x
+                        .partial_cmp(&b.position.x)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                ShapedGlyphs::from_vec(glyphs)
+            } else {
+                glyphs.collect()
+            };
             context.width = context.width.max(run_right);
             context.runs.push(ShapedRun { font_id, glyphs });
         }
@@ -1515,6 +1527,7 @@ unsafe fn slice_from_nullable<'a, T>(
 
 /// Maps UTF-16 offsets to UTF-8 byte offsets in any order, since right-to-left
 /// glyph runs visit their clusters in descending text order.
+#[derive(Default)]
 struct StringIndexConverter {
     /// Empty for ASCII text, where UTF-16 and UTF-8 offsets are equal.
     utf16_to_utf8: Vec<usize>,
@@ -1522,27 +1535,16 @@ struct StringIndexConverter {
 }
 
 impl StringIndexConverter {
-    fn new(text: &str) -> Self {
+    fn reset(&mut self, text: &str) {
+        self.len = text.len();
+        self.utf16_to_utf8.clear();
         if text.is_ascii() {
-            return Self {
-                utf16_to_utf8: Vec::new(),
-                len: text.len(),
-            };
+            return;
         }
-        let mut utf16_to_utf8 = vec![text.len(); text.encode_utf16().count() + 1];
-        let mut utf16_ix = 0;
+        self.utf16_to_utf8.push(0);
         for (utf8_ix, c) in text.char_indices() {
-            let next_utf16_ix = utf16_ix + c.len_utf16();
-            let next_utf8_ix = utf8_ix + c.len_utf8();
-            utf16_to_utf8[utf16_ix] = utf8_ix;
-            for target_utf16_ix in utf16_ix + 1..=next_utf16_ix {
-                utf16_to_utf8[target_utf16_ix] = next_utf8_ix;
-            }
-            utf16_ix = next_utf16_ix;
-        }
-        Self {
-            utf16_to_utf8,
-            len: text.len(),
+            self.utf16_to_utf8
+                .extend(std::iter::repeat_n(utf8_ix + c.len_utf8(), c.len_utf16()));
         }
     }
 
@@ -1560,8 +1562,13 @@ impl StringIndexConverter {
 /// Returns the UTF-16 offset, relative to the run, of the cluster each glyph
 /// belongs to. Unlike walking the cluster map forwards, this also handles
 /// right-to-left runs, where cluster glyph indices descend.
-fn glyph_utf16_start_indices(cluster_map: &[u16], glyph_count: usize) -> Vec<usize> {
-    let mut glyph_utf16_starts = vec![usize::MAX; glyph_count];
+fn glyph_utf16_start_indices<'a>(
+    cluster_map: &[u16],
+    glyph_count: usize,
+    glyph_utf16_starts: &'a mut Vec<usize>,
+) -> &'a [usize] {
+    glyph_utf16_starts.clear();
+    glyph_utf16_starts.resize(glyph_count, usize::MAX);
     for (utf16_ix, &glyph_ix) in cluster_map.iter().enumerate() {
         if let Some(start) = glyph_utf16_starts.get_mut(glyph_ix as usize) {
             *start = (*start).min(utf16_ix);
@@ -1570,7 +1577,7 @@ fn glyph_utf16_start_indices(cluster_map: &[u16], glyph_count: usize) -> Vec<usi
 
     // Glyphs that don't start a cluster belong to the preceding glyph's cluster.
     let mut previous = 0;
-    for start in &mut glyph_utf16_starts {
+    for start in glyph_utf16_starts.iter_mut() {
         if *start == usize::MAX {
             *start = previous;
         } else {
@@ -2186,13 +2193,25 @@ mod tests {
 
     #[test]
     fn test_cluster_map() {
-        assert_eq!(glyph_utf16_start_indices(&[0], 1), [0]);
-        assert_eq!(glyph_utf16_start_indices(&[0, 1, 2], 3), [0, 1, 2]);
+        let mut scratch = Vec::new();
+        assert_eq!(glyph_utf16_start_indices(&[0], 1, &mut scratch), [0]);
+        assert_eq!(
+            glyph_utf16_start_indices(&[0, 1, 2], 3, &mut scratch),
+            [0, 1, 2]
+        );
         // 👨‍👩‍👧‍👦👩‍💻
         let cluster_map = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4];
-        assert_eq!(glyph_utf16_start_indices(&cluster_map, 5), [0, 0, 0, 0, 11]);
+        assert_eq!(
+            glyph_utf16_start_indices(&cluster_map, 5, &mut scratch),
+            [0, 0, 0, 0, 11]
+        );
         // 👩‍💻
-        assert_eq!(glyph_utf16_start_indices(&[0, 0, 0, 0, 0], 1), [0]);
+        let allocation = scratch.as_ptr();
+        assert_eq!(
+            glyph_utf16_start_indices(&[0, 0, 0, 0, 0], 1, &mut scratch),
+            [0]
+        );
+        assert_eq!(scratch.as_ptr(), allocation);
     }
 
     #[test]
@@ -2203,6 +2222,9 @@ mod tests {
             ..Default::default()
         })?;
         let font_size = px(16.0);
+        let tab_interval = platform_text_system
+            .layout_line("    ", font_size, &[FontRun { font_id, len: 4 }])
+            .width;
         // Each case lists the logical character positions in left-to-right visual
         // order. Lines have a left-to-right base direction.
         for (text, visual_char_order) in [
@@ -2249,6 +2271,7 @@ mod tests {
                     font_size.as_f32(),
                     &platform_text_system.components.locale,
                 )?;
+                format.SetIncrementalTabStop(tab_interval.as_f32())?;
                 platform_text_system
                     .components
                     .factory
@@ -2273,26 +2296,35 @@ mod tests {
 
     #[test]
     fn test_cluster_map_handles_rtl_clusters() {
+        let mut scratch = Vec::new();
         assert_eq!(
-            glyph_utf16_start_indices(&[4, 3, 2, 1, 0], 5),
+            glyph_utf16_start_indices(&[4, 3, 2, 1, 0], 5, &mut scratch),
             [4, 3, 2, 1, 0]
         );
-        assert_eq!(glyph_utf16_start_indices(&[2, 2, 0], 3), [2, 2, 0]);
+        assert_eq!(
+            glyph_utf16_start_indices(&[2, 2, 0], 3, &mut scratch),
+            [2, 2, 0]
+        );
     }
 
     #[test]
     fn test_string_index_converter_handles_descending_utf16_indices() {
         let text = "a😀ب";
-        let converter = StringIndexConverter::new(text);
+        let mut converter = StringIndexConverter::default();
+        converter.reset(text);
         assert_eq!(converter.utf8_ix_for_utf16_ix(4), text.len());
         assert_eq!(converter.utf8_ix_for_utf16_ix(3), "a😀".len());
         assert_eq!(converter.utf8_ix_for_utf16_ix(2), "a😀".len());
         assert_eq!(converter.utf8_ix_for_utf16_ix(1), "a".len());
         assert_eq!(converter.utf8_ix_for_utf16_ix(99), text.len());
 
-        let converter = StringIndexConverter::new("abc");
+        let capacity = converter.utf16_to_utf8.capacity();
+        converter.reset("abc");
         assert_eq!(converter.utf8_ix_for_utf16_ix(2), 2);
         assert_eq!(converter.utf8_ix_for_utf16_ix(1), 1);
         assert_eq!(converter.utf8_ix_for_utf16_ix(99), 3);
+        converter.reset("é");
+        assert_eq!(converter.utf8_ix_for_utf16_ix(1), 2);
+        assert_eq!(converter.utf16_to_utf8.capacity(), capacity);
     }
 }
