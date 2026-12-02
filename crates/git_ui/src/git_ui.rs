@@ -8,26 +8,28 @@ mod blame_ui;
 pub mod clone;
 
 use git::{
-    Oid,
+    Oid, normalize_branch_name,
     repository::{Branch, CommitDetails, Upstream, UpstreamTracking, UpstreamTrackingStatus},
     status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
 };
 use gpui::{
     App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    SharedString, Subscription, Task, TaskExt, WeakEntity, Window,
+    SharedString, Subscription, Task, WeakEntity, Window,
 };
 use menu::{Cancel, Confirm};
 use notifications::status_toast::StatusToast;
-use project::git_store::Repository;
+use project::git_store::{
+    Repository,
+    diff_buffer_list::{DiffBase, DiffBufferList},
+};
 use project_diff::ProjectDiff;
 use time::OffsetDateTime;
 use ui::{ButtonLike, ContextMenu, ElevationIndex, PopoverMenuHandle, TintColor, prelude::*};
 use util::ResultExt as _;
 use workspace::{
-    ModalView, OpenMode, Workspace,
+    ModalView, Workspace,
     notifications::{DetachAndPromptErr, NotifyTaskExt},
 };
-use zed_actions;
 
 use crate::{
     commit_view::CommitView,
@@ -49,6 +51,7 @@ pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
 mod git_runtime_diagnostics;
+mod git_timestamp;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
@@ -149,33 +152,12 @@ pub fn init(cx: &mut App) {
 
         workspace.register_action(
             |workspace, action: &zed_actions::OpenWorktreeInNewWindow, window, cx| {
-                let path = action.path.clone();
-                let is_remote = !workspace.project().read(cx).is_local();
-
-                if is_remote {
-                    let connection_options =
-                        workspace.project().read(cx).remote_connection_options(cx);
-                    let app_state = workspace.app_state().clone();
-                    let workspace_handle = workspace.weak_handle();
-                    cx.spawn_in(window, async move |_, cx| {
-                        if let Some(connection_options) = connection_options {
-                            git_ui_core::worktree_picker::open_remote_worktree(
-                                connection_options,
-                                vec![path],
-                                app_state,
-                                workspace_handle,
-                                cx,
-                            )
-                            .await?;
-                        }
-                        anyhow::Ok(())
-                    })
-                    .detach_and_log_err(cx);
-                } else {
-                    workspace
-                        .open_workspace_for_paths(OpenMode::NewWindow, vec![path], window, cx)
-                        .detach_and_log_err(cx);
-                }
+                git_ui_core::worktree_picker::open_worktree_paths_in_new_window(
+                    workspace,
+                    vec![action.path.clone()],
+                    window,
+                    cx,
+                );
             },
         );
 
@@ -337,12 +319,13 @@ pub fn init(cx: &mut App) {
         workspace.register_action_renderer(|div, workspace, _window, cx| {
             div.when_some(
                 file_diff_entry(workspace, cx),
-                |div, (entry, repository)| {
+                |div, (entry, repository, diff_base)| {
                     let workspace = workspace.weak_handle();
                     div.on_action(move |_: &git::OpenFileDiff, window, cx| {
                         open_file_diff(
                             entry.clone(),
                             repository.clone(),
+                            diff_base.clone(),
                             workspace.clone(),
                             window,
                             cx,
@@ -375,12 +358,13 @@ pub fn init(cx: &mut App) {
 fn open_file_diff(
     entry: GitStatusEntry,
     repository: Entity<Repository>,
+    diff_base: DiffBase,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        SoloDiffView::open_or_focus(entry, repository, workspace.clone(), window, cx)
+        SoloDiffView::open_or_focus(entry, repository, diff_base, workspace.clone(), window, cx)
             .detach_and_notify_err(workspace, window, cx);
     });
 }
@@ -388,7 +372,7 @@ fn open_file_diff(
 fn file_diff_entry(
     workspace: &Workspace,
     cx: &App,
-) -> Option<(GitStatusEntry, Entity<Repository>)> {
+) -> Option<(GitStatusEntry, Entity<Repository>, DiffBase)> {
     let project_path = workspace.active_item(cx)?.project_path(cx)?;
 
     workspace
@@ -401,6 +385,27 @@ fn file_diff_entry(
                 .read(cx)
                 .project_path_to_repo_path(&project_path, cx)?;
             let status_entry = repository.read(cx).status_for_path(&repo_path)?;
+            // Panel selection can point at a different section after switching
+            // diff tabs, so prefer the active view's base.
+            let diff_base = workspace
+                .active_item_as::<SoloDiffView>(cx)
+                .and_then(|solo_diff| {
+                    solo_diff
+                        .read(cx)
+                        .diff_base_for_repo_path(repository, &repo_path, cx)
+                })
+                .or_else(|| {
+                    let diff_list = workspace.active_item_as::<DiffBufferList>(cx)?;
+                    let diff_list = diff_list.read(cx);
+                    match diff_list.diff_base() {
+                        diff_base @ (DiffBase::Head | DiffBase::Index | DiffBase::Staged) => {
+                            Some(diff_base.clone())
+                        }
+                        // SoloDiffView does not load merge-base diffs.
+                        DiffBase::Merge { .. } => None,
+                    }
+                })
+                .unwrap_or(DiffBase::Head);
             Some((
                 GitStatusEntry {
                     repo_path,
@@ -409,6 +414,7 @@ fn file_diff_entry(
                     diff_stat: status_entry.diff_stat,
                 },
                 repository.clone(),
+                diff_base,
             ))
         })
 }
@@ -449,6 +455,7 @@ struct RenameBranchModal {
     current_branch: SharedString,
     editor: Entity<Editor>,
     repo: Entity<Repository>,
+    _editor_subscription: Subscription,
 }
 
 impl RenameBranchModal {
@@ -463,10 +470,16 @@ impl RenameBranchModal {
             editor.set_text(current_branch.clone(), window, cx);
             editor
         });
+        let editor_subscription = cx.subscribe(&editor, |_, _, event, cx| {
+            if let editor::EditorEvent::BufferEdited = event {
+                cx.notify();
+            }
+        });
         Self {
             current_branch: current_branch.into(),
             editor,
             repo,
+            _editor_subscription: editor_subscription,
         }
     }
 
@@ -475,7 +488,7 @@ impl RenameBranchModal {
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        let new_name = self.editor.read(cx).text(cx);
+        let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
         if new_name.is_empty() || new_name == self.current_branch.as_ref() {
             cx.emit(DismissEvent);
             return;
@@ -510,6 +523,7 @@ impl Focusable for RenameBranchModal {
 
 impl Render for RenameBranchModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
         v_flex()
             .key_context("RenameBranchModal")
             .on_action(cx.listener(Self::cancel))
@@ -529,7 +543,21 @@ impl Render for RenameBranchModal {
                             .size(HeadlineSize::XSmall),
                     ),
             )
-            .child(div().px_3().pb_3().w_full().child(self.editor.clone()))
+            .child(
+                v_flex()
+                    .px_3()
+                    .pb_3()
+                    .w_full()
+                    .gap_2()
+                    .child(self.editor.clone())
+                    .child(
+                        Label::new(new_name)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .single_line()
+                            .truncate(),
+                    ),
+            )
     }
 }
 
@@ -823,8 +851,7 @@ impl RefPickerModal {
                                 details.sha.to_string(),
                                 repo.downgrade(),
                                 workspace.weak_handle(),
-                                None,
-                                None,
+                                Default::default(),
                                 window,
                                 cx,
                             );
@@ -1219,7 +1246,6 @@ mod remote_button {
             })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn split_button(
         id: SharedString,
         left_label: impl Into<SharedString>,

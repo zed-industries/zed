@@ -28,6 +28,22 @@ Set [`preview_tabs.enable_preview_from_project_panel`](./reference/all-settings.
 to `false` to open permanent tabs with a single click or {#action project_panel::Open}
 ({#kb project_panel::Open}).
 
+On macOS, {#action project_panel::QuickLook} (<kbd>cmd-y</kbd>)
+previews the selected local file with Quick Look.
+Press the same shortcut again or press `Escape` to close the preview.
+You can also choose **Quick Look** from the file's context menu.
+To use Space for Quick Look on files and keep using Space to expand or collapse
+folders, add this binding to your keymap.
+
+```json [keymap]
+[
+  {
+    "context": "ProjectPanel && not_editing && quick_look_available",
+    "bindings": { "space": "project_panel::QuickLook" }
+  }
+]
+```
+
 ### Auto-reveal
 
 By default, switching to a file in the editor will automatically highlight it in the
@@ -104,8 +120,8 @@ suffix, the rename editor opens automatically so you can adjust the name.
 
 ### Duplicate
 
-{#action project_panel::Duplicate} ({#kb project_panel::Duplicate}) copies and
-pastes the selected entries in one step.
+{#action project_panel::Duplicate} ({#kb project_panel::Duplicate}) duplicates
+the selected entries without changing the clipboard.
 
 ### Trash and Delete
 
@@ -180,6 +196,10 @@ The `project_panel.sort_order` setting controls name comparison:
 - `"upper"` — uppercase names grouped first, then lowercase.
 - `"lower"` — lowercase names grouped first, then uppercase.
 - `"unicode"` — raw Unicode codepoint order with no case folding.
+- `"extension"` — files grouped by extension (case-insensitive, last suffix
+  only), with extensionless files, including dotfiles such as `.gitignore`,
+  first. Dotfiles with a further suffix, such as `.config.json`, keep that
+  extension. Files with the same extension are sorted by name.
 
 ## Other Actions
 

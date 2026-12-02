@@ -17,8 +17,8 @@ use text::{BufferId, OffsetRangeExt as _, ToOffset as _, ToPoint as _};
 use ui::{Clickable as _, Color, IconButton, IconSize, Toggleable as _};
 
 use crate::{
-    CodeActionSource, Editor, EditorSettings, EditorStyle, RangeToAnchorExt, SpawnNearestTask,
-    ToggleCodeActions, UPDATE_DEBOUNCE,
+    CodeActionSource, Editor, EditorSettings, EditorSnapshot, EditorStyle, RangeToAnchorExt,
+    SpawnNearestTask, ToggleCodeActions, UPDATE_DEBOUNCE,
     display_map::{DisplayPoint, DisplayRow},
 };
 
@@ -459,10 +459,8 @@ impl Editor {
     pub(crate) fn runnable_task_key_for_display_row(
         &self,
         display_row: DisplayRow,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        snapshot: &EditorSnapshot,
     ) -> Option<(BufferId, BufferRow)> {
-        let snapshot = self.snapshot(window, cx);
         let multibuffer_row =
             MultiBufferRow(DisplayPoint::new(display_row, 0).to_point(&snapshot).row);
         let (buffer_snapshot, range) = snapshot

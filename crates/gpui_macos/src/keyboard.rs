@@ -1,13 +1,13 @@
-use collections::HashMap;
-use std::ffi::{CStr, c_void};
+use gpui_util::collections::FxHashMap;
+use std::ffi::c_void;
 
-use objc::{msg_send, runtime::Object, sel, sel_impl};
+use objc2::msg_send;
 
 use gpui::{KeybindingKeystroke, Keystroke, PlatformKeyboardLayout, PlatformKeyboardMapper};
 
 use crate::{
-    TISCopyCurrentKeyboardLayoutInputSource, TISGetInputSourceProperty, kTISPropertyInputSourceID,
-    kTISPropertyLocalizedName,
+    NSStringExt, TISCopyCurrentKeyboardLayoutInputSource, TISGetInputSourceProperty,
+    kTISPropertyInputSourceID, kTISPropertyLocalizedName,
 };
 
 pub(crate) struct MacKeyboardLayout {
@@ -16,7 +16,7 @@ pub(crate) struct MacKeyboardLayout {
 }
 
 pub(crate) struct MacKeyboardMapper {
-    key_equivalents: Option<HashMap<char, char>>,
+    key_equivalents: Option<FxHashMap<char, char>>,
 }
 
 impl PlatformKeyboardLayout for MacKeyboardLayout {
@@ -45,7 +45,7 @@ impl PlatformKeyboardMapper for MacKeyboardMapper {
         KeybindingKeystroke::from_keystroke(keystroke)
     }
 
-    fn get_key_equivalents(&self) -> Option<&HashMap<char, char>> {
+    fn get_key_equivalents(&self) -> Option<&FxHashMap<char, char>> {
         self.key_equivalents.as_ref()
     }
 }
@@ -54,20 +54,26 @@ impl MacKeyboardLayout {
     pub(crate) fn new() -> Self {
         unsafe {
             let current_keyboard = TISCopyCurrentKeyboardLayoutInputSource();
+            if current_keyboard.is_null() {
+                return Self {
+                    id: String::new(),
+                    name: String::new(),
+                };
+            }
 
-            let id: *mut Object = TISGetInputSourceProperty(
+            let id = TISGetInputSourceProperty(
                 current_keyboard,
                 kTISPropertyInputSourceID as *const c_void,
-            );
-            let id: *const std::os::raw::c_char = msg_send![id, UTF8String];
-            let id = CStr::from_ptr(id).to_str().unwrap().to_string();
+            )
+            .to_str()
+            .to_string();
 
-            let name: *mut Object = TISGetInputSourceProperty(
+            let name = TISGetInputSourceProperty(
                 current_keyboard,
                 kTISPropertyLocalizedName as *const c_void,
-            );
-            let name: *const std::os::raw::c_char = msg_send![name, UTF8String];
-            let name = CStr::from_ptr(name).to_str().unwrap().to_string();
+            )
+            .to_str()
+            .to_string();
 
             let _: () = msg_send![current_keyboard, release];
 
@@ -108,7 +114,7 @@ impl MacKeyboardMapper {
 // output to remove languages with no mappings and other oddities, and converting it to a less verbose representation with:
 //  jq -s 'map(to_entries | map({key: .key, value: [(.value | to_entries | map(.key) | concat()), (.value | to_entries | map(.value) | concat())]}) | from_entries) | add'
 // From there I used multi-cursor to produce this match statement.
-fn get_key_equivalents(layout_id: &str) -> Option<HashMap<char, char>> {
+fn get_key_equivalents(layout_id: &str) -> Option<FxHashMap<char, char>> {
     let mappings: &[(char, char)] = match layout_id {
         "com.apple.keylayout.ABC-AZERTY" => &[
             ('!', '1'),
@@ -1235,28 +1241,28 @@ fn get_key_equivalents(layout_id: &str) -> Option<HashMap<char, char>> {
             ('~', '>'),
         ],
         "com.apple.keylayout.Spanish-ISO" => &[
-            ('"', '¨'),
+            ('"', '^'),
             ('#', '·'),
             ('&', '/'),
+            ('\'', '`'),
             ('(', ')'),
             (')', '='),
             ('*', '('),
-            ('.', 'ç'),
-            ('/', '.'),
-            (':', 'º'),
-            (';', '´'),
-            ('<', '¿'),
-            ('>', 'Ç'),
+            ('/', '\''),
+            (':', '¿'),
+            (';', '¡'),
+            ('<', ';'),
+            ('=', '*'),
+            ('>', ':'),
             ('@', '"'),
             ('[', 'ñ'),
-            ('\'', '`'),
-            ('\\', '\''),
-            (']', ';'),
+            ('\\', 'ç'),
+            (']', '´'),
             ('^', '&'),
             ('`', '<'),
             ('{', 'Ñ'),
-            ('|', '"'),
-            ('}', '`'),
+            ('|', 'Ç'),
+            ('}', '¨'),
             ('~', '>'),
         ],
         "com.apple.keylayout.Swedish" => &[
@@ -1498,5 +1504,5 @@ fn get_key_equivalents(layout_id: &str) -> Option<HashMap<char, char>> {
         _ => return None,
     };
 
-    Some(HashMap::from_iter(mappings.iter().cloned()))
+    Some(FxHashMap::from_iter(mappings.iter().cloned()))
 }
