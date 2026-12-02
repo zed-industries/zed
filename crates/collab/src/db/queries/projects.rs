@@ -627,6 +627,9 @@ impl Database {
                 &update.variant
                 && let Some(capabilities) = &metadata.capabilities
             {
+                #[cfg(feature = "test-support")]
+                self.run_test_hook(|options| &options.before_language_server_capabilities_update)
+                    .await;
                 language_server::Entity::update(language_server::ActiveModel {
                     project_id: ActiveValue::unchanged(project_id),
                     id: ActiveValue::unchanged(update.language_server_id as i64),
