@@ -4,7 +4,7 @@ use crate::{
     git_panel_settings::GitPanelSettings,
 };
 use anyhow::Result;
-use buffer_diff::BufferDiff;
+use buffer_diff::{BufferDiff, DiffIgnoreWhitespace};
 use collections::{HashMap, HashSet};
 use editor::{
     EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, actions::GoToHunk,
@@ -153,6 +153,13 @@ impl DiffMultibuffer {
             was_group_by = group_by;
             was_tree_view = tree_view;
             was_collapse_untracked_diff = is_collapse_untracked_diff;
+        })
+        .detach();
+        cx.observe_global_in::<DiffIgnoreWhitespace>(window, |this, window, cx| {
+            this._task = window.spawn(cx, {
+                let this = cx.weak_entity();
+                async |cx| Self::refresh(this, cx).await
+            });
         })
         .detach();
 
@@ -507,7 +514,7 @@ impl DiffMultibuffer {
         );
 
         let snapshot = display_buffer.read(cx).snapshot();
-        let diff_snapshot = diff.read(cx).snapshot(cx);
+        let diff_snapshot = diff.read(cx).display_snapshot(cx);
 
         let excerpt_ranges = {
             let diff_hunk_ranges = diff_snapshot

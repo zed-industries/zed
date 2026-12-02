@@ -1,6 +1,6 @@
 use crate::{git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings, git_status_icon};
 use anyhow::{Context as _, Result};
-use buffer_diff::DiffHunkSecondaryStatus;
+use buffer_diff::{DiffHunkSecondaryStatus, DiffIgnoreWhitespace};
 use editor::{
     DiffStyleControls, Direction, Editor, EditorEvent, EditorSettings, SplittableEditor,
     ToggleSplitDiff,
@@ -171,6 +171,12 @@ impl SoloDiffView {
                     cx.notify();
                 }
             });
+        let ignore_whitespace_subscription =
+            cx.observe_global::<DiffIgnoreWhitespace>(|this: &mut Self, cx| {
+                if !this.showing_full_file {
+                    this.update_excerpts(cx);
+                }
+            });
 
         Self {
             repository,
@@ -181,7 +187,10 @@ impl SoloDiffView {
             editor,
             workspace: workspace.downgrade(),
             showing_full_file,
-            _settings_subscription: settings_subscription,
+            _settings_subscription: Subscription::join(
+                settings_subscription,
+                ignore_whitespace_subscription,
+            ),
         }
     }
 
@@ -223,7 +232,7 @@ impl SoloDiffView {
     ) -> Vec<Range<Point>> {
         let buffer = buffer.read(cx);
         diff.read(cx)
-            .snapshot(cx)
+            .display_snapshot(cx)
             .hunks_intersecting_range(
                 Anchor::min_for_buffer(buffer.remote_id())
                     ..Anchor::max_for_buffer(buffer.remote_id()),
@@ -238,6 +247,13 @@ impl SoloDiffView {
             return;
         }
 
+        self.showing_full_file = showing_full_file;
+        self.update_excerpts(cx);
+        cx.notify();
+    }
+
+    fn update_excerpts(&mut self, cx: &mut Context<Self>) {
+        let showing_full_file = self.showing_full_file;
         let (ranges, context_line_count) =
             Self::excerpt_ranges(&self.buffer, &self.diff, showing_full_file, cx);
 
@@ -256,9 +272,6 @@ impl SoloDiffView {
                 editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
             });
         });
-
-        self.showing_full_file = showing_full_file;
-        cx.notify();
     }
 
     fn matches(&self, repository: &Entity<Repository>, repo_path: &RepoPath, cx: &App) -> bool {
@@ -717,8 +730,116 @@ struct SoloDiffButtonStates {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use fs::FakeFs;
+    use gpui::{TestAppContext, VisualTestContext};
     use multi_buffer::MultiBufferRow;
+    use serde_json::json;
+    use settings::FileDiffSettingsContent;
+    use util::path;
+    use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    async fn test_toggling_ignore_whitespace_restores_hunks(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            crate::init(cx);
+        });
+
+        let head_text = (0..100)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        let current_text = head_text
+            .replace("line 10\n", "    line 10\n")
+            .replace("line 90\n", "changed line 90\n");
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "file.txt": current_text }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(path!("/project/.git").as_ref(), &[("file.txt", head_text)]);
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project
+            .read_with(cx, |project, cx| project.active_repository(cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/file.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let diff = project
+            .update(cx, |project, cx| {
+                project.open_uncommitted_diff(buffer.clone(), cx)
+            })
+            .await
+            .unwrap();
+        let view = cx.new_window_entity(|window, cx| {
+            SoloDiffView::new(
+                project.clone(),
+                repository,
+                RepoPath::new("file.txt").unwrap(),
+                buffer,
+                diff,
+                workspace,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let shows_row = |row: u32, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                view.editor
+                    .read(cx)
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .row_infos(MultiBufferRow(0))
+                    .any(|info| info.buffer_row == Some(row))
+            })
+        };
+        let set_ignore_whitespace = |ignore_whitespace: bool, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.editor.diff_view_ignore_whitespace = Some(ignore_whitespace);
+                    });
+                });
+            });
+            cx.run_until_parked();
+        };
+
+        assert!(shows_row(10, cx));
+        assert!(shows_row(90, cx));
+
+        set_ignore_whitespace(true, cx);
+        assert!(!shows_row(10, cx));
+        assert!(shows_row(90, cx));
+
+        set_ignore_whitespace(false, cx);
+        assert!(shows_row(10, cx));
+        assert!(shows_row(90, cx));
+    }
 
     #[gpui::test]
     fn test_changes_only_multibuffer_has_one_buffer_and_expand_controls(cx: &mut TestAppContext) {

@@ -2239,6 +2239,21 @@ impl BufferDiff {
             .map_or((0, 0), |diff_snapshot| diff_snapshot.changed_row_counts())
     }
 
+    pub fn display_snapshot(&self, cx: &App) -> BufferDiffSnapshot {
+        let mut snapshot = self.snapshot(cx);
+        if DiffIgnoreWhitespace::enabled(cx) {
+            snapshot.hunks = SumTree::from_iter(
+                snapshot
+                    .hunks
+                    .iter()
+                    .filter(|hunk| !hunk.whitespace_only)
+                    .cloned(),
+                &snapshot.buffer_snapshot,
+            );
+        }
+        snapshot
+    }
+
     pub fn snapshot(&self, cx: &App) -> BufferDiffSnapshot {
         let mut snapshot = self.diff_snapshot.clone().unwrap_or_else(|| {
             let base_text = self.base_text_buffer.read(cx).snapshot();
