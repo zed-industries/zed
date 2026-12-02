@@ -1,4 +1,10 @@
 //! System notifications as Windows toast notifications.
+//!
+//! Toast calls are cross-process COM calls, and COM dispatches window
+//! messages while the UI thread waits on them. They therefore run on a
+//! foreground task of their own rather than inline: made from inside an app
+//! update, they would run GPUI's window procedure while the app is borrowed,
+//! and those messages' handling would fail.
 
 use gpui_util::collections::FxHashMap;
 use std::cell::RefCell;
@@ -7,10 +13,11 @@ use std::hash::{Hash as _, Hasher as _};
 use std::rc::Rc;
 
 use futures::StreamExt as _;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use gpui::{
     ForegroundExecutor, SharedString, SystemNotification, SystemNotificationResponse, Task,
 };
+use gpui_util::ResultExt as _;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{
@@ -21,21 +28,43 @@ use windows::core::{IInspectable, Interface as _, h};
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
 
 pub(crate) struct SystemNotificationState {
-    notifier: Option<ToastNotifier>,
-    active_toasts: FxHashMap<SharedString, ToastNotification>,
-    response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
+    toast_commands: mpsc::UnboundedSender<ToastCommand>,
+    _toast_task: Task<()>,
     response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
     callback: ResponseCallback,
     _response_task: Option<Task<()>>,
 }
 
+enum ToastCommand {
+    Show {
+        has_package_identity: bool,
+        app_identity: Option<(String, String)>,
+        notification: SystemNotification,
+    },
+    Dismiss {
+        tag: SharedString,
+        dismissed: oneshot::Sender<()>,
+    },
+}
+
+struct Toasts {
+    notifier: Option<ToastNotifier>,
+    active_toasts: FxHashMap<SharedString, ToastNotification>,
+    response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
+}
+
 impl SystemNotificationState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(executor: &ForegroundExecutor) -> Self {
         let (response_sender, response_receiver) = mpsc::unbounded();
-        Self {
+        let (toast_commands, commands) = mpsc::unbounded();
+        let toasts = Toasts {
             notifier: None,
             active_toasts: FxHashMap::default(),
             response_sender,
+        };
+        Self {
+            toast_commands,
+            _toast_task: executor.spawn(toasts.run(commands)),
             response_receiver: Some(response_receiver),
             callback: Rc::new(RefCell::new(None)),
             _response_task: None,
@@ -43,6 +72,82 @@ impl SystemNotificationState {
     }
 
     pub(crate) fn show(
+        &self,
+        has_package_identity: bool,
+        app_identity: Option<(String, String)>,
+        notification: SystemNotification,
+    ) {
+        self.toast_commands
+            .unbounded_send(ToastCommand::Show {
+                has_package_identity,
+                app_identity,
+                notification,
+            })
+            .log_err();
+    }
+
+    pub(crate) fn dismiss(&self, executor: &ForegroundExecutor, tag: &str) -> Task<()> {
+        let (dismissed_sender, dismissed) = oneshot::channel();
+        self.toast_commands
+            .unbounded_send(ToastCommand::Dismiss {
+                tag: SharedString::from(tag.to_owned()),
+                dismissed: dismissed_sender,
+            })
+            .log_err();
+        executor.spawn(async move {
+            dismissed.await.ok();
+        })
+    }
+
+    pub(crate) fn on_response(
+        &mut self,
+        executor: &ForegroundExecutor,
+        callback: Box<dyn FnMut(SystemNotificationResponse)>,
+    ) {
+        *self.callback.borrow_mut() = Some(callback);
+
+        if let Some(mut receiver) = self.response_receiver.take() {
+            let callback = self.callback.clone();
+            self._response_task = Some(executor.spawn(async move {
+                while let Some(response) = receiver.next().await {
+                    // Take the callback out for the call: it may re-enter the
+                    // platform (e.g. to dismiss the notification it was told
+                    // about) or replace itself.
+                    let taken = callback.borrow_mut().take();
+                    if let Some(mut taken) = taken {
+                        taken(response);
+                        callback.borrow_mut().get_or_insert(taken);
+                    }
+                }
+            }));
+        }
+    }
+}
+
+impl Toasts {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<ToastCommand>) {
+        while let Some(command) = commands.next().await {
+            match command {
+                ToastCommand::Show {
+                    has_package_identity,
+                    app_identity,
+                    notification,
+                } => {
+                    let app_identity = app_identity
+                        .as_ref()
+                        .map(|(identifier, name)| (identifier.as_str(), name.as_str()));
+                    self.show(has_package_identity, app_identity, notification)
+                        .log_err();
+                }
+                ToastCommand::Dismiss { tag, dismissed } => {
+                    self.dismiss(&tag);
+                    dismissed.send(()).ok();
+                }
+            }
+        }
+    }
+
+    fn show(
         &mut self,
         has_package_identity: bool,
         app_identity: Option<(&str, &str)>,
@@ -91,7 +196,7 @@ impl SystemNotificationState {
         Ok(())
     }
 
-    pub(crate) fn dismiss(&mut self, tag: &str) {
+    fn dismiss(&mut self, tag: &str) {
         let Some(toast) = self.active_toasts.remove(tag) else {
             return;
         };
@@ -100,30 +205,6 @@ impl SystemNotificationState {
         };
         if let Err(error) = notifier.Hide(&toast) {
             log::warn!("failed to dismiss system notification: {error}");
-        }
-    }
-
-    pub(crate) fn on_response(
-        &mut self,
-        executor: &ForegroundExecutor,
-        callback: Box<dyn FnMut(SystemNotificationResponse)>,
-    ) {
-        *self.callback.borrow_mut() = Some(callback);
-
-        if let Some(mut receiver) = self.response_receiver.take() {
-            let callback = self.callback.clone();
-            self._response_task = Some(executor.spawn(async move {
-                while let Some(response) = receiver.next().await {
-                    // Take the callback out for the call: it may re-enter the
-                    // platform (e.g. to dismiss the notification it was told
-                    // about) or replace itself.
-                    let taken = callback.borrow_mut().take();
-                    if let Some(mut taken) = taken {
-                        taken(response);
-                        callback.borrow_mut().get_or_insert(taken);
-                    }
-                }
-            }));
         }
     }
 
