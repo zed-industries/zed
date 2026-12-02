@@ -1,9 +1,9 @@
 //! System notifications as Windows toast notifications.
 //!
 //! Toast calls are cross-process COM calls, and COM dispatches window
-//! messages while the UI thread waits on them. Each call therefore runs in a
-//! foreground task of its own rather than inline: made from inside an app
-//! update, it would run GPUI's window procedure while the app is borrowed,
+//! messages while the UI thread waits on them. They therefore run on a
+//! foreground task of their own rather than inline: made from inside an app
+//! update, they would run GPUI's window procedure while the app is borrowed,
 //! and those messages' handling would fail.
 
 use gpui_util::collections::FxHashMap;
@@ -17,6 +17,7 @@ use futures::channel::{mpsc, oneshot};
 use gpui::{
     ForegroundExecutor, SharedString, SystemNotification, SystemNotificationResponse, Task,
 };
+use gpui_util::ResultExt as _;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{
@@ -27,26 +28,43 @@ use windows::core::{IInspectable, Interface as _, h};
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
 
 pub(crate) struct SystemNotificationState {
-    toasts: Rc<RefCell<Toasts>>,
-    response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
+    toast_commands: mpsc::UnboundedSender<ToastCommand>,
+    _toast_task: Task<()>,
     response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
     callback: ResponseCallback,
     _response_task: Option<Task<()>>,
 }
 
-/// The toast state shared with the tasks that make the toast calls.
-#[derive(Default)]
+enum ToastCommand {
+    Show {
+        has_package_identity: bool,
+        app_identity: Option<(String, String)>,
+        notification: SystemNotification,
+    },
+    Dismiss {
+        tag: SharedString,
+        dismissed: oneshot::Sender<()>,
+    },
+}
+
 struct Toasts {
     notifier: Option<ToastNotifier>,
-    active: FxHashMap<SharedString, ToastNotification>,
+    active_toasts: FxHashMap<SharedString, ToastNotification>,
+    response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
 }
 
 impl SystemNotificationState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(executor: &ForegroundExecutor) -> Self {
         let (response_sender, response_receiver) = mpsc::unbounded();
-        Self {
-            toasts: Rc::default(),
+        let (toast_commands, commands) = mpsc::unbounded();
+        let toasts = Toasts {
+            notifier: None,
+            active_toasts: FxHashMap::default(),
             response_sender,
+        };
+        Self {
+            toast_commands,
+            _toast_task: executor.spawn(toasts.run(commands)),
             response_receiver: Some(response_receiver),
             callback: Rc::new(RefCell::new(None)),
             _response_task: None,
@@ -55,43 +73,29 @@ impl SystemNotificationState {
 
     pub(crate) fn show(
         &self,
-        executor: &ForegroundExecutor,
         has_package_identity: bool,
         app_identity: Option<(String, String)>,
         notification: SystemNotification,
     ) {
-        let toasts = self.toasts.clone();
-        let sender = self.response_sender.clone();
-        executor
-            .spawn(async move {
-                let app_identity = app_identity
-                    .as_ref()
-                    .map(|(identifier, name)| (identifier.as_str(), name.as_str()));
-                if let Err(error) = show_toast(
-                    &toasts,
-                    has_package_identity,
-                    app_identity,
-                    notification,
-                    sender,
-                ) {
-                    log::error!("failed to show system notification: {error}");
-                }
+        self.toast_commands
+            .unbounded_send(ToastCommand::Show {
+                has_package_identity,
+                app_identity,
+                notification,
             })
-            .detach();
+            .log_err();
     }
 
-    /// Hides the toast tagged `tag`; dropping the task does not cancel that.
-    pub(crate) fn dismiss(&self, executor: &ForegroundExecutor, tag: SharedString) -> Task<()> {
-        let toasts = self.toasts.clone();
-        let (hidden_sender, hidden) = oneshot::channel();
-        executor
-            .spawn(async move {
-                hide_toast(&toasts, &tag);
-                hidden_sender.send(()).ok();
+    pub(crate) fn dismiss(&self, executor: &ForegroundExecutor, tag: &str) -> Task<()> {
+        let (dismissed_sender, dismissed) = oneshot::channel();
+        self.toast_commands
+            .unbounded_send(ToastCommand::Dismiss {
+                tag: SharedString::from(tag.to_owned()),
+                dismissed: dismissed_sender,
             })
-            .detach();
+            .log_err();
         executor.spawn(async move {
-            hidden.await.ok();
+            dismissed.await.ok();
         })
     }
 
@@ -120,94 +124,116 @@ impl SystemNotificationState {
     }
 }
 
-fn show_toast(
-    toasts: &RefCell<Toasts>,
-    has_package_identity: bool,
-    app_identity: Option<(&str, &str)>,
-    notification: SystemNotification,
-    sender: mpsc::UnboundedSender<SystemNotificationResponse>,
-) -> windows::core::Result<()> {
-    let existing = toasts.borrow().notifier.clone();
-    let notifier = match existing {
-        Some(notifier) => notifier,
-        None => {
-            let Some(notifier) = create_notifier(has_package_identity, app_identity)? else {
-                return Ok(());
-            };
-            toasts.borrow_mut().notifier = Some(notifier.clone());
-            notifier
+impl Toasts {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<ToastCommand>) {
+        while let Some(command) = commands.next().await {
+            match command {
+                ToastCommand::Show {
+                    has_package_identity,
+                    app_identity,
+                    notification,
+                } => {
+                    let app_identity = app_identity
+                        .as_ref()
+                        .map(|(identifier, name)| (identifier.as_str(), name.as_str()));
+                    self.show(has_package_identity, app_identity, notification)
+                        .log_err();
+                }
+                ToastCommand::Dismiss { tag, dismissed } => {
+                    self.dismiss(&tag);
+                    dismissed.send(()).ok();
+                }
+            }
         }
-    };
-
-    let document = toast_document(&notification)?;
-    let toast = ToastNotification::CreateToastNotification(&document)?;
-    // Windows caps toast tags at 64 characters (post-Creators Update),
-    // so hash the arbitrary GPUI tag down to a fixed-width value.
-    let tag = {
-        let mut hasher = DefaultHasher::new();
-        notification.tag.hash(&mut hasher);
-        format!("{:016x}", hasher.finish())
-    };
-    toast.SetTag(&tag.into())?;
-
-    let response_tag = notification.tag.clone();
-    toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
-        move |_sender, arguments| {
-            let action_id = arguments
-                .as_ref()
-                .and_then(|arguments| arguments.cast::<ToastActivatedEventArgs>().ok())
-                .and_then(|arguments| arguments.Arguments().ok())
-                .filter(|arguments| !arguments.is_empty())
-                .map(|arguments| SharedString::from(arguments.to_string()));
-            sender
-                .unbounded_send(SystemNotificationResponse {
-                    tag: response_tag.clone(),
-                    action_id,
-                })
-                .ok();
-            Ok(())
-        },
-    ))?;
-
-    let previous = toasts
-        .borrow_mut()
-        .active
-        .insert(notification.tag, toast.clone());
-    if let Some(previous) = previous {
-        notifier.Hide(&previous)?;
     }
-    notifier.Show(&toast)
-}
 
-fn hide_toast(toasts: &RefCell<Toasts>, tag: &str) {
-    let (toast, notifier) = {
-        let mut toasts = toasts.borrow_mut();
-        (toasts.active.remove(tag), toasts.notifier.clone())
-    };
-    let (Some(toast), Some(notifier)) = (toast, notifier) else {
-        return;
-    };
-    if let Err(error) = notifier.Hide(&toast) {
-        log::warn!("failed to dismiss system notification: {error}");
-    }
-}
+    fn show(
+        &mut self,
+        has_package_identity: bool,
+        app_identity: Option<(&str, &str)>,
+        notification: SystemNotification,
+    ) -> windows::core::Result<()> {
+        let Some(notifier) = self.notifier(has_package_identity, app_identity)? else {
+            return Ok(());
+        };
 
-fn create_notifier(
-    has_package_identity: bool,
-    app_identity: Option<(&str, &str)>,
-) -> windows::core::Result<Option<ToastNotifier>> {
-    if has_package_identity {
-        return ToastNotificationManager::CreateToastNotifier().map(Some);
+        let document = toast_document(&notification)?;
+        let toast = ToastNotification::CreateToastNotification(&document)?;
+        // Windows caps toast tags at 64 characters (post-Creators Update),
+        // so hash the arbitrary GPUI tag down to a fixed-width value.
+        let tag = {
+            let mut hasher = DefaultHasher::new();
+            notification.tag.hash(&mut hasher);
+            format!("{:016x}", hasher.finish())
+        };
+        toast.SetTag(&tag.into())?;
+
+        let sender = self.response_sender.clone();
+        let response_tag = notification.tag.clone();
+        toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+            move |_sender, arguments| {
+                let action_id = arguments
+                    .as_ref()
+                    .and_then(|arguments| arguments.cast::<ToastActivatedEventArgs>().ok())
+                    .and_then(|arguments| arguments.Arguments().ok())
+                    .filter(|arguments| !arguments.is_empty())
+                    .map(|arguments| SharedString::from(arguments.to_string()));
+                sender
+                    .unbounded_send(SystemNotificationResponse {
+                        tag: response_tag.clone(),
+                        action_id,
+                    })
+                    .ok();
+                Ok(())
+            },
+        ))?;
+
+        if let Some(previous) = self.active_toasts.remove(&notification.tag) {
+            notifier.Hide(&previous)?;
+        }
+        notifier.Show(&toast)?;
+        self.active_toasts.insert(notification.tag, toast);
+        Ok(())
     }
-    let Some((app_identifier, app_name)) = app_identity else {
-        log::warn!(
-            "cannot show a system notification without an app identity; \
-             call `App::set_app_identity` during startup"
-        );
-        return Ok(None);
-    };
-    register_app_user_model_id(app_identifier, app_name);
-    ToastNotificationManager::CreateToastNotifierWithId(&app_identifier.into()).map(Some)
+
+    fn dismiss(&mut self, tag: &str) {
+        let Some(toast) = self.active_toasts.remove(tag) else {
+            return;
+        };
+        let Some(notifier) = &self.notifier else {
+            return;
+        };
+        if let Err(error) = notifier.Hide(&toast) {
+            log::warn!("failed to dismiss system notification: {error}");
+        }
+    }
+
+    fn notifier(
+        &mut self,
+        has_package_identity: bool,
+        app_identity: Option<(&str, &str)>,
+    ) -> windows::core::Result<Option<ToastNotifier>> {
+        if let Some(notifier) = &self.notifier {
+            return Ok(Some(notifier.clone()));
+        }
+
+        let notifier = if has_package_identity {
+            ToastNotificationManager::CreateToastNotifier()?
+        } else {
+            let Some((app_identifier, app_name)) = app_identity else {
+                log::warn!(
+                    "cannot show a system notification without an app identity; \
+                     call `App::set_app_identity` during startup"
+                );
+                return Ok(None);
+            };
+            register_app_user_model_id(app_identifier, app_name);
+            ToastNotificationManager::CreateToastNotifierWithId(&app_identifier.into())?
+        };
+
+        self.notifier = Some(notifier.clone());
+        Ok(Some(notifier))
+    }
 }
 
 fn toast_document(notification: &SystemNotification) -> windows::core::Result<XmlDocument> {

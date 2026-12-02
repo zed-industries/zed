@@ -255,6 +255,7 @@ impl WindowsPlatform {
             .is_ok_and(|value| value == "true" || value == "1");
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let system_notifications = SystemNotificationState::new(&foreground_executor);
 
         let drop_target_helper: Option<IDropTargetHelper> = if !headless {
             Some(unsafe {
@@ -288,7 +289,7 @@ impl WindowsPlatform {
             drop_target_helper,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
             app_identity: RefCell::new(None),
-            system_notifications: RefCell::new(SystemNotificationState::new()),
+            system_notifications: RefCell::new(system_notifications),
         })
     }
 
@@ -931,7 +932,6 @@ impl Platform for WindowsPlatform {
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         let app_identity = self.app_identity.borrow().clone();
         self.system_notifications.borrow().show(
-            &self.foreground_executor,
             self.has_package_identity,
             app_identity,
             notification,
@@ -939,10 +939,9 @@ impl Platform for WindowsPlatform {
     }
 
     fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
-        self.system_notifications.borrow().dismiss(
-            &self.foreground_executor,
-            gpui::SharedString::from(tag.to_owned()),
-        )
+        self.system_notifications
+            .borrow()
+            .dismiss(&self.foreground_executor, tag)
     }
 
     fn on_system_notification_response(
