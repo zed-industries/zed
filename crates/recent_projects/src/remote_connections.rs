@@ -16,8 +16,13 @@ use remote::{
 };
 pub use settings::SshConnection;
 use settings::{DevContainerConnection, ExtendingVec, RegisterSetting, Settings, WslConnection};
-use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
-use workspace::{AppState, MultiWorkspace, OpenOptions, Workspace, find_existing_workspace};
+use util::{
+    ResultExt as _,
+    paths::{PathStyle, PathWithPosition, url_path_to_path},
+};
+use workspace::{
+    AppState, MultiWorkspace, OpenOptions, RemovalIntent, Workspace, find_existing_workspace,
+};
 
 pub use remote_connection::{
     RemoteClientDelegate, RemoteConnectionModal, RemoteConnectionPrompt, SshConnectionHeader,
@@ -136,6 +141,7 @@ pub async fn open_remote_project(
         cx,
     );
 
+    let mut disconnected_workspace = None;
     if let Some(existing) = existing {
         let existing_window = existing.window;
         let existing_workspace = existing.workspace;
@@ -211,9 +217,12 @@ pub async fn open_remote_project(
         }
         // If the remote connection is dead (e.g. server not running after failed reconnect),
         // fall through to establish a fresh connection instead of showing an error.
+        // The disconnected workspace is replaced by the new one once it opens, otherwise
+        // every reconnect would leave another workspace for the same project behind.
         log::info!(
             "existing remote workspace found but connection is dead, starting fresh connection"
         );
+        disconnected_workspace = Some((existing_window, existing_workspace));
     }
 
     let (window, initial_workspace) = if let Some(window) = open_options.requesting_window {
@@ -426,7 +435,25 @@ pub async fn open_remote_project(
                 });
             }
 
-            Ok((_, items)) => {
+            Ok((new_workspace, items)) => {
+                if let Some((stale_window, stale_workspace)) = disconnected_workspace.take()
+                    && stale_window == window
+                    && new_workspace
+                        .as_ref()
+                        .is_some_and(|new_workspace| *new_workspace != stale_workspace)
+                {
+                    window
+                        .update(cx, |multi_workspace, window, cx| {
+                            multi_workspace.remove(
+                                [stale_workspace],
+                                RemovalIntent::KeepProject,
+                                window,
+                                cx,
+                            )
+                        })?
+                        .await
+                        .log_err();
+                }
                 navigate_to_positions(&window, items, &paths_with_positions, cx);
             }
         }
@@ -1270,8 +1297,11 @@ mod tests {
 
         // Force the remote client into ServerNotRunning state (simulates the
         // scenario where the remote server died and reconnection failed).
+        // With the threads sidebar in use every workspace is retained, so the
+        // disconnected workspace stays in the window and in its project group.
         window
             .update(cx, |multi_workspace, _, cx| {
+                multi_workspace.retain_active_workspace(cx);
                 let workspace = multi_workspace.workspace().clone();
                 workspace.update(cx, |workspace, cx| {
                     let client = workspace
@@ -1311,27 +1341,21 @@ mod tests {
 
         drop(connect_guard_2);
 
-        // Simulate clicking "Reconnect": calls open_remote_project with
-        // replace_window pointing to the existing window.
-        let result = open_remote_project(
-            opts,
-            paths,
-            app_state,
-            workspace::OpenOptions {
-                requesting_window: Some(window),
-                ..Default::default()
-            },
-            &mut async_cx,
-        )
-        .await;
-
+        // Click "Reconnect" on the disconnected overlay, which dismisses the
+        // overlay and reopens the project in the existing window.
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                let overlay = workspace
+                    .read(cx)
+                    .active_modal::<crate::disconnected_overlay::DisconnectedOverlay>(cx)
+                    .expect("losing the server should show the disconnected overlay");
+                overlay.update(cx, |overlay, cx| {
+                    overlay.handle_reconnect(&gpui::ClickEvent::default(), window, cx);
+                });
+            })
+            .unwrap();
         executor.run_until_parked();
-
-        assert!(
-            result.is_ok(),
-            "reconnect should succeed but got: {:?}",
-            result.err()
-        );
 
         // Should still be a single window with a working remote project.
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
@@ -1345,6 +1369,14 @@ mod tests {
                         "project should be remote after reconnect"
                     );
                 });
+                let remote_workspaces = multi_workspace
+                    .workspaces()
+                    .filter(|workspace| workspace.read(cx).project().read(cx).is_remote())
+                    .count();
+                assert_eq!(
+                    remote_workspaces, 1,
+                    "reconnecting must replace the disconnected workspace instead of adding another one"
+                );
             })
             .unwrap();
     }
