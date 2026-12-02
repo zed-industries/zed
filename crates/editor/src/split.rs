@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus};
+use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus, DiffIgnoreWhitespace};
 use collections::HashMap;
 
 use fs::Fs;
@@ -413,6 +413,30 @@ fn patch_for_excerpt(
 #[action(namespace = editor)]
 pub struct ToggleSplitDiff;
 
+/// Toggles whether whitespace changes are ignored in diffs.
+#[derive(Clone, Copy, PartialEq, Eq, Action, Default)]
+#[action(namespace = editor)]
+pub struct ToggleDiffIgnoreWhitespace;
+
+pub(crate) fn init_diff_ignore_whitespace(cx: &mut App) {
+    fn sync(cx: &mut App) {
+        let ignore_whitespace = EditorSettings::try_get(cx)
+            .is_some_and(|settings| settings.diff_view_ignore_whitespace);
+        if DiffIgnoreWhitespace::enabled(cx) != ignore_whitespace {
+            cx.set_global(DiffIgnoreWhitespace(ignore_whitespace));
+        }
+    }
+
+    sync(cx);
+    cx.observe_global::<SettingsStore>(sync).detach();
+    cx.on_action(|_: &ToggleDiffIgnoreWhitespace, cx| {
+        let ignore_whitespace = !DiffIgnoreWhitespace::enabled(cx);
+        update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+            settings.editor.diff_view_ignore_whitespace = Some(ignore_whitespace);
+        });
+    });
+}
+
 /// Unified/split diff view toggle buttons, shared by the toolbars of every
 /// diff view (project diff, branch diff, solo diff) so they can't drift apart.
 #[derive(gpui::IntoElement)]
@@ -450,6 +474,7 @@ impl RenderOnce for DiffStyleControls {
         let is_split_set = diff_view_style == DiffViewStyle::Split;
         let is_split_pending = is_split_set && !editor.is_split();
         let min_columns = EditorSettings::get_global(cx).minimum_split_diff_width as u32;
+        let ignore_whitespace = DiffIgnoreWhitespace::enabled(cx);
 
         let split_icon = if is_split_pending {
             IconName::DiffSplitAuto
@@ -526,6 +551,18 @@ impl RenderOnce for DiffStyleControls {
                                 );
                             }
                         }
+                    }),
+            )
+            .child(
+                IconButton::new("diff-ignore-whitespace", IconName::Space)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(ignore_whitespace)
+                    .tooltip(Tooltip::for_action_title(
+                        "Ignore Whitespace",
+                        &ToggleDiffIgnoreWhitespace,
+                    ))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(ToggleDiffIgnoreWhitespace.boxed_clone(), cx);
                     }),
             )
     }
@@ -662,6 +699,17 @@ impl SplittableEditor {
                     this.toggle_split(&ToggleSplitDiff, window, cx);
                     cx.notify();
                 }
+            }),
+            cx.observe_global::<DiffIgnoreWhitespace>(|this, cx| {
+                let multibuffer = this.rhs_multibuffer.read(cx);
+                let diffs = multibuffer
+                    .all_buffers_iter()
+                    .filter_map(|buffer| multibuffer.diff_for(buffer.read(cx).remote_id()))
+                    .collect::<Vec<_>>();
+                for diff in diffs {
+                    diff.update(cx, |diff, cx| diff.recalculate(cx)).detach();
+                }
+                cx.notify();
             }),
             // Either editor can outlive this one and the other editor. A scroll anchor set by the
             // other side can't be converted once that side's display map is released.
@@ -2808,6 +2856,61 @@ mod tests {
         let initial_font_size = buffer_font_size(cx);
         zoom_scroll(position, 1., cx);
         assert_eq!(buffer_font_size(cx), initial_font_size);
+    }
+
+    #[gpui::test]
+    async fn test_diff_ignore_whitespace_setting(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Unified).await;
+
+        let base_text = "one\n    two\nthree\n";
+        let current_text = "one\ntwo\nTHREE\n";
+        let (buffer, diff) = buffer_with_diff(base_text, current_text, cx);
+        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+
+        editor.update(cx, |editor, cx| {
+            let ranges = vec![rope::Point::zero()..buffer_snapshot.max_point()];
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                ranges,
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let hunk_rows = |cx: &mut VisualTestContext| {
+            diff.read_with(cx, |diff, cx| {
+                diff.snapshot(cx)
+                    .hunks(&buffer_snapshot)
+                    .map(|hunk| hunk.range.start.row..hunk.range.end.row)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(hunk_rows(cx), vec![1..3]);
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_ignore_whitespace = Some(true);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| buffer_diff::DiffIgnoreWhitespace::enabled(cx)));
+        assert_eq!(hunk_rows(cx), vec![2..3]);
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_ignore_whitespace = Some(false);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| buffer_diff::DiffIgnoreWhitespace::enabled(cx)));
+        assert_eq!(hunk_rows(cx), vec![1..3]);
     }
 
     #[gpui::test]
