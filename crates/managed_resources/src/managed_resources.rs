@@ -70,6 +70,8 @@ pub trait ManagedResource: Sized + Send + Sync + 'static {
     type Context: ?Sized + 'static;
     type CommandKind: Serialize + serde::de::DeserializeOwned + PartialEq + schemars::JsonSchema;
 
+    fn context(cx: &mut App) -> Task<anyhow::Result<Rc<Self::Context>>>;
+
     fn commands_schema() -> schemars::Schema {
         schemars::generate::SchemaSettings::draft2019_09()
             .with(|settings| settings.inline_subschemas = true)
@@ -294,20 +296,14 @@ pub enum ResourceAccessError {
     ConflictingResourceType,
     #[error("the managed resource store was dropped")]
     StoreDropped,
-    #[error("the managed resource has no acquisition context")]
-    MissingContext,
 }
 
 type RequestApproval = dyn Fn(ResourcePermissionRequest, &mut App) -> Task<ResourcePermission>;
 type ResourceTask = Shared<Task<Result<Arc<dyn Any + Send + Sync>, ResourceAccessError>>>;
-type ContextProvider<Resource> = Rc<
-    dyn Fn() -> LocalBoxFuture<'static, anyhow::Result<Rc<<Resource as ManagedResource>::Context>>>,
->;
 
 pub struct ManagedResourceStore {
     permissions: ResourcePermissions,
     resources: HashMap<ResourceId, ResourceEntry>,
-    contexts: HashMap<TypeId, Box<dyn Any>>,
     request_approval: Rc<RequestApproval>,
 }
 
@@ -339,18 +335,8 @@ impl ManagedResourceStore {
         Self {
             permissions,
             resources: HashMap::new(),
-            contexts: HashMap::new(),
             request_approval: Rc::new(request_approval),
         }
-    }
-
-    pub fn set_context_provider<Resource: ManagedResource>(
-        &mut self,
-        provider: impl Fn() -> LocalBoxFuture<'static, anyhow::Result<Rc<Resource::Context>>> + 'static,
-    ) {
-        let provider: ContextProvider<Resource> = Rc::new(provider);
-        self.contexts
-            .insert(TypeId::of::<Resource>(), Box::new(provider));
     }
 
     pub fn execute<Resource: ManagedResource, Output: 'static>(
@@ -362,16 +348,8 @@ impl ManagedResourceStore {
     ) -> Task<Result<Output, ResourceAccessError>> {
         let store = store.clone();
         cx.spawn(async move |cx| {
-            let provider = store
-                .read_with(cx, |store, _| {
-                    store
-                        .contexts
-                        .get(&TypeId::of::<Resource>())
-                        .and_then(|provider| provider.downcast_ref::<ContextProvider<Resource>>())
-                        .cloned()
-                })
-                .ok_or(ResourceAccessError::MissingContext)?;
-            let context = provider()
+            let context = cx
+                .update(Resource::context)
                 .await
                 .map_err(|error| ResourceAccessError::Obtain(Arc::new(error)))?;
             store
@@ -844,6 +822,10 @@ mod tests {
         type Key = &'static str;
         type Context = TestContext;
         type CommandKind = TestCommandKind;
+
+        fn context(_: &mut App) -> Task<anyhow::Result<Rc<TestContext>>> {
+            Task::ready(Ok(Rc::new(TestContext::default())))
+        }
 
         fn is_current(&self, context: &Self::Context) -> bool {
             self.configuration == context.configuration
@@ -1966,6 +1948,10 @@ mod tests {
             type Key = ();
             type Context = ();
             type CommandKind = TestCommandKind;
+
+            fn context(_: &mut App) -> Task<anyhow::Result<Rc<()>>> {
+                Task::ready(Ok(Rc::new(())))
+            }
 
             fn id(_: &()) -> ResourceId {
                 TestResource::id(&"first")

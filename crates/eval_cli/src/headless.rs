@@ -11,7 +11,7 @@ use gpui_tokio::Tokio;
 use language::LanguageRegistry;
 use language_extension::LspAccess;
 use managed_resources::ManagedResourceStore;
-use node_runtime::{NodeBinaryOptions, Npm};
+use node_runtime::NodeBinaryOptions;
 use project::project_settings::ProjectSettings;
 use prompt_store::PromptBuilder;
 use release_channel::{AppCommitSha, AppVersion};
@@ -114,9 +114,7 @@ pub fn init(cx: &mut App) -> Arc<AgentCliAppState> {
             |_, _| gpui::Task::ready(managed_resources::ResourcePermission::Denied),
         )
     });
-    managed_resources.update(cx, |store, _| {
-        Npm::register(store, client.http_client(), None, node_options_rx)
-    });
+    node_runtime::init(client.http_client(), None, node_options_rx, cx);
 
     let extension_host_proxy = ExtensionHostProxy::global(cx);
     debug_adapter_extension::init(extension_host_proxy.clone(), cx);

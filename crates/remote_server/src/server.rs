@@ -23,7 +23,7 @@ use gpui_tokio::Tokio;
 use http_client::{Url, read_proxy_from_env};
 use language::LanguageRegistry;
 use net::async_net::{UnixListener, UnixStream};
-use node_runtime::{NodeBinaryOptions, Npm};
+use node_runtime::NodeBinaryOptions;
 use paths::logs_dir;
 use project::{project_settings::ProjectSettings, trusted_worktrees};
 use proto::CrashReport;
@@ -806,14 +806,12 @@ pub fn execute_run(
             };
 
             let managed_resources = HeadlessProject::create_managed_resources(session.clone(), cx);
-            managed_resources.update(cx, |store, _| {
-                Npm::register(
-                    store,
-                    http_client.clone(),
-                    shell_env_loaded_rx,
-                    node_settings_rx,
-                )
-            });
+            node_runtime::init(
+                http_client.clone(),
+                shell_env_loaded_rx,
+                node_settings_rx,
+                cx,
+            );
 
             let mut languages = LanguageRegistry::new(cx.background_executor().clone());
             languages.set_language_server_download_dir(paths::languages_dir().clone());

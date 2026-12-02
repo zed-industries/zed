@@ -216,9 +216,8 @@ mod tests {
                 })
             })
         });
-        store.update(cx, |store, _| {
-            Npm::register(
-                store,
+        cx.update(|cx| {
+            node_runtime::init(
                 Arc::new(http_client::BlockedHttpClient),
                 None,
                 watch::channel(Some(NodeBinaryOptions {
@@ -226,6 +225,7 @@ mod tests {
                     ..Default::default()
                 }))
                 .1,
+                cx,
             )
         });
         let runtime = store;

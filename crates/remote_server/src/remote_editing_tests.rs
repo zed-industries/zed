@@ -7642,6 +7642,9 @@ async fn managed_resource_approvals_reach_the_client(
         type Key = String;
         type Context = ();
         type CommandKind = ();
+        fn context(_: &mut gpui::App) -> gpui::Task<anyhow::Result<std::rc::Rc<()>>> {
+            gpui::Task::ready(Ok(std::rc::Rc::new(())))
+        }
         fn id(key: &String) -> ResourceId {
             ResourceId::Npm {
                 payload: NpmResourceId { name: key.clone() },

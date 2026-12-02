@@ -13259,6 +13259,9 @@ mod tests {
             type Key = ();
             type Context = ();
             type CommandKind = ();
+            fn context(_: &mut App) -> Task<Result<Rc<()>>> {
+                Task::ready(Ok(Rc::new(())))
+            }
             fn id(_: &()) -> ResourceId {
                 ResourceId::Npm {
                     payload: NpmResourceId {

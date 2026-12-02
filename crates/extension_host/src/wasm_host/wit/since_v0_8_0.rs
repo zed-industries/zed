@@ -921,14 +921,12 @@ echo v22.0.0
                     })
                 })
             });
-            store.update(cx, |store, _| {
-                Npm::register(
-                    store,
-                    Arc::new(::http_client::BlockedHttpClient),
-                    None,
-                    options,
-                )
-            });
+            node_runtime::init(
+                Arc::new(::http_client::BlockedHttpClient),
+                None,
+                options,
+                cx,
+            );
             WasmHost::new(
                 fs::FakeFs::new(cx.background_executor().clone()),
                 Arc::new(::http_client::BlockedHttpClient),

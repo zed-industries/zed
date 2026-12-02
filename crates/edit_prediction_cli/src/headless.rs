@@ -8,7 +8,7 @@ use gpui_tokio::Tokio;
 use language::LanguageRegistry;
 use language_extension::LspAccess;
 use managed_resources::ManagedResourceStore;
-use node_runtime::{NodeBinaryOptions, Npm};
+use node_runtime::NodeBinaryOptions;
 use project::project_settings::ProjectSettings;
 use release_channel::{AppCommitSha, AppVersion};
 use reqwest_client::ReqwestClient;
@@ -113,9 +113,7 @@ pub fn init(cx: &mut App) -> EpAppState {
             |_, _| gpui::Task::ready(managed_resources::ResourcePermission::Denied),
         )
     });
-    managed_resources.update(cx, |store, _| {
-        Npm::register(store, client.http_client(), None, rx)
-    });
+    node_runtime::init(client.http_client(), None, rx, cx);
 
     let extension_host_proxy = ExtensionHostProxy::global(cx);
 

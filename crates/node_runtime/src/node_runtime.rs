@@ -6,11 +6,11 @@ use async_compression::futures::bufread::GzipDecoder;
 use async_tar::Archive;
 use chrono::{DateTime, Utc};
 use futures::{AsyncReadExt, FutureExt as _, channel::oneshot, future::Shared};
+use gpui::{App, Global, Task};
 use http_client::{Host, HttpClient, Url};
 use log::Level;
 use managed_resources::{
-    ManagedResource, ManagedResourceCommand, ManagedResourceStore, NpmResourceId,
-    ResourceAcquisition, ResourceId,
+    ManagedResource, ManagedResourceCommand, NpmResourceId, ResourceAcquisition, ResourceId,
 };
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -60,43 +60,56 @@ pub struct NpmContext {
     pub options: NodeBinaryOptions,
 }
 
-impl Npm {
-    pub fn register(
-        store: &mut ManagedResourceStore,
-        http: Arc<dyn HttpClient>,
-        shell_env_loaded: Option<oneshot::Receiver<()>>,
-        options: watch::Receiver<Option<NodeBinaryOptions>>,
-    ) {
-        let shell_env_loaded = shell_env_loaded.map(|receiver| receiver.shared());
-        store.set_context_provider::<Self>(move || {
-            let http = http.clone();
-            let mut options = options.clone();
-            let shell_env_loaded = shell_env_loaded.clone();
-            async move {
-                let options = loop {
-                    if let Some(options) = options.borrow().clone() {
-                        break options;
-                    }
-                    options.changed().await?;
-                };
-                if options.allow_path_lookup
-                    && options.use_paths.is_none()
-                    && let Some(shell_env_loaded) = shell_env_loaded
-                    && let Err(error) = shell_env_loaded.await
-                {
-                    log::debug!("Node shell environment loader unavailable: {error}");
-                }
-                Ok(std::rc::Rc::new(NpmContext { http, options }))
-            }
-            .boxed_local()
-        });
-    }
+#[derive(Clone)]
+struct NodeEnvironment {
+    http: Arc<dyn HttpClient>,
+    shell_env_loaded: Option<Shared<oneshot::Receiver<()>>>,
+    options: watch::Receiver<Option<NodeBinaryOptions>>,
+}
+
+impl Global for NodeEnvironment {}
+
+pub fn init(
+    http: Arc<dyn HttpClient>,
+    shell_env_loaded: Option<oneshot::Receiver<()>>,
+    options: watch::Receiver<Option<NodeBinaryOptions>>,
+    cx: &mut App,
+) {
+    cx.set_global(NodeEnvironment {
+        http,
+        shell_env_loaded: shell_env_loaded.map(|receiver| receiver.shared()),
+        options,
+    });
 }
 
 impl ManagedResource for Npm {
     type Key = String;
     type Context = NpmContext;
     type CommandKind = NpmCommandKind;
+
+    fn context(cx: &mut App) -> Task<Result<std::rc::Rc<NpmContext>>> {
+        let NodeEnvironment {
+            http,
+            shell_env_loaded,
+            mut options,
+        } = cx.global::<NodeEnvironment>().clone();
+        cx.spawn(async move |_| {
+            let options = loop {
+                if let Some(options) = options.borrow().clone() {
+                    break options;
+                }
+                options.changed().await?;
+            };
+            if options.allow_path_lookup
+                && options.use_paths.is_none()
+                && let Some(shell_env_loaded) = shell_env_loaded
+                && let Err(error) = shell_env_loaded.await
+            {
+                log::debug!("Node shell environment loader unavailable: {error}");
+            }
+            Ok(std::rc::Rc::new(NpmContext { http, options }))
+        })
+    }
 
     fn id(key: &Self::Key) -> ResourceId {
         ResourceId::Npm {
@@ -1693,14 +1706,7 @@ mod tests {
             })
         });
         let (mut sender, options) = watch::channel(Some(NodeBinaryOptions::default()));
-        store.update(cx, |store, _| {
-            Npm::register(
-                store,
-                Arc::new(http_client::BlockedHttpClient),
-                None,
-                options,
-            )
-        });
+        cx.update(|cx| super::init(Arc::new(http_client::BlockedHttpClient), None, options, cx));
         let installed = || InstalledNpmPackageVersion {
             directory: directory.path().to_path_buf(),
             package: "example".into(),
