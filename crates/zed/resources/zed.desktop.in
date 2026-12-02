@@ -23,4 +23,3 @@ Actions=NewWorkspace;
 [Desktop Action NewWorkspace]
 Exec=$APP_CLI --new $APP_ARGS
 Name=Open a new workspace
-

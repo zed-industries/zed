@@ -252,4 +252,3 @@ ls "${target_dir}/release" | grep -E ${remove_match} | xargs -d "\n" -I {} rm -f
 tar -czvf "${target_dir}/release/$archive" -C ${temp_dir} "zed$suffix.app"
 
 gzip -f --stdout --best "${temp_dir}/remote_server" > "${target_dir}/zed-remote-server-linux-${arch}.gz"
-

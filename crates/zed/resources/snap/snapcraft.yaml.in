@@ -83,7 +83,7 @@ apps:
       # zed_zed.desktop, so they never match; KDE then falls back to this hint,
       # which snapd itself used to set for Unity's BAMF (see servicesFromEnvironment
       # in plasma-workspace's libtaskmanager). The path is the same on every distro.
-      BAMF_DESKTOP_FILE_HINT: /var/lib/snapd/desktop/applications/zed_zed.desktop
+      BAMF_DESKTOP_FILE_HINT: $SNAP_APP_DESKTOP_FILE
       # snapcraft sets DF_1_NODEFLIB on all ELFs of the snap, which makes the
       # dynamic linker ignore /etc/ld.so.cache for them, and the Vulkan loader
       # dlopens ICD libraries by bare soname. Bundled sonames still resolve
