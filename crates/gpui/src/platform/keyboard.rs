@@ -1,4 +1,4 @@
-use collections::HashMap;
+use gpui_util::collections::FxHashMap;
 
 use crate::{KeybindingKeystroke, Keystroke};
 
@@ -20,7 +20,7 @@ pub trait PlatformKeyboardMapper {
     ) -> KeybindingKeystroke;
     /// Get the key equivalents for the current keyboard layout,
     /// only used on macOS
-    fn get_key_equivalents(&self) -> Option<&HashMap<char, char>>;
+    fn get_key_equivalents(&self) -> Option<&FxHashMap<char, char>>;
 }
 
 /// A dummy implementation of the platform keyboard mapper
@@ -35,7 +35,7 @@ impl PlatformKeyboardMapper for DummyKeyboardMapper {
         KeybindingKeystroke::from_keystroke(keystroke)
     }
 
-    fn get_key_equivalents(&self) -> Option<&HashMap<char, char>> {
+    fn get_key_equivalents(&self) -> Option<&FxHashMap<char, char>> {
         None
     }
 }
