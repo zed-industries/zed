@@ -11648,6 +11648,10 @@ pub struct OpenOptions {
     /// rather than opening a new window. Defaults to true, matching the default
     /// `cli_default_open_behavior` setting.
     pub add_dirs_to_sidebar: bool,
+    /// Whether this open came from the external `existing_window` behavior and
+    /// should apply the threads sidebar auto-open policy when a project is
+    /// added to an existing window. In-app pickers leave this false.
+    pub auto_open_sidebar: bool,
     pub wait: bool,
     pub requesting_window: Option<WindowHandle<MultiWorkspace>>,
     pub open_mode: OpenMode,
@@ -11662,6 +11666,7 @@ impl Default for OpenOptions {
             focus: None,
             workspace_matching: WorkspaceMatching::default(),
             add_dirs_to_sidebar: true,
+            auto_open_sidebar: false,
             wait: false,
             requesting_window: None,
             open_mode: OpenMode::default(),

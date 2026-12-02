@@ -175,17 +175,19 @@ fn find_window_for_remote_connection(
 async fn open_remote_project_window(
     requested_window: Option<WindowHandle<MultiWorkspace>>,
     allow_other_windows: bool,
-    request_created_window: Option<WindowHandle<MultiWorkspace>>,
     connection_options: &RemoteConnectionOptions,
     paths: &[PathBuf],
     app_state: &Arc<AppState>,
     cx: &mut AsyncApp,
-) -> Result<(WindowHandle<MultiWorkspace>, Entity<Workspace>, bool)> {
+) -> Result<(
+    WindowHandle<MultiWorkspace>,
+    Entity<Workspace>,
+    Option<Entity<Workspace>>,
+)> {
     let usable_window = requested_window
         .and_then(|window| find_window_for_remote_connection(window, allow_other_windows, cx));
     if let Some((window, workspace)) = usable_window {
-        let is_request_created = request_created_window == Some(window);
-        return Ok((window, workspace, is_request_created));
+        return Ok((window, workspace, None));
     }
 
     let workspace_position = cx
@@ -223,7 +225,42 @@ async fn open_remote_project_window(
     let workspace = window.update(cx, |multi_workspace, _, _cx| {
         multi_workspace.workspace().clone()
     })?;
-    Ok((window, workspace, true))
+    Ok((window, workspace.clone(), Some(workspace)))
+}
+
+fn remove_request_created_window_if_empty(
+    request_created_window: &Option<(WindowHandle<MultiWorkspace>, Entity<Workspace>)>,
+    window: WindowHandle<MultiWorkspace>,
+    cx: &mut AsyncApp,
+) -> bool {
+    let Some((created_window, placeholder)) = request_created_window else {
+        return false;
+    };
+    if *created_window != window {
+        return false;
+    }
+
+    window
+        .update(cx, |multi_workspace, window, cx| {
+            let mut workspaces = multi_workspace.workspaces();
+            let only_placeholder =
+                workspaces.next() == Some(placeholder) && workspaces.next().is_none();
+            let placeholder_is_empty = {
+                let workspace = placeholder.read(cx);
+                workspace.project().read(cx).worktrees(cx).next().is_none()
+                    && workspace.items(cx).next().is_none()
+            };
+            let placeholder_has_modal =
+                placeholder.update(cx, |workspace, cx| workspace.has_active_modal(window, cx));
+
+            if only_placeholder && placeholder_is_empty && !placeholder_has_modal {
+                window.remove_window();
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
 }
 
 pub async fn open_remote_project(
@@ -330,19 +367,21 @@ pub async fn open_remote_project(
         // Revalidate on every attempt: another external open may have installed
         // its connection prompt in the previously selected window while we were
         // waiting for the user or for a connection to fail.
-        let (window, initial_workspace, is_request_created) = open_remote_project_window(
+        let (window, initial_workspace, created_placeholder) = open_remote_project_window(
             requested_window,
             allow_other_windows,
-            request_created_window,
             &connection_options,
             &paths,
             &app_state,
             cx,
         )
         .await?;
-        if is_request_created {
-            request_created_window = Some(window);
+        if let Some(placeholder) = created_placeholder {
+            request_created_window = Some((window, placeholder));
         }
+        let is_request_created = request_created_window
+            .as_ref()
+            .is_some_and(|(created_window, _)| *created_window == window);
         requested_window = Some(window);
 
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -395,11 +434,7 @@ pub async fn open_remote_project(
         })?;
 
         let Some((delegate, connection_modal)) = delegate else {
-            if is_request_created {
-                window
-                    .update(cx, |_, window, _| window.remove_window())
-                    .ok();
-            }
+            remove_request_created_window_if_empty(&request_created_window, window, cx);
             anyhow::bail!(
                 "cannot show the remote connection prompt: the window has a modal that cannot be dismissed"
             );
@@ -409,6 +444,7 @@ pub async fn open_remote_project(
         let connection = select! {
             _ = cancel_rx => {
                 connection_modal.update(cx, |modal, cx| modal.finished(cx));
+                remove_request_created_window_if_empty(&request_created_window, window, cx);
                 return Ok(window);
             },
             result = connection.fuse() => result,
@@ -444,30 +480,14 @@ pub async fn open_remote_project(
                     continue;
                 }
 
-                if is_request_created {
-                    window
-                        .update(cx, |_, window, _| window.remove_window())
-                        .ok();
-                }
+                remove_request_created_window_if_empty(&request_created_window, window, cx);
                 return Ok(window);
             }
         };
 
-        // Local folders honor the threads sidebar setting only when a project
-        // is added to an existing multi-workspace window. Apply the same policy
-        // for remote projects, but leave explicit replacements and reconnects
-        // unchanged.
-        let is_project_addition = open_options.add_dirs_to_sidebar
-            && open_options.workspace_matching == workspace::WorkspaceMatching::MatchExact;
-        if is_project_addition && !is_request_created && !reconnecting_existing_workspace {
-            if let Err(error) = window.update(cx, |multi_workspace, _, cx| {
-                if multi_workspace.multi_workspace_enabled(cx) {
-                    multi_workspace.prepare_for_new_workspace(cx);
-                }
-            }) {
-                log::error!("Failed to prepare window for remote project: {error:#}");
-            }
-        }
+        let should_prepare_sidebar = open_options.auto_open_sidebar
+            && !is_request_created
+            && !reconnecting_existing_workspace;
 
         let (paths, paths_with_positions) =
             determine_paths_with_positions(&remote_connection, paths.clone()).await;
@@ -516,11 +536,7 @@ pub async fn open_remote_project(
                     continue;
                 }
 
-                if is_request_created {
-                    window
-                        .update(cx, |_, window, _| window.remove_window())
-                        .ok();
-                }
+                remove_request_created_window_if_empty(&request_created_window, window, cx);
                 initial_workspace.update(cx, |workspace, cx| {
                     trusted_worktrees::track_worktree_trust(
                         workspace.project().read(cx).worktree_store(),
@@ -532,8 +548,21 @@ pub async fn open_remote_project(
                 });
             }
 
-            Ok((_, items)) => {
+            Ok((Some(_), items)) => {
+                if should_prepare_sidebar {
+                    if let Err(error) = window.update(cx, |multi_workspace, _, cx| {
+                        if multi_workspace.multi_workspace_enabled(cx) {
+                            multi_workspace.prepare_for_new_workspace(cx);
+                        }
+                    }) {
+                        log::error!("Failed to prepare window for remote project: {error:#}");
+                    }
+                }
                 navigate_to_positions(&window, items, &paths_with_positions, cx);
+            }
+
+            Ok((None, _)) => {
+                remove_request_created_window_if_empty(&request_created_window, window, cx);
             }
         }
 
@@ -1676,6 +1705,7 @@ mod tests {
             app_state.clone(),
             workspace::OpenOptions {
                 requesting_window: Some(window),
+                auto_open_sidebar: true,
                 ..Default::default()
             },
             &mut cx.to_async(),
@@ -1703,6 +1733,7 @@ mod tests {
             app_state,
             workspace::OpenOptions {
                 requesting_window: Some(window),
+                auto_open_sidebar: true,
                 ..Default::default()
             },
             &mut cx.to_async(),
@@ -1940,6 +1971,264 @@ mod tests {
                 .unwrap(),
             1,
             "replacing a remote project should not retain the previous workspace"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_failed_remote_open_does_not_open_sidebar(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/local"), json!({ "file.txt": "" }))
+            .await;
+        let local_project =
+            Project::test(app_state.fs.clone(), [path!("/local").as_ref()], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            AgentSettings::register(cx);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.threads_sidebar.auto_open = true;
+            AgentSettings::override_global(settings, cx);
+        });
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.close_sidebar(window, cx);
+            })
+            .unwrap();
+
+        let (opts, _headless) = init_remote_server(cx, server_cx).await;
+        let task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    opts,
+                    Vec::new(),
+                    app_state,
+                    workspace::OpenOptions {
+                        requesting_window: Some(window),
+                        auto_open_sidebar: true,
+                        ..Default::default()
+                    },
+                    &mut cx,
+                )
+                .await
+            })
+        };
+
+        cx.run_until_parked();
+        if cx.has_pending_prompt() {
+            assert!(
+                !window
+                    .read_with(cx, |multi_workspace, _| multi_workspace.sidebar_open())
+                    .unwrap(),
+                "a remote open that failed before creating a workspace must not open the sidebar"
+            );
+            cx.simulate_prompt_answer("Cancel");
+            cx.run_until_parked();
+        }
+        let _ = task.await;
+        assert!(
+            !window
+                .read_with(cx, |multi_workspace, _| multi_workspace.sidebar_open())
+                .unwrap()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_cancel_does_not_close_request_created_window_with_pending_connection(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let failing_options =
+            RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: u64::MAX });
+        let failing_task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    failing_options,
+                    vec![PathBuf::from(path!("/closed"))],
+                    app_state,
+                    workspace::OpenOptions::default(),
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        let window = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
+
+        let (pending_options, _pending_session, _pending_guard) =
+            RemoteClient::fake_server(cx, server_cx);
+        let pending_task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    pending_options,
+                    vec![PathBuf::from(path!("/pending"))],
+                    app_state,
+                    workspace::OpenOptions {
+                        requesting_window: Some(window),
+                        ..Default::default()
+                    },
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        cx.run_until_parked();
+        let pending_modal = window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.active_modal::<RemoteConnectionModal>(cx)
+            })
+            .unwrap()
+            .expect("the second open should install its connection modal");
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        let _ = failing_task.await;
+
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            1,
+            "cancelling must not close a window with a pending connection modal"
+        );
+        assert_eq!(
+            window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .active_modal::<RemoteConnectionModal>(cx)
+                        .map(|modal| modal.entity_id())
+                })
+                .unwrap(),
+            Some(pending_modal.entity_id())
+        );
+
+        drop(pending_task);
+    }
+
+    #[gpui::test]
+    async fn test_in_app_remote_open_does_not_auto_open_sidebar(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/local"), json!({ "file.txt": "" }))
+            .await;
+        let local_project =
+            Project::test(app_state.fs.clone(), [path!("/local").as_ref()], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            AgentSettings::register(cx);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.threads_sidebar.auto_open = true;
+            AgentSettings::override_global(settings, cx);
+        });
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.close_sidebar(window, cx);
+            })
+            .unwrap();
+
+        let (opts, _headless) = init_remote_server(cx, server_cx).await;
+        let opened_window = open_remote_project(
+            opts,
+            vec![PathBuf::from(path!("/project"))],
+            app_state,
+            workspace::OpenOptions {
+                requesting_window: Some(window),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(opened_window, window);
+        assert!(
+            !window
+                .read_with(cx, |multi_workspace, _| multi_workspace.sidebar_open())
+                .unwrap(),
+            "in-app callers with default OpenOptions must not open the sidebar"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_cancel_does_not_close_request_created_window_with_other_project(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let failing_options =
+            RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: u64::MAX });
+        let failing_task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    failing_options,
+                    vec![PathBuf::from(path!("/closed"))],
+                    app_state,
+                    workspace::OpenOptions::default(),
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        let window = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
+
+        let (working_opts, _headless) = init_remote_server(cx, server_cx).await;
+        open_remote_project(
+            working_opts,
+            vec![PathBuf::from(path!("/project"))],
+            app_state,
+            workspace::OpenOptions {
+                requesting_window: Some(window),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |multi_workspace, _| multi_workspace
+                    .workspaces()
+                    .count())
+                .unwrap(),
+            2
+        );
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        let _ = failing_task.await;
+
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            1,
+            "cancelling must not close a window that now hosts another project"
+        );
+        assert_eq!(
+            window
+                .read_with(cx, |multi_workspace, _| multi_workspace
+                    .workspaces()
+                    .count())
+                .unwrap(),
+            2
         );
     }
 

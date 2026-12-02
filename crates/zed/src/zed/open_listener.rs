@@ -869,6 +869,7 @@ pub(crate) fn open_options_for_behavior(
             cli::OpenBehavior::ExistingWindow => true,
             _ => false,
         },
+        auto_open_sidebar: open_behavior == cli::OpenBehavior::ExistingWindow,
         requesting_window,
         ..Default::default()
     }
