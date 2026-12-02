@@ -459,6 +459,13 @@ impl Broker<'_> {
                         let path = self
                             .object_path(&object)?
                             .ok_or_else(|| errno(libc::ECONNREFUSED))?;
+                        // Host nscd can return real addresses to glibc without
+                        // going through the sandbox's name-to-address mapping.
+                        if path == Path::new("/run/nscd/socket")
+                            || path == Path::new("/var/run/nscd/socket")
+                        {
+                            return Err(errno(libc::ENOENT));
+                        }
                         self.authorize(&[(Permission::Connect, &path)])?;
                         let through = sys::proc_self_fd(object.as_fd());
                         _held = Some(object);

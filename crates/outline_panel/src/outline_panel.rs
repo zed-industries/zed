@@ -2954,8 +2954,8 @@ impl OutlinePanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let settings = OutlinePanelSettings::get_global(cx);
-        let indicator = settings.folder_indicator;
         let file_icons = settings.file_icons;
+        let indicator = settings.folder_indicator;
         let indicators = FileIcons::get_folder_indicators(indicator, is_expanded, path, cx);
         let chevron = indicators.chevron.map(|path| {
             self.expand_collapse_icon(
@@ -2968,7 +2968,11 @@ impl OutlinePanel {
         let icon = indicators
             .icon
             .map(|path| Icon::from_path(path).color(color).into_any_element());
-        let (leading, trailing) = if file_icons || indicator == FolderIndicator::Both {
+
+        // In the case a file row shows both the chevron and an icon, we need to
+        // ensure that folder rows also use two slots, so they line up.
+        let file_uses_two_slots = file_icons && !self.hide_symbols_active(cx);
+        let (leading, trailing) = if indicator == FolderIndicator::Both || file_uses_two_slots {
             (
                 chevron.unwrap_or_else(empty_icon),
                 Some(icon.unwrap_or_else(empty_icon)),
@@ -2976,6 +2980,7 @@ impl OutlinePanel {
         } else {
             (chevron.or(icon).unwrap_or_else(empty_icon), None)
         };
+
         h_flex()
             .flex_none()
             .gap_0p5()
@@ -3000,15 +3005,22 @@ impl OutlinePanel {
             (settings.file_icons || settings.folder_indicator == FolderIndicator::Both)
                 .then(empty_icon)
         });
-        let expand_collapse_icon = if self.hide_symbols_active(cx) {
-            empty_icon()
+        let expand_collapse_icon = if !self.hide_symbols_active(cx) {
+            Some(self.chevron_toggle(PanelEntry::Fs(entry.clone()), is_expanded, color, cx))
         } else {
-            self.chevron_toggle(PanelEntry::Fs(entry.clone()), is_expanded, color, cx)
+            (settings.folder_indicator == FolderIndicator::Both).then(empty_icon)
         };
+
+        // Always keep one slot so the label lines up with the folder rows,
+        // which always use at least one.
+        if expand_collapse_icon.is_none() && icon.is_none() {
+            return empty_icon();
+        }
+
         h_flex()
             .flex_none()
             .gap_0p5()
-            .child(expand_collapse_icon)
+            .children(expand_collapse_icon)
             .children(icon)
             .into_any_element()
     }
@@ -3058,13 +3070,20 @@ impl OutlinePanel {
                     .toggle_state(is_active)
                     .child(
                         h_flex()
-                            .child(h_flex().min_w(px(16.)).justify_center().child(icon_element))
+                            .child(
+                                h_flex()
+                                    .min_w(px(16.))
+                                    .justify_center()
+                                    .child(icon_element)
+                                    .debug_selector(|| "outline-panel-entry-icons".to_owned()),
+                            )
                             .child(
                                 h_flex()
                                     .h_6()
                                     .child(label_element)
                                     .ml_1()
-                                    .when(is_deleted, |this| this.line_through()),
+                                    .when(is_deleted, |this| this.line_through())
+                                    .debug_selector(|| "outline-panel-entry-label".to_owned()),
                             ),
                     )
                     .on_secondary_mouse_down(cx.listener(
@@ -13397,6 +13416,115 @@ test/
                  fetched after the symbols are shown again"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_file_and_directory_rows_align_at_non_default_ui_size(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(path!("/test"), json!({ "dir": { "a.rs": "" } }))
+            .await;
+
+        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
+        let (workspace, panel, mut cx) = active_outline_panel(&project, cx).await;
+        let cx = &mut cx;
+        let buffer = open_buffer(&project, path!("/test/dir/a.rs"), cx).await;
+        add_multi_buffer_editor(&workspace, &project, &[(&buffer, Vec::new())], cx);
+
+        cx.update(|_window, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.theme.ui_font_size = Some(32.0.into());
+                });
+            })
+        });
+
+        let icon_width =
+            cx.update(|window, _cx| IconSize::default().rems().to_pixels(window.rem_size()));
+
+        // Different combinations of settings to test, as well as the number of
+        // icon slots expected.
+        //
+        // (file_icons, multi_buffer_hide_symbols, folder_indicator, expected_slots)
+        let cases = [
+            (true, true, FolderIndicator::Both, 2),
+            (true, true, FolderIndicator::Icon, 1),
+            (true, true, FolderIndicator::Chevron, 1),
+            (true, false, FolderIndicator::Both, 2),
+            (true, false, FolderIndicator::Icon, 2),
+            (true, false, FolderIndicator::Chevron, 2),
+            (false, true, FolderIndicator::Both, 2),
+            (false, true, FolderIndicator::Icon, 1),
+            (false, true, FolderIndicator::Chevron, 1),
+            (false, false, FolderIndicator::Both, 2),
+            (false, false, FolderIndicator::Icon, 1),
+            (false, false, FolderIndicator::Chevron, 1),
+        ];
+
+        for (file_icons, multi_buffer_hide_symbols, folder_indicator, expected_slots) in cases {
+            let case = format!(
+                "file_icons: {file_icons}, \
+                multi_buffer_hide_symbols: {multi_buffer_hide_symbols}, \
+                folder_indicator: {folder_indicator:?}, \
+                expected_slots: {expected_slots}"
+            );
+
+            update_outline_panel_settings(cx, |settings| {
+                settings.file_icons = Some(file_icons);
+                settings.multi_buffer_hide_symbols = Some(multi_buffer_hide_symbols);
+                settings.folder_indicator = Some(folder_indicator);
+            });
+            wait_for_outline_tasks(&panel, cx).await;
+
+            let (directory, file) = panel.read_with(cx, |panel, _cx| {
+                let entries = || panel.cached_entries.iter().map(|entry| &entry.entry);
+                let directory = entries()
+                    .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::Directory(_))))
+                    .cloned()
+                    .expect("should be able to find directory row");
+                let file = entries()
+                    .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::File(_))))
+                    .cloned()
+                    .expect("should be able to find file row");
+
+                (directory, file)
+            });
+
+            render_outline_row(&panel, &directory, cx);
+            let directory_bounds = cx
+                .debug_bounds("outline-panel-entry-label")
+                .expect("should find rendered label bounds");
+            let directory_icons_bounds = cx
+                .debug_bounds("outline-panel-entry-icons")
+                .expect("should find rendered icons bounds");
+
+            render_outline_row(&panel, &file, cx);
+            let file_bounds = cx
+                .debug_bounds("outline-panel-entry-label")
+                .expect("should find rendered label bounds");
+            let file_icons_bounds = cx
+                .debug_bounds("outline-panel-entry-icons")
+                .expect("should find rendered icons bounds");
+
+            assert_eq!(
+                directory_bounds.left(),
+                file_bounds.left(),
+                "file and directory labels should start at the same x position. {case}"
+            );
+
+            let directory_slots = (directory_icons_bounds.size.width / icon_width).floor() as usize;
+            let file_slots = (file_icons_bounds.size.width / icon_width).floor() as usize;
+
+            assert_eq!(
+                directory_slots, expected_slots,
+                "directory row uses the wrong number of icon slots. {case}"
+            );
+            assert_eq!(
+                file_slots, expected_slots,
+                "file row uses the wrong number of icon slots. {case}"
+            );
+        }
     }
 
     struct ClickTestRow(Entity<OutlinePanel>, PanelEntry);

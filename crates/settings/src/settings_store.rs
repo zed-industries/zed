@@ -54,15 +54,6 @@ const VIRTUAL_FONT_NAMES: [&str; 5] = [
     "Zed Plex Sans",
 ];
 
-pub trait SettingsKey: 'static + Send + Sync {
-    /// The name of a key within the JSON file from which this setting should
-    /// be deserialized. If this is `None`, then the setting will be deserialized
-    /// from the root object.
-    const KEY: Option<&'static str>;
-
-    const FALLBACK_KEY: Option<&'static str> = None;
-}
-
 /// A value that can be defined as a user setting.
 ///
 /// Settings can be loaded from a combination of multiple JSON files.

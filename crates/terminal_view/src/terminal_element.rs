@@ -1248,7 +1248,7 @@ impl Element for TerminalElement {
                     fade_out: None,
                 };
 
-                let text_style = TextStyle {
+                let mut text_style = TextStyle {
                     font_family,
                     font_features,
                     font_weight,
@@ -1270,7 +1270,7 @@ impl Element for TerminalElement {
                 let (dimensions, line_height_px) = {
                     let rem_size = window.rem_size();
                     let font_pixels = text_style.font_size.to_pixels(rem_size);
-                    let line_height = f32::from(font_pixels) * line_height;
+                    let mut line_height = f32::from(font_pixels) * line_height;
                     let font_id = cx.text_system().resolve_font(&text_style.font());
 
                     let cell_width = text_system
@@ -1304,6 +1304,7 @@ impl Element for TerminalElement {
                         let line_height_device_px = (f32::from(line_height_pixels) * scale_factor)
                             .round()
                             .max(1.0) as i32;
+                        line_height = line_height_device_px as f32 / scale_factor.max(1.0);
                         let available_height_device_px =
                             (f32::from(available_height) * scale_factor)
                                 .floor()
@@ -1340,6 +1341,8 @@ impl Element for TerminalElement {
                         line_height,
                     )
                 };
+
+                text_style.line_height = px(line_height_px).into();
 
                 let search_matches = self.terminal.read(cx).matches.clone();
 

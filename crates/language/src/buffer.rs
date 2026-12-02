@@ -3186,10 +3186,6 @@ impl Buffer {
         self.deferred_ops.insert(deferred_ops);
     }
 
-    pub fn has_deferred_ops(&self) -> bool {
-        !self.deferred_ops.is_empty() || self.text.has_deferred_ops()
-    }
-
     fn can_apply_op(&self, operation: &Operation) -> bool {
         match operation {
             Operation::Buffer(_) => {
@@ -5249,12 +5245,7 @@ impl BufferSnapshot {
             impl Iterator<Item = &Selection<Anchor>> + '_,
         ),
     > + '_ {
-        self.remote_selections
-            .iter()
-            .filter(move |(replica_id, set)| {
-                (include_local || **replica_id != self.text.replica_id())
-                    && !set.selections.is_empty()
-            })
+        self.selection_sets(include_local)
             .map(move |(replica_id, set)| {
                 let start_ix = match set.selections.binary_search_by(|probe| {
                     probe.end.cmp(&range.start, self).then(Ordering::Greater)
@@ -5273,6 +5264,23 @@ impl BufferSnapshot {
                     set.cursor_shape,
                     set.selections[start_ix..end_ix].iter(),
                 )
+            })
+    }
+
+    /// Returns if another replica, such as a collaborator or the agent, has selections in this buffer.
+    pub fn has_remote_selections(&self) -> bool {
+        self.selection_sets(false).next().is_some()
+    }
+
+    fn selection_sets(
+        &self,
+        include_local: bool,
+    ) -> impl Iterator<Item = (&ReplicaId, &SelectionSet)> + '_ {
+        self.remote_selections
+            .iter()
+            .filter(move |(replica_id, set)| {
+                (include_local || **replica_id != self.text.replica_id())
+                    && !set.selections.is_empty()
             })
     }
 

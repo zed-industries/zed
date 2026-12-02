@@ -3279,7 +3279,9 @@ fn get_container_user_from_config(
         }
     }
     if let Some(image_user) = &docker_config.config.image_user {
-        return Ok(image_user.to_string());
+        if !image_user.is_empty() {
+            return Ok(image_user.to_string());
+        }
     }
 
     Ok("root".to_string())
@@ -3479,8 +3481,9 @@ mod test {
         devcontainer_manifest::{
             ConfigStatus, DevContainerManifest, DockerBuildResources, DockerComposeResources,
             DockerInspect, dockerfile_inject_alias, escape_compose_interpolation,
-            extract_feature_id, find_primary_service, get_remote_user_from_config,
-            image_from_dockerfile, is_local_feature_ref, resolve_compose_dockerfile,
+            extract_feature_id, find_primary_service, get_container_user_from_config,
+            get_remote_user_from_config, image_from_dockerfile, is_local_feature_ref,
+            resolve_compose_dockerfile,
         },
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
@@ -3617,6 +3620,27 @@ mod test {
         .await?;
 
         Ok((test_dependencies, manifest))
+    }
+
+    #[gpui::test]
+    async fn should_default_empty_image_container_user_to_root(cx: &mut TestAppContext) {
+        let (_, devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, "{}").await.unwrap();
+        let docker_config = DockerInspect {
+            id: "docker_id".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels { metadata: None },
+                image_user: Some(String::new()),
+                env: Vec::new(),
+            },
+            mounts: None,
+            state: None,
+        };
+
+        assert_eq!(
+            get_container_user_from_config(&docker_config, &devcontainer_manifest).unwrap(),
+            "root"
+        );
     }
 
     #[gpui::test]
