@@ -1,11 +1,10 @@
 //! Native Windows sandbox built on the Process Security Environment (PSEC) API.
 
-use std::collections::BTreeMap;
 use std::ffi::{CStr, OsStr, OsString, c_void};
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 
 use crate::{FsSetup, HostFilesystemLocation};
 
@@ -592,15 +591,13 @@ fn fixed_drive_roots() -> Vec<PathBuf> {
 /// left out of the default grants instead of breaking every sandboxed command. A policy that
 /// names a path on it still fails.
 fn psec_can_use_drive(root: &Path) -> bool {
-    static RESULTS_BY_VOLUME_SERIAL: Mutex<BTreeMap<u32, bool>> = Mutex::new(BTreeMap::new());
     let root_name = wide(&root.to_string_lossy());
-    let mut serial = 0u32;
     let mut filesystem = [0u16; 32];
     let volume_information = unsafe {
         GetVolumeInformationW(
             PCWSTR(root_name.as_ptr()),
             None,
-            Some(&mut serial),
+            None,
             None,
             None,
             Some(&mut filesystem),
@@ -611,33 +608,28 @@ fn psec_can_use_drive(root: &Path) -> bool {
     {
         return true;
     }
-    let mut results = RESULTS_BY_VOLUME_SERIAL
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    *results.entry(serial).or_insert_with(|| {
-        let paths = PolicyPaths {
-            read_only: vec![root.to_path_buf()],
-            ..PolicyPaths::default()
-        };
-        match encode_spec(&paths, NetworkAccess::None)
-            .and_then(|spec| SecurityEnvironment::create(&spec))
+    let paths = PolicyPaths {
+        read_only: vec![root.to_path_buf()],
+        ..PolicyPaths::default()
+    };
+    match encode_spec(&paths, NetworkAccess::None)
+        .and_then(|spec| SecurityEnvironment::create(&spec))
+    {
+        Ok(_environment) => true,
+        // PSEC reports any failure to attach `bfs` as `ERROR_INVALID_DRIVE`.
+        Err(error)
+            if error
+                .downcast_ref::<windows::core::Error>()
+                .is_some_and(|error| error.code() == ERROR_INVALID_DRIVE.to_hresult()) =>
         {
-            Ok(_environment) => true,
-            // PSEC reports any failure to attach `bfs` as `ERROR_INVALID_DRIVE`.
-            Err(error)
-                if error
-                    .downcast_ref::<windows::core::Error>()
-                    .is_some_and(|error| error.code() == ERROR_INVALID_DRIVE.to_hresult()) =>
-            {
-                log::warn!(
-                    "[sandbox] leaving {} out of the sandbox: {error:#}",
-                    root.display()
-                );
-                false
-            }
-            Err(_) => true,
+            log::warn!(
+                "[sandbox] leaving {} out of the sandbox: {error:#}",
+                root.display()
+            );
+            false
         }
-    })
+        Err(_) => true,
+    }
 }
 
 fn top_level_directories(root: &Path) -> Vec<PathBuf> {
@@ -777,8 +769,11 @@ impl SecurityEnvironment {
         };
         status.ok().with_context(|| {
             if status == ERROR_INVALID_DRIVE.to_hresult() {
-                "CreateProcessSecurityEnvironment failed. If you use a Dev Drive, allow the \
-                 `bfs` filter on it with `fsutil devdrv setFiltersAllowed bfs`"
+                "CreateProcessSecurityEnvironment failed. If a path is on a Dev Drive, add `bfs` \
+                 to that volume's allowed filters (check existing filters with \
+                 `fsutil devdrv query <drive>:`, pass them together with `bfs` to \
+                 `fsutil devdrv setFiltersAllowed /volume <drive>: ...`, then remount the volume \
+                 or reboot)"
             } else {
                 "CreateProcessSecurityEnvironment failed"
             }
