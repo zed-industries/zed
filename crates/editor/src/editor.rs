@@ -18,6 +18,7 @@ mod clangd_ext;
 pub mod code_context_menus;
 mod code_lens;
 mod debugger_hover;
+mod detected_links;
 pub mod display_map;
 mod document_colors;
 mod document_links;
@@ -1097,6 +1098,7 @@ pub struct Editor {
     prev_pressure_stage: Option<PressureStage>,
     gutter_hovered: bool,
     hovered_link_state: Option<HoveredLinkState>,
+    detected_links: detected_links::DetectedLinks,
     edit_prediction_provider: Option<RegisteredEditPredictionDelegate>,
     code_action_providers: Vec<Rc<dyn CodeActionProvider>>,
     active_edit_prediction: Option<EditPredictionState>,
@@ -2486,6 +2488,7 @@ impl Editor {
             pending_mouse_down: None,
             prev_pressure_stage: None,
             hovered_link_state: None,
+            detected_links: Default::default(),
             edit_prediction_provider: None,
             active_edit_prediction: None,
             stale_edit_prediction_in_menu: None,

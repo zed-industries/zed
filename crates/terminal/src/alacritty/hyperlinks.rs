@@ -94,9 +94,45 @@ pub(crate) fn find_from_grid_point<T: EventListener>(
     regex_searches: &mut RegexSearches,
     path_style: PathStyle,
 ) -> Option<HyperlinkMatch> {
+    let found_word = find_url_like_word(term, point, regex_searches).or_else(|| {
+        let (line_start, line_end) = (term.line_search_left(point), term.line_search_right(point));
+        path_match(
+            &term,
+            line_start,
+            line_end,
+            point,
+            &mut regex_searches.path_hyperlink_regexes,
+            regex_searches.path_hyperlink_timeout,
+        )
+        .map(|(path, path_match)| (path, false, path_match))
+    });
+
+    found_word.map(|found_word| normalize_found_word(found_word, path_style))
+}
+
+/// Like [`find_from_grid_point`], but skips the comparatively expensive path
+/// detection and only returns matches that are URLs after normalization, so
+/// `file://` links are excluded.
+pub(crate) fn find_url_from_grid_point<T: EventListener>(
+    term: &Term<T>,
+    point: AlacPoint,
+    regex_searches: &mut RegexSearches,
+    path_style: PathStyle,
+) -> Option<HyperlinkMatch> {
+    find_url_like_word(term, point, regex_searches)
+        .map(|found_word| normalize_found_word(found_word, path_style))
+        .filter(|hyperlink| hyperlink.is_url)
+}
+
+/// Finds an OSC 8 hyperlink or a URL matching `URL_REGEX` at `point`.
+fn find_url_like_word<T: EventListener>(
+    term: &Term<T>,
+    point: AlacPoint,
+    regex_searches: &mut RegexSearches,
+) -> Option<(String, bool, Match)> {
     let grid = term.grid();
     let link = grid.index(point).hyperlink();
-    let found_word = if let Some(ref url) = link {
+    if let Some(ref url) = link {
         let mut min_index = point;
         loop {
             let new_min_index = min_index.sub(term, Boundary::Cursor, 1);
@@ -123,31 +159,16 @@ pub(crate) fn find_from_grid_point<T: EventListener>(
         Some((url, true, url_match))
     } else {
         let (line_start, line_end) = (term.line_search_left(point), term.line_search_right(point));
-        let url_match = regex_searches.url_regex.as_mut().and_then(|url_regex| {
+        regex_searches.url_regex.as_mut().and_then(|url_regex| {
             RegexIter::new(line_start, line_end, AlacDirection::Right, term, url_regex)
                 .find(|rm| rm.contains(&point))
                 .map(|url_match| {
                     let url = term.bounds_to_string(*url_match.start(), *url_match.end());
-                    sanitize_url_punctuation(url, url_match, term)
+                    let (url, url_match) = sanitize_url_punctuation(url, url_match, term);
+                    (url, true, url_match)
                 })
-        });
-
-        if let Some((url, url_match)) = url_match {
-            Some((url, true, url_match))
-        } else {
-            path_match(
-                &term,
-                line_start,
-                line_end,
-                point,
-                &mut regex_searches.path_hyperlink_regexes,
-                regex_searches.path_hyperlink_timeout,
-            )
-            .map(|(path, path_match)| (path, false, path_match))
-        }
-    };
-
-    found_word.map(|found_word| normalize_found_word(found_word, path_style))
+        })
+    }
 }
 
 fn normalize_found_word(

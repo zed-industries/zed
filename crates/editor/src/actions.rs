@@ -507,6 +507,8 @@ actions!(
         CopyFileNameWithoutExtension,
         /// Copies a permalink to the current line or selection.
         CopyPermalinkToLine,
+        /// Copies the URL at cursor position to the clipboard.
+        CopyUrl,
         /// Cuts selected text to the clipboard.
         Cut,
         /// Deletes the character after the cursor.

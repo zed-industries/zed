@@ -241,6 +241,11 @@ impl EditorElement {
 
         // Don't trigger hover popover if mouse is hovering over context menu
         if text_hovered {
+            editor.update_hovered_detected_link(
+                point_for_position.as_valid(),
+                &position_map.snapshot,
+                cx,
+            );
             let hint_glyph = position_map.inlay_hint_glyph_for_position(event.position);
             editor.update_hovered_link(
                 point_for_position,
@@ -273,6 +278,7 @@ impl EditorElement {
                 );
             }
         } else {
+            editor.update_hovered_detected_link(None, &position_map.snapshot, cx);
             editor.hide_hovered_link(cx);
             hover_at(editor, None, Some(event.position), window, cx);
         }

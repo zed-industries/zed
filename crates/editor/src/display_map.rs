@@ -163,6 +163,7 @@ pub enum HighlightKey {
     // below is sorted lexicographically, as there is no relevant ordering for these aside from coming after the above
     BufferSearchHighlights,
     ConsoleAnsiHighlight(usize),
+    DetectedLink,
     DocumentHighlightRead,
     DocumentHighlightWrite,
     EditPredictionHighlight,

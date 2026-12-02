@@ -64,13 +64,13 @@ use crate::alacritty::{
     AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, OutputParser, PtySender, RegexSearches,
     append_text_to_term, apply_config, clear_saved_screen, content_text, cursor_blinking,
     cursor_line, display_offset, display_only_term_config, find_from_terminal_point,
-    full_content_range, history_size, last_non_empty_lines, make_content, new_term, open_pty,
-    palette_color, pty_options, pty_term_config, renderable_cells, resize, screen_lines,
-    scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
-    set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
-    toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
-    update_selection_to_vi_cursor, update_vi_cursor_for_scroll, used_lines, vi_goto_point,
-    vi_motion,
+    find_url_at_vi_cursor, find_url_from_terminal_point, full_content_range, history_size,
+    last_non_empty_lines, make_content, new_term, open_pty, palette_color, pty_options,
+    pty_term_config, renderable_cells, resize, screen_lines, scroll_display, scroll_to_point,
+    search_matches, selection_text, set_default_cursor_style, set_selection as set_term_selection,
+    shrink_to_used, spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode, total_lines,
+    update_selection as update_term_selection, update_selection_to_vi_cursor,
+    update_vi_cursor_for_scroll, used_lines, vi_goto_point, vi_motion,
 };
 use crate::mappings::colors::to_vte_rgb;
 use crate::mappings::keys::to_esc_str;
@@ -513,6 +513,23 @@ pub enum GridLinesChange {
     Changed,
 }
 
+/// A URL recognized in the terminal content, which can be opened or copied
+/// without holding a modifier key.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DetectedUrl {
+    pub url: String,
+    pub range: Range,
+}
+
+impl From<HyperlinkMatch> for DetectedUrl {
+    fn from(hyperlink: HyperlinkMatch) -> Self {
+        Self {
+            url: hyperlink.text,
+            range: hyperlink.range,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct HoveredWord {
     pub word: String,
@@ -702,6 +719,7 @@ enum InternalEvent {
     UpdateSelection(GpuiPoint<Pixels>),
     FindHyperlink(GpuiPoint<Pixels>, bool),
     ProcessHyperlink(HyperlinkMatch, bool),
+    FindHoveredUrl(Point),
     // Whether keep selection when copy
     Copy(Option<bool>),
     // Vi mode events
@@ -1049,6 +1067,9 @@ impl TerminalBuilder {
             last_mouse_move_time: Instant::now(),
             last_hyperlink_search_position: None,
             mouse_down_hyperlink: None,
+            hovered_url: None,
+            hovered_url_point: None,
+            vi_cursor_url: None,
             #[cfg(windows)]
             shell_program: None,
             activation_script: Vec::new(),
@@ -1339,6 +1360,9 @@ impl TerminalBuilder {
                 last_mouse_move_time: Instant::now(),
                 last_hyperlink_search_position: None,
                 mouse_down_hyperlink: None,
+                hovered_url: None,
+                hovered_url_point: None,
+                vi_cursor_url: None,
                 #[cfg(windows)]
                 shell_program,
                 activation_script: activation_script.clone(),
@@ -1545,6 +1569,9 @@ pub struct Terminal {
     last_mouse_move_time: Instant,
     last_hyperlink_search_position: Option<GpuiPoint<Pixels>>,
     mouse_down_hyperlink: Option<HyperlinkMatch>,
+    hovered_url: Option<DetectedUrl>,
+    hovered_url_point: Option<Point>,
+    vi_cursor_url: Option<DetectedUrl>,
     #[cfg(windows)]
     shell_program: Option<String>,
     template: CopyTemplate,
@@ -1875,6 +1902,15 @@ impl Terminal {
                 // (sync() already holds the lock when dispatching events)
                 let history_size = history_size(term);
                 self.process_hyperlink(hyperlink.clone(), *open, history_size, cx);
+            }
+            InternalEvent::FindHoveredUrl(point) => {
+                self.hovered_url = find_url_from_terminal_point(
+                    term,
+                    *point,
+                    &mut self.hyperlink_regex_searches,
+                    self.path_style,
+                )
+                .map(DetectedUrl::from);
             }
         }
     }
@@ -2492,9 +2528,34 @@ impl Terminal {
             self.process_terminal_event(&e, &mut terminal, mode, window, cx)
         }
 
+        self.vi_cursor_url = if self.vi_mode_enabled {
+            find_url_at_vi_cursor(
+                &terminal,
+                &mut self.hyperlink_regex_searches,
+                self.path_style,
+            )
+            .map(DetectedUrl::from)
+        } else {
+            None
+        };
+
         self.last_content = make_content(&terminal, &self.last_content);
         if self.last_content.grid_lines_change == GridLinesChange::Changed {
             debug_assert!(self.last_content.last_hovered_word.is_none());
+            // The content under the mouse may have changed even if the mouse did not move.
+            // Search directly instead of scheduling an event, since that would need another
+            // wakeup.
+            self.hovered_url_point =
+                self.hovered_url_point_at(window.modifiers(), window.mouse_position(), mode);
+            self.hovered_url = self.hovered_url_point.and_then(|point| {
+                find_url_from_terminal_point(
+                    &terminal,
+                    point,
+                    &mut self.hyperlink_regex_searches,
+                    self.path_style,
+                )
+                .map(DetectedUrl::from)
+            });
             self.refresh_hovered_word(mode, window, cx);
 
             // Because refresh_hovered_word() may result
@@ -2561,6 +2622,7 @@ impl Terminal {
 
     pub fn mouse_move(&mut self, e: &MouseMoveEvent, mode: MouseInputMode, cx: &mut Context<Self>) {
         let position = e.position - self.last_content.terminal_bounds.bounds.origin;
+        self.schedule_find_hovered_url(e.modifiers, e.position, mode);
         if self.mouse_mode(e.modifiers.shift, mode) {
             // A ctrl/cmd press on a link suppressed its button-press report in
             // `mouse_down`. Since the app never saw the press, we must swallow
@@ -2939,6 +3001,82 @@ impl Terminal {
         cx: &mut Context<Self>,
     ) {
         self.schedule_find_hyperlink(window.modifiers(), window.mouse_position(), mode, cx);
+    }
+
+    fn hovered_url_point_at(
+        &self,
+        modifiers: Modifiers,
+        position: GpuiPoint<Pixels>,
+        mode: MouseInputMode,
+    ) -> Option<Point> {
+        let terminal_bounds = self.last_content.terminal_bounds;
+        if self.mouse_mode(modifiers.shift, mode)
+            || self.selection_phase == SelectionPhase::Selecting
+            || !terminal_bounds.bounds.contains(&position)
+        {
+            return None;
+        }
+
+        Some(grid_point(
+            position - terminal_bounds.bounds.origin,
+            terminal_bounds,
+            self.last_content.display_offset,
+        ))
+    }
+
+    fn schedule_find_hovered_url(
+        &mut self,
+        modifiers: Modifiers,
+        position: GpuiPoint<Pixels>,
+        mode: MouseInputMode,
+    ) {
+        match self.hovered_url_point_at(modifiers, position, mode) {
+            None => {
+                self.hovered_url = None;
+                self.hovered_url_point = None;
+            }
+            Some(point) => {
+                if self.hovered_url_point != Some(point) {
+                    self.hovered_url_point = Some(point);
+                    self.events.push_back(InternalEvent::FindHoveredUrl(point));
+                }
+            }
+        }
+    }
+
+    pub fn clear_hovered_url(&mut self, cx: &mut Context<Self>) {
+        self.hovered_url_point = None;
+        if self.hovered_url.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The URL under the mouse, detected without requiring a modifier key.
+    pub fn hovered_url(&self) -> Option<&DetectedUrl> {
+        self.hovered_url.as_ref()
+    }
+
+    /// The URL under the vi mode cursor, if vi mode is enabled.
+    pub fn vi_cursor_url(&self) -> Option<&DetectedUrl> {
+        self.vi_cursor_url.as_ref()
+    }
+
+    /// Returns the URL at the given window position, e.g. for a context menu.
+    pub fn url_at_position(&mut self, position: GpuiPoint<Pixels>) -> Option<String> {
+        let terminal_bounds = self.last_content.terminal_bounds;
+        let point = grid_point(
+            position - terminal_bounds.bounds.origin,
+            terminal_bounds,
+            self.last_content.display_offset,
+        );
+        let term = self.term.lock();
+        find_url_from_terminal_point(
+            &term,
+            point,
+            &mut self.hyperlink_regex_searches,
+            self.path_style,
+        )
+        .map(|hyperlink| hyperlink.text)
     }
 
     fn determine_scroll_lines(&mut self, e: &ScrollEvent, scroll_multiplier: f32) -> Option<i32> {
@@ -5177,6 +5315,63 @@ mod tests {
         let bytewise = written_content(&byte_chunks, cx);
         assert_eq!(cells(&bytewise), whole_cells);
         assert_eq!(bytewise.cursor.point, whole_cursor);
+    }
+
+    #[gpui::test]
+    async fn test_url_at_position_ignores_paths(cx: &mut TestAppContext) {
+        let terminal = init_terminal_test(
+            cx,
+            b"Visit https://zed.dev/ for more\r\nsee /tmp/foo.txt or file:///tmp/bar\r\n",
+        );
+
+        terminal.update(cx, |terminal, _| {
+            assert_eq!(
+                terminal.url_at_position(point(px(80.0), px(10.0))),
+                Some("https://zed.dev/".to_string())
+            );
+            assert_eq!(terminal.url_at_position(point(px(10.0), px(10.0))), None);
+            assert_eq!(terminal.url_at_position(point(px(60.0), px(30.0))), None);
+            assert_eq!(terminal.url_at_position(point(px(260.0), px(30.0))), None);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_mouse_move_without_modifier_searches_url_once_per_cell(cx: &mut TestAppContext) {
+        let terminal = init_terminal_test(cx, b"Visit https://zed.dev/ for more\r\n");
+
+        terminal.update(cx, |terminal, cx| {
+            let mouse_move = |position| MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::none(),
+            };
+            let url_searches = |terminal: &Terminal| {
+                terminal
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event, InternalEvent::FindHoveredUrl(_)))
+                    .count()
+            };
+
+            terminal.mouse_move(
+                &mouse_move(point(px(80.0), px(10.0))),
+                MouseInputMode::ReportToTerminal,
+                cx,
+            );
+            terminal.mouse_move(
+                &mouse_move(point(px(82.0), px(12.0))),
+                MouseInputMode::ReportToTerminal,
+                cx,
+            );
+            assert_eq!(url_searches(terminal), 1);
+
+            terminal.mouse_move(
+                &mouse_move(point(px(95.0), px(10.0))),
+                MouseInputMode::ReportToTerminal,
+                cx,
+            );
+            assert_eq!(url_searches(terminal), 2);
+        });
     }
 
     #[gpui::test]

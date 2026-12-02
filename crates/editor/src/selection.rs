@@ -1595,6 +1595,7 @@ impl Editor {
         self.snippet_stack.invalidate(&selection_anchors, buffer);
         self.take_rename(false, window, cx);
         self.take_inline_input(window, cx);
+        self.refresh_detected_link_at_cursor(cx);
 
         let newest_selection = self.selections.newest_anchor();
         let new_cursor_position = newest_selection.head();

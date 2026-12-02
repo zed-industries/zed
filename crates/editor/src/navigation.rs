@@ -1127,6 +1127,23 @@ impl Editor {
     }
 
     pub fn open_url(&mut self, _: &OpenUrl, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_url_at_newest_selection(window, cx, |url, window, cx| {
+            detected_links::open_detected_url(&url, window, cx)
+        });
+    }
+
+    pub fn copy_url(&mut self, _: &CopyUrl, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_url_at_newest_selection(window, cx, |url, _, cx| {
+            detected_links::copy_detected_url(&url, cx)
+        });
+    }
+
+    fn with_url_at_newest_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        callback: impl FnOnce(String, &mut Window, &mut App) + 'static,
+    ) {
         let selection = self.selections.newest_anchor();
         let head = selection.head();
         let tail = selection.tail();
@@ -1154,16 +1171,7 @@ impl Editor {
             };
 
             if let Some(url) = url {
-                cx.update(|window, cx| {
-                    if parse_zed_link(&url, cx).is_some() {
-                        window.dispatch_action(
-                            Box::new(zed_actions::OpenZedUrl { url: url.into() }),
-                            cx,
-                        );
-                    } else {
-                        cx.open_url(&url);
-                    }
-                })?;
+                cx.update(|window, cx| callback(url, window, cx))?;
             }
 
             anyhow::Ok(())

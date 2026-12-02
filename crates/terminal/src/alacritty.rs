@@ -1069,6 +1069,29 @@ pub(super) fn find_from_terminal_point(
     hyperlinks::find_from_grid_point(term, point, regex_searches, path_style)
 }
 
+pub(super) fn find_url_from_terminal_point(
+    term: &AlacrittyTerm,
+    point: Point,
+    regex_searches: &mut RegexSearches,
+    path_style: PathStyle,
+) -> Option<HyperlinkMatch> {
+    let point = point.to_alacritty().grid_clamp(term, Boundary::Grid);
+    hyperlinks::find_url_from_grid_point(term, point, regex_searches, path_style)
+}
+
+pub(super) fn find_url_at_vi_cursor(
+    term: &AlacrittyTerm,
+    regex_searches: &mut RegexSearches,
+    path_style: PathStyle,
+) -> Option<HyperlinkMatch> {
+    hyperlinks::find_url_from_grid_point(
+        term,
+        term.vi_mode_cursor.point,
+        regex_searches,
+        path_style,
+    )
+}
+
 fn logical_line_for_row(grid: &Grid<AlacCell>, current: i32, topmost: i32) -> (i32, String) {
     let start = find_logical_line_start(grid, current, topmost);
     let mut line = String::new();

@@ -1,9 +1,10 @@
 use crate::{
-    Copy, CopyAndTrim, CopyPermalinkToLine, Cut, DisplayPoint, DisplaySnapshot, Editor,
+    Copy, CopyAndTrim, CopyPermalinkToLine, CopyUrl, Cut, DisplayPoint, DisplaySnapshot, Editor,
     EvaluateSelectedText, FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation,
-    GoToTypeDefinition, Paste, Rename, RevealInFileManager, RunToCursor, SelectMode,
+    GoToTypeDefinition, OpenUrl, Paste, Rename, RevealInFileManager, RunToCursor, SelectMode,
     SelectionEffects, SelectionExt, ToDisplayPoint, ToggleCodeActions,
     actions::{Format, FormatSelections},
+    detected_links,
     selections_collection::SelectionsCollection,
 };
 use gpui::prelude::FluentBuilder;
@@ -186,6 +187,10 @@ pub fn deploy_context_menu(
             return;
         };
 
+        let detected_url = editor
+            .detected_link_at(point, cx)
+            .and_then(|link| link.target.url().map(str::to_string));
+
         let snapshot = editor.snapshot(window, cx);
         let display_map = editor.display_snapshot(cx);
         let buffer = snapshot.buffer_snapshot();
@@ -246,6 +251,17 @@ pub fn deploy_context_menu(
         ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
             let builder = menu
                 .on_blur_subscription(Subscription::new(|| {}))
+                .when_some(detected_url, |builder, url| {
+                    builder
+                        .entry("Open URL", Some(Box::new(OpenUrl)), {
+                            let url = url.clone();
+                            move |window, cx| detected_links::open_detected_url(&url, window, cx)
+                        })
+                        .entry("Copy URL", Some(Box::new(CopyUrl)), move |_, cx| {
+                            detected_links::copy_detected_url(&url, cx)
+                        })
+                        .separator()
+                })
                 .when(run_to_cursor, |builder| {
                     builder.action("Run to Cursor", Box::new(RunToCursor))
                 })

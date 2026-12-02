@@ -571,6 +571,7 @@ impl EditorElement {
                 .detach_and_log_err(cx);
         });
         register_action(editor, window, Editor::open_url);
+        register_action(editor, window, Editor::copy_url);
         register_action(editor, window, Editor::open_selected_filename);
         register_action(editor, window, Editor::fold);
         register_action(editor, window, Editor::fold_at_level);
