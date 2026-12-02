@@ -2785,8 +2785,8 @@ mod tests {
 
     #[test]
     fn server_binary_must_print_its_version() {
-        assert!(server_binary_responded(Ok("1.33.0\n".into())));
-        assert!(server_binary_responded(Ok("a95b361b2\n".into())));
+        assert!(server_binary_responded(Ok("1.2.3\n".into())));
+        assert!(server_binary_responded(Ok("0123abc\n".into())));
         assert!(!server_binary_responded(Ok(String::new())));
         assert!(!server_binary_responded(Ok("\n".into())));
         assert!(!server_binary_responded(Err(anyhow!("exit status 127"))));
