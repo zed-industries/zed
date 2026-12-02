@@ -1,8 +1,6 @@
 use std::ops::Range;
 
 use gpui::{FontWeight, HighlightStyle, StyleRefinement, StyledText};
-use gpui_util::debug_panic;
-
 use crate::utils::replace_control_characters_remapping_offsets;
 use crate::{LabelCommon, LabelLike, LabelSize, LineHeightStyle, prelude::*};
 
@@ -16,20 +14,16 @@ pub struct HighlightedLabel {
 impl HighlightedLabel {
     /// Constructs a label with the given characters highlighted.
     /// Characters are identified by UTF-8 byte position.
-    #[track_caller]
     pub fn new(label: impl Into<SharedString>, mut highlight_indices: Vec<usize>) -> Self {
         let label = label.into();
 
-        if let Some(index) = highlight_indices
-            .iter()
-            .find(|&i| !label.is_char_boundary(*i))
-        {
-            let location = std::panic::Location::caller();
-            debug_panic!(
-                "highlight index {index} is not a valid UTF-8 boundary (called from {location})"
-            );
-            highlight_indices.clear();
-        }
+        // Highlight indices are UTF-8 byte positions. Some callers (e.g.
+        // fuzzy-match highlighting over non-ASCII text) can produce an offset
+        // that lands in the middle of a multi-byte character; such an index
+        // would panic later when the highlight ranges are built. Keep only the
+        // indices that are valid char boundaries instead of dropping the whole
+        // set, so a single bad offset does not remove every highlight.
+        highlight_indices.retain(|&i| label.is_char_boundary(i));
 
         Self {
             base: LabelLike::new(),
@@ -387,5 +381,13 @@ mod tests {
         // unless the caller asked for a single line.
         let label = HighlightedLabel::new("a\nb", vec![0]);
         assert_eq!(label.text(), "a\nb");
+    }
+
+    #[test]
+    fn test_new_drops_non_char_boundary_indices() {
+        // "a\u{e9}" is the bytes [0x61, 0xC3, 0xA9]; index 2 sits inside the
+        // two-byte character, so only the real boundaries 0 and 3 survive.
+        let label = HighlightedLabel::new("a\u{e9}", vec![0, 2, 3]);
+        assert_eq!(label.highlight_indices(), &[0, 3]);
     }
 }
