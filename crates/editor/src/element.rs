@@ -92,7 +92,7 @@ use theme_settings::BufferLineHeight;
 use ui::utils::ensure_minimum_contrast;
 use ui::{ButtonLike, POPOVER_Y_PADDING, Tooltip, prelude::*, scrollbars::ShowScrollbar};
 use unicode_segmentation::UnicodeSegmentation;
-use util::{RangeExt, ResultExt, debug_panic};
+use util::{ResultExt, debug_panic};
 use workspace::{
     CollaboratorId, ItemHandle, Workspace,
     item::{Item, ItemBufferKind},
@@ -4877,51 +4877,23 @@ impl EditorElement {
     ) -> (Vec<AnyElement>, Vec<(DisplayRow, Bounds<Pixels>)>) {
         let diff_hunk_renderer = editor.read(cx).diff_hunk_renderer();
         let hovered_diff_hunk_row = editor.read(cx).hovered_diff_hunk_row;
-        let text_top = text_hitbox.bounds.top();
-        let sticky_top = text_top + sticky_header_height;
-        let visible_bottom = text_hitbox.bounds.bottom();
+        let pixels_per_row = ScrollPixelOffset::from(line_height);
+        let scroll_top = scroll_pixel_position.y / pixels_per_row;
+        let visible_rows = scroll_top
+            + ScrollPixelOffset::from(sticky_header_height) / pixels_per_row
+            ..scroll_top + ScrollPixelOffset::from(text_hitbox.size.height) / pixels_per_row;
 
-        let row_top = |row: DisplayRow| -> Pixels {
-            (row.as_f64() * ScrollPixelOffset::from(line_height)
-                + ScrollPixelOffset::from(text_top)
-                - scroll_pixel_position.y)
-                .into()
-        };
+        let cursor_row = newest_cursor_position.map(|position| position.row());
+        let cursor_x = newest_cursor_position.and_then(|position| {
+            let line_index = position.row().0.checked_sub(row_range.start.0)?;
+            let line = line_layouts.get(line_index as usize)?;
+            Some(
+                content_origin.x + line.x_for_index(position.column() as usize)
+                    - Pixels::from(scroll_pixel_position.x),
+            )
+        });
 
-        let slot_avoids_blocks = |slot_top: Pixels| {
-            let first_row = (ScrollPixelOffset::from(slot_top - text_top)
-                + scroll_pixel_position.y)
-                / ScrollPixelOffset::from(line_height);
-            // Ignore tiny overlaps at row boundaries so rounding alone doesn't block a slot.
-            let rows = (first_row + 0.01).floor() as u32..(first_row + 0.99).ceil() as u32;
-            rows.into_iter()
-                .all(|row| !snapshot.is_block_line(DisplayRow(row)))
-        };
-
-        let cursor_top = newest_cursor_position.map(|position| row_top(position.row()));
-        let controls_would_cover_cursor = |top: Pixels, left: Pixels, width: Pixels| {
-            let (Some(position), Some(cursor_top)) = (newest_cursor_position, cursor_top) else {
-                return false;
-            };
-            if !row_slots_overlap(top, cursor_top, line_height) {
-                return false;
-            }
-            let line_layout = position
-                .row()
-                .0
-                .checked_sub(row_range.start.0)
-                .and_then(|index| line_layouts.get(index as usize));
-            line_layout.is_some_and(|line| {
-                let cursor_x = content_origin.x + line.x_for_index(position.column() as usize)
-                    - Pixels::from(scroll_pixel_position.x);
-                (left..=left + width).contains(&cursor_x)
-            })
-        };
-
-        let active_rows = [
-            hovered_diff_hunk_row,
-            newest_cursor_position.map(|position| position.row()),
-        ];
+        let active_rows = [hovered_diff_hunk_row, cursor_row];
         let mut controls = vec![];
         let mut control_bounds = vec![];
 
@@ -4983,15 +4955,23 @@ impl EditorElement {
                         continue;
                     };
 
-                    let Some((y, attachment)) = diff_hunk_controls_placement(
-                        row_top(display_row_range.start)..row_top(display_row_range.end),
-                        sticky_top..visible_bottom,
-                        line_height,
-                        cursor_top,
-                        &slot_avoids_blocks,
+                    let next_hunk_start = display_hunks
+                        .iter()
+                        .map(|(hunk, _)| hunk.start_row())
+                        .find(|start_row| *start_row >= display_row_range.end);
+                    let Some((top, attachment)) = diff_hunk_controls_placement(
+                        display_row_range.clone(),
+                        visible_rows.clone(),
+                        cursor_row,
+                        next_hunk_start,
+                        |row| snapshot.is_block_line(row),
                     ) else {
                         continue;
                     };
+                    let y: Pixels = (top * pixels_per_row
+                        + ScrollPixelOffset::from(text_hitbox.bounds.top())
+                        - scroll_pixel_position.y)
+                        .into();
 
                     let mut element = render_diff_hunk_controls_container(
                         hunk_controls,
@@ -5002,21 +4982,19 @@ impl EditorElement {
                     let size =
                         element.layout_as_root(size(px(100.0), line_height).into(), window, cx);
 
-                    let right_aligned_x =
-                        text_hitbox.bounds.right() - right_margin - px(10.) - size.width;
+                    let x = text_hitbox.bounds.right() - right_margin - px(10.) - size.width;
 
-                    if right_aligned_x < text_hitbox.bounds.left() {
+                    if x < text_hitbox.bounds.left() {
                         continue;
                     }
 
-                    let x = if !controls_would_cover_cursor(y, right_aligned_x, size.width) {
-                        right_aligned_x
-                    } else if !controls_would_cover_cursor(y, content_origin.x, size.width) {
-                        content_origin.x
-                    } else {
-                        // In a narrow pane the controls cover the cursor on either side.
+                    // The user is editing under the controls, so hide them rather than
+                    // move them somewhere they'd look detached from the hunk.
+                    if cursor_row.is_some_and(|row| diff_hunk_controls_overlap_row(top, row))
+                        && cursor_x.is_some_and(|cursor_x| (x..=x + size.width).contains(&cursor_x))
+                    {
                         continue;
-                    };
+                    }
 
                     let bounds = Bounds::new(gpui::Point::new(x, y), size);
                     control_bounds.push((display_row_range.start, bounds));
@@ -7484,8 +7462,9 @@ fn render_blame_entry(
     )
 }
 
-fn row_slots_overlap(top: Pixels, other_top: Pixels, line_height: Pixels) -> bool {
-    (top..top + line_height).overlaps(&(other_top..other_top + line_height))
+/// Whether hunk controls with their top edge at `top`, in display rows, overlap `row`.
+fn diff_hunk_controls_overlap_row(top: f64, row: DisplayRow) -> bool {
+    top < row.as_f64() + 1. && row.as_f64() < top + 1.
 }
 
 /// The edge of the hunk controls that stays flat, lining up with the hunk or viewport
@@ -7530,42 +7509,57 @@ fn render_diff_hunk_controls_container(
     container.into_any_element()
 }
 
+/// Picks the display row for the top edge of a hunk's controls. The row is fractional
+/// when the controls are pinned to an edge of `visible_rows`, which scrolling and sticky
+/// headers leave between rows.
 fn diff_hunk_controls_placement(
-    hunk: Range<Pixels>,
-    visible: Range<Pixels>,
-    line_height: Pixels,
-    cursor_top: Option<Pixels>,
-    slot_avoids_blocks: impl Fn(Pixels) -> bool,
-) -> Option<(Pixels, DiffHunkControlsAttachment)> {
-    let first_visible_row_top = hunk.start.max(visible.start);
-    let last_visible_row_top = hunk.end.min(visible.end) - line_height;
-    let has_visible_row = first_visible_row_top <= last_visible_row_top;
-    let overlaps_cursor =
-        |top: Pixels| cursor_top.is_some_and(|cursor| row_slots_overlap(top, cursor, line_height));
+    hunk_rows: Range<DisplayRow>,
+    visible_rows: Range<f64>,
+    cursor_row: Option<DisplayRow>,
+    next_hunk_start: Option<DisplayRow>,
+    is_block_row: impl Fn(DisplayRow) -> bool,
+) -> Option<(f64, DiffHunkControlsAttachment)> {
+    use DiffHunkControlsAttachment::{Bottom, Top};
+
+    let hunk = hunk_rows.start.as_f64()..hunk_rows.end.as_f64();
+    let first_visible_row = hunk.start.max(visible_rows.start);
+    let last_visible_row = hunk.end.min(visible_rows.end) - 1.;
+    let has_visible_row = first_visible_row <= last_visible_row;
+    // Controls on the row below would look like they belong to a hunk starting right
+    // after it.
+    let row_below_is_free = next_hunk_start.is_none_or(|row| row.0 >= hunk_rows.end.0 + 2);
+
     // Blocks can sit above a hunk or inside it, reaching its first or last visible row.
-    let fits = |top: Pixels| {
-        top >= visible.start
-            && top + line_height <= visible.end
-            && !overlaps_cursor(top)
-            && slot_avoids_blocks(top)
+    let avoids_blocks = |top: f64| {
+        // Ignore tiny overlaps at row boundaries so rounding alone doesn't block a slot.
+        let mut rows = (top + 0.01).floor() as u32..(top + 0.99).ceil() as u32;
+        !rows.any(|row| is_block_row(DisplayRow(row)))
+    };
+    let fits = |top: f64| {
+        visible_rows.start <= top
+            && top + 1. <= visible_rows.end
+            && !cursor_row.is_some_and(|row| diff_hunk_controls_overlap_row(top, row))
+            && avoids_blocks(top)
     };
 
-    if has_visible_row && fits(first_visible_row_top) {
-        return Some((first_visible_row_top, DiffHunkControlsAttachment::Top));
-    }
-    // Hunks are always separated by an unchanged line, so the row above a hunk
-    // never belongs to another hunk.
-    let above_hunk_top = hunk.start - line_height;
-    if fits(above_hunk_top) {
-        return Some((above_hunk_top, DiffHunkControlsAttachment::Bottom));
-    }
-    if has_visible_row && fits(last_visible_row_top) {
-        return Some((last_visible_row_top, DiffHunkControlsAttachment::Bottom));
-    }
-    // Usually only one row of the hunk is visible here. The caller moves the
-    // controls sideways, or hides them, if they would cover the cursor.
-    let fallback_top = first_visible_row_top.min(hunk.end - line_height);
-    slot_avoids_blocks(fallback_top).then_some((fallback_top, DiffHunkControlsAttachment::Top))
+    // In order of preference. Hunks are always separated by an unchanged line, so the
+    // row above a hunk never belongs to another hunk.
+    let slots = [
+        has_visible_row.then_some((first_visible_row, Top)),
+        Some((hunk.start - 1., Bottom)),
+        has_visible_row.then_some((last_visible_row, Bottom)),
+        (has_visible_row && row_below_is_free).then_some((hunk.end, Top)),
+    ];
+    slots
+        .into_iter()
+        .flatten()
+        .find(|(top, _)| fits(*top))
+        .or_else(|| {
+            // Usually only one row of the hunk is visible here. The caller hides the
+            // controls if they would cover the cursor.
+            let top = first_visible_row.min(hunk.end - 1.);
+            avoids_blocks(top).then_some((top, Top))
+        })
 }
 
 #[derive(Debug)]
@@ -11677,80 +11671,73 @@ mod tests {
     fn test_diff_hunk_controls_placement() {
         use DiffHunkControlsAttachment::{Bottom, Top};
 
-        let line_height = px(10.);
-        let slot = |hunk_rows: Range<f32>,
-                    visible_rows: Range<f32>,
-                    cursor: Option<f32>,
-                    block_rows: &[f32]| {
+        let placement = |hunk_rows: Range<u32>,
+                         visible_rows: Range<f64>,
+                         cursor_row: Option<u32>,
+                         block_rows: &[u32],
+                         next_hunk_start: Option<u32>| {
             diff_hunk_controls_placement(
-                line_height * hunk_rows.start..line_height * hunk_rows.end,
-                line_height * visible_rows.start..line_height * visible_rows.end,
-                line_height,
-                cursor.map(|row| line_height * row),
-                |slot_top| {
-                    block_rows
-                        .iter()
-                        .all(|row| !row_slots_overlap(slot_top, line_height * *row, line_height))
-                },
+                DisplayRow(hunk_rows.start)..DisplayRow(hunk_rows.end),
+                visible_rows,
+                cursor_row.map(DisplayRow),
+                next_hunk_start.map(DisplayRow),
+                |row| block_rows.contains(&row.0),
             )
-            .map(|(top, attachment)| (top / line_height, attachment))
+        };
+        let slot = |hunk_rows, visible_rows, cursor_row, block_rows: &[u32]| {
+            placement(hunk_rows, visible_rows, cursor_row, block_rows, None)
         };
 
         // Keep the controls on the first hunk row when the cursor is elsewhere.
-        assert_eq!(slot(4.0..6.0, 0.0..10.0, None, &[]), Some((4.0, Top)));
-        assert_eq!(slot(4.0..6.0, 0.0..10.0, Some(8.0), &[]), Some((4.0, Top)));
-        assert_eq!(slot(4.0..6.0, 0.0..10.0, Some(5.0), &[]), Some((4.0, Top)));
+        assert_eq!(slot(4..6, 0.0..10.0, None, &[]), Some((4.0, Top)));
+        assert_eq!(slot(4..6, 0.0..10.0, Some(8), &[]), Some((4.0, Top)));
+        assert_eq!(slot(4..6, 0.0..10.0, Some(5), &[]), Some((4.0, Top)));
 
         // With the cursor on the first row, sit above the hunk, or on its last row
         // when a block is above.
-        assert_eq!(
-            slot(4.0..6.0, 0.0..10.0, Some(4.0), &[]),
-            Some((3.0, Bottom))
-        );
-        assert_eq!(
-            slot(4.0..6.0, 0.0..10.0, Some(4.0), &[3.0]),
-            Some((5.0, Bottom))
-        );
+        assert_eq!(slot(4..6, 0.0..10.0, Some(4), &[]), Some((3.0, Bottom)));
+        assert_eq!(slot(4..6, 0.0..10.0, Some(4), &[3]), Some((5.0, Bottom)));
 
-        // A one-line hunk with a block or the viewport edge above stays on the cursor row.
+        // A one-line hunk with a block or the viewport edge above puts the controls below it.
+        assert_eq!(slot(4..5, 0.0..10.0, Some(4), &[3]), Some((5.0, Top)));
+        assert_eq!(slot(0..1, 0.0..10.0, Some(0), &[]), Some((1.0, Top)));
+
+        // It stays on the cursor row when the row below is taken, or another hunk starts
+        // within the two rows after it.
+        assert_eq!(slot(4..5, 0.0..10.0, Some(4), &[3, 5]), Some((4.0, Top)));
+        assert_eq!(slot(4..5, 0.0..5.0, Some(4), &[3]), Some((4.0, Top)));
         assert_eq!(
-            slot(4.0..5.0, 0.0..10.0, Some(4.0), &[3.0]),
+            placement(4..5, 0.0..10.0, Some(4), &[3], Some(5)),
             Some((4.0, Top))
         );
-        assert_eq!(slot(0.0..1.0, 0.0..10.0, Some(0.0), &[]), Some((0.0, Top)));
+        assert_eq!(
+            placement(4..5, 0.0..10.0, Some(4), &[3], Some(6)),
+            Some((4.0, Top))
+        );
+        assert_eq!(
+            placement(4..5, 0.0..10.0, Some(4), &[3], Some(7)),
+            Some((5.0, Top))
+        );
 
         // A hunk taller than the viewport uses its visible edges.
-        assert_eq!(slot(-5.0..20.0, 2.0..10.0, None, &[]), Some((2.0, Top)));
-        assert_eq!(
-            slot(-5.0..20.0, 2.0..10.0, Some(2.0), &[]),
-            Some((9.0, Bottom))
-        );
+        assert_eq!(slot(0..25, 7.0..15.0, None, &[]), Some((7.0, Top)));
+        assert_eq!(slot(0..25, 7.0..15.0, Some(7), &[]), Some((14.0, Bottom)));
 
         // A block on the first visible row of a tall hunk sends the controls to its last.
-        assert_eq!(
-            slot(-5.0..20.0, 2.0..10.0, None, &[2.0]),
-            Some((9.0, Bottom))
-        );
+        assert_eq!(slot(0..25, 7.0..15.0, None, &[7]), Some((14.0, Bottom)));
 
         // A block on the last visible row, even partly, sends the controls to the cursor row.
-        assert_eq!(
-            slot(0.0..20.0, 0.0..10.0, Some(0.0), &[9.0]),
-            Some((0.0, Top))
-        );
-        assert_eq!(
-            slot(0.0..20.0, 0.0..9.5, Some(0.0), &[9.0]),
-            Some((0.0, Top))
-        );
+        assert_eq!(slot(0..20, 0.0..10.0, Some(0), &[9]), Some((0.0, Top)));
+        assert_eq!(slot(0..20, 0.0..9.5, Some(0), &[9]), Some((0.0, Top)));
 
         // With blocks on every candidate row, there is nowhere to put the controls.
-        assert_eq!(slot(-5.0..20.0, 2.0..10.0, None, &[2.0, 9.0]), None);
+        assert_eq!(slot(0..25, 7.0..15.0, None, &[7, 14]), None);
 
         // A slot pinned under a sticky header can overlap just part of the cursor row.
-        assert_eq!(
-            slot(-3.0..8.0, 2.5..10.0, Some(2.0), &[]),
-            Some((7.0, Bottom))
-        );
-        assert_eq!(slot(1.0..3.0, 2.5..10.0, None, &[]), Some((2.0, Top)));
+        assert_eq!(slot(0..11, 5.5..13.0, Some(5), &[]), Some((10.0, Bottom)));
+        // A hunk almost hidden under a sticky header keeps the controls on its row
+        // rather than below it, on a row it doesn't own.
+        assert_eq!(slot(1..3, 2.5..10.0, None, &[]), Some((2.0, Top)));
     }
 
     // Regression test for https://github.com/zed-industries/zed/issues/65453.

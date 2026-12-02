@@ -111,6 +111,17 @@ pub(super) enum DisplayDiffHunk {
     },
 }
 
+impl DisplayDiffHunk {
+    pub(super) fn start_row(&self) -> DisplayRow {
+        match self {
+            Self::Folded { display_row } => *display_row,
+            Self::Unfolded {
+                display_row_range, ..
+            } => display_row_range.start,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct InlineBlamePopoverState {
     pub(super) scroll_handle: ScrollHandle,
