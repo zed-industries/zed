@@ -4869,6 +4869,7 @@ impl EditorElement {
         right_margin: Pixels,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
         sticky_header_height: Pixels,
+        horizontal_scrollbar_height: Pixels,
         display_hunks: &[(DisplayDiffHunk, Option<Hitbox>)],
         highlighted_rows: &BTreeMap<DisplayRow, LineHighlight>,
         editor: Entity<Editor>,
@@ -4879,9 +4880,11 @@ impl EditorElement {
         let hovered_diff_hunk_row = editor.read(cx).hovered_diff_hunk_row;
         let pixels_per_row = ScrollPixelOffset::from(line_height);
         let scroll_top = scroll_pixel_position.y / pixels_per_row;
+        // The horizontal scrollbar is drawn over the bottom of the text.
+        let visible_height = text_hitbox.size.height - horizontal_scrollbar_height;
         let visible_rows = scroll_top
             + ScrollPixelOffset::from(sticky_header_height) / pixels_per_row
-            ..scroll_top + ScrollPixelOffset::from(text_hitbox.size.height) / pixels_per_row;
+            ..scroll_top + ScrollPixelOffset::from(visible_height) / pixels_per_row;
 
         let cursor_row = newest_cursor_position.map(|position| position.row());
         let cursor_x = newest_cursor_position.and_then(|position| {
@@ -10157,6 +10160,12 @@ impl Element for EditorElement {
                         sticky_scroll_header_height
                     };
 
+                    let horizontal_scrollbar_height = scrollbars_layout
+                        .as_ref()
+                        .filter(|scrollbars_layout| scrollbars_layout.visible)
+                        .and_then(|scrollbars_layout| scrollbars_layout.horizontal.as_ref())
+                        .map(|scrollbar| scrollbar.hitbox.size.height);
+
                     let (diff_hunk_controls, diff_hunk_control_bounds) =
                         if is_read_only && self.editor.read(cx).diff_hunk_renderer.is_none() {
                             (vec![], vec![])
@@ -10173,6 +10182,7 @@ impl Element for EditorElement {
                                 right_margin,
                                 scroll_pixel_position,
                                 sticky_header_height,
+                                horizontal_scrollbar_height.unwrap_or_default(),
                                 &display_hunks,
                                 &highlighted_rows,
                                 self.editor.clone(),
@@ -10210,15 +10220,11 @@ impl Element for EditorElement {
                         diff_hunk_control_bounds,
                     });
 
-                    let visible_horizontal_scrollbar =
-                        scrollbars_layout.as_ref().is_some_and(|scrollbars_layout| {
-                            scrollbars_layout.visible && scrollbars_layout.horizontal.is_some()
-                        });
-
                     self.editor.update(cx, |editor, _| {
                         editor.last_position_map = Some(position_map.clone());
                         editor.last_right_margin = right_margin;
-                        editor.last_horizontal_scrollbar_visible = visible_horizontal_scrollbar;
+                        editor.last_horizontal_scrollbar_visible =
+                            horizontal_scrollbar_height.is_some();
                     });
 
                     EditorLayout {

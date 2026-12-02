@@ -35191,6 +35191,67 @@ async fn test_diff_hunk_controls_skip_block_at_viewport_bottom(cx: &mut TestAppC
 }
 
 #[gpui::test]
+async fn test_diff_hunk_controls_stay_above_horizontal_scrollbar(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    cx.simulate_window_resize(cx.window, size(px(1000.), 10. * line_height));
+    cx.set_head_text("after\n");
+    cx.set_index_text("after\n");
+    let added_lines = (0..40)
+        .map(|ix| format!("added {ix} {}\n", "word ".repeat(80)))
+        .collect::<String>();
+    cx.set_state(&format!("ˇ{added_lines}after\n"));
+    cx.update_editor(|editor, window, cx| {
+        editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    // The cursor is on the hunk's first row, so the controls are at the bottom of the
+    // editor. Returns how far above its bottom edge they end.
+    let space_below_controls = |cx: &mut EditorTestContext| {
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| {
+            let map = editor.last_position_map.as_ref().expect("editor was drawn");
+            let [(_, controls)] = map.diff_hunk_control_bounds.as_slice() else {
+                panic!("expected controls for the added lines");
+            };
+            map.text_hitbox.bounds.bottom() - controls.bottom()
+        })
+    };
+    let scrollbar_height = cx.update_editor(|editor, _, cx| editor.style(cx).scrollbar_width);
+    assert!(scrollbar_height > px(0.));
+
+    update_test_editor_settings(&mut cx, &|settings| {
+        settings.scrollbar.get_or_insert_default().show = Some(settings::ShowScrollbar::Always);
+    });
+    assert_eq!(space_below_controls(&mut cx), scrollbar_height);
+
+    update_test_editor_settings(&mut cx, &|settings| {
+        settings
+            .scrollbar
+            .get_or_insert_default()
+            .axes
+            .get_or_insert_default()
+            .horizontal = Some(false);
+    });
+    assert_eq!(space_below_controls(&mut cx), px(0.));
+
+    update_test_editor_settings(&mut cx, &|settings| {
+        let scrollbar = settings.scrollbar.get_or_insert_default();
+        scrollbar.axes.get_or_insert_default().horizontal = Some(true);
+        scrollbar.show = Some(settings::ShowScrollbar::Never);
+    });
+    assert_eq!(space_below_controls(&mut cx), px(0.));
+}
+
+#[gpui::test]
 async fn test_diff_hunk_controls_with_block_at_viewport_top(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;
