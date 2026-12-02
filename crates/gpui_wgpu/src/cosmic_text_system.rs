@@ -463,7 +463,9 @@ impl CosmicTextSystemState {
     }
 
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        let image = self.render_glyph_image(params)?;
+        let Some(image) = self.render_glyph_image(params)? else {
+            return Ok(Bounds::default());
+        };
         let bounds = Bounds {
             origin: point(image.placement.left.into(), (-image.placement.top).into()),
             size: size(image.placement.width.into(), image.placement.height.into()),
@@ -486,7 +488,9 @@ impl CosmicTextSystemState {
 
         let mut image = match self.pending_glyph_images.remove(params) {
             Some(image) => image,
-            None => self.render_glyph_image(params)?,
+            None => self
+                .render_glyph_image(params)?
+                .context("no glyph image for nonempty raster bounds")?,
         };
         let bitmap_size = glyph_bounds.size;
         match image.content {
@@ -512,7 +516,7 @@ impl CosmicTextSystemState {
     fn render_glyph_image(
         &mut self,
         params: &RenderGlyphParams,
-    ) -> Result<swash::scale::image::Image> {
+    ) -> Result<Option<swash::scale::image::Image>> {
         let loaded_font = &self.loaded_fonts[params.font_id.0];
         let font_ref = loaded_font.font.as_swash();
         let pixel_size = f32::from(params.font_size);
@@ -550,9 +554,7 @@ impl CosmicTextSystemState {
         }
 
         let glyph_id: u16 = params.glyph_id.0.try_into()?;
-        renderer
-            .render(&mut scaler, glyph_id)
-            .with_context(|| format!("unable to render glyph via swash for {params:?}"))
+        Ok(renderer.render(&mut scaler, glyph_id))
     }
 
     /// This is used when cosmic_text has chosen a fallback font instead of using the requested
@@ -800,13 +802,6 @@ impl CosmicTextSystemState {
                     }
                 }
             }
-            let is_emoji = loaded_font.has_color_glyphs;
-
-            // HACK: Prevent crash caused by variation selectors.
-            if glyph.glyph_id == 3 && is_emoji {
-                continue;
-            }
-
             let shaped_glyph = ShapedGlyph {
                 id: GlyphId(glyph.glyph_id as u32),
                 position: point(
@@ -814,7 +809,7 @@ impl CosmicTextSystemState {
                     (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
                 ),
                 index: glyph.start,
-                is_emoji,
+                is_emoji: loaded_font.has_color_glyphs,
             };
 
             if let Some(last_run) = runs
@@ -1266,11 +1261,11 @@ mod tests {
         );
 
         let layout = platform_text_system.layout_line(
-            "A",
+            "Am",
             gpui::px(16.0),
             &[gpui::FontRun {
                 font_id: color_id,
-                len: 1,
+                len: 2,
             }],
         );
         let glyphs = layout
@@ -1278,8 +1273,27 @@ mod tests {
             .iter()
             .flat_map(|run| &run.glyphs)
             .collect::<Vec<_>>();
-        assert!(!glyphs.is_empty());
+        // The fixture maps 'm' to glyph 3, not to a variation selector.
+        assert_eq!(
+            glyphs.iter().map(|glyph| glyph.id.0).collect::<Vec<_>>(),
+            [1, 3]
+        );
         assert!(glyphs.iter().all(|glyph| glyph.is_emoji));
+
+        let bounds = |glyph_id| {
+            platform_text_system.glyph_raster_bounds(&RenderGlyphParams {
+                font_id: color_id,
+                glyph_id: GlyphId(glyph_id),
+                font_size: gpui::px(16.0),
+                subpixel_variant: Default::default(),
+                scale_factor: 1.0,
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            })
+        };
+        assert!(!bounds(1)?.is_zero());
+        assert!(bounds(3)?.is_zero());
 
         Ok(())
     }
