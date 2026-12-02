@@ -153,6 +153,18 @@ impl TrustedWorktrees {
         cx.try_global::<Self>().map(|this| this.0.clone())
     }
 
+    pub(crate) fn can_trust_worktree(
+        worktree_store: &Entity<WorktreeStore>,
+        worktree_id: WorktreeId,
+        cx: &mut App,
+    ) -> bool {
+        Self::try_get_global(cx).is_none_or(|store| {
+            store.update(cx, |store, cx| {
+                store.can_trust(worktree_store, worktree_id, cx)
+            })
+        })
+    }
+
     /// Whether the given project store has any restricted worktrees.
     pub fn has_restricted_worktrees(worktree_store: &Entity<WorktreeStore>, cx: &App) -> bool {
         Self::try_get_global(cx)

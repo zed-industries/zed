@@ -3307,9 +3307,14 @@ impl Terminal {
         self.vi_mode_enabled
     }
 
-    pub fn clone_builder(&self, cx: &App, cwd: Option<PathBuf>) -> Task<Result<TerminalBuilder>> {
+    pub fn clone_builder(
+        &self,
+        cx: &App,
+        cwd: Option<PathBuf>,
+        replay_activation: bool,
+    ) -> Task<Result<TerminalBuilder>> {
         let working_directory = self.working_directory().or_else(|| cwd);
-        self.clone_template().build(
+        self.clone_template(replay_activation).build(
             working_directory,
             self.template.shell.clone(),
             self.template.env.clone(),
@@ -3317,7 +3322,7 @@ impl Terminal {
         )
     }
 
-    pub fn clone_template(&self) -> TerminalCloneTemplate {
+    pub fn clone_template(&self, replay_activation: bool) -> TerminalCloneTemplate {
         TerminalCloneTemplate {
             cursor_shape: self.template.cursor_shape,
             alternate_scroll: self.template.alternate_scroll,
@@ -3326,7 +3331,11 @@ impl Terminal {
             path_hyperlink_timeout: self.template.path_hyperlink_timeout,
             is_remote_terminal: self.is_remote_terminal,
             window_id: self.template.window_id,
-            activation_script: self.activation_script.clone(),
+            activation_script: if replay_activation {
+                self.activation_script.clone()
+            } else {
+                Vec::new()
+            },
             path_style: self.path_style,
         }
     }

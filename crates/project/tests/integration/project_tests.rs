@@ -1750,6 +1750,101 @@ async fn test_fallback_to_single_worktree_tasks(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_terminal_python_activation_requires_worktree_trust(cx: &mut gpui::TestAppContext) {
+    use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
+
+    init_test(cx);
+    cx.executor().allow_parking();
+    let trusted_worktrees = cx.update(|cx| {
+        cx.set_global(terminal::HeadlessTerminal(true));
+        trusted_worktrees::init(DbTrustedPaths::default(), cx);
+        TrustedWorktrees::try_get_global(cx).expect("worktree trust was initialized")
+    });
+
+    let directory = TempTree::new(json!({}));
+    let root = directory.path();
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(root, json!({".venv": {}})).await;
+    let project = Project::test_with_worktree_trust(fs.clone(), [root], cx).await;
+    let (worktree_store, project_path) = project.read_with(cx, |project, cx| {
+        project.languages().add(python_lang(fs));
+        (
+            project.worktree_store(),
+            project
+                .project_path_for_absolute_path(root, cx)
+                .expect("project root is open"),
+        )
+    });
+    let worktree_id = project_path.worktree_id;
+    let available_toolchains = || {
+        project.read_with(cx, |project, cx| {
+            project.available_toolchains(
+                project_path.clone(),
+                LanguageName::new_static("Python"),
+                cx,
+            )
+        })
+    };
+    assert!(available_toolchains().await.is_none());
+
+    let toolchain = Toolchain {
+        name: "Python Venv".into(),
+        path: root.join(".venv").to_string_lossy().into_owned().into(),
+        language_name: LanguageName::new_static("Python"),
+        as_json: serde_json::Value::Null,
+    };
+    project
+        .update(cx, |project, cx| {
+            project.activate_toolchain(project_path.clone(), toolchain, cx)
+        })
+        .await
+        .expect("test toolchain was selected");
+
+    let restricted_terminal = project
+        .update(cx, |project, cx| {
+            project.create_terminal_shell(Some(root.to_path_buf()), cx)
+        })
+        .await
+        .expect("restricted worktrees can still open terminals");
+    assert!(restricted_terminal.update(cx, |terminal, _| terminal.take_pty_write_log().is_empty()));
+
+    let worktree_trust = HashSet::from_iter([PathTrust::Worktree(worktree_id)]);
+    trusted_worktrees.update(cx, |store, cx| {
+        store.trust(&worktree_store, worktree_trust.clone(), cx)
+    });
+    let discovered = project
+        .read_with(cx, |project, cx| {
+            project.available_toolchains(project_path, LanguageName::new_static("Python"), cx)
+        })
+        .await
+        .expect("trusted worktrees can discover toolchains");
+    assert_eq!(discovered.toolchains.toolchains.len(), 1);
+    let trusted_terminal = project
+        .update(cx, |project, cx| {
+            project.create_terminal_shell(Some(root.to_path_buf()), cx)
+        })
+        .await
+        .expect("trusted worktrees can open terminals");
+    assert!(trusted_terminal.update(cx, |terminal, _| {
+        terminal
+            .take_pty_write_log()
+            .iter()
+            .any(|input| input == TEST_PYTHON_ACTIVATION.as_bytes())
+    }));
+
+    trusted_worktrees.update(cx, |store, cx| {
+        store.restrict(worktree_store.downgrade(), worktree_trust, cx)
+    });
+    let split_terminal = project
+        .update(cx, |project, cx| {
+            project.clone_terminal(&trusted_terminal, cx, Some(root.to_path_buf()))
+        })
+        .await
+        .expect("restricted worktrees can still split terminals");
+    assert!(split_terminal.update(cx, |terminal, _| terminal.take_pty_write_log().is_empty()));
+}
+
+#[gpui::test]
 async fn test_single_file_worktree_is_not_an_lsp_workspace_folder(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
@@ -23658,6 +23753,8 @@ fn js_lang() -> Arc<Language> {
     ))
 }
 
+const TEST_PYTHON_ACTIVATION: &str = "echo zed-test-activation";
+
 fn python_lang(fs: Arc<FakeFs>) -> Arc<Language> {
     struct PythonMootToolchainLister(Arc<FakeFs>);
     #[async_trait]
@@ -23706,7 +23803,7 @@ fn python_lang(fs: Arc<FakeFs>) -> Arc<Language> {
             _: ShellKind,
             _: &gpui::App,
         ) -> futures::future::BoxFuture<'static, Vec<String>> {
-            Box::pin(async { vec![] })
+            Box::pin(async { vec![TEST_PYTHON_ACTIVATION.to_owned()] })
         }
     }
     Arc::new(
