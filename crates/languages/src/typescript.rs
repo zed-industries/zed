@@ -912,9 +912,10 @@ async fn get_cached_ts_server_binary(
     .log_err()
 }
 
-/// For member-access completions, TypeScript servers prepend the accessor (`.` or `?.`) to
-/// `filterText` (`.uniform1f`) so the edit can rewrite it, but the completion query never
-/// includes the accessor, which skews fuzzy match scores.
+/// For member-access completions, TypeScript servers prepend the accessor to `filterText`
+/// (`.foo`, `?.xyz`, or `.?.abc` when rewriting `.` on a nullable receiver into `?.`)
+/// so the edit can rewrite it, but the completion query never includes the accessor, which
+/// skews fuzzy match scores.
 /// Only strips when the remainder is the item's own name, so identifiers that start with
 /// other characters (`$foo`, `#foo`) keep their filter text.
 pub(crate) fn strip_accessor_filter_texts(items: &mut [lsp::CompletionItem]) {
@@ -923,7 +924,8 @@ pub(crate) fn strip_accessor_filter_texts(items: &mut [lsp::CompletionItem]) {
             continue;
         };
         let Some(name) = filter_text
-            .strip_prefix("?.")
+            .strip_prefix(".?.")
+            .or_else(|| filter_text.strip_prefix("?."))
             .or_else(|| filter_text.strip_prefix('.'))
         else {
             continue;
@@ -958,6 +960,8 @@ mod tests {
         let items = [
             ("abc", Some(".abc")),
             ("xyz", Some("?.xyz")),
+            ("abc", Some(".?.abc")),
+            ("optional?", Some(".?.optional")),
             ("optional?", Some(".optional")),
             ("ab c", Some(".ab c")),
             ("$foo", Some("$foo")),
@@ -987,6 +991,8 @@ mod tests {
             [
                 Some("abc"),
                 Some("xyz"),
+                Some("abc"),
+                Some("optional"),
                 Some("optional"),
                 Some("ab c"),
                 Some("$foo"),
@@ -996,6 +1002,32 @@ mod tests {
                 Some(".foo"),
                 Some("./foo"),
                 Some("."),
+            ]
+        );
+    }
+
+    // Completing after `obj.` where `obj: { abc: number; xAbc: number } | undefined` under strict mode.
+    #[test]
+    fn test_strip_accessor_filter_texts_optional_chaining_rewrite() {
+        let mut items = ["abc", "xAbc"]
+            .map(|name| lsp::CompletionItem {
+                label: name.to_string(),
+                filter_text: Some(format!(".?.{name}")),
+                insert_text: Some(format!("?.{name}")),
+                ..Default::default()
+            })
+            .to_vec();
+
+        strip_accessor_filter_texts(&mut items);
+
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (item.filter_text.as_deref(), item.insert_text.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (Some("abc"), Some("?.abc")),
+                (Some("xAbc"), Some("?.xAbc")),
             ]
         );
     }
