@@ -25,6 +25,7 @@ pub(crate) struct TestWindowState {
     pub(crate) title: Option<String>,
     pub(crate) edited: bool,
     pub(crate) document_path: Option<std::path::PathBuf>,
+    pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
     // TODO: Replace with `Rc`
     sprite_atlas: Arc<dyn PlatformAtlas>,
@@ -110,6 +111,7 @@ impl TestWindow {
             title: Default::default(),
             edited: false,
             document_path: None,
+            previewed_file: None,
             should_close_handler: None,
             close_callback: None,
             hit_test_window_control_callback: None,
@@ -527,6 +529,18 @@ impl PlatformWindow for TestWindow {
 
     fn set_document_path(&self, path: Option<&std::path::Path>) {
         self.0.lock().document_path = path.map(|p| p.to_path_buf());
+    }
+
+    fn can_preview_files(&self) -> bool {
+        true
+    }
+
+    fn preview_file(
+        &self,
+        path: &std::path::Path,
+        dismiss_keystrokes: Vec<crate::KeybindingKeystroke>,
+    ) {
+        self.0.lock().previewed_file = Some((path.to_path_buf(), dismiss_keystrokes));
     }
 
     fn show_character_palette(&self) {

@@ -1191,7 +1191,7 @@ impl ProjectPanel {
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
-            let context_menu = ContextMenu::build(window, cx, |menu, _, cx| {
+            let context_menu = ContextMenu::build(window, cx, |menu, window, cx| {
                 menu.context(self.focus_handle.clone()).map(|menu| {
                     if is_read_only {
                         menu.when(is_markdown, |menu| {
@@ -1216,7 +1216,7 @@ impl ProjectPanel {
                             .when(is_local, |menu| {
                                 menu.action("Open in Default App", Box::new(OpenWithSystem))
                             })
-                            .when(self.quick_look_entry(cx).is_some(), |menu| {
+                            .when(self.quick_look_entry(window, cx).is_some(), |menu| {
                                 menu.action("Quick Look", Box::new(QuickLook))
                             })
                             .action("Open in Terminal", Box::new(OpenInTerminal))
@@ -4210,17 +4210,21 @@ impl ProjectPanel {
         }
     }
 
-    fn quick_look_entry<'a>(&self, cx: &'a App) -> Option<(&'a Worktree, &'a project::Entry)> {
-        if !cfg!(target_os = "macos") || !self.project.read(cx).is_local() {
+    fn quick_look_entry<'a>(
+        &self,
+        window: &Window,
+        cx: &'a App,
+    ) -> Option<(&'a Worktree, &'a project::Entry)> {
+        if !window.can_preview_files() || !self.project.read(cx).is_local() {
             return None;
         }
         self.selected_entry(cx)
-            .filter(|(worktree, entry)| worktree.is_local() && !entry.is_dir() && !entry.is_fifo)
+            .filter(|(_, entry)| !entry.is_dir() && !entry.is_fifo)
     }
 
-    fn quick_look(&mut self, _: &QuickLook, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((worktree, entry)) = self.quick_look_entry(cx) {
-            window.preview_file(&worktree.absolutize(&entry.path));
+    fn quick_look(&mut self, action: &QuickLook, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((worktree, entry)) = self.quick_look_entry(window, cx) {
+            window.preview_file(&worktree.absolutize(&entry.path), action);
         }
     }
 
@@ -7284,9 +7288,9 @@ impl ProjectPanel {
         };
 
         dispatch_context.add(identifier);
-        // The command palette only displays the highest-priority binding for a key.
-        // Scope the Space override so Open still shows its shortcut on folders.
-        if self.quick_look_entry(cx).is_some() {
+        // Only the highest-priority binding for a key is displayed. Scoping a key like
+        // Space to files keeps it showing as the shortcut for its other action on folders.
+        if self.quick_look_entry(window, cx).is_some() {
             dispatch_context.add("quick_look_available");
         }
         dispatch_context
@@ -7725,7 +7729,7 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::collapse_selected_entry_and_children))
                 .on_action(cx.listener(Self::expand_selected_entry_and_children))
                 .on_action(cx.listener(Self::open))
-                .when(self.quick_look_entry(cx).is_some(), |el| {
+                .when(self.quick_look_entry(window, cx).is_some(), |el| {
                     el.on_action(cx.listener(Self::quick_look))
                 })
                 .on_action(cx.listener(Self::open_permanent))

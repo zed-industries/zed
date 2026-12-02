@@ -1,5 +1,5 @@
 use crate::events::parse_keystroke;
-use gpui::{Keystroke, Modifiers};
+use gpui::{KeybindingKeystroke, Keystroke};
 use objc2::{
     ffi::{
         OBJC_ASSOCIATION_RETAIN_NONATOMIC, class_addProtocol, objc_getAssociatedObject,
@@ -12,7 +12,7 @@ use objc2::{
 };
 use objc2_app_kit::{NSEvent, NSEventType};
 use objc2_foundation::{NSBundle, NSInteger, NSURL, ns_string};
-use std::{ptr, sync::LazyLock};
+use std::{cell::RefCell, ptr, sync::LazyLock};
 
 static PANEL_CLASS: LazyLock<Option<&'static AnyClass>> = LazyLock::new(|| {
     let bundle = NSBundle::bundleWithPath(ns_string!(
@@ -20,10 +20,10 @@ static PANEL_CLASS: LazyLock<Option<&'static AnyClass>> = LazyLock::new(|| {
     ))?;
     let panel_class = bundle.classNamed(ns_string!("QLPreviewPanel"))?;
     let view_class = AnyClass::get(c"GPUIView")?;
-    // These protocols may only become available after classNamed: loads QuickLookUI.
+    // The protocols don't exist until classNamed: has loaded QuickLookUI.
     for name in [c"QLPreviewPanelDataSource", c"QLPreviewPanelDelegate"] {
         let protocol = AnyProtocol::get(name)?;
-        // SAFETY: add_view_methods installs the data source and delegate methods on GPUIView.
+        // SAFETY: add_view_methods implements both protocols on GPUIView.
         if !view_class.conforms_to(protocol)
             && !unsafe { class_addProtocol(ptr::from_ref(view_class).cast_mut(), protocol) }
                 .as_bool()
@@ -34,13 +34,18 @@ static PANEL_CLASS: LazyLock<Option<&'static AnyClass>> = LazyLock::new(|| {
     Some(panel_class)
 });
 
-// The view owns its file URL independently of MacWindowState. AppKit can query the
-// responder chain synchronously while a GPUI window operation holds the state lock.
+thread_local! {
+    // The panel is shared and one view controls it at a time, so one set of keystrokes is enough.
+    static DISMISS_KEYSTROKES: RefCell<Vec<KeybindingKeystroke>> = const { RefCell::new(Vec::new()) };
+}
+
+// The URL lives on the view rather than in MacWindowState because AppKit calls the
+// methods below while the state lock may already be held.
 static PREVIEW_ITEM_KEY: u8 = 0;
 
 fn set_item(view: &AnyObject, url: Option<&NSURL>) {
-    // SAFETY: only the AppKit main thread accesses the association. The runtime
-    // retains the URL until it is cleared or the owning view is deallocated.
+    // SAFETY: main thread only. The association retains the URL until it is replaced
+    // or the view is deallocated.
     unsafe {
         objc_setAssociatedObject(
             ptr::from_ref(view).cast_mut(),
@@ -56,8 +61,8 @@ fn item(view: &AnyObject) -> *const AnyObject {
 }
 
 pub(super) fn add_view_methods(view: &mut ClassBuilder) {
-    // SAFETY: the signatures below match NSResponder's preview panel control
-    // methods and the QLPreviewPanelDataSource and QLPreviewPanelDelegate methods.
+    // SAFETY: the signatures match the NSResponder, QLPreviewPanelDataSource and
+    // QLPreviewPanelDelegate declarations of these methods.
     unsafe {
         view.add_method(
             sel!(acceptsPreviewPanelControl:),
@@ -88,9 +93,8 @@ fn controls_panel(view: &AnyObject, panel: &AnyObject) -> bool {
     ptr::eq(controller, view)
 }
 
-pub(super) fn show(view: &AnyObject, url: &NSURL) {
-    // SAFETY: the caller provides a live GPUIView on the main thread. Quick Look
-    // chooses the controller via the responder chain before requesting its data.
+pub(super) fn show(view: &AnyObject, url: &NSURL, dismiss_keystrokes: Vec<KeybindingKeystroke>) {
+    // SAFETY: the caller passes a live GPUIView on the main thread.
     unsafe {
         let window: *mut AnyObject = msg_send![view, window];
         if window.is_null() {
@@ -113,16 +117,18 @@ pub(super) fn show(view: &AnyObject, url: &NSURL) {
             let _: () = msg_send![&*panel, close];
             return;
         }
+        // acceptsPreviewPanelControl: requires the item, so set it before updating the controller.
         set_item(view, Some(url));
         let _: () = msg_send![&*panel, updateController];
         if was_visible && !controls_panel(view, &panel) {
             set_item(view, None);
             return;
         }
-        // A hidden panel can pick its controller only when it is ordered front.
+        // A hidden panel picks its controller only once it is ordered front.
         let _: () = msg_send![&*panel, makeKeyAndOrderFront: view];
         let controller: *const AnyObject = msg_send![&*panel, currentController];
         if ptr::eq(controller, view) {
+            DISMISS_KEYSTROKES.set(dismiss_keystrokes);
             let _: () = msg_send![&*panel, reloadData];
         } else {
             set_item(view, None);
@@ -138,16 +144,16 @@ pub(super) fn window_will_close(view: &AnyObject) {
         return;
     };
     set_item(view, None);
-    // SAFETY: close_window runs on the main thread while the window still owns its view.
-    // The shared panel's data source and delegate are unretained.
+    // SAFETY: close_window runs on the main thread while the window still owns the view.
     unsafe {
         let exists: bool = msg_send![panel_class, sharedPreviewPanelExists];
         if exists {
             let panel: Retained<AnyObject> = msg_send![panel_class, sharedPreviewPanel];
             if controls_panel(view, &panel) {
+                // The panel doesn't retain its data source or delegate.
                 set_data_source_and_delegate(&panel, None);
-                // Without closing the panel, updateController can leave the empty panel
-                // visible with the closing view still installed as its controller.
+                // updateController alone can leave an empty panel on screen with this
+                // view still installed as its controller.
                 let _: () = msg_send![&*panel, close];
                 let _: () = msg_send![&*panel, updateController];
             }
@@ -183,17 +189,28 @@ extern "C" fn handle_event(view: &AnyObject, _: Sel, panel: &AnyObject, event: &
     if !is_key || !controls_panel(view, panel) {
         return Bool::NO;
     }
+    // close re-enters AppKit, so don't hold the borrow across it.
+    let dismiss_keystrokes = DISMISS_KEYSTROKES.with_borrow(Vec::clone);
     Bool::new(handle_dismiss_shortcut(
         &parse_keystroke(event),
         event.isARepeat(),
+        &dismiss_keystrokes,
         || unsafe {
             let _: () = msg_send![panel, close];
         },
     ))
 }
 
-fn handle_dismiss_shortcut(keystroke: &Keystroke, is_repeat: bool, close: impl FnOnce()) -> bool {
-    if keystroke.modifiers != Modifiers::command() || keystroke.key != "y" {
+fn handle_dismiss_shortcut(
+    keystroke: &Keystroke,
+    is_repeat: bool,
+    dismiss_keystrokes: &[KeybindingKeystroke],
+    close: impl FnOnce(),
+) -> bool {
+    if !dismiss_keystrokes
+        .iter()
+        .any(|dismiss_keystroke| keystroke.should_match(dismiss_keystroke))
+    {
         return false;
     }
     if !is_repeat {
@@ -221,18 +238,25 @@ mod tests {
     use objc2::{rc::autoreleasepool, runtime::NSObject};
 
     #[test]
-    fn quick_look_dismisses_on_cmd_y_and_consumes_repeats() {
+    fn quick_look_dismisses_on_its_bindings_and_consumes_repeats() {
+        let dismiss_keystrokes = ["cmd-y", "space"].map(|shortcut| {
+            KeybindingKeystroke::from_keystroke(Keystroke::parse(shortcut).expect("valid shortcut"))
+        });
         for (shortcut, is_repeat, expected_handled, expected_closed) in [
             ("cmd-y", false, true, true),
             ("cmd-y", true, true, false),
+            ("space", false, true, true),
+            ("space", true, true, false),
             ("cmd-shift-y", false, false, false),
             ("y", false, false, false),
             ("cmd-x", false, false, false),
-            ("space", true, false, false),
         ] {
             let keystroke = Keystroke::parse(shortcut).expect("valid shortcut");
             let mut closed = false;
-            let handled = handle_dismiss_shortcut(&keystroke, is_repeat, || closed = true);
+            let handled =
+                handle_dismiss_shortcut(&keystroke, is_repeat, &dismiss_keystrokes, || {
+                    closed = true
+                });
             assert_eq!(
                 (handled, closed),
                 (expected_handled, expected_closed),

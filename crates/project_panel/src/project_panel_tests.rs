@@ -11212,20 +11212,23 @@ async fn test_compare_files_context_menu(cx: &mut gpui::TestAppContext) {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[gpui::test]
 async fn test_quick_look_uses_the_selected_local_file(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(
-        "/root",
+        path!("/root"),
         json!({"folder": {}, "- a #1.txt": "", "other.txt": ""}),
     )
     .await;
-    fs.insert_tree("/outside", json!({"target.txt": ""})).await;
-    fs.insert_symlink("/root/link", PathBuf::from("/outside/target.txt"))
+    fs.insert_tree(path!("/outside"), json!({"target.txt": ""}))
         .await;
-    let project = Project::test(fs, [Path::new("/root")], cx).await;
+    fs.insert_symlink(
+        path!("/root/link"),
+        PathBuf::from(path!("/outside/target.txt")),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
     let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
     let workspace = window
         .read_with(cx, |mw, _| mw.workspace().clone())
@@ -11236,20 +11239,20 @@ async fn test_quick_look_uses_the_selected_local_file(cx: &mut TestAppContext) {
 
     for name in ["other.txt", "- a #1.txt", "folder", "link"] {
         select_path(&panel, &format!("root/{name}"), cx);
-        let preview = panel.update(cx, |panel, cx| {
+        let preview = panel.update_in(cx, |panel, window, cx| {
             panel
-                .quick_look_entry(cx)
+                .quick_look_entry(window, cx)
                 .map(|(tree, entry)| tree.absolutize(&entry.path))
         });
         let expected = match name {
             "folder" => None,
-            _ => Some(Path::new("/root").join(name)),
+            _ => Some(Path::new(path!("/root")).join(name)),
         };
         assert_eq!(preview, expected);
     }
-    panel.update(cx, |panel, cx| {
+    panel.update_in(cx, |panel, window, cx| {
         panel.selection = None;
-        assert!(panel.quick_look_entry(cx).is_none());
+        assert!(panel.quick_look_entry(window, cx).is_none());
     });
 }
 
@@ -11290,9 +11293,24 @@ async fn test_quick_look_keybindings(cx: &mut TestAppContext) {
         })
     };
 
+    let previewed_file = |cx: &mut VisualTestContext| {
+        cx.previewed_file().map(|(path, dismiss_keystrokes)| {
+            let dismiss_keystrokes = dismiss_keystrokes
+                .iter()
+                .map(|keystroke| keystroke.inner().unparse(gpui::OperatingSystem::Mac))
+                .collect::<Vec<_>>();
+            (path, dismiss_keystrokes)
+        })
+    };
+
     select_path(&panel, "root/file.txt", cx);
     assert_eq!(shortcut(&QuickLook, cx).as_deref(), Some("Command-Y"));
     assert_eq!(shortcut(&Open, cx).as_deref(), Some("Space"));
+    cx.simulate_keystrokes("cmd-y");
+    assert_eq!(
+        previewed_file(cx),
+        Some((PathBuf::from("/root/file.txt"), vec!["cmd-y".to_string()]))
+    );
     cx.update(|_, cx| {
         cx.bind_keys([gpui::KeyBinding::new(
             "space",
@@ -11301,8 +11319,18 @@ async fn test_quick_look_keybindings(cx: &mut TestAppContext) {
         )])
     });
     assert_eq!(shortcut(&QuickLook, cx).as_deref(), Some("Space"));
+    cx.simulate_keystrokes("space");
+    assert_eq!(
+        previewed_file(cx),
+        Some((
+            PathBuf::from("/root/file.txt"),
+            vec!["cmd-y".to_string(), "space".to_string()]
+        ))
+    );
 
+    assert!(cx.update(|window, cx| window.is_action_available(&QuickLook, cx)));
     select_path(&panel, "root/folder", cx);
+    assert!(!cx.update(|window, cx| window.is_action_available(&QuickLook, cx)));
     assert_eq!(shortcut(&Open, cx).as_deref(), Some("Space"));
     let collapsed_entries = visible_entries_as_strings(&panel, 0..10, cx);
     cx.simulate_keystrokes("space");

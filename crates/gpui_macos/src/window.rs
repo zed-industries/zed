@@ -9,12 +9,13 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
+    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
+    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
+    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -1996,7 +1997,11 @@ impl PlatformWindow for MacWindow {
         self.0.lock().move_traffic_light();
     }
 
-    fn preview_file(&self, path: &std::path::Path) {
+    fn can_preview_files(&self) -> bool {
+        true
+    }
+
+    fn preview_file(&self, path: &std::path::Path, dismiss_keystrokes: Vec<KeybindingKeystroke>) {
         if !path.is_absolute() {
             return;
         }
@@ -2004,7 +2009,7 @@ impl PlatformWindow for MacWindow {
             return;
         };
         let this = self.0.lock();
-        // A held shortcut can keep sending key-downs to this window after the panel closes.
+        // Holding the shortcut that closed the panel sends its repeats here, which would reopen it.
         if this
             .native_window()
             .currentEvent()
@@ -2017,8 +2022,8 @@ impl PlatformWindow for MacWindow {
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || {
-                    // SAFETY: the live window owns this GPUIView, and AppKit is on the main thread.
-                    unsafe { crate::quick_look::show(view.as_ref(), &url) }
+                    // SAFETY: the open window still owns the view, and this is the main thread.
+                    unsafe { crate::quick_look::show(view.as_ref(), &url, dismiss_keystrokes) }
                 });
             })
             .detach();
