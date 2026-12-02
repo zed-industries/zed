@@ -655,7 +655,13 @@ impl Search {
                 matched_buffers += 1;
                 matches += ranges.len();
 
+                // This buffer may have been cut short, and no other buffer may follow to report it.
+                let truncated = ranges.len() > Search::MAX_SEARCH_RESULT_RANGES;
                 tx.send(SearchResult::Buffer { buffer, ranges }).await?;
+                if truncated {
+                    tx.send(SearchResult::LimitReached).await?;
+                    break;
+                }
             }
             anyhow::Ok(())
         })
@@ -815,9 +821,7 @@ impl RequestHandler<'_> {
         };
 
         let subrange = (range_offset > 0).then(|| range_offset..snapshot.len());
-        // The search is capped at this many ranges overall, so collecting more from a
-        // single buffer (e.g. a regex like `.` over a large file) only wastes memory.
-        // One extra match lets the results stream detect that the limit was exceeded.
+        // One over the limit, so the results stream can detect that it was exceeded.
         let max_matches = Search::MAX_SEARCH_RESULT_RANGES + 1;
         let ranges = self
             .query

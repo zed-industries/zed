@@ -238,6 +238,8 @@ async fn test_search_stops_at_max_matches(cx: &mut gpui::TestAppContext) {
     .expect("Should be able to create a text SearchQuery");
     let results = text_query.search_with_limit(&snapshot, None, 3).await;
     assert_eq!(results, vec![0..1, 1..2, 2..3]);
+    let results = text_query.search_with_limit(&snapshot, None, 0).await;
+    assert!(results.is_empty());
 
     let regex_query = SearchQuery::regex(
         ".",
@@ -255,6 +257,8 @@ async fn test_search_stops_at_max_matches(cx: &mut gpui::TestAppContext) {
         .search_with_limit(&snapshot, Some(6..11), 2)
         .await;
     assert_eq!(results, vec![0..1, 1..2]);
+    let results = regex_query.search_with_limit(&snapshot, None, 0).await;
+    assert!(results.is_empty());
 }
 
 #[gpui::test]

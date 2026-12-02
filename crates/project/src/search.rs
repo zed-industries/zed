@@ -499,7 +499,7 @@ impl SearchQuery {
     ) -> Vec<Range<usize>> {
         const YIELD_INTERVAL: usize = 20000;
 
-        if self.as_str().is_empty() {
+        if self.as_str().is_empty() || max_matches == 0 {
             return Default::default();
         }
 
