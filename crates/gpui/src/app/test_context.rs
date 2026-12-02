@@ -933,6 +933,19 @@ impl VisualTestContext {
             .clone()
     }
 
+    /// Read the last previewed file and its dismiss keystrokes off the window
+    /// (set by `Window#preview_file`)
+    pub fn previewed_file(
+        &mut self,
+    ) -> Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)> {
+        self.cx
+            .test_window(self.window)
+            .0
+            .lock()
+            .previewed_file
+            .clone()
+    }
+
     /// Simulate a sequence of keystrokes `cx.simulate_keystrokes("cmd-p escape")`
     /// Automatically runs until parked.
     pub fn simulate_keystrokes(&mut self, keystrokes: &str) {
