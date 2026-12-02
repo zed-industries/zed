@@ -391,7 +391,7 @@ impl AppleTextSystemState {
             let font_id = FontId(self.fonts.len());
             font_ids.push(font_id);
             self.font_ids_by_postscript_name
-                .insert(postscript_name.clone(), font_id);
+                .insert(postscript_name, font_id);
             self.has_color_glyphs.push(has_color_glyphs(&font));
             self.fonts.push(font);
         }
@@ -415,7 +415,7 @@ impl AppleTextSystemState {
         } else {
             let font_id = FontId(self.fonts.len());
             self.font_ids_by_postscript_name
-                .insert(postscript_name.clone(), font_id);
+                .insert(postscript_name, font_id);
             let font =
                 font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
             self.has_color_glyphs.push(has_color_glyphs(&font));
