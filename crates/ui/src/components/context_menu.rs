@@ -395,9 +395,6 @@ impl ContextMenu {
                         if let SubmenuState::Open(open_submenu) = &this.submenu_state {
                             let submenu_focus = open_submenu.entity.read(cx).focus_handle.clone();
                             if submenu_focus.contains_focused(window, cx) {
-                                if this.isolate_submenu_key_context {
-                                    cx.notify();
-                                }
                                 return;
                             }
                         }
@@ -407,13 +404,6 @@ impl ContextMenu {
                 },
             );
             window.refresh();
-
-            cx.on_focus_in(&focus_handle, window, |this, _, cx| {
-                if this.isolate_submenu_key_context {
-                    cx.notify();
-                }
-            })
-            .detach();
 
             if window.is_a11y_enabled() {
                 // See the note in `ContextMenu::new_inner`: select an item when the menu
@@ -2285,9 +2275,6 @@ impl ContextMenu {
                     if let SubmenuState::Open(open_submenu) = &context_menu.submenu_state {
                         let submenu_focus = open_submenu.entity.read(cx).focus_handle.clone();
                         if submenu_focus.contains_focused(window, cx) {
-                            if context_menu.isolate_submenu_key_context {
-                                cx.notify();
-                            }
                             return;
                         }
                     }
@@ -2297,13 +2284,6 @@ impl ContextMenu {
             },
         );
         window.refresh();
-
-        cx.on_focus_in(&focus_handle, window, |context_menu, _, cx| {
-            if context_menu.isolate_submenu_key_context {
-                cx.notify();
-            }
-        })
-        .detach();
 
         if window.is_a11y_enabled() {
             // When the menu first receives focus (i.e. when it opens), move the

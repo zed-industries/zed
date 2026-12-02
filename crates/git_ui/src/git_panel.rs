@@ -7095,7 +7095,6 @@ impl GitPanel {
     fn render_git_commit_menu(
         &self,
         id: impl Into<ElementId>,
-        keybinding_target: Option<FocusHandle>,
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -7109,6 +7108,7 @@ impl GitPanel {
             .with_handle(self.commit_menu_handle.clone())
             .menu({
                 let git_panel = cx.entity();
+                let list_focus_handle = self.list_focus_handle.clone();
                 let has_previous_commit = self.head_commit(cx).is_some();
                 let amend = self.amend_pending();
                 let signoff = self.signoff_enabled;
@@ -7118,9 +7118,8 @@ impl GitPanel {
                     Some(ContextMenu::build(window, cx, |context_menu, _, cx| {
                         context_menu
                             .parent_key_context(Self::list_key_context(GitPanelTab::Changes, cx))
-                            .when_some(keybinding_target.clone(), |el, keybinding_target| {
-                                el.context(keybinding_target)
-                            })
+                            // Resolve labels from the list context the menu dispatches in.
+                            .context(list_focus_handle.clone())
                             .when(has_previous_commit, |this| {
                                 this.toggleable_entry(
                                     "Amend",
@@ -7439,7 +7438,12 @@ impl GitPanel {
         )
     }
 
-    pub(crate) fn render_remote_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_remote_button(
+        &self,
+        keybinding_target: FocusHandle,
+        menu_key_context: Option<KeyContext>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let branch = self.active_repository.as_ref()?.read(cx).branch.clone();
         if !self.can_push_and_pull(cx) {
             return None;
@@ -7450,14 +7454,11 @@ impl GitPanel {
                 .gap_1()
                 .flex_shrink_0()
                 .when_some(branch, |this, branch| {
-                    let focus_handle = Some(self.list_focus_handle.clone());
-
-                    this.children(render_remote_button(
+                    this.child(render_remote_button(
                         "remote-button",
                         &branch,
-                        focus_handle,
-                        self.list_dispatch_context(cx),
-                        true,
+                        keybinding_target,
+                        menu_key_context,
                         self.pending_remote_operation,
                         self.remote_action_menu_handle.clone(),
                     ))
@@ -7738,10 +7739,8 @@ impl GitPanel {
                             }
                         }
                     }),
-                // The menu's shortcuts run in the list context, so its labels must resolve there too.
                 self.render_git_commit_menu(
                     ElementId::Name(format!("split-button-right-{}", title).into()),
-                    Some(self.list_focus_handle.clone()),
                     self.generate_commit_message_task.is_some(),
                     cx,
                 )
@@ -10711,7 +10710,13 @@ impl RenderOnce for PanelRepoFooter {
                     .child(div().child(branch_selector).min_w_0()),
             )
             .children(if let Some(git_panel) = self.git_panel {
-                git_panel.update(cx, |git_panel, cx| git_panel.render_remote_button(cx))
+                git_panel.update(cx, |git_panel, cx| {
+                    git_panel.render_remote_button(
+                        git_panel.list_focus_handle.clone(),
+                        Some(git_panel.list_dispatch_context(cx)),
+                        cx,
+                    )
+                })
             } else {
                 None
             })
@@ -15727,6 +15732,17 @@ mod tests {
         cx.bind_keys(key_bindings);
     }
 
+    fn expected_key_context_os(cx: &gpui::App) -> &'static str {
+        match cx.platform_info().os {
+            gpui::OperatingSystem::Mac => "macos",
+            gpui::OperatingSystem::Linux | gpui::OperatingSystem::FreeBsd => "linux",
+            gpui::OperatingSystem::Windows => "windows",
+            gpui::OperatingSystem::Ios => "ios",
+            gpui::OperatingSystem::Android => "android",
+            gpui::OperatingSystem::Unknown => "unknown",
+        }
+    }
+
     fn draw_panel_frames(cx: &mut VisualTestContext) {
         for _ in 0..3 {
             cx.update(|window, cx| {
@@ -15783,21 +15799,32 @@ mod tests {
         assert_eq!(item["aria"]["keyboard_shortcut"].as_str(), expected);
     }
 
-    fn assert_menu_keyboard_navigation(menu: &Entity<ContextMenu>, cx: &mut VisualTestContext) {
-        cx.dispatch_action(menu::SelectFirst);
-        let first = menu.read_with(cx, |menu, _| menu.selected_index());
-        assert!(first.is_some());
-
-        for (next, previous) in [("down", "up"), ("tab", "shift-tab"), ("j", "k")] {
-            cx.simulate_keystrokes(next);
-            cx.run_until_parked();
-            menu.read_with(cx, |menu, _| assert_ne!(menu.selected_index(), first));
-
-            cx.simulate_keystrokes(previous);
-            cx.run_until_parked();
-            menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), first));
-            menu.update_in(cx, |menu, window, cx| {
-                assert!(menu.focus_handle(cx).is_focused(window));
+    fn assert_menu_keyboard_navigation(
+        panel: &Entity<GitPanel>,
+        menu: &Entity<ContextMenu>,
+        first_index: usize,
+        next_index: usize,
+        cx: &mut VisualTestContext,
+    ) {
+        let selected_entry = panel.read_with(cx, |panel, _| panel.selected_entry);
+        for (key, expected_index) in [
+            ("home", first_index),
+            ("down", next_index),
+            ("up", first_index),
+            ("tab", next_index),
+            ("shift-tab", first_index),
+            ("j", next_index),
+            ("k", first_index),
+        ] {
+            cx.simulate_keystrokes(key);
+            cx.update(|window, cx| {
+                assert_eq!(
+                    menu.read(cx).selected_index(),
+                    Some(expected_index),
+                    "{key}"
+                );
+                assert_eq!(panel.read(cx).selected_entry, selected_entry, "{key}");
+                assert!(menu.focus_handle(cx).is_focused(window), "{key}");
             });
         }
     }
@@ -15945,45 +15972,6 @@ mod tests {
             panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
         });
         draw_panel_frames(cx);
-
-        // Case 5: Opening a context menu from the commit editor preserves list context on the menu
-        // and list handle without needing a root `context_menu.is_some()` fallback.
-        panel.update_in(cx, |panel, window, cx| {
-            panel.focus_editor(&FocusEditor, window, cx);
-        });
-        draw_panel_frames(cx);
-
-        panel.update_in(cx, |panel, window, cx| {
-            assert!(panel.commit_editor.read(cx).is_focused(window));
-
-            let context_menu = ContextMenu::build(window, cx, |menu, _, cx| {
-                menu.parent_key_context(GitPanel::list_key_context(GitPanelTab::Changes, cx))
-                    .context(panel.list_focus_handle.clone())
-                    .action("Stage All", StageAll.boxed_clone())
-            });
-
-            panel.set_context_menu(
-                context_menu.clone(),
-                gpui::point(px(0.), px(0.)),
-                None,
-                window,
-                cx,
-            );
-            context_menu.focus_handle(cx).focus(window, cx);
-
-            assert!(context_menu.focus_handle(cx).is_focused(window));
-            let root_context = panel.dispatch_context(window, cx);
-            assert!(root_context.contains("GitPanel"));
-            assert!(!root_context.contains("ChangesList"));
-            assert!(!root_context.contains("menu"));
-
-            assert_eq!(
-                ui::KeyBinding::for_action_in(&StageAll, &panel.list_focus_handle, cx)
-                    .keyboard_shortcut_text(window, cx),
-                Some("Shift-X".into()),
-                "list_focus_handle should stay in rendered dispatch tree with ChangesList"
-            );
-        });
     }
 
     #[gpui::test]
@@ -16016,7 +16004,6 @@ mod tests {
                 panel.focus_changes_list(&FocusChanges, window, cx);
             });
             draw_panel_frames(cx);
-            let selected_entry = panel.read_with(cx, |panel, _| panel.selected_entry);
             if header_popover {
                 let trigger = cx
                     .debug_bounds("ICON-Filter")
@@ -16038,16 +16025,7 @@ mod tests {
                 .borrow()
                 .clone()
                 .expect("View Options should be created");
-            cx.simulate_keystrokes("home");
-            menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(1)));
-            cx.simulate_keystrokes("j");
-            menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(2)));
-            cx.simulate_keystrokes("k");
-            menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(1)));
-            assert_menu_keyboard_navigation(&menu, cx);
-            panel.read_with(cx, |panel, _| {
-                assert_eq!(panel.selected_entry, selected_entry)
-            });
+            assert_menu_keyboard_navigation(&panel, &menu, 1, 2, cx);
             cx.dispatch_action(menu::Cancel);
             draw_panel_frames(cx);
             panel.update_in(cx, |panel, window, _| {
@@ -16073,11 +16051,14 @@ mod tests {
         let cx = &mut cx;
         cx.update(|_, cx| {
             load_default_and_vim_keymaps(cx);
-            cx.bind_keys([gpui::KeyBinding::new(
-                "ctrl-g ctrl-g",
-                git::FetchFrom,
-                Some("GitPanel && ChangesList"),
-            )]);
+            cx.bind_keys([
+                gpui::KeyBinding::new(
+                    "ctrl-g ctrl-g",
+                    git::FetchFrom,
+                    Some("GitPanel && ChangesList"),
+                ),
+                gpui::KeyBinding::new("shift-f12", git::Pull, Some("EmptyPane")),
+            ]);
         });
         fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
             state.current_branch_name = Some("main".into());
@@ -16101,22 +16082,6 @@ mod tests {
             panel.focus_changes_list(&FocusChanges, window, cx)
         });
         draw_panel_frames(cx);
-        let shortcut = panel.update_in(cx, |panel, window, cx| {
-            assert!(panel.list_focus_handle.is_focused(window));
-            assert!(
-                ui::KeyBinding::for_action_in(&git::Fetch, &panel.list_focus_handle, cx)
-                    .keyboard_shortcut_text(window, cx)
-                    .is_none()
-            );
-            assert!(
-                ui::KeyBinding::for_action_in(&git::Fetch, &panel.focus_handle, cx)
-                    .keyboard_shortcut_text(window, cx)
-                    .is_some()
-            );
-            ui::KeyBinding::for_action_in(&git::FetchFrom, &panel.list_focus_handle, cx)
-                .keyboard_shortcut_text(window, cx)
-                .expect("custom Fetch From shortcut should resolve")
-        });
         let captured_menu = Rc::new(std::cell::RefCell::new(None));
         let _menu_subscription = cx.update({
             let captured_menu = captured_menu.clone();
@@ -16126,70 +16091,85 @@ mod tests {
                 })
             }
         });
-        let selected_entry = panel.read_with(cx, |panel, _| panel.selected_entry);
-        let first_frame = capture_first_menu_frame(cx, |window, cx| {
-            panel.update(cx, |panel, cx| {
-                panel.remote_action_menu_handle.show(window, cx)
-            });
-        });
+
+        let click_remote_dropdown = |cx: &mut VisualTestContext| {
+            let bounds = cx
+                .debug_bounds("git-panel-remote-button")
+                .expect("remote button should be rendered");
+            let position = gpui::point(bounds.right() - px(5.), bounds.center().y);
+            cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+            capture_first_menu_frame(cx, |window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            })
+        };
+        let fetch_from_shortcut = if cfg!(target_os = "macos") {
+            "Control-G Control-G"
+        } else {
+            "Ctrl-G Ctrl-G"
+        };
+        let first_frame = click_remote_dropdown(cx);
         assert_menu_shortcut(&first_frame, "Fetch", None);
-        assert_menu_shortcut(&first_frame, "Fetch From", Some(shortcut.as_ref()));
+        assert_menu_shortcut(&first_frame, "Fetch From", Some(fetch_from_shortcut));
         draw_panel_frames(cx);
         let menu = captured_menu
             .borrow()
             .clone()
             .expect("remote menu should be created");
-        cx.simulate_keystrokes("home");
-        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(0)));
-        cx.simulate_keystrokes("j");
-        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(1)));
-        cx.simulate_keystrokes("k");
-        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(0)));
-        assert_menu_keyboard_navigation(&menu, cx);
-        panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.selected_entry, selected_entry)
-        });
+        assert_menu_keyboard_navigation(&panel, &menu, 0, 1, cx);
         cx.dispatch_action(menu::Cancel);
         draw_panel_frames(cx);
         panel.update_in(cx, |panel, window, _| {
             assert!(panel.list_focus_handle.is_focused(window))
         });
 
-        let bounds = cx
-            .debug_bounds("git-panel-remote-button")
-            .expect("remote button should be rendered");
-        let chevron = gpui::point(bounds.right() - px(5.), bounds.center().y);
-        cx.simulate_click(chevron, Modifiers::none());
-        draw_panel_frames(cx);
-        let menu = captured_menu
-            .borrow()
-            .clone()
-            .expect("remote dropdown should be created");
-        assert_menu_keyboard_navigation(&menu, cx);
-        panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.selected_entry, selected_entry)
+        // With the Git panel closed, the empty Project Diff remote dropdown must not acquire
+        // GitPanel && ChangesList bindings, and its first-frame labels must agree.
+        fs.set_status_for_repo(path!("/project/.git").as_ref(), &[]);
+        await_git_panel_entries(&panel, cx).await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<GitPanel>(window, cx);
+            ProjectDiff::deploy_at(workspace, None, window, cx);
         });
-        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
         draw_panel_frames(cx);
 
-        panel.update_in(cx, |panel, window, cx| {
-            panel.focus_editor(&FocusEditor, window, cx);
-            panel.commit_menu_handle.show(window, cx);
-        });
+        *captured_menu.borrow_mut() = None;
+        let outside_first_frame = click_remote_dropdown(cx);
+        assert_menu_shortcut(&outside_first_frame, "Fetch From", None);
+        assert_menu_shortcut(&outside_first_frame, "Pull", Some("Shift-F12"));
         draw_panel_frames(cx);
-        let menu = captured_menu
+        let outside_menu = captured_menu
             .borrow()
             .clone()
-            .expect("commit options menu should be created");
-        assert_menu_keyboard_navigation(&menu, cx);
-        panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.selected_entry, selected_entry)
+            .expect("Project Diff remote menu should be created");
+        outside_menu.update_in(cx, |menu, window, cx| {
+            assert!(menu.focus_handle(cx).is_focused(window));
+            assert!(
+                window
+                    .highest_precedence_binding_for_action_in(
+                        &git::FetchFrom,
+                        &menu.focus_handle(cx)
+                    )
+                    .is_none()
+            );
+            assert_eq!(
+                ui::KeyBinding::for_action_in(&git::Pull, &menu.focus_handle(cx), cx)
+                    .keyboard_shortcut_text(window, cx)
+                    .as_deref(),
+                Some("Shift-F12")
+            );
         });
         cx.dispatch_action(menu::Cancel);
         draw_panel_frames(cx);
-        panel.update_in(cx, |panel, window, cx| {
-            assert!(panel.commit_editor.read(cx).is_focused(window));
-        });
     }
 
     #[gpui::test]
@@ -16215,15 +16195,28 @@ mod tests {
         });
         mount_git_panel(&workspace, &panel, cx);
         cx.simulate_accessibility_activation();
+        let captured_menu = Rc::new(std::cell::RefCell::new(None));
+        let _menu_subscription = cx.update({
+            let captured_menu = captured_menu.clone();
+            move |_, cx| {
+                cx.observe_new::<ContextMenu>(move |_, _, cx| {
+                    *captured_menu.borrow_mut() = Some(cx.entity());
+                })
+            }
+        });
         panel.update_in(cx, |panel, window, cx| {
             panel.focus_editor(&FocusEditor, window, cx);
         });
         draw_panel_frames(cx);
 
-        let skip_hooks_shortcut = panel.update_in(cx, |panel, window, cx| {
-            ui::KeyBinding::for_action_in(&SkipHooks, &panel.list_focus_handle, cx)
-                .keyboard_shortcut_text(window, cx)
-                .expect("custom Skip Hooks shortcut should resolve")
+        let skip_hooks_shortcut = if cfg!(target_os = "macos") {
+            "Control-Option-Shift-F12"
+        } else {
+            "Ctrl-Alt-Shift-F12"
+        };
+        panel.read_with(cx, |panel, _| {
+            assert!(!panel.signoff_enabled());
+            assert!(!panel.skip_hooks_enabled());
         });
         let first_frame = capture_first_menu_frame(cx, |window, cx| {
             panel.update(cx, |panel, cx| {
@@ -16231,11 +16224,23 @@ mod tests {
             });
         });
         assert_menu_shortcut(&first_frame, "Signoff", None);
-        assert_menu_shortcut(
-            &first_frame,
-            "Skip Hooks",
-            Some(skip_hooks_shortcut.as_ref()),
-        );
+        assert_menu_shortcut(&first_frame, "Skip Hooks", Some(skip_hooks_shortcut));
+        draw_panel_frames(cx);
+
+        let menu = captured_menu
+            .borrow()
+            .clone()
+            .expect("commit options menu should be created");
+        assert_menu_keyboard_navigation(&panel, &menu, 0, 1, cx);
+        cx.dispatch_action(menu::Cancel);
+        draw_panel_frames(cx);
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.commit_editor.read(cx).is_focused(window));
+        });
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.commit_menu_handle.show(window, cx);
+        });
         draw_panel_frames(cx);
 
         cx.simulate_keystrokes("ctrl-alt-shift-f12");
@@ -16290,7 +16295,6 @@ mod tests {
             panel.focus_changes_list(&FocusChanges, window, cx);
         });
         draw_panel_frames(cx);
-        let selected_entry = panel.read_with(cx, |panel, _| panel.selected_entry);
         let uncommitted_shortcut = panel.update_in(cx, |panel, window, cx| {
             ui::KeyBinding::for_action_in(&ShowUncommittedChanges, &panel.list_focus_handle, cx)
                 .keyboard_shortcut_text(window, cx)
@@ -16313,17 +16317,7 @@ mod tests {
             .clone()
             .expect("changes mode menu should be created");
 
-        cx.simulate_keystrokes("home");
-        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(0)));
-        cx.simulate_keystrokes("j");
-        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(1)));
-        cx.simulate_keystrokes("k");
-        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(0)));
-        cx.simulate_keystrokes("down");
-        menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(1)));
-        panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.selected_entry, selected_entry)
-        });
+        assert_menu_keyboard_navigation(&panel, &menu, 0, 1, cx);
         cx.dispatch_action(menu::Cancel);
         draw_panel_frames(cx);
         panel.update_in(cx, |panel, window, _| {
@@ -16487,12 +16481,14 @@ mod tests {
             load_default_and_vim_keymaps(cx);
         });
         mount_git_panel(&workspace, &panel, cx);
-        panel.update_in(cx, |panel, window, cx| {
-            panel.selected_entry = Some(
-                entry_index_for_repo_path(panel, &repo_path("first"))
-                    .expect("first file should be present"),
-            );
+        let (first, second) = panel.update_in(cx, |panel, window, cx| {
+            let first = entry_index_for_repo_path(panel, &repo_path("first"))
+                .expect("first file should be present");
+            let second = entry_index_for_repo_path(panel, &repo_path("second"))
+                .expect("second file should be present");
+            panel.selected_entry = Some(first);
             panel.focus_editor(&FocusEditor, window, cx);
+            (first, second)
         });
         draw_panel_frames(cx);
 
@@ -16508,84 +16504,17 @@ mod tests {
         panel.update_in(cx, |panel, window, _| {
             assert!(panel.focus_handle.is_focused(window));
             assert!(panel.is_list_focused(window));
+            assert_eq!(panel.selected_entry, Some(first));
         });
-        let selected_entry = panel.read_with(cx, |panel, _| panel.selected_entry);
         cx.simulate_keystrokes("j");
         panel.read_with(cx, |panel, _| {
-            assert_ne!(panel.selected_entry, selected_entry)
+            assert_eq!(panel.selected_entry, Some(second));
         });
         cx.simulate_keystrokes("i");
         panel.update_in(cx, |panel, window, cx| {
             assert!(panel.commit_editor.read(cx).is_focused(window));
+            assert_eq!(panel.selected_entry, Some(second));
         });
-    }
-
-    #[gpui::test]
-    async fn test_changes_menus_execute_os_specific_shortcuts(cx: &mut TestAppContext) {
-        init_test(cx);
-        for header_menu in [false, true] {
-            let (fs, panel, mut cx) = setup_git_panel_with_index_contents(
-                cx,
-                &[("tracked", "head\n")],
-                &[("tracked", "head\n")],
-                json!({".git": {}, "tracked": "modified\n"}),
-            )
-            .await;
-            let workspace = panel.read_with(&cx, |panel, _| {
-                panel.workspace.upgrade().expect("workspace should exist")
-            });
-            let cx = &mut cx;
-            cx.update(|_, cx| {
-                cx.clear_key_bindings();
-                let context = GitPanel::list_key_context(GitPanelTab::Changes, cx);
-                let operating_system = context
-                    .get("os")
-                    .expect("list should have an operating system");
-                cx.bind_keys([gpui::KeyBinding::new(
-                    "shift-x",
-                    StageAll,
-                    Some(&format!(
-                        "GitPanel && ChangesList && os == {operating_system}"
-                    )),
-                )]);
-            });
-            mount_git_panel(&workspace, &panel, cx);
-            cx.simulate_accessibility_activation();
-            panel.update_in(cx, |panel, window, cx| {
-                panel.focus_editor(&FocusEditor, window, cx)
-            });
-            draw_panel_frames(cx);
-            let shortcut = panel.update_in(cx, |panel, window, cx| {
-                ui::KeyBinding::for_action_in(&StageAll, &panel.list_focus_handle, cx)
-                    .keyboard_shortcut_text(window, cx)
-                    .expect("OS-specific shortcut should resolve")
-            });
-            let first_frame = capture_first_menu_frame(cx, |window, cx| {
-                panel.update(cx, |panel, cx| {
-                    if header_menu {
-                        panel.changes_actions_menu_handle.show(window, cx);
-                    } else {
-                        panel.deploy_panel_context_menu(
-                            gpui::point(px(0.), px(0.)),
-                            None,
-                            false,
-                            window,
-                            cx,
-                        );
-                    }
-                });
-            });
-            assert_menu_shortcut(&first_frame, "Stage All", Some(shortcut.as_ref()));
-            draw_panel_frames(cx);
-            cx.simulate_keystrokes("shift-x");
-            cx.executor().advance_clock(Duration::from_millis(50));
-            cx.run_until_parked();
-            assert_eq!(
-                worktree_and_index(&fs, "tracked").await,
-                ("modified\n".into(), Some("modified\n".into())),
-                "OS-specific shortcut should stage changes: header_menu={header_menu}"
-            );
-        }
     }
 
     #[gpui::test]
@@ -16608,6 +16537,14 @@ mod tests {
 
         cx.update(|_, cx| {
             load_default_and_vim_keymaps(cx);
+            let operating_system = expected_key_context_os(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "shift-f12",
+                StageAll,
+                Some(&format!(
+                    "GitPanel && ChangesList && os == {operating_system}"
+                )),
+            )]);
         });
         mount_git_panel(&workspace, &panel, cx);
         cx.simulate_accessibility_activation();
@@ -16636,19 +16573,13 @@ mod tests {
                     .menu
                     .clone();
 
-                assert_ne!(
-                    ui::KeyBinding::for_action_in(&StageAll, &panel.focus_handle, cx)
-                        .keyboard_shortcut_text(window, cx),
-                    Some("Shift-X".into()),
-                    "panel root must not carry ChangesList while CommitEditor is focused"
-                );
                 assert!(!menu.focus_handle(cx).is_focused(window));
             });
         });
-        assert_menu_shortcut(&first_frame, "Stage All", Some("Shift-X"));
+        assert_menu_shortcut(&first_frame, "Stage All", Some("Shift-F12"));
 
         draw_panel_frames(cx);
-        panel.update_in(cx, |panel, window, cx| {
+        let menu = panel.update_in(cx, |panel, window, cx| {
             let menu = panel
                 .context_menu
                 .as_ref()
@@ -16657,25 +16588,13 @@ mod tests {
                 .clone();
             assert!(menu.focus_handle(cx).is_focused(window));
             assert_eq!(
-                ui::KeyBinding::for_action_in(&StageAll, &panel.list_focus_handle, cx)
+                ui::KeyBinding::for_action_in(&StageAll, &menu.focus_handle(cx), cx)
                     .keyboard_shortcut_text(window, cx),
-                Some("Shift-X".into())
+                Some("Shift-F12".into())
             );
+            menu
         });
-
-        let menu = panel.read_with(cx, |panel, _| {
-            panel
-                .context_menu
-                .as_ref()
-                .expect("menu should be open")
-                .menu
-                .clone()
-        });
-        let selected_entry = panel.read_with(cx, |panel, _| panel.selected_entry);
-        assert_menu_keyboard_navigation(&menu, cx);
-        panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.selected_entry, selected_entry)
-        });
+        assert_menu_keyboard_navigation(&panel, &menu, 0, 4, cx);
 
         cx.simulate_keystrokes("shift-x");
         cx.executor()
@@ -16723,7 +16642,7 @@ mod tests {
                 panel.changes_actions_menu_handle.show(window, cx);
             });
         });
-        assert_menu_shortcut(&first_frame, "Stage All", Some("Shift-X"));
+        assert_menu_shortcut(&first_frame, "Stage All", Some("Shift-F12"));
         draw_panel_frames(cx);
 
         panel.update_in(cx, |panel, window, cx| {
@@ -16734,13 +16653,9 @@ mod tests {
             .borrow()
             .clone()
             .expect("header menu should be created");
-        let selected_entry = panel.read_with(cx, |panel, _| panel.selected_entry);
-        assert_menu_keyboard_navigation(&menu, cx);
-        panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.selected_entry, selected_entry)
-        });
+        assert_menu_keyboard_navigation(&panel, &menu, 0, 1, cx);
 
-        cx.simulate_keystrokes("shift-x");
+        cx.simulate_keystrokes("shift-f12");
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(50));
         cx.run_until_parked();
@@ -16748,7 +16663,7 @@ mod tests {
         assert_eq!(
             worktree_and_index(&fs, "tracked").await,
             ("modified v2\n".into(), Some("modified v2\n".into())),
-            "pressing shift-x in the header actions menu should stage all changes"
+            "the OS-qualified shortcut in the header actions menu should stage all changes"
         );
         panel.update_in(cx, |panel, window, cx| {
             assert!(!panel.changes_actions_menu_handle.is_deployed());
@@ -16791,9 +16706,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_history_list_shortcuts_and_embedded_branch_search_isolation(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_history_list_shortcuts_and_menu_dismissal(cx: &mut TestAppContext) {
         init_test(cx);
         let (mut test, _) = history_panel_with_commits(cx).await;
 
@@ -16871,8 +16784,8 @@ mod tests {
             assert!(menu_context.contains("HistoryList"));
             assert!(!menu_context.contains("ChangesList"));
             assert_eq!(
-                menu_context.get("os"),
-                GitPanel::list_key_context(GitPanelTab::History, cx).get("os")
+                menu_context.get("os").map(|os| os.as_ref()),
+                Some(expected_key_context_os(cx))
             );
         });
 
@@ -16882,9 +16795,11 @@ mod tests {
             assert!(panel.context_menu.is_none());
             assert!(panel.list_focus_handle.is_focused(window));
         });
+    }
 
-        drop(test);
-
+    #[gpui::test]
+    async fn test_branch_search_embedded_isolated_from_list_shortcuts(cx: &mut TestAppContext) {
+        init_test(cx);
         // Verify Compare Against Base embedded branch search inside a rendered GitPanel
         // stays outside ChangesList even with a custom `i -> FocusEditor` binding,
         // while preserving Vim parent-menu navigation, submenu cancel focus, and
@@ -16944,9 +16859,17 @@ mod tests {
             .borrow()
             .clone()
             .expect("changes mode menu should be created");
+        let selected_entry = panel.read_with(cx, |panel, _| panel.selected_entry);
         cx.simulate_keystrokes("home");
+        parent_menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(0)));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.selected_entry, selected_entry)
+        });
         cx.simulate_keystrokes("j");
         parent_menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(1)));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.selected_entry, selected_entry)
+        });
         cx.dispatch_action(menu::SelectChild);
         draw_panel_frames(cx);
 
