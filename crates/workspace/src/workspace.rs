@@ -1913,10 +1913,14 @@ impl Workspace {
                     window.remove_window();
                 }
 
-                project::Event::DeletedEntry(_, entry_id) => {
+                project::Event::DeletedEntry(worktree_id, entry_id) => {
+                    let entry = SelectedEntry {
+                        worktree_id: *worktree_id,
+                        entry_id: *entry_id,
+                    };
                     for pane in this.panes.iter() {
                         pane.update(cx, |pane, cx| {
-                            pane.handle_deleted_project_item(*entry_id, window, cx)
+                            pane.handle_deleted_project_item(entry, window, cx)
                         });
                     }
                 }
@@ -2618,8 +2622,7 @@ impl Workspace {
                 .and_then(|panel| panel.pane(cx))
                 .unwrap_or_else(|| self.active_pane.clone());
             pane.update(cx, |pane, cx| {
-                let index = pane.items_len();
-                pane.add_item_inner(item, false, false, index == 0, Some(index), window, cx);
+                pane.append_restored_item(item, false, window, cx);
             });
         }
     }
@@ -5402,14 +5405,15 @@ impl Workspace {
     ) -> Option<Entity<Pane>> {
         let pane_contains_project_item = |pane: &Entity<Pane>| {
             pane.read(cx).items().any(|item| {
-                if item.buffer_kind(cx) != ItemBufferKind::Singleton {
-                    return false;
-                }
-
-                if let Some(project_entry_id) = project_entry_id {
-                    item.project_entry_ids(cx).as_slice() == [project_entry_id]
+                if let Some(entry_id) = project_entry_id {
+                    item.singleton_entry(cx)
+                        == Some(SelectedEntry {
+                            worktree_id: project_path.worktree_id,
+                            entry_id,
+                        })
                 } else {
-                    item.project_path(cx).as_ref() == Some(project_path)
+                    item.buffer_kind(cx) == ItemBufferKind::Singleton
+                        && item.project_path(cx).as_ref() == Some(project_path)
                 }
             })
         };
@@ -5711,8 +5715,16 @@ impl Workspace {
         let project_path = project_item.project_path(cx);
 
         let mut item = None;
-        if let Some(entry_id) = entry_id {
-            item = pane.read(cx).item_for_entry(entry_id, cx);
+        if let Some(entry_id) = entry_id
+            && let Some(path) = &project_path
+        {
+            item = pane.read(cx).item_for_entry(
+                SelectedEntry {
+                    worktree_id: path.worktree_id,
+                    entry_id,
+                },
+                cx,
+            );
         }
         if item.is_none()
             && let Some(project_path) = project_path
@@ -12209,7 +12221,12 @@ pub fn open_remote_project_with_new_connection(
     paths: Vec<PathBuf>,
     focus: bool,
     cx: &mut App,
-) -> Task<Result<(Option<Entity<Workspace>>, Vec<Option<Box<dyn ItemHandle>>>)>> {
+) -> Task<
+    Result<(
+        WindowHandle<MultiWorkspace>,
+        Vec<Option<Box<dyn ItemHandle>>>,
+    )>,
+> {
     cx.spawn(async move |cx| {
         let (workspace_id, serialized_workspace) =
             deserialize_remote_project(remote_connection.connection_options(), paths.clone(), cx)
@@ -12228,7 +12245,7 @@ pub fn open_remote_project_with_new_connection(
             .await?
         {
             Some(result) => result,
-            None => return Ok((None, Vec::new())),
+            None => return Ok((window, Vec::new())),
         };
 
         let project = cx.update(|cx| {
@@ -12244,7 +12261,7 @@ pub fn open_remote_project_with_new_connection(
             )
         });
 
-        let (workspace, items) = open_remote_project_inner(
+        let (window, _, items) = open_remote_project_inner(
             project,
             paths,
             workspace_id,
@@ -12257,7 +12274,7 @@ pub fn open_remote_project_with_new_connection(
             cx,
         )
         .await?;
-        Ok((Some(workspace), items))
+        Ok((window, items))
     })
 }
 
@@ -12275,7 +12292,7 @@ pub fn open_remote_project_with_existing_connection(
         let (workspace_id, serialized_workspace) =
             deserialize_remote_project(connection_options.clone(), paths.clone(), cx).await?;
 
-        open_remote_project_inner(
+        let (_, workspace, items) = open_remote_project_inner(
             project,
             paths,
             workspace_id,
@@ -12287,7 +12304,9 @@ pub fn open_remote_project_with_existing_connection(
             true,
             cx,
         )
-        .await
+        .await?;
+
+        Ok((workspace, items))
     })
 }
 
@@ -12302,7 +12321,11 @@ async fn open_remote_project_inner(
     source_workspace: Option<WeakEntity<Workspace>>,
     focus: bool,
     cx: &mut AsyncApp,
-) -> Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)> {
+) -> Result<(
+    WindowHandle<MultiWorkspace>,
+    Entity<Workspace>,
+    Vec<Option<Box<dyn ItemHandle>>>,
+)> {
     let mut project_paths_to_open = vec![];
     let mut project_path_errors = vec![];
 
@@ -12349,6 +12372,43 @@ async fn open_remote_project_inner(
             .await;
     }
 
+    let original_window = window;
+    let (window, preserved_local_id) = if !focus
+        && window.read_with(cx, |multi_workspace, cx| {
+            multi_workspace
+                .restore_state_for_occupied_placeholder(cx)
+                .is_some()
+        })? {
+        let local_id = db.next_id().await?;
+        cx.update(|cx| {
+            // REVIEW: Allocating an ID yielded. The user may have emptied or switched away
+            // from the placeholder in the meantime.
+            let Some(state) = window
+                .read(cx)?
+                .restore_state_for_occupied_placeholder(cx)
+                .cloned()
+            else {
+                return Ok((window, None));
+            };
+            // Local buffers and terminals need to keep using the local filesystem.
+            let mut options = workspace_window_options(None, &app_state, cx);
+            options.focus = false;
+            options.show = true;
+            let restored_window = cx.open_window(options, |window, cx| {
+                let workspace =
+                    cx.new(|cx| Workspace::new_placeholder(app_state.clone(), window, cx));
+                cx.new(|cx| {
+                    let mut multi_workspace = MultiWorkspace::new(workspace, window, cx);
+                    multi_workspace.set_pending_restore(state);
+                    multi_workspace
+                })
+            })?;
+            anyhow::Ok((restored_window, Some(local_id)))
+        })?
+    } else {
+        (window, None)
+    };
+
     // Quit can save this workspace as soon as it is active,
     // so attach the saved tabs in the same update.
     let (workspace, open_items_task) = window.update(cx, |multi_workspace, window, cx| {
@@ -12392,7 +12452,36 @@ async fn open_remote_project_inner(
         (new_workspace, open_items_task)
     })?;
 
-    let items = open_items_task.await?;
+    if let Some(local_id) = preserved_local_id {
+        // REVIEW: The remote restore now owns the saved session state. Give the original
+        // local workspace a separate database identity for its contents.
+        original_window.update(cx, |multi_workspace, window, cx| {
+            multi_workspace.workspace().update(cx, |workspace, cx| {
+                project::trusted_worktrees::track_worktree_trust(
+                    workspace.project().read(cx).worktree_store(),
+                    None,
+                    None,
+                    None,
+                    cx,
+                );
+                workspace.database_id = Some(local_id);
+                workspace.flush_serialization(window, cx).detach();
+            });
+            multi_workspace.clear_pending_restore(cx);
+        })?;
+    }
+
+    let items = match open_items_task.await {
+        Err(error) if preserved_local_id.is_some() => {
+            // REVIEW: Return the new window so the caller can still restore its sidebar and
+            // project groups. Report the tab-loading error in that same window.
+            let message = format!("Failed to restore remote workspace: {error:#}");
+            log::error!("{message}");
+            workspace.update(cx, |workspace, cx| workspace.show_error(message, cx));
+            return Ok((window, workspace, Vec::new()));
+        }
+        result => result?,
+    };
 
     if project_path_errors.is_empty()
         && items.iter().all(Option::is_none)
@@ -12416,6 +12505,7 @@ async fn open_remote_project_inner(
     });
 
     Ok((
+        window,
         workspace,
         items.into_iter().map(|item| item?.ok()).collect(),
     ))

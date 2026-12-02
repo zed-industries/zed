@@ -2004,6 +2004,8 @@ pub(crate) async fn restore_or_create_workspace(
             let mut restore_failed = result.is_err();
             match result {
                 Ok(restored_window) => {
+                    // REVIEW: Remote restoration can keep an occupied placeholder
+                    // local. The saved sidebar belongs to the returned remote window.
                     apply_restored_multiworkspace_state(
                         restored_window,
                         &multi_workspace.state,

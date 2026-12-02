@@ -1469,7 +1469,17 @@ impl MultiWorkspace {
             .map_or(0, |max| max + 1);
         self.held[displayed].activated_at = Some(stamp);
 
-        // The placeholder's dock items need to survive until the restored panels are ready.
+        // REVIEW: Only local projects can take over edits from the local placeholder. An occupied
+        // placeholder stays in its own local window when a remote project restores.
+        if self.is_restore_placeholder(&old_active_workspace)
+            && old_active_workspace.read(cx).database_id().is_none()
+            && workspace.read(cx).project().read(cx).is_local()
+        {
+            Self::move_placeholder_edits(&old_active_workspace, &workspace, window, cx);
+        }
+
+        // REVIEW: The destination panels may still be loading. Detaching now can drop the last
+        // reference to a running terminal and shut down its shell.
         if !should_retain_workspaces
             && !old_active_was_retained
             && !self.is_restore_placeholder(&old_active_workspace)
@@ -1491,6 +1501,37 @@ impl MultiWorkspace {
         cx.notify();
     }
 
+    fn move_placeholder_edits(
+        placeholder: &Entity<Workspace>,
+        restored: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let placeholder = placeholder.read(cx);
+        let active_item_id = placeholder.active_item(cx).map(|item| item.item_id());
+        // REVIEW: Move the existing item handles so edits, selections, and undo history survive.
+        let edits = placeholder
+            .panes()
+            .iter()
+            .flat_map(|pane| {
+                pane.read(cx)
+                    .items()
+                    .filter(|item| item.is_dirty(cx))
+                    .map(|item| (pane.clone(), item.boxed_clone()))
+            })
+            .collect::<Vec<_>>();
+        let destination = restored.read(cx).active_pane().clone();
+        for (pane, item) in edits {
+            let item_id = item.item_id();
+            pane.update(cx, |pane, cx| {
+                pane.remove_item(item_id, false, false, window, cx)
+            });
+            destination.update(cx, |pane, cx| {
+                pane.append_restored_item(item, active_item_id == Some(item_id), window, cx);
+            });
+        }
+    }
+
     pub(crate) fn set_pending_restore(&mut self, state: MultiWorkspaceState) {
         self.pending_restore = Some(PendingRestoreState {
             placeholder_id: self.active_workspace_id.get(),
@@ -1500,6 +1541,18 @@ impl MultiWorkspace {
 
     pub(crate) fn has_pending_restore(&self) -> bool {
         self.pending_restore.is_some()
+    }
+
+    pub(super) fn restore_state_for_occupied_placeholder(
+        &self,
+        cx: &App,
+    ) -> Option<&MultiWorkspaceState> {
+        let pending = self.pending_restore.as_ref()?;
+        let workspace = self.workspace().read(cx);
+        (pending.placeholder_id == self.active_workspace_id.get()
+            && workspace.database_id().is_none()
+            && (workspace.items(cx).any(|item| item.is_dirty(cx)) || workspace.has_dock_items(cx)))
+        .then_some(&pending.state)
     }
 
     fn is_restore_placeholder(&self, workspace: &Entity<Workspace>) -> bool {
@@ -1545,6 +1598,10 @@ impl MultiWorkspace {
             }
         }
 
+        self.clear_pending_restore(cx);
+    }
+
+    pub(super) fn clear_pending_restore(&mut self, cx: &mut Context<Self>) {
         self.pending_restore = None;
         self.serialize(cx);
     }

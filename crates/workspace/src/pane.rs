@@ -1065,10 +1065,12 @@ impl Pane {
     ) -> Box<dyn ItemHandle> {
         let mut existing_item = None;
         if let Some(project_entry_id) = project_entry_id {
+            let entry = SelectedEntry {
+                worktree_id: project_path.worktree_id,
+                entry_id: project_entry_id,
+            };
             for (index, item) in self.items.iter().enumerate() {
-                if item.buffer_kind(cx) == ItemBufferKind::Singleton
-                    && item.project_entry_ids(cx).as_slice() == [project_entry_id]
-                {
+                if item.singleton_entry(cx) == Some(entry) {
                     let item = item.boxed_clone();
                     existing_item = Some((index, item));
                     break;
@@ -1209,6 +1211,24 @@ impl Pane {
         }
     }
 
+    pub(crate) fn append_restored_item(
+        &mut self,
+        item: Box<dyn ItemHandle>,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // REVIEW: Preserve both live views even if the saved layout already opened the same
+        // file. The placeholder view can contain edits absent from the saved copy.
+        let index = self.items.len();
+        self.items.push(item.clone());
+        cx.emit(Event::AddItem { item });
+        if activate || index == 0 {
+            self.activate_item(index, false, false, window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn add_item_inner(
         &mut self,
         item: Box<dyn ItemHandle>,
@@ -1230,15 +1250,16 @@ impl Pane {
             self.close_items_on_item_open(window, cx);
         }
 
-        if item.buffer_kind(cx) == ItemBufferKind::Singleton
-            && let Some(&entry_id) = item.project_entry_ids(cx).first()
-        {
+        let project_entry = item.singleton_entry(cx);
+        if let Some(entry) = project_entry {
             let Some(project) = self.project.upgrade() else {
                 return;
             };
 
             let project = project.read(cx);
-            if let Some(project_path) = project.path_for_entry(entry_id, cx) {
+            if let Some(project_path) = project.path_for_entry(entry.entry_id, cx)
+                && project_path.worktree_id == entry.worktree_id
+            {
                 let abs_path = project.absolute_path(&project_path, cx);
                 self.nav_history
                     .0
@@ -1261,25 +1282,9 @@ impl Pane {
         };
 
         // Does the item already exist?
-        let project_entry_id = if item.buffer_kind(cx) == ItemBufferKind::Singleton {
-            item.project_entry_ids(cx).first().copied()
-        } else {
-            None
-        };
-
         let existing_item_index = self.items.iter().position(|existing_item| {
-            if existing_item.item_id() == item.item_id() {
-                true
-            } else if existing_item.buffer_kind(cx) == ItemBufferKind::Singleton {
-                existing_item
-                    .project_entry_ids(cx)
-                    .first()
-                    .is_some_and(|existing_entry_id| {
-                        Some(existing_entry_id) == project_entry_id.as_ref()
-                    })
-            } else {
-                false
-            }
+            existing_item.item_id() == item.item_id()
+                || (project_entry.is_some() && existing_item.singleton_entry(cx) == project_entry)
         });
         if let Some(existing_item_index) = existing_item_index {
             // If the item already exists, move it to the desired destination and activate it
@@ -1391,20 +1396,11 @@ impl Pane {
             .pixel_position_of_cursor(cx)
     }
 
-    pub fn item_for_entry(
-        &self,
-        entry_id: ProjectEntryId,
-        cx: &App,
-    ) -> Option<Box<dyn ItemHandle>> {
-        self.items.iter().find_map(|item| {
-            if item.buffer_kind(cx) == ItemBufferKind::Singleton
-                && (item.project_entry_ids(cx).as_slice() == [entry_id])
-            {
-                Some(item.boxed_clone())
-            } else {
-                None
-            }
-        })
+    pub fn item_for_entry(&self, entry: SelectedEntry, cx: &App) -> Option<Box<dyn ItemHandle>> {
+        self.items
+            .iter()
+            .find(|item| item.singleton_entry(cx) == Some(entry))
+            .cloned()
     }
 
     pub fn item_for_path(
@@ -2615,19 +2611,11 @@ impl Pane {
 
     pub fn handle_deleted_project_item(
         &mut self,
-        entry_id: ProjectEntryId,
+        entry: SelectedEntry,
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> Option<()> {
-        let item_id = self.items().find_map(|item| {
-            if item.buffer_kind(cx) == ItemBufferKind::Singleton
-                && item.project_entry_ids(cx).as_slice() == [entry_id]
-            {
-                Some(item.item_id())
-            } else {
-                None
-            }
-        })?;
+        let item_id = self.item_for_entry(entry, cx)?.item_id();
 
         self.remove_item(item_id, false, true, window, cx);
         self.nav_history.remove_item(item_id);
@@ -2662,16 +2650,16 @@ impl Pane {
         });
     }
 
-    fn entry_abs_path(&self, entry: ProjectEntryId, cx: &App) -> Option<PathBuf> {
+    fn entry_abs_path(&self, entry: SelectedEntry, cx: &App) -> Option<PathBuf> {
         let worktree = self
             .workspace
             .upgrade()?
             .read(cx)
             .project()
             .read(cx)
-            .worktree_for_entry(entry, cx)?
+            .worktree_for_id(entry.worktree_id, cx)?
             .read(cx);
-        let entry = worktree.entry_for_id(entry)?;
+        let entry = worktree.entry_for_id(entry.entry_id)?;
         Some(match &entry.canonical_path {
             Some(canonical_path) => canonical_path.to_path_buf(),
             None => worktree.absolutize(&entry.path),
@@ -3098,9 +3086,7 @@ impl Pane {
                     ),
             );
 
-        let single_entry_to_resolve = (self.items[ix].buffer_kind(cx) == ItemBufferKind::Singleton)
-            .then(|| self.items[ix].project_entry_ids(cx).get(0).copied())
-            .flatten();
+        let single_entry_to_resolve = self.items[ix].singleton_entry(cx);
 
         let total_items = self.items.len();
         let has_multibuffer_items = self
@@ -3332,7 +3318,7 @@ impl Pane {
                                 .upgrade()
                                 .is_some_and(|project| project.read(cx).is_remote());
 
-                            let entry_id = entry.to_proto();
+                            let entry_id = entry.entry_id.to_proto();
 
                             menu = menu
                                 .separator()
@@ -7381,6 +7367,59 @@ mod tests {
             new_file_dispatched.get(),
             "Double-clicking pinned tab bar empty space should dispatch the new file action"
         );
+    }
+
+    #[gpui::test]
+    async fn test_placeholder_tab_matches_only_its_worktree(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+        pane.update_in(cx, |pane, window, cx| {
+            use crate::item::test::TestProjectItem;
+
+            let placeholder = TestProjectItem::new_dirty(7, "draft.txt", cx);
+            let restored_worktree = WorktreeId::from_usize(1);
+            let restored =
+                TestProjectItem::new_in_worktree(7, "project.txt", restored_worktree, cx);
+            let entry_id = ProjectEntryId::from_proto(7);
+            let placeholder = cx.new(|cx| TestItem::new(cx).with_project_items(&[placeholder]));
+            pane.append_restored_item(placeholder.boxed_clone(), true, window, cx);
+
+            let item = pane.open_item(
+                Some(entry_id),
+                ProjectPath {
+                    worktree_id: restored_worktree,
+                    path: util::rel_path::rel_path("project.txt").into(),
+                },
+                false,
+                false,
+                true,
+                None,
+                window,
+                cx,
+                Box::new(move |_, _, cx| {
+                    Box::new(cx.new(|cx| TestItem::new(cx).with_project_items(&[restored])))
+                }),
+            );
+            assert_ne!(item.item_id(), placeholder.entity_id());
+            assert_eq!(pane.items_len(), 2);
+
+            pane.handle_deleted_project_item(
+                SelectedEntry {
+                    worktree_id: restored_worktree,
+                    entry_id,
+                },
+                window,
+                cx,
+            );
+            assert_eq!(
+                pane.active_item().unwrap().item_id(),
+                placeholder.entity_id()
+            );
+        });
     }
 
     #[gpui::test]

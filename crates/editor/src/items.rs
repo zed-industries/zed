@@ -1468,7 +1468,7 @@ impl SerializableItem for Editor {
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
         let buffer_serialization = self.buffer_serialization?;
-        let project = self.project.clone()?;
+        let project = self.project.as_ref()?;
 
         let serialize_dirty_buffers = match buffer_serialization {
             // Always serialize dirty buffers, including for worktree-less windows.
@@ -1484,21 +1484,40 @@ impl SerializableItem for Editor {
         let workspace_id = workspace.database_id()?;
 
         let buffer = self.buffer().read(cx).as_singleton()?;
-
-        let abs_path = buffer.read(cx).file().and_then(|file| {
-            let worktree_id = file.worktree_id(cx);
-            project
-                .read(cx)
-                .worktree_for_id(worktree_id, cx)
-                .map(|worktree| worktree.read(cx).absolutize(file.path()))
-                .or_else(|| {
-                    let full_path = file.full_path(cx);
-                    let project_path = project.read(cx).find_project_path(&full_path, cx)?;
-                    project.read(cx).absolute_path(&project_path, cx)
-                })
-        });
-
         let is_dirty = buffer.read(cx).is_dirty();
+
+        let abs_path = buffer
+            .read(cx)
+            .file()
+            .and_then(|file| {
+                // REVIEW: A transferred editor can still point to a worktree
+                // owned by the placeholder project. Resolve against its file first.
+                file.file_system_abs_path(cx).or_else(|| {
+                    let project = project.read(cx);
+                    let project_path = ProjectPath {
+                        worktree_id: file.worktree_id(cx),
+                        path: file.path().clone(),
+                    };
+                    project.absolute_path(&project_path, cx).or_else(|| {
+                        let project_path = project.find_project_path(file.full_path(cx), cx)?;
+                        project.absolute_path(&project_path, cx)
+                    })
+                })
+            })
+            .filter(|path| {
+                if !is_dirty || project == workspace.project() {
+                    return true;
+                }
+                // REVIEW: A transferred dirty buffer and the destination's buffer can
+                // have the same path. Save the transferred copy as a draft if restoring
+                // it by path would replay both snapshots into one buffer.
+                let project = workspace.project().read(cx);
+                project
+                    .project_path_for_absolute_path(path, cx)
+                    .and_then(|path| project.get_open_buffer(&path, cx))
+                    .is_none_or(|existing| existing == buffer)
+            });
+
         let mtime = buffer.read(cx).saved_mtime();
         let content_language_detection_enabled =
             buffer.read(cx).content_language_detection_enabled();

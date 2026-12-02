@@ -10343,10 +10343,15 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_plain_start_does_not_keep_tabs_opened_while_its_window_is_restoring(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_startup_restore_transfers_placeholder_buffer_edits(cx: &mut TestAppContext) {
         let app_state = save_session_with_a_project_tab(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |settings, cx| {
+                settings.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(SaturatingBool(true));
+                });
+            });
+        });
         let restore = cx.spawn({
             let app_state = app_state.clone();
             async move |mut cx| crate::restore_or_create_workspace(app_state, &mut cx).await
@@ -10354,12 +10359,111 @@ mod tests {
         run_until_a_window_opens(cx);
         let project_window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
         open_tab_with_text(project_window, "opened meanwhile", cx);
+        for text in ["draft", "saved draft\n"] {
+            open_tab_with_text(project_window, "", cx);
+            project_window
+                .update(cx, |multi_workspace, window, cx| {
+                    assert!(multi_workspace.database_id(cx).is_none());
+                    multi_workspace
+                        .active_item_as::<Editor>(cx)
+                        .unwrap()
+                        .update(cx, |editor, cx| editor.insert(text, window, cx));
+                })
+                .unwrap();
+        }
         restore.await.unwrap();
         cx.run_until_parked();
 
+        let expected = |saved_draft_dirty| {
+            vec![vec![
+                ("draft".to_owned(), true),
+                ("project file".to_owned(), false),
+                ("saved draft\n".to_owned(), saved_draft_dirty),
+            ]]
+        };
+        assert_eq!(project_windows(cx), expected(true));
+        let save = project_window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.save_active_item(workspace::SaveIntent::Save, window, cx)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_new_path_selection(|_| Some(PathBuf::from(path!("/project/draft.txt"))));
+        save.await.unwrap();
+        assert_eq!(project_windows(cx), expected(false));
+        restart_startup_test_session(&app_state, cx).await;
+        crate::restore_or_create_workspace(app_state, &mut cx.to_async())
+            .await
+            .unwrap();
+        assert_eq!(project_windows(cx), expected(false));
+    }
+
+    #[gpui::test]
+    async fn test_startup_restore_preserves_conflicting_placeholder_edits(cx: &mut TestAppContext) {
+        let app_state = save_session_with_a_project_tab(cx).await;
+        crate::restore_or_create_workspace(app_state.clone(), &mut cx.to_async())
+            .await
+            .unwrap();
+        let saved_window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        let edit_file =
+            |window: WindowHandle<MultiWorkspace>, text: &str, cx: &mut TestAppContext| {
+                window
+                    .update(cx, |multi_workspace, window, cx| {
+                        multi_workspace
+                            .active_item_as::<Editor>(cx)
+                            .unwrap()
+                            .update(cx, |editor, cx| editor.insert(text, window, cx));
+                    })
+                    .unwrap();
+            };
+        edit_file(saved_window, "saved ", cx);
+        restart_startup_test_session(&app_state, cx).await;
+        let saved = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
+            .await
+            .unwrap()
+            .remove(0);
+        let placeholder = cx
+            .update(|cx| workspace::create_workspace_window(&saved, app_state.clone(), cx))
+            .unwrap();
+        placeholder
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.open_abs_path(
+                        PathBuf::from(path!("/project/file.txt")),
+                        OpenOptions::default(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        edit_file(placeholder, "placeholder ", cx);
+        let mut async_cx = cx.to_async();
+        workspace::restore_local_workspace_in_window(
+            placeholder,
+            &saved,
+            app_state.clone(),
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
+        workspace::finish_workspace_restore(placeholder, &mut async_cx)
+            .await
+            .unwrap();
+        restart_startup_test_session(&app_state, cx).await;
+        crate::restore_or_create_workspace(app_state, &mut async_cx)
+            .await
+            .unwrap();
         assert_eq!(
             project_windows(cx),
-            vec![vec![("project file".to_owned(), false)]]
+            vec![vec![
+                ("placeholder project file".to_owned(), true),
+                ("saved project file".to_owned(), true),
+            ]]
         );
     }
 
