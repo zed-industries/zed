@@ -6,6 +6,7 @@ use collab_ui::{
     notifications::project_shared_notification::ProjectSharedNotification,
 };
 use editor::{Editor, MultiBuffer, MultiBufferOffset, PathKey, SelectionEffects};
+use futures::channel::oneshot;
 use gpui::proptest::prelude::*;
 use gpui::{
     Action, AppContext as _, BackgroundExecutor, BorrowAppContext, Entity, SharedString,
@@ -15,6 +16,7 @@ use language::Capability;
 use rpc::proto::PeerId;
 use serde_json::json;
 use settings::{SettingsStore, SplicingVec};
+use std::sync::Arc;
 use text::{Point, ToPoint};
 use util::{path, rel_path::rel_path, test::sample_text};
 use workspace::{
@@ -2950,7 +2952,6 @@ async fn test_following_result_view_receives_command_title(
     assert_eq!(active_tab_title(&workspace_a, cx_a), "LSP Edit");
     assert_eq!(active_tab_title(&workspace_b, cx_b), "LSP Edit");
 
-    // Split the result view and visit both copies, so that B has seen both of them.
     let left_view = workspace_a.update(cx_a, |workspace, cx| {
         workspace.active_item_as::<Editor>(cx).unwrap()
     });
@@ -2996,232 +2997,6 @@ async fn test_following_result_view_receives_command_title(
     );
 }
 
-fn active_tab_title(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
-    workspace.update(cx, |workspace, cx| {
-        workspace
-            .active_item(cx)
-            .unwrap()
-            .tab_content_text(0, cx)
-            .to_string()
-    })
-}
-
-async fn setup_pending_command_project(
-    client_a: &TestClient,
-    cx_a: &mut TestAppContext,
-) -> (
-    u64,
-    Entity<project::Project>,
-    worktree::WorktreeId,
-    futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>,
-) {
-    cx_a.update(editor::init);
-    let active_call_a = cx_a.read(ActiveCall::global);
-
-    client_a.language_registry().add(language::rust_lang());
-    let fake_language_servers = client_a.language_registry().register_fake_lsp(
-        "Rust",
-        language::FakeLspAdapter {
-            capabilities: lsp::ServerCapabilities {
-                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
-                execute_command_provider: Some(lsp::ExecuteCommandOptions {
-                    commands: vec!["_the/command".to_string()],
-                    ..lsp::ExecuteCommandOptions::default()
-                }),
-                ..lsp::ServerCapabilities::default()
-            },
-            ..language::FakeLspAdapter::default()
-        },
-    );
-    client_a
-        .fs()
-        .insert_tree(
-            path!("/a"),
-            json!({
-                "main.rs": "fn main() {}\n",
-                "other.rs": "fn other() {}\n",
-            }),
-        )
-        .await;
-    let (project_a, worktree_id) = client_a.build_local_project(path!("/a"), cx_a).await;
-    active_call_a
-        .update(cx_a, |call, cx| call.set_location(Some(&project_a), cx))
-        .await
-        .unwrap();
-    let project_id = active_call_a
-        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
-        .await
-        .unwrap();
-
-    (project_id, project_a, worktree_id, fake_language_servers)
-}
-
-async fn open_main_and_setup_pending_command(
-    project_a: &Entity<project::Project>,
-    workspace_a: &Entity<Workspace>,
-    cx_a: &mut VisualTestContext,
-    worktree_id: worktree::WorktreeId,
-    mut fake_language_servers: futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>,
-) -> (Entity<Editor>, futures::channel::oneshot::Sender<()>) {
-    use futures::StreamExt as _;
-
-    let editor_a = workspace_a
-        .update_in(cx_a, |workspace, window, cx| {
-            workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
-        })
-        .await
-        .unwrap()
-        .downcast::<Editor>()
-        .unwrap();
-    let fake_server = fake_language_servers.next().await.unwrap();
-    project_a
-        .update(cx_a, |project, cx| {
-            project.open_buffer((worktree_id, rel_path("other.rs")), cx)
-        })
-        .await
-        .unwrap();
-
-    fake_server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(|_, _| async move {
-        Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
-            lsp::CodeAction {
-                title: "Run the command".to_string(),
-                command: Some(lsp::Command {
-                    title: "Run the command".to_string(),
-                    command: "_the/command".to_string(),
-                    arguments: None,
-                }),
-                ..lsp::CodeAction::default()
-            },
-        )]))
-    });
-    let (finish_command, command_finished) = futures::channel::oneshot::channel::<()>();
-    let command_finished = std::sync::Arc::new(futures::lock::Mutex::new(Some(command_finished)));
-    fake_server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
-        let fake_server = fake_server.clone();
-        move |_, _| {
-            let fake_server = fake_server.clone();
-            let command_finished = command_finished.clone();
-            async move {
-                fake_server
-                    .server
-                    .request::<lsp::request::ApplyWorkspaceEdit>(
-                        lsp::ApplyWorkspaceEditParams {
-                            label: None,
-                            edit: lsp::WorkspaceEdit {
-                                changes: Some(
-                                    [(
-                                        lsp::Uri::from_file_path(path!("/a/other.rs")).unwrap(),
-                                        vec![lsp::TextEdit::new(
-                                            lsp::Range::new(
-                                                lsp::Position::new(0, 0),
-                                                lsp::Position::new(0, 0),
-                                            ),
-                                            "// edited\n".to_string(),
-                                        )],
-                                    )]
-                                    .into_iter()
-                                    .collect(),
-                                ),
-                                ..lsp::WorkspaceEdit::default()
-                            },
-                        },
-                        lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
-                    )
-                    .await
-                    .into_response()
-                    .unwrap();
-                if let Some(command_finished) = command_finished.lock().await.take() {
-                    command_finished.await.ok();
-                }
-                Ok(None)
-            }
-        }
-    });
-
-    (editor_a, finish_command)
-}
-
-fn confirm_pending_command(
-    editor_a: &Entity<Editor>,
-    cx_a: &mut VisualTestContext,
-    executor: &BackgroundExecutor,
-) -> gpui::Task<anyhow::Result<()>> {
-    editor_a.update_in(cx_a, |editor, window, cx| {
-        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.select_ranges([MultiBufferOffset(1)..MultiBufferOffset(1)])
-        });
-    });
-    executor.advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
-    executor.run_until_parked();
-    editor_a.update_in(cx_a, |editor, window, cx| {
-        editor.toggle_code_actions(
-            &editor::actions::ToggleCodeActions {
-                deployed_from: None,
-                quick_launch: false,
-            },
-            window,
-            cx,
-        );
-    });
-    executor.run_until_parked();
-    let confirm = editor_a
-        .update_in(cx_a, |editor, window, cx| {
-            editor.confirm_code_action(
-                &editor::actions::ConfirmCodeAction { item_ix: Some(0) },
-                window,
-                cx,
-            )
-        })
-        .expect("code action menu should be open");
-    executor.run_until_parked();
-    confirm
-}
-
-/// A shared project on A whose language server offers a code action. Its command sends a
-/// `workspace/applyEdit` and then waits for `finish_command` before it completes.
-struct PendingCommandSetup<'a> {
-    workspace_a: Entity<Workspace>,
-    cx_a: &'a mut VisualTestContext,
-    workspace_b: Entity<Workspace>,
-    cx_b: &'a mut VisualTestContext,
-    editor_a: Entity<Editor>,
-    finish_command: futures::channel::oneshot::Sender<()>,
-}
-
-async fn setup_pending_command_with_guest<'a>(
-    client_a: &'a TestClient,
-    cx_a: &'a mut TestAppContext,
-    client_b: &'a TestClient,
-    cx_b: &'a mut TestAppContext,
-) -> PendingCommandSetup<'a> {
-    cx_b.update(editor::init);
-    let (project_id, project_a, worktree_id, fake_language_servers) =
-        setup_pending_command_project(client_a, cx_a).await;
-    let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    cx_b.read(ActiveCall::global)
-        .update(cx_b, |call, cx| call.set_location(Some(&project_b), cx))
-        .await
-        .unwrap();
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
-    let (editor_a, finish_command) = open_main_and_setup_pending_command(
-        &project_a,
-        &workspace_a,
-        cx_a,
-        worktree_id,
-        fake_language_servers,
-    )
-    .await;
-    PendingCommandSetup {
-        workspace_a,
-        cx_a,
-        workspace_b,
-        cx_b,
-        editor_a,
-        finish_command,
-    }
-}
-
 #[gpui::test]
 async fn test_following_stale_relay_preserves_owner_result_view_title(
     cx_a: &mut TestAppContext,
@@ -3239,8 +3014,8 @@ async fn test_following_stale_relay_preserves_owner_result_view_title(
     cx_b.update(editor::init);
     cx_c.update(editor::init);
 
-    let (project_id, project_a, worktree_id, fake_language_servers) =
-        setup_pending_command_project(&client_a, cx_a).await;
+    let (project_id, project_a, worktree_id, finish_command) =
+        share_project_with_pending_command(&client_a, cx_a).await;
 
     let join_project = async |client: &TestClient, cx: &mut TestAppContext| {
         let project = client.join_remote_project(project_id, cx).await;
@@ -3255,14 +3030,7 @@ async fn test_following_stale_relay_preserves_owner_result_view_title(
     let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
     let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
     let (workspace_c, cx_c) = client_c.build_workspace(&project_c, cx_c);
-    let (editor_a, finish_command) = open_main_and_setup_pending_command(
-        &project_a,
-        &workspace_a,
-        cx_a,
-        worktree_id,
-        fake_language_servers,
-    )
-    .await;
+    let editor_a = open_main_rs(&workspace_a, worktree_id, cx_a).await;
     let peer_id_a = client_a.peer_id().unwrap();
     let peer_id_b = client_b.peer_id().unwrap();
     let peer_id_c = client_c.peer_id().unwrap();
@@ -3279,12 +3047,10 @@ async fn test_following_stale_relay_preserves_owner_result_view_title(
     assert_eq!(active_tab_title(&workspace_b, cx_b), "LSP Edit");
     assert_eq!(active_tab_title(&workspace_c, cx_c), "LSP Edit");
 
-    // C stops following A while keeping the result tab.
     workspace_c.update_in(cx_c, |workspace, window, cx| {
         workspace.unfollow(peer_id_a, window, cx).unwrap();
     });
 
-    // Command completes: A and B adopt the action title, while C keeps "LSP Edit".
     finish_command.send(()).unwrap();
     confirm.await.unwrap();
     executor.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
@@ -3293,8 +3059,6 @@ async fn test_following_stale_relay_preserves_owner_result_view_title(
     assert_eq!(active_tab_title(&workspace_b, cx_b), "Run the command");
     assert_eq!(active_tab_title(&workspace_c, cx_c), "LSP Edit");
 
-    // A follows B, then B follows C in the same pane. C's title is older than B's, so B keeps
-    // its title and has nothing outdated to relay to A.
     workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.follow(peer_id_b, window, cx)
     });
@@ -3343,13 +3107,10 @@ async fn test_following_result_view_with_delayed_buffer_load_receives_command_ti
     let confirm = confirm_pending_command(&editor_a, cx_a, &executor);
     assert_eq!(active_tab_title(&workspace_a, cx_a), "LSP Edit");
 
-    // Pause B's initial buffer load for the result view before B starts following A.
-    let (open_buffer_started_tx, open_buffer_started_rx) = futures::channel::oneshot::channel();
-    let (allow_open_buffer_tx, allow_open_buffer_rx) = futures::channel::oneshot::channel();
-    let open_buffer_started_tx =
-        std::sync::Arc::new(parking_lot::Mutex::new(Some(open_buffer_started_tx)));
-    let allow_open_buffer_rx =
-        std::sync::Arc::new(parking_lot::Mutex::new(Some(allow_open_buffer_rx)));
+    let (open_buffer_started_tx, open_buffer_started_rx) = oneshot::channel();
+    let (allow_open_buffer_tx, allow_open_buffer_rx) = oneshot::channel();
+    let open_buffer_started_tx = Arc::new(parking_lot::Mutex::new(Some(open_buffer_started_tx)));
+    let allow_open_buffer_rx = Arc::new(parking_lot::Mutex::new(Some(allow_open_buffer_rx)));
     {
         let mut handlers = client_a.client().message_handler_set().lock();
         let original = handlers
@@ -3358,7 +3119,7 @@ async fn test_following_result_view_with_delayed_buffer_load_receives_command_ti
             .expect("OpenBufferById handler should be registered");
         handlers.message_handlers.insert(
             std::any::TypeId::of::<rpc::proto::OpenBufferById>(),
-            std::sync::Arc::new(move |entity, envelope, client, cx| {
+            Arc::new(move |entity, envelope, client, cx| {
                 let open_buffer_started_tx = open_buffer_started_tx.clone();
                 let allow_open_buffer_rx = allow_open_buffer_rx.clone();
                 let original = original.clone();
@@ -3387,14 +3148,12 @@ async fn test_following_result_view_with_delayed_buffer_load_receives_command_ti
         "B should still be waiting for the result view's buffer to load"
     );
 
-    // Complete the command while B is waiting for buffer loading.
     finish_command.send(()).unwrap();
     confirm.await.unwrap();
     executor.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
     executor.run_until_parked();
     assert_eq!(active_tab_title(&workspace_a, cx_a), "Run the command");
 
-    // Unblock buffer loading and verify B receives the updated action title.
     allow_open_buffer_tx.send(()).unwrap();
     executor.run_until_parked();
     assert_eq!(
@@ -3404,8 +3163,6 @@ async fn test_following_result_view_with_delayed_buffer_load_receives_command_ti
     );
 }
 
-/// B keeps a copy of the result view, unfollows, and A renames the view and moves on. The
-/// kept copy is updated once A returns to the view.
 #[gpui::test]
 async fn test_refollowing_updates_kept_result_view_title_when_leader_returns_to_it(
     cx_a: &mut TestAppContext,
@@ -3483,8 +3240,6 @@ async fn test_refollowing_updates_kept_result_view_title_when_leader_returns_to_
     );
 }
 
-/// B has the leader's buffer open in its own tab. When B follows A, B's own tab is deduplicated
-/// with A's titled view, and must not be renamed by A's title.
 #[gpui::test]
 async fn test_following_titled_singleton_does_not_retitle_followers_own_tab(
     cx_a: &mut TestAppContext,
@@ -3596,4 +3351,212 @@ async fn test_following_titled_singleton_does_not_retitle_followers_own_tab(
         explicit_titles_b.iter().all(Option::is_none),
         "B's own editors must not get A's title: {explicit_titles_b:?}, tabs: {titles_b:?}"
     );
+}
+
+fn active_tab_title(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    workspace.update(cx, |workspace, cx| {
+        workspace
+            .active_item(cx)
+            .unwrap()
+            .tab_content_text(0, cx)
+            .to_string()
+    })
+}
+
+async fn share_project_with_pending_command(
+    client: &TestClient,
+    cx: &mut TestAppContext,
+) -> (
+    u64,
+    Entity<project::Project>,
+    worktree::WorktreeId,
+    oneshot::Sender<()>,
+) {
+    cx.update(editor::init);
+    let (finish_command, command_finished) = oneshot::channel::<()>();
+    let command_finished = Arc::new(futures::lock::Mutex::new(Some(command_finished)));
+
+    client.language_registry().add(language::rust_lang());
+    client.language_registry().register_fake_lsp(
+        "Rust",
+        language::FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                    commands: vec!["_the/command".to_string()],
+                    ..lsp::ExecuteCommandOptions::default()
+                }),
+                ..lsp::ServerCapabilities::default()
+            },
+            initializer: Some(Box::new(move |fake_server| {
+                fake_server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(
+                    |_, _| async move {
+                        Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+                            lsp::CodeAction {
+                                title: "Run the command".to_string(),
+                                command: Some(lsp::Command {
+                                    title: "Run the command".to_string(),
+                                    command: "_the/command".to_string(),
+                                    arguments: None,
+                                }),
+                                ..lsp::CodeAction::default()
+                            },
+                        )]))
+                    },
+                );
+                fake_server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+                    let fake_server = fake_server.clone();
+                    let command_finished = command_finished.clone();
+                    move |_, _| {
+                        let fake_server = fake_server.clone();
+                        let command_finished = command_finished.clone();
+                        async move {
+                            fake_server
+                                .server
+                                .request::<lsp::request::ApplyWorkspaceEdit>(
+                                    lsp::ApplyWorkspaceEditParams {
+                                        label: None,
+                                        edit: lsp::WorkspaceEdit {
+                                            changes: Some(
+                                                [(
+                                                    lsp::Uri::from_file_path(path!("/a/other.rs"))
+                                                        .unwrap(),
+                                                    vec![lsp::TextEdit::new(
+                                                        lsp::Range::new(
+                                                            lsp::Position::new(0, 0),
+                                                            lsp::Position::new(0, 0),
+                                                        ),
+                                                        "// edited\n".to_string(),
+                                                    )],
+                                                )]
+                                                .into_iter()
+                                                .collect(),
+                                            ),
+                                            ..lsp::WorkspaceEdit::default()
+                                        },
+                                    },
+                                    lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+                                )
+                                .await
+                                .into_response()
+                                .unwrap();
+                            if let Some(command_finished) = command_finished.lock().await.take() {
+                                command_finished.await.ok();
+                            }
+                            Ok(None)
+                        }
+                    }
+                });
+            })),
+            ..language::FakeLspAdapter::default()
+        },
+    );
+    client
+        .fs()
+        .insert_tree(
+            path!("/a"),
+            json!({
+                "main.rs": "fn main() {}\n",
+                "other.rs": "fn other() {}\n",
+            }),
+        )
+        .await;
+    let (project, worktree_id) = client.build_local_project(path!("/a"), cx).await;
+    let active_call = cx.read(ActiveCall::global);
+    active_call
+        .update(cx, |call, cx| call.set_location(Some(&project), cx))
+        .await
+        .unwrap();
+    let project_id = active_call
+        .update(cx, |call, cx| call.share_project(project.clone(), cx))
+        .await
+        .unwrap();
+    (project_id, project, worktree_id, finish_command)
+}
+
+async fn open_main_rs(
+    workspace: &Entity<Workspace>,
+    worktree_id: worktree::WorktreeId,
+    cx: &mut VisualTestContext,
+) -> Entity<Editor> {
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
+        })
+        .await
+        .unwrap()
+        .downcast::<Editor>()
+        .unwrap()
+}
+
+fn confirm_pending_command(
+    editor: &Entity<Editor>,
+    cx: &mut VisualTestContext,
+    executor: &BackgroundExecutor,
+) -> gpui::Task<anyhow::Result<()>> {
+    editor.update_in(cx, |editor, window, cx| {
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([MultiBufferOffset(1)..MultiBufferOffset(1)])
+        });
+    });
+    executor.advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
+    executor.run_until_parked();
+    editor.update_in(cx, |editor, window, cx| {
+        editor.toggle_code_actions(
+            &editor::actions::ToggleCodeActions {
+                deployed_from: None,
+                quick_launch: false,
+            },
+            window,
+            cx,
+        );
+    });
+    executor.run_until_parked();
+    let confirm = editor
+        .update_in(cx, |editor, window, cx| {
+            editor.confirm_code_action(
+                &editor::actions::ConfirmCodeAction { item_ix: Some(0) },
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    executor.run_until_parked();
+    confirm
+}
+
+struct PendingCommandSetup<'a> {
+    workspace_a: Entity<Workspace>,
+    cx_a: &'a mut VisualTestContext,
+    workspace_b: Entity<Workspace>,
+    cx_b: &'a mut VisualTestContext,
+    editor_a: Entity<Editor>,
+    finish_command: oneshot::Sender<()>,
+}
+
+async fn setup_pending_command_with_guest<'a>(
+    client_a: &'a TestClient,
+    cx_a: &'a mut TestAppContext,
+    client_b: &'a TestClient,
+    cx_b: &'a mut TestAppContext,
+) -> PendingCommandSetup<'a> {
+    cx_b.update(editor::init);
+    let (project_id, project_a, worktree_id, finish_command) =
+        share_project_with_pending_command(client_a, cx_a).await;
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    cx_b.read(ActiveCall::global)
+        .update(cx_b, |call, cx| call.set_location(Some(&project_b), cx))
+        .await
+        .unwrap();
+    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let editor_a = open_main_rs(&workspace_a, worktree_id, cx_a).await;
+    PendingCommandSetup {
+        workspace_a,
+        cx_a,
+        workspace_b,
+        cx_b,
+        editor_a,
+        finish_command,
+    }
 }

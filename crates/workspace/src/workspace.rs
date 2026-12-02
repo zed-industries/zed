@@ -1747,8 +1747,6 @@ pub struct FollowerState {
     dock_pane: Option<Entity<Pane>>,
     active_view_id: Option<ViewId>,
     items_by_leader_view_id: HashMap<ViewId, FollowerView>,
-    /// A title update sent for the leader's view while it is still being created when following
-    /// starts. A leftover one is harmless: titles carry versions, so an outdated one is ignored.
     pending_title: Option<(ViewId, proto::update_view::Editor)>,
 }
 
@@ -7327,8 +7325,6 @@ impl Workspace {
                         let Some(item) = state.items_by_leader_view_id.get(&view_id) else {
                             return anyhow::Ok(true);
                         };
-                        // Updates to this view may have been missed while it was loading or while
-                        // this client was not following, so catch up with the leader's state.
                         if let Some(variant) = update_active_view
                             .view
                             .as_ref()
@@ -7360,8 +7356,6 @@ impl Workspace {
                             item.view.apply_update_proto(&project, variant, window, cx),
                         ));
                     }
-                    // When following starts, the leader's view is created outside this queue, so
-                    // a title sent while it is still loading would otherwise be lost.
                     let proto::update_view::Variant::Editor(editor) = variant;
                     if editor.title.is_some()
                         && state

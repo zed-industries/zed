@@ -87,7 +87,6 @@ pub struct MultiBuffer {
     /// The explicit title of the multi-buffer.
     /// If `None`, it will be derived from the underlying path or content.
     title: Option<String>,
-    /// Counts changes to `title`, so that clients sharing a view can tell which title is newest.
     title_version: u64,
     /// The writing capability of the multi-buffer.
     capability: Capability,
@@ -2333,8 +2332,6 @@ impl MultiBuffer {
         self.title_version
     }
 
-    /// Applies a title received from a copy of this multi-buffer on another client. Copies can
-    /// relay an outdated title, so a title is only taken when it is newer than the current one.
     pub fn set_title_if_newer(&mut self, title: String, version: u64, cx: &mut Context<Self>) {
         if self.title.is_some() && version <= self.title_version {
             return;

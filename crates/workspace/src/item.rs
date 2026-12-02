@@ -1302,8 +1302,6 @@ pub trait FollowableItem: Item {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Task<Result<Entity<Self>>>>;
-    /// Brings a view that a follower kept from earlier up to date with the leader's current
-    /// `state`, since updates sent while the follower was not following were never received.
     fn apply_state_proto(
         &mut self,
         _state: &proto::view::Variant,
@@ -1312,9 +1310,6 @@ pub trait FollowableItem: Item {
     ) {
     }
     fn to_follow_event(event: &Self::Event) -> Option<FollowEvent>;
-    /// Whether `event` should reach followers even while this item is not focused. Followers
-    /// keep views they have seen, so a change to an unfocused copy would otherwise leave them
-    /// stale when they switch back to it.
     fn update_followers_when_unfocused(&self, _event: &Self::Event, _cx: &App) -> bool {
         false
     }

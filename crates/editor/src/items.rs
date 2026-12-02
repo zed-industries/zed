@@ -417,29 +417,6 @@ impl FollowableItem for Editor {
     }
 }
 
-impl Editor {
-    /// The explicit title and its version, if followers have not received that version yet.
-    fn title_for_followers(&self, cx: &App) -> Option<(String, u64)> {
-        let multibuffer = self.buffer.read(cx);
-        let version = multibuffer.title_version();
-        if version <= self.title_version_sent_to_followers.get() {
-            return None;
-        }
-        Some((multibuffer.explicit_title()?.to_owned(), version))
-    }
-
-    fn apply_leader_title(&self, title: String, version: u64, cx: &mut App) {
-        // Following deduplicates single-buffer views with the follower's own editor for that
-        // buffer, which must keep its own title.
-        if self.buffer.read(cx).is_singleton() {
-            return;
-        }
-        self.buffer.update(cx, |multibuffer, cx| {
-            multibuffer.set_title_if_newer(title, version, cx)
-        });
-    }
-}
-
 async fn update_editor_from_message(
     this: WeakEntity<Editor>,
     project: Entity<Project>,
@@ -1737,6 +1714,24 @@ impl Editor {
                     Some(())
                 })
             });
+        });
+    }
+
+    fn title_for_followers(&self, cx: &App) -> Option<(String, u64)> {
+        let multibuffer = self.buffer.read(cx);
+        let version = multibuffer.title_version();
+        if version <= self.title_version_sent_to_followers.get() {
+            return None;
+        }
+        Some((multibuffer.explicit_title()?.to_owned(), version))
+    }
+
+    fn apply_leader_title(&self, title: String, version: u64, cx: &mut App) {
+        if self.buffer.read(cx).is_singleton() {
+            return;
+        }
+        self.buffer.update(cx, |multibuffer, cx| {
+            multibuffer.set_title_if_newer(title, version, cx)
         });
     }
 }

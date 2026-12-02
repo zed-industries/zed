@@ -7693,7 +7693,6 @@ fn test_set_title_if_newer_ignores_outdated_titles(cx: &mut App) {
         )
     };
 
-    // A copy without a title takes the first title it receives, whatever its version.
     multibuffer.update(cx, |multibuffer, cx| {
         multibuffer.set_title_if_newer("LSP Edit".into(), 0, cx)
     });
@@ -7704,14 +7703,12 @@ fn test_set_title_if_newer_ignores_outdated_titles(cx: &mut App) {
     });
     assert_eq!(title_and_version(cx), (Some("Run the command".into()), 1));
 
-    // A copy that missed the rename relays the older title, which is ignored.
     multibuffer.update(cx, |multibuffer, cx| {
         multibuffer.set_title_if_newer("LSP Edit".into(), 0, cx)
     });
     assert_eq!(title_and_version(cx), (Some("Run the command".into()), 1));
     assert_eq!(*title_changes.read(), 2);
 
-    // Local renames continue from the newest version, and setting the same title changes nothing.
     multibuffer.update(cx, |multibuffer, cx| {
         multibuffer.set_title("Run the command".into(), cx);
         multibuffer.set_title("Renamed".into(), cx);

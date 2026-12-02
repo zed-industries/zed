@@ -1123,11 +1123,7 @@ pub struct Editor {
     editor_actions: Rc<
         RefCell<BTreeMap<EditorActionId, Box<dyn Fn(&Editor, &mut Window, &mut Context<Self>)>>>,
     >,
-    /// The project transaction this editor was opened to show, as a fixed identity: unlike
-    /// the multibuffer's undo history, it does not change when the edits are undone or redone.
     shown_project_transaction: Option<HashMap<BufferId, TransactionId>>,
-    /// The multibuffer title version last sent in a follower update, so that each title change is
-    /// sent once, including from unfocused copies.
     title_version_sent_to_followers: Cell<u64>,
     use_autoclose: bool,
     use_auto_surround: bool,
@@ -2486,7 +2482,6 @@ impl Editor {
             use_modal_editing: full_mode,
             read_only: is_minimap,
             shown_project_transaction: None,
-            // Whoever gets this view receives its state, which has the current title.
             title_version_sent_to_followers: Cell::new(multi_buffer.read(cx).title_version()),
             use_autoclose: true,
             use_auto_surround: true,
@@ -3683,8 +3678,6 @@ impl Editor {
         Self::show_project_transaction(editor, workspace, transaction, title, true, cx).await
     }
 
-    /// `retitle_existing_view` lets a caller with a specific title (such as the code action's
-    /// name) replace the generic title of a view that already shows the same transaction.
     async fn show_project_transaction(
         editor: &WeakEntity<Editor>,
         workspace: WeakEntity<Workspace>,
@@ -3740,11 +3733,7 @@ impl Editor {
                 .collect::<HashMap<_, _>>()
         })?;
 
-        // A language server command's `workspace/applyEdit` reaches the user twice: through
-        // `WorkspaceEditApplied` and as the command's returned transaction. Reuse the view that
-        // already shows this exact transaction instead of opening a duplicate one.
         let already_shown = workspace.update_in(cx, |workspace, window, cx| {
-            // Splitting a view clones it, so the transaction may be shown in several panes.
             let existing_views = workspace
                 .items_of_type::<Editor>(cx)
                 .filter(|editor| {
@@ -3763,8 +3752,6 @@ impl Editor {
                 Some(view_in_active_pane) => {
                     workspace.activate_item(view_in_active_pane, true, true, window, cx);
                 }
-                // The user may have moved to another pane while the language server was busy, so
-                // show the view in its own pane without taking focus from where they are working.
                 None => {
                     workspace.activate_item(first_view, false, false, window, cx);
                 }
