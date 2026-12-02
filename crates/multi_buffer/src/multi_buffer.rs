@@ -12,7 +12,7 @@ use anchor::{AnchorSeekTarget, ExcerptAnchor};
 use anyhow::{Result, anyhow};
 use buffer_diff::{
     BufferDiff, BufferDiffEvent, BufferDiffSnapshot, DiffChanged, DiffHunkSecondaryStatus,
-    DiffHunkStatus, DiffHunkStatusKind,
+    DiffHunkStatus, DiffHunkStatusKind, DiffIgnoreWhitespace,
 };
 use clock::ReplicaId;
 use collections::{BTreeMap, Bound, HashMap, HashSet, IndexSet};
@@ -517,7 +517,7 @@ impl DiffState {
     fn snapshot(&self, buffer_id: BufferId, cx: &App) -> DiffStateSnapshot {
         DiffStateSnapshot {
             buffer_id,
-            diff: self.diff.read(cx).snapshot(cx),
+            diff: self.diff.read(cx).display_snapshot(cx),
             main_buffer: self.main_buffer.as_ref().map(|b| b.read(cx).snapshot()),
         }
     }
@@ -611,25 +611,41 @@ fn remove_diff_state(diffs: &mut SumTree<DiffStateSnapshot>, buffer_id: BufferId
 
 impl DiffState {
     fn new(diff: Entity<BufferDiff>, cx: &mut Context<MultiBuffer>) -> Self {
+        let ignore_whitespace_subscription = cx.observe_global::<DiffIgnoreWhitespace>({
+            let diff = diff.clone();
+            move |this, cx| {
+                let buffer_id = diff.read(cx).buffer_id;
+                this.buffer_diff_changed(
+                    diff.clone(),
+                    Some(text::Anchor::min_max_range_for_buffer(buffer_id)),
+                    cx,
+                );
+                cx.emit(Event::BufferDiffChanged);
+            }
+        });
+        let diff_subscription = cx.subscribe(&diff, |this, diff, event, cx| match event {
+            BufferDiffEvent::DiffChanged(DiffChanged {
+                changed_range,
+                base_text_changed_range: _,
+                extended_range,
+                base_text_changed: _,
+            }) => {
+                let use_extended = this.snapshot.borrow().use_extended_diff_range;
+                let range = if use_extended {
+                    extended_range.clone()
+                } else {
+                    changed_range.clone()
+                };
+                this.buffer_diff_changed(diff, range, cx);
+                cx.emit(Event::BufferDiffChanged);
+            }
+            BufferDiffEvent::BaseTextChanged => {}
+        });
         DiffState {
-            _subscription: cx.subscribe(&diff, |this, diff, event, cx| match event {
-                BufferDiffEvent::DiffChanged(DiffChanged {
-                    changed_range,
-                    base_text_changed_range: _,
-                    extended_range,
-                    base_text_changed: _,
-                }) => {
-                    let use_extended = this.snapshot.borrow().use_extended_diff_range;
-                    let range = if use_extended {
-                        extended_range.clone()
-                    } else {
-                        changed_range.clone()
-                    };
-                    this.buffer_diff_changed(diff, range, cx);
-                    cx.emit(Event::BufferDiffChanged);
-                }
-                BufferDiffEvent::BaseTextChanged => {}
-            }),
+            _subscription: gpui::Subscription::join(
+                diff_subscription,
+                ignore_whitespace_subscription,
+            ),
             diff,
             main_buffer: None,
         }
@@ -641,31 +657,52 @@ impl DiffState {
         cx: &mut Context<MultiBuffer>,
     ) -> Self {
         let weak_main_buffer = main_buffer.downgrade();
-        DiffState {
-            _subscription: cx.subscribe(&diff, {
-                move |this, diff, event, cx| {
-                    let Some(main_buffer) = weak_main_buffer.upgrade() else {
-                        return;
-                    };
-                    match event {
-                        BufferDiffEvent::DiffChanged(DiffChanged {
-                            changed_range: _,
-                            base_text_changed_range,
-                            extended_range: _,
-                            base_text_changed: _,
-                        }) => {
-                            this.inverted_buffer_diff_changed(
-                                diff,
-                                main_buffer,
-                                base_text_changed_range.clone(),
-                                cx,
-                            );
-                            cx.emit(Event::BufferDiffChanged);
-                        }
-                        BufferDiffEvent::BaseTextChanged => {}
+        let ignore_whitespace_subscription = cx.observe_global::<DiffIgnoreWhitespace>({
+            let diff = diff.clone();
+            let weak_main_buffer = weak_main_buffer.clone();
+            move |this, cx| {
+                let Some(main_buffer) = weak_main_buffer.upgrade() else {
+                    return;
+                };
+                let base_text_len = diff.read(cx).base_text(cx).len();
+                this.inverted_buffer_diff_changed(
+                    diff.clone(),
+                    main_buffer,
+                    Some(0..base_text_len),
+                    cx,
+                );
+                cx.emit(Event::BufferDiffChanged);
+            }
+        });
+        let diff_subscription = cx.subscribe(&diff, {
+            move |this, diff, event, cx| {
+                let Some(main_buffer) = weak_main_buffer.upgrade() else {
+                    return;
+                };
+                match event {
+                    BufferDiffEvent::DiffChanged(DiffChanged {
+                        changed_range: _,
+                        base_text_changed_range,
+                        extended_range: _,
+                        base_text_changed: _,
+                    }) => {
+                        this.inverted_buffer_diff_changed(
+                            diff,
+                            main_buffer,
+                            base_text_changed_range.clone(),
+                            cx,
+                        );
+                        cx.emit(Event::BufferDiffChanged);
                     }
+                    BufferDiffEvent::BaseTextChanged => {}
                 }
-            }),
+            }
+        });
+        DiffState {
+            _subscription: gpui::Subscription::join(
+                diff_subscription,
+                ignore_whitespace_subscription,
+            ),
             diff,
             main_buffer: Some(main_buffer),
         }
@@ -2130,7 +2167,7 @@ impl MultiBuffer {
         };
         let new_diff = DiffStateSnapshot {
             buffer_id,
-            diff: diff.snapshot(cx),
+            diff: diff.display_snapshot(cx),
             main_buffer: None,
         };
         let snapshot = self.snapshot.get_mut();
@@ -2179,7 +2216,7 @@ impl MultiBuffer {
         let diff = diff.read(cx);
         let new_diff = DiffStateSnapshot {
             buffer_id: base_text_buffer_id,
-            diff: diff.snapshot(cx),
+            diff: diff.display_snapshot(cx),
             main_buffer: Some(main_buffer_snapshot),
         };
         let snapshot = self.snapshot.get_mut();
