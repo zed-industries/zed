@@ -298,6 +298,10 @@ impl HeadlessProject {
             observer
         });
 
+        buffer_store.update(cx, |store, _| {
+            store.set_settings_observer(settings_observer.downgrade());
+        });
+
         let lsp_store = cx.new(|cx| {
             let mut lsp_store = LspStore::new_local(
                 buffer_store.clone(),

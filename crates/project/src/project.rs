@@ -1416,6 +1416,9 @@ impl Project {
                     cx,
                 )
             });
+            buffer_store.update(cx, |store, _| {
+                store.set_settings_observer(settings_observer.downgrade());
+            });
             cx.subscribe(&settings_observer, Self::on_settings_observer_event)
                 .detach();
 

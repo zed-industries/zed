@@ -7585,6 +7585,17 @@ impl Repository {
         .detach();
     }
 
+    pub fn retry_failed_graph_data(&mut self, source: &LogSource, order: LogOrder) {
+        let key = (source.clone(), order);
+        if self
+            .initial_graph_data
+            .get(&key)
+            .is_some_and(|graph| graph.error.is_some())
+        {
+            self.initial_graph_data.remove(&key);
+        }
+    }
+
     pub fn graph_data(
         &mut self,
         log_source: LogSource,
