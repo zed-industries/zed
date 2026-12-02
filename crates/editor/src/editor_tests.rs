@@ -30651,6 +30651,129 @@ async fn test_context_menus_hide_hover_popover(cx: &mut gpui::TestAppContext) {
     });
 }
 
+// vtsls resolves items with their original, accessor-prefixed `filterText` (`.foo`), while the
+// TypeScript adapters normalize it (`foo`) before the menu is built.
+#[gpui::test]
+async fn test_completions_resolve_changing_filter_text_keeps_order(cx: &mut TestAppContext) {
+    check_completion_order_after_resolve(
+        [("foo?", Some("foo")), ("foo0", Some("foo0"))],
+        |item| {
+            if let Some(filter_text) = item.filter_text.as_mut() {
+                filter_text.insert(0, '.');
+            }
+        },
+        &["foo?", "foo0"],
+        cx,
+    )
+    .await;
+}
+
+// Without `filterText`, the label is the filter text, and resolve may change the label.
+#[gpui::test]
+async fn test_completions_resolve_changing_label_keeps_order(cx: &mut TestAppContext) {
+    check_completion_order_after_resolve(
+        [("foo", None), ("foo0", None)],
+        |item| {
+            if item.label == "foo" {
+                item.label = "foo: number".to_string();
+            }
+        },
+        &["foo: number", "foo0"],
+        cx,
+    )
+    .await;
+}
+
+/// Types `foo` after `obj.`, lets the visible completions resolve, then refilters the same
+/// cached menu by deleting and retyping the last character: the order must not change.
+async fn check_completion_order_after_resolve(
+    items: [(&str, Option<&str>); 2],
+    resolve: fn(&mut lsp::CompletionItem),
+    expected_labels: &[&str],
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                resolve_provider: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+
+    let items = items
+        .map(|(label, filter_text)| lsp::CompletionItem {
+            label: label.to_string(),
+            filter_text: filter_text.map(ToString::to_string),
+            text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                range: lsp::Range::new(lsp::Position::new(0, 16), lsp::Position::new(0, 16)),
+                new_text: filter_text.unwrap_or(label).to_string(),
+            })),
+            sort_text: Some("11".to_string()),
+            ..lsp::CompletionItem::default()
+        })
+        .to_vec();
+
+    let _completion_handler = cx.lsp.server.on_request::<lsp::request::Completion, _, _>({
+        let completion_requests = AtomicUsize::new(0);
+        move |_, _| {
+            let request_index = completion_requests.fetch_add(1, atomic::Ordering::AcqRel);
+            let items = items.clone();
+            async move {
+                // Later requests never respond, so the menu keeps the first, resolved completions
+                // and refilters them as the user types.
+                if request_index > 0 {
+                    futures::future::pending::<()>().await;
+                }
+                Ok(Some(lsp::CompletionResponse::Array(items)))
+            }
+        }
+    });
+    let _resolve_handler = cx
+        .lsp
+        .server
+        .on_request::<lsp::request::ResolveCompletionItem, _, _>(move |mut item, _| {
+            resolve(&mut item);
+            async move { Ok(item) }
+        });
+
+    let assert_menu_labels = |cx: &mut EditorLspTestContext, expected: &[&str]| {
+        cx.update_editor(|editor, _, _| {
+            let context_menu = editor.context_menu.borrow();
+            let Some(CodeContextMenu::Completions(menu)) = context_menu.as_ref() else {
+                panic!("expected completion menu to be open");
+            };
+            let completions = menu.completions.borrow();
+            let labels = menu
+                .entries
+                .borrow()
+                .iter()
+                .filter_map(|entry| entry.as_match())
+                .map(|string_match| completions[string_match.candidate_id].label.text.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(labels, expected);
+        });
+    };
+
+    cx.set_state("fn main() { objˇ }");
+    cx.simulate_keystroke(".");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f o o");
+    cx.run_until_parked();
+    assert_menu_labels(&mut cx, expected_labels);
+
+    cx.update_editor(|editor, window, cx| editor.backspace(&Backspace, window, cx));
+    cx.simulate_keystroke("o");
+    cx.run_until_parked();
+    assert_menu_labels(&mut cx, expected_labels);
+}
+
 #[gpui::test]
 async fn test_completions_resolve_happens_once(cx: &mut TestAppContext) {
     init_test(cx, |_| {});

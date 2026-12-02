@@ -785,6 +785,10 @@ impl LspAdapter for TypeScriptLspAdapter {
         ])
     }
 
+    async fn process_completions(&self, items: &mut [lsp::CompletionItem]) {
+        strip_accessor_filter_texts(items);
+    }
+
     async fn label_for_completion(
         &self,
         item: &lsp::CompletionItem,
@@ -908,6 +912,31 @@ async fn get_cached_ts_server_binary(
     .log_err()
 }
 
+/// For member-access completions, TypeScript servers prepend the accessor to `filterText`
+/// (`.foo`, `?.xyz`, or `.?.abc` when rewriting `.` on a nullable receiver into `?.`)
+/// so the edit can rewrite it, but the completion query never includes the accessor, which
+/// skews fuzzy match scores.
+/// Only strips when the remainder is the item's own name, so identifiers that start with
+/// other characters (`$foo`, `#foo`) keep their filter text.
+pub(crate) fn strip_accessor_filter_texts(items: &mut [lsp::CompletionItem]) {
+    for item in items {
+        let Some(filter_text) = item.filter_text.as_deref() else {
+            continue;
+        };
+        let Some(name) = filter_text
+            .strip_prefix(".?.")
+            .or_else(|| filter_text.strip_prefix("?."))
+            .or_else(|| filter_text.strip_prefix('.'))
+        else {
+            continue;
+        };
+        // Optional members are labeled `name?`.
+        if !name.is_empty() && (name == item.label || Some(name) == item.label.strip_suffix('?')) {
+            item.filter_text = Some(name.to_string());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -923,7 +952,85 @@ mod tests {
 
     use crate::typescript::{
         PackageJsonData, TypeScriptContextProvider, replace_test_name_parameters,
+        strip_accessor_filter_texts,
     };
+
+    #[test]
+    fn test_strip_accessor_filter_texts() {
+        let items = [
+            ("abc", Some(".abc")),
+            ("xyz", Some("?.xyz")),
+            ("abc", Some(".?.abc")),
+            ("optional?", Some(".?.optional")),
+            ("optional?", Some(".optional")),
+            ("ab c", Some(".ab c")),
+            ("$foo", Some("$foo")),
+            ("#private", Some("#private")),
+            ("foo", Some("foo")),
+            ("foo", None),
+            ("bar", Some(".foo")),
+            ("./foo", Some("./foo")),
+            ("?", Some(".")),
+        ];
+        let mut items = items
+            .iter()
+            .map(|(label, filter_text)| lsp::CompletionItem {
+                label: label.to_string(),
+                filter_text: filter_text.map(ToString::to_string),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+
+        strip_accessor_filter_texts(&mut items);
+
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.filter_text.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("abc"),
+                Some("xyz"),
+                Some("abc"),
+                Some("optional"),
+                Some("optional"),
+                Some("ab c"),
+                Some("$foo"),
+                Some("#private"),
+                Some("foo"),
+                None,
+                Some(".foo"),
+                Some("./foo"),
+                Some("."),
+            ]
+        );
+    }
+
+    // Completing after `obj.` where `obj: { abc: number; xAbc: number } | undefined` under strict mode.
+    #[test]
+    fn test_strip_accessor_filter_texts_optional_chaining_rewrite() {
+        let mut items = ["abc", "xAbc"]
+            .map(|name| lsp::CompletionItem {
+                label: name.to_string(),
+                filter_text: Some(format!(".?.{name}")),
+                insert_text: Some(format!("?.{name}")),
+                ..Default::default()
+            })
+            .to_vec();
+
+        strip_accessor_filter_texts(&mut items);
+
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (item.filter_text.as_deref(), item.insert_text.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (Some("abc"), Some("?.abc")),
+                (Some("xAbc"), Some("?.xAbc")),
+            ]
+        );
+    }
 
     #[test]
     fn test_class_instantiation_highlighting() {
