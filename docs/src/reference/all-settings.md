@@ -3031,6 +3031,9 @@ To interpret all `.c` files as C++, files called `MyLockFile` as TOML and files 
 
 ## Diagnostics
 
+Configure `diagnostics` in your user `settings.json`. It isn't supported in a
+project's `.zed/settings.json`.
+
 - Description: Configuration for diagnostics-related features.
 - Setting: `diagnostics`
 - Default:
@@ -4695,7 +4698,7 @@ These settings belong inside the `file_finder` object.
 
 - Description: Prefill the file finder query with text selected in the focused item, such as an editor or terminal.
 - Setting: `prefill_query_from_selection`
-- Default: `true`
+- Default: `false`
 
 **Options**
 
@@ -6310,7 +6313,6 @@ Kernels you pick in the UI and matching Python environments take precedence over
 
 - `output_max_height_lines`: Maximum visible output lines before scrolling, or `0` for no height limit.
 
-The default settings file also lists `output_max_width_columns`, but Zed ignores it.
 Image output width follows `max_columns`.
 
 ## Text Rendering Mode {#text-rendering-mode}
@@ -6442,6 +6444,7 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 ```json [settings]
 {
   "title_bar": {
+    "show": "always",
     "show_branch_status_icon": false,
     "show_branch_name": true,
     "show_worktree_name": true,
@@ -6459,6 +6462,7 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 
 **Options**
 
+- `show`: When to show the title bar: `"always"` (default), `"never"`, or `"hide_in_full_screen"`.
 - `show_branch_status_icon`: Whether to show git status indicators on the branch icon in the titlebar
 - `show_branch_name`: Whether to show the branch name button in the titlebar
 - `show_worktree_name`: Whether to show the worktree name button in the titlebar

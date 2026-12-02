@@ -1,11 +1,11 @@
 use anyhow::{Result, anyhow};
 use block2::RcBlock;
-use collections::HashMap;
 use futures::channel::oneshot;
 use gpui::{
     DevicePixels, ForegroundExecutor, ScreenCaptureFrame, ScreenCaptureSource, ScreenCaptureStream,
     SharedString, SourceMetadata, size,
 };
+use gpui_util::collections::FxHashMap;
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send,
     rc::Retained,
@@ -171,9 +171,9 @@ struct ScreenMeta {
     is_main: bool,
 }
 
-fn screen_id_to_human_label(marker: MainThreadMarker) -> HashMap<CGDirectDisplayID, ScreenMeta> {
+fn screen_id_to_human_label(marker: MainThreadMarker) -> FxHashMap<CGDirectDisplayID, ScreenMeta> {
     let screens = NSScreen::screens(marker);
-    let mut map = HashMap::default();
+    let mut map = FxHashMap::default();
 
     let screen_number_key = NSString::from_str("NSScreenNumber");
 
