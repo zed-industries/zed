@@ -3350,7 +3350,7 @@ mod tests {
     async fn preview_find_matches_maps_to_exact_source_ranges(cx: &mut TestAppContext) {
         let long_comment = "x".repeat(2000);
         let source = &format!(
-            "| h |\n|---|\n| `a\\|éz` |\n\né &lt;tag&gt;\n\nfoo\n\nbar\n\nx <span>inline</span> tail\n\ny <code>end code</code>\n\n  ```\n\tX\n  ```\n\n\"q\"![alt](i.png)\n\n| `Vec<A\\|B>` |\n|---|\n\n[link](u)\\\nbreak\n\nAT&amp;T &#x34;2\n\n<p>needle needle</p>\n\n<div title=\"needle\"><b>needle</b> post</div>\n\n<p>\n<a href=\"a\">One</a>\n<a href=\"b\">Two</a>\n<a href=\"c\">Six seven</a>\n</p>\n\n<p>multi\n  line &amp; word</p>\n\n<p>pre<br>brk <code>cdx</code> after&nbsp;wrd <!-- c > d --> cmt</p>\n\n<div><!--{long_comment}-->\n<p>Line one<br>\n  lnb</p></div>\n\n<p>See <code>&lt;details&gt;</code> tag</p>\n"
+            "| h |\n|---|\n| `a\\|éz&amp;` |\n\né &lt;tag&gt;\n\nfoo\n\nbar\n\nx <span>inline</span> tail\n\ny <code>end code</code>\n\n  ```\n\tX\n  ```\n\n\"q\"![alt](i.png)\n\n| `Vec<A\\|B>` |\n|---|\n\n[link](u)\\\nbreak\n\nAT&amp;T &#x34;2\n\n<p>needle needle</p>\n\n<div title=\"needle\"><b>needle</b> post</div>\n\n<p>\n<a href=\"a\">One</a>\n<a href=\"b\">Two</a>\n<a href=\"c\">Six seven</a>\n</p>\n\n<p>multi\n  line &amp; word</p>\n\n<p>pre<br>brk <code>cdx</code> after&nbsp;wrd <!-- c > d --> cmt</p>\n\n<div><!--{long_comment}-->\n<p>Line one<br>\n  lnb</p></div>\n\n<p>See <code>&lt;details&gt;</code> tag</p>\n\n<table><tr><td>aaaaaaaaaaaaaaaaaa<a href=\"x\">tbl</a></td></tr><caption>Z</caption></table>\n\n<p>&NotEqualTilde; nte nte</p>\n\n<p>1&#150;5 cee</p>\n\n<table><thead><tr><th>hdx</th></tr></thead><caption>A fairly long caption about cells</caption><tbody><tr><td>bdy</td></tr></tbody></table>\n\n<p>&copyrite cpy</p>\n"
         );
         let (multi_workspace, _editor) = open_markdown_file(cx, "notes.md", source).await;
         let preview = open_preview_for_active_editor(cx, &multi_workspace);
@@ -3386,6 +3386,10 @@ mod tests {
             start..start + text.len()
         };
 
+        assert_eq!(
+            find(rendered_search_query("z&amp;")).await,
+            vec![range_of("z&amp;", 0)]
+        );
         let first_e = range_of("é", 0);
         let second_e = range_of("é", first_e.end);
         assert_eq!(
@@ -3432,6 +3436,11 @@ mod tests {
             ("cmt", "cmt"),
             ("lnb", "lnb"),
             ("See <details> tag", "See <code>&lt;details&gt;</code> tag"),
+            ("tbl", "tbl"),
+            ("cee", "cee"),
+            ("hdx", "hdx"),
+            ("bdy", "bdy"),
+            ("cpy", "cpy"),
         ] {
             assert_eq!(
                 find(rendered_search_query(query)).await.last(),
@@ -3465,7 +3474,7 @@ mod tests {
         assert!(
             find(rendered_search_query("&"))
                 .await
-                .contains(&range_of("&amp;", 0))
+                .contains(&range_of("&amp;", range_of("AT&amp;", 0).start))
         );
         assert_eq!(
             find(rendered_search_query("4")).await,
@@ -3481,6 +3490,22 @@ mod tests {
             find(rendered_search_query("\u{201d}")).await,
             vec![range_of("\"!", 0).start..range_of("\"!", 0).start + 1]
         );
+        assert_eq!(find(rendered_search_query("caption about")).await.len(), 1);
+        let first_nte = range_of("nte", 0);
+        let second_nte = range_of("nte", first_nte.end);
+        let matches = find(rendered_search_query("nte")).await;
+        assert_eq!(matches, vec![first_nte, second_nte.clone()]);
+        let active_match_index = preview.update_in(cx, |preview, window, cx| {
+            preview.active_source_index = Some(second_nte.start);
+            preview.active_match_index(
+                workspace::searchable::Direction::Next,
+                &matches,
+                workspace::searchable::SearchToken::default(),
+                window,
+                cx,
+            )
+        });
+        assert_eq!(active_match_index, Some(1));
     }
 
     #[gpui::test]

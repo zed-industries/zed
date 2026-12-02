@@ -5171,42 +5171,45 @@ impl RenderedSearchText {
     }
 }
 
-/// Aligns `text` to the `source` it was rendered from, which is longer because of escapes or
-/// character references, returning `(text offset, source offset)` mappings wherever the source
-/// jumps. Tags are skipped only in HTML source: elsewhere, such as in `` `Vec<A\|B>` ``, they
-/// are text.
-fn align_shortened_text(source: &str, text: &str, skips_tags: bool) -> Option<Vec<(usize, usize)>> {
+/// Aligns `text` to the `source` it was rendered from, which is longer because of escapes,
+/// character references or, in HTML, tags, returning `(text offset, source offset)` mappings
+/// wherever the source jumps. Tags are skipped only in HTML: elsewhere, such as in
+/// `` `Vec<A\|B>` ``, they are text.
+fn align_shortened_text(source: &str, text: &str, is_html: bool) -> Option<Vec<(usize, usize)>> {
     let mut mappings = Vec::new();
     let mut source_offset = 0;
+    let mut text_offset = 0;
     let mut expected_source_offset = Some(0);
-    for (text_offset, character) in text.char_indices() {
-        let remaining_text = text.get(text_offset..)?;
-        let matched_len = loop {
+    while let Some(remaining_text) = text.get(text_offset..).filter(|text| !text.is_empty()) {
+        let character = remaining_text.chars().next()?;
+        let (source_len, text_len, is_reference) = loop {
             let remaining_source = source.get(source_offset..)?;
-            if skips_tags && let Some(tag_len) = tag_len(remaining_source) {
+            if is_html && let Some(tag_len) = tag_len(remaining_source) {
                 source_offset += tag_len;
                 continue;
             }
-            if let Some(reference_len) = decoded_reference_len(remaining_source, remaining_text) {
-                break reference_len;
+            if let Some((reference_len, decoded_len)) =
+                decoded_reference_len(remaining_source, remaining_text, is_html)
+            {
+                break (reference_len, decoded_len, true);
             }
             let source_character = remaining_source.chars().next()?;
             if source_character == character
                 || (source_character.is_whitespace() && character.is_whitespace())
             {
-                break source_character.len_utf8();
+                break (source_character.len_utf8(), character.len_utf8(), false);
             }
             source_offset += source_character.len_utf8();
         };
         if expected_source_offset != Some(source_offset) {
             mappings.push((text_offset, source_offset));
         }
-        source_offset += matched_len;
+        source_offset += source_len;
+        text_offset += text_len;
         // A source gap after a mapping reads as hidden syntax, so the mapping after a
         // character reference is repeated to mark where the reference's source ends.
-        let is_reference = matched_len != character.len_utf8();
         if is_reference {
-            mappings.push((text_offset + character.len_utf8(), source_offset));
+            mappings.push((text_offset, source_offset));
         }
         expected_source_offset = (!is_reference).then_some(source_offset);
     }
@@ -5225,17 +5228,71 @@ fn tag_len(source: &str) -> Option<usize> {
     Some(source.find('>')? + 1)
 }
 
-/// The length of the character reference, such as `&amp;` or `&#38;`, that `source` starts with,
-/// unless `text` contains it verbatim because it was not decoded.
-fn decoded_reference_len(source: &str, text: &str) -> Option<usize> {
-    let name = source.strip_prefix('&')?;
-    let name_len =
-        name.find(|character: char| !(character.is_ascii_alphanumeric() || character == '#'))?;
-    if name_len == 0 || !name.get(name_len..)?.starts_with(';') {
+/// The lengths of the character reference that `source` starts with and of the text it decodes
+/// to, if `text` starts with that text. Markdown decodes only references ending in `;`, and leaves
+/// them verbatim in code, while HTML decodes them all.
+fn decoded_reference_len(source: &str, text: &str, is_html: bool) -> Option<(usize, usize)> {
+    let (reference_len, decoded) = character_reference(source, is_html)?;
+    let reference = source.get(..reference_len)?;
+    if !is_html && (!reference.ends_with(';') || text.starts_with(reference)) {
         return None;
     }
-    let reference = source.get(..name_len + 2)?;
-    (!text.starts_with(reference)).then_some(reference.len())
+    text.starts_with(decoded.as_str())
+        .then_some((reference_len, decoded.len()))
+}
+
+/// The length of the character reference, such as `&amp;`, `&#38;` or a legacy `&copy`, that
+/// `source` starts with, and the text it decodes to. HTML decodes numeric references in the C1
+/// range as Windows-1252, such as `&#150;` as `–`.
+fn character_reference(source: &str, is_html: bool) -> Option<(usize, String)> {
+    let name = source.strip_prefix('&')?;
+    if let Some(number) = name.strip_prefix('#') {
+        let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+            Some(hex_digits) => (hex_digits, 16),
+            None => (number, 10),
+        };
+        let digits_len = digits
+            .find(|character: char| !character.is_digit(radix))
+            .unwrap_or(digits.len());
+        let semicolon_len = usize::from(digits.get(digits_len..)?.starts_with(';'));
+        let decoded = u32::from_str_radix(digits.get(..digits_len)?, radix)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|character| match u32::from(character).checked_sub(0x80) {
+                Some(c1_index) if is_html => html5ever::data::C1_REPLACEMENTS
+                    .get(c1_index as usize)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(character),
+                _ => character,
+            })
+            .filter(|character| *character != '\0')
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+        return (digits_len > 0).then(|| {
+            let reference_len = source.len() - digits.len() + digits_len + semicolon_len;
+            (reference_len, decoded.to_string())
+        });
+    }
+    // The longest named reference, `&CounterClockwiseContourIntegral;`, has 32 characters.
+    const MAX_NAME_LEN: usize = 32;
+    let name_len = name
+        .find(|character: char| !character.is_ascii_alphanumeric())
+        .unwrap_or(name.len());
+    let candidate_len = name_len + usize::from(name.get(name_len..)?.starts_with(';'));
+    // The map also holds every prefix of a name, as `(0, 0)`.
+    let (matched_len, (first, second)) =
+        (1..=candidate_len.min(MAX_NAME_LEN))
+            .rev()
+            .find_map(|len| {
+                let code_points = html5ever::data::NAMED_ENTITIES.get(name.get(..len)?)?;
+                (code_points.0 != 0).then_some((len, *code_points))
+            })?;
+    let decoded = [first, second]
+        .into_iter()
+        .filter(|code_point| *code_point != 0)
+        .filter_map(char::from_u32)
+        .collect();
+    Some(("&".len() + matched_len, decoded))
 }
 
 fn source_range_for_rendered(

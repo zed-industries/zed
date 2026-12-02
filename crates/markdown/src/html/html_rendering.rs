@@ -16,6 +16,10 @@ use crate::{MarkdownElement, MarkdownElementBuilder};
 pub(crate) struct HtmlSourceAllocator {
     source_range: Range<usize>,
     next_source_index: usize,
+    /// The renderer draws a table's caption and header rows first, wherever they are in the
+    /// source. Text drawn out of order must not move the allocation past text drawn after it, so
+    /// it's only looked up when it comes next.
+    pub(crate) matches_only_next_text: bool,
 }
 
 impl HtmlSourceAllocator {
@@ -23,32 +27,64 @@ impl HtmlSourceAllocator {
         Self {
             next_source_index: source_range.start,
             source_range,
+            matches_only_next_text: false,
         }
     }
 
     /// Maps `text` to where it appears next in `source`, outside tags. The HTML parser has no
-    /// source positions, so text that can't be found, such as text rendered out of source order,
-    /// gets the next `text.len()` bytes.
+    /// source positions, so text that can't be found gets the next `text.len()` bytes, or, if it
+    /// may be out of order, only the markup before the next text, so that it doesn't take that
+    /// text's source.
     pub(crate) fn allocate(&mut self, source: &str, text: &str) -> Range<usize> {
         let range = self.find(source, text).unwrap_or_else(|| {
             let start = self.next_source_index;
-            let end = (start + text.len()).min(self.source_range.end);
+            let end = if self.matches_only_next_text {
+                start + self.markup_len(source)
+            } else {
+                (start + text.len()).min(self.source_range.end)
+            };
             start..source.floor_char_boundary(end).max(start)
         });
         self.next_source_index = range.end;
         range
     }
 
+    fn markup_len(&self, source: &str) -> usize {
+        let Some(block) = source.get(self.next_source_index..self.source_range.end) else {
+            return 0;
+        };
+        let mut len = 0;
+        while let Some(remaining) = block.get(len..) {
+            let whitespace_len = remaining.len() - remaining.trim_start().len();
+            match crate::tag_len(remaining).filter(|_| whitespace_len == 0) {
+                Some(tag_len) => len += tag_len,
+                None if whitespace_len > 0 => len += whitespace_len,
+                None => break,
+            }
+        }
+        len
+    }
+
     fn find(&self, source: &str, text: &str) -> Option<Range<usize>> {
         // Bounded so that text that never matches doesn't rescan the rest of a large block.
         const MAX_SKIPPED_SOURCE_LEN: usize = 1024;
+        let max_skipped_len = if self.matches_only_next_text {
+            0
+        } else {
+            MAX_SKIPPED_SOURCE_LEN
+        };
+        // Each skipped offset starts another match, so their total work is bounded too.
+        let mut work_budget = 4 * (text.len() + MAX_SKIPPED_SOURCE_LEN);
         let block = source.get(self.next_source_index..self.source_range.end)?;
         let mut offset = 0;
-        while offset <= MAX_SKIPPED_SOURCE_LEN {
+        while offset <= max_skipped_len {
             let remaining = block.get(offset..)?;
-            if let Some(len) = source_len_of_text(remaining, text) {
+            if let Some(len) = source_len_of_text(remaining, text, &mut work_budget) {
                 let start = self.next_source_index + offset;
                 return Some(start..start + len);
+            }
+            if work_budget == 0 {
+                return None;
             }
             offset +=
                 crate::tag_len(remaining).or_else(|| Some(remaining.chars().next()?.len_utf8()))?;
@@ -57,37 +93,41 @@ impl HtmlSourceAllocator {
     }
 }
 
-/// The length of the source that `source` starts with and that renders as `text`: tags, which
-/// come first since rendered text can contain a decoded `<`, render as nothing, a run of whitespace as one space or nothing, and a character reference as the
-/// character it decodes to.
-fn source_len_of_text(source: &str, text: &str) -> Option<usize> {
+/// The length of the source that `source` starts with and that renders as `text`: tags render as
+/// nothing (checked first, since text can contain a decoded `<`), a run of whitespace as one space
+/// or nothing, and a character reference as the text it decodes to.
+fn source_len_of_text(source: &str, text: &str, work_budget: &mut usize) -> Option<usize> {
     let mut source_offset = 0;
+    let mut text_offset = 0;
     let mut previous_was_whitespace = false;
-    for (text_offset, character) in text.char_indices() {
+    while let Some(remaining_text) = text.get(text_offset..).filter(|text| !text.is_empty()) {
+        let character = remaining_text.chars().next()?;
         loop {
+            *work_budget = work_budget.checked_sub(1)?;
             let remaining_source = source.get(source_offset..)?;
             if let Some(tag_len) = crate::tag_len(remaining_source) {
                 source_offset += tag_len;
                 continue;
             }
-            if let Some(reference_len) =
-                crate::decoded_reference_len(remaining_source, text.get(text_offset..)?)
+            if let Some((reference_len, decoded_len)) =
+                crate::decoded_reference_len(remaining_source, remaining_text, true)
             {
                 source_offset += reference_len;
+                text_offset += decoded_len;
                 break;
             }
-            if character.is_whitespace() {
-                let whitespace_len = remaining_source.len() - remaining_source.trim_start().len();
-                if whitespace_len > 0 || previous_was_whitespace {
-                    source_offset += whitespace_len;
-                    break;
-                }
-            } else if remaining_source.starts_with(character) {
+            let whitespace_len = remaining_source.len() - remaining_source.trim_start().len();
+            if character.is_whitespace() && (whitespace_len > 0 || previous_was_whitespace) {
+                source_offset += whitespace_len;
+                text_offset += character.len_utf8();
+                break;
+            }
+            if !character.is_whitespace() && remaining_source.starts_with(character) {
                 source_offset += character.len_utf8();
+                text_offset += character.len_utf8();
                 break;
             }
             // The HTML minifier collapses or drops whitespace around tags.
-            let whitespace_len = remaining_source.len() - remaining_source.trim_start().len();
             if whitespace_len == 0 {
                 return None;
             }
@@ -262,7 +302,9 @@ impl MarkdownElement {
                 &table.source_range,
                 markdown_end,
             );
+            source_allocator.matches_only_next_text = true;
             self.render_html_paragraph(caption, source_allocator, builder, cx, markdown_end);
+            source_allocator.matches_only_next_text = false;
             builder.pop_div();
         }
 
@@ -299,6 +341,7 @@ impl MarkdownElement {
         );
 
         for (row_index, row) in table.header.iter().chain(table.body.iter()).enumerate() {
+            source_allocator.matches_only_next_text = row_index < table.header.len();
             let mut column_index = 0;
 
             for cell in &row.columns {
@@ -404,6 +447,7 @@ impl MarkdownElement {
                 column_index += 1;
             }
         }
+        source_allocator.matches_only_next_text = false;
 
         builder.pop_div();
         builder.pop_div();
