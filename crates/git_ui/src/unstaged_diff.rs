@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkStatus;
 use editor::{
-    DiffHunkControlsAttachment, DiffHunkRenderer, Editor, EditorEvent, SplittableEditor,
+    DiffHunkRenderer, Editor, EditorEvent, SplittableEditor,
     actions::{GoToHunk, GoToPreviousHunk},
 };
 use git::{StageAll, StageAndNext};
@@ -42,31 +42,20 @@ impl DiffHunkRenderer for UnstagedDiffHunkRenderer {
         status: &DiffHunkStatus,
         hunk_range: Range<editor::Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
-        attachment: DiffHunkControlsAttachment,
         editor: &Entity<Editor>,
         _window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         if !ProjectSettings::get_global(cx)
             .git
             .show_stage_restore_buttons
         {
-            return gpui::Empty.into_any_element();
+            return None;
         }
         let hunk_range_for_restore = hunk_range.clone();
         let hunk_range = hunk_range.start..hunk_range.start;
-        h_flex()
-            .h(line_height)
-            .mr_1()
+        let controls = h_flex()
             .gap_0p5()
-            .px_0p5()
-            .border_x_1()
-            .map(|this| attachment.border(this))
-            .border_color(cx.theme().colors().border_variant)
-            .bg(cx.theme().colors().editor_background)
-            .block_mouse_except_scroll()
-            .map(|this| attachment.shadow(this))
             .child(
                 Button::new(("stage", row as u64), "Stage")
                     .size(ButtonSize::Compact)
@@ -110,7 +99,8 @@ impl DiffHunkRenderer for UnstagedDiffHunkRenderer {
                     })
                     .disabled(is_created_file),
             )
-            .into_any_element()
+            .into_any_element();
+        Some(controls)
     }
 
     fn render_hunk_as_staged(&self, _status: &DiffHunkStatus, _cx: &App) -> bool {

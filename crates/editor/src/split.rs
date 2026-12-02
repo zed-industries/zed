@@ -35,8 +35,8 @@ use workspace::{
 };
 
 use crate::{
-    Autoscroll, DefaultDiffHunkRenderer, DiffHunkControlsAttachment, DiffHunkRenderer, Editor,
-    EditorEvent, EditorSettings, ToggleSoftWrap,
+    Autoscroll, DefaultDiffHunkRenderer, DiffHunkRenderer, Editor, EditorEvent, EditorSettings,
+    ToggleSoftWrap,
     actions::{DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, ToggleBreakpoint},
     display_map::Companion,
 };
@@ -160,27 +160,13 @@ impl DiffHunkRenderer for SplitLhsDiffHunkRenderer {
         status: &DiffHunkStatus,
         hunk_range: Range<Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
-        attachment: DiffHunkControlsAttachment,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
-        let Some(splittable) = self.splittable.upgrade() else {
-            return gpui::Empty.into_any_element();
-        };
+    ) -> Option<AnyElement> {
+        let splittable = self.splittable.upgrade()?;
         let renderer = splittable.read(cx).rhs_editor.read(cx).diff_hunk_renderer();
-        renderer.render_hunk_controls(
-            row,
-            status,
-            hunk_range,
-            is_created_file,
-            line_height,
-            attachment,
-            editor,
-            window,
-            cx,
-        )
+        renderer.render_hunk_controls(row, status, hunk_range, is_created_file, editor, window, cx)
     }
 
     fn render_hunk_as_staged(&self, status: &DiffHunkStatus, cx: &App) -> bool {

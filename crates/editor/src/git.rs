@@ -22,49 +22,19 @@ struct ResolvedDiffHunks {
     hunks: Vec<ResolvedDiffHunk>,
 }
 
-/// The edge of the hunk controls that stays flat, lining up with the hunk or viewport
-/// edge they're placed against. The opposite edge gets the border and rounded corners.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiffHunkControlsAttachment {
-    Top,
-    Bottom,
-}
-
-impl DiffHunkControlsAttachment {
-    pub fn border<E: Styled>(self, element: E) -> E {
-        match self {
-            Self::Top => element.border_b_1().rounded_b_lg(),
-            Self::Bottom => element.border_t_1().rounded_t_lg(),
-        }
-    }
-
-    pub fn shadow<E: Styled>(self, element: E) -> E {
-        let mut element = element.shadow_md();
-        // Cast the shadow away from the attached edge, so bottom-attached controls shade upward.
-        if self == Self::Bottom
-            && let Some(shadows) = &mut element.style().box_shadow
-        {
-            for shadow in shadows {
-                shadow.offset.y = -shadow.offset.y;
-            }
-        }
-        element
-    }
-}
-
 pub trait DiffHunkRenderer {
+    /// Returns the buttons for a hunk, or `None` to show no controls. The editor
+    /// draws the container around them, since it decides where they go.
     fn render_hunk_controls(
         &self,
         row: u32,
         status: &DiffHunkStatus,
         hunk_range: Range<Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
-        attachment: DiffHunkControlsAttachment,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement;
+    ) -> Option<AnyElement>;
 
     fn render_hunk_as_staged(&self, status: &DiffHunkStatus, _cx: &App) -> bool {
         !status.has_secondary_hunk()
@@ -80,23 +50,11 @@ impl DiffHunkRenderer for DefaultDiffHunkRenderer {
         status: &DiffHunkStatus,
         hunk_range: Range<Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
-        attachment: DiffHunkControlsAttachment,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
-        render_diff_hunk_controls(
-            row,
-            status,
-            hunk_range,
-            is_created_file,
-            line_height,
-            attachment,
-            editor,
-            window,
-            cx,
-        )
+    ) -> Option<AnyElement> {
+        render_diff_hunk_controls(row, status, hunk_range, is_created_file, editor, window, cx)
     }
 }
 
@@ -109,13 +67,11 @@ impl DiffHunkRenderer for HiddenDiffHunkRenderer {
         _status: &DiffHunkStatus,
         _hunk_range: Range<Anchor>,
         _is_created_file: bool,
-        _line_height: Pixels,
-        _attachment: DiffHunkControlsAttachment,
         _editor: &Entity<Editor>,
         _window: &mut Window,
         _cx: &mut App,
-    ) -> AnyElement {
-        gpui::Empty.into_any_element()
+    ) -> Option<AnyElement> {
+        None
     }
 }
 
@@ -128,13 +84,11 @@ impl DiffHunkRenderer for HiddenUnstagedDiffHunkRenderer {
         _status: &DiffHunkStatus,
         _hunk_range: Range<Anchor>,
         _is_created_file: bool,
-        _line_height: Pixels,
-        _attachment: DiffHunkControlsAttachment,
         _editor: &Entity<Editor>,
         _window: &mut Window,
         _cx: &mut App,
-    ) -> AnyElement {
-        gpui::Empty.into_any_element()
+    ) -> Option<AnyElement> {
+        None
     }
 
     fn render_hunk_as_staged(&self, _status: &DiffHunkStatus, _cx: &App) -> bool {
@@ -3053,12 +3007,10 @@ pub fn render_diff_hunk_controls(
     status: &DiffHunkStatus,
     hunk_range: Range<Anchor>,
     is_created_file: bool,
-    line_height: Pixels,
-    attachment: DiffHunkControlsAttachment,
     editor: &Entity<Editor>,
     _window: &mut Window,
     cx: &mut App,
-) -> AnyElement {
+) -> Option<AnyElement> {
     let operations = hunk_range
         .start
         .buffer_id()
@@ -3083,20 +3035,11 @@ pub fn render_diff_hunk_controls(
     let show_hunk_navigation = !editor.read(cx).buffer().read(cx).all_diff_hunks_expanded();
 
     if !show_stage_or_unstage && !show_restore && !show_hunk_navigation {
-        return gpui::Empty.into_any_element();
+        return None;
     }
 
-    h_flex()
-        .h(line_height)
-        .mr_1()
+    let controls = h_flex()
         .gap_0p5()
-        .px_0p5()
-        .border_x_1()
-        .map(|this| attachment.border(this))
-        .border_color(cx.theme().colors().border_variant)
-        .bg(cx.theme().colors().editor_background)
-        .block_mouse_except_scroll()
-        .map(|this| attachment.shadow(this))
         .when(show_stage_or_unstage, |el| {
             el.child(if status.has_secondary_hunk() {
                 Button::new(("stage", row as u64), "Stage")
@@ -3253,7 +3196,8 @@ pub fn render_diff_hunk_controls(
                     }),
             )
         })
-        .into_any_element()
+        .into_any_element();
+    Some(controls)
 }
 
 impl Editor {

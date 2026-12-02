@@ -6,8 +6,8 @@ use anyhow::Result;
 use buffer_diff::DiffHunkStatus;
 use collections::{HashMap, HashSet};
 use editor::{
-    DiffHunkControlsAttachment, DiffHunkRenderer, Direction, Editor, EditorEvent, EditorSettings,
-    MultiBuffer, MultiBufferSnapshot, SelectionEffects, SplittableEditor, ToPoint,
+    DiffHunkRenderer, Direction, Editor, EditorEvent, EditorSettings, MultiBuffer,
+    MultiBufferSnapshot, SelectionEffects, SplittableEditor, ToPoint,
     actions::{GoToHunk, GoToPreviousHunk},
     multibuffer_context_lines,
     scroll::Autoscroll,
@@ -761,24 +761,20 @@ impl DiffHunkRenderer for AgentDiffHunkRenderer {
         status: &DiffHunkStatus,
         hunk_range: Range<editor::Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
-        attachment: DiffHunkControlsAttachment,
         editor: &Entity<Editor>,
         _window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
-        render_diff_hunk_controls(
+    ) -> Option<AnyElement> {
+        Some(render_diff_hunk_controls(
             row,
             status,
             hunk_range,
             is_created_file,
-            line_height,
-            attachment,
             &self.thread,
             editor,
             self.workspace.clone(),
             cx,
-        )
+        ))
     }
 
     fn render_hunk_as_staged(&self, _status: &DiffHunkStatus, _cx: &App) -> bool {
@@ -791,29 +787,15 @@ fn render_diff_hunk_controls(
     _status: &DiffHunkStatus,
     hunk_range: Range<editor::Anchor>,
     is_created_file: bool,
-    line_height: Pixels,
-    attachment: DiffHunkControlsAttachment,
     thread: &Entity<AcpThread>,
     editor: &Entity<Editor>,
     workspace: WeakEntity<Workspace>,
     cx: &mut App,
 ) -> AnyElement {
     let editor = editor.clone();
-    // Drop shadows render as a dark halo on transparent windows.
-    let opaque_window =
-        cx.theme().window_background_appearance() == gpui::WindowBackgroundAppearance::Opaque;
 
     h_flex()
-        .h(line_height)
-        .mr_0p5()
         .gap_0p5()
-        .px_0p5()
-        .border_x_1()
-        .map(|this| attachment.border(this))
-        .border_color(cx.theme().colors().border)
-        .bg(cx.theme().colors().editor_background)
-        .block_mouse_except_scroll()
-        .when(opaque_window, |this| attachment.shadow(this))
         .children(vec![
             Button::new(("reject", row as u64), "Reject")
                 .size(ButtonSize::Compact)
