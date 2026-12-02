@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -7,7 +8,7 @@ use anyhow::{Context as _, Result};
 use askpass::EncryptedPassword;
 use editor::Editor;
 use futures::{FutureExt as _, channel::oneshot, select};
-use gpui::{AppContext, AsyncApp, Entity, PromptLevel, WindowHandle};
+use gpui::{AppContext, AsyncApp, Entity, Global, PromptLevel, WindowHandle};
 
 use project::{ProjectHost, trusted_worktrees};
 use remote::{
@@ -120,6 +121,63 @@ impl Settings for RemoteSettings {
     }
 }
 
+#[derive(Default)]
+struct RemoteOpenWindows(HashMap<WindowHandle<MultiWorkspace>, RemoteOpenWindow>);
+
+struct RemoteOpenWindow {
+    placeholder: Entity<Workspace>,
+    requests: usize,
+}
+
+impl Global for RemoteOpenWindows {}
+
+fn register_remote_open_window(
+    window: WindowHandle<MultiWorkspace>,
+    placeholder: &Entity<Workspace>,
+    cx: &mut AsyncApp,
+) {
+    cx.update(|cx| {
+        cx.default_global::<RemoteOpenWindows>().0.insert(
+            window,
+            RemoteOpenWindow {
+                placeholder: placeholder.clone(),
+                requests: 1,
+            },
+        );
+    });
+}
+
+fn adopt_remote_open_window(window: WindowHandle<MultiWorkspace>, cx: &mut AsyncApp) -> bool {
+    cx.update(|cx| {
+        let Some(open_window) = cx.default_global::<RemoteOpenWindows>().0.get_mut(&window) else {
+            return false;
+        };
+        open_window.requests += 1;
+        true
+    })
+}
+
+fn release_remote_open_window(window: Option<WindowHandle<MultiWorkspace>>, cx: &mut AsyncApp) {
+    let Some(window) = window else {
+        return;
+    };
+    let placeholder = cx.update(|cx| {
+        let registry = cx.default_global::<RemoteOpenWindows>();
+        let open_window = registry.0.get_mut(&window)?;
+        open_window.requests = open_window.requests.saturating_sub(1);
+        if open_window.requests > 0 {
+            return None;
+        }
+        let placeholder = open_window.placeholder.clone();
+        registry.0.remove(&window);
+        Some(placeholder)
+    });
+
+    if let Some(placeholder) = placeholder {
+        remove_window_if_placeholder_empty(window, &placeholder, cx);
+    }
+}
+
 /// Finds a window that can present the remote connection modal.
 ///
 /// The worktree trust modal and an in-flight remote connection modal refuse to
@@ -228,18 +286,11 @@ async fn open_remote_project_window(
     Ok((window, workspace.clone(), Some(workspace)))
 }
 
-fn remove_request_created_window_if_empty(
-    request_created_window: &Option<(WindowHandle<MultiWorkspace>, Entity<Workspace>)>,
+fn remove_window_if_placeholder_empty(
     window: WindowHandle<MultiWorkspace>,
+    placeholder: &Entity<Workspace>,
     cx: &mut AsyncApp,
 ) -> bool {
-    let Some((created_window, placeholder)) = request_created_window else {
-        return false;
-    };
-    if *created_window != window {
-        return false;
-    }
-
     window
         .update(cx, |multi_workspace, window, cx| {
             let mut workspaces = multi_workspace.workspaces();
@@ -361,13 +412,13 @@ pub async fn open_remote_project(
 
     let allow_other_windows = open_options.requesting_window.is_some();
     let mut requested_window = open_options.requesting_window;
-    let mut request_created_window = None;
+    let mut temporary_window = None;
 
     loop {
         // Revalidate on every attempt: another external open may have installed
         // its connection prompt in the previously selected window while we were
         // waiting for the user or for a connection to fail.
-        let (window, initial_workspace, created_placeholder) = open_remote_project_window(
+        let (window, initial_workspace, created_placeholder) = match open_remote_project_window(
             requested_window,
             allow_other_windows,
             &connection_options,
@@ -375,17 +426,27 @@ pub async fn open_remote_project(
             &app_state,
             cx,
         )
-        .await?;
+        .await
+        {
+            Ok(target) => target,
+            Err(error) => {
+                release_remote_open_window(temporary_window, cx);
+                return Err(error);
+            }
+        };
         if let Some(placeholder) = created_placeholder {
-            request_created_window = Some((window, placeholder));
+            release_remote_open_window(temporary_window, cx);
+            register_remote_open_window(window, &placeholder, cx);
+            temporary_window = Some(window);
+        } else if temporary_window != Some(window) && adopt_remote_open_window(window, cx) {
+            release_remote_open_window(temporary_window, cx);
+            temporary_window = Some(window);
         }
-        let is_request_created = request_created_window
-            .as_ref()
-            .is_some_and(|(created_window, _)| *created_window == window);
+        let is_temporary_window = temporary_window == Some(window);
         requested_window = Some(window);
 
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
-        let delegate = window.update(cx, {
+        let delegate = match window.update(cx, {
             let paths = paths.clone();
             let connection_options = connection_options.clone();
             let initial_workspace = initial_workspace.clone();
@@ -431,10 +492,16 @@ pub async fn open_remote_project(
                     ))
                 })
             }
-        })?;
+        }) {
+            Ok(delegate) => delegate,
+            Err(error) => {
+                release_remote_open_window(temporary_window, cx);
+                return Err(error);
+            }
+        };
 
         let Some((delegate, connection_modal)) = delegate else {
-            remove_request_created_window_if_empty(&request_created_window, window, cx);
+            release_remote_open_window(temporary_window, cx);
             anyhow::bail!(
                 "cannot show the remote connection prompt: the window has a modal that cannot be dismissed"
             );
@@ -444,7 +511,7 @@ pub async fn open_remote_project(
         let connection = select! {
             _ = cancel_rx => {
                 connection_modal.update(cx, |modal, cx| modal.finished(cx));
-                remove_request_created_window_if_empty(&request_created_window, window, cx);
+                release_remote_open_window(temporary_window, cx);
                 return Ok(window);
             },
             result = connection.fuse() => result,
@@ -454,39 +521,42 @@ pub async fn open_remote_project(
             Err(e) => {
                 connection_modal.update(cx, |modal, cx| modal.finished(cx));
                 log::error!("Failed to open project: {e:#}");
-                let response = window
-                    .update(cx, |_, window, cx| {
-                        window.prompt(
-                            PromptLevel::Critical,
-                            match connection_options {
-                                RemoteConnectionOptions::Ssh(_) => "Failed to connect over SSH",
-                                RemoteConnectionOptions::Wsl(_) => "Failed to connect to WSL",
-                                RemoteConnectionOptions::Docker(_) => {
-                                    "Failed to connect to Dev Container"
-                                }
-                                #[cfg(any(test, feature = "test-support"))]
-                                RemoteConnectionOptions::Mock(_) => {
-                                    "Failed to connect to mock server"
-                                }
-                            },
-                            Some(&format!("{e:#}")),
-                            &["Retry", "Cancel"],
-                            cx,
-                        )
-                    })?
-                    .await;
+                let response = match window.update(cx, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Critical,
+                        match connection_options {
+                            RemoteConnectionOptions::Ssh(_) => "Failed to connect over SSH",
+                            RemoteConnectionOptions::Wsl(_) => "Failed to connect to WSL",
+                            RemoteConnectionOptions::Docker(_) => {
+                                "Failed to connect to Dev Container"
+                            }
+                            #[cfg(any(test, feature = "test-support"))]
+                            RemoteConnectionOptions::Mock(_) => "Failed to connect to mock server",
+                        },
+                        Some(&format!("{e:#}")),
+                        &["Retry", "Cancel"],
+                        cx,
+                    )
+                }) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        release_remote_open_window(temporary_window, cx);
+                        return Err(error);
+                    }
+                }
+                .await;
 
                 if response == Ok(0) {
                     continue;
                 }
 
-                remove_request_created_window_if_empty(&request_created_window, window, cx);
+                release_remote_open_window(temporary_window, cx);
                 return Ok(window);
             }
         };
 
         let should_prepare_sidebar = open_options.auto_open_sidebar
-            && !is_request_created
+            && !is_temporary_window
             && !reconnecting_existing_workspace;
 
         let (paths, paths_with_positions) =
@@ -511,32 +581,34 @@ pub async fn open_remote_project(
         match opened {
             Err(e) => {
                 log::error!("Failed to open project: {e:#}");
-                let response = window
-                    .update(cx, |_, window, cx| {
-                        window.prompt(
-                            PromptLevel::Critical,
-                            match connection_options {
-                                RemoteConnectionOptions::Ssh(_) => "Failed to connect over SSH",
-                                RemoteConnectionOptions::Wsl(_) => "Failed to connect to WSL",
-                                RemoteConnectionOptions::Docker(_) => {
-                                    "Failed to connect to Dev Container"
-                                }
-                                #[cfg(any(test, feature = "test-support"))]
-                                RemoteConnectionOptions::Mock(_) => {
-                                    "Failed to connect to mock server"
-                                }
-                            },
-                            Some(&format!("{e:#}")),
-                            &["Retry", "Cancel"],
-                            cx,
-                        )
-                    })?
-                    .await;
+                let response = match window.update(cx, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Critical,
+                        match connection_options {
+                            RemoteConnectionOptions::Ssh(_) => "Failed to connect over SSH",
+                            RemoteConnectionOptions::Wsl(_) => "Failed to connect to WSL",
+                            RemoteConnectionOptions::Docker(_) => {
+                                "Failed to connect to Dev Container"
+                            }
+                            #[cfg(any(test, feature = "test-support"))]
+                            RemoteConnectionOptions::Mock(_) => "Failed to connect to mock server",
+                        },
+                        Some(&format!("{e:#}")),
+                        &["Retry", "Cancel"],
+                        cx,
+                    )
+                }) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        release_remote_open_window(temporary_window, cx);
+                        return Err(error);
+                    }
+                }
+                .await;
                 if response == Ok(0) {
                     continue;
                 }
 
-                remove_request_created_window_if_empty(&request_created_window, window, cx);
                 initial_workspace.update(cx, |workspace, cx| {
                     trusted_worktrees::track_worktree_trust(
                         workspace.project().read(cx).worktree_store(),
@@ -561,11 +633,10 @@ pub async fn open_remote_project(
                 navigate_to_positions(&window, items, &paths_with_positions, cx);
             }
 
-            Ok((None, _)) => {
-                remove_request_created_window_if_empty(&request_created_window, window, cx);
-            }
+            Ok((None, _)) => {}
         }
 
+        release_remote_open_window(temporary_window, cx);
         return Ok(window);
     }
 }
@@ -2111,7 +2182,82 @@ mod tests {
             Some(pending_modal.entity_id())
         );
 
-        drop(pending_task);
+        // Cancel the second request and verify the reused temporary window is
+        // now cleaned up by that request.
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(menu::Cancel), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let _ = pending_task.await;
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            0,
+            "the last request should clean up the temporary window"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_temporary_window_lasts_until_last_error_dialog_is_dismissed(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let first_task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: u64::MAX }),
+                    vec![PathBuf::from(path!("/first"))],
+                    app_state,
+                    workspace::OpenOptions::default(),
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        let window = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
+
+        let second_task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    RemoteConnectionOptions::Mock(remote::MockConnectionOptions {
+                        id: u64::MAX - 1,
+                    }),
+                    vec![PathBuf::from(path!("/second"))],
+                    app_state,
+                    workspace::OpenOptions {
+                        requesting_window: Some(window),
+                        auto_open_sidebar: true,
+                        ..Default::default()
+                    },
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+
+        // Both requests are waiting on their own error dialog. Dismissing the
+        // first one must not close the shared temporary window.
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            1,
+            "an outstanding request should keep the temporary window alive"
+        );
+        assert!(cx.has_pending_prompt());
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        let _ = first_task.await;
+        let _ = second_task.await;
+        assert_eq!(cx.update(|cx| cx.windows().len()), 0);
     }
 
     #[gpui::test]
