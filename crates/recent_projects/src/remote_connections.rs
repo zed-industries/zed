@@ -1,6 +1,8 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -176,6 +178,50 @@ fn release_remote_open_window(window: Option<WindowHandle<MultiWorkspace>>, cx: 
     if let Some(placeholder) = placeholder {
         remove_window_if_placeholder_empty(window, &placeholder, cx);
     }
+}
+
+fn preserve_workspace_on_ai_collapse(
+    window: WindowHandle<MultiWorkspace>,
+    workspace: Entity<Workspace>,
+    app_state: Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> Option<gpui::Subscription> {
+    let preserved = Rc::new(Cell::new(false));
+    window
+        .update(cx, |_multi_workspace, _, cx| {
+            cx.subscribe_self::<workspace::MultiWorkspaceEvent>({
+                let workspace = workspace.clone();
+                let app_state = app_state.clone();
+                let preserved = preserved.clone();
+                move |multi_workspace, event, cx| {
+                    let workspace::MultiWorkspaceEvent::WorkspaceRemoved(removed_id) = event else {
+                        return;
+                    };
+                    if preserved.get()
+                        || *removed_id != workspace.entity_id()
+                        || multi_workspace.multi_workspace_enabled(cx)
+                    {
+                        return;
+                    }
+
+                    preserved.set(true);
+                    let workspace = workspace.clone();
+                    let app_state = app_state.clone();
+                    cx.spawn(async move |_, cx| {
+                        let options = cx.update(|cx| (app_state.build_window_options)(None, cx));
+                        if let Ok(window) = cx.open_window(options, |window, cx| {
+                            cx.new(|cx| MultiWorkspace::new(workspace.clone(), window, cx))
+                        }) {
+                            window
+                                .update(cx, |_, window, _| window.activate_window())
+                                .ok();
+                        }
+                    })
+                    .detach();
+                }
+            })
+        })
+        .ok()
 }
 
 /// Finds a window that can present the remote connection modal.
@@ -413,6 +459,7 @@ pub async fn open_remote_project(
     let allow_other_windows = open_options.requesting_window.is_some();
     let mut requested_window = open_options.requesting_window;
     let mut temporary_window = None;
+    let mut workspace_preservation = None;
 
     loop {
         // Revalidate on every attempt: another external open may have installed
@@ -438,9 +485,10 @@ pub async fn open_remote_project(
             release_remote_open_window(temporary_window, cx);
             register_remote_open_window(window, &placeholder, cx);
             temporary_window = Some(window);
-        } else if temporary_window != Some(window) && adopt_remote_open_window(window, cx) {
+        } else if temporary_window != Some(window) {
+            let adopted = adopt_remote_open_window(window, cx);
             release_remote_open_window(temporary_window, cx);
-            temporary_window = Some(window);
+            temporary_window = adopted.then_some(window);
         }
         let is_temporary_window = temporary_window == Some(window);
         requested_window = Some(window);
@@ -562,6 +610,19 @@ pub async fn open_remote_project(
         let (paths, paths_with_positions) =
             determine_paths_with_positions(&remote_connection, paths.clone()).await;
 
+        if !is_temporary_window && !reconnecting_existing_workspace {
+            let workspace_id = initial_workspace.entity_id();
+            if workspace_preservation.as_ref().map(|(id, _)| *id) != Some(workspace_id) {
+                workspace_preservation = preserve_workspace_on_ai_collapse(
+                    window,
+                    initial_workspace.clone(),
+                    app_state.clone(),
+                    cx,
+                )
+                .map(|subscription| (workspace_id, subscription));
+            }
+        }
+
         let opened = cx
             .update(|cx| {
                 workspace::open_remote_project_with_new_connection(
@@ -629,6 +690,9 @@ pub async fn open_remote_project(
                     }) {
                         log::error!("Failed to prepare window for remote project: {error:#}");
                     }
+                }
+                if let Some((_, subscription)) = workspace_preservation.take() {
+                    subscription.detach();
                 }
                 navigate_to_positions(&window, items, &paths_with_positions, cx);
             }
@@ -1072,6 +1136,25 @@ mod tests {
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
     ) -> (RemoteConnectionOptions, Entity<HeadlessProject>) {
+        init_remote_server_with_tree(
+            cx,
+            server_cx,
+            json!({
+                "src": {
+                    "main.rs": "fn main() {}",
+                    "lib.rs": "pub fn hello() {}",
+                },
+                "README.md": "# Test Project",
+            }),
+        )
+        .await
+    }
+
+    async fn init_remote_server_with_tree(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+        project_tree: serde_json::Value,
+    ) -> (RemoteConnectionOptions, Entity<HeadlessProject>) {
         cx.update(|cx| {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
         });
@@ -1082,18 +1165,7 @@ mod tests {
         let (opts, server_session, connect_guard) = RemoteClient::fake_server(cx, server_cx);
 
         let remote_fs = FakeFs::new(server_cx.executor());
-        remote_fs
-            .insert_tree(
-                path!("/project"),
-                json!({
-                    "src": {
-                        "main.rs": "fn main() {}",
-                        "lib.rs": "pub fn hello() {}",
-                    },
-                    "README.md": "# Test Project",
-                }),
-            )
-            .await;
+        remote_fs.insert_tree(path!("/project"), project_tree).await;
 
         server_cx.update(HeadlessProject::init);
         let http_client = Arc::new(BlockedHttpClient);
@@ -1740,6 +1812,208 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_remote_disable_ai_setting_preserves_original_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/local"), json!({ "file.txt": "" }))
+            .await;
+        let local_project =
+            Project::test(app_state.fs.clone(), [path!("/local").as_ref()], cx).await;
+        let local_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+        cx.run_until_parked();
+        let local_workspace = local_window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+
+        let (opts, _headless) = init_remote_server_with_tree(
+            cx,
+            server_cx,
+            json!({
+                "src": { "main.rs": "" },
+                ".zed": { "settings.json": r#"{"disable_ai": true}"# },
+            }),
+        )
+        .await;
+        open_remote_project(
+            opts,
+            vec![PathBuf::from(path!("/project"))],
+            app_state,
+            workspace::OpenOptions {
+                requesting_window: Some(local_window),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        let retained_instances = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .map(|window| {
+                    window
+                        .read(cx)
+                        .map(|multi_workspace| {
+                            multi_workspace
+                                .workspaces()
+                                .filter(|workspace| *workspace == &local_workspace)
+                                .count()
+                        })
+                        .unwrap_or(0)
+                })
+                .sum::<usize>()
+        });
+        assert_eq!(
+            retained_instances, 1,
+            "remote project settings that disable AI should preserve the original workspace"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_retrying_into_ordinary_window_releases_temporary_window(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            project::trusted_worktrees::init(Default::default(), cx);
+        });
+
+        let untrusted_root = Path::new(path!("/untrusted"));
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(untrusted_root, json!({ "main.rs": "fn main() {}" }))
+            .await;
+        let local_project =
+            Project::test_with_worktree_trust(app_state.fs.clone(), [untrusted_root], cx).await;
+        let blocked_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+        let blocked_workspace = blocked_window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        blocked_window
+            .update(cx, |_, window, cx| {
+                blocked_workspace.update(cx, |workspace, cx| {
+                    workspace.show_worktree_trust_security_modal(true, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let first_task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: u64::MAX }),
+                    vec![PathBuf::from(path!("/first"))],
+                    app_state,
+                    workspace::OpenOptions {
+                        requesting_window: Some(blocked_window),
+                        auto_open_sidebar: true,
+                        ..Default::default()
+                    },
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        let temporary_window = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .find(|window| *window != blocked_window)
+                .expect("the blocked window should force a temporary window")
+        });
+
+        blocked_window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(workspace::ToggleWorktreeSecurity), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            blocked_window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_modal::<workspace::security_modal::SecurityModal>(cx)
+                        .is_none()
+                })
+                .unwrap()
+        );
+
+        let (pending_options, _pending_session, _pending_guard) =
+            RemoteClient::fake_server(cx, server_cx);
+        let pending_task = {
+            let app_state = app_state.clone();
+            cx.spawn(async move |mut cx| {
+                open_remote_project(
+                    pending_options,
+                    vec![PathBuf::from(path!("/pending"))],
+                    app_state,
+                    workspace::OpenOptions {
+                        requesting_window: Some(temporary_window),
+                        ..Default::default()
+                    },
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        cx.run_until_parked();
+        assert!(
+            temporary_window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .active_modal::<RemoteConnectionModal>(cx)
+                        .is_some()
+                })
+                .unwrap()
+        );
+
+        cx.simulate_prompt_answer("Retry");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+
+        temporary_window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(menu::Cancel), cx);
+            })
+            .unwrap();
+        let _ = pending_task.await;
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            1,
+            "moving the first request to another window should release the temporary window"
+        );
+        assert_eq!(
+            cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap()),
+            blocked_window
+        );
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        let _ = first_task.await;
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    }
+
+    #[gpui::test]
     async fn test_remote_open_applies_sidebar_auto_open_only_when_adding_project(
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
@@ -2375,6 +2649,75 @@ mod tests {
                     .count())
                 .unwrap(),
             2
+        );
+    }
+
+    #[gpui::test]
+    async fn test_disable_ai_preserves_original_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/local"), json!({ "file.txt": "" }))
+            .await;
+        let local_project =
+            Project::test(app_state.fs.clone(), [path!("/local").as_ref()], cx).await;
+        let local_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+        cx.run_until_parked();
+        let local_workspace = local_window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+
+        let (opts, _headless) = init_remote_server(cx, server_cx).await;
+        let opened_window = open_remote_project(
+            opts,
+            vec![PathBuf::from(path!("/project"))],
+            app_state,
+            workspace::OpenOptions {
+                requesting_window: Some(local_window),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened_window, local_window);
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(true.into());
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        let retained_instances = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .map(|window| {
+                    window
+                        .read(cx)
+                        .map(|multi_workspace| {
+                            multi_workspace
+                                .workspaces()
+                                .filter(|workspace| *workspace == &local_workspace)
+                                .count()
+                        })
+                        .unwrap_or(0)
+                })
+                .sum::<usize>()
+        });
+
+        assert_eq!(
+            retained_instances, 1,
+            "the original workspace should move to its own window when remote settings disable AI"
         );
     }
 
