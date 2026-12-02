@@ -77,6 +77,13 @@ apps:
     environment:
       ZED_BUNDLE_TYPE: snap
       ZED_UPDATE_EXPLANATION: "Please use snap to update Zed."
+      # Fallback for older KDE, Gnome, Unity
+      # KDE's task manager associates a window with the desktop entry whose file
+      # name matches the Wayland app id (dev.zed.Zed). snapd exports the entry as
+      # zed_zed.desktop, so they never match; KDE then falls back to this hint,
+      # which snapd itself used to set for Unity's BAMF (see servicesFromEnvironment
+      # in plasma-workspace's libtaskmanager). The path is the same on every distro.
+      BAMF_DESKTOP_FILE_HINT: /var/lib/snapd/desktop/applications/zed_zed.desktop
       # snapcraft sets DF_1_NODEFLIB on all ELFs of the snap, which makes the
       # dynamic linker ignore /etc/ld.so.cache for them, and the Vulkan loader
       # dlopens ICD libraries by bare soname. Bundled sonames still resolve
@@ -94,3 +101,4 @@ apps:
       # are ignored, and both NVIDIA manifest locations are listed because
       # the driver package may install either.
       VK_DRIVER_FILES: $SNAP/usr/share/vulkan/icd.d/radeon_icd.json:$SNAP/usr/share/vulkan/icd.d/intel_icd.json:$SNAP/usr/share/vulkan/icd.d/intel_hasvk_icd.json:$SNAP/usr/share/vulkan/icd.d/nouveau_icd.json:$SNAP/usr/share/vulkan/icd.d/lvp_icd.json:/usr/share/vulkan/icd.d/nvidia_icd.json:/etc/vulkan/icd.d/nvidia_icd.json
+
