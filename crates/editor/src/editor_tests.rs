@@ -35081,6 +35081,23 @@ async fn test_diff_hunk_controls_avoid_cursor_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_diff_hunk_controls_avoid_older_cursor_row(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("before\nafter\n");
+    cx.set_index_text("before\nafter\n");
+    // The newest cursor is on the hunk's first row, an older one on the row above.
+    cx.set_state("ˇbefore\nˇadded one\nadded two\nafter\n");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(2)]);
+}
+
+#[gpui::test]
 async fn test_diff_hunk_controls_go_below_hunk(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;
@@ -35149,6 +35166,11 @@ async fn test_diff_hunk_controls_hide_over_cursor(cx: &mut TestAppContext) {
         Vec::new(),
         "controls would cover the cursor"
     );
+
+    // An unfocused editor draws no cursor for the controls to cover.
+    cx.update_editor(|_, window, cx| window.blur(cx));
+    cx.run_until_parked();
+    assert_eq!(controls_bounds(&mut cx).len(), 1);
 }
 
 #[gpui::test]
