@@ -1,5 +1,5 @@
 use super::*;
-use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
+use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind, DiffIgnoreWhitespace};
 use gpui::{App, Entity, TestAppContext};
 use indoc::indoc;
 use language::{Buffer, DiskState, LocalFile, Rope};
@@ -2271,6 +2271,87 @@ fn test_multibuffer_anchors(cx: &mut App) {
             .anchor_after(MultiBufferOffset(10))
             .to_offset(&new_snapshot),
         MultiBufferOffset(14)
+    );
+}
+
+#[gpui::test]
+async fn test_diff_ignore_whitespace(cx: &mut TestAppContext) {
+    let text = indoc!(
+        "
+        one
+        two
+        three
+        FOUR
+        "
+    );
+    let base_text = indoc!(
+        "
+        one
+            two
+        three
+        four
+        "
+    );
+
+    let buffer = cx.new(|cx| Buffer::local(text, cx));
+    let diff = cx
+        .new(|cx| BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx));
+    cx.run_until_parked();
+
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
+        multibuffer.set_all_diff_hunks_expanded(cx);
+        multibuffer.add_diff(diff.clone(), cx);
+        multibuffer
+    });
+    let (mut snapshot, mut subscription) = multibuffer.update(cx, |multibuffer, cx| {
+        (multibuffer.snapshot(cx), multibuffer.subscribe())
+    });
+
+    let all_changes = indoc!(
+        "
+          one
+        -     two
+        + two
+          three
+        - four
+        + FOUR
+        "
+    );
+    assert_new_snapshot(
+        &multibuffer,
+        &mut snapshot,
+        &mut subscription,
+        cx,
+        all_changes,
+    );
+
+    cx.update(|cx| cx.set_global(DiffIgnoreWhitespace(true)));
+    cx.run_until_parked();
+    assert_new_snapshot(
+        &multibuffer,
+        &mut snapshot,
+        &mut subscription,
+        cx,
+        indoc!(
+            "
+              one
+              two
+              three
+            - four
+            + FOUR
+            "
+        ),
+    );
+
+    cx.update(|cx| cx.set_global(DiffIgnoreWhitespace(false)));
+    cx.run_until_parked();
+    assert_new_snapshot(
+        &multibuffer,
+        &mut snapshot,
+        &mut subscription,
+        cx,
+        all_changes,
     );
 }
 
