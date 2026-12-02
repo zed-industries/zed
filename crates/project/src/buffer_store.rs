@@ -1,6 +1,7 @@
 use crate::{
     ProjectPath,
     lsp_store::OpenLspBufferHandle,
+    project_settings::SettingsObserver,
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -8,8 +9,8 @@ use client::Client;
 use collections::{HashMap, HashSet, hash_map};
 use futures::{FutureExt as _, StreamExt as _, channel::oneshot, future::Shared};
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, TaskExt,
-    WeakEntity,
+    App, AppContext as _, AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription,
+    Task, TaskExt, WeakEntity,
 };
 use language::{
     Buffer, BufferEvent, Capability, DiskState, File as _, Language, LineEnding, Operation,
@@ -24,7 +25,7 @@ use rpc::{
     proto::{self, PeerId},
 };
 
-use settings::Settings;
+use settings::{Settings, SettingsFile, SettingsStore};
 use std::{io, sync::Arc, time::Instant};
 use text::{BufferId, ReplicaId};
 use util::{ResultExt as _, TryFutureExt, debug_panic, maybe, rel_path::RelPath};
@@ -77,6 +78,7 @@ struct RemoteBufferStore {
 }
 
 struct LocalBufferStore {
+    settings_observer: Option<WeakEntity<SettingsObserver>>,
     local_buffer_ids_by_entry_id: HashMap<ProjectEntryId, BufferId>,
     worktree_store: Entity<WorktreeStore>,
     _subscription: Subscription,
@@ -410,12 +412,22 @@ impl LocalBufferStore {
                 .as_ref()
                 .is_some_and(|file| file.disk_state() == DiskState::New);
 
-        let save = worktree.update(cx, |worktree, cx| {
-            worktree.write_file(path, text, line_ending, encoding, has_bom, cx)
-        });
+        let settings_file = cx.try_global::<SettingsStore>().and_then(|store| {
+            let worktree = worktree.read(cx);
+            if store.is_user_settings_file(&worktree.absolutize(&path)) {
+                return Some(SettingsFile::User);
+            }
 
-        cx.spawn(async move |this, cx| {
-            let new_file = save.await?;
+            self.settings_observer.as_ref()?;
+            let settings_suffix = paths::local_settings_file_relative_path();
+            if !path.ends_with(settings_suffix) {
+                return None;
+            }
+            let directory = path.ancestors().nth(settings_suffix.components().count())?;
+            Some(SettingsFile::Project((worktree.id(), directory.into())))
+        });
+        let this = cx.weak_entity();
+        let complete_save = move |cx: &mut AsyncApp, new_file: Arc<File>| -> Result<()> {
             let mtime = new_file.disk_state().mtime();
             this.update(cx, |this, cx| {
                 if let Some((downstream_client, project_id)) = this.downstream_client.clone() {
@@ -452,7 +464,47 @@ impl LocalBufferStore {
                 buffer.did_save(version.clone(), mtime, cx);
             });
             Ok(())
-        })
+        };
+
+        if let Some(settings_file) = settings_file {
+            let settings_observer = self.settings_observer.clone();
+            let queued = cx.update_global(|store: &mut SettingsStore, _| {
+                store.enqueue_settings_save(settings_file.clone(), async move |mut cx| {
+                    let content = text.to_string();
+                    let file = worktree
+                        .update(&mut cx, |worktree, cx| {
+                            worktree.write_file(path, text, line_ending, encoding, has_bom, cx)
+                        })
+                        .await?;
+                    match settings_file {
+                        SettingsFile::User => {
+                            cx.update_global(|store: &mut SettingsStore, cx| {
+                                store.apply_saved_user_settings(&content, cx);
+                            });
+                        }
+                        SettingsFile::Project((_, directory)) => {
+                            if let Some(observer) = settings_observer {
+                                observer
+                                    .update(&mut cx, |observer, cx| {
+                                        observer.apply_saved_project_settings(
+                                            worktree, directory, content, cx,
+                                        )
+                                    })
+                                    .log_err();
+                            }
+                        }
+                        _ => anyhow::bail!("Expected user or project settings"),
+                    }
+                    complete_save(&mut cx, file)
+                })
+            });
+            cx.spawn(async move |_, _| queued.await?)
+        } else {
+            let save = worktree.update(cx, |worktree, cx| {
+                worktree.write_file(path, text, line_ending, encoding, has_bom, cx)
+            });
+            cx.spawn(async move |_, cx| complete_save(cx, save.await?))
+        }
     }
 
     fn subscribe_to_worktree(
@@ -842,10 +894,17 @@ impl BufferStore {
         client.add_entity_request_handler(Self::handle_reload_buffers);
     }
 
+    pub fn set_settings_observer(&mut self, observer: WeakEntity<SettingsObserver>) {
+        if let Some(local) = self.as_local_mut() {
+            local.settings_observer = Some(observer);
+        }
+    }
+
     /// Creates a buffer store, optionally retaining its buffers.
     pub fn local(worktree_store: Entity<WorktreeStore>, cx: &mut Context<Self>) -> Self {
         Self {
             state: BufferStoreState::Local(LocalBufferStore {
+                settings_observer: None,
                 local_buffer_ids_by_entry_id: Default::default(),
                 worktree_store: worktree_store.clone(),
                 _subscription: cx.subscribe(&worktree_store, |this, _, event, cx| {

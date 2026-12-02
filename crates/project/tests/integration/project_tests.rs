@@ -1157,6 +1157,122 @@ async fn test_git_provider_project_setting(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_user_settings_save_applies_before_saved_event(cx: &mut TestAppContext) {
+    use project::project_settings::ProjectSettings;
+    use settings::{GitCommitHistorySource, Settings as _, SettingsFile};
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let settings_path = paths::settings_file();
+    let target = settings_path.with_file_name("settings-target.json");
+    fs.insert_tree(config_dir(), json!({ "settings-target.json": "{}" }))
+        .await;
+    fs.insert_symlink(settings_path, target.clone()).await;
+    cx.update(|cx| {
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.watch_settings_files(fs.clone(), cx, |_, _, _| {});
+        });
+    });
+
+    let project = Project::test(fs.clone(), [config_dir().as_path()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| project.open_local_buffer(&target, cx))
+        .await
+        .expect("open the resolved settings file");
+    let (saved_tx, mut saved_rx) = futures::channel::mpsc::unbounded();
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&buffer, move |_, event, cx| {
+            if matches!(event, BufferEvent::Saved) {
+                saved_tx
+                    .unbounded_send(ProjectSettings::get_global(cx).git.commit_history_source)
+                    .expect("save observer result");
+            }
+        })
+    });
+
+    fs.pause_events();
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text(
+            r#"{ "git": { "commit_history_source": "input_history" } }"#,
+            cx,
+        );
+    });
+    let first_save = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text(r#"{ "git": { "commit_history_source": "off" } }"#, cx);
+    });
+    let second_save = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+    first_save.await.expect("save first settings snapshot");
+    assert_eq!(
+        saved_rx.next().await,
+        Some(GitCommitHistorySource::InputHistory)
+    );
+    second_save.await.expect("save second settings snapshot");
+    assert_eq!(saved_rx.next().await, Some(GitCommitHistorySource::Off));
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text(
+            r#"{ "git": { "commit_history_source": "git_log", "date_format": 123 } }"#,
+            cx,
+        );
+    });
+    project
+        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+        .await
+        .expect("persist invalid settings");
+    assert_eq!(saved_rx.next().await, Some(GitCommitHistorySource::Off));
+    assert!(cx.read(|cx| {
+        cx.global::<SettingsStore>()
+            .error_for_file(SettingsFile::User)
+            .is_some()
+    }));
+
+    fs.unpause_events_and_flush();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| ProjectSettings::get_global(cx).git.commit_history_source),
+        GitCommitHistorySource::Off,
+    );
+
+    fs.insert_file(
+        &target,
+        br#"{ "git": { "commit_history_source": "git_log" } }"#.to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| ProjectSettings::get_global(cx).git.commit_history_source),
+        GitCommitHistorySource::GitLog,
+    );
+
+    use fs::Fs as _;
+    fs.pause_events();
+    fs.remove_file(&target, Default::default())
+        .await
+        .expect("remove settings file");
+    fs.create_dir(&target)
+        .await
+        .expect("replace settings target with a directory");
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("{}", cx);
+    });
+    let result = project
+        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+        .await;
+    assert!(result.is_err());
+    cx.read(|cx| {
+        assert_eq!(
+            ProjectSettings::get_global(cx).git.commit_history_source,
+            GitCommitHistorySource::GitLog
+        );
+        assert!(!cx.global::<SettingsStore>().is_settings_save_pending(None));
+    });
+}
+
+#[gpui::test]
 async fn test_managing_project_specific_settings(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     TaskStore::init(None);
