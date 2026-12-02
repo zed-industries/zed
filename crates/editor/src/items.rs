@@ -1,8 +1,8 @@
 use crate::{
     ActiveDebugLine, Anchor, Autoscroll, BufferSerialization, Capability, Editor, EditorEvent,
     EditorSettings, ExcerptRange, FormatTarget, MultiBuffer, MultiBufferSnapshot, NavigationData,
-    ReportEditorEvent, SelectionEffects, ToPoint as _,
-    display_map::HighlightKey,
+    ReportEditorEvent, RowExt as _, SelectionEffects, ToPoint as _,
+    display_map::{HighlightKey, ToDisplayPoint},
     editor_settings::SeedQuerySetting,
     persistence::{EditorDb, SerializedEditor},
     scroll::{ScrollAnchor, ScrollOffset},
@@ -2560,6 +2560,9 @@ pub(crate) fn handle_lsp_show_document(
         request.respond(false);
         return Task::ready(());
     };
+    let active_editor_id = workspace
+        .active_item_as::<Editor>(cx)
+        .map(|editor| editor.entity_id());
     let open_task = workspace.open_abs_path(
         abs_path,
         OpenOptions {
@@ -2575,16 +2578,38 @@ pub(crate) fn handle_lsp_show_document(
             Ok(item) => match item.downcast::<Editor>().zip(request.selection) {
                 Some((editor, selection)) => editor
                     .update_in(cx, |editor, window, cx| {
-                        let snapshot = editor.buffer().read(cx).snapshot(cx);
+                        let display_snapshot = editor.display_snapshot(cx);
+                        let buffer_snapshot = display_snapshot.buffer_snapshot();
                         let range = language::range_from_lsp(selection);
-                        let start = snapshot.point_utf16_to_offset(
-                            snapshot.clip_point_utf16(range.start, Bias::Left),
+                        let start = buffer_snapshot.point_utf16_to_offset(
+                            buffer_snapshot.clip_point_utf16(range.start, Bias::Left),
                         );
-                        let end = snapshot.point_utf16_to_offset(
-                            snapshot.clip_point_utf16(range.end, Bias::Left),
+                        let end = buffer_snapshot.point_utf16_to_offset(
+                            buffer_snapshot.clip_point_utf16(range.end, Bias::Left),
                         );
+                        let target_on_screen = active_editor_id == Some(cx.entity_id())
+                            && editor.visible_line_count().is_some_and(|visible_lines| {
+                                let scroll_top = editor
+                                    .scroll_manager
+                                    .scroll_position(&display_snapshot, cx)
+                                    .y;
+                                let scroll_bottom = scroll_top + visible_lines;
+                                let start_row =
+                                    start.to_display_point(&display_snapshot).row().as_f64();
+                                let end_row =
+                                    end.to_display_point(&display_snapshot).row().as_f64();
+                                start_row >= scroll_top
+                                    && start_row < scroll_bottom
+                                    && end_row >= scroll_top
+                                    && end_row < scroll_bottom
+                            });
+                        let autoscroll = if target_on_screen {
+                            Autoscroll::fit()
+                        } else {
+                            Autoscroll::center()
+                        };
                         editor.change_selections(
-                            SelectionEffects::scroll(Autoscroll::center()),
+                            SelectionEffects::scroll(autoscroll),
                             window,
                             cx,
                             |selections| selections.select_ranges([start..end]),

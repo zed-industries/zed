@@ -22,7 +22,6 @@ test-support = ["gpui/test-support", "dep:image"]
 gpui.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
-collections.workspace = true
 cosmic-text = "0.19.0"
 etagere.workspace = true
 itertools.workspace = true

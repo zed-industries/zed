@@ -906,16 +906,6 @@ impl PermissionOptions {
         }
     }
 
-    pub fn allow_once_option_id(&self) -> Option<acp_v2::PermissionOptionId> {
-        self.first_option_of_kind(acp_v2::PermissionOptionKind::AllowOnce)
-            .map(|option| option.option_id.clone())
-    }
-
-    pub fn deny_once_option_id(&self) -> Option<acp_v2::PermissionOptionId> {
-        self.first_option_of_kind(acp_v2::PermissionOptionKind::RejectOnce)
-            .map(|option| option.option_id.clone())
-    }
-
     /// Build a `SelectedPermissionOutcome` for the `DropdownWithPatterns`
     /// variant when the user has checked specific pattern indices.
     ///

@@ -732,7 +732,7 @@ fn ensure_udp_port(shared: &Arc<Shared>, execution: &Arc<Execution>, port: u16) 
 /// fake address no name was given.
 fn destination_host(sandbox: &SandboxState, address: IpAddr) -> Option<NetHost> {
     match address {
-        IpAddr::V4(address) if dns::is_fake(address) => {
+        address if dns::is_fake(address) => {
             lock(&sandbox.names).name_for(address).map(NetHost::Domain)
         }
         address => Some(NetHost::Ip(address)),

@@ -44,7 +44,7 @@ use git::{Oid, blame::BlameEntry, commit::ParsedCommitMessage};
 use gpui::{
     Action, Along, AnyElement, App, AppContext, AvailableSpace, Axis as ScrollbarAxis, BorderStyle,
     Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Edges,
-    Element, ElementInputHandler, Entity, Focusable as _, Font, FontId, FontWeight,
+    Element, ElementInputHandler, Entity, EntityId, Focusable as _, Font, FontId, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, IsZero,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
     ParentElement, Pixels, ScaledPixels, ScrollHandle, ShapedLine, SharedString, Size,
@@ -8528,8 +8528,17 @@ impl Element for EditorElement {
                         max_lines,
                     } => {
                         let editor_handle = cx.entity();
-                        window.request_measured_layout(
+                        let key = AutoHeightLayoutKey::new(
+                            editor,
+                            &self.style,
+                            min_lines,
+                            max_lines,
+                            window,
+                            cx,
+                        );
+                        window.request_keyed_measured_layout(
                             Style::default(),
+                            key,
                             move |known_dimensions, available_space, window, cx| {
                                 editor_handle
                                     .update(cx, |editor, cx| {
@@ -9072,12 +9081,25 @@ impl Element for EditorElement {
                         .row()
                     });
 
+                    let offset_range_start = snapshot
+                        .display_point_to_point(DisplayPoint::new(start_row, 0), Bias::Left);
+                    let offset_range_end =
+                        snapshot.display_point_to_point(DisplayPoint::new(end_row, 0), Bias::Right);
+
                     let run_indicator_rows = self.editor.read_with(cx, |editor, cx| {
-                        editor.active_run_indicators(start_row..end_row, &snapshot, cx)
+                        editor.active_run_indicators(
+                            offset_range_start..offset_range_end,
+                            &snapshot,
+                            cx,
+                        )
                     });
 
                     let mut breakpoint_rows = self.editor.read_with(cx, |editor, cx| {
-                        editor.active_breakpoints(start_row..end_row, &snapshot, cx)
+                        editor.active_breakpoints(
+                            offset_range_start..offset_range_end,
+                            &snapshot,
+                            cx,
+                        )
                     });
 
                     for (display_row, (_, bp, state)) in &breakpoint_rows {
@@ -9741,7 +9763,7 @@ impl Element for EditorElement {
                         snapshot.show_bookmarks.unwrap_or(gutter_settings.bookmarks);
 
                     let bookmark_rows = self.editor.update(cx, |editor, cx| {
-                        let mut rows = editor.active_bookmarks(start_row..end_row, window, cx);
+                        let mut rows = editor.active_bookmarks(start_row..end_row, &snapshot, cx);
                         rows.retain(|k| !run_indicator_rows.contains(k));
                         rows.retain(|k| !breakpoint_rows.contains_key(k));
                         rows
@@ -11379,6 +11401,50 @@ fn calculate_wrap_width(
         SoftWrap::None => Some(wrap_width_for(MAX_LINE_LEN as u32 / 2)),
         SoftWrap::EditorWidth => Some(editor_width),
         SoftWrap::Bounded(column) => Some(editor_width.min(wrap_width_for(column))),
+    }
+}
+
+/// Everything an auto-height editor's measured size depends on besides the space it is
+/// given, so that it is only measured again when one of them changes.
+#[derive(PartialEq)]
+struct AutoHeightLayoutKey {
+    editor: EntityId,
+    min_lines: usize,
+    max_lines: Option<usize>,
+    font: Font,
+    font_size: Pixels,
+    line_height: Pixels,
+    soft_wrap: SoftWrap,
+    gutter_dimensions: GutterDimensions,
+    max_row: DisplayRow,
+    tab_version: usize,
+}
+
+impl AutoHeightLayoutKey {
+    fn new(
+        editor: &mut Editor,
+        style: &EditorStyle,
+        min_lines: usize,
+        max_lines: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) -> Self {
+        let font = style.text.font();
+        let font_id = window.text_system().resolve_font(&font);
+        let font_size = style.text.font_size.to_pixels(window.rem_size());
+        let snapshot = editor.snapshot(window, cx);
+        Self {
+            editor: cx.entity_id(),
+            min_lines,
+            max_lines,
+            font,
+            font_size,
+            line_height: style.text.line_height_in_pixels(window.rem_size()),
+            soft_wrap: editor.soft_wrap_mode(cx),
+            gutter_dimensions: snapshot.gutter_dimensions(font_id, font_size, style, window, cx),
+            max_row: snapshot.display_snapshot.max_point().row(),
+            tab_version: snapshot.display_snapshot.tab_snapshot().version,
+        }
     }
 }
 

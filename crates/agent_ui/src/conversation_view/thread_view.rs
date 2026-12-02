@@ -13081,17 +13081,45 @@ impl ThreadView {
     fn render_zed_payment_required_error(&self, cx: &mut Context<Self>) -> Callout {
         const ERROR_MESSAGE: &str =
             "You reached your free usage limit. Upgrade to Zed Pro for more prompts.";
+        const DELTA_PLAN_ERROR_MESSAGE: &str =
+            "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.";
+
+        let is_on_delta_plan = matches!(
+            self.thread
+                .read(cx)
+                .project()
+                .read(cx)
+                .user_store()
+                .read(cx)
+                .plan(),
+            Some(cloud_api_types::Plan::DeltaTrial | cloud_api_types::Plan::DeltaPayAsYouGo)
+        );
+        let (message, action) = if is_on_delta_plan {
+            (
+                DELTA_PLAN_ERROR_MESSAGE,
+                Button::new("manage_subscription", "Manage Subscription")
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_thread_error(cx);
+                        cx.open_url(&zed_urls::account_url(cx));
+                    }))
+                    .into_any_element(),
+            )
+        } else {
+            (ERROR_MESSAGE, self.upgrade_button(cx).into_any_element())
+        };
 
         Callout::new()
             .severity(Severity::Error)
             .icon(IconName::XCircle)
             .title("Free Usage Exceeded")
-            .description(ERROR_MESSAGE)
+            .description(message)
             .actions_slot(
                 h_flex()
                     .gap_0p5()
-                    .child(self.upgrade_button(cx))
-                    .child(self.create_copy_button(ERROR_MESSAGE)),
+                    .child(action)
+                    .child(self.create_copy_button(message)),
             )
             .dismiss_action(self.dismiss_error_button(cx))
     }

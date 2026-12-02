@@ -615,8 +615,6 @@ impl FileHandle for std::fs::File {
     }
 }
 
-pub struct RealWatcher {}
-
 const FILE_LOCK_INITIAL_RETRY_DELAY: Duration = Duration::from_millis(5);
 const FILE_LOCK_MAX_RETRY_DELAY: Duration = Duration::from_millis(250);
 
@@ -1588,17 +1586,6 @@ impl Fs for RealFs {
         rx.await.expect("Restore all never panics")?;
         self.trash.lock().remove(trash_id);
         Ok(restored_item_path)
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-impl Watcher for RealWatcher {
-    fn add(&self, _: &Path) -> Result<()> {
-        Ok(())
-    }
-
-    fn remove(&self, _: &Path) -> Result<()> {
-        Ok(())
     }
 }
 

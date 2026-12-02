@@ -21,8 +21,8 @@ use dap::messages::Response;
 use dap::requests::{Request, RunInTerminal, StartDebugging};
 use dap::transport::TcpTransport;
 use dap::{
-    Capabilities, ContinueArguments, EvaluateArgumentsContext, Module, Source, StackFrameId,
-    SteppingGranularity, StoppedEvent, VariableReference,
+    Capabilities, ContinueArguments, DapRegistry, EvaluateArgumentsContext, Module, Source,
+    StackFrameId, SteppingGranularity, StoppedEvent, VariableReference,
     client::{DebugAdapterClient, SessionId},
     messages::{Events, Message},
 };
@@ -175,6 +175,7 @@ pub struct RunningMode {
 pub struct SessionQuirks {
     pub compact: bool,
     pub prefer_thread_name: bool,
+    pub keep_session_on_last_child_exit: bool,
 }
 
 fn client_source(abs_path: &Path) -> dap::Source {
@@ -809,10 +810,16 @@ pub enum SessionEvent {
     HistoricSnapshotSelected,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionEndReason {
+    StopRequested,
+    AdapterTerminated,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionStateEvent {
     Running,
-    Shutdown,
+    Shutdown(SessionEndReason),
     Restart,
     SpawnChildSession {
         request: StartDebuggingRequestArguments,
@@ -914,6 +921,12 @@ impl Session {
         dap_store: WeakEntity<DapStore>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.quirks.keep_session_on_last_child_exit = cx
+            .try_global::<DapRegistry>()
+            .and_then(|registry| registry.adapter(&self.adapter.0))
+            .is_some_and(|adapter| {
+                adapter.keep_session_on_last_child_exit(&binary.request_args.configuration)
+            });
         let (message_tx, mut message_rx) = futures::channel::mpsc::unbounded();
         let (initialized_tx, initialized_rx) = futures::channel::oneshot::channel();
 
@@ -1544,7 +1557,8 @@ impl Session {
                 self.clear_active_debug_line(cx);
             }
             Events::Terminated(_) => {
-                self.shutdown(cx).detach();
+                self.end_session(SessionEndReason::AdapterTerminated, cx)
+                    .detach();
             }
             Events::Thread(event) => {
                 let thread_id = ThreadId(event.thread_id);
@@ -2243,6 +2257,14 @@ impl Session {
     }
 
     pub fn shutdown(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        self.end_session(SessionEndReason::StopRequested, cx)
+    }
+
+    pub(super) fn end_session(
+        &mut self,
+        reason: SessionEndReason,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         if self.is_session_terminated {
             return Task::ready(());
         }
@@ -2251,12 +2273,14 @@ impl Session {
         self.active_snapshot.thread_states.exit_all_threads();
         cx.notify();
 
+        let terminate_debuggee = reason == SessionEndReason::StopRequested;
         let task = match &mut self.state {
             SessionState::Running(_) => {
-                if self
-                    .capabilities
-                    .supports_terminate_request
-                    .unwrap_or_default()
+                if terminate_debuggee
+                    && self
+                        .capabilities
+                        .supports_terminate_request
+                        .unwrap_or_default()
                 {
                     self.request(
                         TerminateCommand {
@@ -2269,7 +2293,7 @@ impl Session {
                     self.request(
                         DisconnectCommand {
                             restart: Some(false),
-                            terminate_debuggee: Some(true),
+                            terminate_debuggee: Some(terminate_debuggee),
                             suspend_debuggee: Some(false),
                         },
                         Self::clear_active_debug_line_response,
@@ -2283,7 +2307,7 @@ impl Session {
             }
         };
 
-        cx.emit(SessionStateEvent::Shutdown);
+        cx.emit(SessionStateEvent::Shutdown(reason));
 
         cx.spawn(async move |this, cx| {
             task.await;
