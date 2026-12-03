@@ -10,7 +10,8 @@
   (#set! injection.language "markdown-inline"))
 
 ((html_block) @injection.content
-  (#set! injection.language "html"))
+  (#set! injection.language "html")
+  (#set! injection.combined))
 
 ((minus_metadata) @injection.content
   (#set! injection.language "yaml"))
