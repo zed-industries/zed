@@ -7119,7 +7119,7 @@ impl GitPanel {
             )
             .with_handle(self.commit_menu_handle.clone())
             .menu({
-                let git_panel = cx.entity();
+                let git_panel = cx.weak_entity();
                 let list_focus_handle = self.list_focus_handle.clone();
                 let has_previous_commit = self.head_commit(cx).is_some();
                 let amend = self.amend_pending();
@@ -7139,7 +7139,7 @@ impl GitPanel {
                                     IconPosition::Start,
                                     Some(Box::new(Amend)),
                                     {
-                                        let git_panel = git_panel.downgrade();
+                                        let git_panel = git_panel.clone();
                                         move |_, cx| {
                                             git_panel
                                                 .update(cx, |git_panel, cx| {
@@ -16288,6 +16288,24 @@ mod tests {
         });
         cx.dispatch_action(menu::Cancel);
         draw_panel_frames(cx);
+    }
+
+    #[gpui::test]
+    async fn test_closing_window_releases_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "first": "modified\n"}),
+            &[("first", StatusCode::Modified)],
+        )
+        .await;
+        let cx = &mut cx;
+        mount_git_panel(&workspace, &panel, cx);
+        let weak_project = project.downgrade();
+        drop((project, workspace, panel));
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert!(weak_project.upgrade().is_none());
     }
 
     #[gpui::test]
