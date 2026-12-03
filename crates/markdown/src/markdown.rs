@@ -21,7 +21,7 @@ use theme_settings::ThemeSettings;
 use util::maybe;
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::mem;
 use std::ops::Range;
@@ -526,6 +526,34 @@ pub struct Markdown {
     context_menu_selected_markdown: Option<SharedString>,
     search_highlights: Rc<[Range<usize>]>,
     active_search_highlight: Option<usize>,
+    root_block_layout: Rc<RefCell<RootBlockLayout>>,
+}
+
+/// Measured sizes of root blocks, used to skip laying out blocks that are far
+/// outside the scroll viewport. See [`MarkdownElement::cull_offscreen_root_blocks`].
+#[derive(Default)]
+struct RootBlockLayout {
+    /// Element width, rem size and font the sizes were measured with.
+    inputs: Option<(Pixels, Pixels, SharedString)>,
+    /// Size of each root block, keyed by the previous root block's key and its own
+    /// (see [`root_block_key`]). The gap above a block depends on both blocks' margins.
+    sizes: HashMap<(Option<u64>, u64), RootBlockSize>,
+    /// The element's height in the last frame. Once it is known, layout only reserves
+    /// this height, and the root blocks are built during prepaint, when the scroll
+    /// container has settled the viewport and scroll offset that decide what to skip.
+    height: Option<Pixels>,
+    /// During prepaint, the element's top edge in window coordinates.
+    element_top: Pixels,
+    /// During prepaint, the key and bottom edge of the root block prepainted last.
+    previous_block: Option<(u64, Pixels)>,
+}
+
+#[derive(Clone, Copy)]
+struct RootBlockSize {
+    height: Pixels,
+    /// Distance from the previous root block's bottom edge (or the element's top edge,
+    /// for the first block) to this block's top edge, after margins collapse.
+    gap_before: Pixels,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -737,6 +765,7 @@ impl Markdown {
             copied_code_blocks: HashSet::default(),
             wrapped_code_blocks: HashSet::default(),
             code_block_scroll_handles: BTreeMap::default(),
+            root_block_layout: Rc::default(),
             context_menu_link: None,
             context_menu_selected_text: None,
             context_menu_selected_markdown: None,
@@ -1855,6 +1884,7 @@ pub struct MarkdownElement {
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
     show_root_block_markers: bool,
+    cull_offscreen_root_blocks: bool,
     autoscroll: AutoscrollBehavior,
     /// Test-only hook to observe the laid-out text when this element is
     /// rendered beneath a view, where the layout state isn't otherwise
@@ -1882,6 +1912,7 @@ impl MarkdownElement {
             on_mermaid_zoom: None,
             image_resolver: None,
             show_root_block_markers: false,
+            cull_offscreen_root_blocks: false,
             autoscroll: AutoscrollBehavior::Propagate,
             #[cfg(test)]
             on_render: None,
@@ -1985,6 +2016,18 @@ impl MarkdownElement {
 
     pub fn show_root_block_markers(mut self) -> Self {
         self.show_root_block_markers = true;
+        self
+    }
+
+    /// Replaces root blocks that are more than a viewport away from the visible area
+    /// with empty spacers of their last measured height, so scrolling a long document
+    /// only lays out and paints what is near the viewport. Requires
+    /// [`Self::show_root_block_markers`] and [`Self::scroll_handle`].
+    ///
+    /// The blocks are laid out during prepaint, in the width the parent gives the
+    /// element, so that width must not depend on the element's content.
+    pub fn cull_offscreen_root_blocks(mut self) -> Self {
+        self.cull_offscreen_root_blocks = true;
         self
     }
 
@@ -2620,6 +2663,93 @@ impl MarkdownElement {
         });
     }
 
+    /// The scroll container's handle, if offscreen root blocks are culled.
+    fn culling_scroll_handle(&self) -> Option<&ScrollHandle> {
+        if !self.cull_offscreen_root_blocks || !self.show_root_block_markers {
+            return None;
+        }
+        match &self.autoscroll {
+            AutoscrollBehavior::Controlled(scroll_handle) => Some(scroll_handle),
+            AutoscrollBehavior::Propagate => None,
+        }
+    }
+
+    /// Decides which root blocks can be skipped this frame. Returns `None` when culling
+    /// is off; otherwise root blocks are measured, and skipped only when it is safe.
+    ///
+    /// `bounds` are the element's bounds during prepaint, after the scroll container
+    /// has settled its own bounds and scroll offset. Nothing is skipped without them.
+    fn root_block_culling(
+        &self,
+        bounds: Option<Bounds<Pixels>>,
+        cx: &App,
+    ) -> Option<RootBlockCulling> {
+        let scroll_handle = self.culling_scroll_handle()?;
+        let markdown = self.markdown.read(cx);
+        let layout = markdown.root_block_layout.clone();
+
+        // Autoscroll, heading links, selections and copying all need the text of
+        // every block, so lay out the whole document while any of them is active.
+        let needs_full_text = markdown.autoscroll_request.is_some()
+            || markdown.pending_autoscroll.is_some()
+            || markdown.pending_heading_scroll.is_some()
+            || markdown.selection.pending
+            || markdown.selection.start < markdown.selection.end;
+        let viewport = scroll_handle.bounds();
+        let visible = bounds
+            .filter(|_| !needs_full_text && viewport.size.height > Pixels::ZERO)
+            .map(|bounds| {
+                let margin = viewport.size.height;
+                (viewport.top() - margin - bounds.top())
+                    ..(viewport.bottom() + margin - bounds.top())
+            });
+
+        let parsed_markdown = &markdown.parsed_markdown;
+        let first_block_start = parsed_markdown.first_rendered_block_start();
+        let markdown_end = parsed_markdown
+            .events
+            .last()
+            .map_or(0, |(range, _)| range.end);
+        let mut blocks = Vec::<RootBlock>::new();
+        for (event_index, (range, event)) in parsed_markdown.events.iter().enumerate() {
+            let may_resize = match event {
+                MarkdownEvent::RootStart => {
+                    blocks.push(RootBlock {
+                        event_index,
+                        key: root_block_key(
+                            &parsed_markdown.source[range.clone()],
+                            range.start == first_block_start,
+                            range.end == markdown_end,
+                        ),
+                        may_resize: false,
+                    });
+                    false
+                }
+                MarkdownEvent::Start(MarkdownTag::Image { .. }) => true,
+                MarkdownEvent::Start(MarkdownTag::HtmlBlock) => {
+                    let html = &parsed_markdown.source[range.clone()];
+                    html.as_bytes()
+                        .windows(4)
+                        .any(|tag| tag.eq_ignore_ascii_case(b"<img"))
+                }
+                MarkdownEvent::Start(MarkdownTag::CodeBlock { .. }) => {
+                    markdown.options.render_mermaid_diagrams
+                        && parsed_markdown.mermaid_diagrams.contains_key(&range.start)
+                }
+                _ => false,
+            };
+            if may_resize && let Some(block) = blocks.last_mut() {
+                block.may_resize = true;
+            }
+        }
+        let plan = plan_root_blocks(&blocks, &layout.borrow().sizes, visible);
+        Some(RootBlockCulling {
+            layout,
+            plan,
+            current: None,
+        })
+    }
+
     fn autoscroll(
         &self,
         rendered_text: &RenderedText,
@@ -2695,28 +2825,15 @@ impl Styled for MarkdownElement {
     }
 }
 
-impl Element for MarkdownElement {
-    type RequestLayoutState = RenderedMarkdown;
-    type PrepaintState = Hitbox;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
+impl MarkdownElement {
+    /// Builds the element tree for the parsed markdown, skipping the root blocks that
+    /// `culling` plans to skip.
+    fn render_markdown(
+        &self,
+        mut culling: Option<RootBlockCulling>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        self.markdown
-            .update(cx, |markdown, cx| markdown.ensure_parsed(cx));
-
+    ) -> RenderedMarkdown {
         let highlights = {
             let markdown = self.markdown.read(cx);
             let colors = cx.theme().colors();
@@ -2766,8 +2883,15 @@ impl Element for MarkdownElement {
         let mut handled_html_block = false;
         let mut rendered_mermaid_block = false;
         let mut rendered_metadata_block = false;
+        let mut skipping_root_block = false;
         for (index, (range, event)) in parsed_markdown.events.iter().enumerate() {
             let event_index = MarkdownEventIndex(index);
+            if skipping_root_block {
+                if matches!(event, MarkdownEvent::RootEnd(_)) {
+                    skipping_root_block = false;
+                }
+                continue;
+            }
             // Skip alt text for images that rendered
             if let Some(current_img_block_range) = &current_img_block_range
                 && current_img_block_range.end > range.end
@@ -2800,15 +2924,36 @@ impl Element for MarkdownElement {
             match event {
                 MarkdownEvent::RootStart => {
                     if self.show_root_block_markers {
+                        if let Some(culling) = culling.as_mut() {
+                            match culling.plan.get(&index) {
+                                Some(RootBlockPlan::Render(measure)) => {
+                                    culling.current = Some(*measure);
+                                }
+                                Some(RootBlockPlan::Spacer(spacer)) => {
+                                    builder.push_root_spacer(*spacer);
+                                    skipping_root_block = true;
+                                    continue;
+                                }
+                                Some(RootBlockPlan::Skip) => {
+                                    skipping_root_block = true;
+                                    continue;
+                                }
+                                None => {}
+                            }
+                        }
                         builder.push_root_block(range, markdown_end);
                     }
                 }
                 MarkdownEvent::RootEnd(root_block_index) => {
                     if self.show_root_block_markers {
+                        let measure = culling.as_mut().and_then(|culling| {
+                            Some((culling.current.take()?, culling.layout.clone()))
+                        });
                         builder.pop_root_block(
                             active_root_block == Some(*root_block_index),
                             cx.theme().colors().border,
                             cx.theme().colors().border_variant,
+                            measure,
                         );
                     }
                 }
@@ -3512,11 +3657,51 @@ impl Element for MarkdownElement {
             self.markdown
                 .update(cx, |markdown, _| markdown.clear_code_block_scroll_handles());
         }
-        let mut rendered_markdown = builder.build();
+        let rendered_markdown = builder.build();
         #[cfg(test)]
         if let Some(on_render) = self.on_render.as_ref() {
             on_render(rendered_markdown.text.clone());
         }
+        rendered_markdown
+    }
+}
+
+impl Element for MarkdownElement {
+    type RequestLayoutState = RenderedMarkdown;
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        self.markdown
+            .update(cx, |markdown, cx| markdown.ensure_parsed(cx));
+
+        let reserved_height = self
+            .culling_scroll_handle()
+            .and_then(|_| self.markdown.read(cx).root_block_layout.borrow().height);
+        if let Some(reserved_height) = reserved_height {
+            let mut style = gpui::Style::default();
+            style.size.height = reserved_height.into();
+            return (
+                window.request_layout(style, [], cx),
+                RenderedMarkdown::deferred(),
+            );
+        }
+
+        let culling = self.root_block_culling(None, cx);
+        let mut rendered_markdown = self.render_markdown(culling, window, cx);
         let child_layout_id = rendered_markdown.element.request_layout(window, cx);
         let layout_id = window.request_layout(gpui::Style::default(), [child_layout_id], cx);
         (layout_id, rendered_markdown)
@@ -3536,7 +3721,58 @@ impl Element for MarkdownElement {
         window.set_view_id(self.markdown.entity_id());
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        rendered_markdown.element.prepaint(window, cx);
+        let root_block_layout = self
+            .culling_scroll_handle()
+            .map(|_| self.markdown.read(cx).root_block_layout.clone());
+        if let Some(layout) = &root_block_layout {
+            let inputs = (
+                bounds.size.width,
+                window.rem_size(),
+                self.style.base_text_style.font_family.clone(),
+            );
+            let mut layout = layout.borrow_mut();
+            if layout.inputs.as_ref() != Some(&inputs) {
+                layout.inputs = Some(inputs);
+                layout.sizes.clear();
+            }
+            layout.element_top = bounds.origin.y;
+            layout.previous_block = None;
+        }
+
+        let height = if rendered_markdown.deferred {
+            let culling = self.root_block_culling(Some(bounds), cx);
+            *rendered_markdown = self.render_markdown(culling, window, cx);
+            let size = rendered_markdown.element.layout_as_root(
+                size(
+                    gpui::AvailableSpace::Definite(bounds.size.width),
+                    gpui::AvailableSpace::MinContent,
+                ),
+                window,
+                cx,
+            );
+            rendered_markdown
+                .element
+                .prepaint_at(bounds.origin, window, cx);
+            size.height
+        } else {
+            rendered_markdown.element.prepaint(window, cx);
+            bounds.size.height
+        };
+        if let Some(layout) = &root_block_layout {
+            let mut layout = layout.borrow_mut();
+            match layout.height {
+                // Skipping blocks can change the sum of their heights by a rounding error.
+                Some(reserved_height) if (height - reserved_height).abs() < px(0.5) => {}
+                Some(_) => {
+                    // The scroll container was laid out around the height reserved for
+                    // this frame, so it needs another frame to use the new one.
+                    layout.height = Some(height);
+                    window.request_animation_frame();
+                }
+                None => layout.height = Some(height),
+            }
+        }
+
         self.autoscroll(&rendered_markdown.text, window, cx);
         hitbox
     }
@@ -4186,11 +4422,26 @@ impl MarkdownElementBuilder {
         }
     }
 
+    /// Stands in for skipped root blocks. Its margins equal the gaps around them, so
+    /// they collapse with the neighbors' margins into the same gaps as before.
+    fn push_root_spacer(&mut self, spacer: RootBlockSpacer) {
+        self.flush_text();
+        self.append_child(
+            div()
+                .w_full()
+                .h(spacer.height)
+                .mt(spacer.gap_before)
+                .mb(spacer.gap_after)
+                .into_any_element(),
+        );
+    }
+
     fn pop_root_block(
         &mut self,
         is_active: bool,
         active_gutter_color: Hsla,
         hovered_gutter_color: Hsla,
+        measure: Option<(RootBlockMeasure, Rc<RefCell<RootBlockLayout>>)>,
     ) {
         self.pop_div();
         self.modify_current_div(|el| {
@@ -4212,7 +4463,20 @@ impl MarkdownElementBuilder {
                     .top_0(),
             )
         });
-        self.pop_div();
+        let Some((measure, layout)) = measure else {
+            self.pop_div();
+            return;
+        };
+        self.flush_text();
+        let child = self.div_stack.pop().unwrap().div.into_any_element();
+        self.append_child(
+            MeasuredRootBlock {
+                measure,
+                layout,
+                child,
+            }
+            .into_any_element(),
+        );
     }
 
     fn pop_div(&mut self) {
@@ -4503,7 +4767,221 @@ impl MarkdownElementBuilder {
                 image_links: self.rendered_image_links.into(),
                 footnote_refs: self.rendered_footnote_refs.into(),
             },
+            deferred: false,
         }
+    }
+}
+
+struct RootBlockCulling {
+    layout: Rc<RefCell<RootBlockLayout>>,
+    /// What to do with each root block, keyed by the index of its `RootStart` event.
+    plan: HashMap<usize, RootBlockPlan>,
+    /// The root block being built, if it is laid out.
+    current: Option<RootBlockMeasure>,
+}
+
+enum RootBlockPlan {
+    Render(RootBlockMeasure),
+    /// The first of a run of skipped root blocks, replaced by one spacer.
+    Spacer(RootBlockSpacer),
+    /// A later block in a run of skipped root blocks.
+    Skip,
+}
+
+#[derive(Clone, Copy)]
+struct RootBlockMeasure {
+    previous_key: Option<u64>,
+    key: u64,
+    /// Whether the previous root block is laid out in the same frame, so the gap
+    /// between the two can be measured.
+    measure_gap: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RootBlockSpacer {
+    gap_before: Pixels,
+    height: Pixels,
+    gap_after: Pixels,
+}
+
+struct RootBlock {
+    /// The index of the block's `RootStart` event.
+    event_index: usize,
+    key: u64,
+    /// Whether the block's height can change while its source stays the same, as its
+    /// images or mermaid diagrams load. A skipped block is not measured again, so
+    /// these blocks are never skipped.
+    may_resize: bool,
+}
+
+/// Chooses which root blocks to skip. Blocks are skipped only when they lie outside
+/// `visible` and the positions of every block above them and the size of the block
+/// below them are known.
+fn plan_root_blocks(
+    blocks: &[RootBlock],
+    sizes: &HashMap<(Option<u64>, u64), RootBlockSize>,
+    visible: Option<Range<Pixels>>,
+) -> HashMap<usize, RootBlockPlan> {
+    let previous_key = |ix: usize| ix.checked_sub(1).map(|previous| blocks[previous].key);
+    let known_sizes = (0..blocks.len())
+        .map(|ix| sizes.get(&(previous_key(ix), blocks[ix].key)).copied())
+        .collect::<Vec<_>>();
+
+    let mut tops = vec![Pixels::ZERO; blocks.len()];
+    let mut skipped = vec![false; blocks.len()];
+    if let Some(visible) = visible {
+        let mut bottom = Pixels::ZERO;
+        for (ix, size) in known_sizes.iter().enumerate() {
+            // Positions below an unmeasured block are unknown until it is laid out.
+            let Some(size) = size else {
+                break;
+            };
+            let top = bottom + size.gap_before;
+            bottom = top + size.height;
+            tops[ix] = top;
+            // A spacer needs the gap below the last block it replaces.
+            let next_known = known_sizes.get(ix + 1).is_none_or(Option::is_some);
+            skipped[ix] = next_known
+                && !blocks[ix].may_resize
+                && size.height > Pixels::ZERO
+                && (bottom < visible.start || top > visible.end);
+        }
+    }
+
+    let mut plan = HashMap::default();
+    let mut ix = 0;
+    while ix < blocks.len() {
+        if !skipped[ix] {
+            let measure = RootBlockMeasure {
+                previous_key: previous_key(ix),
+                key: blocks[ix].key,
+                measure_gap: ix == 0 || !skipped[ix - 1],
+            };
+            plan.insert(blocks[ix].event_index, RootBlockPlan::Render(measure));
+            ix += 1;
+            continue;
+        }
+        let first = ix;
+        while skipped.get(ix + 1).copied().unwrap_or(false) {
+            ix += 1;
+            plan.insert(blocks[ix].event_index, RootBlockPlan::Skip);
+        }
+        let last = ix;
+        let last_size = known_sizes[last].unwrap_or(RootBlockSize {
+            height: Pixels::ZERO,
+            gap_before: Pixels::ZERO,
+        });
+        let spacer = RootBlockSpacer {
+            // The first block's top margin is removed, so the spacer starts at the top.
+            gap_before: if first == 0 {
+                Pixels::ZERO
+            } else {
+                known_sizes[first].map_or(Pixels::ZERO, |size| size.gap_before)
+            },
+            height: tops[last] + last_size.height - tops[first],
+            gap_after: known_sizes
+                .get(last + 1)
+                .copied()
+                .flatten()
+                .map_or(Pixels::ZERO, |size| size.gap_before),
+        };
+        plan.insert(blocks[first].event_index, RootBlockPlan::Spacer(spacer));
+        ix += 1;
+    }
+    plan
+}
+
+fn root_block_key(source: &str, is_first: bool, is_last: bool) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = collections::FxHasher::default();
+    source.hash(&mut hasher);
+    is_first.hash(&mut hasher);
+    is_last.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Records the laid-out size of a root block for [`RootBlockCulling`].
+struct MeasuredRootBlock {
+    measure: RootBlockMeasure,
+    layout: Rc<RefCell<RootBlockLayout>>,
+    child: AnyElement,
+}
+
+impl Element for MeasuredRootBlock {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        {
+            let RootBlockMeasure {
+                previous_key,
+                key,
+                measure_gap,
+            } = self.measure;
+            let mut layout = self.layout.borrow_mut();
+            let size_key = (previous_key, key);
+            let previous_bottom = match previous_key {
+                None => Some(layout.element_top),
+                Some(previous_key) if measure_gap => layout
+                    .previous_block
+                    .filter(|(key, _)| *key == previous_key)
+                    .map(|(_, bottom)| bottom),
+                Some(_) => None,
+            };
+            let gap_before = previous_bottom
+                .map(|bottom| bounds.top() - bottom)
+                .or_else(|| layout.sizes.get(&size_key).map(|size| size.gap_before));
+            if let Some(gap_before) = gap_before {
+                layout.sizes.insert(
+                    size_key,
+                    RootBlockSize {
+                        height: bounds.size.height,
+                        gap_before,
+                    },
+                );
+            }
+            layout.previous_block = Some((key, bounds.bottom()));
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
     }
 }
 
@@ -4967,6 +5445,24 @@ fn source_index_for_rendered(mappings: &[SourceMapping], rendered_index: usize) 
 pub struct RenderedMarkdown {
     element: AnyElement,
     text: RenderedText,
+    /// Whether layout only reserved the element's height, leaving the markdown to be
+    /// rendered during prepaint.
+    deferred: bool,
+}
+
+impl RenderedMarkdown {
+    fn deferred() -> Self {
+        Self {
+            element: gpui::Empty.into_any_element(),
+            text: RenderedText {
+                lines: Rc::default(),
+                links: Rc::default(),
+                image_links: Rc::default(),
+                footnote_refs: Rc::default(),
+            },
+            deferred: true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -5888,6 +6384,377 @@ mod tests {
             markdown.toggle_code_block_wrap(0);
             assert!(markdown.code_block_scroll_handle(0).is_some());
         });
+    }
+
+    struct CullingTestView {
+        markdown: Entity<Markdown>,
+        scroll_handle: ScrollHandle,
+        rendered_text: Rc<RefCell<Option<RenderedText>>>,
+        /// What every image in the document resolves to, once it has loaded.
+        image: Rc<RefCell<Option<Arc<RenderImage>>>>,
+        cull_offscreen_root_blocks: bool,
+    }
+
+    impl Render for CullingTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use gpui::{
+                InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+                Styled as _, div,
+            };
+
+            let rendered_text = self.rendered_text.clone();
+            let image = self.image.clone();
+            let mut markdown_element =
+                MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
+                    .show_root_block_markers()
+                    .scroll_handle(self.scroll_handle.clone())
+                    .image_resolver(move |_, _| {
+                        Some(match image.borrow().clone() {
+                            Some(image) => ImageSource::Render(image),
+                            None => ImageSource::Custom(Arc::new(|_, _| None)),
+                        })
+                    })
+                    .on_render(move |text| *rendered_text.borrow_mut() = Some(text));
+            if self.cull_offscreen_root_blocks {
+                markdown_element = markdown_element.cull_offscreen_root_blocks();
+            }
+            div()
+                .id("scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll_handle)
+                .child(markdown_element)
+        }
+    }
+
+    /// A document in a 600x400 scroll container, which culls offscreen root blocks
+    /// unless created with [`Self::without_culling`].
+    struct CullingTest<'a> {
+        cx: &'a mut VisualTestContext,
+        view: Entity<CullingTestView>,
+        markdown: Entity<Markdown>,
+        scroll_handle: ScrollHandle,
+        rendered_text: Rc<RefCell<Option<RenderedText>>>,
+        image: Rc<RefCell<Option<Arc<RenderImage>>>>,
+    }
+
+    impl<'a> CullingTest<'a> {
+        fn new(source: String, cx: &'a mut TestAppContext) -> Self {
+            Self::build(source, true, cx)
+        }
+
+        fn without_culling(source: String, cx: &'a mut TestAppContext) -> Self {
+            Self::build(source, false, cx)
+        }
+
+        fn build(
+            source: String,
+            cull_offscreen_root_blocks: bool,
+            cx: &'a mut TestAppContext,
+        ) -> Self {
+            ensure_theme_initialized(cx);
+            let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+            cx.run_until_parked();
+
+            let scroll_handle = ScrollHandle::new();
+            let rendered_text = Rc::new(RefCell::new(None));
+            let image = Rc::new(RefCell::new(None));
+            let (view, cx) = cx.add_window_view({
+                let markdown = markdown.clone();
+                let scroll_handle = scroll_handle.clone();
+                let rendered_text = rendered_text.clone();
+                let image = image.clone();
+                move |_, _| CullingTestView {
+                    markdown,
+                    scroll_handle,
+                    rendered_text,
+                    image,
+                    cull_offscreen_root_blocks,
+                }
+            });
+            cx.simulate_resize(size(px(600.), px(400.)));
+            cx.run_until_parked();
+
+            let mut this = Self {
+                cx,
+                view,
+                markdown,
+                scroll_handle,
+                rendered_text,
+                image,
+            };
+            // Every block is laid out and measured before any of them is skipped.
+            this.redraw();
+            this
+        }
+
+        /// Headings and paragraphs have different margins, which collapse between blocks.
+        fn headings_and_paragraphs() -> String {
+            (0..100)
+                .map(|ix| format!("# Heading {ix}\n\nParagraph {ix}\n\n"))
+                .collect()
+        }
+
+        /// Draws exactly one frame.
+        fn redraw(&mut self) {
+            let view = self.view.clone();
+            self.cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+            self.cx.run_until_parked();
+        }
+
+        fn scroll_to(&mut self, offset: Pixels) {
+            self.scroll_handle.set_offset(point(px(0.), -offset));
+            self.redraw();
+            self.redraw();
+        }
+
+        /// Selecting text lays out every block, because copying needs all of the text.
+        fn select(&mut self, range: Range<usize>) {
+            self.markdown.update(self.cx, |markdown, cx| {
+                markdown.selection.start = range.start;
+                markdown.selection.end = range.end;
+                cx.notify();
+            });
+            self.redraw();
+        }
+
+        fn select_all(&mut self) {
+            let len = self
+                .markdown
+                .read_with(self.cx, |markdown, _| markdown.source().len());
+            self.select(0..len);
+        }
+
+        fn with_rendered_text<R>(&self, f: impl FnOnce(&RenderedText) -> R) -> R {
+            f(self
+                .rendered_text
+                .borrow()
+                .as_ref()
+                .expect("markdown should be rendered"))
+        }
+
+        /// Whether a line with exactly this text was laid out in the last frame.
+        fn is_rendered(&self, text: &str) -> bool {
+            self.with_rendered_text(|rendered_text| {
+                rendered_text
+                    .lines
+                    .iter()
+                    .any(|line| line.layout.wrapped_text() == text)
+            })
+        }
+
+        /// The source range and top edge of the first line laid out in the last frame.
+        fn first_rendered_line(&self) -> (Range<usize>, Pixels) {
+            self.with_rendered_text(|rendered_text| {
+                let line = rendered_text
+                    .lines
+                    .iter()
+                    .find(|line| !line.source_mappings.is_empty())
+                    .expect("some text should be rendered");
+                let range = line.source_mappings[0].source_index..line.source_end;
+                let top = rendered_text.bounds_for_source_range(range.clone())[0].top();
+                (range, top)
+            })
+        }
+
+        fn top_of(&self, range: Range<usize>) -> Pixels {
+            self.with_rendered_text(|rendered_text| {
+                rendered_text.bounds_for_source_range(range)[0].top()
+            })
+        }
+
+        /// The top edge of the first line and the bottom edge of the last line laid out
+        /// in the last frame.
+        fn rendered_extent(&self) -> Range<Pixels> {
+            self.with_rendered_text(|rendered_text| {
+                let bounds = rendered_text
+                    .lines
+                    .iter()
+                    .filter(|line| !line.source_mappings.is_empty())
+                    .flat_map(|line| {
+                        let range = line.source_mappings[0].source_index..line.source_end;
+                        rendered_text.bounds_for_source_range(range)
+                    })
+                    .collect::<Vec<_>>();
+                let top = bounds.iter().map(|bounds| bounds.top()).min();
+                let bottom = bounds.iter().map(|bounds| bounds.bottom()).max();
+                top.expect("some text should be rendered")
+                    ..bottom.expect("some text should be rendered")
+            })
+        }
+
+        fn assert_max_offset(&self, expected: Point<Pixels>) {
+            let actual = self.scroll_handle.max_offset();
+            assert!(
+                (actual.y - expected.y).abs() < px(0.5),
+                "scroll height changed: {actual:?} != {expected:?}"
+            );
+        }
+
+        /// Asserts that the text laid out in the last frame is where a layout of every
+        /// block puts it, and that the scroll height is the same.
+        fn assert_matches_full_layout(&mut self, context: &str) {
+            let max_offset = self.scroll_handle.max_offset();
+            let (range, culled_top) = self.first_rendered_line();
+            self.select_all();
+            self.assert_max_offset(max_offset);
+            let full_top = self.top_of(range);
+            assert!(
+                (culled_top - full_top).abs() < px(0.5),
+                "visible text moved {context}: {culled_top:?} != {full_top:?}"
+            );
+            self.select(0..0);
+        }
+    }
+
+    #[gpui::test]
+    fn test_cull_offscreen_root_blocks(cx: &mut TestAppContext) {
+        let mut test = CullingTest::new(CullingTest::headings_and_paragraphs(), cx);
+        let full_max_offset = test.scroll_handle.max_offset();
+        assert!(full_max_offset.y > px(2000.));
+
+        // Blocks far below the viewport are skipped, but the total height stays the same.
+        test.redraw();
+        assert!(test.is_rendered("Paragraph 0"));
+        assert!(!test.is_rendered("Paragraph 99"));
+        test.assert_max_offset(full_max_offset);
+
+        // In the middle, blocks on both sides are skipped and the visible ones stay where
+        // a full layout puts them. Scroll in small steps so that headings and paragraphs
+        // (whose margins differ) both end up next to the spacers.
+        for step in 0..8 {
+            test.scroll_to(full_max_offset.y / 2. + px(step as f32 * 20.));
+            assert!(!test.is_rendered("Paragraph 0"));
+            assert!(!test.is_rendered("Paragraph 99"));
+            test.assert_max_offset(full_max_offset);
+            let (range, culled_top) = test.first_rendered_line();
+
+            // A selection needs the text of every block, so nothing is skipped.
+            test.select_all();
+            assert!(test.is_rendered("Paragraph 0"));
+            assert!(test.is_rendered("Paragraph 99"));
+            test.assert_max_offset(full_max_offset);
+            let full_top = test.top_of(range);
+            assert!(
+                (culled_top - full_top).abs() < px(0.5),
+                "visible text moved at step {step}: {culled_top:?} != {full_top:?}"
+            );
+            test.select(0..0);
+        }
+    }
+
+    #[gpui::test]
+    fn test_cull_offscreen_root_blocks_matches_unculled_layout(cx: &mut TestAppContext) {
+        let source = CullingTest::headings_and_paragraphs();
+        let (max_offset, offset, range, culled_top) = {
+            let mut test = CullingTest::new(source.clone(), cx);
+            let max_offset = test.scroll_handle.max_offset();
+            let offset = max_offset.y / 2.;
+            test.scroll_to(offset);
+            assert!(!test.is_rendered("Paragraph 0"));
+            let (range, culled_top) = test.first_rendered_line();
+            (max_offset, offset, range, culled_top)
+        };
+
+        let mut test = CullingTest::without_culling(source, cx);
+        test.assert_max_offset(max_offset);
+        test.scroll_to(offset);
+        assert!(test.is_rendered("Paragraph 0"));
+        let unculled_top = test.top_of(range);
+        assert!(
+            (culled_top - unculled_top).abs() < px(0.5),
+            "culling moved the text: {culled_top:?} != {unculled_top:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn test_cull_offscreen_root_blocks_after_scroll_jump(cx: &mut TestAppContext) {
+        let mut test = CullingTest::new(CullingTest::headings_and_paragraphs(), cx);
+        test.redraw();
+        assert!(test.is_rendered("Paragraph 0"));
+        assert!(!test.is_rendered("Paragraph 99"));
+
+        // The scroll container applies these jumps while it prepaints, after layout. The
+        // blocks at the new position must be laid out in that same frame.
+        test.scroll_handle.scroll_to_bottom();
+        test.redraw();
+        let viewport = test.scroll_handle.bounds();
+        assert_eq!(
+            test.scroll_handle.offset().y,
+            -test.scroll_handle.max_offset().y
+        );
+        assert!(test.is_rendered("Paragraph 99"));
+        assert!(!test.is_rendered("Paragraph 0"));
+        assert!(test.rendered_extent().start <= viewport.top());
+        test.assert_matches_full_layout("after jumping to the bottom");
+
+        test.scroll_handle.scroll_to_item(0);
+        test.redraw();
+        assert_eq!(test.scroll_handle.offset().y, px(0.));
+        assert!(test.is_rendered("Paragraph 0"));
+        assert!(!test.is_rendered("Paragraph 99"));
+        assert!(test.rendered_extent().end >= viewport.bottom());
+        test.assert_matches_full_layout("after jumping to the top");
+    }
+
+    #[gpui::test]
+    fn test_cull_offscreen_root_blocks_after_resize(cx: &mut TestAppContext) {
+        let mut test = CullingTest::new(CullingTest::headings_and_paragraphs(), cx);
+        test.scroll_to(test.scroll_handle.max_offset().y / 2.);
+        assert!(!test.is_rendered("Paragraph 0"));
+        assert!(!test.is_rendered("Paragraph 99"));
+
+        // The viewport grows past the blocks that were laid out around the old one. The
+        // blocks it uncovers must be laid out in that same frame.
+        test.cx.simulate_resize(size(px(600.), px(1300.)));
+        test.cx.run_until_parked();
+        let viewport = test.scroll_handle.bounds();
+        assert_eq!(viewport.size.height, px(1300.));
+        let rendered = test.rendered_extent();
+        assert!(
+            rendered.start <= viewport.top() && rendered.end >= viewport.bottom(),
+            "rendered {rendered:?} does not cover the viewport {viewport:?}"
+        );
+        assert!(!test.is_rendered("Paragraph 0"));
+        test.assert_matches_full_layout("after growing the window");
+    }
+
+    #[gpui::test]
+    fn test_cull_offscreen_root_blocks_with_late_image(cx: &mut TestAppContext) {
+        let source = format!(
+            "Figure ![image](image.png)\n\n{}",
+            CullingTest::headings_and_paragraphs()
+        );
+        let mut test = CullingTest::new(source, cx);
+
+        // Scroll to the end while the image is still loading, far above the viewport.
+        let max_offset_while_loading = test.scroll_handle.max_offset();
+        test.scroll_to(max_offset_while_loading.y);
+        assert!(!test.is_rendered("Paragraph 0"));
+        assert!(test.is_rendered("Paragraph 99"));
+
+        // The image loads, which makes its block taller although its source is the same.
+        let image = image::ImageBuffer::from_pixel(10, 300, image::Rgba([0, 0, 0, 255]));
+        *test.image.borrow_mut() = Some(Arc::new(RenderImage::new(SmallVec::from_elem(
+            image::Frame::new(image),
+            1,
+        ))));
+        test.redraw();
+        test.redraw();
+        assert!(!test.is_rendered("Paragraph 0"));
+        assert!(
+            test.scroll_handle.max_offset().y > max_offset_while_loading.y + px(100.),
+            "the scroll height should include the loaded image"
+        );
+        test.assert_matches_full_layout("after the image loaded");
+
+        // Scrolling back up to the image must not move the text below it.
+        let max_offset = test.scroll_handle.max_offset();
+        for step in (0..8).rev() {
+            test.scroll_to(max_offset.y * step as f32 / 8.);
+            test.assert_max_offset(max_offset);
+            test.assert_matches_full_layout(&format!("at step {step}"));
+        }
     }
 
     #[gpui::test]
