@@ -2683,8 +2683,8 @@ mod tests {
                 RemoteEnvironment::posix_script()
             );
             let output = smol::block_on(
-                util::command::new_command("/bin/bash")
-                    .args(["--posix", "-e", "-c", &script])
+                util::command::new_command("/bin/sh")
+                    .args(["-e", "-c", &script])
                     .output(),
             )?;
             assert!(
