@@ -11019,7 +11019,18 @@ pub async fn restore_local_workspace_in_window(
     multi_workspace: &SerializedMultiWorkspace,
     app_state: Arc<AppState>,
     cx: &mut AsyncApp,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    let placeholder_is_active = |cx: &AsyncApp| {
+        window_handle.read_with(cx, |multi_workspace, _| {
+            multi_workspace.is_active_restore_placeholder()
+        })
+    };
+
+    if !placeholder_is_active(cx)? {
+        finish_workspace_restore(window_handle, cx).await?;
+        return Ok(false);
+    }
+
     let SerializedMultiWorkspace {
         active_workspace,
         state,
@@ -11039,6 +11050,9 @@ pub async fn restore_local_workspace_in_window(
     if let Err(error) = &workspace_result {
         log::error!("Failed to restore active workspace: {error:#}");
         for key in &state.project_groups {
+            if !placeholder_is_active(cx)? {
+                break;
+            }
             let key: ProjectGroupKey = key.clone().into();
             let paths = key.path_list().paths().to_vec();
             match cx
@@ -11063,13 +11077,23 @@ pub async fn restore_local_workspace_in_window(
             }
         }
     }
+
     // REVIEW: Make the restored workspace visible only once its content is ready.
     // Until then the placeholder can accept input and supply the window chrome.
-    let result = workspace_result?;
+    let restored =
+        window_handle.update(cx, |multi_workspace, window, cx| match workspace_result {
+            Ok(result) => {
+                Ok(multi_workspace.activate_restored_workspace(result.workspace, window, cx))
+            }
+            Err(_) if !multi_workspace.is_active_restore_placeholder() => Ok(false),
+            Err(error) => Err(error),
+        })??;
 
-    window_handle.update(cx, |multi_workspace, window, cx| {
-        multi_workspace.activate(result.workspace, None, window, cx);
-    })
+    if !restored {
+        finish_workspace_restore(window_handle, cx).await?;
+    }
+
+    Ok(restored)
 }
 
 pub fn open_saved_workspace(
@@ -20338,6 +20362,88 @@ mod tests {
                 "panel should still be zoomed after switching back"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_startup_restore_keeps_workspace_selected_during_loading(cx: &mut TestAppContext) {
+        init_test(cx);
+        let app_state = cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(settings::SaturatingBool(true));
+                });
+            });
+            AppState::test(cx)
+        });
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(path!("/saved-project"), json!({})).await;
+        fs.insert_tree(path!("/selected-project"), json!({})).await;
+        let saved = SerializedMultiWorkspace {
+            active_workspace: SessionWorkspace {
+                workspace_id: WorkspaceId::from_i64(0),
+                location: SerializedWorkspaceLocation::Local,
+                paths: PathList::new(&[path!("/saved-project")]),
+                window_id: None,
+            },
+            state: Default::default(),
+        };
+        let window = cx
+            .update(|cx| create_workspace_window(&saved, app_state.clone(), cx))
+            .unwrap();
+        let selected = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    vec![PathBuf::from(path!("/selected-project"))],
+                    app_state.clone(),
+                    Some(window),
+                    None,
+                    None,
+                    OpenMode::Restore,
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .workspace;
+        let _select_during_restore = cx.update(|cx| {
+            let selected = selected.clone();
+            cx.observe_new::<Workspace>(move |_, _, cx| {
+                let selected = selected.clone();
+                cx.defer(move |cx| {
+                    window
+                        .update(cx, |multi_workspace, window, cx| {
+                            assert!(!multi_workspace.multi_workspace_enabled(cx));
+                            multi_workspace.activate(selected.clone(), None, window, cx);
+                            selected.update(cx, |workspace, cx| {
+                                let draft = cx.new(|cx| TestItem::new(cx).with_dirty(true));
+                                workspace.add_item_to_active_pane(
+                                    Box::new(draft),
+                                    None,
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .unwrap();
+                });
+            })
+        });
+
+        assert!(
+            !restore_local_workspace_in_window(window, &saved, app_state, &mut cx.to_async())
+                .await
+                .unwrap()
+        );
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(multi_workspace.workspace(), &selected);
+                assert_eq!(multi_workspace.workspaces().count(), 1);
+                assert!(!multi_workspace.has_pending_restore());
+                assert!(selected.read(cx).session_id().is_some());
+                assert!(selected.read(cx).active_item(cx).unwrap().is_dirty(cx));
+            })
+            .unwrap();
     }
 
     #[gpui::test]

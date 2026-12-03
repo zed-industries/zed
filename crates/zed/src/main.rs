@@ -2004,7 +2004,7 @@ pub(crate) async fn restore_or_create_workspace(
                     cx,
                 )
                 .await
-                .map(|()| window),
+                .map(|restored| restored.then_some(window)),
 
                 SerializedWorkspaceLocation::Remote(mut connection_options) => {
                     if let RemoteConnectionOptions::Ssh(options) = &mut connection_options {
@@ -2029,12 +2029,13 @@ pub(crate) async fn restore_or_create_workspace(
                         cx,
                     )
                     .await
+                    .map(Some)
                 }
             };
 
             let mut restore_failed = result.is_err();
             match result {
-                Ok(restored_window) => {
+                Ok(Some(restored_window)) => {
                     // REVIEW: Remote restoration can keep an occupied placeholder
                     // local. The saved sidebar belongs to the returned remote window.
                     apply_restored_multiworkspace_state(
@@ -2045,6 +2046,7 @@ pub(crate) async fn restore_or_create_workspace(
                     )
                     .await;
                 }
+                Ok(None) => continue,
                 Err(error) => {
                     if window.read_with(cx, |_, _| ()).is_err() {
                         continue;
@@ -2055,37 +2057,35 @@ pub(crate) async fn restore_or_create_workspace(
 
             if let Ok(true) = window.read_with(cx, |multi_workspace, cx| {
                 multi_workspace.database_id(cx).is_none()
+                    && multi_workspace.is_active_restore_placeholder()
             }) {
                 // A failed or cancelled restoration must leave a usable, persistent workspace.
-                let fallback = cx
-                    .update(|cx| {
-                        workspace::Workspace::new_local(
-                            Vec::new(),
-                            app_state.clone(),
-                            Some(window),
-                            None,
-                            None,
-                            workspace::OpenMode::Restore,
-                            cx,
-                        )
-                    })
-                    .await
-                    .and_then(|result| {
-                        window.update(cx, |multi_workspace, window, cx| {
-                            multi_workspace.activate(result.workspace, None, window, cx);
+                let fallback = async {
+                    let result = cx
+                        .update(|cx| {
+                            workspace::Workspace::new_local(
+                                Vec::new(),
+                                app_state.clone(),
+                                Some(window),
+                                None,
+                                None,
+                                workspace::OpenMode::Restore,
+                                cx,
+                            )
                         })
-                    });
+                        .await?;
+                    window.update(cx, |multi_workspace, window, cx| {
+                        multi_workspace.activate_restored_workspace(result.workspace, window, cx);
+                    })?;
+                    workspace::finish_workspace_restore(window, cx).await
+                }
+                .await;
 
-                let fallback = match fallback {
-                    Ok(()) => workspace::finish_workspace_restore(window, cx).await,
-                    Err(error) => Err(error),
-                };
-
-                if let Err(error) = fallback {
-                    if window.read_with(cx, |_, _| ()).is_ok() {
-                        log::error!("Failed to create fallback workspace: {error:#}");
-                        restore_failed = true;
-                    }
+                if let Err(error) = fallback
+                    && window.read_with(cx, |_, _| ()).is_ok()
+                {
+                    log::error!("Failed to create fallback workspace: {error:#}");
+                    restore_failed = true;
                 }
             }
 

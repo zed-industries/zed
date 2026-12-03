@@ -1543,6 +1543,37 @@ impl MultiWorkspace {
         self.pending_restore.is_some()
     }
 
+    pub fn is_active_restore_placeholder(&self) -> bool {
+        self.is_restore_placeholder(self.workspace())
+    }
+
+    pub fn activate_restored_workspace(
+        &mut self,
+        restored: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.workspace() == &restored {
+            return true;
+        }
+
+        if self.is_active_restore_placeholder() {
+            self.activate(restored, None, window, cx);
+            return true;
+        }
+
+        // A user-selected workspace now owns the window. Drop the unused restore
+        // candidate, but preserve it if the user already adopted it.
+        if let Some(index) = self.held_index(&restored)
+            && self.held[index].activated_at.is_none()
+            && !self.held[index].pinned
+        {
+            self.detach_workspace(&restored, cx);
+        }
+
+        false
+    }
+
     pub(super) fn restore_state_for_occupied_placeholder(
         &self,
         cx: &App,
