@@ -36,11 +36,11 @@ pub use proto::PanelId;
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn persistent_name() -> &'static str;
     fn panel_key() -> &'static str;
-    /// The `Focusable::focus_handle` root identifies the panel's subtree for containment checks.
-    /// It must remain stable while the panel is registered and be tracked by the panel's root
-    /// element. This method returns the activation target, such as a filter, commit, or message
-    /// editor. That target must be within the root's focus subtree so containment checks such as
-    /// Zen-mode auto-close and toggle-focus work correctly.
+    /// The `Focusable::focus_handle` root identifies the panel's subtree for containment checks
+    /// and must be tracked by the panel's root element. This method returns the handle that should
+    /// receive focus when the panel is activated, such as a filter, commit, or message editor; it
+    /// must be a focus-tree descendant of the root or containment checks such as Zen-mode auto-close
+    /// and toggle-focus will misbehave.
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         self.focus_handle(cx)
     }
@@ -374,8 +374,6 @@ pub struct PanelSizeState {
 
 struct PanelEntry {
     panel: Arc<dyn PanelHandle>,
-    // Navigation can check focus while the panel entity is already being updated.
-    root_focus_handle: FocusHandle,
     size_state: PanelSizeState,
     _subscriptions: [Subscription; 4],
 }
@@ -504,14 +502,6 @@ impl Dock {
 
     pub fn is_open(&self) -> bool {
         self.is_open
-    }
-
-    pub(crate) fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.is_open()
-            && (self.focus_handle.contains_focused(window, cx)
-                || self
-                    .visible_entry()
-                    .is_some_and(|entry| entry.root_focus_handle.contains_focused(window, cx)))
     }
 
     fn resizable(&self, cx: &App) -> bool {
@@ -809,7 +799,6 @@ impl Dock {
             index,
             PanelEntry {
                 panel: Arc::new(panel.clone()),
-                root_focus_handle: panel.focus_handle(cx),
                 size_state,
                 _subscriptions: subscriptions,
             },
@@ -982,14 +971,6 @@ impl Dock {
         } else {
             None
         }
-    }
-
-    /// Panel buttons focus this before dispatching their action. A zoomed panel isn't rendered
-    /// inside its dock, so the dock's own handle would be outside the frame and the action dropped.
-    pub(crate) fn panel_button_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
-        self.zoomed_panel(window, cx)
-            .map(|panel| panel.panel_focus_handle(cx))
-            .unwrap_or_else(|| self.focus_handle.clone())
     }
 
     pub fn active_panel_size(&self) -> Option<PanelSizeState> {
@@ -1438,7 +1419,7 @@ impl Render for PanelButtons {
                     (action, icon_tooltip.into())
                 };
 
-                let focus_handle = dock.panel_button_focus_handle(window, cx);
+                let focus_handle = dock.focus_handle(cx);
                 let icon_label = entry.panel.icon_label(window, cx);
 
                 Some(
@@ -1642,17 +1623,6 @@ pub mod test {
                 activation_priority,
                 pane: None,
                 track_focus: true,
-            }
-        }
-
-        pub fn new_without_tracked_focus(
-            position: DockPosition,
-            activation_priority: u32,
-            cx: &mut App,
-        ) -> Self {
-            Self {
-                track_focus: false,
-                ..Self::new(position, activation_priority, cx)
             }
         }
 

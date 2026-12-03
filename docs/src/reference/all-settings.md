@@ -64,9 +64,11 @@ Non-negative `float` values
 
 ## Active Panel Modifiers
 
-- Description: Styling settings applied to the focused dock panel.
-- Setting: `active_panel_modifiers`
-- Default:
+Set `active_panel_modifiers` to highlight the focused dock panel or threads sidebar.
+`border_size` sets the inset border width in pixels. The border uses the theme's `panel.focused_border` color.
+`inactive_opacity` controls how much unfocused panel content is visible, from `0.0` (hidden) to `1.0` (fully visible).
+
+Both effects are off by default.
 
 ```json [settings]
 {
@@ -76,26 +78,6 @@ Non-negative `float` values
   }
 }
 ```
-
-### Border size
-
-- Description: Size of the border surrounding the focused dock panel. When set to 0, the focused panel doesn't have any border. The border is drawn inset.
-- Setting: `border_size`
-- Default: `0.0`
-
-**Options**
-
-Non-negative `float` values
-
-### Inactive Opacity
-
-- Description: Opacity of dock panels that don't currently have focus. When set to 1.0, unfocused panels have the same opacity as the focused one. If set to 0, unfocused panel content is not visible. Values are clamped to the [0.0, 1.0] range.
-- Setting: `inactive_opacity`
-- Default: `1.0`
-
-**Options**
-
-`float` values
 
 ## Zoomed Padding {#zoomed-padding}
 
