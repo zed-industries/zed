@@ -11475,7 +11475,7 @@ fn non_editor_language_settings_data() -> Box<[SettingsPageItem]> {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "LSP Document Symbols",
-                description: "When enabled, use the language server's document symbols for outlines and breadcrumbs instead of tree-sitter.",
+                description: "When enabled, use the language server's document symbols for outlines and breadcrumbs instead of tree-sitter. \"Prefer LSP\" uses tree-sitter while the language server has returned no symbols.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("languages.$(language).document_symbols"),
@@ -11490,7 +11490,10 @@ fn non_editor_language_settings_data() -> Box<[SettingsPageItem]> {
                         })
                     },
                 }),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    should_do_titlecase: Some(false),
+                    ..SettingsFieldMetadata::default()
+                })),
                 files: USER | PROJECT,
             }),
         ]

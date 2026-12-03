@@ -8,6 +8,7 @@ use multi_buffer::{
     Anchor, AnchorRangeExt as _, MultiBufferOffset, MultiBufferRow, MultiBufferSnapshot,
     ToOffset as _,
 };
+use settings::DocumentSymbols;
 use text::BufferId;
 use theme::{ActiveTheme as _, SyntaxTheme};
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -29,32 +30,40 @@ impl Editor {
             return Task::ready(Vec::new());
         };
 
-        if lsp_symbols_enabled(buffer.read(cx), cx) {
-            let refresh_task = self
-                .lsp_data_tasks
-                .get(&buffer_id)
-                .and_then(|tasks| tasks.get(&LspDataKind::DocumentSymbols))
-                .cloned();
-            cx.spawn(async move |editor, cx| {
-                if let Some(refresh_task) = refresh_task {
-                    refresh_task.await;
-                }
-                editor
-                    .read_with(cx, |editor, _| {
-                        editor
-                            .lsp_document_symbols
-                            .get(&buffer_id)
-                            .cloned()
-                            .unwrap_or_default()
-                    })
-                    .ok()
-                    .unwrap_or_default()
+        let refresh_task = self
+            .lsp_data_tasks
+            .get(&buffer_id)
+            .and_then(|tasks| tasks.get(&LspDataKind::DocumentSymbols))
+            .filter(|_| {
+                LanguageSettings::for_buffer(buffer.read(cx), cx).document_symbols
+                    == DocumentSymbols::On
             })
-        } else {
-            let buffer_snapshot = buffer.read(cx).snapshot();
-            let syntax = cx.theme().syntax().clone();
-            cx.background_executor()
-                .spawn(async move { buffer_snapshot.outline(Some(&syntax)).items })
+            .cloned();
+        let Some(refresh_task) = refresh_task else {
+            return self.current_outline_items(buffer_id, cx);
+        };
+        cx.spawn(async move |editor, cx| {
+            refresh_task.await;
+            let Ok(outline_items) =
+                editor.read_with(cx, |editor, cx| editor.current_outline_items(buffer_id, cx))
+            else {
+                return Vec::new();
+            };
+            outline_items.await
+        })
+    }
+
+    pub fn buffer_uses_lsp_document_symbols(&self, buffer_id: BufferId, cx: &App) -> bool {
+        let Some(buffer) = self.buffer.read(cx).buffer(buffer_id) else {
+            return false;
+        };
+        match LanguageSettings::for_buffer(buffer.read(cx), cx).document_symbols {
+            DocumentSymbols::Off => false,
+            DocumentSymbols::On => true,
+            DocumentSymbols::PreferLsp => self
+                .lsp_document_symbols
+                .get(&buffer_id)
+                .is_some_and(|symbols| !symbols.is_empty()),
         }
     }
 
@@ -68,10 +77,7 @@ impl Editor {
         let Some((anchor, _)) = multi_buffer_snapshot.anchor_to_buffer_anchor(cursor) else {
             return false;
         };
-        let Some(buffer) = self.buffer.read(cx).buffer(anchor.buffer_id) else {
-            return false;
-        };
-        lsp_symbols_enabled(buffer.read(cx), cx)
+        self.buffer_uses_lsp_document_symbols(anchor.buffer_id, cx)
     }
 
     /// Filters editor-local LSP document symbols to the ancestor chain
@@ -237,6 +243,28 @@ impl Editor {
             },
         );
     }
+
+    fn current_outline_items(
+        &self,
+        buffer_id: BufferId,
+        cx: &App,
+    ) -> Task<Vec<OutlineItem<text::Anchor>>> {
+        let Some(buffer) = self.buffer.read(cx).buffer(buffer_id) else {
+            return Task::ready(Vec::new());
+        };
+        if self.buffer_uses_lsp_document_symbols(buffer_id, cx) {
+            return Task::ready(
+                self.lsp_document_symbols
+                    .get(&buffer_id)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+        let buffer_snapshot = buffer.read(cx).snapshot();
+        let syntax = cx.theme().syntax().clone();
+        cx.background_executor()
+            .spawn(async move { buffer_snapshot.outline(Some(&syntax)).items })
+    }
 }
 
 fn lsp_symbols_enabled(buffer: &Buffer, cx: &App) -> bool {
@@ -371,7 +399,7 @@ mod tests {
         time::Duration,
     };
 
-    use futures::StreamExt as _;
+    use futures::{FutureExt as _, StreamExt as _, channel::oneshot};
     use gpui::{
         App, AppContext as _, FontWeight, HighlightStyle, Hsla, SharedString, TestAppContext, font,
         px,
@@ -1489,5 +1517,136 @@ mod tests {
             breadcrumb_updates.load(atomic::Ordering::Acquire) > 0,
             "Breadcrumbs should refresh on the setting change, without extra selection changes"
         );
+    }
+
+    #[gpui::test]
+    async fn test_prefer_lsp_document_symbols_fall_back_to_tree_sitter(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+
+        update_test_language_settings(cx, &|settings| {
+            settings.defaults.document_symbols = Some(DocumentSymbols::PreferLsp);
+        });
+
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            cx,
+        )
+        .await;
+        let (response_sender, response_receiver) = oneshot::channel::<()>();
+        let response_receiver = response_receiver.shared();
+        let return_symbols = Arc::new(atomic::AtomicBool::new(true));
+        let mut symbol_request = cx
+            .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>({
+                let return_symbols = return_symbols.clone();
+                move |_, _, _| {
+                    let response_receiver = response_receiver.clone();
+                    let symbols = if return_symbols.load(atomic::Ordering::Acquire) {
+                        vec![nested_symbol(
+                            "lsp_main",
+                            lsp::SymbolKind::FUNCTION,
+                            lsp_range(0, 0, 2, 1),
+                            lsp_range(0, 3, 0, 7),
+                            Vec::new(),
+                        )]
+                    } else {
+                        Vec::new()
+                    };
+                    async move {
+                        response_receiver.await.ok();
+                        Ok(Some(lsp::DocumentSymbolResponse::Nested(symbols)))
+                    }
+                }
+            });
+
+        cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
+        cx.executor()
+            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
+        cx.run_until_parked();
+        cx.update_editor(|editor, _window, _cx| {
+            assert_eq!(
+                outline_symbol_names(editor),
+                vec!["fn main"],
+                "Breadcrumbs should use tree-sitter while the language server has not responded"
+            );
+        });
+        assert_eq!(buffer_outline_names(&mut cx).await, vec!["fn main"]);
+
+        response_sender
+            .send(())
+            .expect("the document symbols request should be pending");
+        assert!(symbol_request.next().await.is_some());
+        cx.run_until_parked();
+        cx.update_editor(|editor, _window, _cx| {
+            assert_eq!(outline_symbol_names(editor), vec!["lsp_main"]);
+        });
+        assert_eq!(buffer_outline_names(&mut cx).await, vec!["lsp_main"]);
+        let (buffer_id, lsp_symbols) = cx.update_editor(|editor, _window, cx| {
+            let buffer_id = editor
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("test editor should have a singleton buffer")
+                .read(cx)
+                .remote_id();
+            let lsp_symbols = editor
+                .lsp_document_symbols
+                .get(&buffer_id)
+                .cloned()
+                .expect("language server symbols should be stored");
+            (buffer_id, lsp_symbols)
+        });
+
+        return_symbols.store(false, atomic::Ordering::Release);
+        cx.update_editor(|editor, window, cx| editor.handle_input("2", window, cx));
+        assert!(symbol_request.next().await.is_some());
+        cx.run_until_parked();
+        cx.update_editor(|editor, _window, _cx| {
+            assert_eq!(
+                outline_symbol_names(editor),
+                vec!["fn ma2in"],
+                "Breadcrumbs should fall back to tree-sitter when the language server returns no symbols"
+            );
+        });
+        assert_eq!(buffer_outline_names(&mut cx).await, vec!["fn ma2in"]);
+
+        cx.update_editor(|editor, _window, cx| {
+            editor.refresh_outline_symbols_at_cursor(cx);
+            editor.lsp_document_symbols.insert(buffer_id, lsp_symbols);
+            editor.refresh_outline_symbols_at_cursor(cx);
+        });
+        cx.run_until_parked();
+        cx.update_editor(|editor, _window, _cx| {
+            assert_eq!(
+                outline_symbol_names(editor),
+                vec!["lsp_main"],
+                "A pending tree-sitter refresh should not overwrite newer language server symbols"
+            );
+        });
+    }
+
+    async fn buffer_outline_names(cx: &mut EditorLspTestContext) -> Vec<String> {
+        let outline_items = cx.update_editor(|editor, _window, cx| {
+            let buffer_id = editor
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("test editor should have a singleton buffer")
+                .read(cx)
+                .remote_id();
+            editor.buffer_outline_items(buffer_id, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            outline_items.is_ready(),
+            "Outline items should not wait for the language server"
+        );
+        outline_items
+            .await
+            .into_iter()
+            .map(|item| item.text.to_string())
+            .collect()
     }
 }

@@ -1207,12 +1207,14 @@ pub enum DocumentSymbols {
     /// breadcrumbs. When enabled, tree-sitter is not used for document symbols.
     #[serde(alias = "language_server")]
     On,
+    #[strum(serialize = "Prefer LSP")]
+    PreferLsp,
 }
 
 impl DocumentSymbols {
     /// Returns true if LSP document symbols should be used instead of tree-sitter.
     pub fn lsp_enabled(&self) -> bool {
-        self == &Self::On
+        self != &Self::Off
     }
 }
 

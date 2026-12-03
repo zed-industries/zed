@@ -43,7 +43,7 @@ use outline_panel_settings::{DockSide, FolderIndicator, OutlinePanelSettings, Sh
 use project::{File, Fs, Project, ProjectPath};
 use search::{BufferSearchBar, ProjectSearchView};
 use serde::{Deserialize, Serialize};
-use settings::{Settings, SettingsStore};
+use settings::{DocumentSymbols, Settings, SettingsStore};
 use theme::{GlobalTheme, SyntaxTheme};
 use theme_settings::ThemeSettings;
 use ui::{
@@ -145,7 +145,7 @@ pub struct OutlinePanel {
     max_width_item_index: Option<usize>,
     preserve_selection_on_buffer_fold_toggles: HashSet<BufferId>,
     pending_default_expansion_depth: Option<usize>,
-    default_depth_applied_buffers: HashSet<BufferId>,
+    default_depth_applied_buffers: HashSet<(BufferId, bool)>,
     outline_children_cache: HashMap<BufferId, OutlineChildren>,
     hide_symbols_override: Option<bool>,
 }
@@ -356,6 +356,7 @@ enum CollapsedEntry {
 struct BufferOutlines {
     excerpts: Vec<ExcerptRange<Anchor>>,
     outlines: OutlineState,
+    lsp_outlines: bool,
 }
 
 struct IndexedOutline<'a> {
@@ -1174,7 +1175,7 @@ impl OutlinePanel {
                                     OutlineState::Outlines(outlines) => !outlines.is_empty(),
                                     _ => false,
                                 })
-                                .map(|(buffer_id, _)| *buffer_id)
+                                .map(|(buffer_id, buffer)| (*buffer_id, buffer.lsp_outlines))
                                 .collect();
 
                             for (buffer_id, buffer) in &outline_panel.buffers {
@@ -3240,6 +3241,10 @@ impl OutlinePanel {
                             BufferOutlines {
                                 outlines,
                                 excerpts: Vec::new(),
+                                lsp_outlines: outline_panel
+                                    .buffers
+                                    .get(&buffer_id)
+                                    .is_some_and(|buffer| buffer.lsp_outlines),
                             }
                         })
                         .excerpts
@@ -3819,11 +3824,14 @@ impl OutlinePanel {
                     if let Some(debounce) = debounce {
                         cx.background_executor().timer(debounce).await;
                     }
-                    let Some(outline_task) = outline_panel
+                    let Some((lsp_outlines, outline_task)) = outline_panel
                         .update(cx, |panel, cx| {
                             let editor = panel.active_editor()?;
                             Some(editor.update(cx, |editor, cx| {
-                                editor.buffer_outline_items(buffer_id, cx)
+                                (
+                                    editor.buffer_uses_lsp_document_symbols(buffer_id, cx),
+                                    editor.buffer_outline_items(buffer_id, cx),
+                                )
                             }))
                         })
                         .ok()
@@ -3840,7 +3848,7 @@ impl OutlinePanel {
                                     !fetched_outlines.is_empty()
                                         && outline_panel
                                             .default_depth_applied_buffers
-                                            .insert(buffer_id)
+                                            .insert((buffer_id, lsp_outlines))
                                 });
 
                             let mut entries_changed = false;
@@ -3854,6 +3862,7 @@ impl OutlinePanel {
                                         OutlineState::NotFetched => true,
                                     };
                                 buffer.outlines = OutlineState::Outlines(fetched_outlines);
+                                buffer.lsp_outlines = lsp_outlines;
 
                                 if let Some(default_depth) = pending_default_depth
                                     && let OutlineState::Outlines(outlines) = &buffer.outlines
@@ -5945,22 +5954,28 @@ fn subscribe_for_editor_events(
                                         let Some(editor) = outline_panel.active_editor() else {
                                             return;
                                         };
-                                        let editor_buffer = editor.read(cx).buffer().read(cx);
+                                        let editor = editor.read(cx);
+                                        let editor_buffer = editor.buffer().read(cx);
                                         let mut invalidated = false;
                                         for (buffer_id, outlines) in &mut outline_panel.buffers {
-                                            if editor_buffer.buffer(*buffer_id).is_some_and(
-                                                |buffer| {
-                                                    LanguageSettings::for_buffer(
-                                                        buffer.read(cx),
-                                                        cx,
-                                                    )
-                                                    .document_symbols
-                                                    .lsp_enabled()
-                                                },
-                                            ) {
-                                                outlines.invalidate_outlines();
-                                                invalidated = true;
+                                            let Some(buffer) = editor_buffer.buffer(*buffer_id)
+                                            else {
+                                                continue;
+                                            };
+                                            let uses_lsp = editor
+                                                .buffer_uses_lsp_document_symbols(*buffer_id, cx);
+                                            if !outlines.lsp_outlines && !uses_lsp {
+                                                continue;
                                             }
+                                            if uses_lsp
+                                                && LanguageSettings::for_buffer(buffer.read(cx), cx)
+                                                    .document_symbols
+                                                    == DocumentSymbols::PreferLsp
+                                            {
+                                                outline_panel.outline_fetch_tasks.remove(buffer_id);
+                                            }
+                                            outlines.invalidate_outlines();
+                                            invalidated = true;
                                         }
                                         if invalidated {
                                             outline_panel.fetch_outdated_outlines(None, window, cx);
@@ -6051,6 +6066,7 @@ mod tests {
                     BufferOutlines {
                         excerpts: Vec::new(),
                         outlines: OutlineState::Outlines(Vec::new()),
+                        lsp_outlines: false,
                     },
                 );
             }
@@ -11954,6 +11970,220 @@ outline: struct Foo  <==== selected
     }
 
     #[gpui::test]
+    async fn test_outline_panel_prefer_lsp_document_symbols(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.document_symbols =
+                        Some(settings::DocumentSymbols::PreferLsp);
+                    settings
+                        .outline_panel
+                        .get_or_insert_default()
+                        .expand_outlines_with_depth = Some(0);
+                });
+            });
+        });
+
+        let root = path!("/root");
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            root,
+            json!({
+                "src": {
+                    "lib.rs": "struct Foo {\n    bar: u32,\n    baz: String,\n}\n",
+                }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [Path::new(root)], cx).await;
+        let language_registry = project.read_with(cx, |project, _| {
+            project.languages().add(rust_lang());
+            project.languages().clone()
+        });
+        #[allow(deprecated)]
+        let lsp_symbols = vec![lsp::DocumentSymbol {
+            name: "Foo".to_string(),
+            detail: None,
+            kind: lsp::SymbolKind::STRUCT,
+            tags: None,
+            deprecated: None,
+            range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(4, 0)),
+            selection_range: lsp::Range::new(lsp::Position::new(0, 7), lsp::Position::new(0, 10)),
+            children: Some(vec![lsp::DocumentSymbol {
+                name: "lsp_only_field".to_string(),
+                detail: None,
+                kind: lsp::SymbolKind::FIELD,
+                tags: None,
+                deprecated: None,
+                range: lsp::Range::new(lsp::Position::new(2, 4), lsp::Position::new(2, 15)),
+                selection_range: lsp::Range::new(
+                    lsp::Position::new(2, 4),
+                    lsp::Position::new(2, 7),
+                ),
+                children: None,
+            }]),
+        }];
+        let return_symbols = Arc::new(AtomicBool::new(false));
+        let mut fake_language_servers = language_registry.register_fake_lsp(
+            "Rust",
+            FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..lsp::ServerCapabilities::default()
+                },
+                initializer: Some(Box::new({
+                    let return_symbols = return_symbols.clone();
+                    move |fake_language_server| {
+                        let return_symbols = return_symbols.clone();
+                        let lsp_symbols = lsp_symbols.clone();
+                        fake_language_server
+                            .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                                move |_, cx| {
+                                    let symbols = if return_symbols.load(atomic::Ordering::Acquire)
+                                    {
+                                        lsp_symbols.clone()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let executor = cx.background_executor().clone();
+                                    async move {
+                                        executor.timer(Duration::from_secs(1)).await;
+                                        Ok(Some(lsp::DocumentSymbolResponse::Nested(symbols)))
+                                    }
+                                },
+                            );
+                    }
+                })),
+                ..FakeLspAdapter::default()
+            },
+        );
+
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        cx.update(|window, cx| {
+            outline_panel.update(cx, |outline_panel, cx| {
+                outline_panel.set_active(true, window, cx)
+            });
+        });
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/src/lib.rs")),
+                    OpenOptions {
+                        visible: Some(OpenVisible::All),
+                        ..OpenOptions::default()
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("Failed to open Rust source file")
+            .downcast::<Editor>()
+            .expect("Should open an editor for Rust source file");
+        let _fake_language_server = fake_language_servers.next().await.unwrap();
+        settle_outline_panel(&outline_panel, cx).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "bar", "baz"],
+            "Without language server symbols, tree-sitter outlines should be shown"
+        );
+
+        outline_panel.update(cx, |panel, _| panel.outline_fetch_tasks.clear());
+        editor.update(cx, |_, cx| cx.emit(EditorEvent::OutlineSymbolsChanged));
+        settle_outline_panel(&outline_panel, cx).await;
+        outline_panel.read_with(cx, |panel, _| {
+            assert!(
+                panel.outline_fetch_tasks.is_empty(),
+                "Tree-sitter outlines should not be refetched on outline symbol changes"
+            );
+        });
+
+        return_symbols.store(true, atomic::Ordering::Release);
+        editor.update(cx, |editor, cx| {
+            editor.edit(
+                [(
+                    language::Point::new(1, 10)..language::Point::new(1, 12),
+                    "64",
+                )],
+                cx,
+            )
+        });
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "bar", "baz"]
+        );
+        let (fetch_sender, fetch_receiver) = futures::channel::oneshot::channel::<()>();
+        outline_panel.update(cx, |panel, cx| {
+            let buffer_id = *panel
+                .buffers
+                .keys()
+                .next()
+                .expect("the opened buffer should be in the panel");
+            panel.outline_fetch_tasks.insert(
+                buffer_id,
+                cx.background_spawn(async move {
+                    fetch_receiver.await.ok();
+                }),
+            );
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+        fetch_sender.send(()).ok();
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "lsp_only_field"],
+            "Language server symbols should replace tree-sitter outlines once returned, even with a tree-sitter fetch in flight"
+        );
+        outline_panel.update(cx, |outline_panel, cx| {
+            assert_eq!(
+                display_entries(
+                    &project,
+                    &snapshot(outline_panel, cx),
+                    &outline_panel.cached_entries,
+                    outline_panel.selected_entry(),
+                    cx,
+                ),
+                "outline: struct Foo  <==== selected",
+                "The default expansion depth should collapse language server outlines"
+            );
+        });
+
+        return_symbols.store(false, atomic::Ordering::Release);
+        editor.update(cx, |editor, cx| {
+            editor.edit(
+                [(
+                    language::Point::new(1, 10)..language::Point::new(1, 12),
+                    "32",
+                )],
+                cx,
+            )
+        });
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "lsp_only_field"]
+        );
+        cx.executor().advance_clock(Duration::from_secs(1));
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "bar", "baz"],
+            "Tree-sitter outlines should return once the language server returns no symbols"
+        );
+    }
+
+    #[gpui::test]
     async fn test_markdown_outline_selection_at_heading_boundaries(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -13620,6 +13850,31 @@ test/
             assert_eq!(start.buffer_id, end.buffer_id);
             assert_eq!(selection.head(), selection.end);
             (start.buffer_id, (start..end).to_point(buffer))
+        })
+    }
+
+    async fn settle_outline_panel(
+        outline_panel: &Entity<OutlinePanel>,
+        cx: &mut VisualTestContext,
+    ) {
+        for _ in 0..3 {
+            cx.executor()
+                .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+            wait_for_outline_tasks(outline_panel, cx).await;
+        }
+    }
+
+    fn panel_outline_texts(
+        outline_panel: &Entity<OutlinePanel>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        outline_panel.read_with(cx, |panel, _| {
+            panel
+                .buffers
+                .values()
+                .flat_map(|buffer| buffer.iter_outlines())
+                .map(|outline| outline.text.to_string())
+                .collect()
         })
     }
 }

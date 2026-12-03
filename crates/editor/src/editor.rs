@@ -4015,6 +4015,7 @@ impl Editor {
         let multi_buffer_snapshot = self.buffer().read(cx).snapshot(cx);
 
         if self.uses_lsp_document_symbols(cursor, &multi_buffer_snapshot, cx) {
+            self.refresh_outline_symbols_at_cursor_at_cursor_task = Task::ready(());
             self.outline_symbols_at_cursor =
                 self.lsp_symbols_at_cursor(cursor, &multi_buffer_snapshot, cx);
             cx.emit(EditorEvent::OutlineSymbolsChanged);
