@@ -2772,6 +2772,7 @@ mod tests {
                 paths: paths.clone(),
                 identity_paths: paths,
                 timestamp: Utc::now(),
+                path_style: Some(PathStyle::local()),
             }
         };
 
