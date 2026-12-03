@@ -10,7 +10,7 @@ use crate::context::load_context;
 use crate::mention_set::MentionSet;
 use crate::{
     AgentPanel,
-    buffer_codegen::{BufferCodegen, CodegenAlternative, CodegenEvent},
+    buffer_codegen::{BufferCodegen, CodegenEvent},
     inline_prompt_editor::{CodegenStatus, InlineAssistId, PromptEditor, PromptEditorEvent},
     terminal_inline_assistant::TerminalInlineAssistant,
 };
@@ -90,7 +90,6 @@ pub struct InlineAssistant {
     assists: HashMap<InlineAssistId, InlineAssist>,
     assists_by_editor: HashMap<WeakEntity<Editor>, EditorInlineAssists>,
     assist_groups: HashMap<InlineAssistGroupId, InlineAssistGroup>,
-    confirmed_assists: HashMap<InlineAssistId, Entity<CodegenAlternative>>,
     prompt_history: VecDeque<String>,
     prompt_builder: Arc<PromptBuilder>,
     fs: Arc<dyn Fs>,
@@ -107,7 +106,6 @@ impl InlineAssistant {
             assists: HashMap::default(),
             assists_by_editor: HashMap::default(),
             assist_groups: HashMap::default(),
-            confirmed_assists: HashMap::default(),
             prompt_history: VecDeque::default(),
             prompt_builder,
             fs,
@@ -1032,8 +1030,6 @@ impl InlineAssistant {
 
             if undo {
                 assist.codegen.update(cx, |codegen, cx| codegen.undo(cx));
-            } else {
-                self.confirmed_assists.insert(assist_id, active_alternative);
             }
         }
     }
@@ -1507,7 +1503,7 @@ impl InlineAssistant {
         &mut self,
         assist_id: InlineAssistId,
         cx: &mut App,
-    ) -> Option<Entity<CodegenAlternative>> {
+    ) -> Option<Entity<crate::buffer_codegen::CodegenAlternative>> {
         self.assists.get(&assist_id).map(|inline_assist| {
             inline_assist
                 .codegen
@@ -2157,5 +2153,83 @@ pub mod evals {
                 o
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_test;
+    use fs::FakeFs;
+    use gpui::TestAppContext;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use util::path;
+    use workspace::{MultiWorkspace, OpenOptions, pane::CloseAllItems};
+
+    #[gpui::test]
+    async fn test_accepted_assist_releases_buffer(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "a.rs": "fn main() {}\n" }))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.update(|_, cx| {
+            let prompt_builder = Arc::new(PromptBuilder::new(None).unwrap());
+            cx.set_global(InlineAssistant::new(fs.clone(), prompt_builder));
+        });
+
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/a.rs")),
+                    OpenOptions::default(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        let buffer = editor.read_with(cx, |editor, cx| {
+            editor.buffer().read(cx).as_singleton().unwrap().downgrade()
+        });
+        let thread_store = cx.update(|_, cx| cx.new(|cx| ThreadStore::new(cx)));
+        cx.update(|window, cx| {
+            InlineAssistant::update_global(cx, |assistant, cx| {
+                let assist_id = assistant
+                    .assist(
+                        &editor,
+                        workspace.downgrade(),
+                        project.downgrade(),
+                        thread_store,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                assistant.finish_assist(assist_id, false, window, cx);
+            })
+        });
+        drop(editor);
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.active_pane().update(cx, |pane, cx| {
+                    pane.close_all_items(&CloseAllItems::default(), window, cx)
+                })
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert!(buffer.upgrade().is_none());
     }
 }
