@@ -1026,8 +1026,17 @@ impl Sidebar {
                     this.subscribe_to_workspace(workspace, window, cx);
                     this.schedule_update_entries(false, cx);
                 }
-                MultiWorkspaceEvent::WorkspaceRemoved(_)
-                | MultiWorkspaceEvent::ProjectGroupsChanged => {
+                MultiWorkspaceEvent::WorkspaceRemoved(workspace_id) => {
+                    if this
+                        .active_entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.workspace().entity_id() == *workspace_id)
+                    {
+                        this.active_entry = None;
+                    }
+                    this.schedule_update_entries(false, cx);
+                }
+                MultiWorkspaceEvent::ProjectGroupsChanged => {
                     this.schedule_update_entries(false, cx);
                 }
             },
@@ -2759,7 +2768,7 @@ impl Sidebar {
             .map(|mw| {
                 mw.read(cx)
                     .workspaces_for_project_group(key, cx)
-                    .cloned()
+                    .map(Entity::downgrade)
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -2807,7 +2816,10 @@ impl Sidebar {
         .menu(move |window, cx| {
             let this = this.clone();
             let key = key.clone();
-            let open_workspaces = open_workspaces.clone();
+            let open_workspaces = open_workspaces
+                .iter()
+                .filter_map(WeakEntity::upgrade)
+                .collect::<Vec<_>>();
             let active_workspace = this
                 .read_with(cx, |sidebar, cx| {
                     sidebar
