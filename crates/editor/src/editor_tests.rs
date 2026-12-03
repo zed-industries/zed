@@ -19187,6 +19187,53 @@ async fn test_snippet_indentation(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_completion_ranks_case_matching_snippets_first(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|editor, _, cx| {
+        editor
+            .project()
+            .expect("editor has a project")
+            .update(cx, |project, cx| {
+                project.snippets().update(cx, |snippets, _cx| {
+                    snippets.add_snippet_for_test(
+                        None,
+                        PathBuf::from("test_snippets.json"),
+                        [r"\A", r"\a", r"\Abc", r"\abc", r"\other"]
+                            .into_iter()
+                            .map(|prefix| {
+                                Arc::new(project::snippet_provider::Snippet {
+                                    prefix: vec![prefix.to_string()],
+                                    body: "replacement".to_string(),
+                                    description: None,
+                                    name: prefix.to_string(),
+                                })
+                            })
+                            .collect(),
+                    );
+                });
+            });
+    });
+
+    cx.set_state(r"\aˇ");
+    cx.update_editor(|editor, window, cx| {
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, _, _| {
+        let context_menu = editor.context_menu.borrow();
+        let Some(CodeContextMenu::Completions(menu)) = context_menu.as_ref() else {
+            panic!("expected a completion menu");
+        };
+        assert_eq!(
+            completion_menu_entries(menu),
+            [r"\a", r"\abc", r"\A", r"\Abc"]
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_snippet_with_multi_word_prefix(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
