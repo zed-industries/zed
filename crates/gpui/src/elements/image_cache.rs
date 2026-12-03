@@ -1,13 +1,14 @@
 use crate::{
     AnyElement, AnyEntity, App, AppContext, Asset, AssetLogger, Bounds, Element, ElementId, Entity,
-    GlobalElementId, ImageAssetLoader, ImageCacheError, InspectorElementId, IntoElement, LayoutId,
+    GlobalElementId, ImageAssetLoader, ImageCacheError, InspectorElementId, LayoutId,
     ParentElement, Pixels, RenderImage, Resource, Style, StyleRefinement, Styled, Window, hash,
 };
 
 use crate::asset_cache::CachedLoad;
+use gpui_util::collections::FxHashMap;
 use refineable::Refineable;
 use smallvec::SmallVec;
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 
 /// An image cache element, all its child img elements will use the cache specified by this element.
 /// Note that this could as simple as passing an `Entity<T: ImageCache>`
@@ -83,14 +84,6 @@ impl ParentElement for ImageCacheElement {
 impl Styled for ImageCacheElement {
     fn style(&mut self) -> &mut StyleRefinement {
         &mut self.style
-    }
-}
-
-impl IntoElement for ImageCacheElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -219,7 +212,7 @@ impl<T: ImageCache> ImageCacheProvider for Entity<T> {
 }
 
 /// An implementation of ImageCache, that uses an LRU caching strategy to unload images when the cache is full
-pub struct RetainAllImageCache(HashMap<u64, ImageCacheItem>);
+pub struct RetainAllImageCache(FxHashMap<u64, ImageCacheItem>);
 
 impl fmt::Debug for RetainAllImageCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -233,9 +226,9 @@ impl RetainAllImageCache {
     /// Create a new image cache.
     #[inline]
     pub fn new(cx: &mut App) -> Entity<Self> {
-        let e = cx.new(|_cx| RetainAllImageCache(HashMap::new()));
+        let e = cx.new(|_cx| RetainAllImageCache(FxHashMap::default()));
         cx.observe_release(&e, |image_cache, cx| {
-            for (_, item) in std::mem::replace(&mut image_cache.0, HashMap::new()) {
+            for (_, item) in std::mem::take(&mut image_cache.0) {
                 if let Some(Ok(image)) = item.get() {
                     cx.drop_image(image, None);
                 }
@@ -264,7 +257,7 @@ impl RetainAllImageCache {
 
     /// Clear the image cache.
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
-        for (_, item) in std::mem::replace(&mut self.0, HashMap::new()) {
+        for (_, item) in std::mem::take(&mut self.0) {
             if let Some(Ok(image)) = item.get() {
                 cx.drop_image(image, Some(window));
             }

@@ -12,7 +12,7 @@
  * The project to which this file belongs is licensed under either of
  * the Apache 2.0 or the MIT license at the licensee's choice. The terms
  * and conditions of the chosen license apply to this file.
-*/
+ */
 
 // More info about using the clipboard on X11:
 // https://tronche.com/gui/x/icccm/sec-2.html#s-2.6
@@ -21,7 +21,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashMap, hash_map::Entry},
+    collections::hash_map::Entry,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -48,6 +48,7 @@ use x11rb::{
 };
 
 use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use gpui_util::collections::FxHashMap;
 use strum::IntoEnumIterator;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -96,7 +97,7 @@ x11rb::atom_manager! {
 }
 
 thread_local! {
-    static ATOM_NAME_CACHE: RefCell<HashMap<Atom, &'static str>> = Default::default();
+    static ATOM_NAME_CACHE: RefCell<FxHashMap<Atom, &'static str>> = Default::default();
 }
 
 // Some clipboard items, like images, may take a very long time to produce a
@@ -1203,7 +1204,6 @@ pub(crate) enum WaitConfig {
     Until(Instant),
 
     /// Waits forever until a new event is reached.
-    #[allow(unused)]
     #[allow(
         unused,
         reason = "Right now we don't wait for clipboard contents to sync on app close, but we may in the future"

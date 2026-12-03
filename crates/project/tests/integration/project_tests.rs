@@ -25,8 +25,7 @@ use buffer_diff::{
     BufferDiff, DiffHunkSecondaryStatus, DiffHunkStatus, DiffHunkStatusKind, assert_hunks,
 };
 use collections::{BTreeSet, HashMap, HashSet};
-use encoding_rs;
-use fs::{FakeFs, PathEventKind, RealFs};
+use fs::{FakeFs, PathEventKind, RealFs, RenameOptions};
 use futures::{FutureExt as _, StreamExt, channel::oneshot, future};
 use git::{
     GitHostingProviderRegistry,
@@ -41,9 +40,9 @@ use itertools::Itertools;
 use language::{
     Buffer, BufferEvent, Diagnostic, DiagnosticEntry, DiagnosticEntryRef, DiagnosticMessage,
     DiagnosticSet, DiagnosticSourceKind, DiskState, FakeLspAdapter, Language, LanguageAwareStyling,
-    LanguageConfig, LanguageMatcher, LanguageName, LineEnding, ManifestName, ManifestProvider,
-    ManifestQuery, OffsetRangeExt, Point, ToPoint, Toolchain, ToolchainList, ToolchainLister,
-    ToolchainMetadata,
+    LanguageConfig, LanguageConfigOverride, LanguageMatcher, LanguageName, LineEnding,
+    ManifestName, ManifestProvider, ManifestQuery, OffsetRangeExt, Override, Point, ToPoint,
+    Toolchain, ToolchainList, ToolchainLister, ToolchainMetadata,
     language_settings::{
         Formatter, FormatterList, LanguageSettings, LanguageSettingsContent, LineEndingSetting,
     },
@@ -87,10 +86,17 @@ use std::{
 };
 #[cfg(target_os = "linux")]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    sync::mpsc::{self, RecvTimeoutError},
+};
 use sum_tree::SumTree;
 use task::{ResolvedTask, ShellKind, TaskContext};
 use text::{Anchor, PointUtf16, ReplicaId, ToOffset, Unclipped};
 use unindent::Unindent as _;
+#[cfg(unix)]
+use util::ResultExt as _;
 use util::{
     RandomCharIter, TryFutureExt as _, assert_set_eq, maybe, path,
     paths::{PathMatcher, PathStyle},
@@ -1353,6 +1359,77 @@ async fn test_managing_project_specific_settings(cx: &mut gpui::TestAppContext) 
     );
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_fifo_settings_file_does_not_block_other_settings_files(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let dir = TempTree::new(json!({
+        ".zed": {},
+        "b": {
+            ".zed": {
+                "settings.json": r#"{ "tab_size": 2 }"#,
+            },
+        },
+    }));
+    let fifo = dir.path().join(".zed").join("settings.json");
+    let status = util::command::new_command("mkfifo")
+        .arg(&fifo)
+        .status()
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "mkfifo {fifo:?} failed");
+
+    let (settings_loaded_tx, settings_loaded_rx) = mpsc::channel::<()>();
+    let fifo_releaser = std::thread::spawn(move || {
+        if settings_loaded_rx.recv_timeout(Duration::from_secs(10))
+            != Err(RecvTimeoutError::Timeout)
+        {
+            return false;
+        }
+        while settings_loaded_rx.recv_timeout(Duration::from_millis(1))
+            == Err(RecvTimeoutError::Timeout)
+        {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo)
+                .log_err();
+        }
+        true
+    });
+
+    let project = Project::test(RealFs::new(None, cx.executor()), [dir.path()], cx).await;
+    cx.run_until_parked();
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    let (fifo_entry, tab_sizes) = cx.read(|cx| {
+        let worktree = worktree.read(cx);
+        (
+            worktree
+                .entry_for_path(rel_path(".zed/settings.json"))
+                .map(|entry| entry.is_fifo),
+            cx.global::<SettingsStore>()
+                .local_settings(worktree.id())
+                .map(|(path, content)| (path, content.all_languages.defaults.tab_size))
+                .collect::<Vec<_>>(),
+        )
+    });
+    drop(settings_loaded_tx);
+    let settings_load_blocked = fifo_releaser.join().unwrap();
+
+    assert_eq!(
+        (fifo_entry, tab_sizes, settings_load_blocked),
+        (
+            Some(true),
+            vec![(rel_path("b").into_arc(), NonZeroU32::new(2))],
+            false,
+        )
+    );
+}
+
 #[gpui::test]
 async fn test_project_tasks_and_debug_scenarios_require_trust(cx: &mut gpui::TestAppContext) {
     use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
@@ -1438,6 +1515,81 @@ async fn test_project_tasks_and_debug_scenarios_require_trust(cx: &mut gpui::Tes
     assert_eq!(templates.len(), 1);
     assert_eq!(templates[0].1.label, "updated");
     assert_eq!(templates[0].1.command, "echo updated");
+    let (_, scenarios) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
+        })
+        .await;
+    assert_eq!(scenarios.len(), 1);
+    assert_eq!(scenarios[0].1.label, "debug");
+}
+
+#[cfg(windows)]
+#[gpui::test]
+async fn test_debug_scenarios_load_with_differently_cased_db_trusted_path(
+    cx: &mut gpui::TestAppContext,
+) {
+    use project::trusted_worktrees::{self, DbTrustedPaths, TrustedWorktrees};
+
+    init_test(cx);
+    TaskStore::init(None);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.set_case_sensitive(false);
+    fs.insert_tree(
+        path!("/root/Project"),
+        json!({
+            ".zed": {
+                "debug.json": r#"[{ "label": "debug", "adapter": "Debugpy", "request": "launch" }]"#,
+            },
+        }),
+    )
+    .await;
+    let root = PathBuf::from(path!("/root"));
+    let db_trusted_paths =
+        DbTrustedPaths::from_iter([(None, HashSet::from_iter([root.join("project")]))]);
+    cx.update(|cx| trusted_worktrees::init(db_trusted_paths, cx));
+    let trusted_worktrees = cx.update(|cx| TrustedWorktrees::try_get_global(cx).unwrap());
+
+    let no_paths: [&Path; 0] = [];
+    let project = Project::test_with_worktree_trust(fs, no_paths, cx).await;
+    let release_casing_resolution =
+        trusted_worktrees.update(cx, |store, _| store.hold_next_casing_resolution());
+    let create_worktree = project.update(cx, |project, cx| {
+        project.find_or_create_worktree(root.join("Project"), true, cx)
+    });
+    // Let everything else run first: had the worktree started scanning, the scan would finish here.
+    cx.run_until_parked();
+    assert!(
+        project.read_with(cx, |project, cx| project.worktrees(cx).next().is_none()),
+        "the casing resolution should hold the worktree creation"
+    );
+    release_casing_resolution.send(()).unwrap();
+    create_worktree.await.unwrap();
+    cx.run_until_parked();
+
+    let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
+    assert!(
+        !trusted_worktrees.read_with(cx, |store, cx| store
+            .has_restricted_worktrees(&worktree_store, cx)),
+        "the worktree must never be restricted"
+    );
+
+    let worktree_id = project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    let inventory = project.read_with(cx, |project, cx| {
+        project
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .unwrap()
+            .clone()
+    });
+    let contexts = TaskContexts {
+        active_worktree_context: Some((worktree_id, TaskContext::default())),
+        ..Default::default()
+    };
     let (_, scenarios) = inventory
         .update(cx, |inventory, cx| {
             inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
@@ -1634,6 +1786,141 @@ async fn test_single_file_worktree_is_not_an_lsp_workspace_folder(cx: &mut gpui:
 }
 
 #[gpui::test]
+async fn test_moving_single_file_worktree_reopens_buffer_in_language_server(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "old": { "main.rs": "fn main() {}" },
+            "new": {},
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir/old/main.rs").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/old/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    fake_server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
+        let notifications = notifications.clone();
+        move |params, _| {
+            notifications
+                .lock()
+                .push(format!("open {}", params.text_document.uri.as_str()))
+        }
+    });
+    fake_server.handle_notification::<lsp::notification::DidCloseTextDocument, _>({
+        let notifications = notifications.clone();
+        move |params, _| {
+            notifications
+                .lock()
+                .push(format!("close {}", params.text_document.uri.as_str()))
+        }
+    });
+
+    fs.rename(
+        Path::new(path!("/dir/old/main.rs")),
+        Path::new(path!("/dir/new/main.rs")),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.executor()
+        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    cx.executor().run_until_parked();
+
+    let uri = |path: &str| lsp::Uri::from_file_path(path).unwrap();
+    assert_eq!(
+        *notifications.lock(),
+        vec![
+            format!("close {}", uri(path!("/dir/old/main.rs")).as_str()),
+            format!("open {}", uri(path!("/dir/new/main.rs")).as_str()),
+        ],
+    );
+}
+
+#[gpui::test]
+async fn test_moving_directory_worktree_reopens_buffers_in_language_server(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "old": { "src": { "main.rs": "fn main() {}" } },
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir/old").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/old/src/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    fake_server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
+        let notifications = notifications.clone();
+        move |params, _| {
+            notifications
+                .lock()
+                .push(format!("open {}", params.text_document.uri.as_str()))
+        }
+    });
+    fake_server.handle_notification::<lsp::notification::DidCloseTextDocument, _>({
+        let notifications = notifications.clone();
+        move |params, _| {
+            notifications
+                .lock()
+                .push(format!("close {}", params.text_document.uri.as_str()))
+        }
+    });
+
+    fs.rename(
+        Path::new(path!("/dir/old")),
+        Path::new(path!("/dir/new")),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.executor()
+        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    cx.executor().run_until_parked();
+
+    let uri = |path: &str| lsp::Uri::from_file_path(path).unwrap();
+    assert_eq!(
+        *notifications.lock(),
+        vec![
+            format!("close {}", uri(path!("/dir/old/src/main.rs")).as_str()),
+            format!("open {}", uri(path!("/dir/new/src/main.rs")).as_str()),
+        ],
+    );
+}
+
+#[gpui::test]
 async fn test_running_multiple_instances_of_a_single_server_in_one_worktree(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -1719,9 +2006,7 @@ async fn test_running_multiple_instances_of_a_single_server_in_one_worktree(
         "Python",
         FakeLspAdapter {
             name: "ty",
-            capabilities: lsp::ServerCapabilities {
-                ..Default::default()
-            },
+            capabilities: Default::default(),
             ..Default::default()
         },
     );
@@ -1815,7 +2100,7 @@ async fn test_running_multiple_instances_of_a_single_server_in_one_worktree(
         .await;
 
     assert!(currently_active_toolchain.is_none());
-    let _ = project
+    project
         .update(cx, |this, cx| {
             let worktree_id = this.worktrees(cx).next().unwrap().read(cx).id();
             this.activate_toolchain(
@@ -4415,6 +4700,119 @@ async fn test_updating_lsp_settings_sends_one_did_change_configuration(
         1,
         "expected exactly one workspace/didChangeConfiguration after a settings change"
     );
+}
+
+#[gpui::test]
+async fn test_removing_worktree_notifies_settings_only_for_local_settings(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.rs": "" })).await;
+    fs.insert_tree(path!("/outside"), json!({ "b.rs": "" }))
+        .await;
+    fs.insert_tree(
+        path!("/with_settings"),
+        json!({ ".zed": { "settings.json": r#"{ "tab_size": 8 }"# } }),
+    )
+    .await;
+
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+
+    let did_change_count = Arc::new(atomic::AtomicUsize::new(0));
+    let mut fake_rust_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            name: "rust-lsp",
+            initializer: Some(Box::new({
+                let did_change_count = did_change_count.clone();
+                move |fake_server| {
+                    fake_server.set_request_handler::<lsp::request::GotoDefinition, _, _>(
+                        |_, _| async move {
+                            Ok(Some(lsp::GotoDefinitionResponse::Scalar(
+                                lsp::Location::new(
+                                    lsp::Uri::from_file_path(path!("/outside/b.rs")).unwrap(),
+                                    lsp::Range::default(),
+                                ),
+                            )))
+                        },
+                    );
+                    fake_server
+                        .handle_notification::<lsp::notification::DidChangeConfiguration, _>({
+                            let did_change_count = did_change_count.clone();
+                            move |_, _| {
+                                did_change_count.fetch_add(1, atomic::Ordering::Release);
+                            }
+                        });
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    language_registry.add(rust_lang());
+
+    let (rs_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let _fake_rust_server = fake_rust_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+    did_change_count.store(0, atomic::Ordering::Release);
+
+    let definitions = project
+        .update(cx, |project, cx| project.definitions(&rs_buffer, 0, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    cx.executor().run_until_parked();
+    let invisible_worktree_id = cx.update(|cx| {
+        assert_eq!(definitions.len(), 1);
+        let target_worktree_id = definitions[0]
+            .target
+            .buffer
+            .read(cx)
+            .file()
+            .unwrap()
+            .worktree_id(cx);
+        assert!(
+            project
+                .read(cx)
+                .worktree_for_id(target_worktree_id, cx)
+                .is_some_and(|worktree| !worktree.read(cx).is_visible())
+        );
+        target_worktree_id
+    });
+
+    cx.update(|_| drop(definitions));
+    cx.executor().run_until_parked();
+
+    assert!(project.read_with(cx, |project, cx| {
+        project.worktree_for_id(invisible_worktree_id, cx).is_none()
+    }));
+    assert_eq!(did_change_count.load(atomic::Ordering::Acquire), 0);
+
+    let (worktree_with_settings, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/with_settings"), true, cx)
+        })
+        .await
+        .unwrap();
+    let worktree_with_settings_id =
+        worktree_with_settings.read_with(cx, |worktree, _| worktree.id());
+    drop(worktree_with_settings);
+    cx.executor().run_until_parked();
+    did_change_count.store(0, atomic::Ordering::Release);
+
+    project.update(cx, |project, cx| {
+        project.remove_worktree(worktree_with_settings_id, cx)
+    });
+    cx.executor().run_until_parked();
+
+    assert_eq!(did_change_count.load(atomic::Ordering::Acquire), 1);
 }
 
 #[gpui::test(iterations = 3)]
@@ -7385,6 +7783,83 @@ async fn test_lsp_server_document_matches_buffer_line_endings(cx: &mut gpui::Tes
     );
 }
 
+#[gpui::test]
+async fn test_references_status_keeps_numeric_server_progress(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.rs": "fn a() {}" }))
+        .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let server_tokens = (0..16).collect::<Vec<i32>>();
+    for token in &server_tokens {
+        fake_server
+            .request::<lsp::request::WorkDoneProgressCreate>(
+                lsp::WorkDoneProgressCreateParams {
+                    token: lsp::ProgressToken::Number(*token),
+                },
+                DEFAULT_LSP_REQUEST_TIMEOUT,
+            )
+            .await
+            .into_response()
+            .unwrap();
+        fake_server.notify::<lsp::notification::Progress>(lsp::ProgressParams {
+            token: lsp::ProgressToken::Number(*token),
+            value: lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::Begin(
+                lsp::WorkDoneProgressBegin::default(),
+            )),
+        });
+    }
+    cx.executor().run_until_parked();
+
+    fake_server.set_request_handler::<lsp::request::References, _, _>(|_, _| async move {
+        Ok(Some(Vec::new()))
+    });
+    project
+        .update(cx, |project, cx| project.references(&buffer, 0, cx))
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+
+    let pending_work = project.read_with(cx, |project, cx| {
+        project
+            .lsp_store()
+            .read(cx)
+            .language_server_statuses()
+            .flat_map(|(_, status)| status.pending_work.keys().cloned())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        pending_work,
+        server_tokens
+            .into_iter()
+            .map(ProgressToken::Number)
+            .collect::<Vec<_>>(),
+        "finishing a references request should keep the server's own progress"
+    );
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_definition(cx: &mut gpui::TestAppContext) {
     init_test(cx);
@@ -7483,6 +7958,265 @@ async fn test_definition(cx: &mut gpui::TestAppContext) {
                 )
             })
             .collect::<Vec<_>>()
+    }
+}
+
+#[gpui::test]
+async fn test_completion_context_uses_target_server_triggers(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    for dynamic in [false, true] {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({ "a.ts": "a" })).await;
+        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(typescript_lang());
+        let mut servers = Vec::new();
+        for (name, triggers) in [
+            (
+                "typescript",
+                if dynamic {
+                    None
+                } else {
+                    Some(vec![".".into()])
+                },
+            ),
+            ("emmet", Some(vec!["a".into()])),
+            ("no-triggers", None),
+        ] {
+            servers.push(language_registry.register_fake_lsp(
+                "TypeScript",
+                FakeLspAdapter {
+                    name,
+                    capabilities: lsp::ServerCapabilities {
+                        completion_provider: if dynamic && name == "typescript" {
+                            None
+                        } else {
+                            Some(lsp::CompletionOptions {
+                                trigger_characters: triggers,
+                                ..Default::default()
+                            })
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ));
+        }
+
+        let (buffer, _handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
+            })
+            .await
+            .unwrap();
+        let mut fake_servers = Vec::new();
+        for server in &mut servers {
+            fake_servers.push(server.next().await.unwrap());
+        }
+        cx.run_until_parked();
+
+        if dynamic {
+            fake_servers[0]
+                .request::<lsp::request::RegisterCapability>(
+                    lsp::RegistrationParams {
+                        registrations: vec![lsp::Registration {
+                            id: "completion".into(),
+                            method: "textDocument/completion".into(),
+                            register_options: Some(json!({
+                                "documentSelector": [{ "language": "typescript", "scheme": "file" }],
+                                "triggerCharacters": ["."]
+                            })),
+                        }],
+                    },
+                    DEFAULT_LSP_REQUEST_TIMEOUT,
+                )
+                .await
+                .into_response()
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
+            BTreeSet::from([".".into(), "a".into()])
+        );
+        let contexts = Arc::new(Mutex::new(HashMap::default()));
+        let _handlers = fake_servers
+            .iter()
+            .enumerate()
+            .map(|(index, server)| {
+                let contexts = contexts.clone();
+                server.set_request_handler::<lsp::request::Completion, _, _>(move |params, _| {
+                    contexts.lock().insert(index, params.context.unwrap());
+                    async move {
+                        Ok(Some(lsp::CompletionResponse::Array(vec![
+                            lsp::CompletionItem {
+                                label: "available".into(),
+                                ..Default::default()
+                            },
+                        ])))
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for (kind, trigger) in [
+            (lsp::CompletionTriggerKind::TRIGGER_CHARACTER, Some("a")),
+            (lsp::CompletionTriggerKind::TRIGGER_CHARACTER, Some(".")),
+            (lsp::CompletionTriggerKind::TRIGGER_CHARACTER, Some("!")),
+            (lsp::CompletionTriggerKind::INVOKED, None),
+            (
+                lsp::CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS,
+                None,
+            ),
+        ] {
+            contexts.lock().clear();
+            let context = lsp::CompletionContext {
+                trigger_kind: kind,
+                trigger_character: trigger.map(str::to_string),
+            };
+            let responses = project
+                .update(cx, |project, cx| {
+                    project.completions(&buffer, 1, context.clone(), cx)
+                })
+                .await
+                .unwrap();
+            assert_eq!(responses.len(), 3);
+            assert!(
+                responses
+                    .iter()
+                    .all(|response| response.completions.len() == 1)
+            );
+
+            let contexts = contexts.lock();
+            assert_eq!(contexts.len(), 3);
+            for (index, own_trigger) in [Some("."), Some("a"), None].into_iter().enumerate() {
+                let expected = if kind == lsp::CompletionTriggerKind::TRIGGER_CHARACTER
+                    && trigger != own_trigger
+                {
+                    DEFAULT_COMPLETION_CONTEXT
+                } else {
+                    context.clone()
+                };
+                assert_eq!(contexts[&index], expected);
+            }
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_completion_context_survives_stale_trigger_replay(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.ts": "a." })).await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(typescript_lang());
+    let [mut primary_servers, mut secondary_servers] =
+        [("typescript", ":"), ("emmet", ".")].map(|(name, trigger)| {
+            language_registry.register_fake_lsp(
+                "TypeScript",
+                FakeLspAdapter {
+                    name,
+                    capabilities: lsp::ServerCapabilities {
+                        completion_provider: Some(lsp::CompletionOptions {
+                            trigger_characters: Some(vec![trigger.to_string()]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+        });
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
+        })
+        .await
+        .expect("open buffer with both language servers");
+    let primary_server = primary_servers.next().await.expect("start primary server");
+    let secondary_server = secondary_servers
+        .next()
+        .await
+        .expect("start secondary server");
+    cx.run_until_parked();
+
+    let old_version = buffer.read_with(cx, |buffer, _| buffer.version());
+    let stale_operations = buffer
+        .read_with(cx, |buffer, cx| buffer.serialize_ops(Some(old_version), cx))
+        .await
+        .into_iter()
+        .map(language::proto::deserialize_operation)
+        .collect::<Result<Vec<_>>>()
+        .expect("deserialize the collaborator's old buffer state");
+
+    primary_server
+        .request::<lsp::request::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: "additional-completion-trigger".into(),
+                    method: "textDocument/completion".into(),
+                    register_options: Some(json!({
+                        "documentSelector": [{ "language": "typescript", "scheme": "file" }],
+                        "triggerCharacters": ["."]
+                    })),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("register an additional trigger on the primary server");
+    cx.run_until_parked();
+
+    let contexts = Arc::new(Mutex::new(HashMap::default()));
+    let primary_server_id = primary_server.server.server_id();
+    let secondary_server_id = secondary_server.server.server_id();
+    let _handlers = [primary_server, secondary_server].map(|server| {
+        let contexts = contexts.clone();
+        let server_id = server.server.server_id();
+        server.set_request_handler::<lsp::request::Completion, _, _>(move |params, _| {
+            contexts.lock().insert(server_id, params.context);
+            async move { Ok(Some(lsp::CompletionResponse::Array(Vec::new()))) }
+        })
+    });
+    let context = lsp::CompletionContext {
+        trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
+        trigger_character: Some(".".to_string()),
+    };
+
+    for replay_stale_state in [false, true] {
+        if replay_stale_state {
+            buffer.update(cx, |buffer, cx| {
+                buffer.apply_ops(stale_operations.clone(), cx);
+            });
+        }
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
+            BTreeSet::from([":".to_string(), ".".to_string()]),
+        );
+
+        contexts.lock().clear();
+        project
+            .update(cx, |project, cx| {
+                project.completions(&buffer, 2, context.clone(), cx)
+            })
+            .await
+            .expect("request completions from both servers");
+        let contexts = contexts.lock();
+        assert_eq!(contexts.len(), 2);
+        assert_eq!(
+            contexts.get(&secondary_server_id),
+            Some(&Some(context.clone()))
+        );
+        assert_eq!(
+            contexts.get(&primary_server_id),
+            Some(&Some(context.clone())),
+            "the primary server registered '.', even after stale trigger replay: {replay_stale_state}",
+        );
     }
 }
 
@@ -7641,11 +8375,11 @@ async fn test_dynamic_completion_registration_honors_document_selector(
 
     assert!(buffer.read_with(cx, |buffer, _| buffer.completion_triggers().is_empty()));
 
-    let completion_request_count = Arc::new(atomic::AtomicUsize::new(0));
+    let completion_contexts = Arc::new(Mutex::new(Vec::new()));
     let _completion_requests = fake_server.set_request_handler::<lsp::request::Completion, _, _>({
-        let completion_request_count = completion_request_count.clone();
-        move |_, _| {
-            completion_request_count.fetch_add(1, atomic::Ordering::SeqCst);
+        let completion_contexts = completion_contexts.clone();
+        move |params, _| {
+            completion_contexts.lock().push(params.context.unwrap());
             async move {
                 Ok(Some(lsp::CompletionResponse::Array(vec![
                     lsp::CompletionItem {
@@ -7664,7 +8398,7 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         .await
         .unwrap();
     assert!(completions.is_empty());
-    assert_eq!(completion_request_count.load(atomic::Ordering::SeqCst), 0);
+    assert!(completion_contexts.lock().is_empty());
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -7700,19 +8434,37 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         BTreeSet::from([":".to_string()])
     );
 
-    let completions = project
-        .update(cx, |project, cx| {
-            project.completions(&buffer, 15, DEFAULT_COMPLETION_CONTEXT, cx)
-        })
-        .await
-        .unwrap()
-        .into_iter()
-        .flat_map(|response| response.completions)
-        .collect::<Vec<_>>();
+    let colon_context = lsp::CompletionContext {
+        trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
+        trigger_character: Some(":".to_string()),
+    };
+    for (trigger_character, expected_context) in [
+        (":", colon_context.clone()),
+        (".", DEFAULT_COMPLETION_CONTEXT),
+    ] {
+        let completions = project
+            .update(cx, |project, cx| {
+                project.completions(
+                    &buffer,
+                    15,
+                    lsp::CompletionContext {
+                        trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
+                        trigger_character: Some(trigger_character.to_string()),
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|response| response.completions)
+            .collect::<Vec<_>>();
 
-    assert_eq!(completions.len(), 1);
-    assert_eq!(completions[0].new_text, "matched");
-    assert_eq!(completion_request_count.load(atomic::Ordering::SeqCst), 1);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].new_text, "matched");
+        assert_eq!(completion_contexts.lock().last(), Some(&expected_context));
+    }
+    assert_eq!(completion_contexts.lock().len(), 2);
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -7769,12 +8521,22 @@ async fn test_dynamic_completion_registration_honors_document_selector(
     );
     let completions = project
         .update(cx, |project, cx| {
-            project.completions(&buffer, 15, DEFAULT_COMPLETION_CONTEXT, cx)
+            project.completions(&buffer, 15, colon_context, cx)
         })
         .await
         .unwrap();
     assert_eq!(completions.len(), 1);
-    assert_eq!(completion_request_count.load(atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        completion_contexts.lock().as_slice(),
+        &[
+            lsp::CompletionContext {
+                trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
+                trigger_character: Some(":".to_string()),
+            },
+            DEFAULT_COMPLETION_CONTEXT,
+            DEFAULT_COMPLETION_CONTEXT,
+        ]
+    );
 
     fake_server
         .request::<lsp::request::UnregisterCapability>(
@@ -7799,7 +8561,7 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         .await
         .unwrap();
     assert!(completions.is_empty());
-    assert_eq!(completion_request_count.load(atomic::Ordering::SeqCst), 2);
+    assert_eq!(completion_contexts.lock().len(), 3);
 }
 
 #[gpui::test]
@@ -8330,6 +9092,296 @@ async fn test_completions_without_edit_ranges(cx: &mut gpui::TestAppContext) {
         completions[0].replace_range.to_offset(&snapshot),
         text.len() - 4..text.len() - 1
     );
+}
+
+#[gpui::test]
+async fn test_completions_without_edit_ranges_after_concurrent_edits(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.ts": "" })).await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(typescript_lang());
+    let mut fake_language_servers = language_registry.register_fake_lsp(
+        "TypeScript",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                completion_provider: Some(lsp::CompletionOptions::default()),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
+        })
+        .await
+        .expect("open buffer with the language server");
+    let fake_server = fake_language_servers
+        .next()
+        .await
+        .expect("start the language server");
+    cx.executor().run_until_parked();
+    fake_server.set_request_handler::<lsp::request::Completion, _, _>(|_, _| async move {
+        Ok(Some(lsp::CompletionResponse::Array(vec![
+            lsp::CompletionItem {
+                label: String::from("foobar"),
+                ..lsp::CompletionItem::default()
+            },
+        ])))
+    });
+
+    let long_word = "a".repeat(128);
+    let long_word_continued = format!("{long_word}a");
+    for (text, position, edit, expected_ranges) in [
+        ("keep foo", 8, (4..8, ""), None),
+        ("keep foo bar", 8, (0..0, "x\n"), Some(("foo", "foo"))),
+        ("keep foo bar", 8, (8..8, " baz"), None),
+        ("keep foo bar", 7, (5..5, " "), Some(("foo", "fo"))),
+        ("keep 𝒳oo bar", 11, (5..5, "\t"), Some(("𝒳oo", "𝒳oo"))),
+        ("foobar", 4, (3..4, ""), Some(("fooar", "foo"))),
+        ("foo", 3, (0..1, ""), Some(("oo", "oo"))),
+        ("bar", 3, (0..0, "foo"), Some(("foobar", "foobar"))),
+        ("keep foo bar", 8, (4..5, ""), None),
+        ("keep foo bar", 8, (8..9, ""), Some(("foobar", "foo"))),
+        ("keep   bar", 6, (5..6, ""), None),
+        (
+            long_word.as_str(),
+            128,
+            (128..128, "a"),
+            Some((long_word_continued.as_str(), long_word_continued.as_str())),
+        ),
+        ("foo.", 4, (4..4, "b"), Some(("b", "b"))),
+        ("foo.", 4, (3..4, ""), None),
+    ] {
+        buffer.update(cx, |buffer, cx| buffer.set_text(text, cx));
+        let completions = project.update(cx, |project, cx| {
+            let completions =
+                project.completions(&buffer, position, DEFAULT_COMPLETION_CONTEXT, cx);
+            buffer.update(cx, |buffer, cx| buffer.edit([edit.clone()], None, cx));
+            completions
+        });
+        let completions = completions.await.expect("request completions");
+        assert_eq!(
+            completion_edit_texts(completions, &buffer, cx),
+            expected_ranges
+                .into_iter()
+                .map(|(replaced, inserted)| (replaced.to_string(), Some(inserted.to_string())))
+                .collect::<Vec<_>>(),
+            "completions in {text:?} after edit {edit:?}",
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_completions_without_edit_ranges_after_reparse(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.ts": "" })).await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(Arc::new(
+        Language::new(
+            LanguageConfig {
+                name: LanguageName::new("TypeScript"),
+                matcher: Arc::new(LanguageMatcher {
+                    path_suffixes: vec![SharedString::from("ts")],
+                    ..LanguageMatcher::default()
+                }),
+                overrides: HashMap::from_iter([(
+                    String::from("string"),
+                    LanguageConfigOverride {
+                        completion_query_characters: Override::Set(HashSet::from_iter(['-'])),
+                        ..LanguageConfigOverride::default()
+                    },
+                )]),
+                ..LanguageConfig::default()
+            },
+            Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        )
+        .with_override_query("(string) @string")
+        .expect("parse the override query"),
+    ));
+    let mut fake_language_servers = language_registry.register_fake_lsp(
+        "TypeScript",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                completion_provider: Some(lsp::CompletionOptions::default()),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
+        })
+        .await
+        .expect("open buffer with the language server");
+    let fake_server = fake_language_servers
+        .next()
+        .await
+        .expect("start the language server");
+    cx.executor().run_until_parked();
+    buffer.update(cx, |buffer, _| buffer.set_sync_parse_timeout(None));
+
+    for (text, edits_before_request, position, edits_after_request, expected) in [
+        (
+            "let a = alpha-bet;",
+            vec![(8..8, "\""), (17..17, "\"")],
+            18,
+            vec![(18..18, "a")],
+            "alpha-beta",
+        ),
+        (
+            "let a = \"alpha-bet \";",
+            vec![(8..9, "")],
+            17,
+            Vec::new(),
+            "bet",
+        ),
+    ] {
+        buffer.update(cx, |buffer, cx| buffer.set_text(text, cx));
+        cx.executor().run_until_parked();
+        let (respond_tx, respond_rx) = oneshot::channel();
+        let mut respond_rx = Some(respond_rx);
+        fake_server.set_request_handler::<lsp::request::Completion, _, _>(move |_, _| {
+            let respond_rx = respond_rx.take();
+            async move {
+                if let Some(respond_rx) = respond_rx {
+                    respond_rx.await?;
+                }
+                Ok(Some(lsp::CompletionResponse::Array(vec![
+                    lsp::CompletionItem {
+                        label: String::from("alpha-beta"),
+                        ..lsp::CompletionItem::default()
+                    },
+                ])))
+            }
+        });
+
+        let completions = project.update(cx, |project, cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit(edits_before_request.clone(), None, cx);
+            });
+            let completions =
+                project.completions(&buffer, position, DEFAULT_COMPLETION_CONTEXT, cx);
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit(edits_after_request.clone(), None, cx);
+            });
+            completions
+        });
+        cx.executor().run_until_parked();
+        respond_tx
+            .send(())
+            .expect("the language server should wait for the response signal");
+        let completions = completions.await.expect("request completions");
+        assert_eq!(
+            completion_edit_texts(completions, &buffer, cx),
+            vec![(String::from(expected), Some(String::from(expected)))],
+            "completions in {text:?}",
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_completions_without_edit_ranges_after_edits_between_servers(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.ts": "" })).await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(typescript_lang());
+    let [mut fast_servers, mut slow_servers] = ["fast", "slow"].map(|name| {
+        language_registry.register_fake_lsp(
+            "TypeScript",
+            FakeLspAdapter {
+                name,
+                capabilities: lsp::ServerCapabilities {
+                    completion_provider: Some(lsp::CompletionOptions::default()),
+                    ..lsp::ServerCapabilities::default()
+                },
+                ..FakeLspAdapter::default()
+            },
+        )
+    });
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
+        })
+        .await
+        .expect("open buffer with both language servers");
+    let fast_server = fast_servers.next().await.expect("start the fast server");
+    let slow_server = slow_servers.next().await.expect("start the slow server");
+    cx.executor().run_until_parked();
+    fast_server.set_request_handler::<lsp::request::Completion, _, _>(|_, _| async move {
+        Ok(Some(lsp::CompletionResponse::Array(vec![
+            lsp::CompletionItem {
+                label: String::from("kept"),
+                text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                    range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 4)),
+                    new_text: String::from("kept"),
+                })),
+                ..lsp::CompletionItem::default()
+            },
+            lsp::CompletionItem {
+                label: String::from("foobar"),
+                ..lsp::CompletionItem::default()
+            },
+        ])))
+    });
+
+    for (edit, expected_edits, expected_incomplete) in [
+        ((5..8, ""), vec![("keep", None)], true),
+        (
+            (5..5, "\t"),
+            vec![("keep", None), ("foo", Some("foo"))],
+            false,
+        ),
+    ] {
+        buffer.update(cx, |buffer, cx| buffer.set_text("keep foo bar", cx));
+        let (respond_tx, respond_rx) = oneshot::channel();
+        let mut respond_rx = Some(respond_rx);
+        slow_server.set_request_handler::<lsp::request::Completion, _, _>(move |_, _| {
+            let respond_rx = respond_rx.take();
+            async move {
+                if let Some(respond_rx) = respond_rx {
+                    respond_rx.await?;
+                }
+                Ok(Some(lsp::CompletionResponse::Array(Vec::new())))
+            }
+        });
+        let completions = project.update(cx, |project, cx| {
+            project.completions(&buffer, 8, DEFAULT_COMPLETION_CONTEXT, cx)
+        });
+        cx.executor().run_until_parked();
+        buffer.update(cx, |buffer, cx| buffer.edit([edit.clone()], None, cx));
+        respond_tx
+            .send(())
+            .expect("the slow server should wait for the response signal");
+        let completions = completions.await.expect("request completions");
+        assert_eq!(
+            completions.iter().any(|response| response.is_incomplete),
+            expected_incomplete,
+            "incompleteness after edit {edit:?}",
+        );
+        assert_eq!(
+            completion_edit_texts(completions, &buffer, cx),
+            expected_edits
+                .into_iter()
+                .map(|(replaced, inserted)| (replaced.to_string(), inserted.map(String::from)))
+                .collect::<Vec<_>>(),
+            "completions after edit {edit:?}",
+        );
+    }
 }
 
 #[gpui::test]
@@ -13185,15 +14237,15 @@ async fn test_visibility_for_paths_in_gitignored_dirs(cx: &mut gpui::TestAppCont
         let file_in_ignored_dir = PathBuf::from(path!("/dir/.checkouts/worktrees/foo/README.md"));
 
         assert_eq!(
-            project.visibility_for_paths(std::slice::from_ref(&root), true, cx),
+            project.visibility_for_paths(std::slice::from_ref(&root.as_path()), true, cx),
             Some(true)
         );
         assert_eq!(
-            project.visibility_for_paths(std::slice::from_ref(&file), true, cx),
+            project.visibility_for_paths(std::slice::from_ref(&file.as_path()), true, cx),
             Some(true)
         );
         assert_eq!(
-            project.visibility_for_subpaths(std::slice::from_ref(&file), cx),
+            project.visibility_for_subpaths(std::slice::from_ref(&file.as_path()), cx),
             Some(true)
         );
 
@@ -13202,17 +14254,17 @@ async fn test_visibility_for_paths_in_gitignored_dirs(cx: &mut gpui::TestAppCont
         // opening an unrelated path.
         for path in [&ignored_dir, &file_in_ignored_dir] {
             assert_eq!(
-                project.visibility_for_paths(std::slice::from_ref(path), true, cx),
+                project.visibility_for_paths(std::slice::from_ref(&path.as_path()), true, cx),
                 None,
                 "{path:?} should not be considered contained"
             );
             assert_eq!(
-                project.visibility_for_paths(std::slice::from_ref(path), false, cx),
+                project.visibility_for_paths(std::slice::from_ref(&path.as_path()), false, cx),
                 None,
                 "{path:?} should not be considered contained"
             );
             assert_eq!(
-                project.visibility_for_subpaths(std::slice::from_ref(path), cx),
+                project.visibility_for_subpaths(std::slice::from_ref(&path.as_path()), cx),
                 None,
                 "{path:?} should not be considered a contained subpath"
             );
@@ -15687,6 +16739,93 @@ async fn test_staged_diff_without_unstaged_diff(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_diffs_opened_together(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".git": {},
+            "same.txt": "same working\n",
+            "staged.txt": "staged working\n",
+            "untracked.txt": "untracked working\n",
+            "unstaged.txt": "unstaged working\n",
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[
+            ("same.txt", "same head\n".into()),
+            ("staged.txt", "staged head\n".into()),
+            ("unstaged.txt", "unstaged head\n".into()),
+        ],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[
+            ("same.txt", "same head\n".into()),
+            ("staged.txt", "staged index\n".into()),
+            ("unstaged.txt", "unstaged index\n".into()),
+        ],
+    );
+
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let mut buffers = Vec::new();
+    for name in ["same.txt", "staged.txt", "untracked.txt", "unstaged.txt"] {
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(Path::new(path!("/dir")).join(name), cx)
+            })
+            .await
+            .unwrap();
+        buffers.push(buffer);
+    }
+
+    // Requested in one update, so all four loads share one job.
+    let (uncommitted_diffs, unstaged_diff) = project.update(cx, |project, cx| {
+        (
+            buffers[..3]
+                .iter()
+                .map(|buffer| project.open_uncommitted_diff(buffer.clone(), cx))
+                .collect::<Vec<_>>(),
+            project.open_unstaged_diff(buffers[3].clone(), cx),
+        )
+    });
+    let uncommitted_diffs = future::try_join_all(uncommitted_diffs).await.unwrap();
+    let unstaged_diff = unstaged_diff.await.unwrap();
+    cx.run_until_parked();
+
+    let base_texts = uncommitted_diffs
+        .iter()
+        .map(|diff| {
+            diff.read_with(cx, |diff, cx| {
+                let index_text = diff
+                    .secondary_diff()
+                    .and_then(|unstaged_diff| unstaged_diff.read(cx).base_text_string(cx));
+                (diff.base_text_string(cx), index_text)
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        base_texts,
+        [
+            (Some("same head\n".into()), Some("same head\n".into())),
+            (Some("staged head\n".into()), Some("staged index\n".into())),
+            (None, None),
+        ]
+    );
+    unstaged_diff.read_with(cx, |diff, cx| {
+        assert_eq!(
+            diff.base_text_string(cx).as_deref(),
+            Some("unstaged index\n")
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_uncommitted_diff_for_buffer(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
@@ -16708,6 +17847,682 @@ async fn test_staging_non_utf8_hunk_preserves_index_encoding(cx: &mut gpui::Test
     );
 }
 
+#[gpui::test]
+async fn test_blame_buffer_at_head(cx: &mut gpui::TestAppContext) {
+    disable_git_global_config();
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    struct Case {
+        file_name: &'static str,
+        renamed_from: Option<&'static str>,
+        first: Vec<u8>,
+        second: Vec<u8>,
+        working_copy: Option<Vec<u8>>,
+        edited_row: u32,
+        mapped_from_head: bool,
+        row_commits: &'static [u8],
+    }
+
+    let encode = |text: &str, encoding, has_bom| {
+        file_content::encode_text(text.to_owned(), encoding, has_bom)
+    };
+    let latin_first = "x = \"café\"\ny = \"crème brûlée\"\nz = \"déjà vu\"\n";
+    let latin_second = "x = \"café\"\ny = \"crème brûlée\"\nz = \"déjà vu!\"\n";
+    let utf_8 = |file_name, working_copy| Case {
+        file_name,
+        renamed_from: None,
+        first: latin_first.as_bytes().to_vec(),
+        second: latin_second.as_bytes().to_vec(),
+        working_copy,
+        edited_row: 1,
+        mapped_from_head: true,
+        row_commits: &[1, 0, 2],
+    };
+    let iso_2022_jp_first = b"head\n\\\n\x1b$BF|K\\8l\x1b(B\ntail\nanchor\n".to_vec();
+    let iso_2022_jp_second = [b"\x1b(J".as_slice(), &iso_2022_jp_first].concat();
+    let hungarian_first = "név = \"Béla\"\nár = \"drága\"\n";
+    let hungarian_second = format!(
+        "{hungarian_first}főnök = \"Győző\"\nszöveg = \"gyönyörű tűzőgép, őrült űrhajó\"\n"
+    );
+    let windows_1250_first = encode(hungarian_first, encoding_rs::WINDOWS_1250, false);
+    let windows_1250_second = encode(&hungarian_second, encoding_rs::WINDOWS_1250, false);
+    for (contents, encoding, second_row) in [
+        (&iso_2022_jp_first, encoding_rs::ISO_2022_JP, "\\"),
+        (&iso_2022_jp_second, encoding_rs::ISO_2022_JP, "¥"),
+        (
+            &windows_1250_first,
+            encoding_rs::WINDOWS_1250,
+            "ár = \"drága\"",
+        ),
+        (
+            &windows_1250_second,
+            encoding_rs::WINDOWS_1252,
+            "ár = \"drága\"",
+        ),
+    ] {
+        let decoded = file_content::decode_text(contents.clone()).unwrap();
+        assert_eq!(decoded.encoding, encoding);
+        assert_eq!(decoded.text.lines().nth(1), Some(second_row));
+    }
+    let cases = [
+        Case {
+            mapped_from_head: false,
+            ..utf_8("plain_utf8.py", None)
+        },
+        Case {
+            first: encode(latin_first, encoding_rs::WINDOWS_1252, false),
+            second: encode(latin_second, encoding_rs::WINDOWS_1252, false),
+            ..utf_8("latin.py", None)
+        },
+        utf_8(
+            "reencoded.py",
+            Some(encode(latin_second, encoding_rs::WINDOWS_1252, false)),
+        ),
+        utf_8(
+            "bom_added.py",
+            Some(encode(latin_second, encoding_rs::UTF_8, true)),
+        ),
+        Case {
+            first: encode("a\nb\nc\nd\n", encoding_rs::UTF_8, true),
+            second: encode("a\nb\nC\nd\n", encoding_rs::UTF_8, true),
+            row_commits: &[1, 0, 2, 1],
+            ..utf_8("bom_committed.py", None)
+        },
+        Case {
+            first: encode("a\r\nb\r\nc\nd\r\n", encoding_rs::UTF_8, true),
+            second: encode("a\r\nb\r\nc\nD\r\n", encoding_rs::UTF_8, true),
+            row_commits: &[1, 0, 1, 2],
+            ..utf_8("mixed_line_endings.txt", None)
+        },
+        Case {
+            first: encode("keep\nP上Q\nnext\n", encoding_rs::UTF_16LE, true),
+            second: encode("keep\nQ\nnext\n", encoding_rs::UTF_16LE, true),
+            edited_row: 2,
+            row_commits: &[1, 2],
+            ..utf_8("working_tree_encoding.txt", None)
+        },
+        Case {
+            first: encode("keep\nP上Q\nnext\n", encoding_rs::UTF_16BE, true),
+            second: encode("keep\nQ\nnext\n", encoding_rs::UTF_16BE, true),
+            edited_row: 2,
+            mapped_from_head: false,
+            row_commits: &[],
+            ..utf_8("utf_16be.txt", None)
+        },
+        Case {
+            first: encode("keep\nP上Q\nnext", encoding_rs::UTF_16LE, true),
+            second: encode("keep\nP\nnext", encoding_rs::UTF_16LE, true),
+            edited_row: 2,
+            mapped_from_head: false,
+            row_commits: &[],
+            ..utf_8("utf_16le.txt", None)
+        },
+        Case {
+            first: iso_2022_jp_first,
+            second: iso_2022_jp_second,
+            edited_row: 3,
+            mapped_from_head: false,
+            row_commits: &[0, 0, 0, 0, 1],
+            ..utf_8("iso_2022_jp.txt", None)
+        },
+        Case {
+            first: [
+                b"\xfe\xff\x00\n".as_slice(),
+                &encode("café?\ndéjà\n", encoding_rs::WINDOWS_1252, false),
+            ]
+            .concat(),
+            second: encode("café?\ndéjà\n", encoding_rs::WINDOWS_1252, false),
+            row_commits: &[1],
+            ..utf_8("utf_16be_history.txt", None)
+        },
+        Case {
+            first: windows_1250_first,
+            second: windows_1250_second,
+            edited_row: 2,
+            row_commits: &[1, 1, 0, 2],
+            ..utf_8("detected_encoding_changed.txt", None)
+        },
+        Case {
+            first: encode("a\n上の行\nb\nc\nd\n", encoding_rs::UTF_16LE, true),
+            second: encode("a\n上の行\nB\nc\nd\n", encoding_rs::UTF_16LE, true),
+            edited_row: 3,
+            row_commits: &[1, 1, 2, 0, 1],
+            ..utf_8("utf_16le_textconv.txt", None)
+        },
+        Case {
+            first: encode("keep\ncafé\nold\nlast\n", encoding_rs::UTF_16LE, true),
+            second: encode("keep\ncafé\nold\nlast!\n", encoding_rs::UTF_16LE, true),
+            edited_row: 2,
+            row_commits: &[1, 1, 0, 2],
+            ..utf_8("windows_1252_textconv.txt", None)
+        },
+        Case {
+            first: encode("a\nb\nc\nd\n", encoding_rs::UTF_8, true),
+            second: encode("a\nb\nc\nD\n", encoding_rs::UTF_8, true),
+            row_commits: &[0, 0, 1, 2],
+            ..utf_8("drop_first_line.txt", None)
+        },
+        Case {
+            first: encode("a\nb\nc\nd\ne\n", encoding_rs::UTF_8, true),
+            second: encode("a\nB\nc\nd\ne\n", encoding_rs::UTF_8, true),
+            edited_row: 3,
+            row_commits: &[0, 2, 1, 0, 1],
+            ..utf_8("first_line_last.txt", None)
+        },
+        Case {
+            first: encode(latin_first, encoding_rs::WINDOWS_1252, false),
+            second: encode(latin_second, encoding_rs::WINDOWS_1252, false),
+            ..utf_8("identity_textconv.py", None)
+        },
+        Case {
+            first: encode(latin_first, encoding_rs::WINDOWS_1252, false),
+            second: encode(latin_second, encoding_rs::WINDOWS_1252, false),
+            ..utf_8("disabled_filter.py", None)
+        },
+        Case {
+            renamed_from: Some("old.py"),
+            working_copy: Some(encode(latin_second, encoding_rs::UTF_8, true)),
+            mapped_from_head: false,
+            ..utf_8("renamed.py", None)
+        },
+        Case {
+            first: b"%PDF-1.4\nkeep\nold\nlast\n".to_vec(),
+            second: b"%PDF-1.4\nkeep\nold\nlast!\n".to_vec(),
+            working_copy: Some(encode("text\nkeep\nold\nlast!\n", encoding_rs::UTF_8, true)),
+            edited_row: 2,
+            mapped_from_head: false,
+            row_commits: &[0, 1, 0, 2],
+            ..utf_8("binary_header.txt", None)
+        },
+        Case {
+            first: encode("", encoding_rs::UTF_8, true),
+            second: encode("", encoding_rs::UTF_8, true),
+            edited_row: 0,
+            row_commits: &[],
+            ..utf_8("empty.txt", None)
+        },
+    ];
+
+    let root = TempTree::new(json!({
+        "project": {
+            ".gitattributes":
+                "disabled_filter.py -filter\ndrop_first_line.txt diff=drop_first_line\nfirst_line_last.txt diff=first_line_last\nidentity_textconv.py diff=identity\nutf_16le_textconv.txt diff=utf_16\nwindows_1252_textconv.txt diff=windows_1252\nworking_tree_encoding.txt working-tree-encoding=UTF-16LE-BOM\n"
+        }
+    }));
+    let work_dir = root.path().join("project");
+    git_init(&work_dir);
+    git_config("diff.drop_first_line.textconv", "sed 1d", &work_dir);
+    git_config(
+        "diff.first_line_last.textconv",
+        "sed -n '1{h;d;};p;${x;p;}'",
+        &work_dir,
+    );
+    git_config("diff.identity.textconv", "cat", &work_dir);
+    git_config(
+        "diff.utf_16.textconv",
+        "iconv -f UTF-16 -t UTF-8",
+        &work_dir,
+    );
+    git_config(
+        "diff.windows_1252.textconv",
+        "iconv -f UTF-16 -t CP1252",
+        &work_dir,
+    );
+    git_add(".gitattributes", &work_dir);
+    let mut commits = Vec::new();
+    for is_first in [true, false] {
+        for case in &cases {
+            let committed_name = case.renamed_from.unwrap_or(case.file_name);
+            let contents = if is_first { &case.first } else { &case.second };
+            std::fs::write(work_dir.join(committed_name), contents).unwrap();
+            git_add(committed_name, &work_dir);
+        }
+        git_commit("commit", &work_dir);
+        commits.push(git_rev_parse("HEAD", &work_dir));
+    }
+    for case in &cases {
+        if let Some(renamed_from) = case.renamed_from {
+            git_mv(renamed_from, case.file_name, &work_dir);
+        }
+        if let Some(working_copy) = &case.working_copy {
+            std::fs::write(work_dir.join(case.file_name), working_copy).unwrap();
+        }
+    }
+
+    let project = Project::test(RealFs::new(None, cx.executor()), [root.path()], cx).await;
+    let tree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    tree.flush_fs_events(cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+
+    for case in cases {
+        let file_name = case.file_name;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(work_dir.join(file_name), cx)
+            })
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| {
+            let row = case.edited_row;
+            let edited_line = Point::new(row, 0)..Point::new(row, buffer.line_len(row));
+            buffer.edit([(edited_line, "changed")], None, cx);
+        });
+
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let head_blame = git_store
+            .update(cx, |git_store, cx| {
+                git_store.blame_buffer_at_head(&buffer, cx)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            head_blame.is_some(),
+            case.mapped_from_head,
+            "source of the blame of {file_name}"
+        );
+        let blame = project
+            .update(cx, |project, cx| project.blame_buffer(&buffer, None, cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            blame_row_commits(&blame, &commits),
+            case.row_commits,
+            "blame of {file_name}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_blame_buffer_at_head_ignores_stale_diff_base(cx: &mut gpui::TestAppContext) {
+    disable_git_global_config();
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let old_text = "a\nb\nc\nd\ne\n";
+    let new_text = "a\nX\nb\nc\ne\n";
+    let root = TempTree::new(json!({ "project": { "file.txt": format!("\u{feff}{old_text}") } }));
+    let work_dir = root.path().join("project");
+    git_init(&work_dir);
+    git_add("file.txt", &work_dir);
+    git_commit("first", &work_dir);
+    let old_sha = git_rev_parse("HEAD", &work_dir);
+
+    let project = Project::test(RealFs::new(None, cx.executor()), [root.path()], cx).await;
+    let tree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    tree.flush_fs_events(cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(work_dir.join("file.txt"), cx)
+        })
+        .await
+        .unwrap();
+    let diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    let repository = project.read_with(cx, |project, cx| {
+        project.repositories(cx).values().next().unwrap().clone()
+    });
+    let head_sha = |repository: &Entity<Repository>, cx: &App| {
+        repository
+            .read(cx)
+            .head_commit
+            .as_ref()
+            .map(|commit| commit.sha.to_string())
+    };
+    cx.update(|cx| {
+        assert_eq!(head_sha(&repository, cx), Some(old_sha.clone()));
+        assert_eq!(
+            diff.read(cx).base_text_string(cx).as_deref(),
+            Some(old_text)
+        );
+    });
+
+    let (head_changed_tx, head_changed_rx) = oneshot::channel::<()>();
+    let mut head_changed_tx = Some(head_changed_tx);
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&repository, move |_, event, _| {
+            if matches!(event, RepositoryEvent::HeadChanged)
+                && let Some(tx) = head_changed_tx.take()
+            {
+                tx.send(()).ok();
+            }
+        })
+    });
+
+    std::fs::write(work_dir.join("file.txt"), format!("\u{feff}{new_text}")).unwrap();
+    git_add("file.txt", &work_dir);
+    git_commit("second", &work_dir);
+    let new_sha = git_rev_parse("HEAD", &work_dir);
+
+    head_changed_rx.await.unwrap();
+    let (snapshot_head, diff_base, head_blame) = cx.update(|cx| {
+        (
+            head_sha(&repository, cx),
+            diff.read(cx).base_text_string(cx),
+            project
+                .read(cx)
+                .git_store()
+                .clone()
+                .update(cx, |git_store, cx| {
+                    git_store.blame_buffer_at_head(&buffer, cx)
+                }),
+        )
+    });
+    assert_eq!(snapshot_head, Some(new_sha.clone()));
+    assert_eq!(diff_base.as_deref(), Some(old_text));
+
+    let head_blame = head_blame.await.unwrap().unwrap();
+    assert_eq!(
+        blame_row_commits(&head_blame, &[old_sha, new_sha]),
+        [1, 2, 1, 1, 1]
+    );
+}
+
+#[gpui::test]
+async fn test_blame_buffer_at_head_with_filter_or_ident(cx: &mut gpui::TestAppContext) {
+    disable_git_global_config();
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    struct Case {
+        file_name: &'static str,
+        first: &'static str,
+        second: &'static str,
+        edited_row: Option<u32>,
+        row_commits: &'static [u8],
+    }
+
+    let ident = |edited_row, row_commits| Case {
+        file_name: "ident.txt",
+        first: "\u{feff}000\n$Id$\nkeep\nlast\n",
+        second: "\u{feff}000\n$Id$\nkeep\nlast\n",
+        edited_row,
+        row_commits,
+    };
+    let rot13 = |file_name| Case {
+        file_name,
+        first: "\u{feff}000\nnycun\nbyq\n123\n",
+        second: "\u{feff}000\nnycun\nalpha\n123\n",
+        edited_row: Some(2),
+        row_commits: &[0, 1, 0, 1],
+    };
+    let cases = [
+        rot13("rot13.txt"),
+        rot13("driver_named_unset.txt"),
+        rot13("driver_named_unspecified.txt"),
+        Case {
+            file_name: "upper.txt",
+            first: "\u{feff}000\nalpha\n123\n",
+            second: "\u{feff}000\nalpha\n123\n",
+            edited_row: None,
+            row_commits: &[0, 0, 1],
+        },
+        Case {
+            file_name: "bom_only.txt",
+            first: "\u{feff}# original\n",
+            second: "\u{feff}# original\n",
+            edited_row: Some(0),
+            row_commits: &[1],
+        },
+        ident(None, &[0, 1, 1, 1]),
+        ident(Some(2), &[0, 1, 0, 1]),
+    ];
+
+    let root = TempTree::new(json!({
+        "project": {
+            ".gitattributes":
+                "rot13.txt filter=rot13\ndriver_named_unset.txt filter=unset\ndriver_named_unspecified.txt filter=unspecified\nupper.txt filter=upper\nbom_only.txt filter=bom_only\nident.txt ident\n"
+        }
+    }));
+    let work_dir = root.path().join("project");
+    git_init(&work_dir);
+    let rot13_command = "tr A-Za-z N-ZA-Mn-za-m";
+    for driver in ["rot13", "unset", "unspecified"] {
+        git_config(&format!("filter.{driver}.clean"), rot13_command, &work_dir);
+        git_config(&format!("filter.{driver}.smudge"), rot13_command, &work_dir);
+    }
+    git_config(
+        "filter.bom_only.clean",
+        "printf '\\357\\273\\277'",
+        &work_dir,
+    );
+    git_add(".gitattributes", &work_dir);
+    let mut commits = Vec::new();
+    for is_first in [true, false] {
+        for case in &cases {
+            let contents = if is_first { case.first } else { case.second };
+            std::fs::write(work_dir.join(case.file_name), contents).unwrap();
+            git_add(case.file_name, &work_dir);
+        }
+        git_commit("commit", &work_dir);
+        commits.push(git_rev_parse("HEAD", &work_dir));
+    }
+    for case in &cases {
+        if work_dir.join(case.file_name).exists() {
+            std::fs::remove_file(work_dir.join(case.file_name)).unwrap();
+        }
+    }
+    git_output(&["checkout", "--", "."], &work_dir);
+    assert_eq!(git_output(&["status", "--porcelain"], &work_dir), "");
+    git_config("filter.upper.clean", "tr a-z A-Z", &work_dir);
+    assert_eq!(
+        std::fs::read_to_string(work_dir.join("rot13.txt")).unwrap(),
+        "\u{feff}000\nnycun\nalpha\n123\n"
+    );
+    assert_eq!(
+        git_output(&["cat-file", "blob", "HEAD:rot13.txt"], &work_dir),
+        "\u{feff}000\nalpha\nnycun\n123\n"
+    );
+    assert!(
+        std::fs::read_to_string(work_dir.join("ident.txt"))
+            .unwrap()
+            .starts_with("\u{feff}000\n$Id: ")
+    );
+
+    let project = Project::test(RealFs::new(None, cx.executor()), [root.path()], cx).await;
+    let tree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    tree.flush_fs_events(cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+
+    for case in cases {
+        let file_name = case.file_name;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(work_dir.join(file_name), cx)
+            })
+            .await
+            .unwrap();
+        if let Some(row) = case.edited_row {
+            buffer.update(cx, |buffer, cx| {
+                let edited_line = Point::new(row, 0)..Point::new(row, buffer.line_len(row));
+                buffer.edit([(edited_line, "changed")], None, cx);
+            });
+        }
+
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let head_blame = git_store
+            .update(cx, |git_store, cx| {
+                git_store.blame_buffer_at_head(&buffer, cx)
+            })
+            .await
+            .unwrap();
+        assert!(head_blame.is_none(), "source of the blame of {file_name}");
+        let blame = project
+            .update(cx, |project, cx| project.blame_buffer(&buffer, None, cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            blame_row_commits(&blame, &commits),
+            case.row_commits,
+            "blame of {file_name} edited at {:?}",
+            case.edited_row
+        );
+    }
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(work_dir.join("rot13.txt"), cx)
+        })
+        .await
+        .unwrap();
+    let blame = project.update(cx, |project, cx| {
+        let blame = project.blame_buffer(&buffer, None, cx);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::zero()..Point::zero(), "later\n")], None, cx);
+        });
+        blame
+    });
+    assert_eq!(
+        blame_row_commits(&blame.await.unwrap().unwrap(), &commits),
+        [0, 1, 2, 1]
+    );
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("000\nalpha\nnycun\n123\n", cx);
+    });
+    let blame = project
+        .update(cx, |project, cx| project.blame_buffer(&buffer, None, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(blame_row_commits(&blame, &commits), [0, 2, 0, 1]);
+}
+
+#[gpui::test]
+async fn test_blame_buffer_falls_back_when_head_blame_fails(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    let file_bytes = b"\xef\xbb\xbfone\ntwo\n".to_vec();
+    fs.insert_tree(path!("/project"), json!({ ".git": {} }))
+        .await;
+    fs.insert_file(path!("/project/file.txt"), file_bytes.clone())
+        .await;
+    let dot_git = Path::new(path!("/project/.git"));
+    let head_sha = "a".repeat(40);
+    let fallback_sha = "b".repeat(40).parse::<git::Oid>().unwrap();
+    fs.with_git_state(dot_git, true, |state| {
+        state
+            .head_contents
+            .insert(RepoPath::from_rel_path(rel_path("file.txt")), file_bytes);
+        state.index_contents = state.head_contents.clone();
+        state.refs.insert("HEAD".into(), head_sha.clone());
+    })
+    .unwrap();
+    fs.set_blame_for_repo(
+        dot_git,
+        vec![(
+            RepoPath::from_rel_path(rel_path("file.txt")),
+            git::blame::Blame {
+                entries: vec![git::blame::BlameEntry {
+                    sha: fallback_sha,
+                    range: 0..2,
+                    original_line_number: 1,
+                    author: None,
+                    author_mail: None,
+                    author_time: None,
+                    author_tz: None,
+                    committer_name: None,
+                    committer_email: None,
+                    committer_time: None,
+                    committer_tz: None,
+                    summary: None,
+                    previous: None,
+                    filename: String::from("file.txt"),
+                    boundary: false,
+                }],
+                ..git::blame::Blame::default()
+            },
+        )],
+    );
+
+    let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+    let loaded_head_sha = project.read_with(cx, |project, cx| {
+        project
+            .repositories(cx)
+            .values()
+            .next()
+            .unwrap()
+            .read(cx)
+            .head_commit
+            .as_ref()
+            .map(|commit| commit.sha.to_string())
+    });
+    assert_eq!(loaded_head_sha.as_deref(), Some(head_sha.as_str()));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/project/file.txt"), cx)
+        })
+        .await
+        .unwrap();
+    assert!(buffer.read_with(cx, |buffer, _| buffer.has_bom()));
+
+    let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+    let head_blame = git_store
+        .update(cx, |git_store, cx| {
+            git_store.blame_buffer_at_head(&buffer, cx)
+        })
+        .await
+        .unwrap();
+    assert!(head_blame.is_none());
+
+    let blame = project
+        .update(cx, |project, cx| project.blame_buffer(&buffer, None, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        blame
+            .entries
+            .into_iter()
+            .map(|entry| (entry.sha, entry.range))
+            .collect::<Vec<_>>(),
+        [(fallback_sha, 0..2)]
+    );
+}
+
+fn blame_row_commits(blame: &git::blame::Blame, commits: &[String]) -> Vec<u8> {
+    let mut row_commits = Vec::new();
+    for entry in &blame.entries {
+        let commit = commits
+            .iter()
+            .position(|commit| *commit == entry.sha.to_string())
+            .unwrap();
+        row_commits.resize(entry.range.end as usize, 0);
+        row_commits[entry.range.start as usize..].fill(commit as u8 + 1);
+    }
+    row_commits
+}
+
+fn disable_git_global_config() {
+    unsafe {
+        env::set_var("GIT_CONFIG_GLOBAL", "");
+        env::set_var("GIT_CONFIG_SYSTEM", "");
+    }
+}
+
 #[gpui::test(iterations = 25)]
 async fn test_staging_random_hunks(
     mut rng: StdRng,
@@ -16923,7 +18738,6 @@ async fn test_staging_random_hunks_with_edits(
         )
     }
 
-    #[allow(clippy::type_complexity)]
     fn capture_diff_state(
         diff: &Entity<BufferDiff>,
         cx: &mut gpui::TestAppContext,
@@ -18783,6 +20597,516 @@ async fn test_project_group_keys_match_for_bare_repo_linked_worktrees(
 }
 
 #[gpui::test]
+async fn test_project_group_keys_for_delta_checkouts(
+    executor: gpui::BackgroundExecutor,
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor);
+    let source_objects = format!("{}\n", path!("/root/my-repo/.git/objects"));
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "my-repo": {
+                ".git": {
+                    "HEAD": "ref: refs/heads/main\n",
+                    "objects": {},
+                },
+                ".delta": {
+                    "clones": {
+                        "aliased": {
+                            "my-repo.git": {
+                                "HEAD": "ref: refs/heads/aliased\n",
+                                "delta": { "copy-baseline": "" },
+                                "objects": alternates(path!("/root/alias/.git/objects")),
+                            },
+                        },
+                        "submodule-source": {
+                            "my-repo.git": {
+                                "HEAD": "ref: refs/heads/submodule\n",
+                                "delta": { "copy-baseline": "" },
+                                "objects": alternates(path!("/root/super/.git/modules/sub/objects")),
+                            },
+                        },
+                        "managed": {
+                            "my-repo.git": {
+                                "HEAD": "ref: refs/heads/managed\n",
+                                "delta": { "copy-baseline": "" },
+                                "objects": alternates(path!("/root/managed/zed.git/objects")),
+                            },
+                        },
+                        "nested": {
+                            "my-repo.git": {
+                                "HEAD": "ref: refs/heads/nested\n",
+                                "config": "[core]\n\tbare = false\n",
+                                "delta": { "copy-baseline": "" },
+                                "objects": alternates(path!(
+                                    "/root/my-repo/.delta/clones/abc/my-repo.git/objects"
+                                )),
+                            },
+                        },
+                        "orphan": {
+                            "my-repo.git": {
+                                "HEAD": "ref: refs/heads/orphan\n",
+                                "config": "[core]\n\tbare = false\n",
+                                "delta": { "copy-baseline": "" },
+                                "objects": alternates(path!("/root/my-repo/.git/objects")),
+                            },
+                        },
+                        "relinked": {
+                            "my-repo.git": {
+                                "HEAD": "ref: refs/heads/feature\n",
+                                "config": "[core]\n\tbare = false\n",
+                                "delta": { "copy-baseline": "" },
+                                "objects": alternates(path!("/root/my-repo/.git/objects")),
+                            },
+                        },
+                        "abc": {
+                            "my-repo.git": {
+                                "HEAD": "ref: refs/heads/feature\n",
+                                "config": "[core]\n\tbare = false\n",
+                                "worktrees": {
+                                    "linked": {
+                                        "HEAD": "ref: refs/heads/linked\n",
+                                        "commondir": "../..",
+                                        "gitdir": path!("/root/my-repo-linked/my-repo/.git"),
+                                    },
+                                },
+                                "delta": { "copy-baseline": "" },
+                                "objects": { "info": { "alternates": source_objects.clone() } },
+                            },
+                        },
+                    },
+                    "worktrees": {
+                        "aliased": {
+                            "my-repo": {
+                                ".git": format!(
+                                    "gitdir: {}\n",
+                                    path!("/root/my-repo/.delta/clones/aliased/my-repo.git")
+                                ),
+                            },
+                        },
+                        "submodule-source": {
+                            "my-repo": {
+                                ".git": format!(
+                                    "gitdir: {}\n",
+                                    path!("/root/my-repo/.delta/clones/submodule-source/my-repo.git")
+                                ),
+                            },
+                        },
+                        "nested": {
+                            "my-repo": {
+                                ".git": format!(
+                                    "gitdir: {}\n",
+                                    path!("/root/my-repo/.delta/clones/nested/my-repo.git")
+                                ),
+                            },
+                        },
+                        "managed": {
+                            "my-repo": {
+                                ".git": format!(
+                                    "gitdir: {}\n",
+                                    path!("/root/my-repo/.delta/clones/managed/my-repo.git")
+                                ),
+                                "file.txt": "managed",
+                            },
+                        },
+                        "relinked": {
+                            "my-repo": {
+                                ".git": format!(
+                                    "gitdir: {}\n",
+                                    path!("/root/my-repo/.delta/clones/relinked/my-repo.git")
+                                ),
+                                "file.txt": "relinked",
+                            },
+                        },
+                        "abc": {
+                            "my-repo": {
+                                ".git": format!(
+                                    "gitdir: {}\n",
+                                    path!("/root/my-repo/.delta/clones/abc/my-repo.git")
+                                ),
+                                "file.txt": "checkout",
+                                "src": { "main.rs": "" },
+                            },
+                        },
+                    },
+                },
+                "file.txt": "main",
+            },
+            "my-repo-linked": {
+                "my-repo": {
+                    ".git": format!(
+                        "gitdir: {}\n",
+                        path!("/root/my-repo/.delta/clones/abc/my-repo.git/worktrees/linked")
+                    ),
+                    "file.txt": "linked",
+                },
+            },
+            "managed": {
+                "zed.git": { "HEAD": "ref: refs/heads/main\n" },
+            },
+            "other": {
+                ".git": { "HEAD": "ref: refs/heads/main\n" },
+            },
+            "super": {
+                ".git": {
+                    "HEAD": "ref: refs/heads/main\n",
+                    "modules": { "sub": { "HEAD": "ref: refs/heads/main\n" } },
+                },
+            },
+            "independent-project.git": {
+                "HEAD": "ref: refs/heads/main\n",
+                "config": "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.com/independent-project.git\n",
+                "objects": { "info": { "alternates": source_objects } },
+            },
+            "independent-project": {
+                ".git": format!("gitdir: {}\n", path!("/root/independent-project.git")),
+                "file.txt": "independent",
+            },
+            "symlinked": {
+                ".git": {
+                    "HEAD": "ref: refs/heads/main\n",
+                    "objects": {},
+                },
+            },
+            "storage": {
+                "clones": {
+                    "abc": {
+                        "symlinked.git": {
+                            "HEAD": "ref: refs/heads/feature\n",
+                            "delta": { "copy-baseline": "" },
+                            "objects": alternates(path!("/root/symlinked/.git/objects")),
+                        },
+                    },
+                },
+                "worktrees": {
+                    "abc": {
+                        "symlinked": {
+                            ".git": format!(
+                                "gitdir: {}\n",
+                                path!("/root/symlinked/.delta/clones/abc/symlinked.git")
+                            ),
+                            "file.txt": "symlinked",
+                        },
+                    },
+                },
+            },
+        }),
+    )
+    .await;
+    fs.insert_symlink(
+        path!("/root/symlinked/.delta"),
+        PathBuf::from(path!("/root/storage")),
+    )
+    .await;
+    fs.insert_symlink(path!("/root/alias"), PathBuf::from(path!("/root/my-repo")))
+        .await;
+
+    let project_main = Project::test(fs.clone(), [path!("/root/my-repo").as_ref()], cx).await;
+    let project_checkout = Project::test(
+        fs.clone(),
+        [path!("/root/my-repo/.delta/worktrees/abc/my-repo").as_ref()],
+        cx,
+    )
+    .await;
+    let subfolder_path = Path::new(path!("/root/my-repo/.delta/worktrees/abc/my-repo/src"));
+    let project_subfolder = Project::test(fs.clone(), [subfolder_path], cx).await;
+    let project_linked = Project::test(
+        fs.clone(),
+        [path!("/root/my-repo-linked/my-repo").as_ref()],
+        cx,
+    )
+    .await;
+    let project_aliased = Project::test(
+        fs.clone(),
+        [path!("/root/my-repo/.delta/worktrees/aliased/my-repo").as_ref()],
+        cx,
+    )
+    .await;
+    let project_submodule_source = Project::test(
+        fs.clone(),
+        [path!("/root/my-repo/.delta/worktrees/submodule-source/my-repo").as_ref()],
+        cx,
+    )
+    .await;
+    let project_nested = Project::test(
+        fs.clone(),
+        [path!("/root/my-repo/.delta/worktrees/nested/my-repo").as_ref()],
+        cx,
+    )
+    .await;
+    let project_managed = Project::test(
+        fs.clone(),
+        [path!("/root/my-repo/.delta/worktrees/managed/my-repo").as_ref()],
+        cx,
+    )
+    .await;
+    let project_relinked = Project::test(
+        fs.clone(),
+        [path!("/root/my-repo/.delta/worktrees/relinked/my-repo").as_ref()],
+        cx,
+    )
+    .await;
+    let project_independent = Project::test(
+        fs.clone(),
+        [path!("/root/independent-project").as_ref()],
+        cx,
+    )
+    .await;
+    let project_symlinked = Project::test(
+        fs.clone(),
+        [path!("/root/storage/worktrees/abc/symlinked").as_ref()],
+        cx,
+    )
+    .await;
+
+    let projects = [
+        &project_main,
+        &project_checkout,
+        &project_subfolder,
+        &project_aliased,
+        &project_submodule_source,
+        &project_nested,
+        &project_linked,
+        &project_managed,
+        &project_relinked,
+        &project_independent,
+        &project_symlinked,
+    ];
+    for project in projects {
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+    }
+    cx.run_until_parked();
+
+    let mut discovered_group_paths = Vec::new();
+    let mut live_group_paths = Vec::new();
+    for project in projects {
+        let (folder_paths, main_paths) = project_worktree_paths(project, cx);
+        for (folder_path, main_path) in folder_paths.into_iter().zip(main_paths) {
+            let has_dot_git = fs
+                .metadata(&folder_path.join(".git"))
+                .await
+                .unwrap()
+                .is_some();
+            discovered_group_paths.push(
+                project::git_store::discover_root_repository_group_path(&folder_path, fs.as_ref())
+                    .await,
+            );
+            live_group_paths.push(has_dot_git.then_some(main_path));
+        }
+    }
+    assert_eq!(discovered_group_paths, live_group_paths);
+
+    assert_eq!(
+        project_worktree_paths(&project_main, cx),
+        (
+            vec![PathBuf::from(path!("/root/my-repo"))],
+            vec![PathBuf::from(path!("/root/my-repo"))],
+        )
+    );
+    assert_eq!(
+        project_worktree_paths(&project_checkout, cx),
+        (
+            vec![PathBuf::from(path!(
+                "/root/my-repo/.delta/worktrees/abc/my-repo"
+            ))],
+            vec![PathBuf::from(path!("/root/my-repo"))],
+        )
+    );
+    assert_eq!(
+        project_worktree_paths(&project_subfolder, cx),
+        (
+            vec![subfolder_path.to_path_buf()],
+            vec![PathBuf::from(path!("/root/my-repo"))],
+        )
+    );
+    assert_eq!(
+        project_worktree_paths(&project_linked, cx),
+        (
+            vec![PathBuf::from(path!("/root/my-repo-linked/my-repo"))],
+            vec![PathBuf::from(path!("/root/my-repo"))],
+        )
+    );
+    assert_eq!(
+        project_worktree_paths(&project_managed, cx).1,
+        vec![PathBuf::from(path!("/root/managed/zed.git"))]
+    );
+    assert_eq!(
+        project_worktree_paths(&project_relinked, cx),
+        (
+            vec![PathBuf::from(path!(
+                "/root/my-repo/.delta/worktrees/relinked/my-repo"
+            ))],
+            vec![PathBuf::from(path!("/root/my-repo"))],
+        )
+    );
+    assert_eq!(
+        project_worktree_paths(&project_independent, cx),
+        (
+            vec![PathBuf::from(path!("/root/independent-project"))],
+            vec![PathBuf::from(path!("/root/independent-project.git"))],
+        )
+    );
+    assert_eq!(
+        project_worktree_paths(&project_symlinked, cx).1,
+        vec![PathBuf::from(path!("/root/symlinked"))]
+    );
+
+    assert_eq!(
+        (
+            project_worktree_paths(&project_aliased, cx).1,
+            project_worktree_paths(&project_submodule_source, cx).1,
+            project_worktree_paths(&project_nested, cx).1,
+        ),
+        (
+            vec![PathBuf::from(path!("/root/my-repo"))],
+            vec![PathBuf::from(path!(
+                "/root/my-repo/.delta/clones/submodule-source/my-repo.git"
+            ))],
+            vec![PathBuf::from(path!(
+                "/root/my-repo/.delta/clones/nested/my-repo.git"
+            ))],
+        )
+    );
+
+    fs.insert_file(
+        path!("/root/my-repo/.delta/clones/orphan/my-repo.git/objects/info/alternates"),
+        format!("{}\n", path!("/root/my-repo/.git/objects")).into_bytes(),
+    )
+    .await;
+    cx.run_until_parked();
+    let mut main_project_repository_paths = project_main.read_with(cx, |project, cx| {
+        project
+            .repositories(cx)
+            .values()
+            .map(|repository| repository.read(cx).work_directory_abs_path.to_path_buf())
+            .collect::<Vec<_>>()
+    });
+    main_project_repository_paths.sort();
+    assert_eq!(
+        main_project_repository_paths,
+        [
+            path!("/root/my-repo"),
+            path!("/root/my-repo/.delta/worktrees/abc/my-repo"),
+            path!("/root/my-repo/.delta/worktrees/aliased/my-repo"),
+            path!("/root/my-repo/.delta/worktrees/managed/my-repo"),
+            path!("/root/my-repo/.delta/worktrees/nested/my-repo"),
+            path!("/root/my-repo/.delta/worktrees/relinked/my-repo"),
+            path!("/root/my-repo/.delta/worktrees/submodule-source/my-repo"),
+        ]
+        .map(PathBuf::from)
+    );
+
+    let clone_path = Path::new(path!("/root/my-repo/.delta/clones/abc/my-repo.git"));
+    let mut main_paths_without_input = Vec::new();
+    for (input_path, contents) in [
+        (
+            "objects/info/alternates",
+            format!("{}\n", path!("/root/my-repo/.git/objects")),
+        ),
+        ("delta/copy-baseline", String::new()),
+    ] {
+        let input_path = clone_path.join(input_path);
+        fs.remove_file(&input_path, RemoveOptions::default())
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        main_paths_without_input.push(project_worktree_paths(&project_checkout, cx).1);
+        fs.insert_file(&input_path, contents.into_bytes()).await;
+        cx.run_until_parked();
+    }
+    let objects_path = clone_path.join("objects");
+    let info_path = objects_path.join("info");
+    let old_info_path = objects_path.join("info.old");
+    let next_info_path = objects_path.join("info.next");
+    fs.insert_tree(
+        &next_info_path,
+        json!({ "alternates": format!("{}\n", path!("/root/other/.git/objects")) }),
+    )
+    .await;
+    cx.run_until_parked();
+    fs.pause_events();
+    fs.rename(&info_path, &old_info_path, RenameOptions::default())
+        .await
+        .unwrap();
+    fs.rename(&next_info_path, &info_path, RenameOptions::default())
+        .await
+        .unwrap();
+    fs.clear_buffered_events();
+    fs.emit_fs_event(info_path.clone(), Some(PathEventKind::Changed));
+    fs.unpause_events_and_flush();
+    cx.run_until_parked();
+    let main_paths_after_rename = project_worktree_paths(&project_checkout, cx).1;
+    fs.remove_dir(
+        &info_path,
+        RemoveOptions {
+            recursive: true,
+            ignore_if_not_exists: false,
+        },
+    )
+    .await
+    .unwrap();
+    fs.rename(&old_info_path, &info_path, RenameOptions::default())
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        (
+            main_paths_after_rename,
+            project_worktree_paths(&project_checkout, cx).1
+        ),
+        (
+            vec![PathBuf::from(path!("/root/other"))],
+            vec![PathBuf::from(path!("/root/my-repo"))]
+        )
+    );
+    assert_eq!(
+        main_paths_without_input,
+        vec![vec![clone_path.to_path_buf()]; 2]
+    );
+
+    fs.insert_tree(
+        path!("/root/independent-project.git/delta"),
+        json!({ "copy-baseline": "" }),
+    )
+    .await;
+    cx.run_until_parked();
+    assert_eq!(
+        project_worktree_paths(&project_independent, cx).1,
+        vec![PathBuf::from(path!("/root/my-repo"))]
+    );
+
+    let relinked_clone_path = Path::new(path!("/root/my-repo/.delta/clones/relinked/my-repo.git"));
+    fs.remove_file(
+        &relinked_clone_path.join("delta/copy-baseline"),
+        RemoveOptions::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    let main_paths_without_marker = project_worktree_paths(&project_relinked, cx).1;
+    fs.emit_fs_event(
+        path!("/root/my-repo/.delta/worktrees/relinked/my-repo"),
+        Some(PathEventKind::Rescan),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        (
+            main_paths_without_marker,
+            project_worktree_paths(&project_relinked, cx).1
+        ),
+        (
+            vec![relinked_clone_path.to_path_buf()],
+            vec![relinked_clone_path.to_path_buf()]
+        )
+    );
+}
+
+#[gpui::test]
 async fn test_project_group_key_groups_nested_linked_worktree_under_main_repo(
     executor: gpui::BackgroundExecutor,
     cx: &mut gpui::TestAppContext,
@@ -20606,9 +22930,6 @@ fn python_lang(fs: Arc<FakeFs>) -> Arc<Language> {
         fn meta(&self) -> ToolchainMetadata {
             ToolchainMetadata {
                 term: SharedString::new_static("Virtual Environment"),
-                new_toolchain_placeholder: SharedString::new_static(
-                    "A path to the python3 executable within a virtual environment, or path to virtual environment itself",
-                ),
                 manifest_name: ManifestName::from(SharedString::new_static("pyproject.toml")),
             }
         }
@@ -20726,7 +23047,6 @@ fn assert_entry_git_state(
 #[cfg(any())]
 const GIT_STATUS_CONFLICTED: &str = "UU";
 
-#[allow(clippy::disallowed_methods)]
 fn git_cmd(work_dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(work_dir)
@@ -20752,6 +23072,34 @@ fn git_init(path: &Path) -> PathBuf {
         String::from_utf8_lossy(&output.stderr)
     );
     path.to_path_buf()
+}
+
+#[allow(clippy::disallowed_methods)]
+#[track_caller]
+fn git_config(key: &str, value: &str, work_dir: &Path) {
+    let output = git_cmd(work_dir)
+        .args(["config", key, value])
+        .output()
+        .expect("Failed to run git config");
+    assert!(
+        output.status.success(),
+        "git config failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[allow(clippy::disallowed_methods)]
+#[track_caller]
+fn git_mv(from: &str, to: &str, work_dir: &Path) {
+    let output = git_cmd(work_dir)
+        .args(["mv", from, to])
+        .output()
+        .expect("Failed to run git mv");
+    assert!(
+        output.status.success(),
+        "git mv failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -20857,7 +23205,21 @@ fn git_checkout(name: &str, work_dir: &Path) {
     );
 }
 
-#[cfg(any())]
+#[allow(clippy::disallowed_methods)]
+#[track_caller]
+fn git_output(args: &[&str], work_dir: &Path) -> String {
+    let output = git_cmd(work_dir)
+        .args(args)
+        .output()
+        .expect("Failed to run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
 #[allow(clippy::disallowed_methods)]
 #[track_caller]
 fn git_rev_parse(rev: &str, work_dir: &Path) -> String {
@@ -22094,4 +24456,31 @@ async fn code_action_project(
     cx.executor().run_until_parked();
 
     (project, buffer, handle, fake_servers)
+}
+
+fn alternates(object_dir: &str) -> serde_json::Value {
+    json!({ "info": { "alternates": format!("{object_dir}\n") } })
+}
+
+fn completion_edit_texts(
+    responses: Vec<CompletionResponse>,
+    buffer: &Entity<Buffer>,
+    cx: &TestAppContext,
+) -> Vec<(String, Option<String>)> {
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let text_for_range = |range: Range<Anchor>| snapshot.text_for_range(range).collect::<String>();
+    responses
+        .into_iter()
+        .flat_map(|response| response.completions)
+        .map(|completion| {
+            let insert_range = match completion.source {
+                CompletionSource::Lsp { insert_range, .. } => insert_range,
+                _ => None,
+            };
+            (
+                text_for_range(completion.replace_range),
+                insert_range.map(text_for_range),
+            )
+        })
+        .collect()
 }
