@@ -3349,8 +3349,9 @@ mod tests {
     #[gpui::test]
     async fn preview_find_matches_maps_to_exact_source_ranges(cx: &mut TestAppContext) {
         let long_comment = "x".repeat(2000);
+        let long_caption = "w".repeat(1100);
         let source = &format!(
-            "| h |\n|---|\n| `a\\|éz&amp;` |\n\né &lt;tag&gt;\n\nfoo\n\nbar\n\nx <span>inline</span> tail\n\ny <code>end code</code>\n\n  ```\n\tX\n  ```\n\n\"q\"![alt](i.png)\n\n| `Vec<A\\|B>` |\n|---|\n\n[link](u)\\\nbreak\n\nAT&amp;T &#x34;2\n\n<p>needle needle</p>\n\n<div title=\"needle\"><b>needle</b> post</div>\n\n<p>\n<a href=\"a\">One</a>\n<a href=\"b\">Two</a>\n<a href=\"c\">Six seven</a>\n</p>\n\n<p>multi\n  line &amp; word</p>\n\n<p>pre<br>brk <code>cdx</code> after&nbsp;wrd <!-- c > d --> cmt</p>\n\n<div><!--{long_comment}-->\n<p>Line one<br>\n  lnb</p></div>\n\n<p>See <code>&lt;details&gt;</code> tag</p>\n\n<table><tr><td>aaaaaaaaaaaaaaaaaa<a href=\"x\">tbl</a></td></tr><caption>Z</caption></table>\n\n<p>&NotEqualTilde; nte nte</p>\n\n<p>1&#150;5 cee</p>\n\n<table><thead><tr><th>hdx</th></tr></thead><caption>A fairly long caption about cells</caption><tbody><tr><td>bdy</td></tr></tbody></table>\n\n<p>&copyrite cpy</p>\n"
+            "| h |\n|---|\n| `a\\|éz&amp;` |\n\né &lt;tag&gt;\n\nfoo\n\nbar\n\nx <span>inline</span> tail\n\ny <code>end code</code>\n\n  ```\n\tX\n  ```\n\n\"q\"![alt](i.png)\n\n| `Vec<A\\|B>` |\n|---|\n\n[link](u)\\\nbreak\n\nAT&amp;T &#x34;2\n\n<p>needle needle</p>\n\n<div title=\"needle\"><b>needle</b> post</div>\n\n<p>\n<a href=\"a\">One</a>\n<a href=\"b\">Two</a>\n<a href=\"c\">Six seven</a>\n</p>\n\n<p>multi\n  line &amp; word</p>\n\n<p>pre<br>brk <code>cdx</code> after&nbsp;wrd <!-- c > d --> cmt</p>\n\n<div><!--{long_comment}-->\n<p>Line one<br>\n  lnb</p></div>\n\n<p>See <code>&lt;details&gt;</code> tag</p>\n\n<table><tr><td>aaaaaaaaaaaaaaaaaa<a href=\"x\">tbl</a></td></tr><caption>Zcp<a href=\"y\">Ycp</a></caption></table>\n\n<p>&NotEqualTilde; nte nte</p>\n\n<p>1&#150;5 cee</p>\n\n<table><thead><tr><th>hdx</th></tr></thead><caption>{long_caption}</caption><tbody><tr><td>bdy</td></tr></tbody></table>\n\n<p>&copyrite cpy bdy</p>\n"
         );
         let (multi_workspace, _editor) = open_markdown_file(cx, "notes.md", source).await;
         let preview = open_preview_for_active_editor(cx, &multi_workspace);
@@ -3437,9 +3438,10 @@ mod tests {
             ("lnb", "lnb"),
             ("See <details> tag", "See <code>&lt;details&gt;</code> tag"),
             ("tbl", "tbl"),
+            ("Zcp", "Zcp"),
+            ("Ycp", "Ycp"),
             ("cee", "cee"),
             ("hdx", "hdx"),
-            ("bdy", "bdy"),
             ("cpy", "cpy"),
         ] {
             assert_eq!(
@@ -3490,11 +3492,20 @@ mod tests {
             find(rendered_search_query("\u{201d}")).await,
             vec![range_of("\"!", 0).start..range_of("\"!", 0).start + 1]
         );
-        assert_eq!(find(rendered_search_query("caption about")).await.len(), 1);
+        assert_eq!(
+            find(rendered_search_query(&long_caption)).await,
+            vec![range_of(&long_caption, 0)]
+        );
         let first_nte = range_of("nte", 0);
         let second_nte = range_of("nte", first_nte.end);
         let matches = find(rendered_search_query("nte")).await;
         assert_eq!(matches, vec![first_nte, second_nte.clone()]);
+        let table_body = range_of("bdy", html_links);
+        let body_matches = find(rendered_search_query("bdy")).await;
+        assert_eq!(
+            body_matches,
+            vec![table_body.clone(), range_of("bdy", table_body.end)]
+        );
         let active_match_index = preview.update_in(cx, |preview, window, cx| {
             preview.active_source_index = Some(second_nte.start);
             preview.active_match_index(
@@ -3506,6 +3517,18 @@ mod tests {
             )
         });
         assert_eq!(active_match_index, Some(1));
+
+        let active_match_index = preview.update_in(cx, |preview, window, cx| {
+            preview.active_source_index = Some(table_body.start - 1);
+            preview.active_match_index(
+                workspace::searchable::Direction::Next,
+                &body_matches,
+                workspace::searchable::SearchToken::default(),
+                window,
+                cx,
+            )
+        });
+        assert_eq!(active_match_index, Some(0));
     }
 
     #[gpui::test]

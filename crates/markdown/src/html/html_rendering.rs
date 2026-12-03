@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use collections::HashMap;
+
 use gpui::{
     App, FontStyle, FontWeight, StrikethroughStyle, TextAlign, TextStyleRefinement, UnderlineStyle,
 };
@@ -8,8 +10,8 @@ use ui::prelude::*;
 
 use crate::html::html_parser::{
     HtmlHighlightStyle, HtmlImage, HtmlParagraph, HtmlParagraphChunk, ParsedHtmlBlock,
-    ParsedHtmlElement, ParsedHtmlList, ParsedHtmlListItemType, ParsedHtmlTable, ParsedHtmlTableRow,
-    ParsedHtmlText,
+    ParsedHtmlElement, ParsedHtmlList, ParsedHtmlListItemType, ParsedHtmlTable,
+    ParsedHtmlTablePart, ParsedHtmlTableRow, ParsedHtmlText,
 };
 use crate::{MarkdownElement, MarkdownElementBuilder};
 
@@ -17,125 +19,179 @@ pub(crate) struct HtmlSourceAllocator {
     source_range: Range<usize>,
     next_source_index: usize,
     /// The renderer draws a table's caption and header rows first, wherever they are in the
-    /// source. Text drawn out of order must not move the allocation past text drawn after it, so
-    /// it's only looked up when it comes next.
-    pub(crate) matches_only_next_text: bool,
+    /// source, so a table's text is allocated in source order before it's drawn, keyed by the
+    /// address of each piece of text.
+    preallocated: HashMap<usize, Range<usize>>,
+    /// Where each `>`, `-->` and whitespace run in the block is, found once so that matching text
+    /// at many offsets doesn't rescan the rest of the block for them.
+    tag_ends: Vec<usize>,
+    comment_ends: Vec<usize>,
+    whitespace_runs: Vec<Range<usize>>,
 }
 
 impl HtmlSourceAllocator {
-    pub(crate) fn new(source_range: Range<usize>) -> Self {
+    pub(crate) fn new(source: &str, source_range: Range<usize>) -> Self {
+        let block = source.get(source_range.clone()).unwrap_or_default();
+        let absolute = |(index, _)| source_range.start + index;
+        let mut whitespace_runs: Vec<Range<usize>> = Vec::new();
+        for (index, character) in block.char_indices() {
+            if !character.is_whitespace() {
+                continue;
+            }
+            let start = source_range.start + index;
+            let end = start + character.len_utf8();
+            match whitespace_runs.last_mut() {
+                Some(run) if run.end == start => run.end = end,
+                _ => whitespace_runs.push(start..end),
+            }
+        }
         Self {
             next_source_index: source_range.start,
+            preallocated: HashMap::default(),
+            tag_ends: block.match_indices('>').map(absolute).collect(),
+            comment_ends: block.match_indices("-->").map(absolute).collect(),
+            whitespace_runs,
             source_range,
-            matches_only_next_text: false,
+        }
+    }
+
+    fn tag_len(&self, source: &str, index: usize) -> Option<usize> {
+        let terminator = crate::tag_terminator(source.get(index..)?)?;
+        let ends = if terminator == ">" {
+            &self.tag_ends
+        } else {
+            &self.comment_ends
+        };
+        let end = ends.get(ends.partition_point(|&end| end < index))?;
+        Some(end + terminator.len() - index)
+    }
+
+    fn whitespace_len(&self, index: usize) -> usize {
+        let runs = &self.whitespace_runs;
+        match runs.get(runs.partition_point(|run| run.end <= index)) {
+            Some(run) if run.start <= index => run.end - index,
+            _ => 0,
         }
     }
 
     /// Maps `text` to where it appears next in `source`, outside tags. The HTML parser has no
-    /// source positions, so text that can't be found gets the next `text.len()` bytes, or, if it
-    /// may be out of order, only the markup before the next text, so that it doesn't take that
-    /// text's source.
+    /// source positions, so text that can't be found gets the next `text.len()` bytes.
     pub(crate) fn allocate(&mut self, source: &str, text: &str) -> Range<usize> {
+        if let Some(range) = self.preallocated.remove(&(text.as_ptr() as usize)) {
+            return range;
+        }
         let range = self.find(source, text).unwrap_or_else(|| {
             let start = self.next_source_index;
-            let end = if self.matches_only_next_text {
-                start + self.markup_len(source)
-            } else {
-                (start + text.len()).min(self.source_range.end)
-            };
+            let end = (start + text.len()).min(self.source_range.end);
             start..source.floor_char_boundary(end).max(start)
         });
         self.next_source_index = range.end;
         range
     }
 
-    fn markup_len(&self, source: &str) -> usize {
-        let Some(block) = source.get(self.next_source_index..self.source_range.end) else {
-            return 0;
-        };
-        let mut len = 0;
-        while let Some(remaining) = block.get(len..) {
-            let whitespace_len = remaining.len() - remaining.trim_start().len();
-            match crate::tag_len(remaining).filter(|_| whitespace_len == 0) {
-                Some(tag_len) => len += tag_len,
-                None if whitespace_len > 0 => len += whitespace_len,
-                None => break,
+    fn preallocate(&mut self, source: &str, paragraph: &HtmlParagraph) {
+        for chunk in paragraph {
+            if let HtmlParagraphChunk::Text(text) = chunk {
+                for (_, piece) in html_text_pieces(text) {
+                    let range = self.allocate(source, piece);
+                    self.preallocated.insert(piece.as_ptr() as usize, range);
+                }
             }
         }
-        len
     }
 
     fn find(&self, source: &str, text: &str) -> Option<Range<usize>> {
         // Bounded so that text that never matches doesn't rescan the rest of a large block.
         const MAX_SKIPPED_SOURCE_LEN: usize = 1024;
-        let max_skipped_len = if self.matches_only_next_text {
-            0
-        } else {
-            MAX_SKIPPED_SOURCE_LEN
-        };
         // Each skipped offset starts another match, so their total work is bounded too.
         let mut work_budget = 4 * (text.len() + MAX_SKIPPED_SOURCE_LEN);
-        let block = source.get(self.next_source_index..self.source_range.end)?;
-        let mut offset = 0;
-        while offset <= max_skipped_len {
-            let remaining = block.get(offset..)?;
-            if let Some(len) = source_len_of_text(remaining, text, &mut work_budget) {
-                let start = self.next_source_index + offset;
+        let mut start = self.next_source_index;
+        while start <= self.next_source_index + MAX_SKIPPED_SOURCE_LEN {
+            if let Some(len) = self.source_len_of_text(source, start, text, &mut work_budget) {
                 return Some(start..start + len);
             }
             if work_budget == 0 {
                 return None;
             }
-            offset +=
-                crate::tag_len(remaining).or_else(|| Some(remaining.chars().next()?.len_utf8()))?;
+            let remaining = source.get(start..self.source_range.end)?;
+            start += self
+                .tag_len(source, start)
+                .or_else(|| Some(remaining.chars().next()?.len_utf8()))?;
         }
         None
     }
+
+    /// The length of the source from `start` that renders as `text`: tags render as nothing
+    /// (checked first, since text can contain a decoded `<`), a run of whitespace as one space or
+    /// nothing, and a character reference as the text it decodes to.
+    fn source_len_of_text(
+        &self,
+        source: &str,
+        start: usize,
+        text: &str,
+        work_budget: &mut usize,
+    ) -> Option<usize> {
+        let mut source_index = start;
+        let mut text_offset = 0;
+        let mut previous_was_whitespace = false;
+        while let Some(remaining_text) = text.get(text_offset..).filter(|text| !text.is_empty()) {
+            let character = remaining_text.chars().next()?;
+            loop {
+                *work_budget = work_budget.checked_sub(1)?;
+                let remaining_source = source.get(source_index..self.source_range.end)?;
+                if let Some(tag_len) = self.tag_len(source, source_index) {
+                    source_index += tag_len;
+                    continue;
+                }
+                if let Some((reference_len, decoded_len)) =
+                    crate::decoded_reference_len(remaining_source, remaining_text, true)
+                {
+                    source_index += reference_len;
+                    text_offset += decoded_len;
+                    break;
+                }
+                let whitespace_len = self.whitespace_len(source_index);
+                if character.is_whitespace() && (whitespace_len > 0 || previous_was_whitespace) {
+                    source_index += whitespace_len;
+                    text_offset += character.len_utf8();
+                    break;
+                }
+                if !character.is_whitespace() && remaining_source.starts_with(character) {
+                    source_index += character.len_utf8();
+                    text_offset += character.len_utf8();
+                    break;
+                }
+                // The HTML minifier collapses or drops whitespace around tags.
+                if whitespace_len == 0 {
+                    return None;
+                }
+                source_index += whitespace_len;
+            }
+            previous_was_whitespace = character.is_whitespace();
+        }
+        Some(source_index - start)
+    }
 }
 
-/// The length of the source that `source` starts with and that renders as `text`: tags render as
-/// nothing (checked first, since text can contain a decoded `<`), a run of whitespace as one space
-/// or nothing, and a character reference as the text it decodes to.
-fn source_len_of_text(source: &str, text: &str, work_budget: &mut usize) -> Option<usize> {
-    let mut source_offset = 0;
-    let mut text_offset = 0;
-    let mut previous_was_whitespace = false;
-    while let Some(remaining_text) = text.get(text_offset..).filter(|text| !text.is_empty()) {
-        let character = remaining_text.chars().next()?;
-        loop {
-            *work_budget = work_budget.checked_sub(1)?;
-            let remaining_source = source.get(source_offset..)?;
-            if let Some(tag_len) = crate::tag_len(remaining_source) {
-                source_offset += tag_len;
-                continue;
-            }
-            if let Some((reference_len, decoded_len)) =
-                crate::decoded_reference_len(remaining_source, remaining_text, true)
-            {
-                source_offset += reference_len;
-                text_offset += decoded_len;
-                break;
-            }
-            let whitespace_len = remaining_source.len() - remaining_source.trim_start().len();
-            if character.is_whitespace() && (whitespace_len > 0 || previous_was_whitespace) {
-                source_offset += whitespace_len;
-                text_offset += character.len_utf8();
-                break;
-            }
-            if !character.is_whitespace() && remaining_source.starts_with(character) {
-                source_offset += character.len_utf8();
-                text_offset += character.len_utf8();
-                break;
-            }
-            // The HTML minifier collapses or drops whitespace around tags.
-            if whitespace_len == 0 {
-                return None;
-            }
-            source_offset += whitespace_len;
-        }
-        previous_was_whitespace = character.is_whitespace();
+/// The pieces `text` is drawn in, split where its highlights and links start and end.
+fn html_text_pieces(text: &ParsedHtmlText) -> Vec<(Range<usize>, &str)> {
+    let contents = text.contents.as_ref();
+    let mut boundaries = vec![0, contents.len()];
+    for (range, _) in &text.highlights {
+        boundaries.push(range.start);
+        boundaries.push(range.end);
     }
-    Some(source_offset)
+    for (range, _) in &text.links {
+        boundaries.push(range.start);
+        boundaries.push(range.end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+        .array_windows::<2>()
+        .filter_map(|&[start, end]| Some((start..end, contents.get(start..end)?)))
+        .filter(|(_, piece)| !piece.is_empty())
+        .collect()
 }
 
 impl MarkdownElement {
@@ -146,7 +202,8 @@ impl MarkdownElement {
         markdown_end: usize,
         cx: &mut App,
     ) {
-        let mut source_allocator = HtmlSourceAllocator::new(block.source_range.clone());
+        let mut source_allocator =
+            HtmlSourceAllocator::new(&builder.source, block.source_range.clone());
         builder.rendering_html_block = true;
         self.render_html_elements(
             &block.children,
@@ -294,6 +351,22 @@ impl MarkdownElement {
         markdown_end: usize,
         cx: &mut App,
     ) {
+        for part in &table.parts_in_source_order {
+            let row = match part {
+                ParsedHtmlTablePart::Caption => {
+                    if let Some(caption) = &table.caption {
+                        source_allocator.preallocate(&builder.source, caption);
+                    }
+                    continue;
+                }
+                ParsedHtmlTablePart::HeaderRow(index) => table.header.get(*index),
+                ParsedHtmlTablePart::BodyRow(index) => table.body.get(*index),
+            };
+            for cell in row.into_iter().flat_map(|row| &row.columns) {
+                source_allocator.preallocate(&builder.source, &cell.children);
+            }
+        }
+
         if let Some(caption) = &table.caption {
             builder.push_div(
                 div().when(!self.style.height_is_multiple_of_line_height, |el| {
@@ -302,9 +375,7 @@ impl MarkdownElement {
                 &table.source_range,
                 markdown_end,
             );
-            source_allocator.matches_only_next_text = true;
             self.render_html_paragraph(caption, source_allocator, builder, cx, markdown_end);
-            source_allocator.matches_only_next_text = false;
             builder.pop_div();
         }
 
@@ -341,7 +412,6 @@ impl MarkdownElement {
         );
 
         for (row_index, row) in table.header.iter().chain(table.body.iter()).enumerate() {
-            source_allocator.matches_only_next_text = row_index < table.header.len();
             let mut column_index = 0;
 
             for cell in &row.columns {
@@ -447,8 +517,6 @@ impl MarkdownElement {
                 column_index += 1;
             }
         }
-        source_allocator.matches_only_next_text = false;
-
         builder.pop_div();
         builder.pop_div();
     }
@@ -480,31 +548,7 @@ impl MarkdownElement {
         builder: &mut MarkdownElementBuilder,
         cx: &mut App,
     ) {
-        let text_contents = text.contents.as_ref();
-        if text_contents.is_empty() {
-            return;
-        }
-
-        let mut boundaries = vec![0, text_contents.len()];
-        for (range, _) in &text.highlights {
-            boundaries.push(range.start);
-            boundaries.push(range.end);
-        }
-        for (range, _) in &text.links {
-            boundaries.push(range.start);
-            boundaries.push(range.end);
-        }
-        boundaries.sort_unstable();
-        boundaries.dedup();
-
-        for &[start, end] in boundaries.array_windows::<2>() {
-            if start >= end {
-                continue;
-            }
-
-            let Some(piece) = text_contents.get(start..end) else {
-                continue;
-            };
+        for (Range { start, end }, piece) in html_text_pieces(text) {
             let source_range = source_allocator.allocate(&builder.source, piece);
 
             let mut refinement = TextStyleRefinement::default();

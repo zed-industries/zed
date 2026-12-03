@@ -5218,14 +5218,18 @@ fn align_shortened_text(source: &str, text: &str, is_html: bool) -> Option<Vec<(
 
 /// The length of the HTML tag or comment that `source` starts with.
 fn tag_len(source: &str) -> Option<usize> {
+    let terminator = tag_terminator(source)?;
+    Some(source.find(terminator)? + terminator.len())
+}
+
+/// What ends the HTML tag or comment that `source` starts with.
+fn tag_terminator(source: &str) -> Option<&'static str> {
     if source.starts_with("<!--") {
-        return Some(source.find("-->")? + "-->".len());
+        return Some("-->");
     }
     let name = source.strip_prefix('<')?;
-    if !name.starts_with(|next: char| next.is_ascii_alphabetic() || "/!?".contains(next)) {
-        return None;
-    }
-    Some(source.find('>')? + 1)
+    name.starts_with(|next: char| next.is_ascii_alphabetic() || "/!?".contains(next))
+        .then_some(">")
 }
 
 /// The lengths of the character reference that `source` starts with and of the text it decodes
@@ -5245,15 +5249,26 @@ fn decoded_reference_len(source: &str, text: &str, is_html: bool) -> Option<(usi
 /// `source` starts with, and the text it decodes to. HTML decodes numeric references in the C1
 /// range as Windows-1252, such as `&#150;` as `–`.
 fn character_reference(source: &str, is_html: bool) -> Option<(usize, String)> {
+    // The longest named reference, `&CounterClockwiseContourIntegral;`, has 32 characters.
+    // Scans stop there, so that a long run of letters or digits costs no more than a short one.
+    const MAX_SCANNED_LEN: usize = 32;
+    fn bounded(text: &str) -> &str {
+        text.get(..text.floor_char_boundary(MAX_SCANNED_LEN + 1))
+            .unwrap_or(text)
+    }
     let name = source.strip_prefix('&')?;
     if let Some(number) = name.strip_prefix('#') {
         let (digits, radix) = match number.strip_prefix(['x', 'X']) {
             Some(hex_digits) => (hex_digits, 16),
             None => (number, 10),
         };
-        let digits_len = digits
+        let bounded_digits = bounded(digits);
+        let digits_len = bounded_digits
             .find(|character: char| !character.is_digit(radix))
-            .unwrap_or(digits.len());
+            .unwrap_or(bounded_digits.len());
+        if digits_len > MAX_SCANNED_LEN {
+            return None;
+        }
         let semicolon_len = usize::from(digits.get(digits_len..)?.starts_with(';'));
         let decoded = u32::from_str_radix(digits.get(..digits_len)?, radix)
             .ok()
@@ -5273,15 +5288,14 @@ fn character_reference(source: &str, is_html: bool) -> Option<(usize, String)> {
             (reference_len, decoded.to_string())
         });
     }
-    // The longest named reference, `&CounterClockwiseContourIntegral;`, has 32 characters.
-    const MAX_NAME_LEN: usize = 32;
+    let name = bounded(name);
     let name_len = name
         .find(|character: char| !character.is_ascii_alphanumeric())
         .unwrap_or(name.len());
     let candidate_len = name_len + usize::from(name.get(name_len..)?.starts_with(';'));
     // The map also holds every prefix of a name, as `(0, 0)`.
     let (matched_len, (first, second)) =
-        (1..=candidate_len.min(MAX_NAME_LEN))
+        (1..=candidate_len.min(MAX_SCANNED_LEN))
             .rev()
             .find_map(|len| {
                 let code_points = html5ever::data::NAMED_ENTITIES.get(name.get(..len)?)?;

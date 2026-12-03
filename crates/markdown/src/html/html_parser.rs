@@ -98,6 +98,15 @@ pub(crate) struct ParsedHtmlTable {
     pub header: Vec<ParsedHtmlTableRow>,
     pub body: Vec<ParsedHtmlTableRow>,
     pub caption: Option<HtmlParagraph>,
+    pub parts_in_source_order: Vec<ParsedHtmlTablePart>,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq))]
+pub(crate) enum ParsedHtmlTablePart {
+    Caption,
+    HeaderRow(usize),
+    BodyRow(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -756,6 +765,7 @@ fn extract_html_table(node: &Node, source_range: Range<usize>) -> Option<ParsedH
     let mut header_rows = Vec::new();
     let mut body_rows = Vec::new();
     let mut caption = None;
+    let mut parts_in_source_order = Vec::new();
 
     for child in node.children.borrow().iter() {
         if let NodeData::Element { name, .. } = &child.data {
@@ -769,17 +779,21 @@ fn extract_html_table(node: &Node, source_range: Range<usize>) -> Option<ParsedH
                     &mut Vec::new(),
                 );
                 caption = Some(paragraph);
+                parts_in_source_order.push(ParsedHtmlTablePart::Caption);
             }
 
             if name.local == local_name!("thead") {
                 for row in child.children.borrow().iter() {
                     if let Some(row) = parse_table_row(source_range.clone(), row) {
+                        parts_in_source_order
+                            .push(ParsedHtmlTablePart::HeaderRow(header_rows.len()));
                         header_rows.push(row);
                     }
                 }
             } else if name.local == local_name!("tbody") {
                 for row in child.children.borrow().iter() {
                     if let Some(row) = parse_table_row(source_range.clone(), row) {
+                        parts_in_source_order.push(ParsedHtmlTablePart::BodyRow(body_rows.len()));
                         body_rows.push(row);
                     }
                 }
@@ -793,6 +807,7 @@ fn extract_html_table(node: &Node, source_range: Range<usize>) -> Option<ParsedH
             body: body_rows,
             header: header_rows,
             caption,
+            parts_in_source_order,
         })
     } else {
         None
