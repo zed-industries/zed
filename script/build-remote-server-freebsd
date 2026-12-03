@@ -87,8 +87,13 @@ cargo zigbuild --locked "${cargo_arguments[@]}" --package remote_server --bin re
 if [[ "$profile" == release ]]; then
     target_directory=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.target_directory')
     binary="$target_directory/x86_64-unknown-freebsd/release/remote-server"
+    dynamic_section=$(readelf --dynamic "$binary")
+    if grep -Eq 'NEEDED.*\[lib(ssl|crypto)\.so' <<< "$dynamic_section"; then
+        echo "Error: remote_server still depends on libssl or libcrypto" >&2
+        exit 1
+    fi
     echo "Stripping release artifact..."
-    zig objcopy --strip-all "$binary" "$binary.stripped"
+    zig objcopy --strip-debug "$binary" "$binary.stripped"
     echo "Compressing release artifact..."
     gzip -c --best "$binary.stripped" > "$target_directory/zed-remote-server-freebsd-x86_64.gz"
     rm "$binary.stripped"
