@@ -3947,7 +3947,8 @@ async fn fetch_all_lsp_data(
     labels.document_symbols.extend(
         document_symbols
             .await
-            .into_iter()
+            .into_values()
+            .flatten()
             .map(|symbol| symbol.text.to_string()),
     );
     labels.code_lens.extend(

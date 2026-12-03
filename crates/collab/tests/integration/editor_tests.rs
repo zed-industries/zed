@@ -7582,10 +7582,95 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
             ..FakeLspAdapter::default()
         },
     );
+    let mut host_only_servers = client_a.language_registry().register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            name: "host-only-symbol-server",
+            initializer: Some(Box::new(|fake_language_server| {
+                fake_language_server
+                    .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                        |_, _| async move {
+                            #[allow(deprecated)]
+                            Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![
+                                lsp::DocumentSymbol {
+                                    name: "HostOnly".to_string(),
+                                    detail: None,
+                                    kind: lsp::SymbolKind::FIELD,
+                                    tags: None,
+                                    deprecated: None,
+                                    range: lsp::Range::new(
+                                        lsp::Position::new(2, 0),
+                                        lsp::Position::new(2, 1),
+                                    ),
+                                    selection_range: lsp::Range::new(
+                                        lsp::Position::new(2, 0),
+                                        lsp::Position::new(2, 1),
+                                    ),
+                                    children: None,
+                                },
+                            ])))
+                        },
+                    );
+            })),
+            ..FakeLspAdapter::default()
+        },
+    );
     client_b.language_registry().add(rust_lang());
     client_b.language_registry().register_fake_lsp_adapter(
         "Rust",
         FakeLspAdapter {
+            capabilities: capabilities.clone(),
+            ..FakeLspAdapter::default()
+        },
+    );
+    let python_lang = || {
+        Arc::new(Language::new(
+            LanguageConfig {
+                name: "Python".into(),
+                matcher: LanguageMatcher {
+                    path_suffixes: vec!["py".into()],
+                    ..LanguageMatcher::default()
+                }
+                .into(),
+                ..LanguageConfig::default()
+            },
+            None,
+        ))
+    };
+    client_a.language_registry().add(python_lang());
+    let mut python_servers = client_a.language_registry().register_fake_lsp(
+        "Python",
+        FakeLspAdapter {
+            name: "python-symbol-server",
+            capabilities: capabilities.clone(),
+            ..FakeLspAdapter::default()
+        },
+    );
+    client_b.language_registry().add(python_lang());
+    client_b.language_registry().register_fake_lsp_adapter(
+        "Python",
+        FakeLspAdapter {
+            name: "python-symbol-server",
+            capabilities: capabilities.clone(),
+            ..FakeLspAdapter::default()
+        },
+    );
+    client_b.language_registry().add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "TOML".into(),
+            matcher: LanguageMatcher {
+                path_suffixes: vec!["toml".into()],
+                ..LanguageMatcher::default()
+            }
+            .into(),
+            ..LanguageConfig::default()
+        },
+        None,
+    )));
+    client_b.language_registry().register_fake_lsp_adapter(
+        "TOML",
+        FakeLspAdapter {
+            name: "host-only-symbol-server",
             capabilities,
             ..FakeLspAdapter::default()
         },
@@ -7597,6 +7682,7 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
             path!("/a"),
             json!({
                 "main.rs": "struct Foo {\n    bar: u32,\n}\n",
+                "script.py": "",
             }),
         )
         .await;
@@ -7627,7 +7713,22 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
         .downcast::<Editor>()
         .unwrap();
 
-    let _fake_language_server = fake_language_servers.next().await.unwrap();
+    let fake_language_server = fake_language_servers.next().await.unwrap();
+    let host_only_server = host_only_servers.next().await.unwrap();
+    let _python_buffer = project_a
+        .update(cx_a, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/a/script.py"), cx)
+        })
+        .await
+        .unwrap();
+    python_servers.next().await.unwrap();
+    executor.run_until_parked();
+    register_document_symbols(
+        &host_only_server,
+        "by-language",
+        json!([{ "language": "rust" }]),
+    )
+    .await;
     executor.run_until_parked();
 
     cx_a.update(|_, cx| {
@@ -7657,7 +7758,7 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
         SettingsStore::update_global(cx, |store, cx| {
             store.update_user_settings(cx, |settings| {
                 settings.project.all_languages.defaults.document_symbols =
-                    Some(DocumentSymbols::On);
+                    Some(DocumentSymbols::PreferLsp);
             });
         });
     });
@@ -7686,6 +7787,106 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
             "Client B should see file path and LSP symbol 'Foo' via remote project"
         );
     });
+
+    let buffer_b = editor_b.update(cx_b, |editor, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("Client B should open a singleton buffer")
+    });
+    assert_eq!(
+        guest_outline_texts(&editor_b, &buffer_b, cx_b).await,
+        vec!["struct Foo", "bar", "HostOnly"],
+        "Client B should show the symbols of a host server it knows only for another language"
+    );
+    register_document_symbols(
+        &fake_language_server,
+        "known-server-paths",
+        json!([{ "pattern": "**/*.rs" }]),
+    )
+    .await;
+    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+    executor.run_until_parked();
+    assert_eq!(
+        guest_outline_texts(&editor_b, &buffer_b, cx_b).await,
+        vec!["struct Foo", "bar", "HostOnly"],
+        "A registration change of another server should keep the host-only server's symbols"
+    );
+    register_document_symbols(
+        &host_only_server,
+        "by-language-and-path",
+        json!([{ "language": "rust", "pattern": "**/*.rs" }]),
+    )
+    .await;
+    executor.run_until_parked();
+    assert_eq!(
+        guest_outline_texts(&editor_b, &buffer_b, cx_b).await,
+        vec!["struct Foo", "bar", "HostOnly"],
+        "An added registration should keep the host-only server's symbols while they are refetched"
+    );
+    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+    executor.run_until_parked();
+    assert_eq!(
+        guest_outline_texts(&editor_b, &buffer_b, cx_b).await,
+        vec!["struct Foo", "bar", "HostOnly"],
+        "Client B should keep the host-only server's symbols after they are refetched"
+    );
+    project_b.update(cx_b, |project, cx| {
+        project.set_language_for_buffer(&buffer_b, language::PLAIN_TEXT.clone(), cx)
+    });
+    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+    executor.run_until_parked();
+    assert_eq!(
+        guest_outline_texts(&editor_b, &buffer_b, cx_b).await,
+        Vec::<String>::new(),
+        "Client B should not keep symbols of a server that does not serve the buffer's new language"
+    );
+    project_b.update(cx_b, |project, cx| {
+        project.set_language_for_buffer(&buffer_b, python_lang(), cx)
+    });
+    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+    executor.run_until_parked();
+    assert_eq!(
+        guest_outline_texts(&editor_b, &buffer_b, cx_b).await,
+        Vec::<String>::new(),
+        "Client B should not show symbols of the language it relabelled the buffer from"
+    );
+}
+
+async fn register_document_symbols(
+    server: &lsp::FakeLanguageServer,
+    id: &str,
+    document_selector: serde_json::Value,
+) {
+    server
+        .request::<lsp::request::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: id.to_string(),
+                    method: "textDocument/documentSymbol".to_string(),
+                    register_options: Some(json!({ "documentSelector": document_selector })),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("document symbols should be registered");
+}
+
+async fn guest_outline_texts(
+    editor: &Entity<Editor>,
+    buffer: &Entity<language::Buffer>,
+    cx: &mut VisualTestContext,
+) -> Vec<String> {
+    let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+    editor
+        .update(cx, |editor, cx| editor.buffer_outline_items(buffer_id, cx))
+        .await
+        .into_iter()
+        .map(|item| item.text.to_string())
+        .collect()
 }
 
 fn blame_entry(sha: &str, range: Range<u32>) -> git::blame::BlameEntry {

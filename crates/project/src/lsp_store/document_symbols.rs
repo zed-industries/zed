@@ -7,9 +7,9 @@ use collections::{HashMap, HashSet};
 use futures::FutureExt as _;
 use futures::future::{Shared, join_all};
 use gpui::{AppContext as _, AsyncApp, Context, Entity, Task};
-use itertools::Itertools;
 use language::{Buffer, BufferSnapshot, OutlineItem};
 use lsp::LanguageServerId;
+use lsp::request::{DocumentSymbolRequest, Request as _};
 use rpc::{TypedEnvelope, proto};
 use settings::Settings as _;
 use text::{Anchor, Bias, PointUtf16};
@@ -23,8 +23,14 @@ use crate::lsp_store::{
 };
 use crate::project_settings::ProjectSettings;
 
-pub(super) type DocumentSymbolsTask =
-    Shared<Task<std::result::Result<Vec<OutlineItem<Anchor>>, Arc<anyhow::Error>>>>;
+pub(super) type DocumentSymbolsTask = Shared<
+    Task<
+        std::result::Result<
+            HashMap<LanguageServerId, Vec<OutlineItem<Anchor>>>,
+            Arc<anyhow::Error>,
+        >,
+    >,
+>;
 
 #[derive(Debug, Default)]
 pub(super) struct DocumentSymbolsData {
@@ -103,11 +109,35 @@ impl LspStore {
         &mut self,
         buffer: &Entity<Buffer>,
         cx: &mut Context<Self>,
-    ) -> Task<Vec<OutlineItem<Anchor>>> {
+    ) -> Task<HashMap<LanguageServerId, Vec<OutlineItem<Anchor>>>> {
         let version_queried_for = buffer.read(cx).version();
         let buffer_id = buffer.read(cx).remote_id();
 
-        let current_servers = self.language_server_ids_for_request(buffer, &GetDocumentSymbols, cx);
+        let mut current_servers =
+            self.language_server_ids_for_request(buffer, &GetDocumentSymbols, cx);
+        let buffer_ref = buffer.read(cx);
+        if self.as_local().is_none()
+            && !current_servers.is_empty()
+            && !buffer_ref.language().is_some_and(|language| {
+                self.detected_language(buffer_ref, None, cx)
+                    .is_some_and(|detected| detected != language.id())
+            })
+        {
+            current_servers.extend(
+                self.language_server_statuses
+                    .keys()
+                    .filter(|server_id| {
+                        self.remote_text_document_capability_matches(
+                            buffer,
+                            **server_id,
+                            DocumentSymbolRequest::METHOD,
+                            |capabilities| GetDocumentSymbols.check_capabilities(capabilities),
+                            cx,
+                        )
+                    })
+                    .copied(),
+            );
+        }
 
         let mut servers_to_query = None;
         if let Some(lsp_data) = self.current_lsp_data(buffer_id) {
@@ -120,19 +150,7 @@ impl LspStore {
                     &current_servers,
                 ) {
                     Some(missing_servers) => servers_to_query = Some(missing_servers),
-                    None => {
-                        let snapshot = buffer.read(cx).snapshot();
-                        return Task::ready(
-                            cached
-                                .symbols
-                                .values()
-                                .flatten()
-                                .unique()
-                                .cloned()
-                                .sorted_by(|a, b| a.range.start.cmp(&b.range.start, &snapshot))
-                                .collect(),
-                        );
-                    }
+                    None => return Task::ready(cached.symbols.clone()),
                 }
             }
             if let Some(document_symbols) = &lsp_data.document_symbols
@@ -212,6 +230,7 @@ impl LspStore {
                             {
                                 let converted = fetched_symbols
                                     .iter()
+                                    .filter(|(server_id, _)| queried_servers.contains(server_id))
                                     .map(|(&server_id, symbols)| {
                                         let mut items = Vec::new();
                                         flatten_document_symbols(symbols, &snapshot, 0, &mut items);
@@ -227,14 +246,7 @@ impl LspStore {
                                     doc_symbols.fetched_servers = queried_servers;
                                 }
                             }
-                            doc_symbols
-                                .symbols
-                                .values()
-                                .flatten()
-                                .unique()
-                                .cloned()
-                                .sorted_by(|a, b| a.range.start.cmp(&b.range.start, &snapshot))
-                                .collect()
+                            doc_symbols.symbols.clone()
                         })
                         .map_err(Arc::new)
                 }

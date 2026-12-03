@@ -28908,9 +28908,10 @@ async fn test_go_to_symbol_after_edit(cx: &mut TestAppContext) {
                     }
                 })
                 .collect::<Vec<_>>();
-            editor
-                .lsp_document_symbols
-                .insert(snapshot.remote_id(), items);
+            editor.lsp_document_symbols.insert(
+                snapshot.remote_id(),
+                HashMap::from_iter([(LanguageServerId(0), items)]),
+            );
         });
         ready.send(()).expect("symbol refresh should be pending");
         navigation.await.expect("symbol navigation should succeed");

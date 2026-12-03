@@ -1178,6 +1178,7 @@ pub struct Editor {
     hovered_diff_hunk_row: Option<DisplayRow>,
     lsp_data_tasks: HashMap<BufferId, HashMap<LspDataKind, Shared<Task<()>>>>,
     offscreen_lsp_data_tasks: HashMap<LspDataKind, (BufferId, Task<()>)>,
+    offscreen_document_symbol_tasks: HashMap<BufferId, Task<()>>,
     in_project_search: bool,
     previous_search_ranges: Option<Arc<[Range<Anchor>]>>,
     breadcrumb_header: Option<String>,
@@ -1217,7 +1218,8 @@ pub struct Editor {
     semantic_token_state: SemanticTokenState,
     pub(crate) refresh_matching_bracket_highlights_task: Task<()>,
     lsp_document_links: LspDocumentLinks,
-    lsp_document_symbols: HashMap<BufferId, Vec<OutlineItem<text::Anchor>>>,
+    lsp_document_symbols:
+        HashMap<BufferId, HashMap<LanguageServerId, Vec<OutlineItem<text::Anchor>>>>,
     refresh_outline_symbols_at_cursor_at_cursor_task: Task<()>,
     outline_symbols_at_cursor: Option<(BufferId, Vec<OutlineItem<Anchor>>)>,
     sticky_headers_task: Task<()>,
@@ -2119,8 +2121,8 @@ impl Editor {
                     project::Event::RefreshFoldingRanges { .. } => {
                         editor.refresh_folding_ranges(None, window, cx);
                     }
-                    project::Event::RefreshDocumentSymbols { .. } => {
-                        editor.refresh_document_symbols(None, cx);
+                    project::Event::RefreshDocumentSymbols { server_id } => {
+                        editor.refresh_cached_document_symbols(*server_id, cx);
                     }
                     project::Event::RefreshInlayHints { server_id } => {
                         editor.refresh_inlay_hints(
@@ -2133,9 +2135,11 @@ impl Editor {
                     project::Event::RefreshSemanticTokens { .. } => {
                         editor.refresh_semantic_tokens(None, true, cx);
                     }
-                    project::Event::LanguageServerRemoved(_) => {
+                    project::Event::LanguageServerRemoved(server_id) => {
+                        editor.remove_server_document_symbols(*server_id, cx);
                         editor.registered_buffers.clear();
                         editor.register_visible_buffers(cx);
+                        editor.register_document_symbol_buffers(cx);
                         editor.invalidate_semantic_tokens(None);
                         editor.refresh_runnables(None, window, cx);
                         editor.update_lsp_data(None, window, cx);
@@ -2560,6 +2564,7 @@ impl Editor {
             runnables: RunnableData::new(),
             lsp_data_tasks: HashMap::default(),
             offscreen_lsp_data_tasks: HashMap::default(),
+            offscreen_document_symbol_tasks: HashMap::default(),
             colors: None,
             code_lens: None,
             use_document_folding_ranges: false,
@@ -4015,6 +4020,7 @@ impl Editor {
         let multi_buffer_snapshot = self.buffer().read(cx).snapshot(cx);
 
         if self.uses_lsp_document_symbols(cursor, &multi_buffer_snapshot, cx) {
+            self.refresh_outline_symbols_at_cursor_at_cursor_task = Task::ready(());
             self.outline_symbols_at_cursor =
                 self.lsp_symbols_at_cursor(cursor, &multi_buffer_snapshot, cx);
             cx.emit(EditorEvent::OutlineSymbolsChanged);
@@ -10256,6 +10262,7 @@ impl Editor {
                 // signal that this buffer's server set changed. Run the same LSP data sweep
                 // as those events do, or hints and colors from the old server stay visible.
                 if self.project.is_some() {
+                    self.clear_document_symbols(*buffer_id, cx);
                     self.register_buffer(*buffer_id, cx);
                     self.invalidate_semantic_tokens(Some(*buffer_id));
                     self.update_lsp_data(Some(*buffer_id), window, cx);
@@ -10469,7 +10476,7 @@ impl Editor {
 
             if language_settings_changed {
                 self.clear_disabled_lsp_folding_ranges(window, cx);
-                self.refresh_document_symbols(None, cx);
+                self.revalidate_document_symbols(cx);
                 self.refresh_outline_symbols_at_cursor(cx);
             }
 
@@ -11542,6 +11549,7 @@ impl Editor {
         for buffer_id in buffer_ids {
             if snapshot.buffer_for_id(*buffer_id).is_none() {
                 self.lsp_data_tasks.remove(buffer_id);
+                self.offscreen_document_symbol_tasks.remove(buffer_id);
                 self.offscreen_lsp_data_tasks
                     .retain(|_, (task_buffer_id, _)| task_buffer_id != buffer_id);
             }

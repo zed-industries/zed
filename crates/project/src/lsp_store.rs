@@ -78,10 +78,11 @@ use itertools::Itertools as _;
 use language::{
     Bias, BinaryStatus, Buffer, BufferRow, BufferSnapshot, CachedLspAdapter, Capability, CodeLabel,
     CodeLabelExt, Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSet,
-    DiagnosticSourceKind, Diff, File as _, Language, LanguageAwareStyling, LanguageName,
-    LanguageRegistry, LocalFile, LspAdapter, LspAdapterDelegate, ManifestDelegate, ManifestName,
-    ModelineSettings, OffsetUtf16, Patch, PointUtf16, RelatedInformation, RelatedLocation,
-    TextBufferSnapshot, ToOffset, ToOffsetUtf16, ToPointUtf16, Toolchain, Transaction, Unclipped,
+    DiagnosticSourceKind, Diff, File as _, Language, LanguageAwareStyling, LanguageId,
+    LanguageName, LanguageRegistry, LocalFile, LspAdapter, LspAdapterDelegate, ManifestDelegate,
+    ManifestName, ModelineSettings, OffsetUtf16, Patch, PointUtf16, RelatedInformation,
+    RelatedLocation, TextBufferSnapshot, ToOffset, ToOffsetUtf16, ToPointUtf16, Toolchain,
+    Transaction, Unclipped,
     language_settings::{
         AllLanguageSettings, FormatOnSave, Formatter, LanguageSettings, LineEndingSetting,
         all_language_settings,
@@ -139,7 +140,7 @@ use std::{
     vec,
 };
 use sum_tree::Dimensions;
-use text::{Anchor, BufferId, LineEnding, OffsetRangeExt, ToPoint as _};
+use text::{Anchor, BufferId, LineEnding, OffsetRangeExt, Rope, ToPoint as _};
 
 use util::{
     ConnectionResult, ResultExt as _, debug_panic, defer, maybe, merge_json_value_into,
@@ -5707,24 +5708,10 @@ impl LspStore {
     ) {
         // If the buffer has a language, set it and start the language server if we haven't already.
         let buffer = buffer_handle.read(cx);
-        let Some(file) = buffer.file() else {
+        if buffer.file().is_none() {
             return;
-        };
-        let content = buffer.as_rope();
-        let modeline_settings = buffer.modeline().map(Arc::as_ref);
-
-        let available_language = if let Some(ModelineSettings {
-            mode: Some(mode_name),
-            ..
-        }) = modeline_settings
-        {
-            self.languages
-                .available_language_for_modeline_name(mode_name)
-                .map(|language| language.id())
-        } else {
-            self.languages.language_for_file(file, Some(content), cx)
-        };
-        if let Some(language_id) = available_language {
+        }
+        if let Some(language_id) = self.detected_language(buffer, Some(buffer.as_rope()), cx) {
             if let Some(Ok(Ok(new_language))) =
                 self.languages.load_language(language_id).now_or_never()
             {
@@ -5741,6 +5728,26 @@ impl LspStore {
         }
     }
 
+    fn detected_language(
+        &self,
+        buffer: &Buffer,
+        content: Option<&Rope>,
+        cx: &App,
+    ) -> Option<LanguageId> {
+        let file = buffer.file()?;
+        if let Some(ModelineSettings {
+            mode: Some(mode_name),
+            ..
+        }) = buffer.modeline().map(Arc::as_ref)
+        {
+            self.languages
+                .available_language_for_modeline_name(mode_name)
+                .map(|language| language.id())
+        } else {
+            self.languages.language_for_file(file, content, cx)
+        }
+    }
+
     pub(crate) fn set_language_for_buffer(
         &mut self,
         buffer_entity: &Entity<Buffer>,
@@ -5750,6 +5757,9 @@ impl LspStore {
         let buffer = buffer_entity.read(cx);
         let buffer_file = buffer.file().cloned();
         let buffer_id = buffer.remote_id();
+        let language_changed = buffer
+            .language()
+            .is_none_or(|old_language| !Arc::ptr_eq(old_language, &new_language));
         let mut detached_servers = Vec::new();
         let mut detached_abs_path = None;
         if let Some(local_store) = self.as_local_mut()
@@ -5762,14 +5772,16 @@ impl LspStore {
                 local_store.unregister_buffer_from_language_servers(buffer_entity, &file_url, cx);
             detached_abs_path = Some(abs_path);
         }
-        buffer_entity.update(cx, |buffer, cx| {
-            if buffer
-                .language()
-                .is_none_or(|old_language| !Arc::ptr_eq(old_language, &new_language))
-            {
+        if language_changed {
+            buffer_entity.update(cx, |buffer, cx| {
                 buffer.set_language_async(Some(new_language.clone()), cx);
+            });
+            if self.as_local().is_none()
+                && let Some(lsp_data) = self.lsp_data.get_mut(&buffer_id)
+            {
+                lsp_data.document_symbols = None;
             }
-        });
+        }
 
         let settings = LanguageSettings::resolve(
             Some(&buffer_entity.read(cx)),

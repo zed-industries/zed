@@ -43,7 +43,7 @@ use outline_panel_settings::{DockSide, FolderIndicator, OutlinePanelSettings, Sh
 use project::{File, Fs, Project, ProjectPath};
 use search::{BufferSearchBar, ProjectSearchView};
 use serde::{Deserialize, Serialize};
-use settings::{Settings, SettingsStore};
+use settings::{DocumentSymbols, Settings, SettingsStore};
 use theme::{GlobalTheme, SyntaxTheme};
 use theme_settings::ThemeSettings;
 use ui::{
@@ -126,6 +126,7 @@ pub struct OutlinePanel {
     fs_entries: Vec<FsEntry>,
     fs_children_count: HashMap<WorktreeId, HashMap<Arc<RelPath>, FsChildren>>,
     collapsed_entries: HashSet<CollapsedEntry>,
+    expanded_outlines: HashSet<Range<Anchor>>,
     unfolded_dirs: HashMap<WorktreeId, BTreeSet<Arc<RelPath>>>,
     selected_entry: SelectedEntry,
     active_item: Option<ActiveItem>,
@@ -356,6 +357,7 @@ enum CollapsedEntry {
 struct BufferOutlines {
     excerpts: Vec<ExcerptRange<Anchor>>,
     outlines: OutlineState,
+    lsp_outlines: bool,
 }
 
 struct IndexedOutline<'a> {
@@ -1164,6 +1166,7 @@ impl OutlinePanel {
                             outline_panel
                                 .collapsed_entries
                                 .retain(|entry| !matches!(entry, CollapsedEntry::Outline(..)));
+                            outline_panel.expanded_outlines.clear();
 
                             let new_depth = outline_panel_settings.expand_outlines_with_depth;
                             outline_panel.pending_default_expansion_depth = Some(new_depth);
@@ -1263,6 +1266,7 @@ impl OutlinePanel {
                 fs_entries: Vec::new(),
                 fs_children_count: HashMap::default(),
                 collapsed_entries: HashSet::default(),
+                expanded_outlines: HashSet::default(),
                 unfolded_dirs: HashMap::default(),
                 selected_entry: SelectedEntry::None,
                 context_menu: None,
@@ -1919,6 +1923,9 @@ impl OutlinePanel {
             return;
         };
         let expanded = self.collapsed_entries.remove(&collapsed_entry);
+        if let PanelEntry::Outline(OutlineEntry::Outline(outline)) = &selected_entry {
+            self.expanded_outlines.insert(outline.range.clone());
+        }
         if expanded {
             active_editor.update(cx, |editor, cx| {
                 buffers_to_unfold.retain(|buffer_id| editor.is_buffer_folded(*buffer_id, cx));
@@ -2006,9 +2013,11 @@ impl OutlinePanel {
             PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) => self
                 .collapsed_entries
                 .insert(CollapsedEntry::Excerpt(excerpt.clone())),
-            PanelEntry::Outline(OutlineEntry::Outline(outline)) => self
-                .collapsed_entries
-                .insert(CollapsedEntry::Outline(outline.range.clone())),
+            PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
+                self.expanded_outlines.remove(&outline.range);
+                self.collapsed_entries
+                    .insert(CollapsedEntry::Outline(outline.range.clone()))
+            }
             PanelEntry::Search(_) => false,
         };
 
@@ -2065,15 +2074,16 @@ impl OutlinePanel {
 
         for (_buffer_id, buffer) in &self.buffers {
             match &buffer.outlines {
-                OutlineState::Outlines(outlines) => {
+                OutlineState::Outlines(outlines) | OutlineState::Invalidated(outlines) => {
                     for outline in outlines {
                         to_uncollapse.insert(CollapsedEntry::Outline(outline.range.clone()));
                     }
-                }
-                OutlineState::Invalidated(outlines) => {
-                    for outline in outlines {
-                        to_uncollapse.insert(CollapsedEntry::Outline(outline.range.clone()));
-                    }
+                    self.expanded_outlines.extend(
+                        outlines
+                            .array_windows::<2>()
+                            .filter(|[current, next]| next.depth > current.depth)
+                            .map(|[current, _]| current.range.clone()),
+                    );
                 }
                 OutlineState::NotFetched => {}
             }
@@ -2123,6 +2133,7 @@ impl OutlinePanel {
             return;
         };
         let mut buffers_to_fold = HashSet::default();
+        self.expanded_outlines.clear();
         self.collapsed_entries
             .extend(self.cached_entries.iter().filter_map(
                 |cached_entry| match &cached_entry.entry {
@@ -2236,8 +2247,11 @@ impl OutlinePanel {
             }
             PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
                 let collapsed_entry = CollapsedEntry::Outline(outline.range.clone());
-                if !self.collapsed_entries.remove(&collapsed_entry) {
+                if self.collapsed_entries.remove(&collapsed_entry) {
+                    self.expanded_outlines.insert(outline.range.clone());
+                } else {
                     self.collapsed_entries.insert(collapsed_entry);
+                    self.expanded_outlines.remove(&outline.range);
                 }
             }
             PanelEntry::Search(_) => return,
@@ -3230,16 +3244,20 @@ impl OutlinePanel {
                     new_buffers
                         .entry(buffer_id)
                         .or_insert_with(|| {
-                            let outlines = match outline_panel.buffers.get(&buffer_id) {
-                                Some(BufferOutlines {
-                                    outlines: OutlineState::Outlines(outlines),
-                                    ..
-                                }) => OutlineState::Outlines(outlines.clone()),
+                            let previous = outline_panel.buffers.get(&buffer_id);
+                            let outlines = match previous.map(|buffer| &buffer.outlines) {
+                                Some(OutlineState::Outlines(outlines)) => {
+                                    OutlineState::Outlines(outlines.clone())
+                                }
+                                Some(OutlineState::Invalidated(outlines)) => {
+                                    OutlineState::Invalidated(outlines.clone())
+                                }
                                 _ => OutlineState::NotFetched,
                             };
                             BufferOutlines {
                                 outlines,
                                 excerpts: Vec::new(),
+                                lsp_outlines: previous.is_some_and(|buffer| buffer.lsp_outlines),
                             }
                         })
                         .excerpts
@@ -3453,6 +3471,10 @@ impl OutlinePanel {
                     outline_panel.update_non_fs_items(window, cx);
                     if outline_panel.buffers_to_fetch(cx).is_empty() {
                         outline_panel.update_cached_entries(debounce, window, cx);
+                    } else {
+                        outline_panel
+                            .cached_entries_update_pending
+                            .get_or_insert(CachedEntriesUpdate::Entries);
                     }
                     cx.notify();
                 })
@@ -3517,6 +3539,7 @@ impl OutlinePanel {
         self.filter_editor
             .update(cx, |editor, cx| editor.clear(window, cx));
         self.collapsed_entries.clear();
+        self.expanded_outlines.clear();
         self.unfolded_dirs.clear();
         self.active_item = None;
         self.fs_entries.clear();
@@ -3819,11 +3842,23 @@ impl OutlinePanel {
                     if let Some(debounce) = debounce {
                         cx.background_executor().timer(debounce).await;
                     }
-                    let Some(outline_task) = outline_panel
+                    let Some((lsp_outlines, prefers_lsp, outline_task)) = outline_panel
                         .update(cx, |panel, cx| {
                             let editor = panel.active_editor()?;
                             Some(editor.update(cx, |editor, cx| {
-                                editor.buffer_outline_items(buffer_id, cx)
+                                let prefers_lsp =
+                                    editor.buffer().read(cx).buffer(buffer_id).is_some_and(
+                                        |buffer| {
+                                            LanguageSettings::for_buffer(buffer.read(cx), cx)
+                                                .document_symbols
+                                                == DocumentSymbols::PreferLsp
+                                        },
+                                    );
+                                (
+                                    editor.buffer_uses_lsp_document_symbols(buffer_id, cx),
+                                    prefers_lsp,
+                                    editor.buffer_outline_items(buffer_id, cx),
+                                )
                             }))
                         })
                         .ok()
@@ -3842,6 +3877,8 @@ impl OutlinePanel {
                                             .default_depth_applied_buffers
                                             .insert(buffer_id)
                                 });
+                            let panel_focused =
+                                outline_panel.focus_handle.contains_focused(window, cx);
 
                             let mut entries_changed = false;
                             if let Some(buffer) = outline_panel.buffers.get_mut(&buffer_id) {
@@ -3853,7 +3890,13 @@ impl OutlinePanel {
                                         }
                                         OutlineState::NotFetched => true,
                                     };
-                                buffer.outlines = OutlineState::Outlines(fetched_outlines);
+                                let previous_outlines = std::mem::replace(
+                                    &mut buffer.outlines,
+                                    OutlineState::Outlines(fetched_outlines),
+                                );
+                                let source_switched =
+                                    prefers_lsp && buffer.lsp_outlines != lsp_outlines;
+                                buffer.lsp_outlines = lsp_outlines;
 
                                 if let Some(default_depth) = pending_default_depth
                                     && let OutlineState::Outlines(outlines) = &buffer.outlines
@@ -3882,10 +3925,95 @@ impl OutlinePanel {
                                                 CollapsedEntry::Outline(outline.range.clone()),
                                             );
                                         });
+                                } else if entries_changed
+                                    && (source_switched
+                                        || !outline_panel.expanded_outlines.is_empty())
+                                    && let OutlineState::Outlines(previous_outlines)
+                                    | OutlineState::Invalidated(previous_outlines) =
+                                        &previous_outlines
+                                    && let OutlineState::Outlines(outlines) = &buffer.outlines
+                                {
+                                    let previous_symbols = outlines_by_name(previous_outlines);
+                                    let symbols = outlines_by_name(outlines);
+                                    let counterparts = outlines
+                                        .iter()
+                                        .map(|outline| {
+                                            symbols
+                                                .get(&outline.selection_range)
+                                                .copied()
+                                                .flatten()
+                                                .and(previous_symbols.get(&outline.selection_range))
+                                                .copied()
+                                                .flatten()
+                                        })
+                                        .collect::<Vec<_>>();
+                                    let moved_expansions = outlines
+                                        .iter()
+                                        .zip(&counterparts)
+                                        .filter_map(|(outline, previous_symbol)| {
+                                            let previous_symbol = (*previous_symbol)?;
+                                            outline_panel
+                                                .expanded_outlines
+                                                .contains(&previous_symbol.range)
+                                                .then_some((
+                                                    previous_symbol.range.clone(),
+                                                    outline.range.clone(),
+                                                ))
+                                        })
+                                        .collect::<Vec<_>>();
+                                    if !moved_expansions.is_empty() {
+                                        let ranges = outlines
+                                            .iter()
+                                            .map(|outline| &outline.range)
+                                            .collect::<HashSet<_>>();
+                                        for (previous_range, _) in &moved_expansions {
+                                            if !ranges.contains(previous_range) {
+                                                outline_panel
+                                                    .expanded_outlines
+                                                    .remove(previous_range);
+                                            }
+                                        }
+                                    }
+                                    outline_panel.expanded_outlines.extend(
+                                        moved_expansions.into_iter().map(|(_, range)| range),
+                                    );
+                                    if source_switched {
+                                        for (index, (outline, previous_symbol)) in
+                                            outlines.iter().zip(&counterparts).enumerate()
+                                        {
+                                            let entry =
+                                                CollapsedEntry::Outline(outline.range.clone());
+                                            if outline_panel
+                                                .expanded_outlines
+                                                .contains(&outline.range)
+                                            {
+                                                outline_panel.collapsed_entries.remove(&entry);
+                                            } else if previous_symbol.is_some_and(
+                                                |previous_symbol| {
+                                                    outline_panel.collapsed_entries.contains(
+                                                        &CollapsedEntry::Outline(
+                                                            previous_symbol.range.clone(),
+                                                        ),
+                                                    )
+                                                },
+                                            ) || outline_panel
+                                                .pending_default_expansion_depth
+                                                .is_some_and(|default_depth| {
+                                                    outlines.get(index + 1).is_some_and(|next| {
+                                                        next.depth > outline.depth
+                                                    }) && (default_depth == 0
+                                                        || outline.depth >= default_depth)
+                                                })
+                                            {
+                                                outline_panel.collapsed_entries.insert(entry);
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
                             if entries_changed
+                                || outline_panel.cached_entries_update_pending.is_some()
                                 || matches!(
                                     &outline_panel.selected_entry,
                                     SelectedEntry::Invalidated(Some(PanelEntry::Outline(outline)))
@@ -3898,8 +4026,10 @@ impl OutlinePanel {
                                     } else {
                                         Some(UPDATE_DEBOUNCE)
                                     };
-                                if let Some(PanelEntry::Outline(outline)) =
-                                    outline_panel.selected_entry()
+                                if entries_changed
+                                    && !panel_focused
+                                    && let Some(PanelEntry::Outline(outline)) =
+                                        outline_panel.selected_entry()
                                     && outline.buffer_id() == buffer_id
                                 {
                                     outline_panel.selected_entry.invalidate();
@@ -4125,12 +4255,38 @@ impl OutlinePanel {
                     .update_in(cx, |outline_panel, window, cx| {
                         outline_panel.cached_entries = new_cached_entries;
                         outline_panel.max_width_item_index = max_width_item_index;
-                        if let SelectedEntry::Valid(selected, _) = &outline_panel.selected_entry
-                            && let Some((index, cached)) =
-                                outline_panel.cached_entry_for_selection(selected)
+                        if let SelectedEntry::Valid(selected, previous_index) =
+                            &outline_panel.selected_entry
                         {
-                            outline_panel.selected_entry =
-                                SelectedEntry::Valid(cached.entry.clone(), index);
+                            match outline_panel
+                                .cached_entry_for_selection(selected)
+                                .or_else(|| outline_panel.cached_entry_for_same_symbol(selected))
+                            {
+                                Some((index, cached)) => {
+                                    let scroll = (index != *previous_index
+                                        || &cached.entry != selected)
+                                        && matches!(cached.entry, PanelEntry::Outline(_))
+                                        && outline_panel.focus_handle.contains_focused(window, cx);
+                                    outline_panel.selected_entry =
+                                        SelectedEntry::Valid(cached.entry.clone(), index);
+                                    if scroll {
+                                        outline_panel
+                                            .scroll_handle
+                                            .scroll_to_item(index, ScrollStrategy::Nearest);
+                                    }
+                                }
+                                None => {
+                                    let same_symbol = outline_panel.same_symbol(selected).cloned();
+                                    if let Some(symbol) = same_symbol {
+                                        outline_panel.selected_entry = SelectedEntry::Valid(
+                                            PanelEntry::Outline(OutlineEntry::Outline(symbol)),
+                                            *previous_index,
+                                        );
+                                    } else if outline_panel.outline_removed(selected) {
+                                        outline_panel.selected_entry.invalidate();
+                                    }
+                                }
+                            }
                         }
                         if (outline_panel.selected_entry.is_invalidated()
                             || matches!(outline_panel.selected_entry, SelectedEntry::None))
@@ -4168,6 +4324,40 @@ impl OutlinePanel {
                 debounce = Some(UPDATE_DEBOUNCE);
             }
         });
+    }
+
+    fn same_symbol(&self, selected: &PanelEntry) -> Option<&Outline> {
+        let PanelEntry::Outline(OutlineEntry::Outline(selected)) = selected else {
+            return None;
+        };
+        let mut same_symbol = self
+            .buffers
+            .get(&selected.range.start.buffer_id)?
+            .iter_outlines()
+            .filter(|outline| outline.selection_range == selected.selection_range);
+        let (Some(symbol), None) = (same_symbol.next(), same_symbol.next()) else {
+            return None;
+        };
+        Some(symbol)
+    }
+
+    fn cached_entry_for_same_symbol(&self, selected: &PanelEntry) -> Option<(usize, &CachedEntry)> {
+        let symbol = self.same_symbol(selected)?;
+        self.cached_entries.iter().enumerate().find(|(_, cached)| {
+            matches!(
+                &cached.entry,
+                PanelEntry::Outline(OutlineEntry::Outline(outline)) if outline == symbol
+            )
+        })
+    }
+
+    fn outline_removed(&self, entry: &PanelEntry) -> bool {
+        let PanelEntry::Outline(OutlineEntry::Outline(outline)) = entry else {
+            return false;
+        };
+        self.buffers
+            .get(&outline.range.start.buffer_id)
+            .is_some_and(|buffer| !buffer.iter_outlines().any(|listed| listed == outline))
     }
 
     fn cached_entry_for_selection(&self, selected: &PanelEntry) -> Option<(usize, &CachedEntry)> {
@@ -5667,6 +5857,17 @@ impl Panel for OutlinePanel {
                     if old_active != active {
                         outline_panel.lsp_outline_refresh_task = Task::ready(());
                         outline_panel.outline_fetch_tasks.clear();
+                        if active && let Some(editor) = outline_panel.active_editor() {
+                            for (buffer_id, buffer) in &mut outline_panel.buffers {
+                                if buffer.lsp_outlines
+                                    != editor
+                                        .read(cx)
+                                        .buffer_uses_lsp_document_symbols(*buffer_id, cx)
+                                {
+                                    buffer.invalidate_outlines();
+                                }
+                            }
+                        }
                         if active
                             && let Some((active_item, active_editor)) =
                                 outline_panel.workspace.upgrade().and_then(|workspace| {
@@ -5945,22 +6146,28 @@ fn subscribe_for_editor_events(
                                         let Some(editor) = outline_panel.active_editor() else {
                                             return;
                                         };
-                                        let editor_buffer = editor.read(cx).buffer().read(cx);
+                                        let editor = editor.read(cx);
+                                        let editor_buffer = editor.buffer().read(cx);
                                         let mut invalidated = false;
                                         for (buffer_id, outlines) in &mut outline_panel.buffers {
-                                            if editor_buffer.buffer(*buffer_id).is_some_and(
-                                                |buffer| {
-                                                    LanguageSettings::for_buffer(
-                                                        buffer.read(cx),
-                                                        cx,
-                                                    )
-                                                    .document_symbols
-                                                    .lsp_enabled()
-                                                },
-                                            ) {
-                                                outlines.invalidate_outlines();
-                                                invalidated = true;
+                                            let Some(buffer) = editor_buffer.buffer(*buffer_id)
+                                            else {
+                                                continue;
+                                            };
+                                            let uses_lsp = editor
+                                                .buffer_uses_lsp_document_symbols(*buffer_id, cx);
+                                            if !outlines.lsp_outlines && !uses_lsp {
+                                                continue;
                                             }
+                                            if uses_lsp
+                                                && LanguageSettings::for_buffer(buffer.read(cx), cx)
+                                                    .document_symbols
+                                                    == DocumentSymbols::PreferLsp
+                                            {
+                                                outline_panel.outline_fetch_tasks.remove(buffer_id);
+                                            }
+                                            outlines.invalidate_outlines();
+                                            invalidated = true;
                                         }
                                         if invalidated {
                                             outline_panel.fetch_outdated_outlines(None, window, cx);
@@ -5977,6 +6184,17 @@ fn subscribe_for_editor_events(
             }
         },
     )
+}
+
+fn outlines_by_name(outlines: &[Outline]) -> HashMap<&Range<Anchor>, Option<&Outline>> {
+    let mut by_name = HashMap::default();
+    for outline in outlines {
+        by_name
+            .entry(&outline.selection_range)
+            .and_modify(|symbol| *symbol = None)
+            .or_insert(Some(outline));
+    }
+    by_name
 }
 
 fn empty_icon() -> AnyElement {
@@ -6017,6 +6235,7 @@ mod tests {
         project_search::{self, perform_project_search},
     };
     use serde_json::json;
+    use std::sync::Mutex;
     use util::{path, rel_path::rel_path};
     use workspace::{MultiWorkspace, OpenOptions, OpenVisible, ToolbarItemView};
 
@@ -6051,6 +6270,7 @@ mod tests {
                     BufferOutlines {
                         excerpts: Vec::new(),
                         outlines: OutlineState::Outlines(Vec::new()),
+                        lsp_outlines: false,
                     },
                 );
             }
@@ -11954,6 +12174,638 @@ outline: struct Foo  <==== selected
     }
 
     #[gpui::test]
+    async fn test_outline_panel_prefer_lsp_document_symbols(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.document_symbols =
+                        Some(settings::DocumentSymbols::PreferLsp);
+                    settings
+                        .outline_panel
+                        .get_or_insert_default()
+                        .expand_outlines_with_depth = Some(0);
+                });
+            });
+        });
+
+        let root = path!("/root");
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            root,
+            json!({
+                "src": {
+                    "lib.rs": "struct Foo {\n    bar: u32,\n    baz: String,\n}\n",
+                }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [Path::new(root)], cx).await;
+        let language_registry = project.read_with(cx, |project, _| {
+            project.languages().add(rust_lang());
+            project.languages().clone()
+        });
+        #[allow(deprecated)]
+        let lsp_symbols = vec![lsp::DocumentSymbol {
+            name: "Foo".to_string(),
+            detail: None,
+            kind: lsp::SymbolKind::STRUCT,
+            tags: None,
+            deprecated: None,
+            range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(4, 0)),
+            selection_range: lsp::Range::new(lsp::Position::new(0, 7), lsp::Position::new(0, 10)),
+            children: Some(vec![lsp::DocumentSymbol {
+                name: "lsp_only_field".to_string(),
+                detail: None,
+                kind: lsp::SymbolKind::FIELD,
+                tags: None,
+                deprecated: None,
+                range: lsp::Range::new(lsp::Position::new(2, 4), lsp::Position::new(2, 15)),
+                selection_range: lsp::Range::new(
+                    lsp::Position::new(2, 4),
+                    lsp::Position::new(2, 7),
+                ),
+                children: None,
+            }]),
+        }];
+        let return_symbols = Arc::new(AtomicBool::new(false));
+        let mut fake_language_servers = language_registry.register_fake_lsp(
+            "Rust",
+            FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..lsp::ServerCapabilities::default()
+                },
+                initializer: Some(Box::new({
+                    let return_symbols = return_symbols.clone();
+                    move |fake_language_server| {
+                        let return_symbols = return_symbols.clone();
+                        let lsp_symbols = lsp_symbols.clone();
+                        fake_language_server
+                            .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                                move |_, cx| {
+                                    let symbols = if return_symbols.load(atomic::Ordering::Acquire)
+                                    {
+                                        lsp_symbols.clone()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let executor = cx.background_executor().clone();
+                                    async move {
+                                        executor.timer(Duration::from_secs(1)).await;
+                                        Ok(Some(lsp::DocumentSymbolResponse::Nested(symbols)))
+                                    }
+                                },
+                            );
+                    }
+                })),
+                ..FakeLspAdapter::default()
+            },
+        );
+
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        cx.update(|window, cx| {
+            outline_panel.update(cx, |outline_panel, cx| {
+                outline_panel.set_active(true, window, cx)
+            });
+        });
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/src/lib.rs")),
+                    OpenOptions {
+                        visible: Some(OpenVisible::All),
+                        ..OpenOptions::default()
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("Failed to open Rust source file")
+            .downcast::<Editor>()
+            .expect("Should open an editor for Rust source file");
+        let _fake_language_server = fake_language_servers.next().await.unwrap();
+        settle_outline_panel(&outline_panel, cx).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "bar", "baz"],
+            "Without language server symbols, tree-sitter outlines should be shown"
+        );
+
+        outline_panel.update(cx, |panel, _| panel.outline_fetch_tasks.clear());
+        editor.update(cx, |_, cx| cx.emit(EditorEvent::OutlineSymbolsChanged));
+        settle_outline_panel(&outline_panel, cx).await;
+        outline_panel.read_with(cx, |panel, _| {
+            assert!(
+                panel.outline_fetch_tasks.is_empty(),
+                "Tree-sitter outlines should not be refetched on outline symbol changes"
+            );
+        });
+
+        return_symbols.store(true, atomic::Ordering::Release);
+        editor.update(cx, |editor, cx| {
+            editor.edit(
+                [(
+                    language::Point::new(1, 10)..language::Point::new(1, 12),
+                    "64",
+                )],
+                cx,
+            )
+        });
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "bar", "baz"]
+        );
+        let (fetch_sender, fetch_receiver) = futures::channel::oneshot::channel::<()>();
+        outline_panel.update(cx, |panel, cx| {
+            let buffer_id = *panel
+                .buffers
+                .keys()
+                .next()
+                .expect("the opened buffer should be in the panel");
+            panel.outline_fetch_tasks.insert(
+                buffer_id,
+                cx.background_spawn(async move {
+                    fetch_receiver.await.ok();
+                }),
+            );
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked();
+        fetch_sender.send(()).ok();
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "lsp_only_field"],
+            "Language server symbols should replace tree-sitter outlines once returned, even with a tree-sitter fetch in flight"
+        );
+        outline_panel.update(cx, |outline_panel, cx| {
+            assert_eq!(
+                display_entries(
+                    &project,
+                    &snapshot(outline_panel, cx),
+                    &outline_panel.cached_entries,
+                    outline_panel.selected_entry(),
+                    cx,
+                ),
+                "outline: struct Foo  <==== selected",
+                "The default expansion depth should collapse language server outlines"
+            );
+        });
+
+        return_symbols.store(false, atomic::Ordering::Release);
+        editor.update(cx, |editor, cx| {
+            editor.edit(
+                [(
+                    language::Point::new(1, 10)..language::Point::new(1, 12),
+                    "32",
+                )],
+                cx,
+            )
+        });
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "lsp_only_field"]
+        );
+        cx.executor().advance_clock(Duration::from_secs(1));
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "bar", "baz"],
+            "Tree-sitter outlines should return once the language server returns no symbols"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_outline_panel_prefer_lsp_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.document_symbols =
+                        Some(settings::DocumentSymbols::PreferLsp);
+                });
+            });
+        });
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({ "lib.rs": "struct Foo {\n    bar: u32,\n    baz: String,\n}\n" }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(path!("/root"))], cx).await;
+        let language_registry = project.read_with(cx, |project, _| {
+            project.languages().add(rust_lang());
+            project.languages().clone()
+        });
+        let symbols = Arc::new(Mutex::new(Vec::new()));
+        let mut fake_language_servers = language_registry.register_fake_lsp(
+            "Rust",
+            FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..lsp::ServerCapabilities::default()
+                },
+                initializer: Some(Box::new({
+                    let symbols = symbols.clone();
+                    move |fake_language_server| {
+                        let symbols = symbols.clone();
+                        fake_language_server
+                            .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                                move |_, cx| {
+                                    let symbols = symbols.lock().unwrap().clone();
+                                    let executor = cx.background_executor().clone();
+                                    async move {
+                                        executor.timer(Duration::from_secs(1)).await;
+                                        Ok(Some(lsp::DocumentSymbolResponse::Nested(symbols)))
+                                    }
+                                },
+                            );
+                    }
+                })),
+                ..FakeLspAdapter::default()
+            },
+        );
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let outline_panel = outline_panel(&workspace, cx);
+        outline_panel.update_in(cx, |outline_panel, window, cx| {
+            outline_panel.set_active(true, window, cx)
+        });
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/lib.rs")),
+                    OpenOptions {
+                        visible: Some(OpenVisible::All),
+                        ..OpenOptions::default()
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("Failed to open Rust source file")
+            .downcast::<Editor>()
+            .expect("Should open an editor for Rust source file");
+        let _fake_language_server = fake_language_servers.next().await.unwrap();
+        let file_end = language::Point::new(4, 0)..language::Point::new(4, 0);
+        edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        let render = |outline_panel: &Entity<OutlinePanel>, cx: &mut VisualTestContext| {
+            outline_panel.update(cx, |outline_panel, cx| {
+                display_entries(
+                    &project,
+                    &snapshot(outline_panel, cx),
+                    &outline_panel.cached_entries,
+                    outline_panel.selected_entry(),
+                    cx,
+                )
+            })
+        };
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "bar", "baz"]
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .focus_panel::<OutlinePanel>(window, cx)
+                .expect("outline panel should be installed");
+        });
+        *symbols.lock().unwrap() = vec![document_symbol(
+            "Foo",
+            [0, 0, 4, 0],
+            [0, 7, 10],
+            vec![document_symbol(
+                "lsp_only_field",
+                [2, 4, 2, 15],
+                [2, 4, 7],
+                Vec::new(),
+            )],
+        )];
+        editor.update(cx, |editor, cx| editor.edit([(file_end.clone(), "\n")], cx));
+        let (fetch_sender, fetch_receiver) = futures::channel::oneshot::channel::<()>();
+        outline_panel.update_in(cx, |outline_panel, window, cx| {
+            let baz = cached_outline(outline_panel, "baz");
+            outline_panel.select_entry(baz, true, window, cx);
+            let buffer_id = *outline_panel
+                .buffers
+                .keys()
+                .next()
+                .expect("the opened buffer should be in the panel");
+            outline_panel.outline_fetch_tasks.insert(
+                buffer_id,
+                cx.background_spawn(async move {
+                    fetch_receiver.await.ok();
+                }),
+            );
+            if let Some(buffer) = outline_panel.buffers.get_mut(&buffer_id) {
+                buffer.invalidate_outlines();
+            }
+            outline_panel.update_fs_entries(editor.clone(), None, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "bar", "baz"],
+            "A file list update should keep invalidated outlines"
+        );
+        drop(fetch_sender);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            render(&outline_panel, cx),
+            "outline: struct Foo\n  outline: lsp_only_field  <==== selected",
+            "A focused selection should move to the symbol at the same name position"
+        );
+
+        symbols.lock().unwrap().push(document_symbol(
+            "Lsp",
+            [3, 0, 4, 0],
+            [3, 0, 1],
+            vec![document_symbol(
+                "lsp_child",
+                [3, 0, 3, 1],
+                [3, 0, 1],
+                Vec::new(),
+            )],
+        ));
+        edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        outline_panel.update_in(cx, |outline_panel, window, cx| {
+            let lsp_parent = cached_outline(outline_panel, "Lsp");
+            outline_panel.select_entry(lsp_parent, true, window, cx);
+        });
+        for filter_text in ["lsp_child", ""] {
+            outline_panel.update_in(cx, |outline_panel, window, cx| {
+                outline_panel.filter_editor.update(cx, |filter_editor, cx| {
+                    filter_editor.set_text(filter_text, window, cx);
+                });
+            });
+            settle_outline_panel(&outline_panel, cx).await;
+        }
+        assert_eq!(
+            render(&outline_panel, cx),
+            "outline: struct Foo\n  outline: lsp_only_field\noutline: Lsp  <==== selected\n  outline: lsp_child",
+            "A selection hidden only by the filter should not move to another symbol with the same name position"
+        );
+
+        let lsp_symbols = std::mem::take(&mut *symbols.lock().unwrap());
+        edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        *symbols.lock().unwrap() = lsp_symbols;
+        editor.update(cx, |editor, cx| editor.edit([(file_end.clone(), "\n")], cx));
+        outline_panel.update_in(cx, |outline_panel, window, cx| {
+            let baz = cached_outline(outline_panel, "baz");
+            outline_panel.select_entry(baz, true, window, cx);
+            outline_panel.filter_editor.update(cx, |filter_editor, cx| {
+                filter_editor.set_text("Foo", window, cx);
+            });
+        });
+        settle_outline_panel(&outline_panel, cx).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        settle_outline_panel(&outline_panel, cx).await;
+        outline_panel.update_in(cx, |outline_panel, window, cx| {
+            outline_panel.filter_editor.update(cx, |filter_editor, cx| {
+                filter_editor.set_text("", window, cx);
+            });
+        });
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            render(&outline_panel, cx),
+            "outline: struct Foo\n  outline: lsp_only_field  <==== selected\noutline: Lsp\n  outline: lsp_child",
+            "A selection hidden by the filter should move to the same symbol when the source changes"
+        );
+
+        let lsp_symbols = std::mem::take(&mut *symbols.lock().unwrap());
+        edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "bar", "baz"]
+        );
+        *symbols.lock().unwrap() = lsp_symbols;
+        editor.update(cx, |editor, cx| editor.edit([(file_end.clone(), "\n")], cx));
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "bar", "baz"]
+        );
+        outline_panel.update_in(cx, |outline_panel, window, cx| {
+            outline_panel.pinned = true;
+            outline_panel.set_active(false, window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        outline_panel.update_in(cx, |outline_panel, window, cx| {
+            outline_panel.set_active(true, window, cx);
+        });
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            panel_outline_texts(&outline_panel, cx),
+            vec!["struct Foo", "lsp_only_field", "Lsp", "lsp_child"],
+            "A pinned panel reopened after the language server symbols arrived should show them"
+        );
+
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .outline_panel
+                        .get_or_insert_default()
+                        .expand_outlines_with_depth = Some(0);
+                });
+            });
+        });
+        symbols.lock().unwrap().clear();
+        edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        let render_collapsed = |outline_panel: &Entity<OutlinePanel>,
+                                cx: &mut VisualTestContext| {
+            outline_panel.update(cx, |outline_panel, cx| {
+                display_entries(
+                    &project,
+                    &snapshot(outline_panel, cx),
+                    &outline_panel.cached_entries,
+                    None,
+                    cx,
+                )
+            })
+        };
+        assert_eq!(render_collapsed(&outline_panel, cx), "outline: struct Foo");
+        let toggle_foo = |outline_panel: &Entity<OutlinePanel>, cx: &mut VisualTestContext| {
+            outline_panel.update_in(cx, |outline_panel, window, cx| {
+                let foo = cached_outline(outline_panel, "struct Foo");
+                outline_panel.toggle_expanded(&foo, window, cx);
+            });
+        };
+        toggle_foo(&outline_panel, cx);
+        let lsp_foo = |range, name| {
+            vec![document_symbol(
+                "Foo",
+                range,
+                name,
+                vec![document_symbol(
+                    "lsp_only_field",
+                    [2, 4, 2, 15],
+                    [2, 4, 7],
+                    Vec::new(),
+                )],
+            )]
+        };
+        for (lsp_symbols, toggle, expected, message) in [
+            (
+                lsp_foo([0, 0, 3, 1], [0, 0, 6]),
+                false,
+                "outline: Foo\n  outline: lsp_only_field",
+                "An expansion should survive a source switch when the symbol's range is the same",
+            ),
+            (
+                Vec::new(),
+                false,
+                "outline: struct Foo\n  outline: bar\n  outline: baz",
+                "An expansion should survive switching back by the symbol's range",
+            ),
+            (
+                lsp_foo([0, 0, 4, 0], [0, 7, 10]),
+                true,
+                "outline: struct Foo\n  outline: lsp_only_field",
+                "An expansion should survive a source switch when only the symbol's name position is the same",
+            ),
+            (
+                Vec::new(),
+                false,
+                "outline: struct Foo",
+                "A collapse should survive a source switch when only the symbol's name position is the same",
+            ),
+        ] {
+            *symbols.lock().unwrap() = lsp_symbols;
+            edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+            assert_eq!(render_collapsed(&outline_panel, cx), expected, "{message}");
+            if toggle {
+                toggle_foo(&outline_panel, cx);
+            }
+        }
+
+        let foo_with = |child: lsp::DocumentSymbol| {
+            vec![document_symbol(
+                "Foo",
+                [0, 0, 4, 0],
+                [0, 7, 10],
+                vec![child],
+            )]
+        };
+        toggle_foo(&outline_panel, cx);
+        *symbols.lock().unwrap() = foo_with(document_symbol(
+            "bar",
+            [1, 4, 1, 13],
+            [1, 4, 7],
+            vec![document_symbol(
+                "bar_type",
+                [1, 9, 1, 12],
+                [1, 9, 12],
+                Vec::new(),
+            )],
+        ));
+        edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        assert_eq!(
+            render_collapsed(&outline_panel, cx),
+            "outline: struct Foo\n  outline: bar",
+            "A symbol listed without children before a source switch should get the default expansion"
+        );
+
+        let closure_symbols = foo_with(document_symbol(
+            "g",
+            [1, 9, 1, 12],
+            [1, 9, 12],
+            vec![document_symbol(
+                "x",
+                [1, 10, 1, 12],
+                [1, 10, 12],
+                Vec::new(),
+            )],
+        ));
+        *symbols.lock().unwrap() = closure_symbols.clone();
+        edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .outline_panel
+                        .get_or_insert_default()
+                        .expand_outlines_with_depth = Some(1);
+                });
+            });
+        });
+        settle_outline_panel(&outline_panel, cx).await;
+        assert_eq!(
+            render_collapsed(&outline_panel, cx),
+            "outline: struct Foo\n  outline: g"
+        );
+        outline_panel.update_in(cx, |outline_panel, window, cx| {
+            let g = cached_outline(outline_panel, "g");
+            outline_panel.toggle_expanded(&g, window, cx);
+        });
+        for lsp_symbols in [Vec::new(), closure_symbols] {
+            *symbols.lock().unwrap() = lsp_symbols;
+            edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        }
+        assert_eq!(
+            render_collapsed(&outline_panel, cx),
+            "outline: struct Foo\n  outline: g\n    outline: x",
+            "An expansion should survive the language server symbols disappearing and returning"
+        );
+        toggle_foo(&outline_panel, cx);
+        symbols.lock().unwrap().clear();
+        edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        assert_eq!(
+            render_collapsed(&outline_panel, cx),
+            "outline: struct Foo",
+            "A collapse should survive a source switch where the default would expand the symbol"
+        );
+
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .outline_panel
+                        .get_or_insert_default()
+                        .expand_outlines_with_depth = Some(0);
+                });
+            });
+        });
+        symbols.lock().unwrap().clear();
+        edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        toggle_foo(&outline_panel, cx);
+        let file_start = language::Point::new(0, 0)..language::Point::new(0, 0);
+        edit_and_settle(&editor, &outline_panel, file_start, "pub ", cx).await;
+        *symbols.lock().unwrap() = vec![document_symbol(
+            "Foo",
+            [0, 0, 4, 0],
+            [0, 11, 14],
+            vec![document_symbol(
+                "lsp_only_field",
+                [2, 4, 2, 15],
+                [2, 4, 7],
+                Vec::new(),
+            )],
+        )];
+        edit_and_settle(&editor, &outline_panel, file_end.clone(), "\n", cx).await;
+        assert_eq!(
+            render_collapsed(&outline_panel, cx),
+            "outline: pub struct Foo\n  outline: lsp_only_field",
+            "An expansion should survive an edit of the outline's start made before a source switch"
+        );
+    }
+
+    #[gpui::test]
     async fn test_markdown_outline_selection_at_heading_boundaries(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -13621,5 +14473,82 @@ test/
             assert_eq!(selection.head(), selection.end);
             (start.buffer_id, (start..end).to_point(buffer))
         })
+    }
+
+    async fn settle_outline_panel(
+        outline_panel: &Entity<OutlinePanel>,
+        cx: &mut VisualTestContext,
+    ) {
+        for _ in 0..3 {
+            cx.executor()
+                .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+            wait_for_outline_tasks(outline_panel, cx).await;
+        }
+    }
+
+    fn panel_outline_texts(
+        outline_panel: &Entity<OutlinePanel>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        outline_panel.read_with(cx, |panel, _| {
+            panel
+                .buffers
+                .values()
+                .flat_map(|buffer| buffer.iter_outlines())
+                .map(|outline| outline.text.to_string())
+                .collect()
+        })
+    }
+
+    fn cached_outline(outline_panel: &OutlinePanel, text: &str) -> PanelEntry {
+        outline_panel
+            .cached_entries
+            .iter()
+            .map(|cached| cached.entry.clone())
+            .find(|entry| {
+                matches!(
+                    entry,
+                    PanelEntry::Outline(OutlineEntry::Outline(outline)) if outline.text.as_ref() == text
+                )
+            })
+            .unwrap_or_else(|| panic!("{text:?} should be listed"))
+    }
+
+    async fn edit_and_settle(
+        editor: &Entity<Editor>,
+        outline_panel: &Entity<OutlinePanel>,
+        range: Range<language::Point>,
+        new_text: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        editor.update(cx, |editor, cx| editor.edit([(range, new_text)], cx));
+        settle_outline_panel(outline_panel, cx).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        settle_outline_panel(outline_panel, cx).await;
+    }
+
+    #[allow(deprecated)]
+    fn document_symbol(
+        name: &str,
+        [start_row, start_column, end_row, end_column]: [u32; 4],
+        [name_row, name_start, name_end]: [u32; 3],
+        children: Vec<lsp::DocumentSymbol>,
+    ) -> lsp::DocumentSymbol {
+        lsp::DocumentSymbol {
+            name: name.to_string(),
+            detail: None,
+            kind: lsp::SymbolKind::STRUCT,
+            tags: None,
+            deprecated: None,
+            range: lsp::Range::new(
+                lsp::Position::new(start_row, start_column),
+                lsp::Position::new(end_row, end_column),
+            ),
+            selection_range: lsp::Range::new(
+                lsp::Position::new(name_row, name_start),
+                lsp::Position::new(name_row, name_end),
+            ),
+            children: (!children.is_empty()).then_some(children),
+        }
     }
 }
