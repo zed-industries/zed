@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use gpui::{FontWeight, HighlightStyle, StyleRefinement, StyledText};
+
 use crate::utils::replace_control_characters_remapping_offsets;
 use crate::{LabelCommon, LabelLike, LabelSize, LineHeightStyle, prelude::*};
 
