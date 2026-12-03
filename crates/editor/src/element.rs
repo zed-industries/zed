@@ -1582,7 +1582,7 @@ impl EditorElement {
                 editor.scroll_manager.scrollbars_visible()
                 ||
                 // Cursors out of sight. Kept last, as it is the only check that resolves cursor positions.
-                scrollbar_cursors.get_or_insert_with(collect_cursors).any_non_visible
+                (scrollbar_settings.cursors && scrollbar_cursors.get_or_insert_with(collect_cursors).any_non_visible)
             }
             ShowScrollbar::System => self.editor.read(cx).scroll_manager.scrollbars_visible(),
             ShowScrollbar::Always => true,
@@ -13517,7 +13517,7 @@ mod tests {
             });
         });
         let scrollbars = layout_scrollbars(150, cx);
-        assert!(scrollbars.visible);
+        assert!(!scrollbars.visible);
         assert!(scrollbars.cursor_markers.is_empty());
 
         cx.update(|_, cx| {
