@@ -53,9 +53,13 @@ impl EditorSnapshot {
             }
         }
 
+        if !folded && !row_contains_cursor && !self.gutter_hovered {
+            return None;
+        }
+
         is_foldable |= !self.use_lsp_folding_ranges && self.starts_indent(buffer_row);
 
-        if folded || (is_foldable && (row_contains_cursor || self.gutter_hovered)) {
+        if folded || is_foldable {
             Some(
                 Disclosure::new(("gutter_crease", buffer_row.0), !folded)
                     .toggle_state(folded)
@@ -79,12 +83,12 @@ impl EditorSnapshot {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let folded = self.is_line_folded(buffer_row);
         if let Crease::Inline { render_trailer, .. } = self
             .crease_snapshot
             .query_row(buffer_row, self.buffer_snapshot())?
         {
             let render_trailer = render_trailer.as_ref()?;
+            let folded = self.is_line_folded(buffer_row);
             Some(render_trailer(buffer_row, folded, window, cx))
         } else {
             None
