@@ -1826,9 +1826,21 @@ pub enum OpenMode {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FocusedSurface {
-    PaneGroup,
-    Dock(DockPosition),
+    Center,
+    LeftDock,
+    RightDock,
+    BottomDock,
     Sidebar,
+}
+
+impl From<DockPosition> for FocusedSurface {
+    fn from(position: DockPosition) -> Self {
+        match position {
+            DockPosition::Left => Self::LeftDock,
+            DockPosition::Right => Self::RightDock,
+            DockPosition::Bottom => Self::BottomDock,
+        }
+    }
 }
 
 impl Workspace {
@@ -2694,14 +2706,8 @@ impl Workspace {
     /// Returns which dock currently has focus, or `None` if focus is in the
     /// center pane or elsewhere. Does NOT fall back to any global state.
     pub fn focused_dock_position(&self, window: &Window, cx: &App) -> Option<DockPosition> {
-        [
-            (DockPosition::Left, &self.left_dock),
-            (DockPosition::Right, &self.right_dock),
-            (DockPosition::Bottom, &self.bottom_dock),
-        ]
-        .into_iter()
-        .find(|(_, dock)| dock.read(cx).has_focus(window, cx))
-        .map(|(position, _)| position)
+        self.active_dock(window, cx)
+            .map(|dock| dock.read(cx).position())
     }
 
     pub fn active_worktree_creation(&self) -> &ActiveWorktreeCreation {
@@ -3865,7 +3871,7 @@ impl Workspace {
         let docks = self.all_docks();
         let active_dock = docks
             .into_iter()
-            .find(|dock| dock.read(cx).has_focus(window, cx));
+            .find(|dock| dock.focus_handle(cx).contains_focused(window, cx));
 
         if let Some(dock) = active_dock {
             dock.update(cx, |dock, cx| {
@@ -4798,7 +4804,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut focus_center = false;
         let mut reveal_dock = false;
 
         let other_is_zoomed = self.zoomed.is_some() && self.zoomed_position != Some(dock_side);
@@ -4811,6 +4816,7 @@ impl Workspace {
                 toggle_state = !was_visible
             );
         }
+        let focus_center = was_visible && self.focused_dock_position(window, cx) == Some(dock_side);
         if was_visible {
             self.save_open_dock_positions(cx);
         }
@@ -4829,19 +4835,9 @@ impl Workspace {
                 dock.activate_panel(panel_ix, window, cx);
             }
 
-            if let Some(active_panel) = dock.active_panel() {
-                if was_visible {
-                    if active_panel
-                        .panel_focus_handle(cx)
-                        .contains_focused(window, cx)
-                    {
-                        focus_center = true;
-                    }
-                } else {
-                    let focus_handle = active_panel.activation_focus_handle(cx);
-                    window.focus(&focus_handle, cx);
-                    reveal_dock = true;
-                }
+            if !was_visible && let Some(active_panel) = dock.active_panel() {
+                window.focus(&active_panel.activation_focus_handle(cx), cx);
+                reveal_dock = true;
             }
         });
 
@@ -4858,10 +4854,16 @@ impl Workspace {
         self.serialize_workspace(window, cx);
     }
 
-    fn active_dock(&self, window: &Window, cx: &Context<Self>) -> Option<&Entity<Dock>> {
-        self.all_docks()
-            .into_iter()
-            .find(|dock| dock.read(cx).has_focus(window, cx))
+    fn active_dock(&self, window: &Window, cx: &App) -> Option<&Entity<Dock>> {
+        self.all_docks().into_iter().find(|dock| {
+            let dock = dock.read(cx);
+            dock.is_open()
+                && (dock.focus_handle(cx).contains_focused(window, cx)
+                    || self
+                        .region_focus_handles
+                        .dock(dock.position())
+                        .is_focused(window))
+        })
     }
 
     fn close_active_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -4968,9 +4970,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let focused_panel = self
+            .active_dock(window, cx)
+            .and_then(|dock| dock.read(cx).active_panel())
+            .map(|panel| panel.panel_id());
         let mut did_focus_panel = false;
-        self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, window, cx| {
-            did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
+        self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, _, _| {
+            did_focus_panel = Some(panel.panel_id()) != focused_panel;
             did_focus_panel
         });
 
@@ -6024,51 +6030,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) {
-        use ActivateInDirectionTarget as Target;
-        enum Origin {
-            Sidebar,
-            LeftDock,
-            RightDock,
-            BottomDock,
-            Center,
-        }
+        use FocusedSurface as Origin;
 
-        let origin: Origin = if self
-            .sidebar_focus_handle
-            .as_ref()
-            .is_some_and(|h| h.contains_focused(window, cx))
-        {
-            Origin::Sidebar
-        } else {
-            match self.focused_dock_position(window, cx) {
-                Some(DockPosition::Left) => Origin::LeftDock,
-                Some(DockPosition::Right) => Origin::RightDock,
-                Some(DockPosition::Bottom) => Origin::BottomDock,
-                None => Origin::Center,
-            }
+        let origin = self.focused_panel(window, cx).unwrap_or(Origin::Center);
+        let try_dock = |dock: &Entity<Dock>| {
+            let dock = dock.read(cx);
+            dock.is_open().then(|| dock.focus_handle(cx))
         };
-
-        let get_last_active_pane = || {
+        let center_target = |other_docks: &[&Entity<Dock>]| {
             let pane = self
                 .last_active_center_pane
-                .clone()
-                .unwrap_or_else(|| {
-                    self.panes
-                        .first()
-                        .expect("There must be an active pane")
-                        .downgrade()
-                })
-                .upgrade()?;
-            (pane.read(cx).items_len() != 0).then_some(pane)
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .unwrap_or_else(|| self.center.first_pane());
+            if pane.read(cx).items_len() == 0
+                && let Some(target) = other_docks.iter().find_map(|dock| try_dock(dock))
+            {
+                return target;
+            }
+            pane.focus_handle(cx)
         };
-
-        let try_dock =
-            |dock: &Entity<Dock>| dock.read(cx).is_open().then(|| Target::Dock(dock.clone()));
-
-        let sidebar_target = self
-            .sidebar_focus_handle
-            .as_ref()
-            .map(|h| Target::Sidebar(h.clone()));
+        let sidebar_target = self.sidebar_focus_handle.clone();
 
         let sidebar_on_right = self
             .multi_workspace
@@ -6091,10 +6073,10 @@ impl Workspace {
         };
 
         let target = match (origin, direction) {
-            (Origin::Sidebar, dir) if dir == away_from_sidebar => try_dock(near_dock)
-                .or_else(|| get_last_active_pane().map(Target::Pane))
-                .or_else(|| try_dock(&self.bottom_dock))
-                .or_else(|| try_dock(far_dock)),
+            (Origin::Sidebar, dir) if dir == away_from_sidebar => Some(
+                try_dock(near_dock)
+                    .unwrap_or_else(|| center_target(&[&self.bottom_dock, far_dock])),
+            ),
 
             (Origin::Sidebar, _) => None,
 
@@ -6102,7 +6084,7 @@ impl Workspace {
             // otherwise try to go to a dock.
             (Origin::Center, direction) => {
                 if let Some(pane) = self.find_pane_in_direction(direction, cx) {
-                    Some(Target::Pane(pane))
+                    Some(pane.focus_handle(cx))
                 } else {
                     match direction {
                         SplitDirection::Up => None,
@@ -6128,11 +6110,7 @@ impl Workspace {
             }
 
             (Origin::LeftDock, SplitDirection::Right) => {
-                if let Some(last_active_pane) = get_last_active_pane() {
-                    Some(Target::Pane(last_active_pane))
-                } else {
-                    try_dock(&self.bottom_dock).or_else(|| try_dock(&self.right_dock))
-                }
+                Some(center_target(&[&self.bottom_dock, &self.right_dock]))
             }
 
             (Origin::LeftDock, SplitDirection::Left) => {
@@ -6146,7 +6124,7 @@ impl Workspace {
             (Origin::LeftDock, SplitDirection::Down)
             | (Origin::RightDock, SplitDirection::Down) => try_dock(&self.bottom_dock),
 
-            (Origin::BottomDock, SplitDirection::Up) => get_last_active_pane().map(Target::Pane),
+            (Origin::BottomDock, SplitDirection::Up) => Some(center_target(&[])),
             (Origin::BottomDock, SplitDirection::Left) => {
                 let dock_target = try_dock(&self.left_dock);
                 if sidebar_on_right {
@@ -6165,11 +6143,7 @@ impl Workspace {
             }
 
             (Origin::RightDock, SplitDirection::Left) => {
-                if let Some(last_active_pane) = get_last_active_pane() {
-                    Some(Target::Pane(last_active_pane))
-                } else {
-                    try_dock(&self.bottom_dock).or_else(|| try_dock(&self.left_dock))
-                }
+                Some(center_target(&[&self.bottom_dock, &self.left_dock]))
             }
 
             (Origin::RightDock, SplitDirection::Right) => {
@@ -6183,32 +6157,8 @@ impl Workspace {
             _ => None,
         };
 
-        match target {
-            Some(ActivateInDirectionTarget::Pane(pane)) => {
-                let pane = pane.read(cx);
-                if let Some(item) = pane.active_item() {
-                    item.item_focus_handle(cx).focus(window, cx);
-                } else {
-                    log::error!(
-                        "Could not find a focus target when in switching focus in {direction} direction for a pane",
-                    );
-                }
-            }
-            Some(ActivateInDirectionTarget::Dock(dock)) => {
-                // Defer this to avoid a panic when the dock's active panel is already on the stack.
-                window.defer(cx, move |window, cx| {
-                    let dock = dock.read(cx);
-                    if dock.active_panel().is_some() {
-                        dock.focus_handle(cx).focus(window, cx);
-                    } else {
-                        log::error!("Could not find a focus target when in switching focus in {direction} direction for a {:?} dock", dock.position());
-                    }
-                })
-            }
-            Some(ActivateInDirectionTarget::Sidebar(focus_handle)) => {
-                focus_handle.focus(window, cx);
-            }
-            None => {}
+        if let Some(target) = target {
+            target.focus(window, cx);
         }
     }
 
@@ -6297,12 +6247,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let docks = self.all_docks();
-        let active_dock = docks
-            .into_iter()
-            .find(|dock| dock.read(cx).has_focus(window, cx));
-
-        if let Some(dock_entity) = active_dock {
+        if let Some(dock_entity) = self.active_dock(window, cx) {
             let dock = dock_entity.read(cx);
             let Some(panel_size) = self.dock_size(&dock, window, cx) else {
                 return;
@@ -7637,7 +7582,7 @@ impl Workspace {
         let mut active_item = None;
         let mut panel_id = None;
         for dock in self.all_docks() {
-            if dock.read(cx).has_focus(window, cx)
+            if dock.focus_handle(cx).contains_focused(window, cx)
                 && let Some(panel) = dock.read(cx).active_panel()
                 && let Some(pane) = panel.pane(cx)
                 && let Some(item) = pane.read(cx).active_item()
@@ -9101,51 +9046,57 @@ impl Workspace {
             )
     }
 
-    pub(crate) fn focused_surface(&self, window: &Window, cx: &App) -> Option<FocusedSurface> {
+    fn focused_panel(&self, window: &Window, cx: &App) -> Option<FocusedSurface> {
         if self
             .sidebar_focus_handle
             .as_ref()
-            .is_some_and(|focus_handle| focus_handle.contains_focused(window, cx))
+            .is_some_and(|handle| handle.contains_focused(window, cx))
         {
-            return Some(FocusedSurface::Sidebar);
+            Some(FocusedSurface::Sidebar)
+        } else {
+            self.focused_dock_position(window, cx)
+                .map(FocusedSurface::from)
         }
+    }
 
-        if self.center.has_focus(window, cx) {
-            return Some(FocusedSurface::PaneGroup);
-        }
-
-        self.focused_dock_position(window, cx)
-            .map(FocusedSurface::Dock)
+    pub(crate) fn focused_surface(&self, window: &Window, cx: &App) -> Option<FocusedSurface> {
+        self.focused_panel(window, cx).or_else(|| {
+            (self.region_focus_handles.editor.is_focused(window)
+                || self
+                    .panes
+                    .iter()
+                    .any(|pane| pane.read(cx).has_focus(window, cx)))
+            .then_some(FocusedSurface::Center)
+        })
     }
 
     fn render_dock(
         &self,
         position: DockPosition,
-        dock: &Entity<Dock>,
+        focused_surface: Option<FocusedSurface>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Stateful<Div>> {
         if self.zoomed_position == Some(position) {
             return None;
         }
+        Some(self.dock_container(position, focused_surface, None, window, cx))
+    }
 
+    fn dock_container(
+        &self,
+        position: DockPosition,
+        focused_surface: Option<FocusedSurface>,
+        zoomed_panel: Option<AnyView>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
+        let dock = self.dock_at_position(position);
         let leader_border = dock.read(cx).active_panel().and_then(|panel| {
             let pane = panel.pane(cx)?;
             let follower_states = &self.follower_states;
             leader_border_for_pane(follower_states, &pane, window, cx)
         });
-
-        let panel_highlight = dock
-            .read(cx)
-            .is_open()
-            .then(|| {
-                panel_highlight_overlay(
-                    self.focused_surface(window, cx),
-                    FocusedSurface::Dock(position),
-                    cx,
-                )
-            })
-            .flatten();
 
         // Expose each open dock as a landmark region so assistive technology
         // can navigate to it, and so region navigation announces it. While a
@@ -9174,9 +9125,27 @@ impl Workspace {
             .flex()
             .overflow_hidden()
             .flex_none()
-            .child(dock.clone())
+            .map(|container| match zoomed_panel {
+                Some(panel) => container.child(
+                    div()
+                        .size_full()
+                        .track_focus(&dock.focus_handle(cx))
+                        .child(panel),
+                ),
+                None => container.child(dock.clone()),
+            })
             .children(leader_border)
-            .children(panel_highlight);
+            .when(dock_is_open, |container| {
+                container.children(panel_highlight_overlay(
+                    focused_surface,
+                    position.into(),
+                    cx,
+                ))
+            });
+
+        if self.zoomed_position == Some(position) {
+            return container.size_full();
+        }
 
         // Apply sizing only when the dock is open. When closed the dock is still
         // included in the element tree so its focus handle remains mounted — without
@@ -9223,7 +9192,7 @@ impl Workspace {
             }
         }
 
-        Some(container)
+        container
     }
 
     /// Returns the currently-visible major window regions ("parts"), in a stable
@@ -9813,49 +9782,40 @@ pub enum ActiveCallEvent {
     RoomLeft,
 }
 
+fn pane_highlight(focused: bool, cx: &App) -> Option<Div> {
+    let colors = cx.theme().colors();
+    WorkspaceSettings::get_global(cx)
+        .active_pane_modifiers
+        .overlay(focused, colors.border_selected, colors.editor_background)
+}
+
 pub(crate) fn panel_highlight_overlay(
     focused_surface: Option<FocusedSurface>,
     surface: FocusedSurface,
     cx: &App,
 ) -> Option<Div> {
-    let modifiers = WorkspaceSettings::get_global(cx).active_panel_modifiers;
+    let colors = cx.theme().colors();
+    WorkspaceSettings::get_global(cx)
+        .active_panel_modifiers
+        .overlay(
+            focused_surface? == surface,
+            colors.panel_focused_border,
+            colors.panel_background_for_overlay(),
+        )
+}
 
-    let overlay_opacity = modifiers
-        .inactive_opacity
-        .map(|value| value.0.clamp(0.0, 1.0))
-        .and_then(|value| (value < 1.).then_some(value));
-    let overlay_border = modifiers
-        .border_size
-        .and_then(|value| (value > 0.).then_some(value));
-
-    if focused_surface == Some(surface) {
-        let border = overlay_border?;
-        return Some(
-            div()
-                .absolute()
-                .size_full()
-                .left_0()
-                .top_0()
-                .border(px(border))
-                .border_color(cx.theme().colors().border_selected),
-        );
+impl workspace_settings::ActivePanelModifiers {
+    fn overlay(self, focused: bool, border_color: Hsla, mut background: Hsla) -> Option<Div> {
+        let overlay = div().absolute().inset_0();
+        if focused {
+            let border = self.border_size.filter(|size| *size > 0.)?;
+            Some(overlay.border(px(border)).border_color(border_color))
+        } else {
+            let opacity = self.inactive_opacity.filter(|opacity| opacity.0 < 1.)?;
+            background.fade_out(opacity.0);
+            Some(overlay.bg(background))
+        }
     }
-
-    if focused_surface.is_none() {
-        return None;
-    }
-
-    let opacity = overlay_opacity?;
-    let mut overlay_background = cx.theme().colors().panel_background;
-    overlay_background.fade_out(opacity);
-    Some(
-        div()
-            .absolute()
-            .size_full()
-            .left_0()
-            .top_0()
-            .bg(overlay_background),
-    )
 }
 
 fn leader_border_for_pane(
@@ -10112,13 +10072,6 @@ fn finish_opening_items(
     })
 }
 
-#[derive(Clone)]
-enum ActivateInDirectionTarget {
-    Pane(Entity<Pane>),
-    Dock(Entity<Dock>),
-    Sidebar(FocusHandle),
-}
-
 /// A focusable major window region used by region navigation
 /// ([`FocusNextPart`]/[`FocusPreviousPart`]).
 struct FocusablePart {
@@ -10267,7 +10220,7 @@ fn adjust_active_dock_size_by_px(
     let Some(active_dock) = workspace
         .all_docks()
         .into_iter()
-        .find(|dock| dock.read(cx).has_focus(window, cx))
+        .find(|dock| dock.focus_handle(cx).contains_focused(window, cx))
     else {
         return;
     };
@@ -10368,6 +10321,7 @@ impl Render for Workspace {
             .collect::<Vec<_>>();
         let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
 
+        let focused_surface = self.focused_surface(window, cx);
         let pane_render_context = PaneRenderContext {
             follower_states: &self.follower_states,
             active_call: self.active_call(),
@@ -10544,7 +10498,7 @@ impl Render for Workspace {
                                                 .overflow_hidden()
                                                 .children(self.render_dock(
                                                     DockPosition::Left,
-                                                    &self.left_dock,
+                                                    focused_surface,
                                                     window,
                                                     cx,
                                                 ))
@@ -10578,14 +10532,14 @@ impl Render for Workspace {
                                                 )
                                                 .children(self.render_dock(
                                                     DockPosition::Right,
-                                                    &self.right_dock,
+                                                    focused_surface,
                                                     window,
                                                     cx,
                                                 )),
                                         )
                                         .child(div().w_full().children(self.render_dock(
                                             DockPosition::Bottom,
-                                            &self.bottom_dock,
+                                            focused_surface,
                                             window,
                                             cx,
                                         ))),
@@ -10607,7 +10561,7 @@ impl Render for Workspace {
                                                         .flex_1()
                                                         .children(self.render_dock(
                                                             DockPosition::Left,
-                                                            &self.left_dock,
+                                                            focused_surface,
                                                             window,
                                                             cx,
                                                         ))
@@ -10646,14 +10600,14 @@ impl Render for Workspace {
                                                 )
                                                 .child(div().w_full().children(self.render_dock(
                                                     DockPosition::Bottom,
-                                                    &self.bottom_dock,
+                                                    focused_surface,
                                                     window,
                                                     cx,
                                                 ))),
                                         )
                                         .children(self.render_dock(
                                             DockPosition::Right,
-                                            &self.right_dock,
+                                            focused_surface,
                                             window,
                                             cx,
                                         )),
@@ -10663,7 +10617,7 @@ impl Render for Workspace {
                                         .h_full()
                                         .children(self.render_dock(
                                             DockPosition::Left,
-                                            &self.left_dock,
+                                            focused_surface,
                                             window,
                                             cx,
                                         ))
@@ -10712,14 +10666,14 @@ impl Render for Workspace {
                                                         )
                                                         .children(self.render_dock(
                                                             DockPosition::Right,
-                                                            &self.right_dock,
+                                                            focused_surface,
                                                             window,
                                                             cx,
                                                         )),
                                                 )
                                                 .child(div().w_full().children(self.render_dock(
                                                     DockPosition::Bottom,
-                                                    &self.bottom_dock,
+                                                    focused_surface,
                                                     window,
                                                     cx,
                                                 ))),
@@ -10730,7 +10684,7 @@ impl Render for Workspace {
                                         .h_full()
                                         .children(self.render_dock(
                                             DockPosition::Left,
-                                            &self.left_dock,
+                                            focused_surface,
                                             window,
                                             cx,
                                         ))
@@ -10759,23 +10713,42 @@ impl Render for Workspace {
                                                 )
                                                 .children(self.render_dock(
                                                     DockPosition::Bottom,
-                                                    &self.bottom_dock,
+                                                    focused_surface,
                                                     window,
                                                     cx,
                                                 )),
                                         )
                                         .children(self.render_dock(
                                             DockPosition::Right,
-                                            &self.right_dock,
+                                            focused_surface,
                                             window,
                                             cx,
                                         )),
                                 }
                             })
                             .children(self.zoomed.as_ref().and_then(|view| {
-                                let zoomed_view = view.upgrade()?;
+                                let view = view.upgrade()?;
+                                let zoomed_view = if let Some(position) = self.zoomed_position {
+                                    self.dock_container(
+                                        position,
+                                        focused_surface,
+                                        Some(view),
+                                        window,
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    div()
+                                        .size_full()
+                                        .child(view)
+                                        .children(pane_highlight(
+                                            self.active_pane.read(cx).has_focus(window, cx),
+                                            cx,
+                                        ))
+                                        .into_any_element()
+                                };
                                 let zoomed_element = match zoomed_paddings {
-                                    (None, None) => zoomed_view.into_any_element(),
+                                    (None, None) => zoomed_view,
                                     (left, right) => h_flex()
                                         .size_full()
                                         .when_some(left, |this, padding| {
@@ -17105,7 +17078,6 @@ mod tests {
     ) -> pane_group::PaneRenderResult {
         workspace.center.root.render(
             0,
-            workspace.center.has_focus(window, cx),
             None,
             None,
             &PaneRenderContext {
@@ -17163,10 +17135,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             assert_eq!(workspace.active_pane(), &second_pane);
             let result = render_center_group(workspace, window, cx);
-            assert!(
-                !result.contains_active_pane,
-                "a group with no truly-focused pane should not report one"
-            );
+            assert!(result.contains_active_pane);
             assert_eq!(
                 result.decorated_pane_ix, None,
                 "an unfocused group should not decorate its active pane"
@@ -17189,17 +17158,13 @@ mod tests {
     async fn test_inactive_panes_are_dimmed_in_an_unfocused_nested_split(cx: &mut TestAppContext) {
         init_test(cx);
         let inactive_opacity = 0.37;
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings
-                        .workspace
-                        .active_pane_modifiers
-                        .get_or_insert_default()
-                        .inactive_opacity = Some(settings::settings_content::InactiveOpacity(
-                        inactive_opacity,
-                    ));
-                });
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let modifiers = settings
+                    .workspace
+                    .active_pane_modifiers
+                    .get_or_insert_default();
+                modifiers.inactive_opacity = Some(settings::InactiveOpacity(inactive_opacity));
             });
         });
 
@@ -17210,35 +17175,45 @@ mod tests {
         let first_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let second_pane = split_pane(cx, &workspace);
         let third_pane = workspace.update_in(cx, |workspace, window, cx| {
-            let third_pane =
-                workspace.split_pane(second_pane.clone(), SplitDirection::Down, window, cx);
-            first_pane.focus_handle(cx).focus(window, cx);
-            third_pane
+            workspace.split_pane(second_pane.clone(), SplitDirection::Down, window, cx)
         });
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let dock_panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            panel.focus_handle(cx)
+        });
+        let editor_focus = first_pane.read_with(cx, |pane, cx| pane.focus_handle(cx));
+        for focus in [&editor_focus, &dock_panel] {
+            cx.update(|window, cx| focus.focus(window, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
 
-        workspace.update_in(cx, |workspace, window, cx| {
-            let mut overlay_color = cx.theme().colors().editor_background;
-            overlay_color.fade_out(inactive_opacity);
-            let quads = window.painted_quads();
-            for (pane, expected_overlays) in [(first_pane, 0), (second_pane, 1), (third_pane, 1)] {
-                let center = workspace
-                    .center
-                    .bounding_box_for_pane(&pane)
-                    .expect("the split pane should have layout bounds")
-                    .center()
-                    .scale(window.scale_factor());
-                let overlays = quads
-                    .iter()
-                    .filter(|quad| {
-                        quad.background.as_solid() == Some(overlay_color)
-                            && quad.bounds.contains(&center)
-                    })
-                    .count();
-                assert_eq!(overlays, expected_overlays);
-            }
-        });
+            workspace.update_in(cx, |workspace, window, cx| {
+                let mut overlay_color = cx.theme().colors().editor_background;
+                overlay_color.fade_out(inactive_opacity);
+                let quads = window.painted_quads();
+                for pane in [&first_pane, &second_pane, &third_pane] {
+                    let center = workspace
+                        .center
+                        .bounding_box_for_pane(pane)
+                        .expect("the split pane should have layout bounds")
+                        .center()
+                        .scale(window.scale_factor());
+                    let overlays = quads
+                        .iter()
+                        .filter(|quad| {
+                            quad.background.as_solid() == Some(overlay_color)
+                                && quad.bounds.contains(&center)
+                        })
+                        .count();
+                    assert_eq!(
+                        overlays,
+                        usize::from(pane != &first_pane || focus == &dock_panel)
+                    );
+                }
+            });
+        }
     }
 
     #[gpui::test]
@@ -17371,63 +17346,68 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_focused_surface(cx: &mut TestAppContext) {
+    async fn test_dock_highlight_follows_focus_and_zoom(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [], cx).await;
+        let opacity = 0.37;
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let modifiers = settings
+                    .workspace
+                    .active_panel_modifiers
+                    .get_or_insert_default();
+                modifiers.border_size = Some(settings::PixelSetting(3.));
+                modifiers.inactive_opacity = Some(settings::InactiveOpacity(opacity));
+            });
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
-
-        let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let (panel, editor, status_bar) = workspace.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
             workspace.add_panel(panel.clone(), window, cx);
             workspace.toggle_dock(DockPosition::Right, window, cx);
-            panel
+            (
+                panel,
+                workspace.active_pane().focus_handle(cx),
+                workspace.status_bar.focus_handle(cx),
+            )
         });
-
-        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
-
-        workspace.update_in(cx, |workspace, window, cx| {
-            // Ensure center pane has focus before checking (toggle_dock focuses the panel)
-            window.focus(&pane.read(cx).focus_handle(cx), cx);
-
-            assert_eq!(
-                workspace.focused_surface(window, cx),
-                Some(FocusedSurface::PaneGroup),
-                "Center pane group should have focus after refocusing"
-            );
-
-            window.focus(&panel.read(cx).focus_handle(cx), cx);
-        });
-
-        workspace.update_in(cx, |workspace, window, cx| {
-            assert_eq!(
-                workspace.focused_surface(window, cx),
-                Some(FocusedSurface::Dock(DockPosition::Right)),
-                "Right dock should have focus after focusing its panel"
-            );
-
-            window.focus(&workspace.right_dock.focus_handle(cx), cx);
-        });
-
-        workspace.update_in(cx, |workspace, window, cx| {
-            assert_eq!(
-                workspace.focused_surface(window, cx),
-                Some(FocusedSurface::Dock(DockPosition::Right)),
-                "Right dock should have focus when the dock wrapper is focused"
-            );
-
-            let pane = workspace.active_pane().clone();
-            window.focus(&pane.read(cx).focus_handle(cx), cx);
-        });
-
-        workspace.update_in(cx, |workspace, window, cx| {
-            assert_eq!(
-                workspace.focused_surface(window, cx),
-                Some(FocusedSurface::PaneGroup),
-                "Center pane group should regain focus after refocusing the active pane"
-            );
-        });
+        let panel_focus = panel.read_with(cx, |panel, cx| panel.focus_handle(cx));
+        for (focus, zoomed, border, dimmed) in [
+            (&editor, false, false, true),
+            (&status_bar, false, false, false),
+            (&panel_focus, false, true, false),
+            (&panel_focus, true, true, false),
+        ] {
+            cx.update(|window, cx| focus.focus(window, cx));
+            if zoomed {
+                panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let colors = cx.theme().colors();
+                let mut dim_color = colors.panel_background_for_overlay();
+                dim_color.fade_out(opacity);
+                let quads = window.painted_quads();
+                assert_eq!(
+                    quads
+                        .iter()
+                        .any(|quad| quad.border_color == colors.panel_focused_border
+                            && quad.content_mask.bounds.size.height
+                                == px(3.).scale(window.scale_factor())),
+                    border,
+                    "focused border while zoomed={zoomed}"
+                );
+                assert_eq!(
+                    quads
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == Some(dim_color)),
+                    dimmed,
+                    "inactive opacity while zoomed={zoomed}"
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -17440,29 +17420,38 @@ mod tests {
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
 
-        let panel = workspace.update_in(cx, |workspace, window, cx| {
-            let panel =
-                cx.new(|cx| TestPanel::new_without_tracked_focus(DockPosition::Right, 100, cx));
-            workspace.add_panel(panel.clone(), window, cx);
+        let pane = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel {
+                track_focus: false,
+                ..TestPanel::new(DockPosition::Right, 100, cx)
+            });
+            workspace.add_panel(panel, window, cx);
             workspace.toggle_dock(DockPosition::Right, window, cx);
-            panel
+            let pane = workspace.active_pane().focus_handle(cx);
+            pane.focus(window, cx);
+            pane
         });
-        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
-        workspace.update_in(cx, |workspace, window, cx| {
-            window.focus(&pane.read(cx).focus_handle(cx), cx);
-            workspace.activate_pane_in_direction(SplitDirection::Right, window, cx);
-        });
-        cx.run_until_parked();
-
-        workspace.update_in(cx, |workspace, window, cx| {
-            assert!(workspace.right_dock.focus_handle(cx).is_focused(window));
-            assert!(!panel.read(cx).focus_handle(cx).contains_focused(window, cx));
-            assert_eq!(
-                workspace.focused_surface(window, cx),
-                Some(FocusedSurface::Dock(DockPosition::Right)),
-            );
-        });
+        for close in [false, true] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.activate_pane_in_direction(SplitDirection::Right, window, cx);
+            });
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(workspace.right_dock.focus_handle(cx).is_focused(window));
+                assert_eq!(
+                    workspace.focused_dock_position(window, cx),
+                    Some(DockPosition::Right)
+                );
+                if close {
+                    workspace.toggle_dock(DockPosition::Right, window, cx);
+                } else {
+                    workspace.activate_pane_in_direction(SplitDirection::Left, window, cx);
+                }
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| assert!(pane.contains_focused(window, cx)));
+        }
     }
 
     #[gpui::test]
@@ -17500,55 +17489,6 @@ mod tests {
                     .active_pane()
                     .focus_handle(cx)
                     .contains_focused(window, cx)
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_panel_highlight_overlay(cx: &mut TestAppContext) {
-        init_test(cx);
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
-
-        workspace.update_in(cx, |_workspace, _window, cx| {
-            SettingsStore::update_global(cx, |settings, cx| {
-                settings.update_user_settings(cx, |settings| {
-                    settings.workspace.active_panel_modifiers =
-                        Some(settings::settings_content::ActivePanelModifiers {
-                            border_size: Some(settings::PixelSetting(2.0)),
-                            inactive_opacity: Some(settings::settings_content::InactiveOpacity(
-                                0.5,
-                            )),
-                        });
-                });
-            });
-
-            assert!(
-                panel_highlight_overlay(
-                    Some(FocusedSurface::Dock(DockPosition::Left)),
-                    FocusedSurface::Dock(DockPosition::Left),
-                    cx,
-                )
-                .is_some(),
-                "the focused dock should get a border overlay"
-            );
-
-            assert!(
-                panel_highlight_overlay(
-                    Some(FocusedSurface::Dock(DockPosition::Right)),
-                    FocusedSurface::Dock(DockPosition::Left),
-                    cx,
-                )
-                .is_some(),
-                "an unfocused dock should get a dimming overlay when something else has focus"
-            );
-
-            assert!(
-                panel_highlight_overlay(None, FocusedSurface::Dock(DockPosition::Left), cx)
-                    .is_none(),
-                "no overlay should be drawn when nothing in the workspace has focus"
             );
         });
     }
