@@ -79,10 +79,9 @@ use language::{
     Bias, BinaryStatus, Buffer, BufferRow, BufferSnapshot, CachedLspAdapter, Capability, CodeLabel,
     CodeLabelExt, Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSet,
     DiagnosticSourceKind, Diff, File as _, Language, LanguageAwareStyling, LanguageName,
-    LanguageRegistry, LocalFile, LspAdapter, LspAdapterDelegate, LspInstaller, ManifestDelegate,
-    ManifestName, ModelineSettings, OffsetUtf16, Patch, PointUtf16, RelatedInformation,
-    RelatedLocation, TextBufferSnapshot, ToOffset, ToOffsetUtf16, ToPointUtf16, Toolchain,
-    Transaction, Unclipped,
+    LanguageRegistry, LocalFile, LspAdapter, LspAdapterDelegate, ManifestDelegate, ManifestName,
+    ModelineSettings, OffsetUtf16, Patch, PointUtf16, RelatedInformation, RelatedLocation,
+    TextBufferSnapshot, ToOffset, ToOffsetUtf16, ToPointUtf16, Toolchain, Transaction, Unclipped,
     language_settings::{
         AllLanguageSettings, FormatOnSave, Formatter, LanguageSettings, LineEndingSetting,
         all_language_settings,
@@ -425,19 +424,6 @@ enum LanguageServerStartMode {
 }
 
 impl LocalLspStore {
-    /// Returns the running language server for the given ID. Note if the language server is starting, it will not be returned.
-    pub fn running_language_server_for_id(
-        &self,
-        id: LanguageServerId,
-    ) -> Option<&Arc<LanguageServer>> {
-        let language_server_state = self.language_servers.get(&id)?;
-
-        match language_server_state {
-            LanguageServerState::Running { server, .. } => Some(server),
-            LanguageServerState::Starting { .. } => None,
-        }
-    }
-
     fn can_start_language_server(&self, name: &LanguageServerName) -> bool {
         self.language_server_start_overrides
             .get(name)
@@ -5147,6 +5133,9 @@ impl LspStore {
                     }
                 }
             }
+            BufferStoreEvent::BufferDropped(buffer_id) => {
+                self.cleanup_buffer_lsp_data(*buffer_id);
+            }
             _ => {}
         }
     }
@@ -5165,6 +5154,9 @@ impl LspStore {
                 cx.subscribe(worktree, |this, worktree, event, cx| match event {
                     worktree::Event::UpdatedEntries(changes) => {
                         this.update_local_worktree_language_servers(&worktree, changes, cx);
+                    }
+                    worktree::Event::UpdatedRootAbsPath { old } => {
+                        this.reopen_buffers_after_root_move(&worktree, old, cx);
                     }
                     worktree::Event::UpdatedGitRepositories(_)
                     | worktree::Event::DeletedEntry(_)
@@ -5185,6 +5177,52 @@ impl LspStore {
             | WorktreeStoreEvent::WorktreeUpdatedGitRepositories(..)
             | WorktreeStoreEvent::WorktreeDeletedEntry(..)
             | WorktreeStoreEvent::WorktreeUpdatedRootRepoCommonDir(..) => {}
+        }
+    }
+
+    /// Buffers of a moved worktree root keep their worktree-relative paths, so
+    /// no `BufferChangedFilePath` is emitted for them, yet their URIs change.
+    /// Close each one under its old URI and reopen it under the new one.
+    fn reopen_buffers_after_root_move(
+        &mut self,
+        worktree: &Entity<Worktree>,
+        old_root: &SanitizedPath,
+        cx: &mut Context<Self>,
+    ) {
+        let buffers = self
+            .buffer_store
+            .read(cx)
+            .buffers()
+            .filter_map(|buffer| {
+                let file = File::from_dyn(buffer.read(cx).file())?;
+                (file.worktree == *worktree).then(|| (buffer, file.path.clone()))
+            })
+            .collect::<Vec<_>>();
+        let Some(local) = self.as_local_mut() else {
+            return;
+        };
+        for (buffer, path) in buffers {
+            if !local
+                .registered_buffers
+                .contains_key(&buffer.read(cx).remote_id())
+            {
+                continue;
+            }
+            let old_abs_path = if path.is_empty() {
+                old_root.as_path().to_path_buf()
+            } else {
+                old_root.as_path().join(path.as_std_path())
+            };
+            let Some(old_uri) = file_path_to_lsp_url(&old_abs_path).log_err() else {
+                continue;
+            };
+            local.unregister_buffer_from_language_servers(&buffer, &old_uri, cx);
+            local.register_buffer_with_language_servers(
+                &buffer,
+                HashSet::default(),
+                LanguageServerStartMode::Automatic,
+                cx,
+            );
         }
     }
 
@@ -5413,8 +5451,7 @@ impl LspStore {
                     *refcount
                 };
                 if refcount == 0 {
-                    lsp_store.lsp_data.remove(&buffer_id);
-                    lsp_store.buffer_reload_tasks.remove(&buffer_id);
+                    lsp_store.cleanup_buffer_lsp_data(buffer_id);
                     let local = lsp_store.as_local_mut().unwrap();
                     local.registered_buffers.remove(&buffer_id);
 
@@ -6346,16 +6383,17 @@ impl LspStore {
 
             let id = lsp_request.id();
             let _cleanup = if status.is_some() {
+                let token = ProgressToken::String(SharedString::from(format!("zed-request-{id}")));
                 cx.update(|cx| {
                     this.update(cx, |this, cx| {
                         this.on_lsp_work_start(
                             language_server.server_id(),
-                            ProgressToken::Number(id),
+                            token.clone(),
                             LanguageServerProgress {
                                 is_disk_based_diagnostics_progress: false,
                                 is_cancellable: false,
-                                title: None,
-                                message: status.clone(),
+                                title: status.clone(),
+                                message: None,
                                 percentage: None,
                                 last_update_at: cx.background_executor().now(),
                             },
@@ -6368,11 +6406,7 @@ impl LspStore {
                 Some(defer(|| {
                     cx.update(|cx| {
                         this.update(cx, |this, cx| {
-                            this.on_lsp_work_end(
-                                language_server.server_id(),
-                                ProgressToken::Number(id),
-                                cx,
-                            );
+                            this.on_lsp_work_end(language_server.server_id(), token, cx);
                         })
                     })
                     .log_err();
@@ -7915,7 +7949,7 @@ impl LspStore {
     pub fn completions(
         &self,
         buffer: &Entity<Buffer>,
-        position: PointUtf16,
+        position: Anchor,
         context: CompletionContext,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
@@ -7944,6 +7978,7 @@ impl LspStore {
                 return Task::ready(Ok(Vec::new()));
             }
 
+            let requested_token = RequestedCompletionToken::new(position, &snapshot);
             let language = buffer.read(cx).language().cloned();
 
             let buffer = buffer.clone();
@@ -7999,7 +8034,11 @@ impl LspStore {
                         })
                         .collect::<Vec<_>>(),
                 );
-                Ok(requests.await.into_iter().flatten().collect::<Vec<_>>())
+                let mut responses = requests.await.into_iter().flatten().collect::<Vec<_>>();
+                buffer.read_with(cx, |buffer, _| {
+                    requested_token.retain_valid_completions(&mut responses, &buffer.snapshot())
+                });
+                Ok(responses)
             })
         } else if let Some(local) = self.as_local() {
             let snapshot = buffer.read(cx).snapshot();
@@ -8018,6 +8057,7 @@ impl LspStore {
                 context: context.clone(),
                 server_id: None,
             };
+            let requested_token = RequestedCompletionToken::new(position, &snapshot);
             let server_ids: Vec<_> = buffer.update(cx, |buffer, cx| {
                 local
                     .language_servers_for_buffer(buffer, cx)
@@ -8108,7 +8148,11 @@ impl LspStore {
 
                 let responses: Vec<Option<CompletionResponse>> = join_all(futures).await;
 
-                Ok(responses.into_iter().flatten().collect())
+                let mut responses = responses.into_iter().flatten().collect::<Vec<_>>();
+                buffer.read_with(cx, |buffer, _| {
+                    requested_token.retain_valid_completions(&mut responses, &buffer.snapshot())
+                });
+                Ok(responses)
             })
         } else {
             Task::ready(Err(anyhow!("No upstream client or local language server")))
@@ -10840,7 +10884,7 @@ impl LspStore {
         let buffer_handle = this.update(&mut cx, |this, cx| {
             this.buffer_store.read(cx).get_existing(buffer_id)
         })?;
-        let request = GetCompletions::from_proto(
+        let mut request = GetCompletions::from_proto(
             envelope.payload,
             this.clone(),
             buffer_handle.clone(),
@@ -10848,14 +10892,21 @@ impl LspStore {
         )
         .await?;
 
-        let server_to_query = match request.server_id {
-            Some(server_id) => LanguageServerToQuery::Other(server_id),
-            None => LanguageServerToQuery::FirstCapable,
-        };
-
         let response = this
-            .update(&mut cx, |this, cx| {
-                this.request_lsp(buffer_handle.clone(), server_to_query, request, cx)
+            .update(&mut cx, |lsp_store, cx| {
+                let server_to_query = match request.server_id {
+                    Some(server_id) => {
+                        request.context = lsp_store.completion_context_for_server(
+                            buffer_handle.read(cx),
+                            server_id,
+                            request.context.clone(),
+                            cx,
+                        );
+                        LanguageServerToQuery::Other(server_id)
+                    }
+                    None => LanguageServerToQuery::FirstCapable,
+                };
+                lsp_store.request_lsp(buffer_handle.clone(), server_to_query, request, cx)
             })
             .await?;
         this.update(&mut cx, |this, cx| {
@@ -12317,45 +12368,46 @@ impl LspStore {
         mut cx: AsyncApp,
     ) -> Result<proto::ResolveCompletionDocumentationResponse> {
         let lsp_completion = serde_json::from_slice(&envelope.payload.lsp_completion)?;
+        let server_id = LanguageServerId(envelope.payload.language_server_id as usize);
 
-        let completion = this
-            .update(&mut cx, |this, cx| {
-                let id = LanguageServerId(envelope.payload.language_server_id as usize);
-                let buffer_id = BufferId::new(envelope.payload.buffer_id)?;
-                let buffer = this.buffer_store.read(cx).get_existing(buffer_id)?;
-                let can_resolve = this.text_document_capability_matches_for_server(
-                    &buffer,
-                    id,
-                    "textDocument/completion",
-                    |capabilities| {
-                        GetCompletions::can_resolve_completions(capabilities.server_capabilities)
-                    },
-                    cx,
-                );
-                let server = this
-                    .language_server_for_id(id)
-                    .with_context(|| format!("No language server {id}"))?;
+        let (server_name, completion_task) = this.update(&mut cx, |this, cx| {
+            let buffer_id = BufferId::new(envelope.payload.buffer_id)?;
+            let buffer = this.buffer_store.read(cx).get_existing(buffer_id)?;
+            let can_resolve = this.text_document_capability_matches_for_server(
+                &buffer,
+                server_id,
+                "textDocument/completion",
+                |capabilities| {
+                    GetCompletions::can_resolve_completions(capabilities.server_capabilities)
+                },
+                cx,
+            );
+            let server = this
+                .language_server_for_id(server_id)
+                .with_context(|| format!("No language server {server_id}"))?;
+            let server_name = server.name();
 
-                let request_timeout = ProjectSettings::get_global(cx)
-                    .global_lsp_settings
-                    .get_request_timeout();
+            let request_timeout = ProjectSettings::get_global(cx)
+                .global_lsp_settings
+                .get_request_timeout();
 
-                anyhow::Ok(cx.background_spawn(async move {
-                    if can_resolve {
-                        server
-                            .request::<lsp::request::ResolveCompletionItem>(
-                                lsp_completion,
-                                request_timeout,
-                            )
-                            .await
-                            .into_response()
-                            .context("resolve completion item")
-                    } else {
-                        anyhow::Ok(lsp_completion)
-                    }
-                }))
-            })?
-            .await?;
+            let task = cx.background_spawn(async move {
+                if can_resolve {
+                    server
+                        .request::<lsp::request::ResolveCompletionItem>(
+                            lsp_completion,
+                            request_timeout,
+                        )
+                        .await
+                        .into_response()
+                        .context("resolve completion item")
+                } else {
+                    anyhow::Ok(lsp_completion)
+                }
+            });
+            anyhow::Ok((server_name, task))
+        })?;
+        let completion = completion_task.await?;
 
         let mut documentation_is_markdown = false;
         let lsp_completion = serde_json::to_string(&completion)?.into_bytes();
@@ -12384,17 +12436,22 @@ impl LspStore {
             })?;
 
             if let Some(text_edit) = completion.text_edit.as_ref() {
-                let edit = parse_completion_text_edit(text_edit, &buffer_snapshot);
+                match parse_completion_text_edit(text_edit, &buffer_snapshot) {
+                    Ok(mut edit) => {
+                        LineEnding::normalize(&mut edit.new_text);
 
-                if let Some(mut edit) = edit {
-                    LineEnding::normalize(&mut edit.new_text);
-
-                    new_text = edit.new_text;
-                    old_replace_start = Some(serialize_anchor(&edit.replace_range.start));
-                    old_replace_end = Some(serialize_anchor(&edit.replace_range.end));
-                    if let Some(insert_range) = edit.insert_range {
-                        old_insert_start = Some(serialize_anchor(&insert_range.start));
-                        old_insert_end = Some(serialize_anchor(&insert_range.end));
+                        new_text = edit.new_text;
+                        old_replace_start = Some(serialize_anchor(&edit.replace_range.start));
+                        old_replace_end = Some(serialize_anchor(&edit.replace_range.end));
+                        if let Some(insert_range) = edit.insert_range {
+                            old_insert_start = Some(serialize_anchor(&insert_range.start));
+                            old_insert_end = Some(serialize_anchor(&insert_range.end));
+                        }
+                    }
+                    Err(out_of_range) => {
+                        log::debug!(
+                            "resolved completion from {server_name} (server {server_id}) out of expected range: {out_of_range}"
+                        );
                     }
                 }
             }
@@ -14370,6 +14427,11 @@ impl LspStore {
                 buffer_servers.remove(&for_server);
             }
         }
+    }
+
+    fn cleanup_buffer_lsp_data(&mut self, buffer_id: BufferId) {
+        self.lsp_data.remove(&buffer_id);
+        self.buffer_reload_tasks.remove(&buffer_id);
     }
 
     pub fn result_id_for_buffer_pull(
@@ -16859,6 +16921,8 @@ pub enum CompletionDocumentation {
     MultiLinePlainText(SharedString),
     /// Markdown documentation.
     MultiLineMarkdown(SharedString),
+    /// Markdown displayed as a noninteractive label.
+    NonInteractiveMarkdown(SharedString),
     /// Both single line and multiple lines of plain text documentation.
     SingleLineAndMultiLinePlainText {
         single_line: SharedString,
@@ -16873,7 +16937,8 @@ impl CompletionDocumentation {
             CompletionDocumentation::Undocumented => "".into(),
             CompletionDocumentation::SingleLine(s) => s.clone(),
             CompletionDocumentation::MultiLinePlainText(s) => s.clone(),
-            CompletionDocumentation::MultiLineMarkdown(s) => s.clone(),
+            CompletionDocumentation::MultiLineMarkdown(s)
+            | CompletionDocumentation::NonInteractiveMarkdown(s) => s.clone(),
             CompletionDocumentation::SingleLineAndMultiLinePlainText { single_line, .. } => {
                 single_line.clone()
             }
@@ -16921,92 +16986,6 @@ pub fn glob_literal_prefix(glob: &Path) -> PathBuf {
             _ => true,
         })
         .collect()
-}
-
-pub struct SshLspAdapter {
-    name: LanguageServerName,
-    binary: LanguageServerBinary,
-    initialization_options: Option<String>,
-    code_action_kinds: Option<Vec<CodeActionKind>>,
-}
-
-impl SshLspAdapter {
-    pub fn new(
-        name: LanguageServerName,
-        binary: LanguageServerBinary,
-        initialization_options: Option<String>,
-        code_action_kinds: Option<String>,
-    ) -> Self {
-        Self {
-            name,
-            binary,
-            initialization_options,
-            code_action_kinds: code_action_kinds
-                .as_ref()
-                .and_then(|c| serde_json::from_str(c).ok()),
-        }
-    }
-}
-
-impl LspInstaller for SshLspAdapter {
-    type BinaryVersion = ();
-    async fn check_if_user_installed(
-        &self,
-        _: &Arc<dyn LspAdapterDelegate>,
-        _: Option<Toolchain>,
-        _: &AsyncApp,
-    ) -> Option<LanguageServerBinary> {
-        Some(self.binary.clone())
-    }
-
-    async fn cached_server_binary(
-        &self,
-        _: PathBuf,
-        _: &dyn LspAdapterDelegate,
-    ) -> Option<LanguageServerBinary> {
-        None
-    }
-
-    async fn fetch_latest_server_version(
-        &self,
-        _: &Arc<dyn LspAdapterDelegate>,
-        _: bool,
-        _: &mut AsyncApp,
-    ) -> Result<()> {
-        anyhow::bail!("SshLspAdapter does not support fetch_latest_server_version")
-    }
-
-    fn fetch_server_binary(
-        &self,
-        _: (),
-        _: PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
-        async { anyhow::bail!("SshLspAdapter does not support fetch_server_binary") }
-    }
-}
-
-#[async_trait(?Send)]
-impl LspAdapter for SshLspAdapter {
-    fn name(&self) -> LanguageServerName {
-        self.name.clone()
-    }
-
-    async fn initialization_options(
-        self: Arc<Self>,
-        _: &Arc<dyn LspAdapterDelegate>,
-        _: &mut AsyncApp,
-    ) -> Result<Option<serde_json::Value>> {
-        let Some(options) = &self.initialization_options else {
-            return Ok(None);
-        };
-        let result = serde_json::from_str(options)?;
-        Ok(result)
-    }
-
-    fn code_action_kinds(&self) -> Option<Vec<CodeActionKind>> {
-        self.code_action_kinds.clone()
-    }
 }
 
 pub fn language_server_settings<'a>(

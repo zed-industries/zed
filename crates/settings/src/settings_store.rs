@@ -54,15 +54,6 @@ const VIRTUAL_FONT_NAMES: [&str; 5] = [
     "Zed Plex Sans",
 ];
 
-pub trait SettingsKey: 'static + Send + Sync {
-    /// The name of a key within the JSON file from which this setting should
-    /// be deserialized. If this is `None`, then the setting will be deserialized
-    /// from the root object.
-    const KEY: Option<&'static str>;
-
-    const FALLBACK_KEY: Option<&'static str> = None;
-}
-
 /// A value that can be defined as a user setting.
 ///
 /// Settings can be loaded from a combination of multiple JSON files.
@@ -279,6 +270,7 @@ pub trait AnySettingValue: 'static + Send + Sync {
     fn set_global_value(&mut self, value: Box<dyn Any>);
     fn set_local_value(&mut self, root_id: WorktreeId, path: Arc<RelPath>, value: Box<dyn Any>);
     fn clear_local_values(&mut self, root_id: WorktreeId);
+    fn has_local_values(&self, root_id: WorktreeId) -> bool;
 }
 
 /// Parameters that are used when generating some JSON schemas at runtime.
@@ -1196,6 +1188,15 @@ impl SettingsStore {
         Ok(())
     }
 
+    pub fn has_local_settings(&self, root_id: WorktreeId, cx: &App) -> bool {
+        self.local_settings(root_id).next().is_some()
+            || self
+                .setting_values
+                .values()
+                .any(|setting_value| setting_value.has_local_values(root_id))
+            || self.editorconfig_store.read(cx).has_worktree_state(root_id)
+    }
+
     pub fn local_settings(
         &self,
         root_id: WorktreeId,
@@ -1683,6 +1684,15 @@ impl<T: Settings> AnySettingValue for SettingValue<T> {
     fn clear_local_values(&mut self, root_id: WorktreeId) {
         self.local_values
             .retain(|(worktree_id, _, _)| *worktree_id != root_id);
+    }
+
+    fn has_local_values(&self, root_id: WorktreeId) -> bool {
+        let ix = self
+            .local_values
+            .partition_point(|(worktree_id, _, _)| *worktree_id < root_id);
+        self.local_values
+            .get(ix)
+            .is_some_and(|(worktree_id, _, _)| *worktree_id == root_id)
     }
 }
 

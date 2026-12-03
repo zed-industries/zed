@@ -11,12 +11,12 @@
     "bindings": {
       "ctrl-shift-a": "picker::ToggleActionsMenu",
       "ctrl-shift-s": "picker::ToggleMultiSelect",
+      "ctrl-alt-p": "picker::TogglePreview",
     },
   },
   {
     "context": "(Picker && with_preview) > Editor",
     "bindings": {
-      "ctrl-alt-p": "picker::TogglePreview",
       "ctrl-alt-right": "picker::SetPreviewRight",
       "ctrl-alt-down": "picker::SetPreviewBelow",
       "ctrl-alt-up": "picker::SetPreviewHidden",

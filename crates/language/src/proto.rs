@@ -425,17 +425,6 @@ pub fn deserialize_undo_map_entry(
     )
 }
 
-/// Deserializes a [`Selection`] from the RPC representation.
-pub fn deserialize_selection(selection: proto::Selection) -> Option<Selection<Anchor>> {
-    Some(Selection {
-        id: selection.id as usize,
-        start: deserialize_anchor(selection.start?.anchor?)?,
-        end: deserialize_anchor(selection.end?.anchor?)?,
-        reversed: selection.reversed,
-        goal: SelectionGoal::None,
-    })
-}
-
 pub fn serialize_markup_kind(kind: &lsp::MarkupKind) -> proto::MarkupKind {
     match kind {
         lsp::MarkupKind::PlainText => proto::MarkupKind::PlainText,
