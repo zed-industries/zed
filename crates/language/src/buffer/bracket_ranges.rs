@@ -1,18 +1,25 @@
 //! Bracket pair discovery for [`BufferSnapshot`]s.
 //!
-//! Bracket queries run per [`RowChunk`](super::row_chunk::RowChunk) and the results are
-//! cached in [`TreeSitterData`](super::TreeSitterData) until the buffer is reparsed.
+//! Bracket queries run over the requested range and the per-chunk results are cached in
+//! [`TreeSitterData`](super::TreeSitterData) until the buffer is reparsed.
 //! Tree-sitter error recovery can produce bogus or incomplete query matches, which are
 //! repaired chunk-locally before caching, see [`ChunkBrackets`].
+//!
+//! A single unbounded query provides the cross-chunk context (pairs enclosing the range)
+//! shared by every chunk. Running it once per requested range rather than once per chunk
+//! keeps whole-document queries from becoming quadratic in the number of chunks, as each
+//! tree-sitter query traverses the syntax tree from the pattern's start to its end.
+//! Chunks fully covered by that query skip their own bounded query entirely.
 
-use std::{iter, ops::Range};
+use std::ops::Range;
 
 use collections::{HashMap, HashSet};
-use text::{Bias, OffsetRangeExt, ToOffset};
+use text::{OffsetRangeExt, ToOffset};
 use util::RangeExt;
 
+use super::{MAX_ROWS_IN_A_CHUNK, row_chunk::RowChunkId};
 use crate::{
-    BracketsConfig, BufferRow, BufferSnapshot, Grammar, GrammarId, TreeSitterOptions,
+    BufferRow, BufferSnapshot, GrammarId, TreeSitterOptions,
     syntax_map::{MAX_BYTES_TO_QUERY, SyntaxLayer},
 };
 
@@ -61,8 +68,87 @@ impl BracketMatchCandidate {
 /// Identifies a brackets query pattern, unique across all grammars of a syntax map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct BracketPatternKey {
-    grammar_index: usize,
+    grammar_id: GrammarId,
     pattern_index: usize,
+}
+
+/// Brackets query pattern properties that affect how a pair is rendered.
+#[derive(Clone, Copy, Debug, Default)]
+struct PatternProperties {
+    newline_only: bool,
+    rainbow_exclude: bool,
+}
+
+/// An owned bracket query match.
+///
+/// Owning the match data lets a single query's output be shared by several row chunks
+/// instead of re-running the query for each chunk.
+#[derive(Debug)]
+struct QueriedBracketMatch {
+    open_range: Range<usize>,
+    open_kind: u16,
+    close_range: Range<usize>,
+    close_kind: u16,
+    pattern: BracketPatternKey,
+    syntax_layer_depth: usize,
+    properties: PatternProperties,
+}
+
+/// Runs the brackets query for `query_range` and returns owned matches.
+fn queried_bracket_matches(
+    snapshot: &BufferSnapshot,
+    query_range: Range<usize>,
+    options: TreeSitterOptions,
+) -> Vec<QueriedBracketMatch> {
+    let mut matches =
+        snapshot
+            .syntax
+            .matches_with_options(query_range, &snapshot.text, options, |grammar| {
+                grammar.brackets_config.as_ref().map(|c| &c.query)
+            });
+    let mut result = Vec::new();
+    while let Some(mat) = matches.peek() {
+        let grammar = matches.grammars()[mat.grammar_index];
+        let Some(config) = grammar.brackets_config.as_ref() else {
+            matches.advance();
+            continue;
+        };
+        let pattern = &config.patterns[mat.pattern_index];
+        let pattern_key = BracketPatternKey {
+            grammar_id: grammar.id(),
+            pattern_index: mat.pattern_index,
+        };
+        let properties = PatternProperties {
+            newline_only: pattern.newline_only,
+            rainbow_exclude: pattern.rainbow_exclude,
+        };
+        let syntax_layer_depth = mat.depth;
+        let mut open = None;
+        let mut close = None;
+        for capture in mat.captures {
+            if capture.index == config.open_capture_ix {
+                open = Some((capture.node.byte_range(), capture.node.kind_id()));
+            } else if capture.index == config.close_capture_ix {
+                close = Some((capture.node.byte_range(), capture.node.kind_id()));
+            }
+        }
+
+        matches.advance();
+
+        let Some(((open_range, open_kind), (close_range, close_kind))) = open.zip(close) else {
+            continue;
+        };
+        result.push(QueriedBracketMatch {
+            open_range,
+            open_kind,
+            close_range,
+            close_kind,
+            pattern: pattern_key,
+            syntax_layer_depth,
+            properties,
+        });
+    }
+    result
 }
 
 /// One delimiter (open or close) of a bracket pair candidate.
@@ -96,12 +182,60 @@ impl BufferSnapshot {
             return all_bracket_matches;
         }
 
-        for chunk in self
+        let chunks = self
             .tree_sitter_data
             .chunks
             .applicable_chunks(&[range.to_point(self)])
-        {
-            if known_chunks.is_some_and(|chunks| chunks.contains(&chunk.row_range())) {
+            .collect::<Vec<_>>();
+        if chunks.is_empty() {
+            return all_bracket_matches;
+        }
+
+        let chunks_to_compute = {
+            let cached_chunks = self.tree_sitter_data.brackets_by_chunks.lock();
+            chunks
+                .iter()
+                .filter(|chunk| {
+                    !known_chunks.is_some_and(|known| known.contains(&chunk.row_range()))
+                        && !cached_chunks.contains_key(&chunk.id)
+                })
+                .map(|chunk| chunk.id)
+                .collect::<HashSet<_>>()
+        };
+
+        // One unbounded query over the whole requested range provides the pairs that
+        // enclose or span across chunks for every chunk that needs computing. Such
+        // pairs are dropped by the bounded per-chunk query, and re-running an
+        // unbounded query per chunk would make whole-document queries quadratic.
+        let range_start = range.start;
+        let range_end = range.end;
+        let shared_matches = if chunks_to_compute.is_empty() {
+            Vec::new()
+        } else {
+            queried_bracket_matches(self, range, TreeSitterOptions::default())
+        };
+
+        let mut shared_matches_by_chunk: HashMap<RowChunkId, Vec<usize>> = HashMap::default();
+        if !shared_matches.is_empty() {
+            let last_chunk_id = self.tree_sitter_data.chunks.len().saturating_sub(1);
+            for (index, bracket_match) in shared_matches.iter().enumerate() {
+                let start_row = self.offset_to_point(bracket_match.open_range.start).row;
+                let end_row = self.offset_to_point(bracket_match.close_range.end).row;
+                let first_chunk = (start_row / MAX_ROWS_IN_A_CHUNK) as usize;
+                let last_chunk = ((end_row / MAX_ROWS_IN_A_CHUNK) as usize).min(last_chunk_id);
+                for chunk_id in first_chunk..=last_chunk {
+                    if chunks_to_compute.contains(&chunk_id) {
+                        shared_matches_by_chunk
+                            .entry(chunk_id)
+                            .or_default()
+                            .push(index);
+                    }
+                }
+            }
+        }
+
+        for chunk in chunks {
+            if known_chunks.is_some_and(|known| known.contains(&chunk.row_range())) {
                 continue;
             }
             if let Some(cached_brackets) = self
@@ -114,8 +248,22 @@ impl BufferSnapshot {
                 continue;
             }
 
+            let shared_matches = shared_matches_by_chunk
+                .get(&chunk.id)
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .map(|&index| &shared_matches[index])
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let chunk_range = chunk.anchor_range().to_offset(self);
-            let chunk_brackets = self.chunk_bracket_matches(chunk_range);
+            // The bounded per-chunk query only adds pairs that the shared query
+            // cannot see, so it is unnecessary when the shared query already covers
+            // the whole chunk.
+            let chunk_is_covered = chunk_range.start >= range_start && chunk_range.end <= range_end;
+            let chunk_brackets =
+                self.chunk_bracket_matches(chunk_range, &shared_matches, !chunk_is_covered);
             self.tree_sitter_data
                 .brackets_by_chunks
                 .lock()
@@ -127,9 +275,14 @@ impl BufferSnapshot {
         all_bracket_matches
     }
 
-    fn chunk_bracket_matches(&self, chunk_range: Range<usize>) -> Vec<BracketMatch> {
+    fn chunk_bracket_matches(
+        &self,
+        chunk_range: Range<usize>,
+        shared_matches: &[&QueriedBracketMatch],
+        compute_bounded_matches: bool,
+    ) -> Vec<BracketMatch> {
         let mut chunk_brackets = ChunkBrackets::new(self, chunk_range);
-        chunk_brackets.collect_queried_candidates(self);
+        chunk_brackets.collect_queried_candidates(self, shared_matches, compute_bounded_matches);
         chunk_brackets.recover_error_node_delimiters();
         chunk_brackets.repair_bogus_patterns();
         chunk_brackets.deduplicate_overlapping_patterns();
@@ -223,8 +376,7 @@ impl BufferSnapshot {
 struct ChunkBrackets<'a> {
     chunk_range: Range<usize>,
     error_layers: Vec<SyntaxLayer<'a>>,
-    grammar_ids: Vec<GrammarId>,
-    configs: Vec<&'a BracketsConfig>,
+    pattern_properties: HashMap<BracketPatternKey, PatternProperties>,
     candidates: Vec<BracketMatchCandidate>,
     delimiter_kinds_by_pattern: HashMap<BracketPatternKey, (HashSet<u16>, HashSet<u16>)>,
     syntax_layer_depths_by_delimiter: HashMap<BracketDelimiter, usize>,
@@ -244,8 +396,7 @@ impl<'a> ChunkBrackets<'a> {
         Self {
             chunk_range,
             error_layers,
-            grammar_ids: Vec::new(),
-            configs: Vec::new(),
+            pattern_properties: HashMap::default(),
             candidates: Vec::new(),
             delimiter_kinds_by_pattern: HashMap::default(),
             syntax_layer_depths_by_delimiter: HashMap::default(),
@@ -256,123 +407,86 @@ impl<'a> ChunkBrackets<'a> {
         }
     }
 
-    /// Runs the bracket queries and collects pair candidates overlapping the chunk,
-    /// marking patterns that pair one open delimiter with several closes as bogus.
-    fn collect_queried_candidates(&mut self, snapshot: &'a BufferSnapshot) {
-        let bounded_query = (
-            self.chunk_range.clone(),
-            TreeSitterOptions {
-                max_bytes_to_query: Some(MAX_BYTES_TO_QUERY),
-                max_start_depth: None,
-            },
-        );
-        // The bounded query drops any pair spanning more than `MAX_BYTES_TO_QUERY`
-        // (tree-sitter's containing byte range requires full containment), which
-        // resets bracket depth at chunk boundaries. Every such pair encloses a
-        // chunk edge, so recover them with two point-sized unbounded queries that
-        // only traverse the syntax tree spine around each edge.
-        let boundary_queries = [self.chunk_range.start, self.chunk_range.end].map(|offset| {
-            (
-                snapshot.clip_offset(offset.saturating_sub(1), Bias::Left)
-                    ..snapshot.clip_offset(offset.saturating_add(1), Bias::Right),
-                TreeSitterOptions::default(),
+    /// Runs the bounded per-chunk query and adds the matches shared by all chunks of the
+    /// requested range, marking patterns that pair one open delimiter with several
+    /// closes as bogus.
+    fn collect_queried_candidates(
+        &mut self,
+        snapshot: &'a BufferSnapshot,
+        shared_matches: &[&QueriedBracketMatch],
+        compute_bounded_matches: bool,
+    ) {
+        let bounded_matches = if compute_bounded_matches {
+            queried_bracket_matches(
+                snapshot,
+                self.chunk_range.clone(),
+                TreeSitterOptions {
+                    max_bytes_to_query: Some(MAX_BYTES_TO_QUERY),
+                    max_start_depth: None,
+                },
             )
-        });
+        } else {
+            Vec::new()
+        };
 
-        let mut seen_pairs = HashSet::default();
+        let mut seen_pairs: HashSet<BracketDelimiterPair> = HashSet::default();
         // Track the close seen for each open delimiter: a second, different close
         // for the same open means the pattern's matches cannot be trusted.
-        let mut close_by_open = HashMap::default();
-        for (query_range, options) in iter::once(bounded_query).chain(boundary_queries) {
-            let mut matches = snapshot.syntax.matches_with_options(
-                query_range,
-                &snapshot.text,
-                options,
-                |grammar| grammar.brackets_config.as_ref().map(|c| &c.query),
-            );
-            let grammar_indices = matches
-                .grammars()
-                .iter()
-                .map(|grammar| self.grammar_index(grammar))
-                .collect::<Vec<_>>();
-
-            while let Some(mat) = matches.peek() {
-                let mut open = None;
-                let mut close = None;
-                let syntax_layer_depth = mat.depth;
-                let grammar_index = grammar_indices[mat.grammar_index];
-                let pattern_key = BracketPatternKey {
-                    grammar_index,
-                    pattern_index: mat.pattern_index,
-                };
-                let config = self.configs[grammar_index];
-                let pattern = &config.patterns[mat.pattern_index];
-                for capture in mat.captures {
-                    if capture.index == config.open_capture_ix {
-                        open = Some((capture.node.byte_range(), capture.node.kind_id()));
-                    } else if capture.index == config.close_capture_ix {
-                        close = Some((capture.node.byte_range(), capture.node.kind_id()));
-                    }
-                }
-
-                matches.advance();
-
-                let Some(((open_range, open_kind), (close_range, close_kind))) = open.zip(close)
-                else {
-                    continue;
-                };
-
-                let bracket_range = open_range.start..=close_range.end;
-                if !bracket_range.overlaps(&self.chunk_range) {
-                    continue;
-                }
-
-                let candidate = BracketMatchCandidate {
-                    bracket_match: BracketMatch {
-                        open_range,
-                        close_range,
-                        syntax_layer_depth,
-                        newline_only: pattern.newline_only,
-                        color_index: None,
-                    },
-                    pattern: pattern_key,
-                    rainbow_exclude: pattern.rainbow_exclude,
-                };
-
-                if !self.error_layers.is_empty() {
-                    let (open_kinds, close_kinds) = self
-                        .delimiter_kinds_by_pattern
-                        .entry(pattern_key)
-                        .or_insert_with(|| (HashSet::default(), HashSet::default()));
-                    open_kinds.insert(open_kind);
-                    close_kinds.insert(close_kind);
-                }
-
-                if !seen_pairs.insert((candidate.open_delimiter(), candidate.close_delimiter())) {
-                    continue;
-                }
-
-                if close_by_open
-                    .insert(candidate.open_delimiter(), candidate.close_delimiter())
-                    .is_some()
-                {
-                    self.bogus_patterns.insert(pattern_key);
-                }
-
-                self.candidates.push(candidate);
-            }
+        let mut close_by_open: HashMap<BracketDelimiter, BracketDelimiter> = HashMap::default();
+        for bracket_match in bounded_matches.iter().chain(shared_matches.iter().copied()) {
+            self.push_queried_match(bracket_match, &mut seen_pairs, &mut close_by_open);
         }
     }
 
-    fn grammar_index(&mut self, grammar: &'a Grammar) -> usize {
-        self.grammar_ids
-            .iter()
-            .position(|&id| id == grammar.id())
-            .unwrap_or_else(|| {
-                self.grammar_ids.push(grammar.id());
-                self.configs.push(grammar.brackets_config.as_ref().unwrap());
-                self.grammar_ids.len() - 1
-            })
+    fn push_queried_match(
+        &mut self,
+        bracket_match: &QueriedBracketMatch,
+        seen_pairs: &mut HashSet<BracketDelimiterPair>,
+        close_by_open: &mut HashMap<BracketDelimiter, BracketDelimiter>,
+    ) {
+        let bracket_range = bracket_match.open_range.start..=bracket_match.close_range.end;
+        if !bracket_range.overlaps(&self.chunk_range) {
+            return;
+        }
+
+        let pattern = bracket_match.pattern;
+        self.pattern_properties
+            .entry(pattern)
+            .or_insert(bracket_match.properties);
+
+        if !self.error_layers.is_empty() {
+            let (open_kinds, close_kinds) = self
+                .delimiter_kinds_by_pattern
+                .entry(pattern)
+                .or_insert_with(|| (HashSet::default(), HashSet::default()));
+            open_kinds.insert(bracket_match.open_kind);
+            close_kinds.insert(bracket_match.close_kind);
+        }
+
+        let candidate = BracketMatchCandidate {
+            bracket_match: BracketMatch {
+                open_range: bracket_match.open_range.clone(),
+                close_range: bracket_match.close_range.clone(),
+                syntax_layer_depth: bracket_match.syntax_layer_depth,
+                newline_only: bracket_match.properties.newline_only,
+                color_index: None,
+            },
+            pattern,
+            rainbow_exclude: bracket_match.properties.rainbow_exclude,
+        };
+
+        if !seen_pairs.insert((candidate.open_delimiter(), candidate.close_delimiter())) {
+            return;
+        }
+
+        if close_by_open
+            .insert(candidate.open_delimiter(), candidate.close_delimiter())
+            .is_some()
+        {
+            self.bogus_patterns.insert(pattern);
+        }
+
+        self.candidates.push(candidate);
     }
 
     /// Bracket queries can omit delimiters swallowed by tree-sitter error recovery.
@@ -416,13 +530,10 @@ impl<'a> ChunkBrackets<'a> {
             let Some(grammar) = layer.language.grammar() else {
                 continue;
             };
-            let Some(grammar_index) = self.grammar_ids.iter().position(|&id| id == grammar.id())
-            else {
-                continue;
-            };
+            let grammar_id = grammar.id();
             let relevant_patterns = unambiguous_kinds
                 .iter()
-                .filter(|(pattern, _, _)| pattern.grammar_index == grammar_index)
+                .filter(|(pattern, _, _)| pattern.grammar_id == grammar_id)
                 .collect::<Vec<_>>();
             if relevant_patterns.is_empty() {
                 continue;
@@ -676,18 +787,21 @@ impl<'a> ChunkBrackets<'a> {
                     self.syntax_layer_depths_by_delimiter
                         .entry(inferred)
                         .or_insert(syntax_layer_depth);
-                    let pattern = &self.configs[close.pattern.grammar_index].patterns
-                        [close.pattern.pattern_index];
+                    let properties = self
+                        .pattern_properties
+                        .get(&close.pattern)
+                        .copied()
+                        .unwrap_or_default();
                     self.candidates.push(BracketMatchCandidate {
                         bracket_match: BracketMatch {
                             open_range: inferred.start..inferred.end,
                             close_range: close.start..close.end,
-                            newline_only: pattern.newline_only,
+                            newline_only: properties.newline_only,
                             syntax_layer_depth,
                             color_index: None,
                         },
                         pattern: close.pattern,
-                        rainbow_exclude: pattern.rainbow_exclude,
+                        rainbow_exclude: properties.rainbow_exclude,
                     });
                 }
             }
@@ -695,9 +809,9 @@ impl<'a> ChunkBrackets<'a> {
         valid_pairs
     }
 
-    /// Pairs with a delimiter outside the chunk (boundary queries recover
-    /// those to keep bracket depth stable across chunks) cannot be verified
-    /// by the chunk-local stack: the delimiters beyond the chunk are unknown.
+    /// Pairs with a delimiter outside the chunk (the shared query over the requested
+    /// range recovers those to keep bracket depth stable across chunks) cannot be
+    /// verified by the chunk-local stack: the delimiters beyond the chunk are unknown.
     /// Trust grammar output for whichever remained unmatched, but only
     /// uniquely paired ones: cross-product bogosity multiply pairs delimiters.
     fn trust_cross_chunk_pairs(
@@ -746,13 +860,16 @@ impl<'a> ChunkBrackets<'a> {
             .collect::<Vec<_>>();
         repaired_pairs.sort_unstable();
         for (open, close) in repaired_pairs {
-            let pattern =
-                &self.configs[open.pattern.grammar_index].patterns[open.pattern.pattern_index];
+            let properties = self
+                .pattern_properties
+                .get(&open.pattern)
+                .copied()
+                .unwrap_or_default();
             self.candidates.push(BracketMatchCandidate {
                 bracket_match: BracketMatch {
                     open_range: open.start..open.end,
                     close_range: close.start..close.end,
-                    newline_only: pattern.newline_only,
+                    newline_only: properties.newline_only,
                     syntax_layer_depth: self
                         .syntax_layer_depths_by_delimiter
                         .get(&open)
@@ -762,7 +879,7 @@ impl<'a> ChunkBrackets<'a> {
                     color_index: None,
                 },
                 pattern: open.pattern,
-                rainbow_exclude: pattern.rainbow_exclude,
+                rainbow_exclude: properties.rainbow_exclude,
             });
         }
 

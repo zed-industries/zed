@@ -33,52 +33,55 @@ The following VS Code settings are automatically imported when you use **Import 
 
 **Editor**
 
-| VS Code Setting                             | Zed Setting                                    |
-| ------------------------------------------- | ---------------------------------------------- |
-| `editor.fontFamily`                         | `buffer_font_family`                           |
-| `editor.fontSize`                           | `buffer_font_size`                             |
-| `editor.fontWeight`                         | `buffer_font_weight`                           |
-| `editor.tabSize`                            | `tab_size`                                     |
-| `editor.insertSpaces`                       | `hard_tabs` (inverted)                         |
-| `editor.wordWrap`                           | `soft_wrap`                                    |
-| `editor.wordWrapColumn`                     | `preferred_line_length`                        |
-| `editor.cursorStyle`                        | `cursor_shape`                                 |
-| `editor.cursorBlinking`                     | `cursor_blink`                                 |
-| `editor.renderLineHighlight`                | `current_line_highlight`                       |
-| `editor.lineNumbers`                        | `gutter.line_numbers`, `relative_line_numbers` |
-| `editor.showFoldingControls`                | `gutter.folds`                                 |
-| `editor.minimap.enabled`                    | `minimap.show`                                 |
-| `editor.minimap.autohide`                   | `minimap.show`                                 |
-| `editor.minimap.showSlider`                 | `minimap.thumb`                                |
-| `editor.minimap.maxColumn`                  | `minimap.max_width_columns`                    |
-| `editor.stickyScroll.enabled`               | `sticky_scroll.enabled`                        |
-| `editor.scrollbar.horizontal`               | `scrollbar.axes.horizontal`                    |
-| `editor.scrollbar.vertical`                 | `scrollbar.axes.vertical`                      |
-| `editor.mouseWheelScrollSensitivity`        | `scroll_sensitivity`                           |
-| `editor.fastScrollSensitivity`              | `fast_scroll_sensitivity`                      |
-| `editor.cursorSurroundingLines`             | `vertical_scroll_margin`                       |
-| `editor.hover.enabled`                      | `hover_popover_enabled`                        |
-| `editor.hover.delay`                        | `hover_popover_delay`                          |
-| `editor.hover.sticky`                       | `hover_popover_sticky`                         |
-| `editor.hover.hidingDelay`                  | `hover_popover_hiding_delay`                   |
-| `editor.parameterHints.enabled`             | `auto_signature_help`                          |
-| `workbench.editor.languageDetection`        | `language_detection`                           |
-| `editor.multiCursorModifier`                | `multi_cursor_modifier`                        |
-| `editor.selectionHighlight`                 | `selection_highlight`                          |
-| `editor.roundedSelection`                   | `rounded_selection`                            |
-| `editor.find.seedSearchStringFromSelection` | `seed_search_query_from_cursor`                |
-| `editor.rulers`                             | `wrap_guides`                                  |
-| `editor.renderWhitespace`                   | `show_whitespaces`                             |
-| `editor.guides.indentation`                 | `indent_guides.enabled`                        |
-| `editor.linkedEditing`                      | `linked_edits`                                 |
-| `editor.autoSurround`                       | `use_auto_surround`                            |
-| `editor.formatOnSave`                       | `format_on_save`                               |
-| `editor.formatOnPaste`                      | `auto_indent_on_paste`                         |
-| `editor.formatOnType`                       | `use_on_type_format`                           |
-| `editor.trimAutoWhitespace`                 | `remove_trailing_whitespace_on_save`           |
-| `editor.suggestOnTriggerCharacters`         | `show_completions_on_input`                    |
-| `editor.suggest.showWords`                  | `completions.words`                            |
-| `editor.inlineSuggest.enabled`              | `show_edit_predictions`                        |
+| VS Code Setting                             | Zed Setting                                         |
+| ------------------------------------------- | --------------------------------------------------- |
+| `editor.fontFamily`                         | `buffer_font_family`                                |
+| `editor.fontSize`                           | `buffer_font_size`                                  |
+| `editor.fontWeight`                         | `buffer_font_weight`                                |
+| `editor.tabSize`                            | `tab_size`                                          |
+| `editor.insertSpaces`                       | `hard_tabs` (inverted)                              |
+| `editor.wordWrap`                           | `soft_wrap`                                         |
+| `editor.wordWrapColumn`                     | `preferred_line_length`                             |
+| `editor.cursorStyle`                        | `cursor_shape`                                      |
+| `editor.cursorBlinking`                     | `cursor_blink`                                      |
+| `editor.renderLineHighlight`                | `current_line_highlight`                            |
+| `editor.lineNumbers`                        | `gutter.line_numbers`, `relative_line_numbers`      |
+| `editor.showFoldingControls`                | `gutter.folds`                                      |
+| `editor.minimap.enabled`                    | `minimap.show`                                      |
+| `editor.minimap.autohide`                   | `minimap.show`                                      |
+| `editor.minimap.showSlider`                 | `minimap.thumb`                                     |
+| `editor.minimap.maxColumn`                  | `minimap.max_width_columns`                         |
+| `editor.stickyScroll.enabled`               | `sticky_scroll.enabled`                             |
+| `editor.scrollbar.horizontal`               | `scrollbar.axes.horizontal`                         |
+| `editor.scrollbar.vertical`                 | `scrollbar.axes.vertical`                           |
+| `editor.mouseWheelScrollSensitivity`        | `scroll_sensitivity`                                |
+| `editor.fastScrollSensitivity`              | `fast_scroll_sensitivity`                           |
+| `editor.cursorSurroundingLines`             | `vertical_scroll_margin`                            |
+| `editor.hover.enabled`                      | `hover_popover_enabled`                             |
+| `editor.hover.delay`                        | `hover_popover_delay`                               |
+| `editor.hover.sticky`                       | `hover_popover_sticky`                              |
+| `editor.hover.hidingDelay`                  | `hover_popover_hiding_delay`                        |
+| `editor.parameterHints.enabled`             | `auto_signature_help`                               |
+| `workbench.editor.languageDetection`        | `language_detection`                                |
+| `editor.multiCursorModifier`                | `multi_cursor_modifier`                             |
+| `editor.selectionHighlight`                 | `selection_highlight`                               |
+| `editor.roundedSelection`                   | `rounded_selection`                                 |
+| `editor.find.seedSearchStringFromSelection` | `seed_search_query_from_cursor`                     |
+| `editor.rulers`                             | `wrap_guides`                                       |
+| `editor.renderWhitespace`                   | `show_whitespaces`                                  |
+| `editor.guides.indentation`                 | `indent_guides.enabled`                             |
+| `editor.guides.bracketPairs`                | `bracket_pair_guides.bracket_pairs`                 |
+| `editor.guides.bracketPairsHorizontal`      | `bracket_pair_guides.bracket_pairs_horizontal`      |
+| `editor.guides.highlightActiveBracketPair`  | `bracket_pair_guides.highlight_active_bracket_pair` |
+| `editor.linkedEditing`                      | `linked_edits`                                      |
+| `editor.autoSurround`                       | `use_auto_surround`                                 |
+| `editor.formatOnSave`                       | `format_on_save`                                    |
+| `editor.formatOnPaste`                      | `auto_indent_on_paste`                              |
+| `editor.formatOnType`                       | `use_on_type_format`                                |
+| `editor.trimAutoWhitespace`                 | `remove_trailing_whitespace_on_save`                |
+| `editor.suggestOnTriggerCharacters`         | `show_completions_on_input`                         |
+| `editor.suggest.showWords`                  | `completions.words`                                 |
+| `editor.inlineSuggest.enabled`              | `show_edit_predictions`                             |
 
 **Files & Workspace**
 

@@ -427,6 +427,12 @@ TBD: Centered layout related settings
   "completion_menu_item_kind": "off", // off, symbol
   // Turn on colorization of brackets in editors (configurable per language)
   "colorize_brackets": true,
+  // Draw guides connecting the brackets of a pair (configurable per language)
+  "bracket_pair_guides": {
+    "bracket_pairs": "active", // false, true, or "active"
+    "bracket_pairs_horizontal": "active", // false, true, or "active"
+    "highlight_active_bracket_pair": true,
+  },
 ```
 
 ### Edit Predictions {#editor-ai}
