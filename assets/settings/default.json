@@ -390,6 +390,32 @@
   // The colors that are used for different indentation levels are defined in the theme (theme key: `accents`).
   // They can be customized by using theme overrides.
   "colorize_brackets": false,
+  // Whether to draw guides for bracket pairs.
+  // Mirrors VS Code's `editor.guides.bracketPairs`, `editor.guides.bracketPairsHorizontal`
+  // and `editor.guides.highlightActiveBracketPair`: guides are off until `bracket_pairs` is enabled.
+  "bracket_pair_guides": {
+    // Whether to draw vertical guides for multi-line bracket pairs.
+    // This setting can take three values:
+    //
+    // 1. Draw guides for all bracket pairs:
+    //    true
+    // 2. Draw a guide only for the bracket pair containing the cursor:
+    //    "active"
+    // 3. Do not draw bracket pair guides:
+    //    false (default)
+    "bracket_pairs": false,
+    // Whether to draw horizontal guides connecting brackets to their vertical guide.
+    // Pairs that are closed on the line they open are underlined instead.
+    // This setting is ignored when `bracket_pairs` is `false`.
+    // This setting can take the same three values as `bracket_pairs`.
+    //
+    // Default: "active"
+    "bracket_pairs_horizontal": "active",
+    // Whether to highlight the bracket pair containing the cursor.
+    //
+    // Default: true
+    "highlight_active_bracket_pair": true,
+  },
   // When to show the scrollbar in the completion menu.
   // This setting can take four values:
   //

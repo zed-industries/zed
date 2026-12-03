@@ -14,6 +14,7 @@
 pub mod actions;
 pub mod blink_manager;
 mod bracket_colorization;
+mod bracket_pair_guides;
 mod clangd_ext;
 pub mod code_context_menus;
 mod code_lens;
@@ -140,6 +141,7 @@ use ::git::{Blame, status::FileStatus};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, BuildError};
 use anyhow::{Context as _, Result, anyhow, bail};
 use blink_manager::BlinkManager;
+use bracket_pair_guides::BracketPairGuidesState;
 use client::{Collaborator, ParticipantIndex, parse_zed_link};
 use clock::ReplicaId;
 use code_context_menus::{
@@ -1052,6 +1054,7 @@ pub struct Editor {
     allow_git_diff_scrollbar_markers: bool,
     scrollbar_marker_state: ScrollbarMarkerState,
     active_indent_guides_state: ActiveIndentGuidesState,
+    bracket_pair_guides_state: BracketPairGuidesState,
     nav_history: Option<ItemNavHistory>,
     context_menu: RefCell<Option<CodeContextMenu>>,
     context_menu_options: Option<ContextMenuOptions>,
@@ -2439,6 +2442,7 @@ impl Editor {
             allow_git_diff_scrollbar_markers: false,
             scrollbar_marker_state: ScrollbarMarkerState::default(),
             active_indent_guides_state: ActiveIndentGuidesState::default(),
+            bracket_pair_guides_state: BracketPairGuidesState::default(),
             nav_history: None,
             context_menu: RefCell::new(None),
             context_menu_options: None,

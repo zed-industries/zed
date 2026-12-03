@@ -10211,6 +10211,100 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
         ]
     }
 
+    fn bracket_pair_guides_section() -> [SettingsPageItem; 4] {
+        [
+            SettingsPageItem::SectionHeader("Bracket Pair Guides"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Bracket Pairs",
+                description: "Controls whether vertical bracket pair guides are drawn. `true` shows all pairs, `\"active\"` only shows the pair containing the cursor, and `false` disables bracket pair guides.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).bracket_pair_guides.bracket_pairs"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language
+                                .bracket_pair_guides
+                                .as_ref()
+                                .and_then(|bracket_pair_guides| {
+                                    bracket_pair_guides.bracket_pairs.as_ref()
+                                })
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language
+                                .bracket_pair_guides
+                                .get_or_insert_default()
+                                .bracket_pairs = value;
+                        })
+                    },
+                }),
+                metadata: None,
+                files: USER | PROJECT,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Bracket Pairs Horizontal",
+                description: "Controls whether horizontal guides connecting brackets to their vertical guide are drawn. Pairs closed on the line they open are underlined instead. Ignored when vertical bracket pair guides are disabled.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some(
+                        "languages.$(language).bracket_pair_guides.bracket_pairs_horizontal",
+                    ),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language
+                                .bracket_pair_guides
+                                .as_ref()
+                                .and_then(|bracket_pair_guides| {
+                                    bracket_pair_guides.bracket_pairs_horizontal.as_ref()
+                                })
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language
+                                .bracket_pair_guides
+                                .get_or_insert_default()
+                                .bracket_pairs_horizontal = value;
+                        })
+                    },
+                }),
+                metadata: None,
+                files: USER | PROJECT,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Highlight Active Bracket Pair",
+                description: "Controls whether the bracket pair containing the cursor is highlighted.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some(
+                        "languages.$(language).bracket_pair_guides.highlight_active_bracket_pair",
+                    ),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language
+                                .bracket_pair_guides
+                                .as_ref()
+                                .and_then(|bracket_pair_guides| {
+                                    bracket_pair_guides.highlight_active_bracket_pair.as_ref()
+                                })
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language
+                                .bracket_pair_guides
+                                .get_or_insert_default()
+                                .highlight_active_bracket_pair = value;
+                        })
+                    },
+                }),
+                metadata: None,
+                files: USER | PROJECT,
+            }),
+        ]
+    }
+
     fn formatting_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader("Formatting"),
@@ -11267,6 +11361,7 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
             indentation_section(),
             wrapping_section(),
             indent_guides_section(),
+            bracket_pair_guides_section(),
             formatting_section(),
             autoclose_section(),
             whitespace_section(),
@@ -11283,6 +11378,7 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
             indentation_section(),
             wrapping_section(),
             indent_guides_section(),
+            bracket_pair_guides_section(),
             formatting_section(),
             autoclose_section(),
             whitespace_section(),

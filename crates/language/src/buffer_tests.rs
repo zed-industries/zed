@@ -1629,7 +1629,12 @@ fn test_bracket_colorization_indices_remain_stable_across_row_chunks(cx: &mut Ap
         "fixture should exceed the bounded tree-sitter query window"
     );
 
-    let buffer = cx.new(|cx| Buffer::local(text.clone(), cx).with_language(json_lang(), cx));
+    let buffer = cx.new(|cx| {
+        let mut buffer = Buffer::local(text.clone(), cx);
+        // Parse synchronously so the queries never race with background parsing.
+        buffer.set_sync_parse_timeout(Some(Duration::from_secs(10)));
+        buffer.with_language(json_lang(), cx)
+    });
     let snapshot = buffer.update(cx, |buffer, _| buffer.snapshot());
 
     let late_open_offset = property_object_open_offsets[400];
@@ -1656,6 +1661,389 @@ fn test_bracket_colorization_indices_remain_stable_across_row_chunks(cx: &mut Ap
             late_color_index,
             "All generated sibling object braces should share the same depth color"
         );
+    }
+}
+
+/// A syntactically valid JSON document generated for bracket-matching stress tests.
+struct GeneratedBracketFile {
+    text: String,
+    /// `(open_range, close_range, nesting_depth)` for every `[`/`{` pair, in document order.
+    pairs: Vec<(Range<usize>, Range<usize>, usize)>,
+}
+
+/// Generates a deterministic, balanced JSON document with nested arrays and objects.
+///
+/// String values deliberately contain stray brackets so that the generated fixtures also
+/// exercise the requirement that brackets inside strings are ignored.
+fn generate_balanced_json(
+    rng: &mut StdRng,
+    top_level_values: usize,
+    max_depth: usize,
+    newline_probability: f64,
+) -> GeneratedBracketFile {
+    fn push_indent(out: &mut String, indent: usize) {
+        for _ in 0..indent {
+            out.push(' ');
+        }
+    }
+
+    fn push_value(
+        out: &mut String,
+        pairs: &mut Vec<(Range<usize>, Range<usize>, usize)>,
+        rng: &mut StdRng,
+        depth: usize,
+        max_depth: usize,
+        newline_probability: f64,
+    ) {
+        if depth >= max_depth || rng.random_bool(0.35) {
+            match rng.random_range(0..4) {
+                0 => out.push_str(&format!("{}", rng.random_range(0..1_000))),
+                1 => out.push_str("\"plain text\""),
+                2 => out.push_str("\"braces {[()]} in a string\""),
+                _ => out.push_str("null"),
+            }
+            return;
+        }
+
+        let (open_char, close_char) = if rng.random_bool(0.5) {
+            ('[', ']')
+        } else {
+            ('{', '}')
+        };
+        let open_offset = out.len();
+        out.push(open_char);
+        let child_count = rng.random_range(0..4);
+        for child_ix in 0..child_count {
+            if child_ix > 0 {
+                out.push(',');
+            }
+            if rng.random_bool(newline_probability) {
+                out.push('\n');
+                push_indent(out, (depth + 1) * 4);
+            } else {
+                out.push(' ');
+            }
+            if open_char == '{' {
+                out.push_str(&format!("\"key_{child_ix}\": "));
+            }
+            push_value(out, pairs, rng, depth + 1, max_depth, newline_probability);
+        }
+        if rng.random_bool(newline_probability) {
+            out.push('\n');
+            push_indent(out, depth * 4);
+        }
+        out.push(close_char);
+        pairs.push((
+            open_offset..open_offset + 1,
+            out.len() - 1..out.len(),
+            depth,
+        ));
+    }
+
+    let mut text = String::new();
+    let mut pairs = Vec::new();
+    text.push('[');
+    for value_ix in 0..top_level_values {
+        if value_ix > 0 {
+            text.push(',');
+        }
+        if rng.random_bool(newline_probability) {
+            text.push('\n');
+            push_indent(&mut text, 4);
+        } else {
+            text.push(' ');
+        }
+        push_value(
+            &mut text,
+            &mut pairs,
+            rng,
+            1,
+            max_depth,
+            newline_probability,
+        );
+    }
+    text.push_str("\n]");
+    pairs.push((0..1, text.len() - 1..text.len(), 0));
+    GeneratedBracketFile { text, pairs }
+}
+
+/// Collects the `[`/`{` pairs found by the bracket queries, ignoring the quote pairs
+/// that JSON's bracket definition also produces.
+fn queried_bracket_pairs(
+    snapshot: &BufferSnapshot,
+) -> Vec<(Range<usize>, Range<usize>, Option<usize>)> {
+    let matches = snapshot.fetch_bracket_ranges(0..snapshot.len(), None);
+    let mut pairs = Vec::new();
+    let mut seen = HashSet::default();
+    for bracket_match in matches.into_values().flatten() {
+        let open_char = snapshot.chars_at(bracket_match.open_range.start).next();
+        if !matches!(open_char, Some('[') | Some('{')) {
+            continue;
+        }
+        if !seen.insert((
+            bracket_match.open_range.start,
+            bracket_match.close_range.start,
+        )) {
+            continue;
+        }
+        pairs.push((
+            bracket_match.open_range,
+            bracket_match.close_range,
+            bracket_match.color_index,
+        ));
+    }
+    pairs
+}
+
+fn assert_balanced_json_bracket_pairs(
+    snapshot: &BufferSnapshot,
+    generated: &GeneratedBracketFile,
+    seed: u64,
+    label: &str,
+) {
+    let fetch_started = std::time::Instant::now();
+    let mut actual = queried_bracket_pairs(snapshot);
+    let fetch_elapsed = fetch_started.elapsed();
+
+    let mut expected = generated
+        .pairs
+        .iter()
+        .map(|(open, close, depth)| (open.clone(), close.clone(), *depth))
+        .collect::<Vec<_>>();
+    expected.sort_by_key(|(open, _, _)| open.start);
+    actual.sort_by_key(|(open, _, _)| open.start);
+
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{label} (seed {seed}): unexpected number of bracket pairs"
+    );
+    for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(
+            (actual.0.clone(), actual.1.clone()),
+            (expected.0.clone(), expected.1.clone()),
+            "{label} (seed {seed}): mismatch for pair {index}"
+        );
+        assert_eq!(
+            actual.2,
+            Some(expected.2),
+            "{label} (seed {seed}): wrong nesting depth for pair {index}"
+        );
+    }
+
+    println!(
+        "{label}: fetched {} bracket pairs in {fetch_elapsed:?}",
+        actual.len()
+    );
+}
+
+#[gpui::test]
+fn test_bracket_ranges_on_generated_balanced_json(cx: &mut App) {
+    for seed in [1_u64, 42, 0x5EED, 0xC0FFEE] {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let generated = generate_balanced_json(&mut rng, 250, 5, 1.0);
+        let buffer = cx.new(|cx| {
+            let mut buffer = Buffer::local(generated.text.clone(), cx);
+            // Parse synchronously so the queries never race with background parsing.
+            buffer.set_sync_parse_timeout(Some(Duration::from_secs(10)));
+            buffer.with_language(json_lang(), cx)
+        });
+        let snapshot = buffer.read(cx).snapshot();
+        assert_balanced_json_bracket_pairs(&snapshot, &generated, seed, "balanced json");
+    }
+}
+
+/// Large stress test: generates a file on the order of tens of thousands of lines with
+/// more than a hundred thousand bracket pairs and verifies that every pair is matched
+/// exactly once and carries its correct nesting depth.
+///
+/// Run manually with:
+///
+/// ```sh
+/// cargo test -p language --lib bracket_ranges_on_generated_large_json -- --ignored --nocapture
+/// ```
+#[gpui::test]
+#[ignore]
+fn test_bracket_ranges_on_generated_large_json(cx: &mut App) {
+    let seed = 0xB1A6_B1A6_u64;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let generation_started = std::time::Instant::now();
+    let generated = generate_balanced_json(&mut rng, 45_000, 5, 0.12);
+    let generation_elapsed = generation_started.elapsed();
+
+    let line_count = generated.text.lines().count();
+    let pair_count = generated.pairs.len();
+    assert!(
+        line_count > 30_000 && pair_count > 100_000,
+        "fixture should be large; got {line_count} lines and {pair_count} pairs"
+    );
+
+    let parse_started = std::time::Instant::now();
+    let buffer = cx.new(|cx| {
+        let mut buffer = Buffer::local(generated.text.clone(), cx);
+        // Parse synchronously: such a large document would otherwise still be parsing
+        // in the background when the queries run.
+        buffer.set_sync_parse_timeout(Some(std::time::Duration::from_secs(120)));
+        buffer.with_language(json_lang(), cx)
+    });
+    let snapshot = buffer.read(cx).snapshot();
+    let parse_elapsed = parse_started.elapsed();
+
+    println!(
+        "fixture: {pair_count} pairs, {line_count} lines, {} bytes; generation {generation_elapsed:?}, parse {parse_elapsed:?}",
+        snapshot.len()
+    );
+
+    let started = std::time::Instant::now();
+    assert_balanced_json_bracket_pairs(&snapshot, &generated, seed, "large json");
+    println!(
+        "matched {pair_count} bracket pairs across {line_count} lines in {:?}",
+        started.elapsed()
+    );
+}
+
+#[gpui::test]
+#[ignore]
+fn bench_bracket_ranges_query_scaling(cx: &mut App) {
+    let mut rng = StdRng::seed_from_u64(0xB1A6_B1A6_u64);
+    let generated = generate_balanced_json(&mut rng, 45_000, 5, 0.12);
+    let buffer = cx.new(|cx| {
+        let mut buffer = Buffer::local(generated.text.clone(), cx);
+        buffer.set_sync_parse_timeout(Some(std::time::Duration::from_secs(120)));
+        buffer.with_language(json_lang(), cx)
+    });
+    let snapshot = buffer.read(cx).snapshot();
+    println!(
+        "fixture: len={} lines={} pairs={}",
+        snapshot.len(),
+        snapshot.max_point().row,
+        generated.pairs.len()
+    );
+
+    // Interactive-shaped query: the rows around the middle of the document.
+    let middle_row = snapshot.max_point().row / 2;
+    let middle_start = snapshot.point_to_offset(Point::new(middle_row, 0));
+    let middle_end = snapshot.point_to_offset(Point::new(middle_row + 50, 0));
+    let expected_in_range = generated
+        .pairs
+        .iter()
+        .filter(|(open, close, _)| open.start < middle_end && close.end > middle_start)
+        .count();
+    let started = std::time::Instant::now();
+    let matches = snapshot.fetch_bracket_ranges(middle_start..middle_end, None);
+    let returned = matches.values().map(|m| m.len()).sum::<usize>();
+    let mut unique = matches
+        .values()
+        .flatten()
+        .filter(|m| {
+            matches!(
+                snapshot.chars_at(m.open_range.start).next(),
+                Some('[' | '{')
+            )
+        })
+        .map(|m| (m.open_range.start, m.close_range.start))
+        .collect::<Vec<_>>();
+    unique.sort_unstable();
+    unique.dedup();
+    println!(
+        "50-row range: {returned} matches ({} unique brackets, {expected_in_range} expected) in {:?}",
+        unique.len(),
+        started.elapsed()
+    );
+
+    // Whole-document query, the worst case.
+    let started = std::time::Instant::now();
+    let matches = snapshot.fetch_bracket_ranges(0..snapshot.len(), None);
+    println!(
+        "whole document: {} matches in {:?}",
+        matches.values().map(|m| m.len()).sum::<usize>(),
+        started.elapsed()
+    );
+
+    // A code-shaped fixture (many top-level functions instead of one huge array) to
+    // check how much of the query cost depends on the document's shape.
+    let mut rust_text = String::with_capacity(4 << 20);
+    for index in 0..5_000 {
+        rust_text.push_str(&format!(
+            "fn function_{index}() {{\n    let value = call({index},\n        {index});\n    if flag {{\n        inner();\n    }}\n}}\n"
+        ));
+    }
+    let rust_buffer = cx.new(|cx| {
+        let mut buffer = Buffer::local(rust_text.clone(), cx);
+        buffer.set_sync_parse_timeout(Some(std::time::Duration::from_secs(120)));
+        buffer.with_language(rust_lang(), cx)
+    });
+    let rust_snapshot = rust_buffer.read(cx).snapshot();
+    println!(
+        "rust fixture: len={} lines={}",
+        rust_snapshot.len(),
+        rust_snapshot.max_point().row
+    );
+    let middle_row = rust_snapshot.max_point().row / 2;
+    let middle_start = rust_snapshot.point_to_offset(Point::new(middle_row, 0));
+    let middle_end = rust_snapshot.point_to_offset(Point::new(middle_row + 50, 0));
+    let started = std::time::Instant::now();
+    let matches = rust_snapshot.fetch_bracket_ranges(middle_start..middle_end, None);
+    println!(
+        "rust 50-row range: {} matches in {:?}",
+        matches.values().map(|m| m.len()).sum::<usize>(),
+        started.elapsed()
+    );
+    let started = std::time::Instant::now();
+    let matches = rust_snapshot.fetch_bracket_ranges(0..rust_snapshot.len(), None);
+    println!(
+        "rust whole document: {} matches in {:?}",
+        matches.values().map(|m| m.len()).sum::<usize>(),
+        started.elapsed()
+    );
+}
+
+#[gpui::test]
+fn test_bracket_ranges_on_random_unbalanced_input_never_panics(cx: &mut App) {
+    let alphabet = [
+        '{', '}', '[', ']', '(', ')', '"', '\'', '<', '>', 'a', 'b', ' ', '\n', ',', ';', '/', '*',
+    ];
+    let mut rng = StdRng::seed_from_u64(0xBADC0DE);
+
+    for iteration in 0..40 {
+        let len = rng.random_range(0..3_000);
+        let mut text = String::new();
+        for _ in 0..len {
+            text.push(alphabet[rng.random_range(0..alphabet.len())]);
+        }
+
+        let buffer = cx.new(|cx| {
+            let mut buffer = Buffer::local(text.clone(), cx);
+            buffer.set_sync_parse_timeout(Some(Duration::from_secs(10)));
+            buffer.with_language(c_lang(), cx)
+        });
+        let snapshot = buffer.read(cx).snapshot();
+        let matches = snapshot
+            .all_bracket_ranges(0..snapshot.len())
+            .collect::<Vec<_>>();
+
+        for bracket_match in matches {
+            assert!(
+                bracket_match.open_range.start <= bracket_match.open_range.end,
+                "iteration {iteration}: inverted opening delimiter {:?}",
+                bracket_match
+            );
+            assert!(
+                bracket_match.open_range.end <= bracket_match.close_range.start,
+                "iteration {iteration}: opening delimiter after closing delimiter {:?}",
+                bracket_match
+            );
+            assert!(
+                bracket_match.close_range.start <= bracket_match.close_range.end,
+                "iteration {iteration}: inverted closing delimiter {:?}",
+                bracket_match
+            );
+            assert!(
+                bracket_match.close_range.end <= snapshot.len(),
+                "iteration {iteration}: delimiter out of bounds {:?}",
+                bracket_match
+            );
+        }
     }
 }
 
