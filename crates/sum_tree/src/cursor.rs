@@ -1,7 +1,6 @@
 use super::*;
 use heapless::Vec as ArrayVec;
 use std::{cmp::Ordering, mem, sync::Arc};
-use ztracing::instrument;
 
 #[derive(Clone)]
 struct StackEntry<'a, T: Item, D> {
@@ -218,7 +217,6 @@ where
     /// If the cursor has not been positioned (or if it has been reset), it
     /// moves to the last item in the tree instead.
     #[track_caller]
-    #[instrument(skip_all)]
     pub fn prev(&mut self) {
         self.search_backward(|_| true)
     }
@@ -419,7 +417,6 @@ where
     /// In particular, note that the return value does **not** indicate whether
     /// the cursor is attached to an item or not.
     #[track_caller]
-    #[instrument(skip_all)]
     pub fn seek<Target>(&mut self, pos: &Target, bias: Bias) -> bool
     where
         Target: SeekTarget<'a, T::Summary, D>,
@@ -439,7 +436,6 @@ where
     ///
     /// If the target position compares less than the cursor's current position.
     #[track_caller]
-    #[instrument(skip_all)]
     pub fn seek_forward<Target>(&mut self, pos: &Target, bias: Bias) -> bool
     where
         Target: SeekTarget<'a, T::Summary, D>,
@@ -486,7 +482,6 @@ where
     /// See `crate::tests::test_seek_return_values` for a survey of the return
     /// value in different scenarios.
     #[track_caller]
-    #[instrument(skip_all)]
     fn seek_internal(
         &mut self,
         target: &dyn SeekTarget<'a, T::Summary, D>,

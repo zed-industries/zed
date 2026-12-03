@@ -371,6 +371,7 @@
       "cmd-alt-'": "agent::ToggleThinkingEffortMenu",
       "ctrl-'": "agent::CycleThinkingEffort",
       "cmd-alt-.": "agent::ToggleFastMode",
+      "ctrl-alt-]": "agent::CycleResponseSpeed",
     },
   },
   {
@@ -827,6 +828,8 @@
     "bindings": {
       "ctrl-tab": "agents_sidebar::ToggleThreadSwitcher",
       "ctrl-shift-tab": ["agents_sidebar::ToggleThreadSwitcher", { "select_last": true }],
+      "ctrl-up": "menu::SelectPrevious",
+      "ctrl-down": "menu::SelectNext",
     },
   },
   {
@@ -1096,6 +1099,7 @@
     "context": "ProjectPanel && not_editing",
     "use_key_equivalents": true,
     "bindings": {
+      "cmd-y": "project_panel::QuickLook",
       "space": "project_panel::Open",
     },
   },

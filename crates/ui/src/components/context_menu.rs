@@ -6,10 +6,11 @@ use crate::{
 };
 use gpui::{
     Action, Anchor, AnchoredPositionMode, AnyElement, AnyView, App, Bounds, DismissEvent, Entity,
-    EventEmitter, FocusHandle, Focusable, HoverListenerMode, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, Role, Size, Subscription, TaskExt, anchored, canvas, deferred,
-    point, prelude::*, px, relative,
+    EventEmitter, FocusHandle, Focusable, HoverListenerMode, KeyContext, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, Role, Size, Subscription, TaskExt, WeakEntity,
+    anchored, canvas, deferred, point, prelude::*, px, relative,
 };
+use gpui_util::ResultExt as _;
 use menu::{SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious};
 use std::{
     cell::{Cell, RefCell},
@@ -52,8 +53,6 @@ enum HoverTarget {
 pub enum ContextMenuItem {
     Separator,
     Header(SharedString),
-    /// title, link_label, link_url
-    HeaderWithLink(SharedString, SharedString, SharedString), // This could be folded into header
     Label(SharedString),
     Entry(ContextMenuEntry),
     CustomEntry {
@@ -289,12 +288,16 @@ pub struct ContextMenu {
     clicked: bool,
     end_slot_action: Option<Box<dyn Action>>,
     key_context: SharedString,
+    parent_key_context: Option<KeyContext>,
+    isolate_submenu_key_context: bool,
     _on_blur_subscription: Option<Subscription>,
     keep_open_on_confirm: bool,
     rebuild_parent_on_confirm: bool,
     fixed_width: Option<DefiniteLength>,
     spacing: ListItemSpacing,
-    main_menu: Option<Entity<ContextMenu>>,
+    // The parent owns the open submenu. A strong back-reference would keep both alive
+    // when the parent is dismissed without first closing its submenu.
+    main_menu: Option<WeakEntity<ContextMenu>>,
     main_menu_observed_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     // Docs aide-related fields
     documentation_aside: Option<(usize, DocumentationAside)>,
@@ -425,6 +428,8 @@ impl ContextMenu {
                     clicked: false,
                     end_slot_action: None,
                     key_context: "menu".into(),
+                    parent_key_context: None,
+                    isolate_submenu_key_context: false,
                     _on_blur_subscription: Some(_on_blur_subscription),
                     keep_open_on_confirm: true,
                     rebuild_parent_on_confirm: false,
@@ -468,6 +473,8 @@ impl ContextMenu {
                 clicked: false,
                 end_slot_action: None,
                 key_context: "menu".into(),
+                parent_key_context: None,
+                isolate_submenu_key_context: false,
                 _on_blur_subscription: None,
                 keep_open_on_confirm: self.keep_open_on_confirm,
                 rebuild_parent_on_confirm: self.rebuild_parent_on_confirm,
@@ -520,6 +527,8 @@ impl ContextMenu {
         self.action_context = new_menu.action_context;
         self.end_slot_action = new_menu.end_slot_action;
         self.key_context = new_menu.key_context;
+        self.parent_key_context = new_menu.parent_key_context;
+        self.isolate_submenu_key_context = new_menu.isolate_submenu_key_context;
         self.keep_open_on_confirm = new_menu.keep_open_on_confirm;
         self.rebuild_parent_on_confirm = new_menu.rebuild_parent_on_confirm;
         self.fixed_width = new_menu.fixed_width;
@@ -584,20 +593,6 @@ impl ContextMenu {
 
     pub fn header(mut self, title: impl Into<SharedString>) -> Self {
         self.items.push(ContextMenuItem::Header(title.into()));
-        self
-    }
-
-    pub fn header_with_link(
-        mut self,
-        title: impl Into<SharedString>,
-        link_label: impl Into<SharedString>,
-        link_url: impl Into<SharedString>,
-    ) -> Self {
-        self.items.push(ContextMenuItem::HeaderWithLink(
-            title.into(),
-            link_label.into(),
-            link_url.into(),
-        ));
         self
     }
 
@@ -781,21 +776,6 @@ impl ContextMenu {
         self
     }
 
-    pub fn custom_entry_with_docs(
-        mut self,
-        entry_render: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
-        handler: impl Fn(&mut Window, &mut App) + 'static,
-        documentation_aside: Option<DocumentationAside>,
-    ) -> Self {
-        self.items.push(ContextMenuItem::CustomEntry {
-            entry_render: Box::new(entry_render),
-            handler: Rc::new(move |_, window, cx| handler(window, cx)),
-            selectable: true,
-            documentation_aside,
-        });
-        self
-    }
-
     pub fn selectable(mut self, selectable: bool) -> Self {
         if let Some(ContextMenuItem::CustomEntry {
             selectable: entry_selectable,
@@ -974,19 +954,6 @@ impl ContextMenu {
         self
     }
 
-    pub fn trigger_end_slot_handler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.selected_index.and_then(|ix| self.items.get(ix)) else {
-            return;
-        };
-        let ContextMenuItem::Entry(entry) = entry else {
-            return;
-        };
-        let Some(handler) = entry.end_slot_handler.as_ref() else {
-            return;
-        };
-        handler(None, window, cx);
-    }
-
     pub fn embedded_view(mut self, view: impl Into<AnyView>) -> Self {
         self.items.push(ContextMenuItem::EmbeddedView(view.into()));
         self
@@ -1022,6 +989,23 @@ impl ContextMenu {
 
     pub fn key_context(mut self, context: impl Into<SharedString>) -> Self {
         self.key_context = context.into();
+        self
+    }
+
+    /// Adds an ancestor context so the focused menu's navigation bindings take precedence.
+    pub fn parent_key_context<C, E>(mut self, context: C) -> Self
+    where
+        C: TryInto<KeyContext, Error = E>,
+        E: std::fmt::Display,
+    {
+        self.parent_key_context = context.try_into().log_err();
+        self
+    }
+
+    /// Omits the parent key context while a submenu has focus so embedded inputs
+    /// do not inherit the parent menu's shortcuts.
+    pub fn isolate_submenu_key_context(mut self) -> Self {
+        self.isolate_submenu_key_context = true;
         self
     }
 
@@ -1141,6 +1125,7 @@ impl ContextMenu {
             if let Some(parent) = self
                 .main_menu
                 .as_ref()
+                .and_then(WeakEntity::upgrade)
                 .filter(|parent| parent.read(cx).builder.is_some())
             {
                 let parent = parent.downgrade();
@@ -1167,7 +1152,7 @@ impl ContextMenu {
             cx.emit(DismissEvent);
 
             // Restore keyboard focus to the parent menu so arrow keys / Escape / Enter work again.
-            if let Some(parent) = &self.main_menu {
+            if let Some(parent) = self.main_menu.as_ref().and_then(WeakEntity::upgrade) {
                 let parent_focus = parent.read(cx).focus_handle.clone();
 
                 parent.update(cx, |parent, _cx| {
@@ -1329,7 +1314,7 @@ impl ContextMenu {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(parent) = &self.main_menu {
+        if let Some(parent) = self.main_menu.as_ref().and_then(WeakEntity::upgrade) {
             let entity_id = cx.entity_id();
             parent.update(cx, |parent, cx| {
                 let SubmenuState::Open(open) = &parent.submenu_state else {
@@ -1393,7 +1378,7 @@ impl ContextMenu {
 
     fn create_submenu(
         builder: Rc<dyn Fn(ContextMenu, &mut Window, &mut Context<ContextMenu>) -> ContextMenu>,
-        parent_entity: Entity<ContextMenu>,
+        parent_entity: WeakEntity<ContextMenu>,
         parent_depth: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1415,7 +1400,7 @@ impl ContextMenu {
 
     fn build_submenu(
         builder: Rc<dyn Fn(ContextMenu, &mut Window, &mut Context<ContextMenu>) -> ContextMenu>,
-        parent_entity: Entity<ContextMenu>,
+        parent_entity: WeakEntity<ContextMenu>,
         parent_depth: usize,
         window: &mut Window,
         cx: &mut App,
@@ -1439,6 +1424,8 @@ impl ContextMenu {
                 clicked: false,
                 end_slot_action: None,
                 key_context: "menu".into(),
+                parent_key_context: None,
+                isolate_submenu_key_context: false,
                 _on_blur_subscription: Some(_on_blur_subscription),
                 keep_open_on_confirm: false,
                 rebuild_parent_on_confirm: false,
@@ -1493,7 +1480,7 @@ impl ContextMenu {
         }
 
         let (submenu, dismiss_subscription) =
-            Self::create_submenu(builder, cx.entity(), self.submenu_depth, window, cx);
+            Self::create_submenu(builder, cx.weak_entity(), self.submenu_depth, window, cx);
 
         self.submenu_bounds.set(None);
         self.hover_target = HoverTarget::MainMenu;
@@ -1580,25 +1567,6 @@ impl ContextMenu {
             ContextMenuItem::Header(header) => ListSubHeader::new(header.clone())
                 .inset(true)
                 .into_any_element(),
-            ContextMenuItem::HeaderWithLink(header, label, url) => {
-                let url = url.clone();
-                let link_id = ElementId::Name(format!("link-{}", url).into());
-                ListSubHeader::new(header.clone())
-                    .inset(true)
-                    .end_slot(
-                        Button::new(link_id, label.clone())
-                            .color(Color::Muted)
-                            .label_size(LabelSize::Small)
-                            .size(ButtonSize::None)
-                            .style(ButtonStyle::Transparent)
-                            .on_click(move |_, _, cx| {
-                                let url = url.clone();
-                                cx.open_url(&url);
-                            })
-                            .into_any_element(),
-                    )
-                    .into_any_element()
-            }
             ContextMenuItem::Label(label) => ListItem::new(ix)
                 .inset(true)
                 .spacing(self.spacing)
@@ -1745,7 +1713,7 @@ impl ContextMenu {
                 if *hovered {
                     this.clear_selected();
                     this.suppress_focus_selection = true;
-                    window.focus(&this.focus_handle.clone(), cx);
+                    window.focus(&this.focus_handle, cx);
                     this.hover_target = HoverTarget::MainMenu;
                     if let Some(ContextMenuItem::Submenu(submenu)) = this.items.get(ix) {
                         if !submenu.disabled {
@@ -1781,7 +1749,7 @@ impl ContextMenu {
                         this.close_submenu(false, cx);
                         this.clear_selected();
                         this.suppress_focus_selection = true;
-                        window.focus(&this.focus_handle.clone(), cx);
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }
                 }
@@ -2113,12 +2081,11 @@ impl ContextMenu {
                             if *hovered {
                                 this.clear_selected();
                                 this.suppress_focus_selection = true;
-                                window.focus(&this.focus_handle.clone(), cx);
+                                window.focus(&this.focus_handle, cx);
 
                                 if let SubmenuState::Open(open_submenu) = &this.submenu_state {
                                     if open_submenu.item_index != ix {
                                         this.close_submenu(false, cx);
-                                        cx.notify();
                                     }
                                 }
                             }
@@ -2150,9 +2117,10 @@ impl ContextMenu {
                                     cx.notify();
                                 }
 
-                                if let Some(parent) = &this.main_menu {
+                                if let Some(parent) =
+                                    this.main_menu.as_ref().and_then(WeakEntity::upgrade)
+                                {
                                     let mouse_pos = window.mouse_position();
-                                    let parent_clone = parent.clone();
 
                                     if *hovered {
                                         parent.update(cx, |parent, _| {
@@ -2160,7 +2128,7 @@ impl ContextMenu {
                                             parent.hover_target = HoverTarget::Submenu;
                                         });
                                     } else {
-                                        parent_clone.update(cx, |parent, cx| {
+                                        parent.update(cx, |parent, cx| {
                                             if matches!(
                                                 &parent.submenu_state,
                                                 SubmenuState::Open(_)
@@ -2343,6 +2311,8 @@ impl ContextMenu {
             clicked: false,
             end_slot_action: None,
             key_context: SharedString::from("menu"),
+            parent_key_context: None,
+            isolate_submenu_key_context: false,
             _on_blur_subscription: Some(_on_blur_subscription),
             keep_open_on_confirm: false,
             rebuild_parent_on_confirm: false,
@@ -2369,7 +2339,6 @@ impl ContextMenuItem {
     fn is_selectable(&self) -> bool {
         match self {
             ContextMenuItem::Header(_)
-            | ContextMenuItem::HeaderWithLink(_, _, _)
             | ContextMenuItem::Separator
             | ContextMenuItem::Label { .. }
             | ContextMenuItem::EmbeddedView(_) => false,
@@ -2472,7 +2441,9 @@ impl Render for ContextMenu {
                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                             if *hovered {
                                 this.hover_target = HoverTarget::MainMenu;
-                                if let Some(parent) = &this.main_menu {
+                                if let Some(parent) =
+                                    this.main_menu.as_ref().and_then(WeakEntity::upgrade)
+                                {
                                     parent.update(cx, |parent, _| {
                                         parent.hover_target = HoverTarget::Submenu;
                                     });
@@ -2489,7 +2460,9 @@ impl Render for ContextMenu {
                                     }
                                 }
 
-                                if let Some(parent) = &this.main_menu {
+                                if let Some(parent) =
+                                    this.main_menu.as_ref().and_then(WeakEntity::upgrade)
+                                {
                                     let parent = parent.read(cx);
                                     let overridden_by_parent_trigger = match &parent.submenu_state {
                                         SubmenuState::Open(open_submenu) => parent
@@ -2554,6 +2527,17 @@ impl Render for ContextMenu {
             window.focus(focus_target, cx);
         }
 
+        // Submenus stay inside `self.focus_handle` in the dispatch tree so menu
+        // hosts keep treating submenu focus as inside the menu on dismissal, while
+        // omitting `parent_key_context` while a submenu holds focus isolates it.
+        let isolate_parent_key_context = self.isolate_submenu_key_context
+            && matches!(&self.submenu_state, SubmenuState::Open(_))
+            && !self.focus_handle.is_focused(window);
+        let parent_key_context = self
+            .parent_key_context
+            .clone()
+            .filter(|_| !isolate_parent_key_context);
+
         if is_wide_window {
             let menu_bounds = self.main_menu_observed_bounds.get();
             let trigger_bounds = self
@@ -2571,6 +2555,9 @@ impl Render for ContextMenu {
             };
 
             div()
+                .when_some(parent_key_context, |this, context| {
+                    this.key_context(context)
+                })
                 .relative()
                 .child(render_menu(cx, window))
                 // Only render the aside once we have trigger bounds to avoid flicker.
@@ -2591,6 +2578,9 @@ impl Render for ContextMenu {
                 })
         } else {
             v_flex()
+                .when_some(parent_key_context, |this, context| {
+                    this.key_context(context)
+                })
                 .w_full()
                 .relative()
                 .gap_1()
@@ -2657,6 +2647,66 @@ mod tests {
             SubmenuState::Open(open) => open.entity.clone(),
             SubmenuState::Closed => panic!("submenu should be open"),
         })
+    }
+
+    #[gpui::test]
+    fn parent_key_context_preserves_menu_navigation(cx: &mut TestAppContext) {
+        let (menu, mut visual) = submenu_test_window(cx, |window, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("down", SelectNext, Some("menu")),
+                gpui::KeyBinding::new("up", SelectPrevious, Some("menu")),
+                gpui::KeyBinding::new("down", SelectFirst, Some("ListContext")),
+                gpui::KeyBinding::new("shift-x", SelectLast, Some("ListContext")),
+            ]);
+            ContextMenu::build_persistent(window, cx, |menu, _, _| {
+                menu.parent_key_context("ListContext")
+                    .entry("First", None, |_, _| {})
+                    .entry("Second", None, |_, _| {})
+            })
+        });
+        menu.update_in(&mut visual, |menu, window, cx| {
+            menu.focus_handle(cx).focus(window, cx);
+        });
+        visual.dispatch_action(SelectFirst);
+        visual.simulate_keystrokes("down");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(1))
+        });
+
+        visual.simulate_keystrokes("up");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(0))
+        });
+
+        visual.simulate_keystrokes("shift-x");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(1))
+        });
+        visual.dispatch_action(menu::Confirm);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|window, _| {
+            assert!(
+                window
+                    .context_stack()
+                    .iter()
+                    .any(|context| context.contains("ListContext"))
+            );
+            assert!(
+                window
+                    .context_stack()
+                    .last()
+                    .expect("menu context")
+                    .contains("menu")
+            );
+        });
+        visual.simulate_keystrokes("up");
+        visual.run_until_parked();
+        menu.read_with(&visual, |menu, _| {
+            assert_eq!(menu.selected_index(), Some(0))
+        });
     }
 
     #[gpui::test]
@@ -3795,5 +3845,92 @@ mod tests {
                 "Should wrap around to first selectable entry"
             );
         });
+    }
+
+    #[gpui::test]
+    fn isolate_submenu_key_context_preserves_parent_menu_and_isolates_submenu(
+        cx: &mut TestAppContext,
+    ) {
+        for isolate in [false, true] {
+            let content_focus = cx.update(|cx| cx.focus_handle());
+            let content_bounds = Rc::new(Cell::new(None));
+            let (menu, mut visual) = submenu_test_window(cx, {
+                let content_focus = content_focus.clone();
+                move |window, cx| {
+                    cx.bind_keys([
+                        gpui::KeyBinding::new("down", SelectNext, Some("menu")),
+                        gpui::KeyBinding::new("up", SelectPrevious, Some("menu")),
+                        gpui::KeyBinding::new("j", SelectNext, Some("ListContext")),
+                        gpui::KeyBinding::new("k", SelectPrevious, Some("ListContext")),
+                        gpui::KeyBinding::new("shift-x", SelectLast, Some("ListContext")),
+                    ]);
+                    ContextMenu::build(window, cx, move |menu, _, _| {
+                        let menu = menu
+                            .parent_key_context("ListContext")
+                            .entry("First", None, |_, _| {})
+                            .submenu("Search", move |submenu, _, cx| {
+                                let view = cx.new(|_| EmbeddedTestView {
+                                    focus_handle: content_focus.clone(),
+                                    bounds: content_bounds.clone(),
+                                });
+                                submenu
+                                    .embedded_view(view)
+                                    .focus_content(content_focus.clone())
+                            });
+                        if isolate {
+                            menu.isolate_submenu_key_context()
+                        } else {
+                            menu
+                        }
+                    })
+                }
+            });
+
+            menu.update_in(&mut visual, |menu, window, cx| {
+                menu.focus_handle(cx).focus(window, cx);
+            });
+            draw_frames(&mut visual);
+
+            visual.dispatch_action(SelectFirst);
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(0))
+            });
+            visual.simulate_keystrokes("j");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(1))
+            });
+            visual.simulate_keystrokes("k");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(0))
+            });
+            visual.simulate_keystrokes("shift-x");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(1))
+            });
+
+            visual.dispatch_action(SelectChild);
+            draw_frames(&mut visual);
+
+            visual.update(|window, _| {
+                assert!(content_focus.is_focused(window));
+                let stack = window.context_stack();
+                assert_eq!(
+                    stack.iter().any(|ctx| ctx.contains("ListContext")),
+                    !isolate,
+                    "unexpected ListContext presence for isolate={isolate}: {stack:?}"
+                );
+            });
+
+            visual.dispatch_action(SelectParent);
+            draw_frames(&mut visual);
+
+            visual.update(|window, cx| {
+                assert!(menu.focus_handle(cx).is_focused(window));
+            });
+            visual.simulate_keystrokes("k");
+            menu.read_with(&visual, |menu, _| {
+                assert_eq!(menu.selected_index(), Some(0))
+            });
+        }
     }
 }
