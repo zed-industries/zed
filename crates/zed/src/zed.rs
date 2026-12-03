@@ -9010,6 +9010,45 @@ mod tests {
         app_state
     }
 
+    #[gpui::test]
+    async fn test_startup_request_gate_waits_for_restored_project(cx: &mut TestAppContext) {
+        let app_state = save_session_with_a_project_tab(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |settings, cx| {
+                settings.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(SaturatingBool(true));
+                });
+            });
+        });
+        let (mut ready, _subscription) =
+            cx.update(|cx| crate::observe_first_ready_workspace(true, cx));
+        let mut async_cx = cx.to_async();
+        let saved = crate::restorable_workspaces(&mut async_cx, &app_state)
+            .await
+            .unwrap()
+            .remove(0);
+        let window = cx.update(|cx| {
+            workspace::create_workspace_window(&saved, app_state.clone(), cx).unwrap()
+        });
+        cx.run_until_parked();
+        assert_eq!(ready.try_recv().unwrap(), None);
+
+        workspace::restore_local_workspace_in_window(
+            window,
+            &saved,
+            app_state.clone(),
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ready.try_recv().unwrap(), Some(()));
+
+        let (request, _cli) = cli_request(&[path!("/project")], cli::OpenBehavior::ExistingWindow);
+        cx.update(|cx| crate::handle_open_request(request, app_state, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), vec![window.into()]);
+    }
+
     async fn save_session_without_folders(cx: &mut TestAppContext) -> Arc<AppState> {
         let app_state = init_startup_test(cx).await;
         app_state

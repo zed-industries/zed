@@ -967,13 +967,8 @@ fn main() {
             }),
         };
 
-        let (first_window_tx, first_window_rx) = oneshot::channel::<()>();
-        let first_window_tx = Rc::new(RefCell::new(Some(first_window_tx)));
-        let _first_window_subscription = cx.observe_new::<MultiWorkspace>(move |_, _, _| {
-            if runs_full_restore && let Some(tx) = first_window_tx.borrow_mut().take() {
-                tx.send(()).ok();
-            }
-        });
+        let (first_workspace_ready, workspace_observer) =
+            observe_first_ready_workspace(runs_full_restore, cx);
 
         let restore_finished = cx.background_spawn(restore_task).shared();
 
@@ -998,15 +993,16 @@ fn main() {
         component_preview::init(app_state.clone(), cx);
 
         cx.spawn(async move |cx| {
-            let _first_window_subscription = _first_window_subscription;
-            let first_window_placed = first_window_rx.shared();
+            let _workspace_observer = workspace_observer;
+            let first_workspace_ready = first_workspace_ready.shared();
+
             while let Some(urls) = open_rx.next().await {
                 // On a macOS cold launch, `zed <path>` arrives here after startup already
-                // began restoring the session, so wait for a restored window to exist before
-                // matching. Otherwise this open sees no windows and spawns a redundant one (#61346).
+                // began restoring the session. Wait until a restored workspace can match its
+                // project roots, or the request can create a redundant window (#61346).
                 futures::select_biased! {
                     _ = restore_finished.clone() => {}
-                    _ = first_window_placed.clone() => {}
+                    _ = first_workspace_ready.clone() => {}
                 }
                 cx.update(|cx| {
                     if let Some(request) = OpenRequest::parse(urls, cx).log_err() {
@@ -1017,6 +1013,40 @@ fn main() {
         })
         .detach();
     });
+}
+
+fn observe_first_ready_workspace(
+    runs_full_restore: bool,
+    cx: &App,
+) -> (oneshot::Receiver<()>, gpui::Subscription) {
+    let (sender, ready) = oneshot::channel();
+    let sender = Rc::new(RefCell::new(Some(sender)));
+    let subscription = cx.observe_new::<MultiWorkspace>(move |multi_workspace, _, cx| {
+        if !runs_full_restore || sender.borrow().is_none() {
+            return;
+        }
+        if multi_workspace.database_id(cx).is_some() {
+            if let Some(sender) = sender.borrow_mut().take() {
+                sender.send(()).ok();
+            }
+        } else {
+            // REVIEW: Startup placeholders are visible before their saved roots
+            // exist. Release queued requests when the real workspace takes over.
+            let sender = sender.clone();
+            cx.subscribe_self(move |multi_workspace, event, cx| {
+                if matches!(
+                    event,
+                    workspace::MultiWorkspaceEvent::ActiveWorkspaceChanged { .. }
+                ) && multi_workspace.database_id(cx).is_some()
+                    && let Some(sender) = sender.borrow_mut().take()
+                {
+                    sender.send(()).ok();
+                }
+            })
+            .detach();
+        }
+    });
+    (ready, subscription)
 }
 
 const STARTUP_RESTORE_WAIT: Duration = Duration::from_secs(5);
