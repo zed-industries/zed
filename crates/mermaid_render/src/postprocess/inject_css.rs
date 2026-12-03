@@ -204,7 +204,8 @@ fn blend_over_background(
 fn accent_css(theme: &MermaidTheme, is_flowchart: bool) -> String {
     let mut css = String::with_capacity(theme.accent_colors.len() * 420);
     let text = crate::css_color(theme.text_color);
-    // Flowchart classDef and style declarations are emitted as inline styles.
+    // Flowchart classDef fills are plain CSS rules and `style` fills are inline
+    // styles, both of which an `!important` declaration would override.
     let priority = if is_flowchart { "" } else { " !important" };
 
     for (i, accent) in theme.accent_colors.iter().enumerate() {
@@ -221,7 +222,7 @@ fn accent_css(theme: &MermaidTheme, is_flowchart: bool) -> String {
              rect{class}, path{class}, circle{class}, polygon{class}, ellipse{class} \
              {{ fill: {fill}{priority}; stroke: {stroke}{priority}; }}\n\
              {class} text, {class} tspan, text{class}, tspan{class} \
-             {{ fill: {text} !important; }}\n",
+             {{ fill: {text}{priority}; }}\n",
         )
         .expect("write to String cannot fail");
     }

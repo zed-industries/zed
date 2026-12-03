@@ -34,6 +34,10 @@ struct ElementFixup<I> {
     font_family_css: String,
     svg_seen: bool,
     skip_rect_depth: usize,
+    // Flowchart labels carry an explicit `fill` presentation attribute, but any
+    // author rule (including merman's own) overrides it. Promote it to an inline
+    // style so `classDef ... color:` survives.
+    promote_text_fill: bool,
 }
 
 fn rewrite_attr<'a>(
@@ -202,14 +206,21 @@ impl<'a, I: Iterator<Item = Result<Event<'a>>>> ElementFixup<I> {
         let tag = std::str::from_utf8(name.as_ref())?;
         let mut new_elem = BytesStart::new(tag.to_owned());
         let mut has_font_family = false;
-        let mut has_style = false;
+        let mut style: Option<String> = None;
+        let mut promoted_fill: Option<String> = None;
 
         for attr in e.attributes() {
             let attr = attr?;
             match attr.key.local_name().as_ref() {
                 b"fill" if fix_fill => {
                     let val = attr.normalized_value(XmlVersion::Implicit1_0)?;
-                    if is_hardcoded_text_fill(&val) {
+                    if self.promote_text_fill {
+                        promoted_fill = Some(if is_hardcoded_text_fill(&val) {
+                            self.text_color_css.clone()
+                        } else {
+                            val.into_owned()
+                        });
+                    } else if is_hardcoded_text_fill(&val) {
                         new_elem.push_attribute(("fill", self.text_color_css.as_str()));
                     } else {
                         new_elem.push_attribute(attr);
@@ -220,21 +231,22 @@ impl<'a, I: Iterator<Item = Result<Event<'a>>>> ElementFixup<I> {
                     new_elem.push_attribute(("font-family", self.font_family_css.as_str()));
                 }
                 b"style" => {
-                    has_style = true;
-                    let style = attr.normalized_value(XmlVersion::Implicit1_0)?;
-                    let style = rewrite_font_style(&style, &self.font_family_css);
-                    new_elem.push_attribute(("style", style.as_ref()));
+                    let style_value = attr.normalized_value(XmlVersion::Implicit1_0)?;
+                    style =
+                        Some(rewrite_font_style(&style_value, &self.font_family_css).into_owned());
                 }
                 _ => new_elem.push_attribute(attr),
             }
         }
 
+        let mut style = style.unwrap_or_else(|| font_style(&self.font_family_css));
+        if let Some(fill) = promoted_fill {
+            write!(style, "fill: {fill};").expect("write to String cannot fail");
+        }
+        new_elem.push_attribute(("style", style.as_str()));
+
         if !has_font_family {
             new_elem.push_attribute(("font-family", self.font_family_css.as_str()));
-        }
-        if !has_style {
-            let style = font_style(&self.font_family_css);
-            new_elem.push_attribute(("style", style.as_str()));
         }
 
         Ok(new_elem)
@@ -306,6 +318,7 @@ impl<'a, I: Iterator<Item = Result<Event<'a>>>> Iterator for ElementFixup<I> {
 pub(super) fn process<'a>(
     events: impl Iterator<Item = Result<Event<'a>>>,
     theme: &MermaidTheme,
+    is_flowchart: bool,
 ) -> impl Iterator<Item = Result<Event<'a>>> {
     ElementFixup {
         inner: events,
@@ -314,5 +327,6 @@ pub(super) fn process<'a>(
         font_family_css: theme.font_family.clone(),
         svg_seen: false,
         skip_rect_depth: 0,
+        promote_text_fill: is_flowchart,
     }
 }

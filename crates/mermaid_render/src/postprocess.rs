@@ -39,7 +39,7 @@ pub(super) fn postprocess(svg: &str, theme: &MermaidTheme) -> Result<String> {
     // those fallback labels, but drops any that merely duplicate a native
     // <text> (e.g. user journey renders some labels both ways).
     let events = strip_foreignobject::process(events, svg);
-    let events = element_fixup::process(events, theme);
+    let events = element_fixup::process(events, theme, is_flowchart);
 
     let events = accent_colors::process(events, theme);
     let events = inject_css::process(events, theme, &svg_id, is_flowchart);

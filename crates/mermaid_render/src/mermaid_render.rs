@@ -197,11 +197,19 @@ mod tests {
         };
         let source = "flowchart LR\n\
             A[Class color]:::red --> B[Inline color] --> C[Theme color]\n\
-            classDef red fill:#ff8a80,stroke:#a00000\n\
+            classDef red fill:#ff8a80,stroke:#a00000,color:#00ff00\n\
             style B fill:#82b1ff,stroke:#0000a0";
         let svg = render_to_svg(source, &theme).expect("render failed");
-        let tree =
-            usvg::Tree::from_str(&svg, &usvg::Options::default()).expect("SVG parsing failed");
+        let mut db = usvg::fontdb::Database::new();
+        db.load_font_data(
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf").to_vec(),
+        );
+        db.set_sans_serif_family("IBM Plex Sans");
+        let options = usvg::Options {
+            fontdb: std::sync::Arc::new(db),
+            ..Default::default()
+        };
+        let tree = usvg::Tree::from_str(&svg, &options).expect("SVG parsing failed");
 
         let mut fills = Vec::new();
         let mut strokes = Vec::new();
@@ -218,6 +226,18 @@ mod tests {
             usvg::Color::new_rgb(0, 0, 0xa0),
         ] {
             assert!(strokes.contains(&expected), "missing stroke {expected:?}");
+        }
+
+        let mut text_fills = Vec::new();
+        collect_text_fills(tree.root(), &mut text_fills);
+        for expected in [
+            usvg::Color::new_rgb(0x00, 0xff, 0x00),
+            usvg::Color::new_rgb(0x0f, 0x17, 0x2a),
+        ] {
+            assert!(
+                text_fills.contains(&expected),
+                "missing text fill {expected:?}"
+            );
         }
     }
 
@@ -264,6 +284,26 @@ mod tests {
                         && let usvg::Paint::Color(color) = stroke.paint()
                     {
                         strokes.push(*color);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_text_fills(group: &usvg::Group, fills: &mut Vec<usvg::Color>) {
+        for node in group.children() {
+            match node {
+                usvg::Node::Group(group) => collect_text_fills(group, fills),
+                usvg::Node::Text(text) => {
+                    for chunk in text.chunks() {
+                        for span in chunk.spans() {
+                            if let Some(fill) = span.fill()
+                                && let usvg::Paint::Color(color) = fill.paint()
+                            {
+                                fills.push(*color);
+                            }
+                        }
                     }
                 }
                 _ => {}
