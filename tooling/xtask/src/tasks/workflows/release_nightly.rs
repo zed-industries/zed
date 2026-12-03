@@ -150,6 +150,10 @@ fn update_nightly_tag_job(bundle: &ReleaseBundleJobs) -> NamedJob {
     NamedJob {
         name: "update_nightly_tag".to_owned(),
         job: steps::release_job(&bundle.jobs())
+            .cond(Expression::new(format!(
+                "{DEFAULT_REPOSITORY_OWNER_GUARD} && ({})",
+                bundle.required_jobs_succeeded(&[])
+            )))
             .runs_on(runners::LINUX_MEDIUM)
             .add_step(authenticate)
             .add_step(steps::checkout_repo().with_fetch_tags())

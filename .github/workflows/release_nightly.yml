@@ -653,7 +653,7 @@ jobs:
     - bundle_mac_x86_64
     - bundle_windows_aarch64
     - bundle_windows_x86_64
-    if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
+    if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions') && (!cancelled() && needs.bundle_linux_aarch64.result == 'success' && needs.bundle_linux_x86_64.result == 'success' && needs.build_static_bwrap_linux_aarch64.result == 'success' && needs.build_static_bwrap_linux_x86_64.result == 'success' && needs.bundle_mac_aarch64.result == 'success' && needs.bundle_mac_x86_64.result == 'success' && needs.bundle_windows_aarch64.result == 'success' && needs.bundle_windows_x86_64.result == 'success')
     runs-on: namespace-profile-4x8-ubuntu-2204
     steps:
     - id: generate-token
@@ -677,7 +677,7 @@ jobs:
     - name: ls -lR ./artifacts
       run: ls -lR ./artifacts
     - name: release::prep_release_artifacts
-      run: |-
+      run: |
         mkdir -p release-artifacts/
 
         mv ./artifacts/Zed-aarch64.dmg/Zed-aarch64.dmg release-artifacts/Zed-aarch64.dmg
@@ -688,13 +688,17 @@ jobs:
         mv ./artifacts/bwrap-linux-x86_64.gz/bwrap-linux-x86_64.gz release-artifacts/bwrap-linux-x86_64.gz
         mv ./artifacts/Zed-x86_64.exe/Zed-x86_64.exe release-artifacts/Zed-x86_64.exe
         mv ./artifacts/Zed-aarch64.exe/Zed-aarch64.exe release-artifacts/Zed-aarch64.exe
-        mv ./artifacts/zed-remote-server-freebsd-x86_64.gz/zed-remote-server-freebsd-x86_64.gz release-artifacts/zed-remote-server-freebsd-x86_64.gz
         mv ./artifacts/zed-remote-server-macos-aarch64.gz/zed-remote-server-macos-aarch64.gz release-artifacts/zed-remote-server-macos-aarch64.gz
         mv ./artifacts/zed-remote-server-macos-x86_64.gz/zed-remote-server-macos-x86_64.gz release-artifacts/zed-remote-server-macos-x86_64.gz
         mv ./artifacts/zed-remote-server-linux-aarch64.gz/zed-remote-server-linux-aarch64.gz release-artifacts/zed-remote-server-linux-aarch64.gz
         mv ./artifacts/zed-remote-server-linux-x86_64.gz/zed-remote-server-linux-x86_64.gz release-artifacts/zed-remote-server-linux-x86_64.gz
         mv ./artifacts/zed-remote-server-windows-aarch64.zip/zed-remote-server-windows-aarch64.zip release-artifacts/zed-remote-server-windows-aarch64.zip
         mv ./artifacts/zed-remote-server-windows-x86_64.zip/zed-remote-server-windows-x86_64.zip release-artifacts/zed-remote-server-windows-x86_64.zip
+        if [ -f ./artifacts/zed-remote-server-freebsd-x86_64.gz/zed-remote-server-freebsd-x86_64.gz ]; then
+            mv ./artifacts/zed-remote-server-freebsd-x86_64.gz/zed-remote-server-freebsd-x86_64.gz release-artifacts/zed-remote-server-freebsd-x86_64.gz
+        else
+            echo "::warning::Optional release asset zed-remote-server-freebsd-x86_64.gz is unavailable"
+        fi
     - name: ./script/upload-nightly
       run: ./script/upload-nightly
       env:

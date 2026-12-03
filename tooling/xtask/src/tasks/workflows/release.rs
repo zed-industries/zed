@@ -150,6 +150,20 @@ pub(crate) struct ReleaseBundleJobs {
 }
 
 impl ReleaseBundleJobs {
+    pub fn required_jobs_succeeded(&self, deps: &[&NamedJob]) -> String {
+        let conditions = deps
+            .iter()
+            .copied()
+            .chain(
+                self.jobs()
+                    .into_iter()
+                    .filter(|job| job.name != self.freebsd_x86_64.name),
+            )
+            .map(|job| format!("needs.{}.result == 'success'", job.name))
+            .collect::<Vec<_>>();
+        format!("!cancelled() && {}", conditions.join(" && "))
+    }
+
     pub fn jobs(&self) -> Vec<&NamedJob> {
         vec![
             &self.freebsd_x86_64,
@@ -370,7 +384,7 @@ fn compliance_check() -> (NamedJob, JobOutput) {
 }
 
 fn validate_release_assets(deps: &[&NamedJob]) -> NamedJob {
-    let expected_assets: Vec<String> = assets::all().iter().map(|a| format!("\"{a}\"")).collect();
+    let expected_assets: Vec<String> = assets::required().iter().map(|a| format!("\"{a}\"")).collect();
     let expected_assets_json = format!("[{}]", expected_assets.join(", "));
 
     let validation_script = formatdoc! {r#"
@@ -498,20 +512,31 @@ pub(crate) fn download_workflow_artifacts() -> DownloadArtifactStep {
 
 pub(crate) fn prep_release_artifacts() -> Step<Run> {
     let mut script_lines = vec!["mkdir -p release-artifacts/\n".to_string()];
-    for asset in assets::all() {
+    for asset in assets::required() {
         let mv_command = format!("mv ./artifacts/{asset}/{asset} release-artifacts/{asset}");
         script_lines.push(mv_command)
+    }
+    for asset in assets::optional() {
+        script_lines.push(formatdoc! {r#"
+            if [ -f ./artifacts/{asset}/{asset} ]; then
+                mv ./artifacts/{asset}/{asset} release-artifacts/{asset}
+            else
+                echo "::warning::Optional release asset {asset} is unavailable"
+            fi
+        "#});
     }
 
     named::bash(&script_lines.join("\n"))
 }
 
 fn upload_release_assets(deps: &[&NamedJob], bundle: &ReleaseBundleJobs) -> NamedJob {
+    let condition = bundle.required_jobs_succeeded(deps);
     let mut deps = deps.to_vec();
     deps.extend(bundle.jobs());
 
     named::job(
         dependant_job(&deps)
+            .cond(Expression::new(condition))
             .runs_on(runners::LINUX_MEDIUM)
             .permissions(Permissions::default().contents(Level::Write))
             .add_step(download_workflow_artifacts())

@@ -388,7 +388,11 @@ pub mod assets {
     pub const REMOTE_SERVER_WINDOWS_AARCH64: &str = "zed-remote-server-windows-aarch64.zip";
     pub const REMOTE_SERVER_WINDOWS_X86_64: &str = "zed-remote-server-windows-x86_64.zip";
 
-    pub fn all() -> Vec<&'static str> {
+    pub fn optional() -> Vec<&'static str> {
+        vec![REMOTE_SERVER_FREEBSD_X86_64]
+    }
+
+    pub fn required() -> Vec<&'static str> {
         vec![
             MAC_AARCH64,
             MAC_X86_64,
@@ -398,7 +402,6 @@ pub mod assets {
             BWRAP_LINUX_X86_64,
             WINDOWS_X86_64,
             WINDOWS_AARCH64,
-            REMOTE_SERVER_FREEBSD_X86_64,
             REMOTE_SERVER_MAC_AARCH64,
             REMOTE_SERVER_MAC_X86_64,
             REMOTE_SERVER_LINUX_AARCH64,
