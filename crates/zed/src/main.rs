@@ -1316,6 +1316,7 @@ async fn restore_local_windows(
             let fs = fs.clone();
             async move |cx| {
                 let mut multi_workspaces = restorable_workspaces(cx, &app_state).await?;
+                multi_workspaces.reverse();
                 if requested.joins_restored_windows {
                     multi_workspaces.sort_by_key(|multi_workspace| {
                         let roots = multi_workspace.active_workspace.paths.paths();

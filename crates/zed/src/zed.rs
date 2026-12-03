@@ -10941,7 +10941,7 @@ mod tests {
         let front_window_roots = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
             .await
             .unwrap()
-            .last()
+            .first()
             .unwrap()
             .active_workspace
             .paths
