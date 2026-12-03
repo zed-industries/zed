@@ -1311,14 +1311,11 @@ async fn restore_local_windows(
     cx: &mut AsyncApp,
 ) -> bool {
     let restore_on_startup = cx.update(|cx| WorkspaceSettings::get_global(cx).restore_on_startup);
-    if matches!(
+    let skip_unmatched_last_workspace = matches!(
         restore_on_startup,
         workspace::RestoreOnStartupBehavior::LastWorkspace
-    ) && !requested.paths.is_empty()
-    {
-        return true;
-    }
-
+    );
+    let has_requested_paths = !requested.paths.is_empty();
     let fs = app_state.fs.clone();
     let mut windows_to_restore = cx
         .spawn({
@@ -1336,25 +1333,47 @@ async fn restore_local_windows(
                     });
                 }
                 let mut windows_to_restore = Vec::new();
+                let mut request_matches_saved_workspace = false;
                 for multi_workspace in multi_workspaces {
+                    if skip_unmatched_last_workspace
+                        && matches!(
+                            &multi_workspace.active_workspace.location,
+                            SerializedWorkspaceLocation::Local
+                        )
+                        && requested.paths.iter().any(|requested_path| {
+                            multi_workspace
+                                .active_workspace
+                                .paths
+                                .paths()
+                                .iter()
+                                .any(|saved_path| requested_path.starts_with(saved_path))
+                        })
+                    {
+                        request_matches_saved_workspace = true;
+                    }
                     windows_to_restore.extend(
                         requested
                             .window_to_restore(fs.as_ref(), multi_workspace)
                             .await,
                     );
                 }
-                Some(windows_to_restore)
+                Some((windows_to_restore, request_matches_saved_workspace))
             }
         })
         .fuse();
-    let windows_to_restore = futures::select_biased! {
+    let (windows_to_restore, request_matches_saved_workspace) = futures::select_biased! {
         windows_to_restore = windows_to_restore => windows_to_restore,
         () = restore_wait => return false,
-    };
+    }
+    .unwrap_or_default();
+
+    if skip_unmatched_last_workspace && has_requested_paths && !request_matches_saved_workspace {
+        return true;
+    }
 
     let mut error_count = 0;
     let mut restored_in_time = true;
-    for multi_workspace in windows_to_restore.into_iter().flatten() {
+    for multi_workspace in windows_to_restore {
         let saved = multi_workspace.active_workspace;
         let state = multi_workspace.state;
         let restored_project = Rc::new(Cell::new(None));
