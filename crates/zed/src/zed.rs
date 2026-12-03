@@ -9276,6 +9276,49 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_last_workspace_startup_missing_file_preserves_saved_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "note.txt": "saved" }, "outside": {} }),
+            )
+            .await;
+        let window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_request(
+            &[path!("/outside/new.txt")],
+            cli::OpenBehavior::ExistingWindow,
+        );
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/folder"))],
+                vec![("".to_owned(), false), ("draft".to_owned(), true)],
+            )]
+        );
+    }
+
+    #[gpui::test]
     async fn test_last_workspace_startup_terminal_file_request_opens_only_requested_window(
         cx: &mut TestAppContext,
     ) {
