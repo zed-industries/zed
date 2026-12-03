@@ -13,7 +13,7 @@ use settings::{CommandAliasTarget, SettingsStore};
 
 #[derive(RegisterSetting)]
 pub struct WorkspaceSettings {
-    pub active_pane_modifiers: ActivePaneModifiers,
+    pub active_pane_modifiers: ActivePanelModifiers,
     pub active_panel_modifiers: ActivePanelModifiers,
     pub bottom_dock_layout: settings::BottomDockLayout,
     pub pane_split_direction_horizontal: settings::PaneSplitDirectionHorizontal,
@@ -69,7 +69,7 @@ pub struct FocusFollowsMouse {
 }
 
 #[derive(Copy, Clone, PartialEq, Debug, Default)]
-pub struct ActivePaneModifiers {
+pub struct ActivePanelModifiers {
     /// Size of the border surrounding the active pane.
     /// When set to 0, the active pane doesn't have any border.
     /// The border is drawn inset.
@@ -87,23 +87,13 @@ pub struct ActivePaneModifiers {
     pub inactive_opacity: Option<InactiveOpacity>,
 }
 
-#[derive(Copy, Clone, PartialEq, Debug, Default)]
-pub struct ActivePanelModifiers {
-    /// Size of the border surrounding the focused dock panel.
-    /// When set to 0, the focused panel doesn't have any border.
-    /// The border is drawn inset.
-    ///
-    /// Default: `0.0`
-    // TODO: make this not an option, it is never None
-    pub border_size: Option<f32>,
-    /// Opacity of dock panels that don't currently have focus.
-    /// When set to 1.0, unfocused panels have the same opacity as the focused one.
-    /// If set to 0, unfocused panel content will not be visible at all.
-    /// Values are clamped to the [0.0, 1.0] range.
-    ///
-    /// Default: `1.0`
-    // TODO: make this not an option, it is never None
-    pub inactive_opacity: Option<InactiveOpacity>,
+impl From<settings::ActivePaneModifiers> for ActivePanelModifiers {
+    fn from(modifiers: settings::ActivePaneModifiers) -> Self {
+        Self {
+            border_size: modifiers.border_size.map(|size| size.0),
+            inactive_opacity: modifiers.inactive_opacity,
+        }
+    }
 }
 
 #[derive(Deserialize, RegisterSetting)]
@@ -117,28 +107,9 @@ pub struct TabBarSettings {
 impl Settings for WorkspaceSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let workspace = &content.workspace;
-        let panel_modifiers = workspace.active_panel_modifiers.unwrap_or_default();
         Self {
-            active_pane_modifiers: ActivePaneModifiers {
-                border_size: Some(
-                    *workspace
-                        .active_pane_modifiers
-                        .unwrap()
-                        .border_size
-                        .unwrap(),
-                ),
-                inactive_opacity: Some(
-                    workspace
-                        .active_pane_modifiers
-                        .unwrap()
-                        .inactive_opacity
-                        .unwrap(),
-                ),
-            },
-            active_panel_modifiers: ActivePanelModifiers {
-                border_size: panel_modifiers.border_size.map(|size| size.0),
-                inactive_opacity: panel_modifiers.inactive_opacity,
-            },
+            active_pane_modifiers: workspace.active_pane_modifiers.unwrap_or_default().into(),
+            active_panel_modifiers: workspace.active_panel_modifiers.unwrap_or_default().into(),
             bottom_dock_layout: workspace.bottom_dock_layout.unwrap(),
             pane_split_direction_horizontal: workspace.pane_split_direction_horizontal.unwrap(),
             pane_split_direction_vertical: workspace.pane_split_direction_vertical.unwrap(),
