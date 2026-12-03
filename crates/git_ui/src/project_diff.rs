@@ -1218,12 +1218,12 @@ mod tests {
         });
 
         for (style, select_left, selection, expected_query) in [
-            (DiffViewStyle::Split, true, "«old text»\n", "old text"),
-            (DiffViewStyle::Split, false, "«new text»\n", "new text"),
+            (DiffViewStyle::Split, true, "«old textˇ»\n", "old text"),
+            (DiffViewStyle::Split, false, "«new textˇ»\n", "new text"),
             (
                 DiffViewStyle::Unified,
                 false,
-                "«old text»\nnew text\n",
+                "«old textˇ»\nnew text\n",
                 "old text",
             ),
         ] {
