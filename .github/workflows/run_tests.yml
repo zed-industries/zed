@@ -757,7 +757,7 @@ jobs:
         rustup target add x86_64-unknown-freebsd
     - name: run_tests::build_freebsd_remote_server
       run: ./script/build-remote-server-freebsd
-    timeout-minutes: 180
+    timeout-minutes: 60
   check_dependencies:
     needs:
     - orchestrate

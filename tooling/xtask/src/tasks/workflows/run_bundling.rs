@@ -276,7 +276,7 @@ fn set_release_channel_to_nightly(platform: Platform) -> Step<Run> {
 pub(crate) fn setup_freebsd_cross_build(job: Job) -> Job {
     job
         .runs_on(runners::LINUX_LARGE)
-        .timeout_minutes(180u32)
+        .timeout_minutes(60u32)
         .add_step(steps::harden_runner())
         .add_step(steps::checkout_repo())
         .add_step(steps::cache_rust_dependencies_namespace())

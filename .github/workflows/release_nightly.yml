@@ -148,7 +148,7 @@ jobs:
         name: zed-remote-server-freebsd-x86_64.gz
         path: target/zed-remote-server-freebsd-x86_64.gz
         if-no-files-found: error
-    timeout-minutes: 180
+    timeout-minutes: 60
   bundle_linux_aarch64:
     needs:
     - run_tests_linux
