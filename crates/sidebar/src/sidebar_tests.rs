@@ -12503,6 +12503,67 @@ async fn test_unarchive_into_inactive_existing_workspace_does_not_leave_active_d
 }
 
 #[gpui::test]
+async fn test_removing_last_project_with_open_file_releases_workspace(cx: &mut TestAppContext) {
+    init_test(cx);
+    let filesystem = FakeFs::new(cx.executor());
+    filesystem
+        .insert_tree(
+            "/project-a",
+            serde_json::json!({"src": {"main.rs": "fn main() {}"}}),
+        )
+        .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(filesystem.clone(), cx));
+    let project = project::Project::test(filesystem, ["/project-a".as_ref()], cx).await;
+    let weak_project = project.downgrade();
+    let key = project.read_with(cx, |project, cx| ProjectGroupKey::from_project(project, cx));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let _sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let weak_workspace = workspace.downgrade();
+    let worktree_id = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .project()
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .expect("test worktree")
+            .read(cx)
+            .id()
+    });
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_path(
+                (worktree_id, rel_path("src/main.rs")),
+                None,
+                true,
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("open test file");
+    drop(workspace);
+    cx.run_until_parked();
+    let removed = multi_workspace
+        .update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.remove_project_group(&key, window, cx)
+        })
+        .await
+        .expect("remove project");
+    assert!(removed);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    assert!(
+        weak_workspace.upgrade().is_none(),
+        "workspace remains alive"
+    );
+    assert!(weak_project.upgrade().is_none(), "project remains alive");
+}
+
+#[gpui::test]
 async fn test_removing_project_preserves_replacement_active_thread(cx: &mut TestAppContext) {
     use_unique_metadata_databases(cx);
     agent_ui::test_support::init_test(cx);
