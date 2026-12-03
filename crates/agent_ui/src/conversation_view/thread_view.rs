@@ -5020,17 +5020,19 @@ impl ThreadView {
         {
             h_flex()
                 .cursor_default()
-                .relative()
                 .w_full()
                 .gap_1()
                 .truncate()
                 .child(
                     Label::new("Current:")
+                        .flex_none()
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_xs()
                         .text_color(cx.theme().colors().text_muted)
                         .line_clamp(1)
@@ -5041,23 +5043,11 @@ impl ThreadView {
                 )
                 .when(stats.pending > 0, |this| {
                     this.child(
-                        h_flex()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .h_full()
-                            .child(div().min_w_8().h_full().bg(linear_gradient(
-                                90.,
-                                linear_color_stop(self.activity_bar_bg(cx), 1.),
-                                linear_color_stop(self.activity_bar_bg(cx).opacity(0.2), 0.),
-                            )))
-                            .child(
-                                div().pr_0p5().bg(self.activity_bar_bg(cx)).child(
-                                    Label::new(format!("{} left", stats.pending))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
-                                ),
-                            ),
+                        Label::new(format!("{} left", stats.pending))
+                            .flex_none()
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .mr_0p5(),
                     )
                 })
         } else {
