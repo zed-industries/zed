@@ -8,8 +8,8 @@ use crate::{
 use anyhow::Result;
 use collections::HashMap;
 use gpui::{
-    Along, AnyView, AnyWeakView, Axis, Bounds, Entity, Focusable, Hsla, IntoElement, MouseButton,
-    Pixels, Point, StyleRefinement, WeakEntity, Window,
+    Along, AnyView, AnyWeakView, Axis, Bounds, Entity, Hsla, IntoElement, MouseButton, Pixels,
+    Point, StyleRefinement, WeakEntity, Window,
 };
 use parking_lot::Mutex;
 use project::Project;
@@ -205,22 +205,8 @@ impl PaneGroup {
         cx: &mut App,
     ) -> impl IntoElement {
         self.root
-            .render(
-                0,
-                self.has_focus(window, cx),
-                zoomed,
-                maximized,
-                render_cx,
-                window,
-                cx,
-            )
+            .render(0, zoomed, maximized, render_cx, window, cx)
             .element
-    }
-
-    pub(crate) fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.panes()
-            .iter()
-            .any(|pane| pane.focus_handle(cx).contains_focused(window, cx))
     }
 
     pub fn panes(&self) -> Vec<&Entity<Pane>> {
@@ -466,27 +452,6 @@ impl PaneLeaderDecorator for PaneRenderContext<'_> {
     }
 }
 
-fn active_pane_modifiers_overlay(pane_focused: bool, cx: &App) -> Option<Div> {
-    let modifiers = WorkspaceSettings::get_global(cx).active_pane_modifiers;
-
-    if pane_focused {
-        let border = modifiers
-            .border_size
-            .and_then(|border_size| (border_size > 0.).then_some(border_size))?;
-        return Some(
-            div()
-                .absolute()
-                .size_full()
-                .left_0()
-                .top_0()
-                .border(px(border))
-                .border_color(cx.theme().colors().border_selected),
-        );
-    }
-
-    None
-}
-
 impl Member {
     fn new_axis(old_pane: Entity<Pane>, new_pane: Entity<Pane>, direction: SplitDirection) -> Self {
         use Axis::*;
@@ -522,7 +487,6 @@ impl Member {
     pub fn render(
         &self,
         basis: usize,
-        pane_group_focused: bool,
         zoomed: Option<&AnyWeakView>,
         maximized: Option<&WeakEntity<Pane>>,
         render_cx: &dyn PaneLeaderDecorator,
@@ -555,9 +519,12 @@ impl Member {
                 };
 
                 let decoration = render_cx.decorate(pane, cx);
-                let is_active = pane.focus_handle(cx).contains_focused(window, cx);
-                let pane_modifiers_overlay =
-                    (basis == 0).then(|| active_pane_modifiers_overlay(is_active, cx));
+                let is_active = pane == render_cx.active_pane();
+                let highlight = if basis == 0 || is_maximized {
+                    crate::pane_highlight(pane.read(cx).has_focus(window, cx), cx)
+                } else {
+                    None
+                };
 
                 let pane = div()
                     .relative()
@@ -585,7 +552,7 @@ impl Member {
                         )
                     })
                     .children(decoration.status_box)
-                    .children(pane_modifiers_overlay.flatten());
+                    .children(highlight);
 
                 PaneRenderResult {
                     element: div()
@@ -600,15 +567,7 @@ impl Member {
                     decorated_pane_ix: None,
                 }
             }
-            Member::Axis(axis) => axis.render(
-                basis + 1,
-                pane_group_focused,
-                zoomed,
-                maximized,
-                render_cx,
-                window,
-                cx,
-            ),
+            Member::Axis(axis) => axis.render(basis + 1, zoomed, maximized, render_cx, window, cx),
         }
     }
 
@@ -970,7 +929,6 @@ impl PaneAxis {
     fn render(
         &self,
         basis: usize,
-        pane_group_focused: bool,
         zoomed: Option<&AnyWeakView>,
         maximized: Option<&WeakEntity<Pane>>,
         render_cx: &dyn PaneLeaderDecorator,
@@ -983,7 +941,6 @@ impl PaneAxis {
                     if member.contains_pane(&maximized_pane) {
                         return member.render(
                             basis,
-                            pane_group_focused,
                             zoomed,
                             Some(maximized),
                             render_cx,
@@ -1005,28 +962,14 @@ impl PaneAxis {
             .iter()
             .enumerate()
             .map(|(ix, member)| {
-                match member {
-                    Member::Pane(pane) => {
-                        is_leaf_pane[ix] = true;
-                        if pane.focus_handle(cx).contains_focused(window, cx) {
-                            active_pane_ix = Some(ix);
-                            contains_active_pane = true;
-                        }
-                    }
-                    Member::Axis(_) => {
-                        is_leaf_pane[ix] = false;
+                if let Member::Pane(pane) = member {
+                    is_leaf_pane[ix] = true;
+                    if pane.read(cx).has_focus(window, cx) {
+                        active_pane_ix = Some(ix);
                     }
                 }
 
-                let result = member.render(
-                    (basis + ix) * 10,
-                    pane_group_focused,
-                    zoomed,
-                    None,
-                    render_cx,
-                    window,
-                    cx,
-                );
+                let result = member.render((basis + ix) * 10, zoomed, None, render_cx, window, cx);
                 if result.contains_active_pane {
                     contains_active_pane = true;
                 }
@@ -1044,7 +987,6 @@ impl PaneAxis {
         .with_is_leaf_pane_mask(is_leaf_pane)
         .children(rendered_children)
         .with_active_pane(active_pane_ix)
-        .with_pane_group_focused(pane_group_focused)
         .into_any_element();
 
         PaneRenderResult {
@@ -1168,7 +1110,6 @@ mod element {
             active_pane_ix: None,
             workspace,
             is_leaf_pane_mask: Vec::new(),
-            pane_group_focused: false,
         }
     }
 
@@ -1184,7 +1125,6 @@ mod element {
         workspace: WeakEntity<Workspace>,
         // Track which children are leaf panes (Member::Pane) vs axes (Member::Axis)
         is_leaf_pane_mask: Vec<bool>,
-        pane_group_focused: bool,
     }
 
     pub struct PaneAxisLayout {
@@ -1212,11 +1152,6 @@ mod element {
 
         pub fn with_is_leaf_pane_mask(mut self, mask: Vec<bool>) -> Self {
             self.is_leaf_pane_mask = mask;
-            self
-        }
-
-        pub fn with_pane_group_focused(mut self, pane_group_focused: bool) -> Self {
-            self.pane_group_focused = pane_group_focused;
             self
         }
 
@@ -1482,9 +1417,7 @@ mod element {
                 .and_then(|val| (val >= 0.).then_some(val));
 
             for (ix, child) in &mut layout.children.iter_mut().enumerate() {
-                if self.pane_group_focused
-                    && (overlay_opacity.is_some() || overlay_border.is_some())
-                {
+                if overlay_opacity.is_some() || overlay_border.is_some() {
                     // the overlay has to be painted in origin+1px with size width-1px
                     // in order to accommodate the divider between panels
                     let overlay_bounds = Bounds {
