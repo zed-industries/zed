@@ -119,25 +119,18 @@ The one major tradeoff is performance: this design imposes a round trip to the s
 
 ## Implementation ideas (ai generated)
 
-### Future improvements
+### Synthetic addresses for domains
 
-#### Synthetic IPv6 addresses for domains
-
-The sandbox's DNS only hands out synthetic IPv4 addresses (from `198.18.0.0/15`). A connection to a domain has two legs, joined by the supervisor's relay, which copies bytes rather than translating packets:
+The sandbox's DNS hands out synthetic addresses from `198.18.0.0/15` for A queries and `fd73:6564:646e:7300::/64` for AAAA queries. A connection to a domain has two legs, joined by the supervisor's relay, which copies bytes rather than translating packets:
 
 1. app to relay, inside the sandbox, using the synthetic address;
 2. supervisor to the real server, on the host network, using whatever the name resolves to there (IPv6 included).
 
-So leg 1 is always IPv4, while the real server can still be IPv6-only. Queries for IPv6 addresses (`AAAA`) get an empty answer (`NOERROR`, no records) rather than `NXDOMAIN`, so resolvers fall back to the IPv4 answer cleanly.
+Both synthetic addresses map to the same hostname. For either address the supervisor checks the hostname policy and tries the host resolver's addresses, so an IPv6 client socket can reach an IPv4-only upstream. A literal IPv6 destination still uses the IPv6 address policy and has no hostname fallback. The relay binds IPv6 addresses with `IP_FREEBIND`, since IPv6 `bind()` does not accept unassigned addresses merely because a local route covers them.
 
-Raw IPv6 addresses (IPv6 grants, `curl http://[2606:4700::1]`) still work: the relay listens at the exact address the app connects to, with `IP_FREEBIND` set on the socket. Without it, IPv6 `bind()` only accepts addresses assigned to an interface and ignores the namespace's local routes, unlike IPv4.
+The host's `nscd` socket is unavailable to sandboxed processes: it can hand glibc real addresses without going through the sandbox DNS. Returning `ENOENT` lets glibc fall back to its configured NSS modules inside the sandbox.
 
-What this gives up, all uncommon:
-- explicitly IPv6-only invocations (`curl -6`, `ssh -6`) get no address for a domain;
-- tools in IPv6-only environments that query only `AAAA` records;
-- agents debugging IPv6 itself get a confusing result.
-
-If one of these matters, add a synthetic IPv6 range (a ULA `/64`) alongside the IPv4 one, using the same `IP_FREEBIND` relay path.
+### Future improvements
 
 #### Revoking network grants
 

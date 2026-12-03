@@ -2303,7 +2303,13 @@ pub(crate) fn search_files(
             .recent_navigation_history_iter(cx)
             .next()
             .map(|(path, _)| path.path);
-        let worktrees = workspace.visible_worktrees(cx).collect::<Vec<_>>();
+        let worktrees = workspace
+            .project()
+            .read(cx)
+            .worktree_store()
+            .read(cx)
+            .visible_worktrees_and_single_files(cx)
+            .collect::<Vec<_>>();
         let include_root_name = worktrees.len() > 1;
         let candidate_sets = worktrees
             .into_iter()
@@ -3358,6 +3364,102 @@ mod tests {
             results[1].mat.path.as_ref(),
             rel_path("dir1/a.txt"),
             "dir1/a.txt should be second"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_search_files_excludes_hidden_directory_worktrees(cx: &mut TestAppContext) {
+        use project::Project;
+        use serde_json::json;
+        use util::path;
+        use workspace::{AppState, MultiWorkspace, OpenOptions, OpenVisible};
+
+        let app_state = cx.update(|cx| {
+            let state = AppState::test(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            state
+        });
+
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/root"), json!({ "match.txt": "" }))
+            .await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/hidden"), json!({ "match.txt": "" }))
+            .await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/external"), json!({ "match.txt": "" }))
+            .await;
+
+        let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+        let hidden_worktree = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/hidden"), false, cx)
+            })
+            .await
+            .unwrap()
+            .0;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_paths(
+                    vec![path!("/external/match.txt").into()],
+                    OpenOptions {
+                        visible: Some(OpenVisible::None),
+                        ..Default::default()
+                    },
+                    None,
+                    window,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(!hidden_worktree.read_with(cx, |worktree, _| worktree.is_visible()));
+
+        let expected_worktree_ids = cx.read(|cx| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .worktree_store()
+                .read(cx)
+                .visible_worktrees_and_single_files(cx)
+                .map(|worktree| worktree.read(cx).id().to_usize())
+                .collect::<std::collections::HashSet<_>>()
+        });
+
+        let results = cx
+            .update(|_window, cx| {
+                search_files(
+                    "match.txt".into(),
+                    Arc::new(AtomicBool::default()),
+                    &workspace,
+                    cx,
+                )
+            })
+            .await;
+
+        let result_worktree_ids = results
+            .iter()
+            .map(|result| result.mat.worktree_id)
+            .collect::<Vec<_>>();
+        assert_eq!(result_worktree_ids.len(), 2);
+        assert_eq!(
+            result_worktree_ids
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+            expected_worktree_ids,
+            "visible project and opened single-file matches should appear, but hidden directory matches should not"
         );
     }
 

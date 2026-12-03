@@ -9,12 +9,13 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
+    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
+    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
+    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -51,7 +52,7 @@ use objc2_app_kit::{
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
     NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSSize, NSString, NSUInteger, NSURL,
+    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
@@ -272,6 +273,7 @@ unsafe fn build_classes() {
                 character_index_for_point as extern "C" fn(_, Sel, NSPoint) -> NSUInteger,
             );
             native_views::add_view_methods(&mut decl);
+            crate::quick_look::add_view_methods(&mut decl);
             decl.register()
         };
         BLURRED_VIEW_CLASS = {
@@ -1511,6 +1513,30 @@ fn if_window_not_closed(closed: Arc<AtomicBool>, f: impl FnOnce()) {
     }
 }
 
+/// Runs `f` on the main thread from the run loop instead of the main dispatch queue.
+/// Must be called on the main thread.
+///
+/// Use this instead of a foreground task for AppKit calls that wait in a nested event
+/// loop. The foreground executor runs on the main dispatch queue, which doesn't drain
+/// inside one of its own blocks, so nothing delivered through it can arrive during the wait.
+fn perform_on_main_run_loop(f: impl FnOnce() + 'static) {
+    let f = Cell::new(Some(f));
+    let block = RcBlock::new(move || {
+        if let Some(f) = f.take() {
+            f();
+        }
+    });
+    // SAFETY: the run loop copies the block and runs it on the main thread.
+    unsafe {
+        let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
+        let _: () = msg_send![
+            &NSRunLoop::mainRunLoop(),
+            performInModes: &*modes,
+            block: &*block
+        ];
+    }
+}
+
 impl PlatformWindow for MacWindow {
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.as_ref().lock().bounds()
@@ -2000,6 +2026,38 @@ impl PlatformWindow for MacWindow {
         // Changing the document path state resets the traffic light position,
         // so we have to move it again.
         self.0.lock().move_traffic_light();
+    }
+
+    fn can_preview_files(&self) -> bool {
+        true
+    }
+
+    fn preview_file(&self, path: &std::path::Path, dismiss_keystrokes: Vec<KeybindingKeystroke>) {
+        if !path.is_absolute() {
+            return;
+        }
+        let Some(url) = NSURL::from_file_path(path) else {
+            return;
+        };
+        let this = self.0.lock();
+        // Holding the shortcut that closed the panel sends its repeats here, which would reopen it.
+        if this
+            .native_window()
+            .currentEvent()
+            .is_some_and(|event| event.r#type() == NSEventType::KeyDown && event.isARepeat())
+        {
+            return;
+        }
+        let view = this.native_view;
+        let closed = this.closed.clone();
+        // Quick Look waits for the preview in a nested event loop when it opens. From a
+        // foreground task that wait times out, and the panel opens empty and then resizes.
+        perform_on_main_run_loop(move || {
+            if_window_not_closed(closed, || {
+                // SAFETY: the open window still owns the view, and this is the main thread.
+                unsafe { crate::quick_look::show(view.as_ref(), &url, dismiss_keystrokes) }
+            });
+        });
     }
 
     fn show_character_palette(&self) {
@@ -3533,16 +3591,20 @@ extern "C" fn window_should_close(this: &AnyObject, _: Sel, _: *mut AnyObject) -
 
 extern "C" fn close_window(this: &AnyObject, _: Sel) {
     unsafe {
-        let (close_callback, simple_fullscreen_state) = {
+        let (native_view, close_callback, simple_fullscreen_state) = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
-            lock.closed.store(true, Ordering::Release);
+            let was_closed = lock.closed.swap(true, Ordering::AcqRel);
             (
+                (!was_closed).then_some(lock.native_view),
                 lock.close_callback.take(),
                 lock.simple_fullscreen_state.take(),
             )
         };
 
+        if let Some(native_view) = native_view {
+            crate::quick_look::window_will_close(native_view.as_ref());
+        }
         if simple_fullscreen_state.is_some() {
             pop_simple_fullscreen_presentation_options();
         }
