@@ -1310,6 +1310,15 @@ async fn restore_local_windows(
     mut restore_wait: &mut (impl FusedFuture<Output = ()> + Unpin),
     cx: &mut AsyncApp,
 ) -> bool {
+    let restore_on_startup = cx.update(|cx| WorkspaceSettings::get_global(cx).restore_on_startup);
+    if matches!(
+        restore_on_startup,
+        workspace::RestoreOnStartupBehavior::LastWorkspace
+    ) && !requested.paths.is_empty()
+    {
+        return true;
+    }
+
     let fs = app_state.fs.clone();
     let mut windows_to_restore = cx
         .spawn({
