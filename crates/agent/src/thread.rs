@@ -1978,13 +1978,6 @@ impl Thread {
         sandboxing_available_for_project(self.project.read(cx), cx)
     }
 
-    /// The directory subtrees the sandbox always grants write access to for this
-    /// thread's project (its worktree roots), derived from the same source the
-    /// terminal tool uses when it actually builds the sandbox.
-    pub fn sandbox_baseline_writable_paths(&self, cx: &App) -> Vec<PathBuf> {
-        crate::sandboxing::sandbox_worktree_writable_paths(self.project.read(cx), cx)
-    }
-
     /// A field added here must also go in `StreamingSaveKey`, unless saving it
     /// can wait until the response finishes streaming.
     pub fn to_db(&self, cx: &App) -> Task<DbThread> {
