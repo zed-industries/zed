@@ -44,6 +44,7 @@ if [[ ! -f "$sysroot/.complete" ]] || [[ "$(cat "$sysroot/.complete")" != "$sysr
     # Keep the cache mount itself in place when replacing a stale extraction.
     rm -rf "$sysroot/usr" "$sysroot/lib" "$sysroot/libexec" "$sysroot/.complete"
     tar -xJf "$download/base.txz" -C "$sysroot" ./usr/include ./usr/lib ./lib ./libexec
+    rm "$download/base.txz"
     echo "$sysroot_cache_key" > "$sysroot/.complete"
 fi
 sysroot=$(cd "$sysroot" && pwd)
@@ -51,6 +52,7 @@ sysroot=$(cd "$sysroot" && pwd)
 # Zig applies --sysroot to every absolute -L path, including Cargo build outputs.
 # Use an overlay for FreeBSD's absolute-path libc linker script instead.
 link_directory="$PWD/target/freebsd-link"
+rm -rf "$link_directory"
 mkdir -p "$link_directory"
 for library in "$sysroot/usr/lib/"*; do
     name=$(basename "$library")
