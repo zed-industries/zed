@@ -445,6 +445,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             window_did_fail_to_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
+            sel!(windowDidEnterFullScreen:),
+            window_did_enter_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
             sel!(windowWillExitFullScreen:),
             window_will_exit_fullscreen as extern "C" fn(_, Sel, *mut AnyObject),
         );
@@ -704,6 +708,14 @@ struct MacWindowState {
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
     is_exiting_fullscreen: bool,
+    // AppKit sends spurious occlusion notifications during native full-screen
+    // transitions, so occlusion is ignored until the transition ends.
+    in_fullscreen_transition: bool,
+    // Set when the window receives input or is resized while AppKit reports it
+    // occluded, which means the occlusion state is stale. Cleared when AppKit
+    // reports a state that can be trusted again; see
+    // `window_did_change_occlusion_state`.
+    occlusion_overridden: bool,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -880,12 +892,60 @@ impl MacWindowState {
         }
     }
 
-    fn start_display_link(&mut self) {
-        if !self
-            .native_window()
+    /// Whether frames should be produced for this window.
+    ///
+    /// AppKit's `occlusionState` can keep reporting a window the user can see
+    /// as occluded, for example after display sleep or a Space change, and no
+    /// further notification arrives to correct it. Minimizing and hiding the
+    /// app are tracked separately from occlusion and stay reliable, so they
+    /// always win; otherwise direct evidence that the user sees the window
+    /// outranks the occlusion state.
+    fn is_effectively_visible(&self) -> bool {
+        let window = self.native_window();
+        if window.isMiniaturized() || app_is_hidden() {
+            return false;
+        }
+        self.occlusion_overridden
+            || self.in_fullscreen_transition
+            || window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+    }
+
+    /// Treats the window as visible after it receives input or is resized
+    /// while AppKit reports it occluded. Returns whether visibility changed.
+    fn override_stale_occlusion(&mut self) -> bool {
+        if self.occlusion_overridden || self.in_fullscreen_transition {
+            return false;
+        }
+        let window = self.native_window();
+        if window
             .occlusionState()
             .contains(NSWindowOcclusionState::Visible)
+            || window.isMiniaturized()
+            || app_is_hidden()
         {
+            return false;
+        }
+        log::info!(
+            "window {} is in use while AppKit reports it occluded; ignoring occlusion until AppKit reports it visible",
+            window.windowNumber()
+        );
+        self.occlusion_overridden = true;
+        self.start_display_link();
+        true
+    }
+
+    fn sync_display_link_with_visibility(&mut self) {
+        if self.is_effectively_visible() {
+            self.start_display_link();
+        } else {
+            self.stop_display_link();
+        }
+    }
+
+    fn start_display_link(&mut self) {
+        if !self.is_effectively_visible() {
             self.stop_display_link();
             return;
         }
@@ -1218,6 +1278,8 @@ impl MacWindow {
                     app_owns_titlebar_drag,
                     fullscreen_restore_bounds: Bounds::default(),
                     is_exiting_fullscreen: false,
+                    in_fullscreen_transition: false,
+                    occlusion_overridden: false,
                     simple_fullscreen_state: None,
                     move_tab_to_new_window_callback: None,
                     merge_all_windows_callback: None,
@@ -2333,6 +2395,8 @@ impl PlatformWindow for MacWindow {
             "occlusion_state_visible": window
                 .occlusionState()
                 .contains(NSWindowOcclusionState::Visible),
+            "occlusion_overridden": state.occlusion_overridden,
+            "in_fullscreen_transition": state.in_fullscreen_transition,
             "is_visible": window.isVisible(),
             "is_key_window": window.isKeyWindow(),
             "is_main_window": window.isMainWindow(),
@@ -3165,6 +3229,11 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                 | PlatformInput::Pinch(_)
         ) {
             lock.cursor_visible.store(true, Ordering::Relaxed);
+            // AppKit only delivers pointer events to a window the pointer is
+            // over, so the window is on screen.
+            if lock.override_stale_occlusion() {
+                schedule_visibility_report(&lock, &window_state);
+            }
         }
 
         match &mut event {
@@ -3292,12 +3361,14 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     }
 }
 
+fn app_is_hidden() -> bool {
+    let app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    let hidden: Bool = unsafe { msg_send![app, isHidden] };
+    hidden.as_bool()
+}
+
 fn visibility(state: &MacWindowState) -> WindowVisibility {
-    let is_visible = state
-        .native_window()
-        .occlusionState()
-        .contains(NSWindowOcclusionState::Visible);
-    if is_visible {
+    if state.is_effectively_visible() {
         WindowVisibility::Visible
     } else {
         WindowVisibility::Hidden
@@ -3306,11 +3377,14 @@ fn visibility(state: &MacWindowState) -> WindowVisibility {
 
 fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
     let state = window_state.lock();
+    schedule_visibility_report(&state, window_state);
+}
+
+fn schedule_visibility_report(state: &MacWindowState, window_state: &Rc<Mutex<MacWindowState>>) {
     if state.last_visibility.is_none() {
         return;
     }
     let executor = state.foreground_executor.clone();
-    drop(state);
 
     // AppKit can notify while GPUI is updating a window. Deliver observers
     // after that update completes, as activation notifications do. The state
@@ -3339,19 +3413,24 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
 extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
-    if lock
-        .native_window()
+    let window = lock.native_window();
+    let reported_visible = window
         .occlusionState()
-        .contains(NSWindowOcclusionState::Visible)
-    {
-        lock.move_traffic_light();
-        lock.start_display_link();
-    } else {
-        lock.stop_display_link();
+        .contains(NSWindowOcclusionState::Visible);
+    // A visible report shows the occlusion state is current again, and
+    // minimizing or hiding the app hides the window regardless of it. A hidden
+    // report alone doesn't clear the override: the stale state it overrides
+    // looks exactly like that.
+    if reported_visible || window.isMiniaturized() || app_is_hidden() {
+        lock.occlusion_overridden = false;
     }
+    if reported_visible {
+        lock.move_traffic_light();
+    }
+    lock.sync_display_link_with_visibility();
     drop(lock);
-    // The only visibility source: AppKit posts this for covering, minimizing,
-    // hiding, Space switches, and display sleep alike.
+    // AppKit posts this for covering, minimizing, hiding, Space switches, and
+    // display sleep alike.
     report_visibility(&window_state);
 }
 
@@ -3365,6 +3444,7 @@ extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut Any
     let mut lock = window_state.as_ref().lock();
     lock.fullscreen_restore_bounds = lock.bounds();
     lock.is_exiting_fullscreen = false;
+    lock.in_fullscreen_transition = true;
     lock.pre_fullscreen_traffic_light_frames = lock.traffic_light_frames;
     lock.restore_traffic_light();
     lock.apply_fullscreen_titlebar_opacity();
@@ -3376,12 +3456,31 @@ extern "C" fn window_did_fail_to_enter_fullscreen(this: &AnyObject, _: Sel, _: *
     lock.restore_windowed_titlebar_transparency();
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
     lock.move_traffic_light();
+    drop(lock);
+    finish_fullscreen_transition(&window_state);
+}
+
+extern "C" fn window_did_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let window_state = unsafe { get_window_state(this) };
+    finish_fullscreen_transition(&window_state);
+}
+
+/// Applies the occlusion state AppKit settled on during a full-screen transition.
+fn finish_fullscreen_transition(window_state: &Rc<Mutex<MacWindowState>>) {
+    let mut lock = window_state.lock();
+    if !lock.in_fullscreen_transition {
+        return;
+    }
+    lock.in_fullscreen_transition = false;
+    lock.sync_display_link_with_visibility();
+    schedule_visibility_report(&lock, window_state);
 }
 
 extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.is_exiting_fullscreen = true;
+    lock.in_fullscreen_transition = true;
     lock.restore_windowed_titlebar_transparency();
     lock.move_traffic_light();
 }
@@ -3394,6 +3493,8 @@ extern "C" fn window_did_fail_to_exit_fullscreen(this: &AnyObject, _: Sel, _: *m
         lock.apply_fullscreen_titlebar_opacity();
     }
     lock.restore_traffic_light();
+    drop(lock);
+    finish_fullscreen_transition(&window_state);
 }
 
 extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -3406,6 +3507,8 @@ extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyOb
     // Keep using the native windowed frames when restoring them on the next entry.
     lock.traffic_light_frames = lock.pre_fullscreen_traffic_light_frames.take();
     lock.move_traffic_light();
+    drop(lock);
+    finish_fullscreen_transition(&window_state);
 }
 
 pub(crate) fn is_macos_version_at_least(version: NSOperatingSystemVersion) -> bool {
@@ -3517,6 +3620,13 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
 
     let executor = lock.foreground_executor.clone();
     drop(lock);
+
+    if selector == sel!(windowDidBecomeKey:) {
+        let mut lock = window_state.lock();
+        if lock.override_stale_occlusion() {
+            schedule_visibility_report(&lock, &window_state);
+        }
+    }
 
     let a11y_events = {
         let mut lock = window_state.lock();
@@ -3670,6 +3780,9 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
+    if lock.native_window().inLiveResize() && lock.override_stale_occlusion() {
+        schedule_visibility_report(&lock, &window_state);
+    }
     if let Some(mut callback) = lock.request_frame_callback.take() {
         lock.renderer.set_presents_with_transaction(true);
         lock.stop_display_link();
