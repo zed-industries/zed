@@ -236,7 +236,11 @@ impl GitPanel {
                                 Ok(())
                             }
                             Err(error) => {
-                                log::error!("Failed to load commit message history: {error:#}");
+                                if history.pending.is_empty() {
+                                    log::error!("Failed to load commit message history: {error:#}");
+                                } else {
+                                    panel.report_input_history_save_error(&error, cx);
+                                }
                                 Err(Arc::new(error))
                             }
                         }
@@ -277,18 +281,9 @@ impl GitPanel {
                     })
                     .await;
                 if let Err(error) = result {
-                    log::error!("Could not save commit message history: {error:#}");
                     panel
                         .update(cx, |panel, cx| {
-                            panel
-                                .workspace
-                                .update(cx, |workspace, cx| {
-                                    workspace.show_error(
-                                        format!("Could not save commit message history. {error}."),
-                                        cx,
-                                    );
-                                })
-                                .log_err();
+                            panel.report_input_history_save_error(&error, cx)
                         })
                         .log_err();
                 }
@@ -296,6 +291,21 @@ impl GitPanel {
             .shared();
         history.write = Some(write.clone());
         cx.spawn(async move |_, _| write.await).detach();
+    }
+
+    fn report_input_history_save_error(&self, error: &anyhow::Error, cx: &mut App) {
+        log::error!("Could not save commit message history: {error:#}");
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        NotificationId::Named("commit-message-history-save-error".into()),
+                        format!("Could not save commit message history. {error}."),
+                    ),
+                    cx,
+                );
+            })
+            .log_err();
     }
 
     pub(super) fn record_commit_history(
@@ -417,10 +427,10 @@ impl GitPanel {
                     self.begin_browsing(&editor, &buffer, entries, window, cx);
                     return true;
                 }
-                let Some(log_source) = Self::commit_history_log_source(&repository, cx) else {
+                let Ok(head) = head.parse::<Oid>() else {
                     return false;
                 };
-                RecallSource::Log(log_source)
+                RecallSource::Log(head)
             }
         };
 
@@ -443,9 +453,9 @@ impl GitPanel {
                     .await
                     .map(|()| None)
                     .map_err(|error| anyhow::anyhow!("{error:#}")),
-                RecallSource::Log(log_source) => {
+                RecallSource::Log(head) => {
                     let executor = cx.background_executor().clone();
-                    load_log_messages(repository.clone(), log_source, cx)
+                    load_log_messages(repository.clone(), head, cx)
                         .with_timeout(LOG_TIMEOUT, &executor)
                         .await
                         .context("Timed out loading Git commit messages")
@@ -541,7 +551,7 @@ impl GitPanel {
 
 enum RecallSource {
     Input(HistoryRead),
-    Log(LogSource),
+    Log(Oid),
 }
 
 fn replace_message(
@@ -563,48 +573,12 @@ fn replace_message(
 
 async fn load_log_messages(
     repository: Entity<Repository>,
-    source: LogSource,
+    head: Oid,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<Arc<[String]>> {
-    let order = LogOrder::DateOrder;
-    let (sender, receiver) = futures::channel::mpsc::unbounded();
-    let _subscription = repository.update(cx, |repository, cx| {
-        repository.retry_failed_graph_data(&source, order);
-        let source = source.clone();
-        cx.subscribe_self(move |_, event: &RepositoryEvent, _| {
-            if matches!(event, RepositoryEvent::GraphEvent((event_source, event_order), _)
-                if *event_source == source && *event_order == order)
-                && let Err(error) = sender.unbounded_send(())
-            {
-                debug_assert!(error.is_disconnected());
-            }
-        })
-    });
-    let mut receiver = receiver;
-    let commits = loop {
-        let commits = repository.update(cx, |repository, cx| {
-            let response = repository.graph_data(source.clone(), order, 0..HISTORY_LIMIT, cx);
-            if let Some(error) = response.error {
-                anyhow::bail!("{error}");
-            }
-            Ok(
-                (!response.is_loading || response.commits.len() == HISTORY_LIMIT).then(|| {
-                    response
-                        .commits
-                        .iter()
-                        .map(|entry| entry.sha)
-                        .collect::<Vec<_>>()
-                }),
-            )
-        })?;
-        if let Some(commits) = commits {
-            break commits;
-        }
-        receiver
-            .next()
-            .await
-            .context("Git history subscription closed")?;
-    };
+    let commits = repository
+        .read_with(cx, |repository, cx| repository.recent_commit_ids(head, cx))
+        .await?;
 
     let messages = repository.update(cx, |repository, cx| {
         commits

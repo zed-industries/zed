@@ -1268,6 +1268,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_edit_ref);
         client.add_entity_request_handler(Self::handle_repair_worktrees);
         client.add_entity_request_handler(Self::handle_get_commit_data);
+        client.add_entity_request_handler(Self::handle_get_recent_commit_ids);
         client.add_entity_stream_request_handler(Self::handle_get_initial_graph_data);
         client.add_entity_stream_request_handler(Self::handle_search_commits);
     }
@@ -4207,6 +4208,26 @@ impl GitStore {
         );
 
         Ok(proto::GetCommitDataResponse { commits })
+    }
+
+    async fn handle_get_recent_commit_ids(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetRecentCommitIds>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GetRecentCommitIdsResponse> {
+        let payload = envelope.payload;
+        let repository = Self::repository_for_request(
+            &this,
+            RepositoryId::from_proto(payload.repository_id),
+            &mut cx,
+        )?;
+        let head = payload.head.parse()?;
+        let commits = repository
+            .read_with(&cx, |repository, cx| repository.recent_commit_ids(head, cx))
+            .await?;
+        Ok(proto::GetRecentCommitIdsResponse {
+            shas: commits.into_iter().map(|sha| sha.to_string()).collect(),
+        })
     }
 
     async fn handle_get_initial_graph_data(
@@ -7585,15 +7606,59 @@ impl Repository {
         .detach();
     }
 
-    pub fn retry_failed_graph_data(&mut self, source: &LogSource, order: LogOrder) {
-        let key = (source.clone(), order);
-        if self
-            .initial_graph_data
-            .get(&key)
-            .is_some_and(|graph| graph.error.is_some())
-        {
-            self.initial_graph_data.remove(&key);
+    pub fn recent_commit_ids(&self, head: Oid, cx: &App) -> Task<Result<Vec<Oid>>> {
+        use git::repository::RECENT_COMMIT_LIMIT;
+
+        let order = LogOrder::DateOrder;
+        let branch = self
+            .branch
+            .as_ref()
+            .map(|branch| LogSource::Branch(branch.name().into()));
+        // Git can resolve an unqualified branch name to a same-named tag.
+        for source in [Some(LogSource::Sha(head)), branch].into_iter().flatten() {
+            if let Some(graph) = self.get_graph_data(source, order)
+                && graph.error.is_none()
+                && graph
+                    .commit_data
+                    .first()
+                    .is_some_and(|commit| commit.sha == head)
+                && (graph.fetch_task.is_ready() || graph.commit_data.len() >= RECENT_COMMIT_LIMIT)
+            {
+                return Task::ready(Ok(graph
+                    .commit_data
+                    .iter()
+                    .take(RECENT_COMMIT_LIMIT)
+                    .map(|commit| commit.sha)
+                    .collect()));
+            }
         }
+
+        let id = self.id;
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            let state = repository_state.await.map_err(|err| anyhow::anyhow!(err))?;
+            match state {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.recent_commit_ids(head).await
+                }
+                RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                    let response = client
+                        .request(proto::GetRecentCommitIds {
+                            project_id: project_id.to_proto(),
+                            repository_id: id.to_proto(),
+                            head: head.to_string(),
+                        })
+                        .await?;
+                    anyhow::ensure!(
+                        response.shas.len() <= RECENT_COMMIT_LIMIT,
+                        "Git history response exceeded the commit limit"
+                    );
+                    response.shas.iter().map(|sha| Oid::from_str(sha)).collect()
+                }
+            }
+        })
     }
 
     pub fn graph_data(

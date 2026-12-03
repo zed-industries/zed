@@ -438,7 +438,7 @@ impl SettingsStore {
         content: &str,
         cx: &mut App,
     ) -> SettingsParseResult {
-        let result = self.set_user_settings_inner(content, false, cx);
+        let result = self.set_user_settings(content, cx);
         self.report_settings_file_update(SettingsFile::User, &result, cx);
         result
     }
@@ -1109,15 +1109,6 @@ impl SettingsStore {
         user_settings_content: &str,
         cx: &mut App,
     ) -> SettingsParseResult {
-        self.set_user_settings_inner(user_settings_content, true, cx)
-    }
-
-    fn set_user_settings_inner(
-        &mut self,
-        user_settings_content: &str,
-        allow_partial: bool,
-        cx: &mut App,
-    ) -> SettingsParseResult {
         if self.last_user_settings_content.as_deref() == Some(user_settings_content) {
             return SettingsParseResult {
                 parse_status: ParseStatus::Unchanged,
@@ -1131,9 +1122,7 @@ impl SettingsStore {
             SettingsFile::User,
         );
 
-        if let Some(settings) = settings
-            && (allow_partial || parse_result.parse_status == ParseStatus::Success)
-        {
+        if let Some(settings) = settings {
             self.user_settings = Some(settings);
             self.recompute_values(None, cx);
         }
