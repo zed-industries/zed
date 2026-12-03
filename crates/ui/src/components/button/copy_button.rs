@@ -120,7 +120,8 @@ impl RenderOnce for CopyButton {
             .icon_color(Color::Custom(icon_color))
             .icon_size(self.icon_size)
             .when_some(self.theme.as_deref(), |this, theme| {
-                this.hover_background(theme.colors().ghost_element_hover)
+                this.background(theme.colors().ghost_element_background)
+                    .hover_background(theme.colors().ghost_element_hover)
                     .active_background(theme.colors().ghost_element_active)
             })
             .disabled(self.disabled)

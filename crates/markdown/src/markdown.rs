@@ -2989,6 +2989,7 @@ impl Element for MarkdownElement {
                                         let scrollbars = Scrollbars::new(ScrollAxes::Horizontal)
                                             .id(("markdown-code-block-scrollbar", range.start))
                                             .tracked_scroll_handle(scroll_handle)
+                                            .theme(theme.clone())
                                             .with_track_along(
                                                 ScrollAxes::Horizontal,
                                                 colors.editor_background,

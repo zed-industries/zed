@@ -4214,8 +4214,12 @@ mod tests {
                 border_variant: gpui::hsla(0.6, 0.8, 0.4, 1.0),
                 title_bar_background: gpui::red(),
                 panel_background: gpui::green(),
+                ghost_element_background: gpui::hsla(0.8, 0.7, 0.95, 1.0),
                 ghost_element_hover: gpui::hsla(0.8, 0.7, 0.85, 1.0),
                 ghost_element_active: gpui::hsla(0.8, 0.7, 0.75, 1.0),
+                scrollbar_thumb_background: gpui::red(),
+                scrollbar_thumb_hover_background: gpui::green(),
+                scrollbar_thumb_active_background: gpui::blue(),
                 text_muted: gpui::yellow(),
                 ..theme::ThemeColors::light()
             };
@@ -4260,8 +4264,30 @@ mod tests {
         visual_cx.run_until_parked();
 
         let button_bounds = bounds_for(visual_cx, button_selector);
+        let preview_colors = preview_theme.colors();
+        let assert_button_background = |cx: &mut VisualTestContext, expected| {
+            cx.update(|window, _| {
+                let bounds = button_bounds.scale(window.scale_factor());
+                let mut backgrounds = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.bounds == bounds && !quad.background.is_transparent())
+                    .map(|quad| quad.background)
+                    .collect::<Vec<_>>();
+                backgrounds.dedup();
+                assert_eq!(
+                    backgrounds,
+                    [
+                        Background::from(preview_colors.editor_background),
+                        Background::from(expected)
+                    ]
+                );
+            });
+        };
+        assert_button_background(visual_cx, preview_colors.ghost_element_background);
         visual_cx.simulate_mouse_move(button_bounds.center(), None, Modifiers::default());
         visual_cx.run_until_parked();
+        assert_button_background(visual_cx, preview_colors.ghost_element_hover);
 
         let code_block_bounds = bounds_for(visual_cx, code_block_selector);
         let md_table_bounds = bounds_for(visual_cx, "markdown_table");
@@ -4277,10 +4303,17 @@ mod tests {
         let metadata_key = bounds_for(visual_cx, "markdown_metadata_cell_0_key");
         let metadata_value = bounds_for(visual_cx, "markdown_metadata_cell_0_value");
 
-        let preview_colors = preview_theme.colors();
         let preview_status = preview_theme.status();
 
-        visual_cx.update(|window, _| {
+        visual_cx.simulate_mouse_move(code_block_center, None, Modifiers::default());
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: code_block_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let thumb_bounds = visual_cx.update(|window, _| {
             let scale_factor = window.scale_factor();
             let quads = window.painted_quads();
             let preview_bg = Background::from(preview_colors.editor_background);
@@ -4347,40 +4380,58 @@ mod tests {
                 ],
             );
 
-            // Identify the copy-button backing and hover background by button-row bounds and the scrollbar track by its clipped bounds.
-            let scaled_button_bounds = button_bounds.scale(scale_factor);
-            let mut button_backgrounds = quads
-                .iter()
-                .filter(|quad| {
-                    quad.bounds == scaled_button_bounds && !quad.background.is_transparent()
-                })
-                .map(|quad| quad.background)
-                .collect::<Vec<_>>();
-            button_backgrounds.dedup();
-            assert_eq!(
-                button_backgrounds,
-                vec![
-                    preview_bg,
-                    Background::from(preview_colors.ghost_element_hover),
-                ],
-            );
-
             let scaled_code_block = code_block_bounds.scale(scale_factor);
-            let track_backgrounds = quads
+            let thumb = quads
+                .iter()
+                .find(|quad| {
+                    quad.bounds.is_contained_within(&scaled_code_block)
+                        && quad.background
+                            == Background::from(preview_colors.scrollbar_thumb_background)
+                })
+                .expect("the overflowing code block should paint the preview theme's idle thumb");
+            let tracks = quads
                 .iter()
                 .filter(|quad| {
                     let mask = quad.content_mask.bounds;
-                    mask.origin.x == scaled_code_block.origin.x
-                        && mask.size.width == scaled_code_block.size.width
-                        && mask.bottom() == scaled_code_block.bottom()
-                        && mask.size.height > px(0.).scale(scale_factor)
+                    quad.bounds.is_contained_within(&scaled_code_block)
+                        && mask.contains(&thumb.bounds.center())
+                        && mask.size.width > thumb.bounds.size.width
                         && mask.size.height < scaled_code_block.size.height
                         && !quad.background.is_transparent()
                 })
-                .map(|quad| quad.background)
                 .collect::<Vec<_>>();
-            assert_eq!(track_backgrounds, vec![preview_bg]);
+            let [track] = tracks.as_slice() else {
+                panic!(
+                    "expected one horizontal scrollbar track, got {}",
+                    tracks.len()
+                )
+            };
+            assert_eq!(track.background, preview_bg);
+            thumb
+                .bounds
+                .map(|coordinate| px(coordinate.as_f32() / scale_factor))
         });
+        let assert_thumb = |cx: &mut VisualTestContext, expected| {
+            cx.update(|window, _| {
+                let colors = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| {
+                        quad.bounds == thumb_bounds.scale(window.scale_factor())
+                            && quad.content_mask.bounds.contains(&quad.bounds.center())
+                    })
+                    .map(|quad| quad.background)
+                    .collect::<Vec<_>>();
+                assert_eq!(colors, [Background::from(expected)]);
+            })
+        };
+        let thumb_center = thumb_bounds.center();
+        visual_cx.simulate_mouse_move(thumb_center, None, Modifiers::default());
+        assert_thumb(visual_cx, preview_colors.scrollbar_thumb_hover_background);
+        visual_cx.simulate_mouse_down(thumb_center, MouseButton::Left, Modifiers::default());
+        assert_thumb(visual_cx, preview_colors.scrollbar_thumb_active_background);
+        visual_cx.simulate_mouse_up(thumb_center, MouseButton::Left, Modifiers::default());
+        assert_thumb(visual_cx, preview_colors.scrollbar_thumb_hover_background);
     }
 
     async fn open_markdown_file(
