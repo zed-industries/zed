@@ -9,6 +9,7 @@ mod display_link;
 mod events;
 mod keyboard;
 mod pasteboard;
+mod quick_look;
 mod system_notifications;
 
 #[cfg(feature = "screen-capture")]
@@ -17,7 +18,7 @@ mod screen_capture;
 use gpui_apple::metal_renderer as renderer;
 
 pub mod metal_renderer {
-    pub use gpui_apple::metal_renderer::{PathRasterizationVertex, PathSprite, SurfaceBounds};
+    pub use gpui_apple::metal_renderer::SurfaceBounds;
 
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     pub use gpui_apple::metal_renderer::MetalHeadlessRenderer;

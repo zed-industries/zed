@@ -1,4 +1,4 @@
-use collections::HashMap;
+use gpui_util::collections::FxHashMap;
 use wayland_client::{Proxy, protocol::wl_surface};
 
 #[derive(Debug, Hash, PartialEq, Eq)]
@@ -44,14 +44,14 @@ struct Press {
 #[derive(Debug)]
 /// Helper for tracking of different serial kinds.
 pub(crate) struct SerialTracker {
-    serials: HashMap<SerialKind, Serial>,
+    serials: FxHashMap<SerialKind, Serial>,
     latest_press: Option<Press>,
 }
 
 impl SerialTracker {
     pub fn new() -> Self {
         Self {
-            serials: HashMap::default(),
+            serials: FxHashMap::default(),
             latest_press: None,
         }
     }
