@@ -6732,22 +6732,21 @@ impl Workspace {
 
                 Some(cx.spawn_in(window, async move |this, cx| {
                     let response = request.await?;
-                    this.update(cx, |this, _| {
-                        let state = this
-                            .follower_states
-                            .get_mut(&leader_id)
-                            .context("following interrupted")?;
-                        state.active_view_id = response
-                            .active_view
-                            .as_ref()
-                            .and_then(|view| ViewId::from_proto(view.id?).ok());
-                        anyhow::Ok(())
-                    })??;
-                    if let Some(view) = response.active_view {
-                        Self::add_view_from_leader(this.clone(), leader_peer_id, &view, cx).await?;
-                    }
                     this.update_in(cx, |this, window, cx| {
-                        this.leader_updated(leader_id, window, cx)
+                        this.handle_update_followers(
+                            leader_peer_id,
+                            proto::UpdateFollowers {
+                                room_id,
+                                project_id,
+                                variant: Some(proto::update_followers::Variant::UpdateActiveView(
+                                    proto::UpdateActiveView {
+                                        view: response.active_view,
+                                    },
+                                )),
+                            },
+                            window,
+                            cx,
+                        )
                     })?;
                     Ok(())
                 }))
@@ -7310,24 +7309,25 @@ impl Workspace {
                 }
             }
             proto::update_followers::Variant::UpdateActiveView(update_active_view) => {
-                let should_add_view = this.update(cx, |this, _| {
-                    if let Some(state) = this.follower_states.get_mut(&leader_id.into()) {
-                        state.active_view_id = update_active_view
-                            .view
-                            .as_ref()
-                            .and_then(|view| ViewId::from_proto(view.id?).ok());
-
-                        if state.active_view_id.is_some_and(|view_id| {
-                            !state.items_by_leader_view_id.contains_key(&view_id)
-                        }) {
-                            anyhow::Ok(true)
-                        } else {
-                            anyhow::Ok(false)
-                        }
-                    } else {
-                        anyhow::Ok(false)
+                let should_add_view = this.update_in(cx, |this, window, cx| {
+                    let Some(state) = this.follower_states.get_mut(&leader_id.into()) else {
+                        return false;
+                    };
+                    let view = update_active_view.view.as_ref();
+                    state.active_view_id = view.and_then(|view| ViewId::from_proto(view.id?).ok());
+                    let Some(view_id) = state.active_view_id else {
+                        return false;
+                    };
+                    let Some(item) = state.items_by_leader_view_id.get(&view_id) else {
+                        return true;
+                    };
+                    if view_id.creator == leader_id.into()
+                        && let Some(variant) = view.and_then(|view| view.variant.as_ref())
+                    {
+                        item.view.apply_state_proto(variant, window, cx);
                     }
-                })??;
+                    false
+                })?;
 
                 if should_add_view && let Some(view) = update_active_view.view {
                     Self::add_view_from_leader(this.clone(), leader_id, &view, cx).await?
@@ -7396,6 +7396,11 @@ impl Workspace {
             })
         })?;
         let item = if let Some(existing_item) = existing_item {
+            if id.creator == leader_id.into()
+                && let Some(variant) = &view.variant
+            {
+                cx.update(|window, cx| existing_item.apply_state_proto(variant, window, cx))?;
+            }
             existing_item
         } else {
             let variant = view.variant.clone();

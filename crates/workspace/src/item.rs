@@ -1300,6 +1300,13 @@ pub trait FollowableItem: Item {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Task<Result<Entity<Self>>>>;
+    fn apply_state_proto(
+        &mut self,
+        _state: &proto::view::Variant,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
     fn to_follow_event(event: &Self::Event) -> Option<FollowEvent>;
     fn add_event_to_update_proto(
         &self,
@@ -1342,6 +1349,7 @@ pub trait FollowableItemHandle: ItemHandle {
         cx: &mut App,
     );
     fn to_state_proto(&self, window: &mut Window, cx: &mut App) -> Option<proto::view::Variant>;
+    fn apply_state_proto(&self, state: &proto::view::Variant, window: &mut Window, cx: &mut App);
     fn add_event_to_update_proto(
         &self,
         event: &dyn Any,
@@ -1387,6 +1395,10 @@ impl<T: FollowableItem> FollowableItemHandle for Entity<T> {
 
     fn to_state_proto(&self, window: &mut Window, cx: &mut App) -> Option<proto::view::Variant> {
         self.update(cx, |this, cx| this.to_state_proto(window, cx))
+    }
+
+    fn apply_state_proto(&self, state: &proto::view::Variant, window: &mut Window, cx: &mut App) {
+        self.update(cx, |this, cx| this.apply_state_proto(state, window, cx))
     }
 
     fn add_event_to_update_proto(

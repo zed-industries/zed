@@ -1164,8 +1164,8 @@ pub struct Editor {
     runnables: RunnableData,
     bookmark_store: Option<Entity<BookmarkStore>>,
     bookmarks_tab_state: Option<Entity<BookmarksTabState>>,
-    shown_project_transaction: Option<HashMap<BufferId, TransactionId>>,
     bookmarks_tab_subscription: Option<Subscription>,
+    shown_project_transaction: Option<HashMap<BufferId, TransactionId>>,
     breakpoint_store: Option<Entity<BreakpointStore>>,
     gutter_hover_button: (Option<GutterHoverButton>, Option<Task<()>>),
     pub(crate) gutter_diff_review_indicator: (Option<PhantomDiffReviewIndicator>, Option<Task<()>>),
@@ -2540,8 +2540,8 @@ impl Editor {
 
             bookmark_store,
             bookmarks_tab_state: None,
-            shown_project_transaction: None,
             bookmarks_tab_subscription: None,
+            shown_project_transaction: None,
             breakpoint_store,
             gutter_hover_button: (None, None),
             gutter_diff_review_indicator: (None, None),
@@ -3747,8 +3747,8 @@ impl Editor {
             workspace.activate_item(&existing_view, true, true, window, cx);
             Some(existing_view)
         })?;
-        if existing_view.is_some() {
-            return Ok(existing_view);
+        if let Some(existing_view) = existing_view {
+            return Ok(Some(existing_view));
         }
 
         let mut ranges_to_highlight = Vec::new();

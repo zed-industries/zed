@@ -253,6 +253,21 @@ impl FollowableItem for Editor {
         }))
     }
 
+    fn apply_state_proto(
+        &mut self,
+        state: &proto::view::Variant,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let proto::view::Variant::Editor(state) = state else {
+            return;
+        };
+        if let Some(title) = state.title.clone().filter(|_| !state.singleton) {
+            self.buffer
+                .update(cx, |multibuffer, cx| multibuffer.set_title(title, cx));
+        }
+    }
+
     fn to_follow_event(event: &EditorEvent) -> Option<workspace::item::FollowEvent> {
         match event {
             EditorEvent::Edited { .. } => Some(FollowEvent::Unfollow),
@@ -314,8 +329,14 @@ impl FollowableItem for Editor {
                     true
                 }
                 EditorEvent::ExplicitTitleChanged => {
-                    update.title = self.buffer.read(cx).explicit_title().map(ToOwned::to_owned);
-                    update.title.is_some()
+                    let buffer = self.buffer.read(cx);
+                    match buffer.explicit_title().filter(|_| !buffer.is_singleton()) {
+                        Some(title) => {
+                            update.title = Some(title.to_owned());
+                            true
+                        }
+                        None => false,
+                    }
                 }
                 EditorEvent::SelectionsChanged { .. } => {
                     update.selections = self
