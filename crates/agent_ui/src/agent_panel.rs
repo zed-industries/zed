@@ -15004,6 +15004,51 @@ mod tests {
         (panel, fake_provider, cx)
     }
 
+    #[gpui::test]
+    async fn test_local_title_edit_cancels_native_regeneration(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        let (thread_id, thread) = view.read_with(&cx, |view, cx| {
+            (view.root_thread_id, view.as_native_thread(cx).unwrap())
+        });
+        let model = provider.model("summary");
+        thread.update(&mut cx, |thread, cx| {
+            thread.set_summarization_model(Some(model.clone()), cx);
+        });
+        panel.update(&mut cx, |panel, cx| {
+            assert!(matches!(
+                panel.regenerate_thread_title(thread_id, cx),
+                ThreadTitleRegenerationResult::Started
+            ));
+        });
+        cx.run_until_parked();
+        let request = provider
+            .pending_completions_for(&model)
+            .pop()
+            .expect("title generation is in flight");
+
+        let store = cx.read(ThreadMetadataStore::global);
+        store.update(&mut cx, |store, cx| {
+            store.set_title_override(thread_id, "Manual title".into(), cx);
+        });
+        cx.run_until_parked();
+        assert!(provider.is_stream_closed(&model, &request));
+        view.update_in(&mut cx, |view, window, cx| {
+            view.sync_renamed_title("Manual title".into(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            thread.read_with(&cx, |thread, _| thread.title()).as_deref(),
+            Some("Manual title")
+        );
+        store.read_with(&cx, |store, _| {
+            assert_eq!(
+                store.entry(thread_id).unwrap().display_title(),
+                "Manual title"
+            );
+        });
+    }
+
     fn active_thread_options(
         panel: &Entity<AgentPanel>,
         cx: &mut VisualTestContext,

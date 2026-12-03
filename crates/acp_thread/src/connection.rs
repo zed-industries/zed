@@ -320,11 +320,13 @@ pub trait AgentConnection {
         None
     }
 
+    /// Returns the title the agent persisted, since it may normalize the supplied title.
     fn set_title(
         &self,
         _session_id: &acp_v2::SessionId,
-        _cx: &App,
-    ) -> Option<Rc<dyn AgentSessionSetTitle>> {
+        _title: SharedString,
+        _cx: &mut App,
+    ) -> Option<Task<Result<SharedString>>> {
         None
     }
 
@@ -415,10 +417,6 @@ pub trait ReceiptSessionSubmissions {
 
 pub trait AgentSessionRetry {
     fn run(&self, cx: &mut App) -> Task<Result<acp_v1::PromptResponse>>;
-}
-
-pub trait AgentSessionSetTitle {
-    fn run(&self, title: SharedString, cx: &mut App) -> Task<Result<()>>;
 }
 
 pub trait AgentTelemetry {
@@ -1041,6 +1039,7 @@ mod test_support {
         close_session_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         next_close_responses: Arc<Mutex<VecDeque<oneshot::Receiver<Result<()>>>>>,
         set_title_calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
+        next_title_response: Arc<Mutex<Option<oneshot::Receiver<Result<SharedString>>>>>,
         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         shutdown_calls: Arc<AtomicUsize>,
         next_cancel_error: Arc<Mutex<Option<anyhow::Error>>>,
@@ -1090,6 +1089,7 @@ mod test_support {
                 close_session_calls: Default::default(),
                 next_close_responses: Default::default(),
                 set_title_calls: Default::default(),
+                next_title_response: Default::default(),
                 cancel_calls: Default::default(),
                 shutdown_calls: Default::default(),
                 next_cancel_error: Default::default(),
@@ -1187,6 +1187,12 @@ mod test_support {
 
         pub fn take_set_title_calls(&self) -> Vec<(acp_v2::SessionId, SharedString)> {
             std::mem::take(&mut *self.set_title_calls.lock())
+        }
+
+        pub fn defer_next_title_response(&self) -> oneshot::Sender<Result<SharedString>> {
+            let (sender, receiver) = oneshot::channel();
+            assert!(self.next_title_response.lock().replace(receiver).is_none());
+            sender
         }
 
         pub fn take_close_session_calls(&self) -> Vec<acp_v2::SessionId> {
@@ -1588,13 +1594,17 @@ mod test_support {
         fn set_title(
             &self,
             session_id: &acp_v2::SessionId,
-            _cx: &App,
-        ) -> Option<Rc<dyn AgentSessionSetTitle>> {
+            title: SharedString,
+            cx: &mut App,
+        ) -> Option<Task<Result<SharedString>>> {
             self.supports_set_title.then(|| {
-                Rc::new(StubAgentSessionSetTitle {
-                    session_id: session_id.clone(),
-                    calls: self.set_title_calls.clone(),
-                }) as _
+                self.set_title_calls
+                    .lock()
+                    .push((session_id.clone(), title.clone()));
+                match self.next_title_response.lock().take() {
+                    Some(response) => cx.spawn(async move |_| response.await?),
+                    None => Task::ready(Ok(title)),
+                }
             })
         }
 
@@ -1613,18 +1623,6 @@ mod test_support {
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
-        }
-    }
-
-    struct StubAgentSessionSetTitle {
-        session_id: acp_v2::SessionId,
-        calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
-    }
-
-    impl AgentSessionSetTitle for StubAgentSessionSetTitle {
-        fn run(&self, title: SharedString, _cx: &mut App) -> Task<Result<()>> {
-            self.calls.lock().push((self.session_id.clone(), title));
-            Task::ready(Ok(()))
         }
     }
 
