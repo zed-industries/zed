@@ -52,6 +52,10 @@ pub(super) struct NativeViews {
     /// Set while first responder is being matched to GPUI's focus, so that
     /// the requests this makes don't each start matching it again.
     reconciling: bool,
+    /// Set while AppKit delivers a mouse press over a native view that GPUI
+    /// kept, so that the press, and with it the drag and release that follow,
+    /// goes to the GPUI view. GPUI has already been told of the press.
+    delivering_press_kept_by_gpui: bool,
     /// The mouse buttons, by number, whose presses went to a native view. GPUI
     /// was told of each press, and is owed its release.
     buttons_pressed_in_view: Vec<isize>,
@@ -155,6 +159,12 @@ impl NativeViews {
         self.views
             .iter()
             .any(|attached| attached.placement.is_some())
+    }
+
+    /// Whether the mouse press AppKit is delivering to the GPUI view is one GPUI
+    /// was already told of, which the view must not dispatch again.
+    pub(super) fn is_delivering_press_kept_by_gpui(&self) -> bool {
+        self.delivering_press_kept_by_gpui
     }
 
     fn note_button_pressed_in_view(&mut self, button: isize) {
@@ -793,7 +803,7 @@ fn hit_test_native_view(
 ) -> Option<NativeViewId> {
     // AppKit can hit-test while the state is locked for another call into it.
     let mut lock = window_state.try_lock()?;
-    if !lock.native_views.is_showing_any() {
+    if !lock.native_views.is_showing_any() || lock.native_views.delivering_press_kept_by_gpui {
         return None;
     }
     let position = convert_mouse_position(position_in_window, lock.content_size().height);
@@ -829,8 +839,10 @@ extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObje
 /// which is the only time a native view may take first responder on its own, and
 /// offers GPUI a key press ahead of the native view that would receive it.
 ///
-/// GPUI is also given the mouse-down, which reaches nothing behind the view but
-/// lets the window's own content notice a press outside it.
+/// GPUI is given the mouse-down first. It reaches nothing behind the view, but
+/// lets the window's own content notice a press outside it, and lets an element
+/// in front of the view keep the press as it would keep it from an element
+/// behind it, by stopping its propagation or preventing its default.
 extern "C" fn send_event(this: &AnyObject, _: Sel, event: *mut AnyObject) {
     // SAFETY: `this` is a live GPUI window and `event` a live `NSEvent`.
     unsafe {
@@ -921,16 +933,27 @@ extern "C" fn send_event(this: &AnyObject, _: Sel, event: *mut AnyObject) {
         let window_height = {
             let mut lock = window_state.lock();
             lock.native_views.clicked = clicked;
-            lock.native_views.note_button_pressed_in_view(button);
             lock.content_size().height
         };
         // GPUI goes first, so that focus it moves in response, such as a dismissed
         // popover restoring focus, doesn't take keyboard input back from the view.
-        if let Some(mouse_down) = platform_input_from_native(event, Some(window_height)) {
-            pass_input_to_gpui(&window_state, mouse_down);
+        let kept_by_gpui = platform_input_from_native(event, Some(window_height))
+            .is_some_and(|mouse_down| gpui_keeps_press(&window_state, mouse_down));
+        {
+            let mut lock = window_state.lock();
+            if kept_by_gpui {
+                // AppKit sends the drag and the release to whichever view it
+                // gives the press, so the GPUI view has to be given this one.
+                lock.native_views.clicked = None;
+                lock.native_views.delivering_press_kept_by_gpui = true;
+            } else {
+                lock.native_views.note_button_pressed_in_view(button);
+            }
         }
         let _: () = msg_send![super(this, superclass), sendEvent: event];
-        window_state.lock().native_views.clicked = None;
+        let mut lock = window_state.lock();
+        lock.native_views.clicked = None;
+        lock.native_views.delivering_press_kept_by_gpui = false;
     }
 }
 
@@ -1227,6 +1250,17 @@ fn pass_input_to_gpui(window_state: &Rc<Mutex<MacWindowState>>, input: PlatformI
     let handled = !callback(input).propagate;
     window_state.lock().event_callback = Some(callback);
     handled
+}
+
+/// Dispatches a mouse press over a native view in GPUI, and returns whether an
+/// element in front of the view kept it from the view.
+fn gpui_keeps_press(window_state: &Rc<Mutex<MacWindowState>>, mouse_down: PlatformInput) -> bool {
+    let Some(mut callback) = window_state.lock().event_callback.take() else {
+        return false;
+    };
+    let result = callback(mouse_down);
+    window_state.lock().event_callback = Some(callback);
+    !result.propagate || result.default_prevented
 }
 
 /// Lets the native view with keyboard input perform a key equivalent before GPUI.

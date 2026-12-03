@@ -1,5 +1,6 @@
 //! Profiling utilities for task, frame, and thread performance tracking.
 
+use gpui_util::collections::FxHashMap;
 #[cfg(feature = "profiler")]
 use hdrhistogram::Histogram;
 use itertools::Itertools;
@@ -8,7 +9,7 @@ use scheduler::{Instant, SpawnTime};
 use smallvec::SmallVec;
 use std::{
     cell::LazyCell,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
         Arc,
@@ -340,14 +341,14 @@ pub struct ThreadTimingsDelta {
 #[doc(hidden)]
 pub struct ProfilingCollector {
     startup_time: Instant,
-    cursors: HashMap<ThreadId, u64>,
+    cursors: FxHashMap<ThreadId, u64>,
 }
 
 impl ProfilingCollector {
     pub fn new(startup_time: Instant) -> Self {
         Self {
             startup_time,
-            cursors: HashMap::default(),
+            cursors: FxHashMap::default(),
         }
     }
 

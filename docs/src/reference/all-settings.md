@@ -3031,6 +3031,9 @@ To interpret all `.c` files as C++, files called `MyLockFile` as TOML and files 
 
 ## Diagnostics
 
+Configure `diagnostics` in your user `settings.json`. It isn't supported in a
+project's `.zed/settings.json`.
+
 - Description: Configuration for diagnostics-related features.
 - Setting: `diagnostics`
 - Default:
@@ -6310,7 +6313,6 @@ Kernels you pick in the UI and matching Python environments take precedence over
 
 - `output_max_height_lines`: Maximum visible output lines before scrolling, or `0` for no height limit.
 
-The default settings file also lists `output_max_width_columns`, but Zed ignores it.
 Image output width follows `max_columns`.
 
 ## Text Rendering Mode {#text-rendering-mode}

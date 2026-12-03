@@ -6,7 +6,7 @@ use crate::{
     Style, Styled, Window, div,
 };
 use anyhow::{Context as _, Result};
-use collections::HashSet;
+use gpui_util::collections::FxHashSet;
 use std::{
     any::{Any, TypeId},
     cell::{Cell, RefCell},
@@ -38,9 +38,17 @@ impl NativeViewId {
 /// opaque, and is not affected by element opacity or transformations.
 ///
 /// Mouse input over the view goes to the view, and to nothing behind it,
-/// wherever no element painted after the view takes mouse input. An element
-/// that is only drawn over the view covers it without taking its mouse input. The window's own content is still told of a mouse press
-/// there, as a press outside every element. An element behind the view hears
+/// wherever the view would be hovered as an element: wherever no element
+/// painted after it blocks the mouse, as one that calls
+/// [`occlude`](InteractiveElement::occlude) or
+/// [`block_mouse_except_scroll`](InteractiveElement::block_mouse_except_scroll)
+/// does. An element over the view that doesn't block the mouse is told of a
+/// mouse press there before the view is, and keeps the press, and the drag and
+/// release that follow it, by stopping its propagation or preventing its
+/// default. Otherwise it shares the press with the view, as it would with an
+/// element behind it. It hears no mouse moves or scrolling over the view. The
+/// window's own content is still told of a mouse press on the view, as a press
+/// outside every element behind it. An element behind the view hears
 /// no mouse moves while the pointer is over it, so follow a drag that can cross
 /// the view with `on_drag_move`, or with an element in front of the view.
 ///
@@ -76,7 +84,7 @@ pub(crate) struct NativeViewState {
     /// The hitbox of the occurrence that shows the view, which is the one
     /// painted first in a frame that paints the view more than once.
     shown_hitbox: Cell<Option<HitboxId>>,
-    reserved_actions: RefCell<HashSet<TypeId>>,
+    reserved_actions: RefCell<FxHashSet<TypeId>>,
     _attachment: Box<dyn Any>,
 }
 
@@ -308,16 +316,16 @@ impl Window {
             .map(|view| view.id)
     }
 
-    /// The native view that a mouse event at this position reaches, if no
-    /// GPUI hitbox is above it there.
+    /// The native view that a mouse event at this position reaches, which is
+    /// the one whose hitbox is hovered there, as [`Hitbox::is_hovered`] has it.
     pub(super) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
         let hit_test = self.rendered_frame.hit_test(position);
-        let topmost = hit_test.ids.first()?;
+        let hovered = hit_test.ids.get(..hit_test.hover_hitbox_count)?;
         self.rendered_frame
             .scene
             .native_views
             .iter()
-            .find(|native_view| native_view.hitbox_id == *topmost)
+            .find(|native_view| hovered.contains(&native_view.hitbox_id))
             .map(|native_view| native_view.id)
     }
 
@@ -531,7 +539,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn mouse_reaches_a_native_view_only_where_nothing_covers_it(cx: &mut TestAppContext) {
+    fn mouse_reaches_a_native_view_only_where_nothing_blocks_it(cx: &mut TestAppContext) {
         let window = open_window(cx);
         let platform_window = cx.test_window(window.into());
         let id = window
@@ -545,6 +553,17 @@ mod tests {
         assert_eq!(platform_window.hit_test_native_view(uncovered), Some(id));
         assert_eq!(platform_window.hit_test_native_view(covered), None);
         assert_eq!(platform_window.hit_test_native_view(outside), None);
+
+        // An element that only watches the mouse leaves the view its input,
+        // as it would leave it to an element behind it. One that blocks the
+        // mouse keeps it, even if it lets scrolling through.
+        let watched = point(px(60.), px(10.));
+        let blocked_except_scroll = point(px(90.), px(90.));
+        assert_eq!(platform_window.hit_test_native_view(watched), Some(id));
+        assert_eq!(
+            platform_window.hit_test_native_view(blocked_except_scroll),
+            None
+        );
     }
 
     #[gpui::test]
@@ -778,6 +797,23 @@ mod tests {
                             .child(self.native_view.clone()),
                     )
                 })
+                .child(
+                    div()
+                        .id("watcher")
+                        .absolute()
+                        .top_0()
+                        .left(px(50.))
+                        .size(px(20.))
+                        .on_hover(|_, _, _| {}),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(80.))
+                        .left(px(80.))
+                        .size(px(20.))
+                        .block_mouse_except_scroll(),
+                )
                 .child(
                     div()
                         .id("cover")

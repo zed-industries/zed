@@ -28,9 +28,8 @@ use futures::FutureExt as _;
 use gpui::{
     Action, Animation, AnimationExt, App, ClickEvent, ClipboardItem, CursorStyle, ElementId, Empty,
     Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState, ObjectFit,
-    PlatformDisplay, ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun,
-    TextStyle, WeakEntity, Window, WindowHandle, div, ease_in_out, img, linear_color_stop,
-    linear_gradient, list, pulsating_between,
+    ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, TextStyle, WeakEntity,
+    Window, div, ease_in_out, img, linear_color_stop, linear_gradient, list, pulsating_between,
 };
 use language::{Buffer, Language};
 use language_model::{
@@ -46,6 +45,7 @@ use crate::conversation_view::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
 };
 use crate::message_editor::SessionCapabilities;
+use crate::system_notifications::NotificationTag;
 use crate::{AgentThreadSource, DEFAULT_THREAD_TITLE, resolve_agent_image};
 use lru::LruCache;
 use rope::Point;
@@ -90,7 +90,6 @@ use crate::message_editor::{InputAttempt, MessageEditor, MessageEditorEvent};
 use crate::profile_selector::{ProfileProvider, ProfileSelector};
 
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore};
-use crate::ui::{AgentNotification, AgentNotificationEvent};
 use crate::{
     Agent, AgentDiffPane, AgentInitialContent, AgentPanel, AgentPanelEvent, AllowAlways, AllowOnce,
     AuthorizeToolCall, ClearMessageQueue, CycleFavoriteModels, CycleModeSelector,
@@ -829,8 +828,9 @@ pub struct ConversationView {
     saved_submissions: Vec<SavedSubmission>,
     pending_selections: Vec<AgentContextSelection>,
     focus_handle: FocusHandle,
-    notifications: Vec<WindowHandle<AgentNotification>>,
-    notification_subscriptions: HashMap<WindowHandle<AgentNotification>, Vec<Subscription>>,
+    notification_tag: Option<NotificationTag>,
+    notification_for_action: bool,
+    notification_subscriptions: Vec<Subscription>,
     auth_task: Option<Task<()>>,
     loading_status: Option<SharedString>,
     /// When settings change, use this to see if the theme has changed (which
@@ -1135,12 +1135,8 @@ impl ConversationView {
             if let Some(connected) = this.as_connected() {
                 connected.release_sessions(cx).detach_and_log_err(cx);
             }
-            for window in this.notifications.drain(..) {
-                window
-                    .update(cx, |_, window, _| {
-                        window.remove_window();
-                    })
-                    .ok();
+            if let Some(tag) = this.notification_tag.take() {
+                super::system_notifications::dismiss(cx, &tag);
             }
         })
         .detach();
@@ -1174,8 +1170,9 @@ impl ConversationView {
             recovery: None,
             saved_submissions: Vec::new(),
             pending_selections: Vec::new(),
-            notifications: Vec::new(),
-            notification_subscriptions: HashMap::default(),
+            notification_tag: None,
+            notification_for_action: false,
+            notification_subscriptions: Vec::new(),
             auth_task: None,
             loading_status: None,
             last_theme_id: Some(cx.theme().id.clone()),
@@ -2101,6 +2098,7 @@ impl ConversationView {
                         active.sync_generating_indicator(cx);
                     });
                 }
+                self.dismiss_notification_if_resumed(false, cx);
             }
             AcpThreadEvent::SubmissionUpdated(submission_id) => {
                 if let Some(active) = self.thread_view(&session_id) {
@@ -2177,13 +2175,17 @@ impl ConversationView {
             // redraws them.
             AcpThreadEvent::SubagentAssociationUpdated => {}
             AcpThreadEvent::ToolAuthorizationRequested(_) => {
-                self.notify_with_sound("Waiting for tool confirmation", IconName::Info, window, cx);
+                self.notify_for_action("Waiting for tool confirmation", window, cx);
             }
-            AcpThreadEvent::ToolAuthorizationReceived(_) => {}
+            AcpThreadEvent::ToolAuthorizationReceived(_) => {
+                self.dismiss_notification_if_resumed(true, cx);
+            }
             AcpThreadEvent::ElicitationRequested(_) => {
-                self.notify_with_sound("Waiting for input", IconName::Info, window, cx);
+                self.notify_for_action("Waiting for input", window, cx);
             }
-            AcpThreadEvent::ElicitationResponded(_) => {}
+            AcpThreadEvent::ElicitationResponded(_) => {
+                self.dismiss_notification_if_resumed(true, cx);
+            }
             AcpThreadEvent::Retry(retry) => {
                 if let Some(active) = self.thread_view(&session_id) {
                     active.update(cx, |active, _cx| {
@@ -2207,6 +2209,9 @@ impl ConversationView {
                     || thread.read(cx).foreground_activity() != ForegroundActivity::Idle
                 {
                     return;
+                }
+                if !is_subagent {
+                    self.dismiss_notification_if_resumed(true, cx);
                 }
                 if let Some(active) = self.thread_view(&session_id) {
                     let is_generating =
@@ -2244,7 +2249,6 @@ impl ConversationView {
                     if !is_subagent {
                         self.notify_with_sound(
                             "Agent stopped at the output token limit",
-                            IconName::Warning,
                             window,
                             cx,
                         );
@@ -2263,7 +2267,6 @@ impl ConversationView {
                     if !is_subagent {
                         self.notify_with_sound(
                             "Agent refused to respond to this request",
-                            IconName::Warning,
                             window,
                             cx,
                         );
@@ -2294,12 +2297,7 @@ impl ConversationView {
                         });
                     }
                     if !is_subagent {
-                        self.notify_with_sound(
-                            "Agent stopped because of an error",
-                            IconName::Warning,
-                            window,
-                            cx,
-                        );
+                        self.notify_with_sound("Agent stopped because of an error", window, cx);
                     }
                     return;
                 }
@@ -2320,7 +2318,6 @@ impl ConversationView {
                         } else {
                             "New message"
                         },
-                        IconName::ZedAssistant,
                         window,
                         cx,
                     );
@@ -2338,7 +2335,7 @@ impl ConversationView {
                     let model_or_agent_name = self.current_model_name(cx);
                     let notification_message =
                         format!("{} refused to respond to this request", model_or_agent_name);
-                    self.notify_with_sound(&notification_message, IconName::Warning, window, cx);
+                    self.notify_with_sound(&notification_message, window, cx);
                 }
             }
             AcpThreadEvent::Error => {
@@ -2356,12 +2353,7 @@ impl ConversationView {
                     });
                 }
                 if !is_subagent {
-                    self.notify_with_sound(
-                        "Agent stopped due to an error",
-                        IconName::Warning,
-                        window,
-                        cx,
-                    );
+                    self.notify_with_sound("Agent stopped due to an error", window, cx);
                 }
             }
             AcpThreadEvent::ConnectionLost => {
@@ -3552,13 +3544,25 @@ impl ConversationView {
     fn notify_with_sound(
         &mut self,
         caption: impl Into<SharedString>,
-        icon: IconName,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         #[cfg(feature = "audio")]
         self.play_notification_sound(window, cx);
-        self.show_notification(caption, icon, window, cx);
+        self.show_notification(caption, window, cx);
+    }
+
+    fn notify_for_action(
+        &mut self,
+        caption: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_notification = self.notification_tag.is_some();
+        self.notify_with_sound(caption, window, cx);
+        if !had_notification && self.notification_tag.is_some() {
+            self.notification_for_action = true;
+        }
     }
 
     fn is_visible(&self, multi_workspace: &Entity<MultiWorkspace>, cx: &Context<Self>) -> bool {
@@ -3619,11 +3623,10 @@ impl ConversationView {
     fn show_notification(
         &mut self,
         caption: impl Into<SharedString>,
-        icon: IconName,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.notifications.is_empty() {
+        if self.notification_tag.is_some() {
             return;
         }
 
@@ -3647,61 +3650,85 @@ impl ConversationView {
             .clone()
             .unwrap_or_else(|| self.agent.agent_id().0);
 
-        match settings.notify_when_agent_waiting {
-            NotifyWhenAgentWaiting::PrimaryScreen => {
-                window.request_attention();
-                if let Some(primary) = cx.primary_display() {
-                    self.pop_up(
-                        icon,
-                        caption.into(),
-                        title,
-                        root_thread_id,
-                        root_work_dirs,
-                        root_title,
-                        window,
-                        primary,
-                        cx,
-                    );
-                }
-            }
-            NotifyWhenAgentWaiting::AllScreens => {
-                window.request_attention();
-                let caption = caption.into();
-                for screen in cx.displays() {
-                    self.pop_up(
-                        icon,
-                        caption.clone(),
-                        title.clone(),
-                        root_thread_id,
-                        root_work_dirs.clone(),
-                        root_title.clone(),
-                        window,
-                        screen,
-                        cx,
-                    );
-                }
-            }
-            NotifyWhenAgentWaiting::Never => {
-                // Don't show anything
-            }
+        if settings.notify_when_agent_waiting != NotifyWhenAgentWaiting::Never {
+            window.request_attention();
+            self.post_system_notification(
+                caption.into(),
+                title,
+                root_thread_id,
+                root_work_dirs,
+                root_title,
+                window,
+                cx,
+            );
         }
     }
 
-    fn pop_up(
+    fn dismiss_notification_if_resumed(&mut self, request_resolved: bool, cx: &mut Context<Self>) {
+        if self.notification_tag.is_none() {
+            return;
+        }
+        let Some(connected) = self.as_connected() else {
+            return;
+        };
+        let root_state = self.root_session_id.as_ref().and_then(|session_id| {
+            connected.threads.get(session_id).map(|view| {
+                let thread = view.read(cx).thread.read(cx);
+                (
+                    thread.foreground_activity(),
+                    thread.uses_reported_activity(),
+                )
+            })
+        });
+        // Local permission settlement can complete the turn without exposing a Running
+        // transition. A reported RequiresAction state, however, remains authoritative
+        // until the agent reports progress.
+        if !matches!(root_state, Some((ForegroundActivity::Running, _)))
+            && !(request_resolved
+                && self.notification_for_action
+                && matches!(
+                    root_state,
+                    Some((ForegroundActivity::Idle, _))
+                        | Some((ForegroundActivity::RequiresAction, false))
+                ))
+        {
+            return;
+        }
+        let still_waiting = connected.threads.values().any(|view| {
+            let thread = view.read(cx).thread.read(cx);
+            thread.uses_reported_activity()
+                && thread.foreground_activity() == ForegroundActivity::RequiresAction
+                || thread.pending_permission_requests().next().is_some()
+                || thread.entries().iter().any(|entry| {
+                    let AgentThreadEntry::Elicitation(id) = entry else {
+                        return false;
+                    };
+                    thread.elicitation(id).is_some_and(|(_, elicitation)| {
+                        matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                    })
+                })
+        });
+        if !still_waiting {
+            self.dismiss_notifications(cx);
+        }
+    }
+
+    fn post_system_notification(
         &mut self,
-        icon: IconName,
         caption: SharedString,
         title: SharedString,
         root_thread_id: ThreadId,
         root_work_dirs: Option<PathList>,
         root_title: Option<SharedString>,
         window: &mut Window,
-        screen: Rc<dyn PlatformDisplay>,
         cx: &mut Context<Self>,
     ) {
-        let options = AgentNotification::window_options(screen, cx);
-
-        let project_name = self.workspace.upgrade().and_then(|workspace| {
+        let tag = NotificationTag::new(format!("agent-thread-{:?}", cx.entity_id()));
+        let workspace = self.workspace.clone();
+        let agent = self.connection_key.clone();
+        let view = cx.weak_entity();
+        let handle = window.window_handle().downcast::<MultiWorkspace>();
+        let project_name = workspace.upgrade().and_then(|workspace| {
             workspace
                 .read(cx)
                 .project()
@@ -3710,151 +3737,91 @@ impl ConversationView {
                 .next()
                 .map(|worktree| worktree.read(cx).root_name_str().to_string())
         });
-
-        if let Some(screen_window) = cx
-            .open_window(options, |_window, cx| {
-                cx.new(|_cx| {
-                    AgentNotification::new(title.clone(), Some(caption.clone()), icon, project_name)
-                })
-            })
-            .log_err()
-            && let Some(pop_up) = screen_window.entity(cx).log_err()
-        {
-            self.notification_subscriptions
-                .entry(screen_window)
-                .or_insert_with(Vec::new)
-                .push(cx.subscribe_in(&pop_up, window, {
-                    move |this, _, event, window, cx| match event {
-                        AgentNotificationEvent::Accepted => {
-                            let Some(handle) = window.window_handle().downcast::<MultiWorkspace>()
-                            else {
-                                log::error!("root view should be a MultiWorkspace");
-                                return;
-                            };
-                            cx.activate(true);
-
-                            let workspace_handle = this.workspace.clone();
-                            let agent = this.connection_key.clone();
-                            let root_work_dirs = root_work_dirs.clone();
-                            let root_title = root_title.clone();
-
-                            cx.defer(move |cx| {
-                                handle
-                                    .update(cx, |multi_workspace, window, cx| {
-                                        window.activate_window();
-                                        if let Some(workspace) = workspace_handle.upgrade() {
-                                            multi_workspace.activate(
-                                                workspace.clone(),
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                            workspace.update(cx, |workspace, cx| {
-                                                workspace.reveal_panel::<AgentPanel>(window, cx);
-                                                if let Some(panel) =
-                                                    workspace.panel::<AgentPanel>(cx)
-                                                {
-                                                    panel.update(cx, |panel, cx| {
-                                                        panel.load_agent_thread(
-                                                            agent.clone(),
-                                                            root_thread_id,
-                                                            root_work_dirs.clone(),
-                                                            root_title.clone(),
-                                                            true,
-                                                            AgentThreadSource::AgentPanel,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                                workspace.focus_panel::<AgentPanel>(window, cx);
-                                            });
-                                        }
-                                    })
-                                    .log_err();
-                            });
-
-                            this.dismiss_notifications(cx);
-                        }
-                        AgentNotificationEvent::Dismissed => {
-                            this.dismiss_notifications(cx);
-                        }
-                    }
-                }));
-
-            self.notifications.push(screen_window);
-
-            let dismiss_if_visible = {
-                let pop_up_weak = pop_up.downgrade();
-                move |this: &ConversationView,
-                      window: &mut Window,
-                      cx: &mut Context<ConversationView>| {
-                    if this.agent_status_visible(window, cx)
-                        && let Some(pop_up) = pop_up_weak.upgrade()
-                    {
-                        pop_up.update(cx, |notification, cx| {
-                            notification.dismiss(cx);
+        let body = match project_name {
+            Some(project_name) => format!("{caption} · {project_name}").into(),
+            None => caption,
+        };
+        super::system_notifications::show(cx, tag.clone(), title, body, move |cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |view, cx| {
+                    view.dismiss_notifications(cx);
+                });
+            }
+            let Some(handle) = handle else { return };
+            cx.activate(true);
+            handle
+                .update(cx, |multi_workspace, window, cx| {
+                    window.activate_window();
+                    if let Some(workspace) = workspace.upgrade() {
+                        multi_workspace.activate(workspace.clone(), None, window, cx);
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.reveal_panel::<AgentPanel>(window, cx);
+                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                panel.update(cx, |panel, cx| {
+                                    panel.load_agent_thread(
+                                        agent,
+                                        root_thread_id,
+                                        root_work_dirs,
+                                        root_title,
+                                        true,
+                                        AgentThreadSource::AgentPanel,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                            workspace.focus_panel::<AgentPanel>(window, cx);
                         });
                     }
+                })
+                .log_err();
+        });
+        self.notification_tag = Some(tag);
+        let dismiss_if_visible =
+            |this: &mut ConversationView,
+             window: &mut Window,
+             cx: &mut Context<ConversationView>| {
+                if this.agent_status_visible(window, cx) {
+                    this.dismiss_notifications(cx);
                 }
             };
-
-            let subscriptions = self
-                .notification_subscriptions
-                .entry(screen_window)
-                .or_insert_with(Vec::new);
-
-            subscriptions.push({
-                let dismiss_if_visible = dismiss_if_visible.clone();
-                cx.observe_window_activation(window, move |this, window, cx| {
-                    dismiss_if_visible(this, window, cx);
-                })
-            });
-
-            if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
-                let dismiss_if_visible = dismiss_if_visible.clone();
-                subscriptions.push(cx.observe_in(
-                    &multi_workspace,
-                    window,
-                    move |this, _, window, cx| {
+        self.notification_subscriptions
+            .push(cx.observe_window_activation(window, dismiss_if_visible));
+        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+            self.notification_subscriptions.push(cx.observe_in(
+                &multi_workspace,
+                window,
+                move |this, _, window, cx| dismiss_if_visible(this, window, cx),
+            ));
+        }
+        if let Some(panel) = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+        {
+            self.notification_subscriptions.push(cx.subscribe_in(
+                &panel,
+                window,
+                move |this, _, event: &AgentPanelEvent, window, cx| {
+                    if matches!(
+                        event,
+                        AgentPanelEvent::ActiveViewChanged | AgentPanelEvent::ActiveViewFocused
+                    ) {
                         dismiss_if_visible(this, window, cx);
-                    },
-                ));
-            }
-
-            if let Some(panel) = self
-                .workspace
-                .upgrade()
-                .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
-            {
-                subscriptions.push(cx.subscribe_in(
-                    &panel,
-                    window,
-                    move |this, _, event: &AgentPanelEvent, window, cx| match event {
-                        AgentPanelEvent::ActiveViewChanged | AgentPanelEvent::ActiveViewFocused => {
-                            dismiss_if_visible(this, window, cx);
-                        }
-                        AgentPanelEvent::EntryChanged
-                        | AgentPanelEvent::TerminalCloseRequested { .. }
-                        | AgentPanelEvent::ThreadInteracted { .. } => {}
-                    },
-                ));
-            }
+                    }
+                },
+            ));
         }
     }
 
     pub(crate) fn dismiss_notifications(&mut self, cx: &mut Context<Self>) -> bool {
-        let had_notifications = !self.notifications.is_empty();
-        for window in self.notifications.drain(..) {
-            window
-                .update(cx, |_, window, _| {
-                    window.remove_window();
-                })
-                .ok();
-
-            self.notification_subscriptions.remove(&window);
-        }
-        had_notifications
+        let Some(tag) = self.notification_tag.take() else {
+            return false;
+        };
+        self.notification_for_action = false;
+        super::system_notifications::dismiss(cx, &tag);
+        self.notification_subscriptions.clear();
+        true
     }
 
     fn agent_ui_font_size_changed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -5626,11 +5593,169 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
+        assert!(!cx.delivered_system_notifications().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_notification_rearms_on_next_turn_without_viewing_previous(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let message_editor = message_editor(&conversation_view, cx);
+        cx.deactivate_window();
+
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("First", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        let first_tag = cx.delivered_system_notifications()[0].tag.clone();
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.show_notification("Duplicate completion", window, cx);
+        });
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
         assert!(
-            cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some())
+            !cx.delivered_system_notifications()[0]
+                .body
+                .contains("Duplicate completion")
         );
+
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Second", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
+
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.delivered_system_notifications()[0].tag, first_tag);
+    }
+
+    #[gpui::test]
+    async fn test_reported_action_notification_replaced_by_direct_idle(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new().with_receipt_submissions(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        cx.deactivate_window();
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::RequiresAction(acp_v2::RequiresActionStateUpdate::new()),
+                    cx,
+                )
+                .expect("reported action");
+        });
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.notify_for_action("Waiting for input", window, cx);
+        });
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert!(
+            cx.delivered_system_notifications()[0]
+                .body
+                .contains("Waiting for input")
+        );
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
+                    ),
+                    cx,
+                )
+                .expect("direct idle");
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert!(
+            !cx.delivered_system_notifications()[0]
+                .body
+                .contains("Waiting for input"),
+            "completion should replace the unresolved action notification"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_child_request_cleanup_preserves_root_completion_notification(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let root =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
+        cx.deactivate_window();
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("Finish", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        connection.end_turn(root_session_id.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        let completion = cx.delivered_system_notifications()[0].body.clone();
+        assert!(!completion.contains("Waiting for input"));
+
+        let project = conversation_view.read_with(cx, |view, _| view.project.clone());
+        let child = cx.update(|_, cx| {
+            create_test_acp_thread(
+                Some(root_session_id),
+                "child",
+                Rc::new(connection),
+                project,
+                cx,
+            )
+        });
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.add_subagent_thread_view(child.clone(), window, cx);
+        });
+        let child_session_id = child.read_with(cx, |thread, _| thread.session_id().clone());
+        let elicitation_id = child.update(cx, |thread, cx| {
+            let (id, response) = thread
+                .request_elicitation_with_id(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(child_session_id),
+                            acp_v2::ElicitationSchema::new().string("name", true),
+                        ),
+                        "Provide a name",
+                    ),
+                    cx,
+                )
+                .expect("child request");
+            response.detach();
+            id
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications()[0].body, completion);
+
+        child.update(cx, |thread, cx| {
+            thread.cancel_elicitation(&elicitation_id, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.delivered_system_notifications()[0].body, completion);
     }
 
     #[gpui::test]
@@ -5690,10 +5815,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert_eq!(
-            cx.windows()
-                .iter()
-                .filter(|window| window.downcast::<AgentNotification>().is_some())
-                .count(),
+            cx.delivered_system_notifications().len(),
             0,
             "No notification should fire when a queued message will be auto-sent on Stopped"
         );
@@ -7410,11 +7532,7 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
-        assert!(
-            cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some())
-        );
+        assert!(!cx.delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -7786,6 +7904,139 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_retried_subagent_tool_call_shows_the_retry_state(cx: &mut TestAppContext) {
+        use super::subagent_card::{SubagentCardState, SubagentEntries, SubagentStatus};
+
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection: Rc<dyn AgentConnection> = Rc::new(StubAgentConnection::new());
+        let parent = cx.update(|cx| {
+            create_test_acp_thread(None, "parent", connection.clone(), project.clone(), cx)
+        });
+        let parent_session_id = parent.read_with(cx, |thread, _| thread.session_id().clone());
+        let subagent = cx.update(|cx| {
+            create_test_acp_subagent(parent_session_id, "child", connection, project, cx)
+        });
+        subagent.update(cx, |subagent, cx| {
+            subagent
+                .update_subagent_association(
+                    &acp_v2::SubagentUpdate::new("child").capabilities(
+                        acp_v2::SubagentSessionCapabilities::new()
+                            .cancel(acp_v2::SessionCancelCapabilities::new()),
+                    ),
+                    cx,
+                )
+                .expect("ACP subagent")
+        });
+        let work = |id: &str, cx: &mut TestAppContext| {
+            subagent
+                .update(cx, |subagent, cx| {
+                    subagent.upsert_assistant_message(
+                        acp_v2::AgentMessage::new(id).content(vec!["Working".into()]),
+                        cx,
+                    )
+                })
+                .expect("subagent work");
+        };
+        let report = |state: acp_v2::StateUpdate, cx: &mut TestAppContext| {
+            subagent
+                .update(cx, |subagent, cx| subagent.update_session_state(state, cx))
+                .expect("reported state");
+        };
+        let idle = |stop_reason: acp_v2::StopReason| {
+            acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new().stop_reason(stop_reason))
+        };
+        let mut failure = acp_v2::Error::internal_error();
+        failure.message = "connection error".into();
+        // The retry's work is a new entry in the same run, with no new message.
+        let retry_work = |cx: &mut TestAppContext| {
+            subagent
+                .update(cx, |subagent, cx| {
+                    subagent.upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new("retry-read")
+                            .title("Read file")
+                            .status(acp_v2::ToolCallStatus::Completed),
+                        cx,
+                    )
+                })
+                .expect("retry work");
+        };
+
+        work("first", cx);
+        report(
+            idle(acp_v2::StopReason::Error(
+                acp_v2::ErrorStopReason::new().error(failure.clone()),
+            )),
+            cx,
+        );
+        let session_info = acp_v2::Meta::from_iter([(
+            acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+            serde_json::to_value(acp_thread::SubagentSessionInfo {
+                session_id: acp_v2::SessionId::new("child"),
+                message_start_index: 0,
+                message_end_index: Some(0),
+            })
+            .expect("subagent session info should serialize"),
+        )]);
+        parent
+            .update(cx, |thread, cx| {
+                thread.upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("spawn")
+                        .title("Explore")
+                        .status(acp_v2::ToolCallStatus::Failed)
+                        .content(vec!["connection error".into()])
+                        .meta(session_info),
+                    cx,
+                )
+            })
+            .expect("spawn tool call should apply");
+        let card = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let (_, tool_call) = parent
+                    .read(cx)
+                    .tool_call(&acp_v2::ToolCallId::new("spawn"))
+                    .expect("spawn tool call should exist");
+                SubagentCardState::for_subagent_tool_call(tool_call, Some(subagent.read(cx)), cx)
+            })
+        };
+        let assert_card = |status, can_stop, end, cx: &mut TestAppContext| {
+            let card = card(cx);
+            assert_eq!(card.status, status);
+            assert_eq!(card.error, None);
+            assert_eq!(card.can_stop, can_stop);
+            assert_eq!(card.entries, Some(SubagentEntries { start: 0, end }));
+        };
+        assert_eq!(card(cx).status, SubagentStatus::Failed);
+
+        report(
+            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+            cx,
+        );
+        assert_card(SubagentStatus::Running, true, Some(0), cx);
+        retry_work(cx);
+        report(idle(acp_v2::StopReason::EndTurn), cx);
+        assert_card(SubagentStatus::Completed, false, Some(1), cx);
+
+        // A later message to the subagent starts a run of its own.
+        subagent.update(cx, |subagent, cx| {
+            subagent.push_user_content_block(None, "Next task".into(), cx)
+        });
+        report(
+            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+            cx,
+        );
+        assert_card(SubagentStatus::Completed, false, Some(1), cx);
+        work("next", cx);
+        report(
+            idle(acp_v2::StopReason::Error(
+                acp_v2::ErrorStopReason::new().error(failure),
+            )),
+            cx,
+        );
+        assert_card(SubagentStatus::Completed, false, Some(1), cx);
+    }
+
+    #[gpui::test]
     async fn test_referenced_subagents_load_only_without_the_subagents_rfd(
         cx: &mut TestAppContext,
     ) {
@@ -7908,11 +8159,7 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("session-notices").is_none());
-        assert!(
-            !cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some())
-        );
+        assert!(cx.delivered_system_notifications().is_empty());
         active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
             assert_eq!(view.thread.read(cx).session_id(), &other_session_id);
             assert!(view.thread.read(cx).notices().is_empty());
@@ -9571,11 +9818,122 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
+        assert!(!cx.delivered_system_notifications().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_permission_notification_rearms_after_authorization(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let tool_call_id = acp_v2::ToolCallId::new("1");
+        let tool_call =
+            acp_v1::ToolCall::new(acp_v1::ToolCallId::new(tool_call_id.0.clone()), "Label")
+                .kind(acp_v1::ToolKind::Edit)
+                .content(vec!["hi".into()]);
+        let connection =
+            StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
+                tool_call_id,
+                PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
+                    "1",
+                    "Allow",
+                    acp_v2::PermissionOptionKind::AllowOnce,
+                )]),
+            )]));
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        cx.deactivate_window();
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("Run tool", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        let request_id = thread.read_with(cx, |thread, _| {
+            thread
+                .pending_permission_requests()
+                .next()
+                .expect("tool should require authorization")
+                .id
+        });
+        thread.update(cx, |thread, cx| {
+            thread.sync_local_action_state(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+
+        thread.update(cx, |thread, cx| {
+            thread.cancel_permission_request(request_id, cx);
+            thread.sync_local_action_state(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
         assert!(
-            cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some())
+            !cx.delivered_system_notifications()[0]
+                .body
+                .contains("Waiting for tool confirmation"),
+            "the old permission notification should not suppress completion"
         );
+    }
+
+    #[gpui::test]
+    async fn test_elicitation_notification_rearms_after_response(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        cx.deactivate_window();
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("Ask me", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        let elicitation_id = thread.update(cx, |thread, cx| {
+            let (id, task) = thread
+                .request_elicitation_with_id(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(session_id.clone()),
+                            acp_v2::ElicitationSchema::new().string("name", true),
+                        ),
+                        "Provide a name",
+                    ),
+                    cx,
+                )
+                .expect("elicitation should be accepted");
+            task.detach();
+            thread.sync_local_action_state(cx);
+            id
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+
+        thread.update(cx, |thread, cx| {
+            thread.sync_local_action_state(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+
+        thread.update(cx, |thread, cx| {
+            thread.cancel_elicitation(&elicitation_id, cx);
+            thread.sync_local_action_state(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
+
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
     }
 
     #[gpui::test]
@@ -9604,9 +9962,7 @@ pub(crate) mod tests {
 
         // Should show notification because window is active but panel is hidden
         assert!(
-            cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            !cx.delivered_system_notifications().is_empty(),
             "Expected notification when panel is hidden"
         );
     }
@@ -9633,9 +9989,7 @@ pub(crate) mod tests {
 
         // Should still show notification when window is inactive (existing behavior)
         assert!(
-            cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            !cx.delivered_system_notifications().is_empty(),
             "Expected notification when window is inactive"
         );
     }
@@ -9737,9 +10091,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert!(
-            cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            !cx.delivered_system_notifications().is_empty(),
             "Expected notification when a different conversation is active in the visible panel"
         );
     }
@@ -9825,9 +10177,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert!(
-            !cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            cx.delivered_system_notifications().is_empty(),
             "Expected no notification when the sidebar is open, even if focused on another thread"
         );
     }
@@ -9898,9 +10248,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert!(
-            cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            !cx.delivered_system_notifications().is_empty(),
             "Expected notification when the sidebar is open but the thread list is hidden"
         );
     }
@@ -9967,10 +10315,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert_eq!(
-            cx.windows()
-                .iter()
-                .filter(|window| window.downcast::<AgentNotification>().is_some())
-                .count(),
+            cx.delivered_system_notifications().len(),
             1,
             "Expected a notification while the thread is not visible"
         );
@@ -9984,10 +10329,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert_eq!(
-            cx.windows()
-                .iter()
-                .filter(|window| window.downcast::<AgentNotification>().is_some())
-                .count(),
+            cx.delivered_system_notifications().len(),
             0,
             "Notification should auto-dismiss when the sidebar opens and makes the thread visible"
         );
@@ -10119,19 +10461,15 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert!(
-            cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            !cx.delivered_system_notifications().is_empty(),
             "Expected notification when workspace is in background within MultiWorkspace"
         );
 
         // Also verify: clicking "View Panel" should switch to workspace1.
-        cx.windows()
-            .iter()
-            .find_map(|window| window.downcast::<AgentNotification>())
-            .unwrap()
-            .update(cx, |window, _, cx| window.accept(cx))
-            .unwrap();
+        cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+            tag: cx.delivered_system_notifications()[0].tag.clone(),
+            action_id: None,
+        });
 
         cx.run_until_parked();
 
@@ -10180,17 +10518,15 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         let first_notification = cx
-            .windows()
-            .iter()
-            .find_map(|window| window.downcast::<AgentNotification>())
+            .delivered_system_notifications()
+            .into_iter()
+            .next()
             .expect("Expected a notification for the first turn");
-        let first_notification_title = first_notification
-            .read_with(cx, |notification, _cx| notification.title().clone())
-            .unwrap();
+        let first_notification_title = first_notification.title;
         assert_eq!(first_notification_title.as_ref(), "Agent Title");
-        first_notification
-            .update(cx, |notification, _window, cx| notification.dismiss(cx))
-            .unwrap();
+        conversation_view.update(cx, |view, cx| {
+            view.dismiss_notifications(cx);
+        });
         cx.run_until_parked();
 
         let title_editor = active_thread(&conversation_view, cx)
@@ -10234,12 +10570,11 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         let notification_title = cx
-            .windows()
-            .iter()
-            .find_map(|window| window.downcast::<AgentNotification>())
+            .delivered_system_notifications()
+            .into_iter()
+            .next()
             .expect("Expected a notification for the second turn")
-            .read_with(cx, |notification, _cx| notification.title().clone())
-            .unwrap();
+            .title;
         assert_eq!(notification_title.as_ref(), "Renamed Title");
     }
 
@@ -10275,9 +10610,7 @@ pub(crate) mod tests {
 
         // Should NOT show notification because notify_when_agent_waiting is Never
         assert!(
-            !cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            cx.delivered_system_notifications().is_empty(),
             "Expected no notification when notify_when_agent_waiting is Never"
         );
     }
@@ -10305,9 +10638,7 @@ pub(crate) mod tests {
 
         // Verify notification is shown
         assert!(
-            cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            !cx.delivered_system_notifications().is_empty(),
             "Expected notification to be shown"
         );
 
@@ -10326,9 +10657,7 @@ pub(crate) mod tests {
 
         // The notification should be automatically closed via on_release
         assert!(
-            !cx.windows()
-                .iter()
-                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            cx.delivered_system_notifications().is_empty(),
             "Notification should be closed when thread view is dropped"
         );
     }
@@ -11828,6 +12157,7 @@ pub(crate) mod tests {
             editor::init(cx);
             agent_panel::init(cx);
             release_channel::init(semver::Version::new(0, 0, 0), cx);
+            cx.set_app_identity("dev.zed.Zed", "Zed");
             prompt_store::init(cx)
         });
     }
@@ -17089,6 +17419,133 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_terminal_permission_buttons_remain_visible_with_long_output(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        assert_floating_terminal_permission_buttons_visible(
+            "printf output",
+            &"output line\n".repeat(200),
+            cx,
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn test_terminal_permission_buttons_remain_visible_with_long_command(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        // A command long enough that, rendered in full, it is far taller than
+        // the window (e.g. an agent writing a file with a shell heredoc).
+        let long_command = format!(
+            "cat > generated.rs <<'EOF'\n{}EOF",
+            "fn generated_line() {}\n".repeat(300)
+        );
+        assert_floating_terminal_permission_buttons_visible(&long_command, "", cx).await;
+    }
+
+    async fn assert_floating_terminal_permission_buttons_visible(
+        command: &str,
+        output: &str,
+        cx: &mut TestAppContext,
+    ) {
+        let terminal_id = acp_v1::TerminalId::new("floating-terminal");
+        let tool_call_id = acp_v2::ToolCallId::new("floating-terminal");
+        let permission_options =
+            ToolPermissionContext::new(TerminalTool::NAME, vec![command.to_string()])
+                .build_permission_options();
+        let connection =
+            StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
+                tool_call_id.clone(),
+                permission_options,
+            )]));
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+            acp_v1::ToolCall::new(acp_v1::ToolCallId::new(tool_call_id.0.clone()), command)
+                .kind(acp_v1::ToolKind::Execute)
+                .status(acp_v1::ToolCallStatus::Pending)
+                .content(vec![acp_v1::ToolCallContent::Terminal(
+                    acp_v1::Terminal::new(terminal_id.clone()),
+                )]),
+        )]);
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        cx.simulate_resize(size(px(480.), px(320.)));
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let lower_terminal = cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                Default::default(),
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                util::paths::PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+        thread.update(cx, |thread, cx| {
+            thread.register_terminal_created(
+                acp_v2::TerminalId::new(terminal_id.0.clone()),
+                command.to_string(),
+                None,
+                None,
+                lower_terminal.clone(),
+                cx,
+            );
+        });
+        lower_terminal.update(cx, |terminal, cx| {
+            terminal.write_output(output.as_bytes(), cx);
+        });
+
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text(&"Earlier context\n".repeat(100), window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        let entry_view_state = thread_view.read_with(cx, |view, _| view.entry_view_state.clone());
+        entry_view_state.update(cx, |state, cx| {
+            state.expand_tool_call(tool_call_id);
+            cx.notify();
+        });
+        // Scroll the inline tool call out of view so the floating
+        // awaiting-confirmation row renders it instead.
+        thread_view.update(cx, |view, cx| {
+            view.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let permission_buttons_selector = format!("PERMISSION_BUTTONS-{session_id}-Only this time");
+        let permission_buttons = cx
+            .debug_bounds(Box::leak(permission_buttons_selector.into_boxed_str()))
+            .expect("terminal permission buttons should be rendered");
+        let floating_body = cx
+            .debug_bounds("floating-terminal-tool-call-body")
+            .expect("the command and its output should render in a bounded floating body");
+        let viewport = cx.update(|window, _| window.viewport_size());
+
+        assert!(
+            floating_body.bottom() <= permission_buttons.top(),
+            "the scrollable body must end before the permission buttons, got {floating_body:?} and {permission_buttons:?}",
+        );
+        assert!(
+            permission_buttons.top() >= px(0.) && permission_buttons.bottom() <= viewport.height,
+            "terminal permission buttons should remain inside the viewport, got {permission_buttons:?} in {viewport:?}",
+        );
+    }
+
+    #[gpui::test]
     async fn test_tool_permission_buttons_terminal_with_pattern(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -17116,7 +17573,6 @@ pub(crate) mod tests {
         let (conversation_view, cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
 
-        // Disable notifications to avoid popup windows
         cx.update(|_window, cx| {
             AgentSettings::override_global(
                 AgentSettings {
