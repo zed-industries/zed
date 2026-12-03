@@ -141,11 +141,7 @@ impl FollowableItem for Editor {
                     };
 
                     if let Some(title) = &state.title {
-                        multibuffer.set_title_if_newer(
-                            title.clone(),
-                            state.title_version.unwrap_or_default(),
-                            cx,
-                        );
+                        multibuffer = multibuffer.with_title(title.clone())
                     }
 
                     multibuffer
@@ -237,7 +233,6 @@ impl FollowableItem for Editor {
         Some(proto::view::Variant::Editor(proto::view::Editor {
             singleton: buffer.is_singleton(),
             title: buffer.explicit_title().map(ToOwned::to_owned),
-            title_version: Some(buffer.title_version()),
             excerpts: Vec::new(),
             scroll_top_anchor: Some(serialize_anchor(&scroll_anchor.anchor)),
             scroll_x: scroll_anchor.offset.x,
@@ -258,20 +253,6 @@ impl FollowableItem for Editor {
         }))
     }
 
-    fn apply_state_proto(
-        &mut self,
-        state: &proto::view::Variant,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let proto::view::Variant::Editor(state) = state else {
-            return;
-        };
-        if let Some(title) = &state.title {
-            self.apply_leader_title(title.clone(), state.title_version.unwrap_or_default(), cx);
-        }
-    }
-
     fn to_follow_event(event: &EditorEvent) -> Option<workspace::item::FollowEvent> {
         match event {
             EditorEvent::Edited { .. } => Some(FollowEvent::Unfollow),
@@ -285,10 +266,6 @@ impl FollowableItem for Editor {
             }
             _ => None,
         }
-    }
-
-    fn update_followers_when_unfocused(&self, event: &EditorEvent, cx: &App) -> bool {
-        matches!(event, EditorEvent::TitleChanged) && self.title_for_followers(cx).is_some()
     }
 
     fn add_event_to_update_proto(
@@ -336,14 +313,9 @@ impl FollowableItem for Editor {
                     update.scroll_y = scroll_anchor.offset.y;
                     true
                 }
-                EditorEvent::TitleChanged => {
-                    let Some((title, version)) = self.title_for_followers(cx) else {
-                        return false;
-                    };
-                    self.title_version_sent_to_followers.set(version);
-                    update.title = Some(title);
-                    update.title_version = Some(version);
-                    true
+                EditorEvent::ExplicitTitleChanged => {
+                    update.title = self.buffer.read(cx).explicit_title().map(ToOwned::to_owned);
+                    update.title.is_some()
                 }
                 EditorEvent::SelectionsChanged { .. } => {
                     update.selections = self
@@ -446,10 +418,10 @@ async fn update_editor_from_message(
 
     // Update the editor's excerpts.
     let buffer_snapshot = this.update(cx, |editor, cx| {
-        if let Some(title) = message.title {
-            editor.apply_leader_title(title, message.title_version.unwrap_or_default(), cx);
-        }
         editor.buffer.update(cx, |multibuffer, cx| {
+            if let Some(title) = message.title {
+                multibuffer.set_title(title, cx);
+            }
             for (path_key, buffer_id, ranges) in updated_paths {
                 let Some(buffer) = project.read(cx).buffer_for_id(buffer_id, cx) else {
                     continue;
@@ -1205,7 +1177,7 @@ impl Item for Editor {
 
     fn to_item_events(event: &EditorEvent, f: &mut dyn FnMut(ItemEvent)) {
         match event {
-            EditorEvent::Saved | EditorEvent::TitleChanged => {
+            EditorEvent::Saved | EditorEvent::TitleChanged | EditorEvent::ExplicitTitleChanged => {
                 f(ItemEvent::UpdateTab);
                 f(ItemEvent::UpdateBreadcrumbs);
             }
@@ -1714,24 +1686,6 @@ impl Editor {
                     Some(())
                 })
             });
-        });
-    }
-
-    fn title_for_followers(&self, cx: &App) -> Option<(String, u64)> {
-        let multibuffer = self.buffer.read(cx);
-        let version = multibuffer.title_version();
-        if version <= self.title_version_sent_to_followers.get() {
-            return None;
-        }
-        Some((multibuffer.explicit_title()?.to_owned(), version))
-    }
-
-    fn apply_leader_title(&self, title: String, version: u64, cx: &mut App) {
-        if self.buffer.read(cx).is_singleton() {
-            return;
-        }
-        self.buffer.update(cx, |multibuffer, cx| {
-            multibuffer.set_title_if_newer(title, version, cx)
         });
     }
 }

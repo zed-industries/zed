@@ -373,7 +373,6 @@ message UpdateView {
     repeated PathExcerpts updated_paths = 10;
     repeated uint64 deleted_buffers = 11;
     optional string title = 12;
-    optional uint64 title_version = 13;
   }
 }
 
@@ -401,7 +400,6 @@ message View {
     double scroll_x = 9;
     double scroll_y = 10;
     repeated PathExcerpts path_excerpts = 11;
-    optional uint64 title_version = 12;
   }
 
   message ChannelView {

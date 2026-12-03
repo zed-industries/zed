@@ -245,7 +245,7 @@ use snippet::Snippet;
 use std::{
     any::{Any, TypeId},
     borrow::Cow,
-    cell::{Cell, OnceCell, RefCell},
+    cell::{OnceCell, RefCell},
     cmp::{self, Ordering, Reverse},
     collections::hash_map,
     iter::{self, Peekable},
@@ -1123,8 +1123,6 @@ pub struct Editor {
     editor_actions: Rc<
         RefCell<BTreeMap<EditorActionId, Box<dyn Fn(&Editor, &mut Window, &mut Context<Self>)>>>,
     >,
-    shown_project_transaction: Option<HashMap<BufferId, TransactionId>>,
-    title_version_sent_to_followers: Cell<u64>,
     use_autoclose: bool,
     use_auto_surround: bool,
     use_selection_highlight: bool,
@@ -1166,6 +1164,7 @@ pub struct Editor {
     runnables: RunnableData,
     bookmark_store: Option<Entity<BookmarkStore>>,
     bookmarks_tab_state: Option<Entity<BookmarksTabState>>,
+    shown_project_transaction: Option<HashMap<BufferId, TransactionId>>,
     bookmarks_tab_subscription: Option<Subscription>,
     breakpoint_store: Option<Entity<BreakpointStore>>,
     gutter_hover_button: (Option<GutterHoverButton>, Option<Task<()>>),
@@ -2481,8 +2480,6 @@ impl Editor {
             expects_character_input: !is_minimap,
             use_modal_editing: full_mode,
             read_only: is_minimap,
-            shown_project_transaction: None,
-            title_version_sent_to_followers: Cell::new(multi_buffer.read(cx).title_version()),
             use_autoclose: true,
             use_auto_surround: true,
             use_selection_highlight: true,
@@ -2543,6 +2540,7 @@ impl Editor {
 
             bookmark_store,
             bookmarks_tab_state: None,
+            shown_project_transaction: None,
             bookmarks_tab_subscription: None,
             breakpoint_store,
             gutter_hover_button: (None, None),
@@ -3652,16 +3650,9 @@ impl Editor {
             let workspace = workspace.downgrade();
             cx.defer_in(window, move |_, window, cx| {
                 cx.spawn_in(window, async move |editor, cx| {
-                    Self::show_project_transaction(
-                        &editor,
-                        workspace,
-                        transaction,
-                        title,
-                        false,
-                        cx,
-                    )
-                    .await
-                    .ok()
+                    Self::show_project_transaction(&editor, workspace, transaction, title, cx)
+                        .await
+                        .ok()
                 })
                 .detach();
             });
@@ -3675,7 +3666,17 @@ impl Editor {
         title: String,
         cx: &mut AsyncWindowContext,
     ) -> Result<()> {
-        Self::show_project_transaction(editor, workspace, transaction, title, true, cx).await
+        if let Some(editor) =
+            Self::show_project_transaction(editor, workspace, transaction, title.clone(), cx)
+                .await?
+        {
+            editor.update(cx, |editor, cx| {
+                editor
+                    .buffer()
+                    .update(cx, |multibuffer, cx| multibuffer.set_title(title, cx))
+            });
+        }
+        Ok(())
     }
 
     async fn show_project_transaction(
@@ -3683,17 +3684,20 @@ impl Editor {
         workspace: WeakEntity<Workspace>,
         transaction: ProjectTransaction,
         title: String,
-        retitle_existing_view: bool,
         cx: &mut AsyncWindowContext,
-    ) -> Result<()> {
+    ) -> Result<Option<Entity<Editor>>> {
         let mut entries = transaction.0.into_iter().collect::<Vec<_>>();
-        cx.update(|_, cx| {
+        let transaction_ids = cx.update(|_, cx| {
             entries.sort_unstable_by_key(|(buffer, _)| {
                 buffer.read(cx).file().map(|f| f.path().clone())
             });
+            entries
+                .iter()
+                .map(|(buffer, transaction)| (buffer.read(cx).remote_id(), transaction.id))
+                .collect::<HashMap<_, _>>()
         })?;
         if entries.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         // If the project transaction's edits are all contained within this editor, then
@@ -3721,54 +3725,30 @@ impl Editor {
                 });
 
                 if all_edits_within_excerpt {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
 
-        let shown_project_transaction = cx.update(|_, cx| {
-            entries
-                .iter()
-                .map(|(buffer, transaction)| (buffer.read(cx).remote_id(), transaction.id))
-                .collect::<HashMap<_, _>>()
-        })?;
-
-        let already_shown = workspace.update_in(cx, |workspace, window, cx| {
-            let existing_views = workspace
-                .items_of_type::<Editor>(cx)
-                .filter(|editor| {
-                    editor.read(cx).shown_project_transaction.as_ref()
-                        == Some(&shown_project_transaction)
-                })
-                .collect::<Vec<_>>();
-            let Some(first_view) = existing_views.first() else {
-                return false;
+        let existing_view = workspace.update_in(cx, |workspace, window, cx| {
+            let is_shown = |editor: &Entity<Editor>, cx: &App| {
+                editor.read(cx).shown_project_transaction.as_ref() == Some(&transaction_ids)
             };
-            let active_pane = workspace.active_pane().read(cx);
-            match existing_views
-                .iter()
-                .find(|existing_view| active_pane.index_for_item(*existing_view).is_some())
-            {
-                Some(view_in_active_pane) => {
-                    workspace.activate_item(view_in_active_pane, true, true, window, cx);
-                }
-                None => {
-                    workspace.activate_item(first_view, false, false, window, cx);
-                }
-            }
-            if retitle_existing_view {
-                for existing_view in &existing_views {
-                    existing_view.update(cx, |existing_view, cx| {
-                        existing_view.buffer().update(cx, |multibuffer, cx| {
-                            multibuffer.set_title(title.clone(), cx)
-                        });
-                    });
-                }
-            }
-            true
+            let existing_view = workspace
+                .active_pane()
+                .read(cx)
+                .items_of_type::<Editor>()
+                .find(|editor| is_shown(editor, cx))
+                .or_else(|| {
+                    workspace
+                        .items_of_type::<Editor>(cx)
+                        .find(|editor| is_shown(editor, cx))
+                })?;
+            workspace.activate_item(&existing_view, true, true, window, cx);
+            Some(existing_view)
         })?;
-        if already_shown {
-            return Ok(());
+        if existing_view.is_some() {
+            return Ok(existing_view);
         }
 
         let mut ranges_to_highlight = Vec::new();
@@ -3799,13 +3779,13 @@ impl Editor {
             multibuffer
         });
 
-        workspace.update_in(cx, |workspace, window, cx| {
+        let editor = workspace.update_in(cx, |workspace, window, cx| {
             let project = workspace.project().clone();
             let editor =
                 cx.new(|cx| Editor::for_multibuffer(excerpt_buffer, Some(project), window, cx));
             workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
             editor.update(cx, |editor, cx| {
-                editor.shown_project_transaction = Some(shown_project_transaction);
+                editor.shown_project_transaction = Some(transaction_ids);
                 editor.highlight_background(
                     HighlightKey::Editor,
                     &ranges_to_highlight,
@@ -3813,9 +3793,10 @@ impl Editor {
                     cx,
                 );
             });
+            editor
         })?;
 
-        Ok(())
+        Ok(Some(editor))
     }
 
     pub fn has_mouse_context_menu(&self) -> bool {
@@ -10378,9 +10359,10 @@ impl Editor {
                 cx.emit(EditorEvent::CapabilityChanged);
                 cx.notify();
             }
-            multi_buffer::Event::Reloaded
-            | multi_buffer::Event::BufferDiffChanged
-            | multi_buffer::Event::TitleChanged => cx.emit(EditorEvent::TitleChanged),
+            multi_buffer::Event::Reloaded | multi_buffer::Event::BufferDiffChanged => {
+                cx.emit(EditorEvent::TitleChanged)
+            }
+            multi_buffer::Event::TitleChanged => cx.emit(EditorEvent::ExplicitTitleChanged),
             multi_buffer::Event::DiagnosticsUpdated => {
                 self.update_diagnostics_state(window, cx);
             }
@@ -12866,6 +12848,7 @@ pub enum EditorEvent {
     Saved,
     CapabilityChanged,
     TitleChanged,
+    ExplicitTitleChanged,
     FileHandleChanged,
     SelectionsChanged {
         local: bool,

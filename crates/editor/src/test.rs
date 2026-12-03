@@ -1,7 +1,10 @@
 pub mod editor_lsp_test_context;
 pub mod editor_test_context;
 
-use std::{rc::Rc, sync::LazyLock};
+use std::{
+    rc::Rc,
+    sync::{Arc, LazyLock},
+};
 
 pub use crate::emmet_ext::wrap_with_abbreviation;
 pub use crate::rust_analyzer_ext::expand_macro_recursively;
@@ -10,11 +13,14 @@ use crate::{
     display_map::{Block, CustomBlockId, DisplayMap, DisplayRow, DisplaySnapshot, ToDisplayPoint},
 };
 use collections::HashMap;
+use futures::channel::oneshot;
 use gpui::{
     AppContext as _, Context, Entity, EntityId, Font, FontFeatures, FontStyle, FontWeight, Pixels,
     VisualTestContext, Window, font, size,
 };
+use language::FakeLspAdapter;
 use multi_buffer::MultiBufferOffset;
+use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use project::{Project, project_settings::DiagnosticSeverity};
 use ui::{App, BorrowAppContext, IntoElement, px};
@@ -290,4 +296,84 @@ pub fn editor_content_with_blocks_and_size(
         }
     }
     lines.join("\n")
+}
+
+const COMMAND_NAME: &str = "_the/command";
+pub const COMMAND_TITLE: &str = "Run the command";
+
+pub fn command_lsp_adapter(
+    edited_file: &'static str,
+    command_finished: Option<oneshot::Receiver<()>>,
+) -> FakeLspAdapter {
+    let command_finished = Arc::new(Mutex::new(command_finished));
+    FakeLspAdapter {
+        capabilities: lsp::ServerCapabilities {
+            code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec![COMMAND_NAME.to_string()],
+                ..lsp::ExecuteCommandOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        initializer: Some(Box::new(move |fake_server| {
+            fake_server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(
+                |_, _| async move {
+                    Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+                        lsp::CodeAction {
+                            title: COMMAND_TITLE.to_string(),
+                            command: Some(lsp::Command {
+                                title: COMMAND_TITLE.to_string(),
+                                command: COMMAND_NAME.to_string(),
+                                arguments: None,
+                            }),
+                            ..lsp::CodeAction::default()
+                        },
+                    )]))
+                },
+            );
+            fake_server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+                let fake_server = fake_server.clone();
+                let command_finished = command_finished.clone();
+                move |_, _| {
+                    let fake_server = fake_server.clone();
+                    let command_finished = command_finished.lock().take();
+                    async move {
+                        fake_server
+                            .server
+                            .request::<lsp::request::ApplyWorkspaceEdit>(
+                                lsp::ApplyWorkspaceEditParams {
+                                    label: None,
+                                    edit: lsp::WorkspaceEdit {
+                                        changes: Some(
+                                            [(
+                                                lsp::Uri::from_file_path(edited_file).unwrap(),
+                                                vec![lsp::TextEdit::new(
+                                                    lsp::Range::new(
+                                                        lsp::Position::new(0, 0),
+                                                        lsp::Position::new(0, 0),
+                                                    ),
+                                                    "// edited\n".to_string(),
+                                                )],
+                                            )]
+                                            .into_iter()
+                                            .collect(),
+                                        ),
+                                        ..lsp::WorkspaceEdit::default()
+                                    },
+                                },
+                                lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+                            )
+                            .await
+                            .into_response()
+                            .unwrap();
+                        if let Some(command_finished) = command_finished {
+                            command_finished.await.ok();
+                        }
+                        Ok(None)
+                    }
+                }
+            });
+        })),
+        ..FakeLspAdapter::default()
+    }
 }

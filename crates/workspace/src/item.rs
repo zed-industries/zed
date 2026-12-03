@@ -858,9 +858,7 @@ impl<T: Item> ItemHandle for Entity<T> {
                             workspace.unfollow(leader_id, window, cx);
                         }
 
-                        if item.item_focus_handle(cx).contains_focused(window, cx)
-                            || item.update_followers_when_unfocused(event, cx)
-                        {
+                        if item.item_focus_handle(cx).contains_focused(window, cx) {
                             match leader_id {
                                 Some(CollaboratorId::Agent) => {}
                                 Some(CollaboratorId::PeerId(leader_peer_id)) => {
@@ -1302,17 +1300,7 @@ pub trait FollowableItem: Item {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Task<Result<Entity<Self>>>>;
-    fn apply_state_proto(
-        &mut self,
-        _state: &proto::view::Variant,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-    }
     fn to_follow_event(event: &Self::Event) -> Option<FollowEvent>;
-    fn update_followers_when_unfocused(&self, _event: &Self::Event, _cx: &App) -> bool {
-        false
-    }
     fn add_event_to_update_proto(
         &self,
         event: &Self::Event,
@@ -1354,7 +1342,6 @@ pub trait FollowableItemHandle: ItemHandle {
         cx: &mut App,
     );
     fn to_state_proto(&self, window: &mut Window, cx: &mut App) -> Option<proto::view::Variant>;
-    fn apply_state_proto(&self, state: &proto::view::Variant, window: &mut Window, cx: &mut App);
     fn add_event_to_update_proto(
         &self,
         event: &dyn Any,
@@ -1363,7 +1350,6 @@ pub trait FollowableItemHandle: ItemHandle {
         cx: &mut App,
     ) -> bool;
     fn to_follow_event(&self, event: &dyn Any) -> Option<FollowEvent>;
-    fn update_followers_when_unfocused(&self, event: &dyn Any, cx: &App) -> bool;
     fn apply_update_proto(
         &self,
         project: &Entity<Project>,
@@ -1403,10 +1389,6 @@ impl<T: FollowableItem> FollowableItemHandle for Entity<T> {
         self.update(cx, |this, cx| this.to_state_proto(window, cx))
     }
 
-    fn apply_state_proto(&self, state: &proto::view::Variant, window: &mut Window, cx: &mut App) {
-        self.update(cx, |this, cx| this.apply_state_proto(state, window, cx))
-    }
-
     fn add_event_to_update_proto(
         &self,
         event: &dyn Any,
@@ -1425,12 +1407,6 @@ impl<T: FollowableItem> FollowableItemHandle for Entity<T> {
 
     fn to_follow_event(&self, event: &dyn Any) -> Option<FollowEvent> {
         T::to_follow_event(event.downcast_ref()?)
-    }
-
-    fn update_followers_when_unfocused(&self, event: &dyn Any, cx: &App) -> bool {
-        event
-            .downcast_ref()
-            .is_some_and(|event| self.read(cx).update_followers_when_unfocused(event, cx))
     }
 
     fn apply_update_proto(

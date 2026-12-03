@@ -40775,6 +40775,121 @@ async fn test_apply_code_lens_actions_with_commands(cx: &mut gpui::TestAppContex
 }
 
 #[gpui::test]
+async fn test_code_action_command_reuses_workspace_edit_editor(cx: &mut TestAppContext) {
+    let (mut cx, workspace, main_editor, _) = setup_project_transaction_test(cx).await;
+    let cx = &mut cx;
+
+    main_editor.update_in(cx, |editor, window, cx| {
+        editor.refresh_code_actions_for_selection(window, cx);
+    });
+    cx.executor().advance_clock(CODE_ACTIONS_DEBOUNCE_TIMEOUT);
+    cx.executor().run_until_parked();
+    main_editor.update_in(cx, |editor, window, cx| {
+        editor.toggle_code_actions(
+            &ToggleCodeActions {
+                deployed_from: None,
+                quick_launch: false,
+            },
+            window,
+            cx,
+        );
+    });
+    cx.executor().run_until_parked();
+    main_editor
+        .update_in(cx, |editor, window, cx| {
+            editor.confirm_code_action(&ConfirmCodeAction { item_ix: Some(0) }, window, cx)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+
+    assert_eq!(
+        transaction_editor_titles(&workspace, cx),
+        [test::COMMAND_TITLE]
+    );
+}
+
+#[gpui::test]
+async fn test_reuse_project_transaction_editor_from_other_pane(cx: &mut TestAppContext) {
+    let (mut cx, workspace, main_editor, other_buffer) = setup_project_transaction_test(cx).await;
+    let cx = &mut cx;
+
+    let transaction = edit_buffer(&other_buffer, cx);
+    show_workspace_edit(&main_editor, &workspace, transaction.clone(), cx)
+        .await
+        .unwrap();
+    let transaction_editor = workspace.read_with(cx, |workspace, cx| {
+        workspace.active_item_as::<Editor>(cx).unwrap()
+    });
+    let left_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.activate_item(&main_editor, true, true, window, cx);
+    });
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.split_and_clone(left_pane.clone(), SplitDirection::Right, window, cx)
+        })
+        .await
+        .unwrap();
+    let right_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    assert_ne!(left_pane, right_pane);
+    let right_pane_items = right_pane.read_with(cx, |pane, _| pane.items_len());
+
+    show_command_result(
+        &main_editor,
+        &workspace,
+        transaction,
+        test::COMMAND_TITLE,
+        cx,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        workspace.read_with(cx, |workspace, _| workspace.active_pane().clone()),
+        left_pane
+    );
+    assert_eq!(
+        right_pane.read_with(cx, |pane, _| pane.items_len()),
+        right_pane_items
+    );
+    assert_eq!(
+        left_pane.read_with(cx, |pane, _| pane.active_item().map(|item| item.item_id())),
+        Some(transaction_editor.entity_id())
+    );
+    assert_eq!(
+        transaction_editor_titles(&workspace, cx),
+        [test::COMMAND_TITLE]
+    );
+}
+
+#[gpui::test]
+async fn test_separate_editors_for_distinct_project_transactions(cx: &mut TestAppContext) {
+    let (mut cx, workspace, main_editor, other_buffer) = setup_project_transaction_test(cx).await;
+    let cx = &mut cx;
+
+    let first_transaction = edit_buffer(&other_buffer, cx);
+    let second_transaction = edit_buffer(&other_buffer, cx);
+    let pending_edits = [
+        show_workspace_edit(&main_editor, &workspace, first_transaction.clone(), cx),
+        show_workspace_edit(&main_editor, &workspace, second_transaction.clone(), cx),
+        show_command_result(&main_editor, &workspace, first_transaction, "First", cx),
+        show_command_result(&main_editor, &workspace, second_transaction, "Second", cx),
+    ];
+    cx.run_until_parked();
+    for pending_edit in pending_edits {
+        pending_edit.await.unwrap();
+    }
+
+    assert_eq!(
+        transaction_editor_titles(&workspace, cx),
+        ["First", "Second"]
+    );
+}
+
+#[gpui::test]
 async fn test_reveal_if_open_uses_user_setting_for_loaded_editor(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     cx.update_global(|store: &mut SettingsStore, cx| {
@@ -52143,215 +52258,7 @@ fn document_color_rows(
     rows
 }
 
-#[gpui::test]
-async fn test_code_action_command_workspace_edit_opens_single_view(cx: &mut TestAppContext) {
-    let (mut cx, workspace, main_editor, other_buffer) =
-        setup_transaction_views(Some(command_lsp_adapter()), cx).await;
-    let cx = &mut cx;
-
-    main_editor.update_in(cx, |editor, window, cx| {
-        editor.refresh_code_actions_for_selection(window, cx);
-    });
-    cx.executor().advance_clock(CODE_ACTIONS_DEBOUNCE_TIMEOUT);
-    cx.executor().run_until_parked();
-    main_editor.update_in(cx, |editor, window, cx| {
-        editor.toggle_code_actions(
-            &ToggleCodeActions {
-                deployed_from: None,
-                quick_launch: false,
-            },
-            window,
-            cx,
-        );
-    });
-    cx.executor().run_until_parked();
-    main_editor
-        .update_in(cx, |editor, window, cx| {
-            editor.confirm_code_action(&ConfirmCodeAction { item_ix: Some(0) }, window, cx)
-        })
-        .unwrap()
-        .await
-        .unwrap();
-    cx.executor().run_until_parked();
-
-    assert_eq!(result_view_titles(&workspace, cx), ["Run the command"]);
-    let result_view = active_result_view(&workspace, cx);
-    other_buffer.read_with(cx, |buffer, _| {
-        assert!(buffer.text().starts_with("// edited\nline 1\n"));
-    });
-    result_view.update_in(cx, |result_view, window, cx| {
-        result_view.undo(&Undo, window, cx);
-    });
-    other_buffer.read_with(cx, |buffer, _| {
-        assert!(buffer.text().starts_with("line 1\n"));
-    });
-}
-
-#[gpui::test]
-async fn test_project_transaction_view_is_not_reused_after_stale_undo(cx: &mut TestAppContext) {
-    let (mut cx, workspace, main_editor, other_buffer) = setup_transaction_views(None, cx).await;
-    let cx = &mut cx;
-
-    let transaction_a = edit_buffer(&other_buffer, 0, cx);
-    show_transaction(
-        &main_editor,
-        &workspace,
-        transaction_a,
-        "Transaction A",
-        true,
-        cx,
-    )
-    .await;
-    let view_a = active_result_view(&workspace, cx);
-
-    let file_editor = open_file_editor(&workspace, path!("/dir/other.rs"), cx).await;
-    file_editor.update_in(cx, |file_editor, window, cx| {
-        file_editor.undo(&Undo, window, cx)
-    });
-    let transaction_b = edit_buffer(&other_buffer, 99, cx);
-    view_a.update_in(cx, |view_a, window, cx| view_a.undo(&Undo, window, cx));
-    show_transaction(
-        &main_editor,
-        &workspace,
-        transaction_b,
-        "Transaction B",
-        true,
-        cx,
-    )
-    .await;
-
-    assert_eq!(
-        result_view_titles(&workspace, cx),
-        ["Transaction A", "Transaction B"],
-        "transaction B should get its own view instead of reusing the one for A"
-    );
-    active_result_view(&workspace, cx).update(cx, |view_b, cx| {
-        assert_eq!(view_b.buffer().read(cx).title(cx), "Transaction B");
-        assert!(view_b.text(cx).contains("line 99\n// edited\nline 100\n"));
-    });
-}
-
-#[gpui::test]
-async fn test_project_transaction_view_reuse_keeps_focus_in_other_pane(cx: &mut TestAppContext) {
-    let (mut cx, workspace, main_editor, other_buffer) = setup_transaction_views(None, cx).await;
-    let cx = &mut cx;
-
-    let transaction = edit_buffer(&other_buffer, 0, cx);
-    show_transaction(
-        &main_editor,
-        &workspace,
-        transaction.clone(),
-        "LSP Edit",
-        false,
-        cx,
-    )
-    .await;
-    let result_view = result_views(&workspace, cx).remove(0);
-    let left_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
-
-    workspace.update_in(cx, |workspace, window, cx| {
-        workspace.activate_item(&main_editor, true, true, window, cx);
-    });
-    workspace
-        .update_in(cx, |workspace, window, cx| {
-            workspace.split_and_clone(left_pane.clone(), SplitDirection::Right, window, cx)
-        })
-        .await
-        .unwrap();
-    let right_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
-    assert_ne!(left_pane, right_pane);
-    let right_pane_items = right_pane.read_with(cx, |pane, _| pane.items_len());
-
-    show_transaction(
-        &main_editor,
-        &workspace,
-        transaction,
-        "Run the command",
-        true,
-        cx,
-    )
-    .await;
-
-    assert_eq!(
-        workspace.read_with(cx, |workspace, _| workspace.active_pane().clone()),
-        right_pane,
-        "the command result should not move focus to another pane"
-    );
-    assert_eq!(
-        right_pane.read_with(cx, |pane, _| pane.items_len()),
-        right_pane_items,
-        "the existing view should be reused instead of opening a new one"
-    );
-    assert_eq!(
-        left_pane.read_with(cx, |pane, _| pane.active_item().map(|item| item.item_id())),
-        Some(result_view.entity_id()),
-        "the reused view should be shown in its own pane"
-    );
-    assert_eq!(
-        result_view.read_with(cx, |view, cx| view.buffer().read(cx).title(cx).to_string()),
-        "Run the command"
-    );
-    assert_eq!(result_views(&workspace, cx).len(), 1);
-}
-
-#[gpui::test]
-async fn test_project_transaction_views_for_concurrent_commands(cx: &mut TestAppContext) {
-    const COMMAND_TITLES: [&str; 10] = [
-        "Command 0",
-        "Command 1",
-        "Command 2",
-        "Command 3",
-        "Command 4",
-        "Command 5",
-        "Command 6",
-        "Command 7",
-        "Command 8",
-        "Command 9",
-    ];
-    let (mut cx, workspace, main_editor, other_buffer) = setup_transaction_views(None, cx).await;
-    let cx = &mut cx;
-
-    let transactions = (0..COMMAND_TITLES.len())
-        .map(|index| edit_buffer(&other_buffer, index as u32 * 5, cx))
-        .collect::<Vec<_>>();
-    let show_all = |from_command: bool, cx: &mut VisualTestContext| {
-        let tasks = transactions
-            .iter()
-            .zip(COMMAND_TITLES)
-            .map(|(transaction, command_title)| {
-                let title = if from_command {
-                    command_title
-                } else {
-                    "LSP Edit"
-                };
-                spawn_show_transaction(
-                    &main_editor,
-                    &workspace,
-                    transaction.clone(),
-                    title,
-                    from_command,
-                    cx,
-                )
-            })
-            .collect::<Vec<_>>();
-        cx.run_until_parked();
-        tasks
-    };
-    let edits_applied = show_all(false, cx);
-    let commands_returned = show_all(true, cx);
-    for task in edits_applied.into_iter().chain(commands_returned) {
-        task.await.unwrap();
-    }
-
-    assert_eq!(
-        result_view_titles(&workspace, cx),
-        COMMAND_TITLES,
-        "each command should get exactly one view, named after that command"
-    );
-}
-
-async fn setup_transaction_views(
-    fake_lsp_adapter: Option<FakeLspAdapter>,
+async fn setup_project_transaction_test(
     cx: &mut TestAppContext,
 ) -> (
     VisualTestContext,
@@ -52362,23 +52269,21 @@ async fn setup_transaction_views(
     init_test(cx, |_| {});
 
     let fs = FakeFs::new(cx.executor());
-    let other_text = (1..=100)
-        .map(|line| format!("line {line}\n"))
-        .collect::<String>();
     fs.insert_tree(
         path!("/dir"),
         json!({
             "main.rs": "fn main() {}\n",
-            "other.rs": other_text,
+            "other.rs": "line 1\nline 2\nline 3\n",
         }),
     )
     .await;
     let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-    if let Some(fake_lsp_adapter) = fake_lsp_adapter {
-        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
-        language_registry.add(rust_lang());
-        language_registry.register_fake_lsp("Rust", fake_lsp_adapter);
-    }
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    language_registry.register_fake_lsp(
+        "Rust",
+        test::command_lsp_adapter(path!("/dir/other.rs"), None),
+    );
     let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let workspace = window
         .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
@@ -52386,7 +52291,19 @@ async fn setup_transaction_views(
     let mut visual_cx = VisualTestContext::from_window(*window, cx);
     let cx = &mut visual_cx;
 
-    let main_editor = open_file_editor(&workspace, path!("/dir/main.rs"), cx).await;
+    let main_editor = workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(
+                PathBuf::from(path!("/dir/main.rs")),
+                OpenOptions::default(),
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap()
+        .downcast::<Editor>()
+        .unwrap();
     let other_buffer = project
         .update(cx, |project, cx| {
             project.open_local_buffer(path!("/dir/other.rs"), cx)
@@ -52398,100 +52315,11 @@ async fn setup_transaction_views(
     (visual_cx, workspace, main_editor, other_buffer)
 }
 
-fn command_lsp_adapter() -> FakeLspAdapter {
-    FakeLspAdapter {
-        capabilities: lsp::ServerCapabilities {
-            code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
-            execute_command_provider: Some(lsp::ExecuteCommandOptions {
-                commands: vec!["_the/command".to_string()],
-                ..lsp::ExecuteCommandOptions::default()
-            }),
-            ..lsp::ServerCapabilities::default()
-        },
-        initializer: Some(Box::new(|fake_server| {
-            fake_server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(
-                |_, _| async move {
-                    Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
-                        lsp::CodeAction {
-                            title: "Run the command".to_string(),
-                            command: Some(lsp::Command {
-                                title: "Run the command".to_string(),
-                                command: "_the/command".to_string(),
-                                arguments: None,
-                            }),
-                            ..lsp::CodeAction::default()
-                        },
-                    )]))
-                },
-            );
-            fake_server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
-                let fake_server = fake_server.clone();
-                move |_, _| {
-                    let fake_server = fake_server.clone();
-                    async move {
-                        fake_server
-                            .server
-                            .request::<lsp::request::ApplyWorkspaceEdit>(
-                                lsp::ApplyWorkspaceEditParams {
-                                    label: None,
-                                    edit: lsp::WorkspaceEdit {
-                                        changes: Some(
-                                            [(
-                                                lsp::Uri::from_file_path(path!("/dir/other.rs"))
-                                                    .unwrap(),
-                                                vec![lsp::TextEdit::new(
-                                                    lsp::Range::new(
-                                                        lsp::Position::new(0, 0),
-                                                        lsp::Position::new(0, 0),
-                                                    ),
-                                                    "// edited\n".to_string(),
-                                                )],
-                                            )]
-                                            .into_iter()
-                                            .collect(),
-                                        ),
-                                        ..lsp::WorkspaceEdit::default()
-                                    },
-                                },
-                                DEFAULT_LSP_REQUEST_TIMEOUT,
-                            )
-                            .await
-                            .into_response()
-                            .unwrap();
-                        Ok(Some(json!(null)))
-                    }
-                }
-            });
-        })),
-        ..FakeLspAdapter::default()
-    }
-}
-
-async fn open_file_editor(
-    workspace: &Entity<Workspace>,
-    path: &'static str,
-    cx: &mut VisualTestContext,
-) -> Entity<Editor> {
-    workspace
-        .update_in(cx, |workspace, window, cx| {
-            workspace.open_abs_path(PathBuf::from(path), OpenOptions::default(), window, cx)
-        })
-        .await
-        .unwrap()
-        .downcast::<Editor>()
-        .unwrap()
-}
-
-fn edit_buffer(
-    buffer: &Entity<Buffer>,
-    row: u32,
-    cx: &mut VisualTestContext,
-) -> ProjectTransaction {
+fn edit_buffer(buffer: &Entity<Buffer>, cx: &mut VisualTestContext) -> ProjectTransaction {
     let transaction = buffer.update(cx, |buffer, cx| {
-        let offset = buffer.point_to_offset(Point::new(row, 0));
         buffer.finalize_last_transaction();
         buffer.start_transaction();
-        buffer.edit([(offset..offset, "// edited\n")], None, cx);
+        buffer.edit([(0..0, "// edited\n")], None, cx);
         let transaction_id = buffer.end_transaction(cx).unwrap();
         buffer.finalize_last_transaction();
         buffer.get_transaction(transaction_id).unwrap().clone()
@@ -52499,26 +52327,10 @@ fn edit_buffer(
     ProjectTransaction(HashMap::from_iter([(buffer.clone(), transaction)]))
 }
 
-async fn show_transaction(
+fn show_workspace_edit(
     main_editor: &Entity<Editor>,
     workspace: &Entity<Workspace>,
     transaction: ProjectTransaction,
-    title: &'static str,
-    from_command: bool,
-    cx: &mut VisualTestContext,
-) {
-    spawn_show_transaction(main_editor, workspace, transaction, title, from_command, cx)
-        .await
-        .unwrap();
-    cx.run_until_parked();
-}
-
-fn spawn_show_transaction(
-    main_editor: &Entity<Editor>,
-    workspace: &Entity<Workspace>,
-    transaction: ProjectTransaction,
-    title: &'static str,
-    from_command: bool,
     cx: &mut VisualTestContext,
 ) -> Task<Result<()>> {
     let workspace = workspace.downgrade();
@@ -52528,39 +52340,42 @@ fn spawn_show_transaction(
                 &editor,
                 workspace,
                 transaction,
-                title.to_string(),
-                from_command,
+                "LSP Edit".to_string(),
                 cx,
             )
             .await
+            .map(|_| ())
         })
     })
 }
 
-fn result_view_titles(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
-    let mut titles = result_views(workspace, cx)
-        .iter()
-        .map(|result_view| {
-            result_view.update(cx, |result_view, cx| {
-                result_view.buffer().read(cx).title(cx).to_string()
-            })
+fn show_command_result(
+    main_editor: &Entity<Editor>,
+    workspace: &Entity<Workspace>,
+    transaction: ProjectTransaction,
+    title: &'static str,
+    cx: &mut VisualTestContext,
+) -> Task<Result<()>> {
+    let workspace = workspace.downgrade();
+    main_editor.update_in(cx, |_, window, cx| {
+        cx.spawn_in(window, async move |editor, cx| {
+            Editor::open_project_transaction(&editor, workspace, transaction, title.to_string(), cx)
+                .await
         })
-        .collect::<Vec<_>>();
-    titles.sort();
-    titles
-}
-
-fn active_result_view(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<Editor> {
-    workspace.update(cx, |workspace, cx| {
-        workspace.active_item_as::<Editor>(cx).unwrap()
     })
 }
 
-fn result_views(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<Entity<Editor>> {
-    workspace.update(cx, |workspace, cx| {
+fn transaction_editor_titles(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Vec<String> {
+    let mut titles = workspace.read_with(cx, |workspace, cx| {
         workspace
             .items_of_type::<Editor>(cx)
-            .filter(|editor| !editor.read(cx).buffer().read(cx).is_singleton())
-            .collect()
-    })
+            .filter(|editor| editor.read(cx).shown_project_transaction.is_some())
+            .map(|editor| editor.read(cx).buffer().read(cx).title(cx).to_string())
+            .collect::<Vec<_>>()
+    });
+    titles.sort();
+    titles
 }

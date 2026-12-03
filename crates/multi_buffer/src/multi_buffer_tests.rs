@@ -7672,51 +7672,6 @@ fn assert_chunks_in_ranges(snapshot: &MultiBufferSnapshot) {
     }
 }
 
-#[gpui::test]
-fn test_set_title_if_newer_ignores_outdated_titles(cx: &mut App) {
-    let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
-    let title_changes = Arc::new(RwLock::new(0));
-    multibuffer.update(cx, |_, cx| {
-        let title_changes = title_changes.clone();
-        cx.subscribe(&multibuffer, move |_, _, event, _| {
-            if let Event::TitleChanged = event {
-                *title_changes.write() += 1;
-            }
-        })
-        .detach();
-    });
-    let title_and_version = |cx: &App| {
-        let multibuffer = multibuffer.read(cx);
-        (
-            multibuffer.explicit_title().map(ToOwned::to_owned),
-            multibuffer.title_version(),
-        )
-    };
-
-    multibuffer.update(cx, |multibuffer, cx| {
-        multibuffer.set_title_if_newer("LSP Edit".into(), 0, cx)
-    });
-    assert_eq!(title_and_version(cx), (Some("LSP Edit".into()), 0));
-
-    multibuffer.update(cx, |multibuffer, cx| {
-        multibuffer.set_title_if_newer("Run the command".into(), 1, cx)
-    });
-    assert_eq!(title_and_version(cx), (Some("Run the command".into()), 1));
-
-    multibuffer.update(cx, |multibuffer, cx| {
-        multibuffer.set_title_if_newer("LSP Edit".into(), 0, cx)
-    });
-    assert_eq!(title_and_version(cx), (Some("Run the command".into()), 1));
-    assert_eq!(*title_changes.read(), 2);
-
-    multibuffer.update(cx, |multibuffer, cx| {
-        multibuffer.set_title("Run the command".into(), cx);
-        multibuffer.set_title("Renamed".into(), cx);
-    });
-    assert_eq!(title_and_version(cx), (Some("Renamed".into()), 2));
-    assert_eq!(*title_changes.read(), 3);
-}
-
 #[track_caller]
 fn assert_consistent_line_numbers(snapshot: &MultiBufferSnapshot) {
     let all_line_numbers = snapshot.row_infos(MultiBufferRow(0)).collect::<Vec<_>>();
