@@ -71,7 +71,7 @@ use workspace::{
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(4.5);
 const COMMIT_CIRCLE_STROKE_WIDTH: Pixels = px(1.5);
-const COMMIT_CIRCLE_HALO_WIDTH: Pixels = px(2.0);
+const COMMIT_CIRCLE_CONNECTOR_GAP: Pixels = px(2.0);
 const LANE_WIDTH: Pixels = px(18.0);
 const LEFT_PADDING: Pixels = px(12.0);
 const LINE_WIDTH: Pixels = px(2.0);
@@ -1270,40 +1270,6 @@ fn to_row_center(
     bounds.origin.y + to_row as f32 * row_height + row_height / 2.0 - scroll_offset
 }
 
-fn fill_circle(
-    center_x: Pixels,
-    center_y: Pixels,
-    radius: Pixels,
-    color: Hsla,
-    window: &mut Window,
-) {
-    let mut builder = PathBuilder::fill();
-
-    // Start at the rightmost point of the circle
-    builder.move_to(point(center_x + radius, center_y));
-
-    // Draw the circle using two arc_to calls (top half, then bottom half)
-    builder.arc_to(
-        point(radius, radius),
-        px(0.),
-        false,
-        true,
-        point(center_x - radius, center_y),
-    );
-    builder.arc_to(
-        point(radius, radius),
-        px(0.),
-        false,
-        true,
-        point(center_x + radius, center_y),
-    );
-    builder.close();
-
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
-}
-
 /// Paints a horizontal dashed line between two x positions at a given y, used
 /// to connect a branch/tag ref label in the gutter to its commit node.
 fn paint_dashed_connector(
@@ -1338,36 +1304,34 @@ fn paint_dashed_connector(
     }
 }
 
-/// Draws a commit node: a background-colored "halo" ring that masks any
-/// connector lines passing through the lane, an outer ring in the branch
-/// color, and a lighter center so the node reads as a clear, distinct point.
-fn draw_commit_circle(
-    center_x: Pixels,
-    center_y: Pixels,
-    color: Hsla,
-    background: Hsla,
-    window: &mut Window,
-) {
-    // Halo: clears space around the node so crossing lines don't touch it.
-    fill_circle(
-        center_x,
-        center_y,
-        COMMIT_CIRCLE_RADIUS + COMMIT_CIRCLE_HALO_WIDTH,
-        background,
-        window,
-    );
+/// Draws a commit node as a hollow ring in the branch color.
+fn draw_commit_circle(center_x: Pixels, center_y: Pixels, color: Hsla, window: &mut Window) {
+    let radius = (COMMIT_CIRCLE_RADIUS - COMMIT_CIRCLE_STROKE_WIDTH / 2.0).max(px(0.));
+    let mut builder = PathBuilder::stroke(COMMIT_CIRCLE_STROKE_WIDTH);
 
-    // Outer ring in the branch color.
-    fill_circle(center_x, center_y, COMMIT_CIRCLE_RADIUS, color, window);
+    // Start at the rightmost point of the circle
+    builder.move_to(point(center_x + radius, center_y));
 
-    // Inner fill makes the node read as a ring rather than a solid dot.
-    fill_circle(
-        center_x,
-        center_y,
-        (COMMIT_CIRCLE_RADIUS - COMMIT_CIRCLE_STROKE_WIDTH).max(px(0.)),
-        background,
-        window,
+    // Draw the circle using two arc_to calls (top half, then bottom half)
+    builder.arc_to(
+        point(radius, radius),
+        px(0.),
+        false,
+        true,
+        point(center_x - radius, center_y),
     );
+    builder.arc_to(
+        point(radius, radius),
+        px(0.),
+        false,
+        true,
+        point(center_x + radius, center_y),
+    );
+    builder.close();
+
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
 }
 
 fn compute_diff_stats(diff: &CommitDiff) -> (usize, usize) {
@@ -3665,7 +3629,6 @@ impl GitGraph {
                 window.paint_layer(|window| {
                     let theme = cx.theme();
                     let accent_colors = theme.accents();
-                    let background = theme.colors().editor_background;
 
                     let hover_bg = theme.colors().element_hover.opacity(0.6);
                     let selected_bg = if is_focused {
@@ -3702,9 +3665,8 @@ impl GitGraph {
                     }
 
                     // Commit nodes are painted before the lines, which are drawn
-                    // over the nodes' halos to meet their rings.
+                    // up to the nodes' rings.
                     for (row_idx, row) in rows.into_iter().enumerate() {
-                        let absolute_row_idx = first_visible_row + row_idx;
                         let row_color = accent_colors.color_for_index(row.color_idx as u32);
                         let row_y_center =
                             bounds.origin.y + row_idx as f32 * row_height + row_height / 2.0
@@ -3713,34 +3675,20 @@ impl GitGraph {
                         let commit_x = lane_center_x(bounds, row.lane as f32);
 
                         if paint_ref_connectors && !row.data.ref_names.is_empty() {
-                            paint_dashed_connector(
-                                bounds.origin.x,
-                                commit_x - COMMIT_CIRCLE_RADIUS,
-                                row_y_center,
-                                row_color.opacity(0.5),
-                                window,
-                            );
+                            let connector_end =
+                                commit_x - COMMIT_CIRCLE_RADIUS - COMMIT_CIRCLE_CONNECTOR_GAP;
+                            if connector_end > bounds.origin.x {
+                                paint_dashed_connector(
+                                    bounds.origin.x,
+                                    connector_end,
+                                    row_y_center,
+                                    row_color.opacity(0.5),
+                                    window,
+                                );
+                            }
                         }
 
-                        // Match the node halo to the row's effective background so
-                        // the ring blends seamlessly on hovered/selected rows.
-                        let node_background = if selected_entry_idx == Some(absolute_row_idx)
-                            || context_menu_target_index == Some(absolute_row_idx)
-                        {
-                            background.blend(selected_bg)
-                        } else if hovered_entry_idx == Some(absolute_row_idx) {
-                            background.blend(hover_bg)
-                        } else {
-                            background
-                        };
-
-                        draw_commit_circle(
-                            commit_x,
-                            row_y_center,
-                            row_color,
-                            node_background,
-                            window,
-                        );
+                        draw_commit_circle(commit_x, row_y_center, row_color, window);
                     }
 
                     for line in commit_lines {
