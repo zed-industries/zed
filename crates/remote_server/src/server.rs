@@ -727,11 +727,11 @@ pub fn execute_run(
         crashes::force_backtrace();
         None
     };
+    let log_rx = init_logging_server(&log_file)?;
     #[cfg(target_os = "freebsd")]
     if should_install_crash_handler {
         log::warn!("crash handler is not supported on this platform");
     }
-    let log_rx = init_logging_server(&log_file)?;
     log::info!(
         "starting up with PID {}:\npid_file: {:?}, log_file: {:?}, stdin_socket: {:?}, stdout_socket: {:?}, stderr_socket: {:?}",
         pid,
