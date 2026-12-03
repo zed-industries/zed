@@ -3,11 +3,12 @@ use super::auth_status::{
 };
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions, FlattenAcpResult as _,
-    ForegroundWork, ReadOnlyConfigOptions, UnsupportedVersion, apply_subagent_update,
-    drain_foreground_queue, enqueue_notification, enqueue_request, first_class_terminal_auth_task,
-    handle_elicitation, handle_v2_complete_elicitation, map_acp_error,
-    mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
-    terminal_auth_task_id, transport, with_v2_client_ingress, work_dirs_from_session_info,
+    ForegroundWork, ReadOnlyConfigOptions, SessionDirectories, UnsupportedVersion,
+    apply_subagent_update, drain_foreground_queue, enqueue_notification, enqueue_request,
+    first_class_terminal_auth_task, handle_elicitation, handle_v2_complete_elicitation,
+    map_acp_error, mcp_configurations_for_project, respond_err, respond_result, runtime,
+    session_directories_from_work_dirs, session_thread, terminal_auth_task_id, transport,
+    with_v2_client_ingress, work_dirs_from_session_info,
 };
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
@@ -1279,12 +1280,6 @@ impl AcpConnection {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SessionDirectories {
-    cwd: PathBuf,
-    additional_directories: Vec<PathBuf>,
-}
-
 impl SessionDirectories {
     fn into_new_session_request(self, mcp_servers: Vec<acp::McpServer>) -> acp::NewSessionRequest {
         acp::NewSessionRequest::new(self.cwd)
@@ -1313,25 +1308,43 @@ impl SessionDirectories {
     }
 }
 
-fn session_directories_from_work_dirs(
-    work_dirs: &PathList,
+struct AcpSessionFork {
+    connection: ConnectionTo<Agent>,
+    session_id: acp_v2::SessionId,
     supports_additional_directories: bool,
-) -> Result<SessionDirectories> {
-    let mut ordered_paths = work_dirs.ordered_paths();
-    let cwd = ordered_paths
-        .next()
-        .cloned()
-        .ok_or_else(|| anyhow!("Working directory cannot be empty"))?;
-    let additional_directories = if supports_additional_directories {
-        ordered_paths.cloned().collect()
-    } else {
-        Vec::new()
-    };
+}
 
-    Ok(SessionDirectories {
-        cwd,
-        additional_directories,
-    })
+impl acp_thread::AgentSessionFork for AcpSessionFork {
+    fn run(
+        &self,
+        work_dirs: PathList,
+        _title: SharedString,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        let directories = match session_directories_from_work_dirs(
+            &work_dirs,
+            self.supports_additional_directories,
+        ) {
+            Ok(directories) => directories,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        // MCP servers are omitted: the forked session isn't opened as a
+        // thread here, and they are passed again when it is later loaded.
+        let request = acp::ForkSessionRequest::new(
+            acp::SessionId::new(self.session_id.0.clone()),
+            directories.cwd,
+        )
+        .additional_directories(directories.additional_directories);
+        let connection = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            let response = connection
+                .send_request(request)
+                .block_task()
+                .await
+                .map_err(map_acp_error)?;
+            Ok(acp_v2::SessionId::new(response.session_id.0))
+        })
+    }
 }
 
 fn emit_load_error_to_all_sessions(
@@ -1665,6 +1678,19 @@ impl AgentConnection for AcpConnection {
             },
             cx,
         )
+    }
+
+    fn fork(
+        &self,
+        session_id: &acp_v2::SessionId,
+        _cx: &App,
+    ) -> Option<Rc<dyn acp_thread::AgentSessionFork>> {
+        self.agent_capabilities.session_capabilities.fork.as_ref()?;
+        Some(Rc::new(AcpSessionFork {
+            connection: self.connection.clone(),
+            session_id: session_id.clone(),
+            supports_additional_directories: self.supports_session_additional_directories(),
+        }) as _)
     }
 
     fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
@@ -2551,6 +2577,35 @@ mod tests {
     use futures::StreamExt as _;
     use project::agent_server_store::AgentServerCommand;
     use settings::Settings as _;
+
+    #[test]
+    fn session_directories_normalize_single_file_worktree_paths() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_path_buf();
+        let file_path = dir.join("file.txt");
+        std::fs::write(&file_path, "").unwrap();
+        let other_file_path = dir.join("other.txt");
+        std::fs::write(&other_file_path, "").unwrap();
+
+        // A file path as the first entry becomes its parent directory, and
+        // additional entries that normalize to the cwd are deduplicated.
+        let work_dirs = PathList::new(&[file_path.clone(), other_file_path, dir.clone()]);
+        let directories = session_directories_from_work_dirs(&work_dirs, true).unwrap();
+        assert_eq!(directories.cwd, dir);
+        assert_eq!(directories.additional_directories, Vec::<PathBuf>::new());
+
+        // Without additional-directory support, only the cwd is normalized.
+        let work_dirs = PathList::new(&[file_path]);
+        let directories = session_directories_from_work_dirs(&work_dirs, false).unwrap();
+        assert_eq!(directories.cwd, dir);
+        assert_eq!(directories.additional_directories, Vec::<PathBuf>::new());
+
+        // Nonexistent paths (e.g. remote project paths) pass through untouched.
+        let missing = PathBuf::from("/nonexistent/remote/path");
+        let work_dirs = PathList::new(std::slice::from_ref(&missing));
+        let directories = session_directories_from_work_dirs(&work_dirs, true).unwrap();
+        assert_eq!(directories.cwd, missing);
+    }
 
     #[test]
     fn test_auth_error_mapping_retains_sdk_record_and_description() {

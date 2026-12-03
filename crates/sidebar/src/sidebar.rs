@@ -17,8 +17,8 @@ use agent_ui::threads_archive_view::{
 };
 use agent_ui::{
     AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentThreadSource,
-    ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, NewTerminalThread,
-    NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
+    ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, ForkSelectedThread,
+    NewTerminalThread, NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
     ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
@@ -4145,6 +4145,23 @@ impl Sidebar {
         .detach_and_log_err(cx);
     }
 
+    fn fork_thread(
+        &self,
+        thread_id: ThreadId,
+        thread_workspace: Option<Entity<Workspace>>,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = thread_workspace.or_else(|| self.active_workspace(cx));
+        if let Some(panel) = workspace
+            .as_ref()
+            .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+        {
+            panel.update(cx, |panel, cx| panel.fork_thread_by_id(thread_id, cx));
+        } else {
+            AgentPanel::show_fork_thread_error(workspace, "no agent panel available", cx);
+        }
+    }
+
     fn is_thread_active_in_workspace(
         &self,
         thread_id: &ThreadId,
@@ -6022,6 +6039,26 @@ impl Sidebar {
         self.start_renaming_entry(ix, target, title, window, cx);
     }
 
+    fn fork_selected_thread(
+        &mut self,
+        _: &ForkSelectedThread,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.selection else {
+            return;
+        };
+        let Some(ListEntry::Thread(thread)) = self.contents.entries.get(ix) else {
+            return;
+        };
+        let thread_id = thread.metadata.thread_id;
+        let thread_workspace = match &thread.workspace {
+            ThreadEntryWorkspace::Open(workspace) => Some(workspace.clone()),
+            ThreadEntryWorkspace::Closed { .. } => None,
+        };
+        self.fork_thread(thread_id, thread_workspace, cx);
+    }
+
     fn record_thread_access(&mut self, id: &ThreadId) {
         self.thread_last_accessed.insert(*id, Utc::now());
     }
@@ -6718,6 +6755,11 @@ impl Sidebar {
 
         let is_zed_thread = thread.metadata.agent_id.as_ref() == ZED_AGENT_ID.as_ref();
         let can_open_as_markdown = thread.is_live || is_zed_thread;
+        // Forking a remote thread isn't supported: its conversation state
+        // lives on the remote host. External agents are offered the entry
+        // optimistically; ones that don't advertise the fork capability fail
+        // with a toast when invoked.
+        let can_fork = thread.metadata.remote_connection.is_none();
         let folder_paths = thread.metadata.folder_paths().clone();
 
         right_click_menu(context_menu_id)
@@ -6809,6 +6851,24 @@ impl Sidebar {
                                             cx,
                                         );
                                     }
+                                }
+                            });
+                        }
+
+                        if can_fork {
+                            menu = menu.entry("Fork Thread", None, {
+                                let sidebar = sidebar.clone();
+                                let thread_workspace = thread_workspace.clone();
+                                move |_window, cx| {
+                                    sidebar
+                                        .update(cx, |sidebar, cx| {
+                                            sidebar.fork_thread(
+                                                thread_id,
+                                                thread_workspace.clone(),
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
                                 }
                             });
                         }
@@ -8271,6 +8331,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::archive_selected_thread))
             .on_action(cx.listener(Self::rename_selected_thread))
+            .on_action(cx.listener(Self::fork_selected_thread))
             .on_action(cx.listener(Self::new_thread_in_group))
             .on_action(cx.listener(Self::new_terminal_thread))
             .on_action(cx.listener(Self::toggle_archive))

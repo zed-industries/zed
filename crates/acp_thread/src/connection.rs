@@ -320,6 +320,10 @@ pub trait AgentConnection {
         None
     }
 
+    fn fork(&self, _session_id: &acp_v2::SessionId, _cx: &App) -> Option<Rc<dyn AgentSessionFork>> {
+        None
+    }
+
     fn set_title(
         &self,
         _session_id: &acp_v2::SessionId,
@@ -374,6 +378,16 @@ impl dyn AgentConnection {
 
 pub trait AgentSessionTruncate {
     fn run(&self, client_user_message_id: ClientUserMessageId, cx: &mut App) -> Task<Result<()>>;
+}
+
+pub trait AgentSessionFork {
+    /// Copies the session history into a new session without opening a thread.
+    fn run(
+        &self,
+        work_dirs: PathList,
+        title: SharedString,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>>;
 }
 
 pub trait AgentSessionClientUserMessageIds {

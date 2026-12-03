@@ -1506,6 +1506,13 @@ impl ConversationView {
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(thread) => {
+                        // A load that replayed no history leaves the user in
+                        // the same place as a resume (e.g. a freshly forked
+                        // session whose transcript the agent hasn't written
+                        // yet), so show the same notice.
+                        if resume_session_id.is_some() && thread.read(cx).entries().is_empty() {
+                            resumed_without_history = true;
+                        }
                         if let Some(recovery) = &this.recovery {
                             thread.update(cx, |thread, cx| {
                                 thread.set_draft_prompt(Some(recovery.draft.clone()), cx);

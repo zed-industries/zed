@@ -5,7 +5,8 @@ use super::{
     UnsupportedVersion, apply_v2_session_notification, close_undelivered_session,
     drain_foreground_queue, enqueue_notification, first_class_terminal_auth_task,
     is_disconnect_error, is_resource_not_found, map_acp_error, mcp_configurations_for_project,
-    runtime, transport, with_v2_client_ingress, work_dirs_from_session_info,
+    runtime, session_directories_from_work_dirs, transport, with_v2_client_ingress,
+    work_dirs_from_session_info,
 };
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
@@ -1848,6 +1849,21 @@ impl AgentConnection for AcpV2Connection {
         }))
     }
 
+    fn fork(
+        &self,
+        session_id: &acp::SessionId,
+        _cx: &App,
+    ) -> Option<Rc<dyn acp_thread::AgentSessionFork>> {
+        let capabilities = self.initialize_response.capabilities.session.as_ref()?;
+        capabilities.fork.as_ref()?;
+        Some(Rc::new(V2SessionFork {
+            connection: self.connection.clone(),
+            dispatch_tx: self.dispatch_tx.clone(),
+            source: session_id.clone(),
+            supports_additional_directories: capabilities.additional_directories.is_some(),
+        }))
+    }
+
     fn session_list(&self, _cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
         let capabilities = self.initialize_response.capabilities.session.as_ref()?;
         Some(Rc::new(V2SessionList {
@@ -1860,6 +1876,57 @@ impl AgentConnection for AcpV2Connection {
 
     fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
         self
+    }
+}
+
+struct V2SessionFork {
+    connection: V2ConnectionTo<Agent>,
+    dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
+    source: acp::SessionId,
+    supports_additional_directories: bool,
+}
+
+impl acp_thread::AgentSessionFork for V2SessionFork {
+    fn run(
+        &self,
+        work_dirs: PathList,
+        _title: SharedString,
+        cx: &mut App,
+    ) -> Task<Result<acp::SessionId>> {
+        let directories = match session_directories_from_work_dirs(
+            &work_dirs,
+            self.supports_additional_directories,
+        ) {
+            Ok(directories) => directories,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let request = acp::ForkSessionRequest::new(self.source.clone(), directories.cwd)
+            .additional_directories(directories.additional_directories);
+        let source = self.source.clone();
+        let dispatch_tx = self.dispatch_tx.clone();
+        let connection = self.connection.clone();
+        let response = AcpV2Connection::ordered_request(
+            &self.connection,
+            &self.dispatch_tx,
+            request,
+            || Ok(()),
+            |response| Some(response.session_id.clone()),
+            move |response, _cx| {
+                anyhow::ensure!(
+                    response.session_id != source,
+                    "Agent returned the source ID for the fork"
+                );
+                // Fork opens a session on the agent. The sidebar stores its ID and reopens it on selection.
+                enqueue_notification(
+                    &dispatch_tx,
+                    (response.session_id.clone(), connection),
+                    close_undelivered_session,
+                );
+                Ok(response.session_id)
+            },
+            cx,
+        );
+        cx.foreground_executor().spawn(response)
     }
 }
 
@@ -2173,6 +2240,8 @@ mod tests {
             acp::ListSessionsRequest,
             Responder<acp::ListSessionsResponse>,
         )>,
+        fork_requests:
+            async_channel::Receiver<(acp::ForkSessionRequest, Responder<acp::ForkSessionResponse>)>,
         delete_requests: async_channel::Receiver<(
             acp::DeleteSessionRequest,
             Responder<acp::DeleteSessionResponse>,
@@ -2216,6 +2285,7 @@ mod tests {
             let deferred_new = hold_new_responses.clone();
             let (list_sender, list_requests) = async_channel::unbounded();
             let (delete_sender, delete_requests) = async_channel::unbounded();
+            let (fork_sender, fork_requests) = async_channel::unbounded();
             let (config_sender, config_requests) = async_channel::unbounded();
             let (config_responses, config_received) = async_channel::unbounded::<
                 Result<acp::SetSessionConfigOptionResponse, agent_client_protocol::Error>,
@@ -2254,6 +2324,15 @@ mod tests {
                             list_sender
                                 .try_send((request, responder))
                                 .expect("list receiver");
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |request: acp::ForkSessionRequest, responder, _| {
+                            fork_sender
+                                .try_send((request, responder))
+                                .expect("fork receiver");
                             Ok(())
                         },
                         agent_client_protocol::on_receive_request!(),
@@ -2407,6 +2486,7 @@ mod tests {
                 config_replies,
                 hold_config,
                 list_requests,
+                fork_requests,
                 delete_requests,
                 closes,
                 close_requests,
@@ -4175,6 +4255,54 @@ done
             assert!(validate_prompt_content(&capabilities, &[block]).is_ok());
         }
         assert!(validate_prompt_content(&acp::PromptCapabilities::default(), &[]).is_err());
+    }
+
+    #[gpui::test]
+    async fn v2_fork_session_from_sidebar(cx: &mut TestAppContext) {
+        let source = acp::SessionId::new("source");
+        let unsupported = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
+        assert!(
+            cx.update(|cx| unsupported.client.fork(&source, cx))
+                .is_none()
+        );
+
+        let capabilities = acp::AgentCapabilities::new().session(
+            acp::SessionCapabilities::new()
+                .fork(acp::SessionForkCapabilities::new())
+                .additional_directories(acp::SessionAdditionalDirectoriesCapabilities::new()),
+        );
+        let harness = SessionHarness::new(capabilities, vec![], vec![], cx).await;
+        let fork = cx
+            .update(|cx| harness.client.fork(&source, cx))
+            .expect("agent advertised session/fork");
+        let task = cx.update(|cx| {
+            fork.run(
+                PathList::new(&[session_path("b"), session_path("a")]),
+                "Fork".into(),
+                cx,
+            )
+        });
+        let (request, responder) = bounded(harness.fork_requests.recv(), cx)
+            .await
+            .expect("fork request");
+        assert_eq!(
+            request,
+            acp::ForkSessionRequest::new(source, session_path("b"))
+                .additional_directories(vec![acp::AbsolutePath::new(session_path("a"))])
+        );
+        responder
+            .respond(acp::ForkSessionResponse::new("copied"))
+            .expect("fork response");
+        assert_eq!(
+            bounded(task, cx).await.expect("fork succeeded"),
+            acp::SessionId::new("copied")
+        );
+        assert_eq!(
+            bounded(harness.closes.recv(), cx)
+                .await
+                .expect("closed sidebar-only fork"),
+            acp::SessionId::new("copied")
+        );
     }
 
     #[gpui::test]
