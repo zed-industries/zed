@@ -2058,11 +2058,11 @@ mod tests {
         //
         // For the cases where an item is attached, these requirements translate
         // into: a left-biased search returning true if the attached item _ends
-        // exactly_ at the seeked position; and a right-biased search returning
-        // true if the item _starts exactly_ at the seeked position.
+        // exactly_ at the sought position; and a right-biased search returning
+        // true if the item _starts exactly_ at the sought position.
         //
         // In particular, note that for positions that are "within" an item
-        // (such as one item that spans sums from two to four, and we seeked for
+        // (such as one item that spans sums from two to four, and we sought
         // three), `seek()` will always return false, which can be confusing.
 
         // Below is a survey of different scenarios and the return values of
@@ -2078,7 +2078,7 @@ mod tests {
             // Because there are no items in the tree, the cursor's start and
             // end positions are (by default) 0. In that case, it will always
             // return true for seeking 0 (as it's both starting and ending at
-            // the seeked position, even if no item is attached).
+            // the sought position, even if no item is attached).
             assert!(cursor.seek(&Sum(0), Bias::Left) && cursor.item() == None);
             assert!(cursor.seek(&Sum(0), Bias::Right) && cursor.item() == None);
 

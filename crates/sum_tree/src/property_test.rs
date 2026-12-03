@@ -141,9 +141,9 @@ mod tests {
 
             self.did_seek = true;
 
-            // If the tree is empty, the return value depends on whether we've
-            // seeked exactly to zero (because the return value of seek is
-            // related to the dimension, and not with items).
+            // If the tree is empty, the return value depends on whether the
+            // sought position was exactly zero (because the return value of
+            // seek is related to the dimension, and not with items).
             if self.is_empty() {
                 return target_sum == 0;
             }
