@@ -380,7 +380,7 @@ impl LanguageModelRegistry {
             .find(|model| model.id == selected_model.model)
     }
 
-    pub fn emit_events_for_unset_models(&mut self, cx: &mut Context<Self>) {
+    fn emit_events_for_unset_models(&self, cx: &mut Context<Self>) {
         if self.thread_summary_model.is_none() {
             cx.emit(Event::ThreadSummaryModelChanged);
         }
