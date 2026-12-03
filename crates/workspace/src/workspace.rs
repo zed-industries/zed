@@ -331,6 +331,14 @@ pub trait TerminalProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Option<Result<ExitStatus>>>;
+
+    fn flush_panel_serialization(
+        &self,
+        _workspace: &Workspace,
+        _cx: &mut App,
+    ) -> Option<Task<Result<()>>> {
+        None
+    }
 }
 
 pub trait DebuggerProvider {
@@ -7915,7 +7923,7 @@ impl Workspace {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_database_id(&mut self, id: WorkspaceId) {
+    pub fn set_database_id(&mut self, id: WorkspaceId) {
         self.database_id = Some(id);
     }
 
@@ -7973,9 +7981,20 @@ impl Workspace {
         self._serialize_workspace_task.take();
         self.bounds_save_task_queued.take();
 
+        // A placeholder promoted during remote restore needs to save its live
+        // dock layout and terminal metadata under the newly assigned workspace ID.
+        let terminal_panel_task = self
+            .terminal_provider
+            .as_ref()
+            .and_then(|provider| provider.flush_panel_serialization(self, cx));
+        let dock_panes = self
+            .dock_panels(cx)
+            .flat_map(|panel| panel.item_panes(cx))
+            .collect::<Vec<_>>();
         let serializable_items = self
             .panes
             .iter()
+            .chain(&dock_panes)
             .flat_map(|pane| pane.read(cx).items())
             .filter_map(|item| item.to_serializable_item_handle(cx))
             .fold(HashMap::default(), |mut items, item| {
@@ -8000,6 +8019,9 @@ impl Workspace {
             serialize_task.await;
             for result in futures::future::join_all(item_tasks).await {
                 result.log_err();
+            }
+            if let Some(task) = terminal_panel_task {
+                task.await.log_err();
             }
         })
     }

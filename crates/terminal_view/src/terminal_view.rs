@@ -1999,7 +1999,7 @@ impl SerializableItem for TerminalView {
 
     fn serialize(
         &mut self,
-        _workspace: &mut Workspace,
+        workspace: &mut Workspace,
         item_id: workspace::ItemId,
         _closing: bool,
         cx: &mut Context<Self>,
@@ -2009,11 +2009,14 @@ impl SerializableItem for TerminalView {
             return None;
         }
 
-        if !self.needs_serialize {
+        let workspace_id = self.workspace_id.or_else(|| workspace.database_id())?;
+        if !self.needs_serialize && self.workspace_id == Some(workspace_id) {
             return None;
         }
 
-        let workspace_id = self.workspace_id?;
+        // A terminal in a promoted placeholder keeps its view and may never
+        // receive another added_to_workspace call.
+        self.workspace_id = Some(workspace_id);
         let cwd = terminal.working_directory();
         let custom_title = self.custom_title.clone();
         self.needs_serialize = false;

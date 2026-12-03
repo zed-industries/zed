@@ -25,7 +25,7 @@ use ui::{
     ButtonLike, Clickable, CommonAnimationExt, ContextMenu, FluentBuilder, PopoverMenu,
     SplitButton, Toggleable, Tooltip, prelude::*,
 };
-use util::{ResultExt, TryFutureExt, defer};
+use util::{ResultExt, defer};
 use workspace::{
     ActivateNextPane, ActivatePane, ActivatePaneDown, ActivatePaneLeft, ActivatePaneRight,
     ActivatePaneUp, ActivatePreviousPane, DraggedTab, ItemId, MoveItemToPane,
@@ -238,15 +238,18 @@ impl TerminalPanel {
         workspace: WeakEntity<Workspace>,
         mut cx: AsyncWindowContext,
     ) -> Result<Entity<Self>> {
-        let terminal_panel = workspace.update_in(&mut cx, |workspace, window, cx| {
-            cx.new(|cx| TerminalPanel::new(workspace, window, cx))
-        })?;
+        let (terminal_panel, restore_saved_layout) =
+            workspace.update_in(&mut cx, |workspace, window, cx| {
+                let terminal_panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                workspace.set_terminal_provider(TerminalProvider(terminal_panel.clone()));
+                (terminal_panel, workspace.database_id().is_some())
+            })?;
 
-        workspace
-            .update(&mut cx, |workspace, _| {
-                workspace.set_terminal_provider(TerminalProvider(terminal_panel.clone()))
-            })
-            .ok();
+        // A placeholder has no saved layout. If it gains an ID while this panel
+        // is live, workspace serialization can immediately persist the new layout.
+        if !restore_saved_layout {
+            return Ok(terminal_panel);
+        }
 
         terminal_panel.update_in(&mut cx, |panel, window, cx| {
             panel.restoring = true;
@@ -1076,36 +1079,34 @@ impl TerminalPanel {
         else {
             return;
         };
-        let kvp = KeyValueStore::global(cx);
+
         self.pending_serialization = cx.spawn(async move |terminal_panel, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
-            let terminal_panel = terminal_panel.upgrade()?;
-            let items = terminal_panel.update(cx, |terminal_panel, cx| {
-                SerializedItems::WithSplits(serialize_pane_group(
-                    &terminal_panel.center,
-                    &terminal_panel.active_pane,
-                    cx,
-                ))
-            });
-            cx.background_spawn(
-                async move {
-                    kvp.write_kvp(
-                        serialization_key,
-                        serde_json::to_string(&SerializedTerminalPanel {
-                            items,
-                            active_item_id: None,
-                        })?,
-                    )
-                    .await?;
-                    anyhow::Ok(())
-                }
-                .log_err(),
-            )
-            .await;
-            Some(())
+
+            terminal_panel
+                .upgrade()?
+                .update(cx, |panel, cx| panel.write_layout(serialization_key, cx))
+                .await
+                .log_err()
         });
+    }
+
+    fn write_layout(&self, serialization_key: String, cx: &mut App) -> Task<Result<()>> {
+        let kvp = KeyValueStore::global(cx);
+        let layout = SerializedTerminalPanel {
+            items: SerializedItems::WithSplits(serialize_pane_group(
+                &self.center,
+                &self.active_pane,
+                cx,
+            )),
+            active_item_id: None,
+        };
+        cx.background_spawn(async move {
+            kvp.write_kvp(serialization_key, serde_json::to_string(&layout)?)
+                .await
+        })
     }
 
     fn replace_terminal(
@@ -1867,6 +1868,28 @@ impl workspace::TerminalProvider for TerminalProvider {
             }
         })
     }
+
+    fn flush_panel_serialization(
+        &self,
+        workspace: &Workspace,
+        cx: &mut App,
+    ) -> Option<Task<Result<()>>> {
+        workspace.database_id()?;
+        let serialization_key = TerminalPanel::serialization_key(workspace)?;
+        self.0.update(cx, |panel, cx| {
+            // Restoring an empty saved pane starts a default shell.
+            if panel.restoring
+                || panel
+                    .panes()
+                    .iter()
+                    .all(|pane| pane.read(cx).items_len() == 0)
+            {
+                return None;
+            }
+            panel.pending_serialization = Task::ready(None);
+            Some(panel.write_layout(serialization_key, cx))
+        })
+    }
 }
 
 #[derive(IntoElement)]
@@ -2193,15 +2216,24 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         init_test(cx);
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
         let window_handle =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
 
+        let workspace_id = cx
+            .read(workspace::WorkspaceDb::global)
+            .next_id()
+            .await
+            .unwrap();
         let serialization_key = window_handle
             .update(cx, |multi_workspace, _, cx| {
-                TerminalPanel::serialization_key(multi_workspace.workspace().read(cx)).unwrap()
+                multi_workspace.workspace().update(cx, |workspace, _| {
+                    workspace.set_database_id(workspace_id);
+                    TerminalPanel::serialization_key(workspace).unwrap()
+                })
             })
             .unwrap();
 
@@ -2223,11 +2255,33 @@ mod tests {
             assert!(!terminal_panel.restoring);
             assert_eq!(terminal_panel.active_pane.read(cx).items_len(), 0);
         });
+        window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.flush_serialization(window, cx)
+                })
+            })
+            .unwrap()
+            .await;
         let serialized_state = cx
             .update(|cx| KeyValueStore::global(cx))
             .read_kvp(&serialization_key)
             .unwrap();
         assert_eq!(serialized_state, None);
+    }
+
+    fn display_terminal(cx: &mut App) -> Entity<Terminal> {
+        cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                Default::default(),
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                util::paths::PathStyle::local(),
+            )
+            .subscribe(cx)
+        })
     }
 
     #[gpui::test]
@@ -2275,17 +2329,7 @@ mod tests {
                         panel
                             .center
                             .split(&panel.active_pane, &pane, SplitDirection::Right);
-                        let terminal = cx.new(|cx| {
-                            terminal::TerminalBuilder::new_display_only(
-                                Default::default(),
-                                terminal::terminal_settings::AlternateScroll::On,
-                                None,
-                                0,
-                                cx.background_executor(),
-                                util::paths::PathStyle::local(),
-                            )
-                            .subscribe(cx)
-                        });
+                        let terminal = display_terminal(cx);
                         let view = cx.new(|cx| {
                             TerminalView::new(
                                 terminal,
@@ -2347,6 +2391,83 @@ mod tests {
                 assert_eq!(pane.active_item().unwrap().item_id(), terminal_id);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_promoted_placeholder_flushes_terminal_layout_and_title(cx: &mut TestAppContext) {
+        init_test(cx);
+        let app_state = cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            workspace::AppState::test(cx)
+        });
+        let db = cx.read(workspace::WorkspaceDb::global);
+        let workspace_id = db.next_id().await.unwrap();
+        let window_handle = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::new_placeholder(app_state, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let (view, session_key) = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                    workspace.set_terminal_provider(TerminalProvider(panel.clone()));
+                    let terminal = display_terminal(cx);
+                    let view = cx.new(|cx| {
+                        let mut view = TerminalView::new(
+                            terminal,
+                            workspace.weak_handle(),
+                            None,
+                            workspace.project().downgrade(),
+                            window,
+                            cx,
+                        );
+                        view.set_custom_title(Some("Local shell".into()), cx);
+                        view
+                    });
+                    panel.read(cx).active_pane.clone().update(cx, |pane, cx| {
+                        pane.add_item(Box::new(view.clone()), false, false, None, window, cx);
+                    });
+                    workspace.add_panel(panel, window, cx);
+                    (view, TerminalPanel::serialization_key(workspace).unwrap())
+                })
+            })
+            .unwrap();
+
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        let kvp = cx.read(KeyValueStore::global);
+        assert!(kvp.read_kvp(&session_key).unwrap().is_some());
+
+        let (workspace_key, flush) = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.set_database_id(workspace_id);
+                    (
+                        TerminalPanel::serialization_key(workspace).unwrap(),
+                        workspace.flush_serialization(window, cx),
+                    )
+                })
+            })
+            .unwrap();
+        flush.await;
+        assert_ne!(workspace_key, session_key);
+
+        let layout = kvp.read_kvp(&workspace_key).unwrap().unwrap();
+        let layout: SerializedTerminalPanel = serde_json::from_str(&layout).unwrap();
+        let SerializedItems::WithSplits(SerializedPaneGroup::Pane(pane)) = layout.items else {
+            panic!("expected a serialized terminal pane");
+        };
+        let terminal_id = view.entity_id().as_u64();
+        assert_eq!(pane.children, vec![terminal_id]);
+        let terminal_db = cx.read(crate::persistence::TerminalDb::global);
+        assert_eq!(
+            terminal_db
+                .get_custom_title(terminal_id, workspace_id)
+                .unwrap()
+                .as_deref(),
+            Some("Local shell"),
+        );
     }
 
     #[gpui::test]
@@ -2648,18 +2769,7 @@ mod tests {
         workspace
             .update_in(cx, |workspace, window, cx| {
                 TerminalPanel::add_center_terminal(workspace, window, cx, |_, cx| {
-                    let terminal = cx.new(|cx| {
-                        terminal::TerminalBuilder::new_display_only(
-                            terminal::terminal_settings::CursorShape::default(),
-                            terminal::terminal_settings::AlternateScroll::On,
-                            None,
-                            0,
-                            cx.background_executor(),
-                            util::paths::PathStyle::local(),
-                        )
-                        .subscribe(cx)
-                    });
-                    gpui::Task::ready(Ok(terminal))
+                    Task::ready(Ok(display_terminal(cx)))
                 })
             })
             .await
