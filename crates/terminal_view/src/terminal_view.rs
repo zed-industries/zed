@@ -94,6 +94,8 @@ actions!(
         RerunTask,
         /// Opens the terminal output in a new untitled buffer.
         OpenOutputInEditor,
+        /// Opens the selected terminal text in a new untitled buffer.
+        OpenSelectionInEditor,
     ]
 );
 
@@ -603,6 +605,9 @@ impl TerminalView {
                 )
                 .action("Select All", Box::new(SelectAll))
                 .action("Open Output in Editor", Box::new(OpenOutputInEditor))
+                .when(has_selection, |menu| {
+                    menu.action("Open Selection in Editor", Box::new(OpenSelectionInEditor))
+                })
                 .when(
                     !self.read_only && !matches!(self.mode, TerminalMode::Embedded { .. }),
                     |menu| menu.action("Clear", Box::new(Clear)),
@@ -914,17 +919,39 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let content = self.terminal.read(cx).get_content();
+        self.open_text_in_editor(content, "Terminal Output", window, cx);
+    }
+
+    fn open_selection_in_editor(
+        &mut self,
+        _: &OpenSelectionInEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(content) = self.terminal.read(cx).last_content.selection_text.clone() else {
+            return;
+        };
+        self.open_text_in_editor(content, "Terminal Selection", window, cx);
+    }
+
+    fn open_text_in_editor(
+        &mut self,
+        content: String,
+        title: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
 
         let project = workspace.read(cx).project().clone();
-        let content = self.terminal.read(cx).get_content();
 
         window
             .spawn(cx, async move |cx| {
                 let buffer = project
-                    .update(cx, |project, cx| project.create_buffer(None, false, cx))
+                    .update(cx, |project, cx| project.create_buffer(None, true, cx))
                     .await?;
 
                 buffer.update(cx, |buffer, cx| {
@@ -933,8 +960,7 @@ impl TerminalView {
 
                 workspace.update_in(cx, |workspace, window, cx| {
                     let multibuffer = cx.new(|cx| {
-                        MultiBuffer::singleton(buffer.clone(), cx)
-                            .with_title("Terminal Output".to_string())
+                        MultiBuffer::singleton(buffer.clone(), cx).with_title(title.to_string())
                     });
                     workspace.add_item_to_active_pane(
                         Box::new(cx.new(|cx| {
@@ -1526,6 +1552,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(TerminalView::scroll_to_bottom))
             .on_action(cx.listener(TerminalView::toggle_vi_mode))
             .on_action(cx.listener(TerminalView::open_output_in_editor))
+            .on_action(cx.listener(TerminalView::open_selection_in_editor))
             .on_action(cx.listener(TerminalView::show_character_palette))
             .on_action(cx.listener(TerminalView::select_all))
             .on_action(cx.listener(TerminalView::rerun_task))
@@ -2477,6 +2504,46 @@ mod tests {
                 .active_item(cx)
                 .and_then(|item| item.downcast::<Editor>())
                 .expect("terminal output should be open in an editor");
+            assert_eq!(
+                editor.read(cx).buffer().read(cx).snapshot(cx).text(),
+                expected
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn open_selection_in_editor_dumps_selected_text(cx: &mut TestAppContext) {
+        let (project, workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, _terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+
+        let expected = cx.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(b"hello\r\nworld\r\n", cx);
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+                terminal.select_all();
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+                terminal
+                    .last_content
+                    .selection_text
+                    .clone()
+                    .expect("select all should produce a selection")
+            })
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(OpenSelectionInEditor), cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let editor = workspace
+                .read(cx)
+                .active_item(cx)
+                .and_then(|item| item.downcast::<Editor>())
+                .expect("terminal selection should be open in an editor");
             assert_eq!(
                 editor.read(cx).buffer().read(cx).snapshot(cx).text(),
                 expected
