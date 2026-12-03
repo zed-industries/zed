@@ -1071,18 +1071,23 @@ impl MarkdownPreviewView {
         });
     }
 
-    /// Returns the theme chosen in `markdown_preview.theme`, or `None` if the
-    /// user hasn't set one or it can't be resolved.
-    fn resolve_preview_theme(&self, cx: &App) -> Option<Arc<Theme>> {
+    /// Returns the theme chosen in `markdown_preview.theme`, or falls back to
+    /// the active theme when unset or missing.
+    fn resolve_preview_theme(&self, cx: &App) -> Arc<Theme> {
         let theme_settings = ThemeSettings::get_global(cx);
-        let theme_selection = theme_settings.markdown_preview_theme.as_ref()?;
-        let theme_name = theme_selection.name(SystemAppearance::global(cx).0);
-        ThemeRegistry::global(cx).get(&theme_name.0).ok()
+        theme_settings
+            .markdown_preview_theme
+            .as_ref()
+            .and_then(|theme_selection| {
+                let theme_name = theme_selection.name(SystemAppearance::global(cx).0);
+                ThemeRegistry::global(cx).get(&theme_name.0).ok()
+            })
+            .unwrap_or_else(|| cx.theme().clone())
     }
 
     fn render_markdown_element(
         &self,
-        preview_theme: &Option<Arc<Theme>>,
+        theme: &Arc<Theme>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> MarkdownElement {
@@ -1104,17 +1109,8 @@ impl MarkdownPreviewView {
             project = Some(project_entity);
         }
 
-        let markdown_style = if let Some(theme) = preview_theme {
-            MarkdownStyle::themed_with_overrides(
-                MarkdownFont::Preview,
-                theme.colors(),
-                theme.syntax(),
-                window,
-                cx,
-            )
-        } else {
-            MarkdownStyle::themed(MarkdownFont::Preview, window, cx)
-        };
+        let markdown_style =
+            MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, theme, window, cx);
 
         let mut markdown_element = MarkdownElement::new(self.markdown.clone(), markdown_style)
             .input_focus_handle(self.focus_handle.clone())
@@ -1910,11 +1906,8 @@ impl Item for MarkdownPreviewView {
 
 impl Render for MarkdownPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let preview_theme = self.resolve_preview_theme(cx);
-        let bg_color = preview_theme
-            .as_ref()
-            .map(|theme| theme.colors().editor_background)
-            .unwrap_or_else(|| cx.theme().colors().editor_background);
+        let theme = self.resolve_preview_theme(cx);
+        let bg_color = theme.colors().editor_background;
         let preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
         let hovered_url = self.hovered_url.clone();
         div()
@@ -1954,8 +1947,7 @@ impl Render for MarkdownPreviewView {
                         .restrict_scroll_to_axis()
                         .p_4()
                         .child({
-                            let markdown_element =
-                                self.render_markdown_element(&preview_theme, window, cx);
+                            let markdown_element = self.render_markdown_element(&theme, window, cx);
                             let markdown = self.markdown.clone();
                             let max_width = MarkdownPreviewSettings::get_global(cx).max_width;
                             let content = right_click_menu("markdown-preview-context-menu")
@@ -4179,6 +4171,216 @@ mod tests {
             "a Default preview must stay bound to the editor it was opened from, not another \
              editor that happens to share the same buffer in a different split"
         );
+    }
+
+    #[gpui::test]
+    async fn test_markdown_preview_theme_overrides_editor_theme(cx: &mut TestAppContext) {
+        use gpui::{Background, point};
+        use theme::{ActiveTheme as _, ThemeRegistry};
+
+        let long_code_line = "x".repeat(300);
+        let contents = format!(
+            "---\n\
+             MetaKey: MetaValue\n\
+             ---\n\n\
+             | MdHeaderLeft | MdHeaderRight |\n\
+             | --- | --- |\n\
+             | MdFirst | |\n\
+             | MdSecond | MdValue |\n\n\
+             <table><thead><tr><th>HtmlHeaderLeft</th><th>HtmlHeaderRight</th></tr></thead>\
+             <tbody><tr><td>HtmlFirst</td></tr><tr><td>HtmlSecond</td><td>HtmlValue</td></tr></tbody></table>\n\n\
+             > [!NOTE]\n> note\n\n\
+             > [!TIP]\n> tip\n\n\
+             > [!IMPORTANT]\n> important\n\n\
+             > [!WARNING]\n> warning\n\n\
+             > [!CAUTION]\n> caution\n\n\
+             ```\n{long_code_line}\n```"
+        );
+
+        let (multi_workspace, _editor) = open_markdown_file(cx, "test.md", &contents).await;
+        cx.update(|cx| cx.set_reduce_motion(true));
+
+        let preview_theme = cx.update(|cx| {
+            let editor_theme = cx.theme().as_ref().clone();
+            let editor_bg = editor_theme.colors().editor_background;
+
+            let mut preview_theme = editor_theme;
+            preview_theme.id = "preview-test-theme".into();
+            preview_theme.name = "PreviewTestTheme".into();
+            preview_theme.appearance = theme::Appearance::Light;
+            preview_theme.styles.colors = theme::ThemeColors {
+                editor_background: gpui::white(),
+                border: gpui::blue(),
+                border_variant: gpui::hsla(0.6, 0.8, 0.4, 1.0),
+                title_bar_background: gpui::red(),
+                panel_background: gpui::green(),
+                ghost_element_hover: gpui::hsla(0.8, 0.7, 0.85, 1.0),
+                ghost_element_active: gpui::hsla(0.8, 0.7, 0.75, 1.0),
+                text_muted: gpui::yellow(),
+                ..theme::ThemeColors::light()
+            };
+            preview_theme.styles.status.info = gpui::hsla(0.55, 0.9, 0.5, 1.0);
+            preview_theme.styles.status.success = gpui::hsla(0.35, 0.9, 0.4, 1.0);
+            preview_theme.styles.status.warning = gpui::hsla(0.12, 0.9, 0.5, 1.0);
+            preview_theme.styles.status.error = gpui::hsla(0.95, 0.9, 0.5, 1.0);
+
+            assert_ne!(editor_bg, preview_theme.colors().editor_background);
+            ThemeRegistry::global(cx).insert_themes([preview_theme.clone()]);
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.markdown_preview.get_or_insert_default().theme =
+                        Some(settings::ThemeSelection::Static(settings::ThemeName(
+                            "PreviewTestTheme".into(),
+                        )));
+                });
+            });
+            preview_theme
+        });
+
+        let _preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        let code_block_start = contents.find("```").expect("code block start");
+        let code_block_selector: &'static str =
+            format!("markdown_code_block_{code_block_start}").leak();
+        let button_selector: &'static str =
+            format!("markdown_code_block_buttons_{}", contents.len()).leak();
+
+        fn bounds_for(
+            cx: &mut VisualTestContext,
+            selector: &'static str,
+        ) -> gpui::Bounds<gpui::Pixels> {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing element: {selector}"))
+        }
+        let visual_cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let code_block_center = bounds_for(visual_cx, code_block_selector).center();
+        visual_cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::default());
+        visual_cx.simulate_mouse_move(code_block_center, None, Modifiers::default());
+        visual_cx.run_until_parked();
+
+        let button_bounds = bounds_for(visual_cx, button_selector);
+        visual_cx.simulate_mouse_move(button_bounds.center(), None, Modifiers::default());
+        visual_cx.run_until_parked();
+
+        let code_block_bounds = bounds_for(visual_cx, code_block_selector);
+        let md_table_bounds = bounds_for(visual_cx, "markdown_table");
+        let md_header = bounds_for(visual_cx, "markdown_table_header_cell_0");
+        let md_row1 = bounds_for(visual_cx, "markdown_table_cell_0_0");
+        let md_row2 = bounds_for(visual_cx, "markdown_table_cell_1_0");
+        let html_table_bounds = bounds_for(visual_cx, "html_table");
+        let html_header = bounds_for(visual_cx, "html_table_header_cell_0");
+        let html_row1 = bounds_for(visual_cx, "html_table_cell_1_0");
+        let html_row1_missing = bounds_for(visual_cx, "html_table_cell_1_1");
+        let html_row2 = bounds_for(visual_cx, "html_table_cell_2_0");
+        let metadata_table_bounds = bounds_for(visual_cx, "markdown_metadata_block");
+        let metadata_key = bounds_for(visual_cx, "markdown_metadata_cell_0_key");
+        let metadata_value = bounds_for(visual_cx, "markdown_metadata_cell_0_value");
+
+        let preview_colors = preview_theme.colors();
+        let preview_status = preview_theme.status();
+
+        visual_cx.update(|window, _| {
+            let scale_factor = window.scale_factor();
+            let quads = window.painted_quads();
+            let preview_bg = Background::from(preview_colors.editor_background);
+            let header_bg = Background::from(preview_colors.title_bar_background);
+            let striped_bg = Background::from(preview_colors.panel_background);
+
+            // One cell per distinct paint path (keeping the missing HTML cell branch).
+            for (bounds, expected) in [
+                (md_header, header_bg),
+                (md_row1, preview_bg),
+                (md_row2, striped_bg),
+                (html_header, header_bg),
+                (html_row1, striped_bg),
+                (html_row1_missing, striped_bg),
+                (html_row2, preview_bg),
+                (metadata_key, striped_bg),
+                (metadata_value, preview_bg),
+            ] {
+                let position = bounds.center().scale(scale_factor);
+                let visible_bg = quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.bounds.contains(&position)
+                            && quad.content_mask.bounds.contains(&position)
+                            && !quad.background.is_transparent()
+                    })
+                    .map(|quad| quad.background)
+                    .next_back();
+                assert_eq!(visible_bg, Some(expected), "bounds={bounds:?}");
+            }
+
+            // Identify each outer table border quad by its exact bounds.
+            for table_bounds in [md_table_bounds, html_table_bounds, metadata_table_bounds] {
+                let scaled_table = table_bounds.scale(scale_factor);
+                let mut border_colors = quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.bounds == scaled_table && !quad.border_color.is_transparent()
+                    })
+                    .map(|quad| quad.border_color)
+                    .collect::<Vec<_>>();
+                border_colors.dedup();
+                assert_eq!(border_colors, vec![preview_colors.border]);
+            }
+
+            // Alert blockquotes use the preview theme's status colors.
+            let alert_border_colors = quads
+                .iter()
+                .filter(|quad| {
+                    !quad.border_color.is_transparent()
+                        && quad.bounds.intersect(&quad.content_mask.bounds).size.width
+                            == px(4.).scale(scale_factor)
+                })
+                .map(|quad| quad.border_color)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                alert_border_colors,
+                vec![
+                    preview_status.info,
+                    preview_status.success,
+                    preview_status.info,
+                    preview_status.warning,
+                    preview_status.error,
+                ],
+            );
+
+            // Identify the copy-button backing and hover background by button-row bounds and the scrollbar track by its clipped bounds.
+            let scaled_button_bounds = button_bounds.scale(scale_factor);
+            let mut button_backgrounds = quads
+                .iter()
+                .filter(|quad| {
+                    quad.bounds == scaled_button_bounds && !quad.background.is_transparent()
+                })
+                .map(|quad| quad.background)
+                .collect::<Vec<_>>();
+            button_backgrounds.dedup();
+            assert_eq!(
+                button_backgrounds,
+                vec![
+                    preview_bg,
+                    Background::from(preview_colors.ghost_element_hover),
+                ],
+            );
+
+            let scaled_code_block = code_block_bounds.scale(scale_factor);
+            let track_backgrounds = quads
+                .iter()
+                .filter(|quad| {
+                    let mask = quad.content_mask.bounds;
+                    mask.origin.x == scaled_code_block.origin.x
+                        && mask.size.width == scaled_code_block.size.width
+                        && mask.bottom() == scaled_code_block.bottom()
+                        && mask.size.height > px(0.).scale(scale_factor)
+                        && mask.size.height < scaled_code_block.size.height
+                        && !quad.background.is_transparent()
+                })
+                .map(|quad| quad.background)
+                .collect::<Vec<_>>();
+            assert_eq!(track_backgrounds, vec![preview_bg]);
+        });
     }
 
     async fn open_markdown_file(
