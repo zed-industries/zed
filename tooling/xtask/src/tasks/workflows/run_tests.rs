@@ -50,7 +50,7 @@ pub(crate) fn run_tests() -> Workflow {
     ]);
 
     let freebsd_build = should_run_tests
-        .and_always()
+        .and_not_in_merge_queue()
         .then(build_freebsd_remote_server());
 
     let mut jobs = vec![

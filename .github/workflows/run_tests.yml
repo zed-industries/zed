@@ -716,7 +716,7 @@ jobs:
     needs:
     - orchestrate
     - check_style
-    if: needs.orchestrate.outputs.run_tests == 'true'
+    if: needs.orchestrate.outputs.run_tests == 'true' && github.event_name != 'merge_group'
     runs-on: namespace-profile-8x16-ubuntu-2204
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
