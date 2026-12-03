@@ -4179,14 +4179,16 @@ mod tests {
         use theme::{ActiveTheme as _, ThemeRegistry};
 
         let long_code_line = "x".repeat(300);
+        let wide_table_headers = " w |".repeat(60);
+        let wide_table_separators = " --- |".repeat(60);
         let contents = format!(
             "---\n\
              MetaKey: MetaValue\n\
              ---\n\n\
-             | MdHeaderLeft | MdHeaderRight |\n\
-             | --- | --- |\n\
-             | MdFirst | |\n\
-             | MdSecond | MdValue |\n\n\
+             | a | b |{wide_table_headers}\n\
+             | --- | --- |{wide_table_separators}\n\
+             | c | |\n\
+             | d | e |\n\n\
              <table><thead><tr><th>HtmlHeaderLeft</th><th>HtmlHeaderRight</th></tr></thead>\
              <tbody><tr><td>HtmlFirst</td></tr><tr><td>HtmlSecond</td><td>HtmlValue</td></tr></tbody></table>\n\n\
              > [!NOTE]\n> note\n\n\
@@ -4217,9 +4219,9 @@ mod tests {
                 ghost_element_background: gpui::hsla(0.8, 0.7, 0.95, 1.0),
                 ghost_element_hover: gpui::hsla(0.8, 0.7, 0.85, 1.0),
                 ghost_element_active: gpui::hsla(0.8, 0.7, 0.75, 1.0),
-                scrollbar_thumb_background: gpui::red(),
-                scrollbar_thumb_hover_background: gpui::green(),
-                scrollbar_thumb_active_background: gpui::blue(),
+                scrollbar_thumb_background: gpui::hsla(0.11, 1.0, 0.5, 1.0),
+                scrollbar_thumb_hover_background: gpui::hsla(0.44, 1.0, 0.5, 1.0),
+                scrollbar_thumb_active_background: gpui::hsla(0.77, 1.0, 0.5, 1.0),
                 text_muted: gpui::yellow(),
                 ..theme::ThemeColors::light()
             };
@@ -4411,27 +4413,65 @@ mod tests {
                 .bounds
                 .map(|coordinate| px(coordinate.as_f32() / scale_factor))
         });
-        let assert_thumb = |cx: &mut VisualTestContext, expected| {
-            cx.update(|window, _| {
-                let colors = window
-                    .painted_quads()
-                    .into_iter()
-                    .filter(|quad| {
-                        quad.bounds == thumb_bounds.scale(window.scale_factor())
-                            && quad.content_mask.bounds.contains(&quad.bounds.center())
+        let assert_thumb_interaction =
+            |cx: &mut VisualTestContext, thumb_bounds: gpui::Bounds<gpui::Pixels>| {
+                let assert_thumb = |cx: &mut VisualTestContext, expected| {
+                    cx.update(|window, _| {
+                        let colors = window
+                            .painted_quads()
+                            .into_iter()
+                            .filter(|quad| {
+                                quad.bounds == thumb_bounds.scale(window.scale_factor())
+                                    && quad.content_mask.bounds.contains(&quad.bounds.center())
+                            })
+                            .map(|quad| quad.background)
+                            .collect::<Vec<_>>();
+                        assert_eq!(colors, [Background::from(expected)]);
                     })
-                    .map(|quad| quad.background)
-                    .collect::<Vec<_>>();
-                assert_eq!(colors, [Background::from(expected)]);
-            })
-        };
-        let thumb_center = thumb_bounds.center();
-        visual_cx.simulate_mouse_move(thumb_center, None, Modifiers::default());
-        assert_thumb(visual_cx, preview_colors.scrollbar_thumb_hover_background);
-        visual_cx.simulate_mouse_down(thumb_center, MouseButton::Left, Modifiers::default());
-        assert_thumb(visual_cx, preview_colors.scrollbar_thumb_active_background);
-        visual_cx.simulate_mouse_up(thumb_center, MouseButton::Left, Modifiers::default());
-        assert_thumb(visual_cx, preview_colors.scrollbar_thumb_hover_background);
+                };
+                let thumb_center = thumb_bounds.center();
+                cx.simulate_mouse_move(thumb_center, None, Modifiers::default());
+                assert_thumb(cx, preview_colors.scrollbar_thumb_hover_background);
+                cx.simulate_mouse_down(thumb_center, MouseButton::Left, Modifiers::default());
+                assert_thumb(cx, preview_colors.scrollbar_thumb_active_background);
+                cx.simulate_mouse_up(thumb_center, MouseButton::Left, Modifiers::default());
+                assert_thumb(cx, preview_colors.scrollbar_thumb_hover_background);
+            };
+        assert_thumb_interaction(visual_cx, thumb_bounds);
+
+        let md_table_center = md_table_bounds.center();
+        visual_cx.simulate_mouse_move(md_table_center, None, Modifiers::default());
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: md_table_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let table_thumb_bounds = visual_cx.update(|window, _| {
+            let scale_factor = window.scale_factor();
+            let scaled_table = md_table_bounds.scale(scale_factor);
+            let thumbs = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    quad.bounds.is_contained_within(&scaled_table)
+                        && quad.content_mask.bounds.contains(&quad.bounds.center())
+                        && quad.background
+                            == Background::from(preview_colors.scrollbar_thumb_background)
+                })
+                .collect::<Vec<_>>();
+            let [thumb] = thumbs.as_slice() else {
+                panic!(
+                    "expected the overflowing table to paint one preview-theme idle thumb, got {}",
+                    thumbs.len()
+                )
+            };
+            thumb
+                .bounds
+                .map(|coordinate| px(coordinate.as_f32() / scale_factor))
+        });
+        assert_thumb_interaction(visual_cx, table_thumb_bounds);
     }
 
     async fn open_markdown_file(

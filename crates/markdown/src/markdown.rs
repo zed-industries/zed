@@ -3204,6 +3204,7 @@ impl Element for MarkdownElement {
                                     .custom_scrollbars(
                                         Scrollbars::new(ScrollAxes::Horizontal)
                                             .id(("markdown-table-scrollbar", range.start))
+                                            .theme(theme.clone())
                                             .notify_content(),
                                         window,
                                         cx,
