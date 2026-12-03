@@ -1316,7 +1316,15 @@ async fn restore_local_windows(
         workspace::RestoreOnStartupBehavior::LastWorkspace
     );
     let has_requested_paths = !requested.paths.is_empty();
+    let can_join_restored_window = requested.joins_restored_windows;
     let fs = app_state.fs.clone();
+    let mut requests_existing_file = false;
+    for path in &requested.paths {
+        if fs.is_file(path).await {
+            requests_existing_file = true;
+            break;
+        }
+    }
     let mut windows_to_restore = cx
         .spawn({
             let app_state = app_state.clone();
@@ -1336,6 +1344,7 @@ async fn restore_local_windows(
                 let mut request_matches_saved_workspace = false;
                 for multi_workspace in multi_workspaces {
                     if skip_unmatched_last_workspace
+                        && can_join_restored_window
                         && matches!(
                             &multi_workspace.active_workspace.location,
                             SerializedWorkspaceLocation::Local
@@ -1367,7 +1376,9 @@ async fn restore_local_windows(
     }
     .unwrap_or_default();
 
-    if skip_unmatched_last_workspace && has_requested_paths && !request_matches_saved_workspace {
+    let can_reuse_last_workspace =
+        can_join_restored_window && (request_matches_saved_workspace || requests_existing_file);
+    if skip_unmatched_last_workspace && has_requested_paths && !can_reuse_last_workspace {
         return true;
     }
 

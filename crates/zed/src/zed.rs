@@ -9235,6 +9235,94 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_last_workspace_startup_unrelated_file_preserves_saved_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "note.txt": "saved" }, "outside.txt": "outside" }),
+            )
+            .await;
+        let window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) =
+            cli_request(&[path!("/outside.txt")], cli::OpenBehavior::ExistingWindow);
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/folder"))],
+                vec![("draft".to_owned(), true), ("outside".to_owned(), false)],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_terminal_file_request_opens_only_requested_window(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "requested.txt": "requested" } }),
+            )
+            .await;
+        let window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = terminal_cli_request(
+            &[path!("/folder/requested.txt")],
+            cli::OpenBehavior::Default,
+        );
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/folder/requested.txt"))],
+                vec![("requested".to_owned(), false)],
+            )]
+        );
+        assert_eq!(
+            cli_environment_of(path!("/folder/requested.txt"), cx),
+            Some("cli".to_owned())
+        );
+    }
+
+    #[gpui::test]
     async fn test_startup_file_request_without_a_saved_session_opens_only_the_file(
         cx: &mut TestAppContext,
     ) {
