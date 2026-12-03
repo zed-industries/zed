@@ -16800,6 +16800,65 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_directional_navigation_from_sidebar_child_into_zoomed_dock(
+        cx: &mut TestAppContext,
+    ) {
+        struct WorkspaceWithSidebar {
+            workspace: Entity<Workspace>,
+            sidebar: Entity<TestPanel>,
+        }
+
+        impl Render for WorkspaceWithSidebar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                h_flex()
+                    .size_full()
+                    .child(div().w_32().h_full().child(self.sidebar.clone()))
+                    .child(div().flex_1().h_full().child(self.workspace.clone()))
+            }
+        }
+
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (root, cx) = cx.add_window_view(|window, cx| WorkspaceWithSidebar {
+            workspace: cx.new(|cx| Workspace::test_new(project, window, cx)),
+            sidebar: cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Left, 0, cx)),
+        });
+        let (workspace, sidebar) =
+            root.read_with(cx, |root, _| (root.workspace.clone(), root.sidebar.clone()));
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_sidebar_focus_handle(Some(sidebar.focus_handle(cx)));
+            let panel =
+                cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            panel
+        });
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            sidebar.activation_focus_handle(cx).focus(window, cx);
+            assert!(sidebar.focus_handle(cx).contains_focused(window, cx));
+            assert!(!sidebar.focus_handle(cx).is_focused(window));
+            assert_eq!(workspace.zoomed_position, Some(DockPosition::Left));
+            workspace.activate_pane_in_direction(SplitDirection::Right, window, cx);
+        });
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(panel.activation_focus_handle(cx).is_focused(window));
+            assert!(
+                workspace
+                    .left_dock
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+            assert!(!sidebar.focus_handle(cx).contains_focused(window, cx));
+            assert_eq!(workspace.zoomed_position, Some(DockPosition::Left));
+        });
+    }
+
+    #[gpui::test]
     async fn test_directional_navigation_from_an_updating_zoomed_panel(cx: &mut TestAppContext) {
         init_test(cx);
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
