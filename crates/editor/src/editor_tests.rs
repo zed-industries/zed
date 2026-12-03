@@ -19226,12 +19226,10 @@ async fn test_completion_ranks_case_matching_snippets_first(cx: &mut TestAppCont
         let Some(CodeContextMenu::Completions(menu)) = context_menu.as_ref() else {
             panic!("expected a completion menu");
         };
-        let entries = menu.entries.borrow();
-        let labels = entries
-            .iter()
-            .filter_map(|entry| entry.as_match().map(|matched| matched.string.as_str()))
-            .collect_vec();
-        assert_eq!(labels, [r"\a", r"\abc", r"\A", r"\Abc"]);
+        assert_eq!(
+            completion_menu_entries(menu),
+            [r"\a", r"\abc", r"\A", r"\Abc"]
+        );
     });
 }
 
