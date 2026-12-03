@@ -3617,7 +3617,8 @@ impl OutOfRangeCompletionSummary {
             ": "
         };
         Some(format!(
-            "skipped {count}/{total_completions} completions from {server_name} (server {server_id}) out of expected range{separator}{first}"
+            "skipped {count}/{total_completions} completions from {server_name} \
+            (server {server_id}) out of expected range{separator}{first}"
         ))
     }
 }
