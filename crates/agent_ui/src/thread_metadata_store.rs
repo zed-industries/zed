@@ -1,5 +1,6 @@
 use std::{
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -28,7 +29,7 @@ use ui::{App, Context, SharedString, ThreadItemWorktreeInfo, WorktreeKind};
 use util::{ResultExt as _, paths::PathStyle};
 use workspace::{PathList, SerializedWorkspaceLocation, WorkspaceDb};
 
-use crate::DEFAULT_THREAD_TITLE;
+use crate::{DEFAULT_THREAD_TITLE, agent_connection_store::AgentConnectedState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ThreadId(uuid::Uuid);
@@ -352,9 +353,7 @@ pub struct ThreadMetadata {
     pub session_id: Option<acp::SessionId>,
     pub agent_id: AgentId,
     pub title: Option<SharedString>,
-    /// User-supplied title that takes precedence over `title`. Set when the
-    /// user renames a thread, so that subsequent agent-driven title updates
-    /// (e.g. from `SessionInfoUpdate`) don't clobber the user's choice.
+    /// Local rename that takes precedence until an external agent confirms the stored title.
     pub title_override: Option<SharedString>,
     pub updated_at: DateTime<Utc>,
     pub created_at: Option<DateTime<Utc>>,
@@ -553,8 +552,16 @@ pub struct ThreadMetadataStore {
     is_loaded: bool,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
     pending_thread_ops_tx: async_channel::Sender<DbOperation>,
+    title_edits: HashMap<ThreadId, ThreadTitleEdit>,
+    title_writes: HashMap<ThreadId, Rc<futures::lock::Mutex<()>>>,
     in_flight_archives: HashMap<ThreadId, (Task<()>, async_channel::Sender<()>)>,
     _db_operations_task: Task<()>,
+}
+
+struct ThreadTitleEdit {
+    editor: gpui::AnyWeakEntity,
+    // A previous rename can be acknowledged while its replacement is still being typed.
+    previous_override: Option<SharedString>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -750,24 +757,171 @@ impl ThreadMetadataStore {
         cx.notify();
     }
 
-    /// Set or clear the user-supplied title for a thread.
+    pub fn edit_title(
+        &mut self,
+        thread_id: ThreadId,
+        editor: &Entity<editor::Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(metadata) = self.entry(thread_id) else {
+            return;
+        };
+        let previous_override = metadata.title_override.clone();
+        let title = editor.read(cx).text(cx);
+        self.title_edits
+            .retain(|_, edit| edit.editor.is_upgradable());
+        let editor = gpui::AnyWeakEntity::from(editor.downgrade());
+        self.title_edits
+            .entry(thread_id)
+            .and_modify(|edit| edit.editor = editor.clone())
+            .or_insert(ThreadTitleEdit {
+                editor,
+                previous_override,
+            });
+        if title.is_empty() {
+            cx.emit(ThreadTitleChanged {
+                thread_id,
+                stored_title: None,
+            });
+        } else {
+            self.set_title_override(thread_id, title.into(), cx);
+        }
+    }
+
+    pub(crate) fn is_editing_title(
+        &self,
+        thread_id: ThreadId,
+        editor: &Entity<editor::Editor>,
+    ) -> bool {
+        self.title_edits
+            .get(&thread_id)
+            .is_some_and(|edit| edit.editor.entity_id() == editor.entity_id())
+    }
+
+    pub fn finish_title_edit(
+        &mut self,
+        thread_id: ThreadId,
+        editor: &Entity<editor::Editor>,
+        cx: &mut Context<Self>,
+    ) -> Option<SharedString> {
+        if !self.is_editing_title(thread_id, editor) {
+            return None;
+        }
+        let edit = self.title_edits.remove(&thread_id)?;
+        let title = editor.read(cx).text(cx);
+        if title.is_empty() {
+            self.replace_title_override(thread_id, edit.previous_override, cx);
+            return None;
+        }
+        self.entry(thread_id)?
+            .title_override
+            .clone()
+            .filter(|current| current.as_ref() == title)
+    }
+
     pub fn set_title_override(
         &mut self,
         thread_id: ThreadId,
-        title_override: SharedString,
+        title: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_title_override(thread_id, Some(title), cx);
+    }
+
+    fn replace_title_override(
+        &mut self,
+        thread_id: ThreadId,
+        title_override: Option<SharedString>,
         cx: &mut Context<Self>,
     ) {
         let Some(existing) = self.entry(thread_id) else {
             return;
         };
-        if existing.title_override.as_ref() == Some(&title_override) {
-            return;
+        if existing.title_override != title_override {
+            let metadata = ThreadMetadata {
+                title_override,
+                ..existing.clone()
+            };
+            self.save(metadata, cx);
         }
-        let metadata = ThreadMetadata {
-            title_override: Some(title_override),
-            ..existing.clone()
-        };
-        self.save(metadata, cx);
+        cx.emit(ThreadTitleChanged {
+            thread_id,
+            stored_title: None,
+        });
+    }
+
+    pub fn sync_session_title(
+        &mut self,
+        thread_id: ThreadId,
+        session_id: acp::SessionId,
+        title: SharedString,
+        connection: impl Future<Output = Result<AgentConnectedState, acp_thread::LoadError>> + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        // Two editors can rename the same session while the first write is still in flight.
+        self.title_writes
+            .retain(|_, lock| Rc::strong_count(lock) > 1);
+        let lock = self.title_writes.entry(thread_id).or_default().clone();
+        cx.spawn(async move |store, cx| {
+            let _guard = lock.lock().await;
+            let is_current = |store: &Self, metadata: &ThreadMetadata| {
+                let committed_override = store
+                    .title_edits
+                    .get(&thread_id)
+                    .filter(|edit| edit.editor.is_upgradable())
+                    .map_or(&metadata.title_override, |edit| &edit.previous_override);
+                committed_override.as_ref() == Some(&title)
+                    && metadata
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|id| id == &session_id)
+            };
+            let connection = connection.await;
+            let request = store.update(cx, |store, cx| -> anyhow::Result<_> {
+                if !store
+                    .entry(thread_id)
+                    .is_some_and(|metadata| is_current(store, metadata))
+                {
+                    return Ok(None);
+                }
+                let state = connection.map_err(|error| {
+                    anyhow::anyhow!("Title saved in Zed. Could not connect to the agent: {error}")
+                })?;
+                Ok(state.connection.set_title(&session_id, title.clone(), cx))
+            })??;
+            let Some(request) = request else {
+                return Ok(());
+            };
+            let result = request.await;
+            store.update(cx, |store, cx| {
+                let Some(mut metadata) = store
+                    .entry(thread_id)
+                    .filter(|metadata| is_current(store, metadata))
+                    .cloned()
+                else {
+                    return Ok(());
+                };
+                let stored_title = result.map_err(|error| {
+                    anyhow::anyhow!("Title saved in Zed. The agent could not save it: {error:#}")
+                })?;
+                metadata.title = Some(stored_title.clone());
+                if let Some(edit) = store
+                    .title_edits
+                    .get_mut(&thread_id)
+                    .filter(|edit| edit.editor.is_upgradable())
+                {
+                    edit.previous_override = None;
+                } else {
+                    metadata.title_override = None;
+                }
+                store.save(metadata, cx);
+                cx.emit(ThreadTitleChanged {
+                    thread_id,
+                    stored_title: Some(stored_title),
+                });
+                Ok(())
+            })?
+        })
     }
 
     pub fn set_generated_title(
@@ -1199,6 +1353,7 @@ impl ThreadMetadataStore {
             }
         }
         self.threads.remove(&thread_id);
+        self.title_edits.remove(&thread_id);
         self.pending_thread_ops_tx
             .try_send(DbOperation::Delete(thread_id))
             .log_err();
@@ -1289,6 +1444,8 @@ impl ThreadMetadataStore {
             is_loaded: false,
             conversation_subscriptions: HashMap::default(),
             pending_thread_ops_tx: tx,
+            title_edits: HashMap::default(),
+            title_writes: HashMap::default(),
             in_flight_archives: HashMap::default(),
             _db_operations_task,
         };
@@ -1409,6 +1566,13 @@ pub enum ThreadMetadataStoreEvent {
 }
 
 impl gpui::EventEmitter<ThreadMetadataStoreEvent> for ThreadMetadataStore {}
+
+pub struct ThreadTitleChanged {
+    pub thread_id: ThreadId,
+    pub stored_title: Option<SharedString>,
+}
+
+impl gpui::EventEmitter<ThreadTitleChanged> for ThreadMetadataStore {}
 
 struct ThreadMetadataDb(ThreadSafeConnection);
 

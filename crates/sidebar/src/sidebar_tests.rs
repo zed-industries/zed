@@ -1355,6 +1355,25 @@ fn focus_sidebar(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) {
     cx.run_until_parked();
 }
 
+fn start_thread_rename(sidebar: &Entity<Sidebar>, thread_id: ThreadId, cx: &mut VisualTestContext) {
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        let (index, title) = sidebar
+            .contents
+            .entries
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| match entry {
+                ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id => {
+                    Some((index, thread.metadata.display_title()))
+                }
+                _ => None,
+            })
+            .expect("thread in the sidebar");
+        sidebar.start_renaming_entry(index, RenameTarget::Thread(thread_id), title, window, cx);
+    });
+    cx.run_until_parked();
+}
+
 fn enter_renamed_title(
     sidebar: &Entity<Sidebar>,
     target: RenameTarget,
@@ -7154,13 +7173,206 @@ async fn test_thread_title_update_propagates_to_sidebar(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-async fn test_rename_thread_from_sidebar_updates_title_override(cx: &mut TestAppContext) {
+async fn test_unopened_thread_title_sync_preserves_newer_edits_and_local_fallback(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let session_id = acp::SessionId::new("saved/external");
+    save_named_thread_metadata("saved/external", "Original", &project, cx).await;
+    let connection = StubAgentConnection::new();
+    let store = cx.update(|_, cx| ThreadMetadataStore::global(cx));
+    cx.update(|_, cx| cx.update_flags(false, vec!["acp-beta".into()]));
+    let thread_id = store.update(cx, |store, cx| {
+        let mut metadata = store
+            .entry_by_session(&session_id)
+            .expect("saved thread")
+            .clone();
+        let thread_id = metadata.thread_id;
+        metadata.agent_id = "Test".into();
+        store.save(metadata, cx);
+        thread_id
+    });
+    let connections = panel.read_with(cx, |panel, _| panel.connection_store().clone());
+    connections.update(cx, |connections, cx| {
+        connections.request_connection(
+            Agent::from(AgentId::new("Test")),
+            Rc::new(agent_ui::test_support::StubAgentServer::new(
+                connection.clone(),
+            )),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+
+    let displayed_title = |cx: &VisualTestContext| {
+        store.read_with(cx, |store, _| {
+            store
+                .entry(thread_id)
+                .expect("saved thread")
+                .display_title()
+        })
+    };
+    let rename = |title: &'static str, cx: &mut VisualTestContext| {
+        start_thread_rename(&sidebar, thread_id, cx);
+        cx.simulate_input(title);
+        cx.run_until_parked();
+        assert_eq!(displayed_title(cx), title);
+        cx.dispatch_action(editor::actions::Newline);
+        cx.run_until_parked();
+    };
+    let first = connection.defer_next_title_response();
+    rename("first", cx);
+    assert_eq!(
+        connection.take_set_title_calls(),
+        vec![(session_id.clone(), "first".into())]
+    );
+    let second = connection.defer_next_title_response();
+    rename("second  title", cx);
+    assert!(connection.take_set_title_calls().is_empty());
+    first.send(Ok("First".into())).expect("finish first rename");
+    cx.run_until_parked();
+    assert_eq!(displayed_title(cx), "second  title");
+    assert_eq!(
+        connection.take_set_title_calls(),
+        vec![(session_id.clone(), "second  title".into())]
+    );
+    second
+        .send(Ok("Second title".into()))
+        .expect("finish second rename");
+    cx.run_until_parked();
+    assert_eq!(displayed_title(cx), "Second title");
+
+    let rejected = connection.defer_next_title_response();
+    rename("local title", cx);
+    rejected
+        .send(Err(anyhow::anyhow!("session is locked")))
+        .expect("reject rename");
+    cx.run_until_parked();
+    assert_eq!(displayed_title(cx), "local title");
+    assert!(panel.read_with(cx, |panel, cx| {
+        panel.conversation_view_for_id(&thread_id, cx).is_none()
+    }));
+    assert_eq!(
+        connection.take_set_title_calls(),
+        vec![(session_id.clone(), "local title".into())]
+    );
+
+    store.update(cx, |store, cx| {
+        let mut metadata = store.entry(thread_id).unwrap().clone();
+        metadata.worktree_paths = WorktreePaths::from_folder_paths(&PathList::new(&[Path::new(
+            util::path!("/closed-project"),
+        )]));
+        store.save(metadata, cx);
+        store.set_title_override(thread_id, "Closed project title".into(), cx);
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.sync_thread_rename(thread_id, "Closed project title".into(), window, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        connection.take_set_title_calls().is_empty(),
+        "A different local project must not receive the rename"
+    );
+    assert_eq!(displayed_title(cx), "Closed project title");
+}
+
+#[gpui::test]
+async fn test_sidebar_title_edit_cancels_saved_thread_regeneration(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let provider = cx.update(LanguageModelRegistry::test);
+    let model = provider.model("summary");
+    cx.update(|cx| {
+        LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+            registry.set_thread_summary_model(Some(model.clone()), cx)
+        });
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let session_id = acp::SessionId::new("saved/native");
+    save_named_thread_metadata("saved/native", "Original", &project, cx).await;
+    let metadata_store = cx.read(ThreadMetadataStore::global);
+    let (thread_id, paths) = metadata_store.read_with(cx, |store, _| {
+        let metadata = store.entry_by_session(&session_id).unwrap();
+        (metadata.thread_id, metadata.folder_paths().clone())
+    });
+    let db_thread = serde_json::from_value(serde_json::json!({
+        "title": "Original", "messages": [], "updated_at": Utc::now()
+    }))
+    .expect("saved native thread");
+    cx.read(ThreadStore::global)
+        .update(cx, |store, cx| {
+            store.save_thread(session_id.clone(), db_thread, paths.clone(), cx)
+        })
+        .await
+        .unwrap();
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.regenerate_thread_title(&session_id, thread_id, paths, None, cx)
+    });
+    cx.run_until_parked();
+    let request = provider
+        .pending_completions_for(&model)
+        .pop()
+        .expect("title generation is in flight");
+
+    start_thread_rename(&sidebar, thread_id, cx);
+    cx.simulate_input("Manual title");
+    cx.run_until_parked();
+    assert!(provider.is_stream_closed(&model, &request));
+    cx.dispatch_action(editor::actions::Newline);
+    cx.run_until_parked();
+    assert_eq!(
+        metadata_store.read_with(cx, |store, _| store
+            .entry(thread_id)
+            .unwrap()
+            .display_title()),
+        "Manual title"
+    );
+}
+
+#[gpui::test]
+async fn test_empty_sidebar_title_edit_restores_agent_title(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let thread_id = active_thread_id(&panel, cx);
+    let store = cx.read(ThreadMetadataStore::global);
+    let original = store.read_with(cx, |store, _| {
+        store.entry(thread_id).unwrap().display_title()
+    });
+    start_thread_rename(&sidebar, thread_id, cx);
+    cx.simulate_input("ab");
+    cx.dispatch_action(editor::actions::Backspace);
+    cx.run_until_parked();
+    cx.dispatch_action(editor::actions::Backspace);
+    cx.run_until_parked();
+    cx.dispatch_action(editor::actions::Newline);
+    cx.run_until_parked();
+    assert!(connection.take_set_title_calls().is_empty());
+    store.read_with(cx, |store, _| {
+        let metadata = store.entry(thread_id).unwrap();
+        assert_eq!(metadata.display_title(), original);
+        assert!(metadata.title_override.is_none());
+    });
+}
+
+#[gpui::test]
+async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_agent(
+    cx: &mut TestAppContext,
+) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
-    let connection = StubAgentConnection::new();
+    let connection = StubAgentConnection::new().with_supports_set_title(false);
     connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
         acp_v1::ContentChunk::new("Hi there!".into()),
     )]);
@@ -7222,7 +7434,7 @@ async fn test_rename_thread_from_sidebar_updates_title_override(cx: &mut TestApp
     );
 
     let active_thread = panel.read_with(cx, |panel, cx| panel.active_agent_thread(cx).unwrap());
-    assert_eq!(
+    assert_ne!(
         active_thread.read_with(cx, |thread, _| thread.title()),
         Some(renamed_title.into())
     );
@@ -7330,7 +7542,8 @@ async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut Tes
             .cloned()
             .expect("thread metadata should exist")
     });
-    assert_eq!(metadata.title_override.as_deref(), Some(renamed_title));
+    assert_eq!(metadata.title.as_deref(), Some(renamed_title));
+    assert!(metadata.title_override.is_none());
 }
 
 #[gpui::test]

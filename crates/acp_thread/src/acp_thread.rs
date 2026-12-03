@@ -6329,17 +6329,29 @@ impl AcpThread {
         }
     }
 
-    pub fn can_set_title(&mut self, cx: &mut Context<Self>) -> bool {
-        self.connection.set_title(self.session_id(), cx).is_some()
-    }
-
     pub fn set_title(&mut self, title: SharedString, cx: &mut Context<Self>) -> Task<Result<()>> {
         let had_provisional = self.provisional_title.take().is_some();
         if self.session_info.title.as_ref() != Some(&title) {
             self.session_info.title = Some(title.clone());
             cx.emit(AcpThreadEvent::TitleUpdated);
-            if let Some(set_title) = self.connection.set_title(self.session_id(), cx) {
-                return set_title.run(title, cx);
+            if let Some(request) = self
+                .connection
+                .set_title(self.session_id(), title.clone(), cx)
+            {
+                return cx.spawn(async move |thread, cx| {
+                    let stored = request.await?;
+                    if stored != title {
+                        thread.update(cx, |thread, cx| {
+                            if thread.session_info.title.as_ref() == Some(&title) {
+                                thread.update_session_info(
+                                    acp_v2::SessionInfoUpdate::new().title(stored.to_string()),
+                                    cx,
+                                );
+                            }
+                        })?;
+                    }
+                    Ok(())
+                });
             }
         } else if had_provisional {
             cx.emit(AcpThreadEvent::TitleUpdated);
@@ -22118,26 +22130,15 @@ mod tests {
         fn set_title(
             &self,
             _session_id: &acp_v2::SessionId,
-            _cx: &App,
-        ) -> Option<Rc<dyn AgentSessionSetTitle>> {
-            Some(Rc::new(FakeAgentSessionSetTitle {
-                calls: self.set_title_calls.clone(),
-            }))
+            title: SharedString,
+            _cx: &mut App,
+        ) -> Option<Task<Result<SharedString>>> {
+            self.set_title_calls.borrow_mut().push(title.clone());
+            Some(Task::ready(Ok(title)))
         }
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
-        }
-    }
-
-    struct FakeAgentSessionSetTitle {
-        calls: Rc<RefCell<Vec<SharedString>>>,
-    }
-
-    impl AgentSessionSetTitle for FakeAgentSessionSetTitle {
-        fn run(&self, title: SharedString, _cx: &mut App) -> Task<Result<()>> {
-            self.calls.borrow_mut().push(title);
-            Task::ready(Ok(()))
         }
     }
 
