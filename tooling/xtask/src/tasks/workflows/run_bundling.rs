@@ -317,6 +317,7 @@ pub(crate) fn bundle_freebsd(
 ) -> NamedJob {
     named::job(
         setup_freebsd_cross_build(bundle_job(deps))
+            .envs(bundle_envs(Platform::Linux))
             .when_some(release_channel, |job, release_channel| {
                 job.add_step(set_release_channel(Platform::Linux, release_channel))
             })
