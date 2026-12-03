@@ -473,7 +473,7 @@ async fn build_remote_server_from_source(
     let mut command = if platform.os == RemoteOs::FreeBsd
         && matches!(remote_build_mode, RemoteServerBuildMode::Zig)
     {
-        let mut command = new_command("bash");
+        let mut command = new_command("sh");
         command.args(["script/build-remote-server-freebsd", "--"]);
         command
     } else {
