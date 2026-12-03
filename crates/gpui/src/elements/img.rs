@@ -252,6 +252,44 @@ struct ImgState {
     started_loading: Option<(Instant, Task<()>)>,
 }
 
+impl ImgState {
+    fn advance_animation(&mut self, data: &RenderImage, current_time: Instant) {
+        let Some(last_frame_time) = self.last_frame_time else {
+            self.last_frame_time = Some(current_time);
+            return;
+        };
+        let mut elapsed = current_time - last_frame_time;
+        if elapsed < Duration::from(data.delay(self.frame_index)) {
+            return;
+        }
+        let frame_count = data.frame_count();
+        let cycle_duration = (0..frame_count)
+            .map(|index| Duration::from(data.delay(index)))
+            .fold(Duration::ZERO, Duration::saturating_add);
+        if cycle_duration.is_zero() {
+            self.frame_index = (self.frame_index + 1) % frame_count;
+            self.last_frame_time = Some(current_time);
+            return;
+        }
+        // Hidden windows may not render while inactive. Skip missed cycles so
+        // resuming cannot replay a backlog one frame per redraw.
+        let remaining_nanoseconds = elapsed.as_nanos() % cycle_duration.as_nanos();
+        elapsed = Duration::new(
+            (remaining_nanoseconds / 1_000_000_000) as u64,
+            (remaining_nanoseconds % 1_000_000_000) as u32,
+        );
+        for _ in 0..frame_count {
+            let frame_duration = Duration::from(data.delay(self.frame_index));
+            if elapsed < frame_duration {
+                break;
+            }
+            elapsed -= frame_duration;
+            self.frame_index = (self.frame_index + 1) % frame_count;
+        }
+        self.last_frame_time = Some(current_time - elapsed);
+    }
+}
+
 /// The image layout state between frames
 pub struct ImgLayoutState {
     frame_index: usize,
@@ -316,21 +354,7 @@ impl Element for Img {
                                 state.frame_index = state.frame_index.min(max_frame_index);
                                 if frame_count > 1 && !cx.reduce_motion() {
                                     if window.is_window_active() {
-                                        let current_time = Instant::now();
-                                        if let Some(last_frame_time) = state.last_frame_time {
-                                            let elapsed = current_time - last_frame_time;
-                                            let frame_duration =
-                                                Duration::from(data.delay(state.frame_index));
-
-                                            if elapsed >= frame_duration {
-                                                state.frame_index =
-                                                    (state.frame_index + 1) % frame_count;
-                                                state.last_frame_time =
-                                                    Some(current_time - (elapsed - frame_duration));
-                                            }
-                                        } else {
-                                            state.last_frame_time = Some(current_time);
-                                        }
+                                        state.advance_animation(&data, Instant::now());
                                     } else {
                                         state.last_frame_time = None;
                                     }
@@ -729,7 +753,7 @@ impl From<image::ImageError> for ImageCacheError {
 mod tests {
     use super::*;
     use crate::{IntoElement, ParentElement as _, TestAppContext, canvas, div, point, px, size};
-    use image::{Frame, ImageBuffer, Rgba};
+    use image::{Delay, Frame, ImageBuffer, Rgba};
     use smallvec::SmallVec;
 
     const TEST_IMG_ID: &str = "test-img";
@@ -906,5 +930,86 @@ mod tests {
                 .id(TEST_IMG_ID)
                 .into_any_element()
         });
+    }
+
+    fn test_animation(frame_delays: &[u32]) -> Arc<RenderImage> {
+        Arc::new(RenderImage::new(SmallVec::from_iter(
+            frame_delays.iter().map(|delay| {
+                Frame::from_parts(
+                    ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 0])),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(*delay, 1),
+                )
+            }),
+        )))
+    }
+
+    #[test]
+    fn animated_image_skips_missed_cycles_after_rendering_stops() {
+        let image = test_animation(&[80, 120, 200]);
+        let start = Instant::now();
+        let mut state = ImgState {
+            frame_index: 0,
+            last_frame_time: Some(start),
+            started_loading: None,
+        };
+        let resumed = start + Duration::from_secs(86_400) + Duration::from_millis(230);
+        state.advance_animation(&image, resumed);
+        assert_eq!(state.frame_index, 2);
+        assert_eq!(
+            state.last_frame_time,
+            Some(resumed - Duration::from_millis(30))
+        );
+        state.advance_animation(&image, resumed + Duration::from_millis(16));
+        assert_eq!(state.frame_index, 2);
+        assert_eq!(
+            state.last_frame_time,
+            Some(resumed - Duration::from_millis(30))
+        );
+    }
+
+    #[test]
+    fn animated_image_preserves_variable_frame_delays_and_remainder() {
+        let image = test_animation(&[80, 120, 200]);
+        let start = Instant::now();
+        let mut state = ImgState {
+            frame_index: 1,
+            last_frame_time: Some(start),
+            started_loading: None,
+        };
+        state.advance_animation(&image, start + Duration::from_millis(119));
+        assert_eq!(state.frame_index, 1);
+        state.advance_animation(&image, start + Duration::from_millis(150));
+        assert_eq!(state.frame_index, 2);
+        assert_eq!(
+            state.last_frame_time,
+            Some(start + Duration::from_millis(120))
+        );
+        state.advance_animation(&image, start + Duration::from_millis(320));
+        assert_eq!(state.frame_index, 0);
+        assert_eq!(
+            state.last_frame_time,
+            Some(start + Duration::from_millis(320))
+        );
+    }
+
+    #[test]
+    fn animated_image_handles_zero_duration_frames() {
+        let start = Instant::now();
+        let resumed = start + Duration::from_secs(86_400);
+        let mut state = ImgState {
+            frame_index: 0,
+            last_frame_time: Some(start),
+            started_loading: None,
+        };
+        state.advance_animation(&test_animation(&[0, 0, 0]), resumed);
+        assert_eq!(state.frame_index, 1);
+        assert_eq!(state.last_frame_time, Some(resumed));
+        state.frame_index = 0;
+        state.last_frame_time = Some(start);
+        state.advance_animation(&test_animation(&[0, 100, 0, 300]), resumed);
+        assert_eq!(state.frame_index, 1);
+        assert_eq!(state.last_frame_time, Some(resumed));
     }
 }
