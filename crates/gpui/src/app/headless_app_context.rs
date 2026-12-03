@@ -146,6 +146,17 @@ impl HeadlessAppContext {
         self.run_until_parked();
     }
 
+    /// Simulates assistive technology requesting an action (such as a click) on a node of
+    /// the window's accessibility tree; requires [`Self::simulate_accessibility_activation`].
+    pub fn simulate_accessibility_action(
+        &mut self,
+        window: AnyWindowHandle,
+        request: accesskit::ActionRequest,
+    ) {
+        test_window(&self.app, window).simulate_accessibility_action(request);
+        self.run_until_parked();
+    }
+
     /// Advances the simulated clock.
     pub fn advance_clock(&self, duration: Duration) {
         self.dispatcher.advance_clock(duration);
