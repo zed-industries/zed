@@ -11049,52 +11049,54 @@ async fn test_cut_line_ends(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_cut_last_empty_line(cx: &mut TestAppContext) {
+async fn test_cut_last_line(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
     let mut cx = EditorTestContext::new(cx).await;
 
     // The buffer ends with a newline, so the cursor is on its final, empty line.
     cx.set_state("one\ntwo\nˇ");
-    cx.update_editor(|e, window, cx| e.cut(&Cut, window, cx));
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
     cx.assert_editor_state("one\ntwoˇ");
     assert_eq!(
-        cx.read_from_clipboard()
-            .and_then(|item| item.text().as_deref().map(str::to_string)),
+        cx.read_from_clipboard().and_then(|item| item.text()),
         Some("\n".to_string())
     );
 
     // Only one trailing empty line is removed per cut.
     cx.set_state("one\n\nˇ");
-    cx.update_editor(|e, window, cx| e.cut(&Cut, window, cx));
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
     cx.assert_editor_state("one\nˇ");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("\n".to_string())
+    );
 
     // A last line with only spaces is a whole line too: the preceding
     // newline is removed, consistent with non-last whitespace lines.
     cx.set_state("one\ntwo\n   ˇ");
-    cx.update_editor(|e, window, cx| e.cut(&Cut, window, cx));
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
     cx.assert_editor_state("one\ntwoˇ");
     assert_eq!(
-        cx.read_from_clipboard()
-            .and_then(|item| item.text().as_deref().map(str::to_string)),
+        cx.read_from_clipboard().and_then(|item| item.text()),
         Some("   \n".to_string())
     );
 
     // A last line with text is also a whole line: the preceding newline
     // is removed, consistent with non-last lines.
     cx.set_state("one\ntwo\nthreeˇ");
-    cx.update_editor(|e, window, cx| e.cut(&Cut, window, cx));
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
     cx.assert_editor_state("one\ntwoˇ");
     assert_eq!(
-        cx.read_from_clipboard()
-            .and_then(|item| item.text().as_deref().map(str::to_string)),
+        cx.read_from_clipboard().and_then(|item| item.text()),
         Some("three\n".to_string())
     );
 
     // A buffer containing only an empty line has no preceding newline to cut.
     cx.set_state("ˇ");
-    cx.update_editor(|e, window, cx| e.cut(&Cut, window, cx));
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
     cx.assert_editor_state("ˇ");
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
 }
 
 #[gpui::test]
