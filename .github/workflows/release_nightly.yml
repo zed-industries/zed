@@ -113,15 +113,15 @@ jobs:
       with:
         cache: rust
         path: ~/.rustup
-    - name: run_bundling::setup_freebsd_cross_build
+    - name: Set FreeBSD sysroot path
       run: echo "FREEBSD_SYSROOT=$HOME/.cache/freebsd-sysroot" >> "$GITHUB_ENV"
     - name: Cache FreeBSD sysroot
       uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
       with:
         path: ${{ env.FREEBSD_SYSROOT }}
-    - name: run_bundling::setup_freebsd_cross_build
+    - name: Install FreeBSD build dependencies
       run: sudo apt-get update && sudo apt-get install -y cmake ninja-build protobuf-compiler jq
-    - name: run_bundling::setup_freebsd_cross_build
+    - name: Install FreeBSD cross-build tools
       run: |
         tools_directory="$RUNNER_TEMP/freebsd-build-tools"
         mkdir -p "$tools_directory/cargo-zigbuild" "$tools_directory/zig"

@@ -282,7 +282,8 @@ pub(crate) fn setup_freebsd_cross_build(job: Job) -> Job {
         .add_step(steps::cache_rust_dependencies_namespace())
         // TODO: Cache Zig build outputs to avoid rebuilding native dependencies.
         .add_step(
-            named::bash(r#"echo "FREEBSD_SYSROOT=$HOME/.cache/freebsd-sysroot" >> "$GITHUB_ENV""#),
+            Step::new("Set FreeBSD sysroot path")
+                .run(r#"echo "FREEBSD_SYSROOT=$HOME/.cache/freebsd-sysroot" >> "$GITHUB_ENV""#),
         )
         .add_step(
             Step::new("Cache FreeBSD sysroot")
@@ -293,8 +294,9 @@ pub(crate) fn setup_freebsd_cross_build(job: Job) -> Job {
                 )
                 .add_with(("path", "${{ env.FREEBSD_SYSROOT }}")),
         )
-        .add_step(named::bash("sudo apt-get update && sudo apt-get install -y cmake ninja-build protobuf-compiler jq"))
-        .add_step(named::bash(indoc! {r#"
+        .add_step(Step::new("Install FreeBSD build dependencies")
+            .run("sudo apt-get update && sudo apt-get install -y cmake ninja-build protobuf-compiler jq"))
+        .add_step(Step::new("Install FreeBSD cross-build tools").run(indoc! {r#"
             tools_directory="$RUNNER_TEMP/freebsd-build-tools"
             mkdir -p "$tools_directory/cargo-zigbuild" "$tools_directory/zig"
             curl --fail --location --retry 3 https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.22.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz -o "$tools_directory/cargo-zigbuild.tar.xz"
