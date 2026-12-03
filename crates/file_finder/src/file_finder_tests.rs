@@ -77,6 +77,21 @@ fn test_path_elision() {
 }
 
 #[test]
+fn test_channel_match_positions_use_original_offsets() {
+    // K (U+212A, 3 bytes in UTF-8) lowercases to `k` (1 byte), while `é`
+    // (U+00E9) lowercases to itself (2 bytes). Collecting byte offsets from the
+    // lowercased channel name and applying them to the original string would
+    // mis-align the highlights: for `Kéabc` matched by `kabc` it produces
+    // `[0, 3, 4, 5]`, selecting `Kéa` instead of `Kabc`.
+    //
+    // The matched positions must therefore be byte offsets into the *original*
+    // channel name: `[0, 5, 6, 7]`. See #60159.
+    let (positions, query_idx) = channel_match_positions("Kéabc", &"kabc".to_lowercase());
+    assert_eq!(positions, vec![0, 5, 6, 7]);
+    assert_eq!(query_idx, 4);
+}
+
+#[test]
 fn test_custom_project_search_ordering_in_file_finder() {
     let mut file_finder_sorted_output = vec![
         ProjectPanelOrdMatch(PathMatch {

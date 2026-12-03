@@ -1443,18 +1443,8 @@ impl FileFinderDelegate {
                         let channel_name = candidate.string;
                         let name_lower = channel_name.to_lowercase();
 
-                        let mut positions = Vec::new();
-                        let mut query_idx = 0;
-                        for (name_idx, name_char) in name_lower.char_indices() {
-                            if query_idx < query_lower.len() {
-                                let query_char =
-                                    query_lower[query_idx..].chars().next().unwrap_or_default();
-                                if name_char == query_char {
-                                    positions.push(name_idx);
-                                    query_idx += query_char.len_utf8();
-                                }
-                            }
-                        }
+                        let (positions, query_idx) =
+                            channel_match_positions(channel_name, &query_lower);
 
                         if query_idx == query_lower.len() {
                             let channel = &channels[candidate.id];
@@ -2664,4 +2654,31 @@ impl<'a> PathComponentSlice<'a> {
             ..self.component_ranges[elided_range.end - 1].1.end;
         Some(byte_range)
     }
+}
+
+
+/// Computes the byte offsets (within `channel_name`) of the characters matched
+/// by `query_lower`, returning the positions and the number of query bytes that
+/// were matched.
+///
+/// The positions are byte offsets into the *original* `channel_name`, not into
+/// its lowercased form. This matters when lowercasing changes the byte length
+/// of a character (e.g. `K` (3 bytes) lowercases to `k` (1 byte)): collecting
+/// offsets from the lowercased string and then applying them to the original
+/// string would highlight the wrong characters. See #60159.
+fn channel_match_positions(channel_name: &str, query_lower: &str) -> (Vec<usize>, usize) {
+    let mut positions = Vec::new();
+    let mut query_idx = 0;
+    for (name_idx, name_char) in channel_name.char_indices() {
+        if query_idx >= query_lower.len() {
+            break;
+        }
+        let query_char = query_lower[query_idx..].chars().next().unwrap_or_default();
+        let name_char_lower = name_char.to_lowercase().next().unwrap_or_default();
+        if name_char_lower == query_char {
+            positions.push(name_idx);
+            query_idx += query_char.len_utf8();
+        }
+    }
+    (positions, query_idx)
 }
