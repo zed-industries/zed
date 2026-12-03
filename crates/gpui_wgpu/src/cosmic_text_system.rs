@@ -660,15 +660,8 @@ impl CosmicTextSystemState {
         let segment =
             self.layout_line_no_separators(&text[range.clone()], font_size, &segment_font_runs);
 
-        let mut segment_runs = segment.runs;
-        for run in &mut segment_runs {
-            for glyph in &mut run.glyphs {
-                glyph.index += range.start;
-                glyph.position.x += layout.width;
-            }
-        }
-
-        for mut run in segment_runs {
+        for mut run in segment.runs {
+            run.glyphs.translate(range.start, layout.width);
             if let Some(same_run) = layout
                 .runs
                 .last_mut()
@@ -820,7 +813,7 @@ impl CosmicTextSystemState {
             } else {
                 runs.push(ShapedRun {
                     font_id,
-                    glyphs: vec![shaped_glyph],
+                    glyphs: gpui::ShapedGlyphs::from_vec(vec![shaped_glyph]),
                 });
             }
         }

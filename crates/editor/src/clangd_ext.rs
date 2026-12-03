@@ -118,12 +118,20 @@ pub fn switch_source_header(
 }
 
 pub fn apply_related_actions(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
-    if editor
-        .read(cx)
+    let editor_ref = editor.read(cx);
+    let clangd_running = editor_ref.project().is_some_and(|project| {
+        project
+            .read(cx)
+            .language_server_statuses(cx)
+            .any(|(_, status)| status.name == CLANGD_SERVER_NAME)
+    });
+    if !clangd_running {
+        return;
+    }
+    if editor_ref
         .buffer()
         .read(cx)
-        .all_buffers()
-        .into_iter()
+        .all_buffers_iter()
         .filter_map(|buffer| buffer.read(cx).language())
         .any(|language| is_c_language(language))
     {

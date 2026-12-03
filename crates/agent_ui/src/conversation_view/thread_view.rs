@@ -51,7 +51,7 @@ use ui::{
 };
 use url::Url;
 use util::markdown::source_position_from_fragment;
-use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME};
+use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME, notifications::NotifyTaskExt as _};
 
 use super::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
@@ -746,6 +746,7 @@ pub struct ThreadView {
     pub entry_view_state: Entity<EntryViewState>,
     pub title_editor: Entity<Editor>,
     title_editor_sync_version: Option<(gpui::EntityId, clock::Global)>,
+    title_edited: bool,
     pub config_options_view: Option<Entity<ConfigOptionsView>>,
     pub mode_selector: Option<Entity<ModeSelector>>,
     pub model_selector: Option<Entity<ModelSelectorPopover>>,
@@ -1167,6 +1168,41 @@ impl ThreadView {
             (editor, version)
         };
 
+        if parent_session_id.is_none()
+            && let Some(store) = ThreadMetadataStore::try_global(cx)
+        {
+            subscriptions.push(cx.subscribe_in(
+                &store,
+                window,
+                |this,
+                 store,
+                 event: &crate::thread_metadata_store::ThreadTitleChanged,
+                 window,
+                 cx| {
+                    if event.thread_id != this.root_thread_id {
+                        return;
+                    }
+                    let Some(metadata) = store.read(cx).entry(event.thread_id) else {
+                        return;
+                    };
+                    let display_title = metadata.display_title();
+                    if let Some(title) = &event.stored_title {
+                        if metadata.title.as_ref() == Some(title) {
+                            this.thread.update(cx, |thread, cx| {
+                                thread.update_session_info(
+                                    acp_v2::SessionInfoUpdate::new().title(title.to_string()),
+                                    cx,
+                                );
+                            });
+                        }
+                    } else if let Some(thread) = this.as_native_thread(cx) {
+                        thread.update(cx, |thread, cx| thread.cancel_title_generation(cx));
+                    }
+                    this.sync_title_editor(display_title, window, cx);
+                },
+            ));
+        }
+
         subscriptions.push(cx.subscribe_in(
             &entry_view_state,
             window,
@@ -1296,6 +1332,7 @@ impl ThreadView {
             entry_view_state,
             title_editor,
             title_editor_sync_version,
+            title_edited: false,
             config_options_view,
             mode_selector,
             model_selector,
@@ -3353,7 +3390,13 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.title_editor.read(cx).text(cx) == title {
+        if self.title_editor.read(cx).text(cx) == title
+            || ThreadMetadataStore::try_global(cx).is_some_and(|store| {
+                store
+                    .read(cx)
+                    .is_editing_title(self.root_thread_id, &self.title_editor)
+            })
+        {
             return;
         }
         self.title_editor_sync_version = self.title_editor.update(cx, |editor, cx| {
@@ -3371,7 +3414,7 @@ impl ThreadView {
     ) {
         match event {
             EditorEvent::BufferEdited => {
-                if !title_editor.read(cx).is_focused(window) {
+                if self.is_subagent() || !title_editor.read(cx).is_focused(window) {
                     return;
                 }
 
@@ -3380,44 +3423,66 @@ impl ThreadView {
                 if version.is_some() && version == self.title_editor_sync_version {
                     return;
                 }
-                let new_title = title_editor.read(cx).text(cx);
-                if new_title.is_empty() {
-                    return;
+                self.title_edited = true;
+                if let Some(store) = ThreadMetadataStore::try_global(cx) {
+                    store.update(cx, |store, cx| {
+                        store.edit_title(self.root_thread_id, title_editor, cx);
+                    });
                 }
-                self.apply_renamed_title(SharedString::from(new_title), cx);
             }
             EditorEvent::Blurred => {
+                let store = ThreadMetadataStore::try_global(cx)
+                    .filter(|store| store.read(cx).entry(self.root_thread_id).is_some());
+                if std::mem::take(&mut self.title_edited) {
+                    let title = if let Some(store) = &store {
+                        store.update(cx, |store, cx| {
+                            store.finish_title_edit(self.root_thread_id, title_editor, cx)
+                        })
+                    } else {
+                        let title = title_editor.read(cx).text(cx);
+                        (!title.is_empty()).then(|| title.into())
+                    };
+                    if let Some(title) = title {
+                        self.sync_renamed_title(title, window, cx);
+                    }
+                }
                 if title_editor.read(cx).text(cx).is_empty() {
-                    self.sync_title_editor(DEFAULT_THREAD_TITLE.into(), window, cx);
+                    let title = store
+                        .and_then(|store| store.read(cx).entry(self.root_thread_id)?.title())
+                        .or_else(|| self.thread.read(cx).title())
+                        .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
+                    self.sync_title_editor(title, window, cx);
                 }
             }
             _ => {}
         }
     }
 
-    /// Renames the thread, mirroring the editor text and persisting the new
-    /// title. Used by callers outside of the title editor (e.g. the sidebar's
-    /// inline rename) so that they go through the same persistence path as
-    /// the in-thread title editor.
-    pub fn rename(&mut self, title: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_title_editor(title.clone(), window, cx);
-        self.apply_renamed_title(title, cx);
-    }
-
-    fn apply_renamed_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
-        if let Some(store) = ThreadMetadataStore::try_global(cx)
-            && !self.is_subagent()
-        {
-            let thread_id = self.root_thread_id;
-            store.update(cx, |store, cx| {
-                store.set_title_override(thread_id, title.clone(), cx);
-            });
+    pub fn sync_renamed_title(&self, title: SharedString, window: &mut Window, cx: &mut App) {
+        if self.is_subagent() {
+            return;
         }
-        self.thread.update(cx, |thread, cx| {
-            if thread.can_set_title(cx) {
-                thread.set_title(title, cx).detach_and_log_err(cx);
-            }
-        });
+        let connection = self.thread.read(cx).connection().clone();
+        if self.as_native_thread(cx).is_none()
+            && let Some(store) = ThreadMetadataStore::try_global(cx)
+            && store.read(cx).entry(self.root_thread_id).is_some()
+        {
+            store
+                .update(cx, |store, cx| {
+                    store.sync_session_title(
+                        self.root_thread_id,
+                        self.session_id.clone(),
+                        title,
+                        std::future::ready(Ok(AgentConnectedState { connection })),
+                        cx,
+                    )
+                })
+                .detach_and_notify_err(self.workspace.clone(), window, cx);
+        } else {
+            self.thread
+                .update(cx, |thread, cx| thread.set_title(title, cx))
+                .detach_and_notify_err(self.workspace.clone(), window, cx);
+        }
     }
 
     pub fn cancel_editing(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {

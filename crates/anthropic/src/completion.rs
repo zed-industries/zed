@@ -314,6 +314,7 @@ pub fn into_anthropic(
         .max_output_tokens
         .map_or(max_output_tokens, |limit| limit.min(max_output_tokens));
     let mut new_messages: Vec<Message> = Vec::new();
+    let mut pending_system_updates: Vec<Message> = Vec::new();
     let mut system_message = String::new();
     let mut any_message_wants_cache = false;
     let supports_system_updates = crate::supports_mid_conversation_system_messages(&model);
@@ -364,6 +365,17 @@ pub fn into_anthropic(
                 };
                 if anthropic_message_content.is_empty() {
                     continue;
+                }
+
+                // A section with text must precede an assistant message or
+                // end the array. Only flush after conversion: an assistant
+                // turn with just unsigned thinking can disappear here.
+                if anthropic_role == crate::Role::Assistant
+                    || pending_system_updates
+                        .iter()
+                        .all(|message| message.content.is_empty())
+                {
+                    new_messages.append(&mut pending_system_updates);
                 }
 
                 if cache_mode == AnthropicPromptCacheMode::Legacy && message.cache {
@@ -444,7 +456,7 @@ pub fn into_anthropic(
                     });
                 }
                 if !content.is_empty() || output_config.is_some() {
-                    new_messages.push(Message {
+                    pending_system_updates.push(Message {
                         role: crate::Role::System,
                         content,
                         output_config,
@@ -453,6 +465,7 @@ pub fn into_anthropic(
             }
         }
     }
+    new_messages.append(&mut pending_system_updates);
 
     // When caching is enabled, mark the static prefix (tools + system) with an
     // explicit long-TTL breakpoint, and let Anthropic's automatic top-level
@@ -1218,36 +1231,6 @@ mod tests {
             })
         ));
 
-        let mut later_user_message = request.clone();
-        later_user_message
-            .messages
-            .push(LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![MessageContent::Text("Another user message.".into())],
-                cache: true,
-                reasoning_details: None,
-            });
-        let later_user_message = into_anthropic(
-            later_user_message,
-            "claude-opus-4-8".to_string(),
-            0.7,
-            4096,
-            AnthropicModelMode::Default,
-            None,
-            false,
-            AnthropicPromptCacheMode::Automatic,
-            &ANTHROPIC_PROVIDER_ID,
-        )
-        .unwrap();
-        assert_eq!(
-            later_user_message
-                .messages
-                .iter()
-                .map(|message| &message.role)
-                .collect::<Vec<_>>(),
-            vec![&crate::Role::User, &crate::Role::System, &crate::Role::User],
-        );
-
         let legacy_request = into_anthropic(
             request,
             "claude-3-5-sonnet".to_string(),
@@ -1266,6 +1249,63 @@ mod tests {
             "You are helpful.\n\nPrefer terse answers.\n"
         );
         assert_eq!(legacy_request.messages.len(), 1);
+    }
+
+    #[test]
+    fn system_updates_follow_joined_users_after_dropped_thinking() -> Result<()> {
+        let message = |role, content| LanguageModelRequestMessage {
+            role,
+            content,
+            cache: false,
+            reasoning_details: None,
+        };
+        let text = |role, text: &str| message(role, vec![text.into()]);
+        let interrupted = || {
+            message(
+                Role::Assistant,
+                vec![MessageContent::Thinking {
+                    text: "Partial thinking".into(),
+                    signature: None,
+                }],
+            )
+        };
+        let request = into_anthropic(
+            LanguageModelRequest {
+                messages: vec![
+                    text(Role::User, "First"),
+                    text(Role::System, "First update"),
+                    interrupted(),
+                    text(Role::User, "Second"),
+                    text(Role::System, "Second update"),
+                    text(Role::Assistant, "Reply"),
+                    text(Role::User, "Third"),
+                    text(Role::System, "Third update"),
+                    interrupted(),
+                    text(Role::User, "Follow-up"),
+                ],
+                ..Default::default()
+            },
+            "claude-opus-5-5".into(),
+            1.0,
+            4096,
+            AnthropicModelMode::Default,
+            None,
+            false,
+            AnthropicPromptCacheMode::Automatic,
+            &ANTHROPIC_PROVIDER_ID,
+        )?;
+        assert_eq!(
+            serde_json::to_value(request)?["messages"],
+            serde_json::json!([
+                {"role":"user","content":[{"type":"text","text":"First"},{"type":"text","text":"Second"}]},
+                {"role":"system","content":[{"type":"text","text":"First update"}]},
+                {"role":"system","content":[{"type":"text","text":"Second update"}]},
+                {"role":"assistant","content":[{"type":"text","text":"Reply"}]},
+                {"role":"user","content":[{"type":"text","text":"Third"},{"type":"text","text":"Follow-up"}]},
+                {"role":"system","content":[{"type":"text","text":"Third update"}]}
+            ])
+        );
+        Ok(())
     }
 
     #[test]
