@@ -735,9 +735,7 @@ jobs:
         cache: rust
         path: ~/.rustup
     - name: run_bundling::setup_freebsd_cross_build
-      run: echo "FREEBSD_SYSROOT=$GITHUB_WORKSPACE/target/freebsd-sysroot-$SYSROOT_CACHE_KEY" >> "$GITHUB_ENV"
-      env:
-        SYSROOT_CACHE_KEY: ${{ hashFiles('script/build-remote-server-freebsd') }}
+      run: echo "FREEBSD_SYSROOT=$HOME/.cache/freebsd-sysroot" >> "$GITHUB_ENV"
     - name: Cache FreeBSD sysroot
       uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
       with:

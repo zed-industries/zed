@@ -282,9 +282,7 @@ pub(crate) fn setup_freebsd_cross_build(job: Job) -> Job {
         .add_step(steps::cache_rust_dependencies_namespace())
         // TODO: Cache Zig build outputs to avoid rebuilding native dependencies.
         .add_step(
-            named::bash(r#"echo "FREEBSD_SYSROOT=$GITHUB_WORKSPACE/target/freebsd-sysroot-$SYSROOT_CACHE_KEY" >> "$GITHUB_ENV""#)
-                // Version the cache path by the pinned archive checksum and extraction recipe.
-                .add_env(("SYSROOT_CACHE_KEY", "${{ hashFiles('script/build-remote-server-freebsd') }}")),
+            named::bash(r#"echo "FREEBSD_SYSROOT=$HOME/.cache/freebsd-sysroot" >> "$GITHUB_ENV""#),
         )
         .add_step(
             Step::new("Cache FreeBSD sysroot")

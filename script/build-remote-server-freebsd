@@ -33,13 +33,18 @@ esac
 cd "$(dirname "$0")/.."
 mkdir -p target
 sysroot="${FREEBSD_SYSROOT:-$PWD/target/freebsd-sysroot}"
-if [[ ! -f "$sysroot/usr/include/stdio.h" ]]; then
+# Bump the recipe version when changing the extracted paths or their layout.
+sysroot_cache_key="$freebsd_base_sha256:1"
+if [[ ! -f "$sysroot/.complete" ]] || [[ "$(cat "$sysroot/.complete")" != "$sysroot_cache_key" ]]; then
     download="$PWD/target/freebsd-download"
     mkdir -p "$download" "$sysroot"
     base_url="https://archive.freebsd.org/old-releases/amd64/$freebsd_release"
     curl --fail --location --retry 3 "$base_url/base.txz" -o "$download/base.txz"
     echo "$freebsd_base_sha256  $download/base.txz" | sha256sum --check
+    # Keep the cache mount itself in place when replacing a stale extraction.
+    rm -rf "$sysroot/usr" "$sysroot/lib" "$sysroot/libexec" "$sysroot/.complete"
     tar -xJf "$download/base.txz" -C "$sysroot" ./usr/include ./usr/lib ./lib ./libexec
+    echo "$sysroot_cache_key" > "$sysroot/.complete"
 fi
 sysroot=$(cd "$sysroot" && pwd)
 
