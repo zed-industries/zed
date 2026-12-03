@@ -1220,7 +1220,7 @@ async fn test_user_settings_save_applies_before_saved_event(cx: &mut TestAppCont
         .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
         .await
         .expect("persist invalid settings");
-    assert_eq!(saved_rx.next().await, Some(GitCommitHistorySource::Off));
+    assert_eq!(saved_rx.next().await, Some(GitCommitHistorySource::GitLog));
     assert!(cx.read(|cx| {
         cx.global::<SettingsStore>()
             .error_for_file(SettingsFile::User)
@@ -1232,12 +1232,21 @@ async fn test_user_settings_save_applies_before_saved_event(cx: &mut TestAppCont
     cx.run_until_parked();
     assert_eq!(
         cx.read(|cx| ProjectSettings::get_global(cx).git.commit_history_source),
-        GitCommitHistorySource::Off,
+        GitCommitHistorySource::GitLog,
     );
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("{", cx);
+    });
+    project
+        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+        .await
+        .expect("write settings with invalid JSON syntax");
+    assert_eq!(saved_rx.next().await, Some(GitCommitHistorySource::GitLog));
 
     fs.insert_file(
         &target,
-        br#"{ "git": { "commit_history_source": "git_log" } }"#.to_vec(),
+        br#"{ "git": { "commit_history_source": "input_history", "date_format": 123 } }"#.to_vec(),
     )
     .await;
     cx.run_until_parked();
@@ -1245,7 +1254,7 @@ async fn test_user_settings_save_applies_before_saved_event(cx: &mut TestAppCont
     cx.run_until_parked();
     assert_eq!(
         cx.read(|cx| ProjectSettings::get_global(cx).git.commit_history_source),
-        GitCommitHistorySource::GitLog,
+        GitCommitHistorySource::InputHistory,
     );
 
     use fs::Fs as _;
@@ -1266,7 +1275,7 @@ async fn test_user_settings_save_applies_before_saved_event(cx: &mut TestAppCont
     cx.read(|cx| {
         assert_eq!(
             ProjectSettings::get_global(cx).git.commit_history_source,
-            GitCommitHistorySource::GitLog
+            GitCommitHistorySource::InputHistory
         );
         assert!(!cx.global::<SettingsStore>().is_settings_save_pending(None));
     });

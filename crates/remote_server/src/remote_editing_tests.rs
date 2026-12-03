@@ -5315,6 +5315,77 @@ async fn test_remote_git_diffs_when_recv_update_repository_delay(
 }
 
 #[gpui::test]
+async fn test_remote_recent_commit_ids_are_bounded_on_a_cold_cache(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use git::{
+        Oid,
+        repository::{InitialGraphCommitData, LogOrder, LogSource, RECENT_COMMIT_LIMIT},
+    };
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/project"), json!({ ".git": {} }))
+        .await;
+    let dot_git = Path::new(path!("/project/.git"));
+    let shas: Vec<_> = (0..=RECENT_COMMIT_LIMIT)
+        .map(|index| Oid::from_bytes(&[index as u8 + 1; 20]).expect("test commit id"))
+        .collect();
+    let head = shas[0];
+    fs.set_graph_commits(
+        dot_git,
+        shas.iter()
+            .enumerate()
+            .map(|(index, &sha)| {
+                Arc::new(InitialGraphCommitData {
+                    sha,
+                    parents: shas.get(index + 1).copied().into_iter().collect(),
+                    ref_names: Vec::new(),
+                })
+            })
+            .collect(),
+    );
+
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .expect("open remote worktree");
+    cx.run_until_parked();
+    let repository = project.read_with(cx, |project, cx| {
+        project.active_repository(cx).expect("remote repository")
+    });
+
+    let commits = repository
+        .read_with(cx, |repository, cx| repository.recent_commit_ids(head, cx))
+        .await
+        .expect("bounded remote commit IDs");
+    assert_eq!(commits, shas[..RECENT_COMMIT_LIMIT]);
+    assert!(repository.read_with(cx, |repository, _| {
+        repository
+            .get_graph_data(LogSource::Sha(head), LogOrder::DateOrder)
+            .is_none()
+    }));
+    headless.read_with(server_cx, |headless, cx| {
+        let repository = headless
+            .git_store
+            .read(cx)
+            .repositories()
+            .values()
+            .next()
+            .expect("host repository");
+        assert!(
+            repository
+                .read(cx)
+                .get_graph_data(LogSource::Sha(head), LogOrder::DateOrder)
+                .is_none()
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_remote_git_branches(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(

@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-const KNOWN_SHADOWED_KEYS: &[(&str, &str, &str)] = &[("SettingsContent", "terminal", "project")];
+const KNOWN_SHADOWED_KEYS: &[(&str, &str, &str)] = &[
+    ("SettingsContent", "terminal", "project"),
+    ("SettingsContent", "git", "project"),
+];
 
 #[test]
 fn no_key_collisions_between_named_fields_and_flattened_sections() {
@@ -46,6 +49,45 @@ fn no_key_collisions_between_named_fields_and_flattened_sections() {
         vec![section::<settings_content::ProjectTerminalSettingsContent>(
             "project",
         )],
+    );
+}
+
+#[test]
+fn git_settings_round_trip_in_user_and_project_files() {
+    use settings_content::{GitCommitHistorySource, ProjectSettingsContent, SettingsContent};
+
+    let mut user: SettingsContent = serde_json::from_str(
+        r#"{ "git": { "commit_history_source": "input_history", "date_format": "relative" } }"#,
+    )
+    .expect("parse user settings");
+    let project: ProjectSettingsContent =
+        serde_json::from_str(r#"{ "git": { "commit_history_source": "off" } }"#)
+            .expect("parse project settings");
+    assert!(user.project.git.is_none());
+    assert_eq!(
+        project
+            .git
+            .as_ref()
+            .and_then(|git| git.commit_history_source),
+        Some(GitCommitHistorySource::Off),
+    );
+    let serialized = serde_json::to_string(&project).expect("serialize project settings");
+    assert_eq!(
+        serde_json::from_str::<ProjectSettingsContent>(&serialized)
+            .expect("round trip project settings"),
+        project,
+    );
+
+    user.project.git = project.git;
+    let serialized = serde_json::to_string(&user).expect("serialize user settings");
+    assert_eq!(serialized.matches(r#""git":"#).count(), 1);
+    let round_trip: SettingsContent =
+        serde_json::from_str(&serialized).expect("round trip user settings");
+    assert!(round_trip.project.git.is_none());
+    assert_eq!(round_trip.git, user.git);
+    assert_eq!(
+        round_trip.git.and_then(|git| git.commit_history_source),
+        Some(GitCommitHistorySource::InputHistory),
     );
 }
 
