@@ -1515,6 +1515,29 @@ async fn test_sidebar_background_with_transparent_panel(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn test_import_threads_action_opens_import_modal_from_workspace(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let _sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        window.focus(&workspace.active_pane().focus_handle(cx), cx);
+    });
+    cx.dispatch_action(zed_actions::agents_sidebar::ImportThreads);
+    cx.run_until_parked();
+
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(
+            workspace.active_modal::<ThreadImportModal>(cx).is_some(),
+            "ImportThreads should open the thread import modal while focus is in the workspace"
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));

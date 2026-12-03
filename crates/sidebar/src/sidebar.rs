@@ -8195,6 +8195,10 @@ impl WorkspaceSidebar for Sidebar {
         self.cycle_thread_impl(forward, window, cx);
     }
 
+    fn import_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_thread_import_modal("action", window, cx);
+    }
+
     fn serialized_state(&self, _cx: &App) -> Option<String> {
         let serialized = SerializedSidebar {
             width: self.width_set_by_user.then(|| f32::from(self.width)),
