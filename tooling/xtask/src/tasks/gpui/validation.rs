@@ -56,7 +56,7 @@ impl Rule for ZedOwnedRepositories {
 
     fn check(
         &self,
-        _: &[PublishPlanEntry<'_>],
+        plan: &[PublishPlanEntry<'_>],
         dependencies: &[PackageMetadata<'_>],
     ) -> Vec<Violation> {
         dependencies
@@ -65,9 +65,13 @@ impl Rule for ZedOwnedRepositories {
                 let source = package.source();
                 if let Some(ExternalSource::Git { repository, .. }) = source.parse_external()
                     && !is_zed_fork(source)
+                    && !plan.iter().any(|entry| entry.package.id() == package.id())
                 {
                     return Some(
-                        format!("{} requires a fork of {repository}", package.name()).into(),
+                        format!(
+                            "{} requires a fork of {repository} accessible to Zed Zippy (set GH_TOKEN to a zed-industries installation token to discover existing forks)",
+                            package.name()
+                        ).into(),
                     );
                 }
                 None

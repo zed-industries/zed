@@ -779,6 +779,7 @@ pub fn download_artifact() -> DownloadArtifactStep {
 /// and beyond for a full list of available permissions.
 pub(crate) enum TokenPermissions {
     Contents,
+    Metadata,
     Issues,
     Members,
     PullRequests,
@@ -789,6 +790,7 @@ impl TokenPermissions {
     pub fn environment_name(&self) -> &'static str {
         match self {
             TokenPermissions::Contents => "permission-contents",
+            TokenPermissions::Metadata => "permission-metadata",
             TokenPermissions::Issues => "permission-issues",
             TokenPermissions::Members => "permission-members",
             TokenPermissions::PullRequests => "permission-pull-requests",
