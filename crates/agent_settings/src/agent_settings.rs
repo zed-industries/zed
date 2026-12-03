@@ -25,8 +25,8 @@ use util::ResultExt as _;
 
 /// Default size in bytes of a terminal tool command's output sent to the agent
 /// when no head/tail line selection was requested. Overridable via the
-/// `terminal_output_limit` agent setting.
-pub const DEFAULT_TERMINAL_OUTPUT_LIMIT: u64 = 16 * 1024;
+/// `terminal_output_limit_bytes` agent setting.
+pub const DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES: u64 = 16 * 1024;
 
 pub use crate::agent_profile::*;
 pub use crate::user_agents_md::{UserAgentsMd, UserAgentsMdState, init as init_user_agents_md};
@@ -256,7 +256,7 @@ pub struct AgentSettings {
     pub auto_generate_thread_titles: bool,
     pub tool_permissions: ToolPermissions,
     pub sandbox_permissions: SandboxPermissions,
-    pub terminal_output_limit: u64,
+    pub terminal_output_limit_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -847,9 +847,9 @@ impl Settings for AgentSettings {
             auto_generate_thread_titles: agent.auto_generate_thread_titles.unwrap(),
             tool_permissions: compile_tool_permissions(agent.tool_permissions),
             sandbox_permissions: compile_sandbox_permissions(agent.sandbox_permissions),
-            terminal_output_limit: agent
-                .terminal_output_limit
-                .unwrap_or(DEFAULT_TERMINAL_OUTPUT_LIMIT),
+            terminal_output_limit_bytes: agent
+                .terminal_output_limit_bytes
+                .unwrap_or(DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         }
     }
 }
@@ -1026,29 +1026,29 @@ mod tests {
     use std::path::PathBuf;
 
     #[gpui::test]
-    fn test_terminal_output_limit_defaults(cx: &mut TestAppContext) {
+    fn test_terminal_output_limit_bytes_defaults(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let store = SettingsStore::test(cx);
             cx.set_global(store);
             let settings = AgentSettings::get_global(cx);
             assert_eq!(
-                settings.terminal_output_limit,
-                DEFAULT_TERMINAL_OUTPUT_LIMIT
+                settings.terminal_output_limit_bytes,
+                DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES
             );
         });
     }
 
     #[gpui::test]
-    fn test_terminal_output_limit_user_override(cx: &mut TestAppContext) {
+    fn test_terminal_output_limit_bytes_user_override(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let mut store = SettingsStore::test(cx);
             store.update_user_settings(cx, |content| {
                 let agent = content.agent.get_or_insert_with(Default::default);
-                agent.terminal_output_limit = Some(4096);
+                agent.terminal_output_limit_bytes = Some(4096);
             });
             cx.set_global(store);
             let settings = AgentSettings::get_global(cx);
-            assert_eq!(settings.terminal_output_limit, 4096);
+            assert_eq!(settings.terminal_output_limit_bytes, 4096);
         });
     }
 
