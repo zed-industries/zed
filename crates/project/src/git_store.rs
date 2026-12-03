@@ -7,6 +7,7 @@ pub mod pending_op;
 use crate::{
     Project, ProjectEnvironment, ProjectItem, ProjectPath,
     buffer_store::{BufferStore, BufferStoreEvent},
+    git_store::diff_buffer_list::{DiffBase, LoadedDiffBuffer},
     project_settings::ProjectSettings,
     trusted_worktrees::{
         PathTrust, TrustedWorktrees, TrustedWorktreesEvent, TrustedWorktreesStore,
@@ -477,6 +478,17 @@ enum DiffBasesChange {
     SetBoth(Option<String>),
 }
 
+impl DiffBasesChange {
+    fn into_head_and_index(self) -> (Option<String>, Option<String>) {
+        match self {
+            DiffBasesChange::SetIndex(index) => (None, index),
+            DiffBasesChange::SetHead(head) => (head, None),
+            DiffBasesChange::SetEach { index, head } => (head, index),
+            DiffBasesChange::SetBoth(text) => (text.clone(), text),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DiffKind {
     Unstaged,
@@ -554,6 +566,7 @@ struct IndexTextFile {
     file_name: String,
     worktree_id: WorktreeId,
     is_private: bool,
+    is_symlink: bool,
 }
 
 impl IndexTextFile {
@@ -565,6 +578,7 @@ impl IndexTextFile {
             file_name: file.file_name(cx).to_string(),
             worktree_id: file.worktree_id(cx),
             is_private: file.is_private(),
+            is_symlink: false,
         }
     }
 }
@@ -612,6 +626,10 @@ impl language::File for IndexTextFile {
 
     fn is_private(&self) -> bool {
         self.is_private
+    }
+
+    fn is_symlink(&self) -> bool {
+        self.is_symlink
     }
 }
 
@@ -1462,6 +1480,103 @@ impl GitStore {
 
     fn buffer_is_symlink(buffer: &Entity<Buffer>, cx: &App) -> bool {
         File::from_dyn(buffer.read(cx).file()).is_some_and(|file| Self::file_is_symlink(file, cx))
+    }
+
+    /// Git stores a symlink as a blob holding its target path, while the worktree buffer
+    /// holds the resolved target's contents. So diff the link target paths instead, like
+    /// `git diff` does. Returns `None` when the path isn't a symlink in a local project, or
+    /// when the user opted into following symlinks in diffs.
+    pub(crate) fn open_symlink_diff(
+        &self,
+        project_path: &ProjectPath,
+        repo: Entity<Repository>,
+        repo_path: RepoPath,
+        diff_base: &DiffBase,
+        branch_diff: Option<TreeDiffStatus>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<LoadedDiffBuffer>>> {
+        if ProjectSettings::get_global(cx).git.diff_follow_symlinks {
+            return None;
+        }
+        let GitStoreState::Local { fs, .. } = &self.state else {
+            return None;
+        };
+        let fs = fs.clone();
+        let worktree = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(project_path.worktree_id, cx)?;
+        let entry = worktree
+            .read(cx)
+            .entry_for_path(&project_path.path)
+            .filter(|entry| entry.canonical_path.is_some())?
+            .clone();
+        let abs_path = worktree.read(cx).absolutize(&project_path.path);
+        let file: Arc<dyn language::File> = Arc::new(IndexTextFile {
+            is_symlink: true,
+            ..IndexTextFile::new(File::for_entry(entry, worktree).as_ref(), cx)
+        });
+        let diff_base = diff_base.clone();
+
+        Some(cx.spawn(async move |_, cx| {
+            let display_buffer = cx.new(|cx| {
+                let mut buffer = Buffer::local("", cx);
+                buffer.file_updated(file, cx);
+                buffer
+            });
+            let buffer_id = display_buffer.read_with(cx, |buffer, _| buffer.remote_id());
+
+            let (head_text, index_text) = repo
+                .update(cx, |repo, cx| {
+                    repo.load_committed_text(buffer_id, repo_path, cx)
+                })
+                .await?
+                .into_head_and_index();
+            let worktree_text = match diff_base {
+                DiffBase::Staged => None,
+                _ => Some(
+                    fs.read_link(&abs_path)
+                        .await?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            };
+            let (display_text, base_text) = match (diff_base, branch_diff) {
+                (DiffBase::Staged, _) => (index_text, head_text),
+                (DiffBase::Index, _) => (worktree_text, index_text),
+                (DiffBase::Merge { .. }, Some(TreeDiffStatus::Added { .. })) => {
+                    (worktree_text, None)
+                }
+                (
+                    DiffBase::Merge { .. },
+                    Some(TreeDiffStatus::Modified { old, .. } | TreeDiffStatus::Deleted { old }),
+                ) => {
+                    let old_text = repo
+                        .update(cx, |repo, cx| repo.load_blob_content(old, cx))
+                        .await?;
+                    (worktree_text, Some(old_text))
+                }
+                (DiffBase::Head | DiffBase::Merge { .. }, _) => (worktree_text, head_text),
+            };
+
+            let snapshot = display_buffer.update(cx, |buffer, cx| {
+                buffer.set_text(display_text.unwrap_or_default(), cx);
+                buffer.set_capability(Capability::ReadOnly, cx);
+                buffer.text_snapshot()
+            });
+            let diff = cx.new(|cx| BufferDiff::new(&snapshot, None, None, cx));
+            diff.update(cx, |diff, cx| {
+                diff.set_base_text(base_text.map(Arc::from), snapshot, cx)
+            })
+            .await;
+
+            Ok(LoadedDiffBuffer {
+                display_buffer: display_buffer.clone(),
+                main_buffer: display_buffer,
+                diff,
+                conflict_set: None,
+            })
+        }))
     }
 
     pub fn open_unstaged_diff(
@@ -12699,6 +12814,105 @@ mod tests {
                 "Binary files are not supported"
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_diff_buffer_list_shows_symlink_targets(cx: &mut TestAppContext) {
+        use diff_buffer_list::{DiffBase, DiffBufferList};
+        use util::path;
+
+        init_test(cx);
+
+        let project_root = Path::new(path!("/project"));
+        let dot_git = project_root.join(".git");
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            project_root,
+            json!({
+                ".git": {},
+                "old-target.txt": "old contents\n",
+                "new-target.txt": "new contents\n",
+            }),
+        )
+        .await;
+        fs.insert_symlink(project_root.join("link"), PathBuf::from("new-target.txt"))
+            .await;
+        fs.set_head_for_repo(
+            &dot_git,
+            &[
+                ("link", "old-target.txt".into()),
+                ("old-target.txt", "old contents\n".into()),
+                ("new-target.txt", "new contents\n".into()),
+            ],
+            "deadbeef",
+        );
+        fs.set_index_for_repo(
+            &dot_git,
+            &[
+                ("link", "new-target.txt".into()),
+                ("old-target.txt", "old contents\n".into()),
+                ("new-target.txt", "new contents\n".into()),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [project_root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+
+        for diff_base in [DiffBase::Head, DiffBase::Staged] {
+            let list =
+                cx.new(|cx| DiffBufferList::new(diff_base.clone(), git_store.clone(), None, cx));
+            cx.run_until_parked();
+            let diff_buffer = list
+                .update(cx, |list, cx| list.load_buffers(cx))
+                .into_iter()
+                .find(|diff_buffer| diff_buffer.repo_path == repo_path("link"))
+                .unwrap_or_else(|| panic!("{diff_base:?}: `link` should be listed as changed"));
+            let loaded = diff_buffer.load.await.unwrap();
+
+            cx.update(|cx| {
+                let display_buffer = loaded.display_buffer.read(cx);
+                assert_eq!(display_buffer.text(), "new-target.txt", "{diff_base:?}");
+                assert_eq!(display_buffer.capability(), Capability::ReadOnly);
+                let file = display_buffer
+                    .file()
+                    .expect("symlink buffer should have a file");
+                assert_eq!(file.path().as_unix_str(), "link");
+                assert!(file.is_symlink());
+                assert_eq!(
+                    loaded.diff.read(cx).base_text_string(cx).as_deref(),
+                    Some("old-target.txt"),
+                    "{diff_base:?}"
+                );
+            });
+        }
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |settings, cx| {
+                settings.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().diff_follow_symlinks = Some(true);
+                });
+            });
+        });
+        let list = cx.new(|cx| DiffBufferList::new(DiffBase::Head, git_store.clone(), None, cx));
+        cx.run_until_parked();
+        let diff_buffer = list
+            .update(cx, |list, cx| list.load_buffers(cx))
+            .into_iter()
+            .find(|diff_buffer| diff_buffer.repo_path == repo_path("link"))
+            .expect("`link` should be listed as changed");
+        let loaded = diff_buffer.load.await.unwrap();
+        cx.update(|cx| {
+            let display_buffer = loaded.display_buffer.read(cx);
+            assert_eq!(
+                display_buffer.text(),
+                "new contents\n",
+                "following symlinks should show the linked file's contents"
+            );
+            assert!(!display_buffer.file().is_some_and(|file| file.is_symlink()));
+        });
     }
 
     #[gpui::test]
