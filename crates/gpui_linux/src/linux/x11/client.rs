@@ -2862,22 +2862,15 @@ fn valid_scale_factor(scale_factor: f32) -> bool {
 fn push_key_event(events: &mut Vec<Event>, event: Event, detectable_auto_repeat: bool) {
     // Legacy X11 repeat sends a release/press pair. With detectable repeat every release
     // is real, even when the same key is pressed again in the same batch.
-    if !detectable_auto_repeat && let Event::KeyPress(press) = &event {
-        // Events of other keys can arrive between the pair, so look past them for the
-        // release. Any other event, such as a keymap change, ends the search.
-        let last_relevant_index = events.iter().rposition(|previous| match previous {
-            Event::KeyPress(previous) | Event::KeyRelease(previous) => {
-                previous.detail == press.detail
-            }
-            _ => true,
-        });
-        if let Some(index) = last_relevant_index
-            && let Some(Event::KeyRelease(release)) = events.get(index)
-            && release.detail == press.detail
-            && press.time.saturating_sub(release.time) <= 20
-        {
-            events.remove(index);
-        }
+    if !detectable_auto_repeat
+        && let Event::KeyPress(press) = &event
+        // The server writes the fake release right before the repeat press, so a release
+        // separated from the press by any other event is real.
+        && let Some(Event::KeyRelease(release)) = events.last()
+        && release.detail == press.detail
+        && press.time.saturating_sub(release.time) <= 20
+    {
+        events.pop();
     }
     events.push(event);
 }
@@ -2981,10 +2974,15 @@ mod tests {
                 vec![("release", 38), ("press", 39)],
             ),
             (
-                "legacy repeat looks past another key's events",
+                "legacy repeat keeps a release followed by another key's press",
                 false,
-                vec![release(38, 100), release(39, 100), press(38, 100)],
-                vec![("release", 39), ("press", 38)],
+                vec![
+                    press(38, 100),
+                    release(38, 105),
+                    press(39, 110),
+                    press(38, 115),
+                ],
+                vec![("press", 38), ("release", 38), ("press", 39), ("press", 38)],
             ),
             (
                 "legacy repeat keeps a release before a keymap change",
