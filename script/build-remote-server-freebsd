@@ -5,20 +5,21 @@ freebsd_release=14.3-RELEASE
 freebsd_base_sha256=e38b5cf756d60086a6c2f736eff19cc7685f7e2313e31d14342fc8df57200a92
 
 usage() {
-    echo "Usage: $0 [--release]"
+    echo "Usage: $0 [--release] [-- <cargo arguments>]"
 }
 
 profile=debug
 cargo_arguments=()
-if (( $# > 1 )); then
-    usage >&2
-    exit 2
-fi
-case "${1:-}" in
-    "") ;;
+while (( $# > 0 )); do
+    case "$1" in
     --release)
         profile=release
         cargo_arguments+=(--release --config .cargo/bundle-config.toml)
+        ;;
+    --)
+        shift
+        cargo_arguments+=("$@")
+        break
         ;;
     -h|--help)
         usage
@@ -28,7 +29,9 @@ case "${1:-}" in
         usage >&2
         exit 2
         ;;
-esac
+    esac
+    shift
+done
 
 cd "$(dirname "$0")/.."
 mkdir -p target
@@ -40,7 +43,11 @@ if [[ ! -f "$sysroot/.complete" ]] || [[ "$(cat "$sysroot/.complete")" != "$sysr
     mkdir -p "$download" "$sysroot"
     base_url="https://archive.freebsd.org/old-releases/amd64/$freebsd_release"
     curl --fail --location --retry 3 "$base_url/base.txz" -o "$download/base.txz"
-    echo "$freebsd_base_sha256  $download/base.txz" | sha256sum --check
+    if command -v sha256sum >/dev/null 2>&1; then
+        echo "$freebsd_base_sha256  $download/base.txz" | sha256sum -c -
+    else
+        echo "$freebsd_base_sha256  $download/base.txz" | shasum -a 256 -c -
+    fi
     # Keep the cache mount itself in place when replacing a stale extraction.
     rm -rf "$sysroot/usr" "$sysroot/lib" "$sysroot/libexec" "$sysroot/.complete"
     tar -xJf "$download/base.txz" -C "$sysroot" ./usr/include ./usr/lib ./lib ./libexec
@@ -69,6 +76,10 @@ EOF_LINKER
 
 # Zig does not ship the FreeBSD headers and startup objects needed by native dependencies.
 export ZIG_LIBC="$PWD/target/freebsd-libc.txt"
+darwin_sdk_dir=
+if [[ "$(uname -s)" == Darwin ]]; then
+    darwin_sdk_dir=$(xcrun --sdk macosx --show-sdk-path)
+fi
 cat > "$ZIG_LIBC" <<EOF_LIBC
 include_dir=$sysroot/usr/include
 sys_include_dir=$sysroot/usr/include
@@ -76,14 +87,16 @@ crt_dir=$link_directory
 msvc_lib_dir=
 kernel32_lib_dir=
 gcc_dir=
+darwin_sdk_dir=$darwin_sdk_dir
 EOF_LIBC
 export CFLAGS_x86_64_unknown_freebsd="--sysroot=$sysroot -isystem $sysroot/usr/include"
 export CXXFLAGS_x86_64_unknown_freebsd="$CFLAGS_x86_64_unknown_freebsd"
-export CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS="--cfg tokio_unstable -C symbol-mangling-version=v0 -L native=$sysroot/usr/lib -L native=$sysroot/lib"
+export RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable -C symbol-mangling-version=v0 -L native=$sysroot/usr/lib -L native=$sysroot/lib"
 export PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_freebsd="$sysroot"
 export PKG_CONFIG_LIBDIR_x86_64_unknown_freebsd="$sysroot/usr/libdata/pkgconfig"
 
-cargo zigbuild --locked "${cargo_arguments[@]}" --package remote_server --bin remote-server --target x86_64-unknown-freebsd
+# macOS's Bash 3.2 treats empty arrays as unset with nounset enabled.
+cargo zigbuild --locked ${cargo_arguments[@]+"${cargo_arguments[@]}"} --package remote_server --bin remote-server --target x86_64-unknown-freebsd
 if [[ "$profile" == release ]]; then
     target_directory=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.target_directory')
     binary="$target_directory/x86_64-unknown-freebsd/release/remote-server"

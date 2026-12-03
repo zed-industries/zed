@@ -401,6 +401,12 @@ async fn build_remote_server_from_source(
             log::info!("building remote server binary from source");
         }
         RemoteServerBuildMode::Zig => {
+            anyhow::ensure!(
+                platform.os != RemoteOs::FreeBsd
+                    || cfg!(any(target_os = "linux", target_os = "macos")),
+                "Cross-compilation of the FreeBSD remote server is supported from Linux and macOS. \
+                 Set ZED_COPY_REMOTE_SERVER to a prebuilt binary on other platforms."
+            );
             if which("zig", cx).await?.is_none() {
                 anyhow::bail!(if cfg!(not(windows)) {
                     "zig not found on $PATH, install zig (see https://ziglang.org/learn/getting-started or use zigup)"
@@ -464,22 +470,33 @@ async fn build_remote_server_from_source(
             log::info!("building remote binary from source for {triple} with xwin");
         }
     };
+    let mut command = if platform.os == RemoteOs::FreeBsd
+        && matches!(remote_build_mode, RemoteServerBuildMode::Zig)
+    {
+        let mut command = new_command("bash");
+        command.args(["script/build-remote-server-freebsd", "--"]);
+        command
+    } else {
+        let mut command = new_command("cargo");
+        command.args(remote_build_mode.build_command()).args([
+            "--package",
+            "remote_server",
+            "--target",
+            &triple,
+        ]);
+        command
+    };
     run_cmd(
-        new_command("cargo")
+        command
             .current_dir(
                 util::dev_repo_root()
                     .context("locating the zed checkout to build remote_server from source")?,
             )
-            .args(remote_build_mode.build_command())
             .args([
-                "--package",
-                "remote_server",
                 "--features",
                 "debug-embed",
                 "--target-dir",
                 "target/remote_server",
-                "--target",
-                &triple,
             ])
             .env("RUSTFLAGS", &rust_flags),
     )
