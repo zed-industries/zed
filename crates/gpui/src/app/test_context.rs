@@ -933,6 +933,19 @@ impl VisualTestContext {
             .clone()
     }
 
+    /// Read the last previewed file and its dismiss keystrokes off the window
+    /// (set by `Window#preview_file`)
+    pub fn previewed_file(
+        &mut self,
+    ) -> Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)> {
+        self.cx
+            .test_window(self.window)
+            .0
+            .lock()
+            .previewed_file
+            .clone()
+    }
+
     /// Simulate a sequence of keystrokes `cx.simulate_keystrokes("cmd-p escape")`
     /// Automatically runs until parked.
     pub fn simulate_keystrokes(&mut self, keystrokes: &str) {
@@ -1044,6 +1057,13 @@ impl VisualTestContext {
     /// selectors; see [`crate::InteractiveElement::debug_selector`].
     pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
         self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
+    }
+
+    /// Simulates a screen reader connecting to this window.
+    pub fn simulate_accessibility_activation(&mut self) {
+        self.test_window(self.window)
+            .simulate_accessibility_activation();
+        self.background_executor.run_until_parked();
     }
 
     /// Draw an element to the window. Useful for simulating events or actions

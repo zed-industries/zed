@@ -19,12 +19,14 @@ use std::{
 };
 
 pub(crate) struct TestWindowState {
+    a11y_callbacks: Option<crate::A11yCallbacks>,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
     pub(crate) title: Option<String>,
     pub(crate) edited: bool,
     pub(crate) document_path: Option<std::path::PathBuf>,
+    pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
     // TODO: Replace with `Rc`
     sprite_atlas: Arc<dyn PlatformAtlas>,
@@ -89,6 +91,14 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    pub(crate) fn simulate_accessibility_activation(&self) {
+        let callbacks = self.0.lock().a11y_callbacks.take();
+        if let Some(callbacks) = callbacks {
+            (callbacks.activation)();
+            self.0.lock().a11y_callbacks = Some(callbacks);
+        }
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
@@ -101,6 +111,7 @@ impl TestWindow {
             None => Arc::new(HeadlessAtlas::default()),
         };
         Self(Rc::new(Mutex::new(TestWindowState {
+            a11y_callbacks: None,
             bounds: params.bounds,
             display,
             platform,
@@ -110,6 +121,7 @@ impl TestWindow {
             title: Default::default(),
             edited: false,
             document_path: None,
+            previewed_file: None,
             should_close_handler: None,
             close_callback: None,
             hit_test_window_control_callback: None,
@@ -379,6 +391,10 @@ impl TestWindow {
 }
 
 impl PlatformWindow for TestWindow {
+    fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
+        self.0.lock().a11y_callbacks = Some(callbacks);
+    }
+
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
         let state = self.0.lock();
         state
@@ -527,6 +543,18 @@ impl PlatformWindow for TestWindow {
 
     fn set_document_path(&self, path: Option<&std::path::Path>) {
         self.0.lock().document_path = path.map(|p| p.to_path_buf());
+    }
+
+    fn can_preview_files(&self) -> bool {
+        true
+    }
+
+    fn preview_file(
+        &self,
+        path: &std::path::Path,
+        dismiss_keystrokes: Vec<crate::KeybindingKeystroke>,
+    ) {
+        self.0.lock().previewed_file = Some((path.to_path_buf(), dismiss_keystrokes));
     }
 
     fn show_character_palette(&self) {

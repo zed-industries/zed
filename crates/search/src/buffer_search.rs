@@ -482,6 +482,7 @@ impl Render for BufferSearchBar {
             .on_action(cx.listener(Self::previous_history_query))
             .on_action(cx.listener(Self::next_history_query))
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::focus_editor))
             .on_action(cx.listener(Self::select_next_match))
             .on_action(cx.listener(Self::select_prev_match))
             .on_action(cx.listener(|this, _: &ToggleOutline, window, cx| {
@@ -3459,6 +3460,26 @@ mod tests {
                 !search_bar.query_editor.focus_handle(cx).is_focused(window),
                 "search editor should not be focused when replacement editor is focused",
             );
+        });
+    }
+
+    #[gpui::test]
+    fn test_focus_editor_keybinding(cx: &mut TestAppContext) {
+        let (editor, search_bar, cx) = init_test(cx);
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "alt-o",
+                FocusEditor,
+                Some("BufferSearchBar"),
+            )]);
+        });
+        cx.focus(&search_bar);
+
+        cx.simulate_keystrokes("alt-o");
+
+        cx.update(|window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+            assert!(!search_bar.read(cx).is_dismissed());
         });
     }
 
