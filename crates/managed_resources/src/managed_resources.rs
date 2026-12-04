@@ -301,8 +301,8 @@ impl ResourcePermissions {
 pub enum ResourceAccessError {
     #[error("permission for Zed to manage this binary was denied")]
     Denied,
-    #[error("permission to execute the managed resource command was denied")]
-    CommandDenied,
+    #[error("permission denied: {}", .0.description())]
+    CommandDenied(ResourceCommand),
     #[error("failed to obtain the managed resource: {0}")]
     Obtain(#[source] Arc<anyhow::Error>),
     #[error("the managed resource identity is already in use by another resource type")]
@@ -677,7 +677,7 @@ impl ManagedResourceStore {
             .map_err(|_| ResourceAccessError::StoreDropped)?;
         let request = ResourcePermissionRequest::ExecuteCommand {
             resource: id.clone(),
-            command,
+            command: command.clone(),
             bill,
         };
         let permission = this
@@ -703,7 +703,7 @@ impl ManagedResourceStore {
             Some(ResourcePermission::Prompt) | None => permission,
         };
         if permission != ResourcePermission::Allowed {
-            return Err(ResourceAccessError::CommandDenied);
+            return Err(ResourceAccessError::CommandDenied(command));
         }
         Ok(())
     }
@@ -1265,7 +1265,9 @@ mod tests {
                 .expect("verification pending");
             assert!(matches!(
                 acquisition.await,
-                Err(ResourceAccessError::CommandDenied)
+                Err(ResourceAccessError::CommandDenied(
+                    ResourceCommand::NpmVersion(_)
+                ))
             ));
 
             store.update(cx, |store, cx| {
@@ -1279,7 +1281,9 @@ mod tests {
                     &mut cx.to_async()
                 )
                 .await,
-                Err(ResourceAccessError::CommandDenied)
+                Err(ResourceAccessError::CommandDenied(
+                    ResourceCommand::NpmVersion(_)
+                ))
             ));
             store.update(cx, |store, cx| {
                 store.remember_permission(&request, ResourcePermission::Allowed, cx)
@@ -1554,7 +1558,7 @@ mod tests {
             if allowed {
                 assert_eq!(result.expect("allowed by settings"), Ok(12));
             } else if acquired {
-                assert!(matches!(result, Err(ResourceAccessError::CommandDenied)));
+                assert!(matches!(result, Err(ResourceAccessError::CommandDenied(_))));
             } else {
                 assert!(matches!(result, Err(ResourceAccessError::Denied)));
             }
@@ -1607,11 +1611,11 @@ mod tests {
         next_permission.set(ResourcePermission::Denied);
         assert!(matches!(
             execute::<0>(&store, "first", &context, TestCommand::Add(7), cx).await,
-            Err(ResourceAccessError::CommandDenied)
+            Err(ResourceAccessError::CommandDenied(_))
         ));
         assert!(matches!(
             execute::<0>(&store, "first", &context, TestCommand::Add(11), cx).await,
-            Err(ResourceAccessError::CommandDenied)
+            Err(ResourceAccessError::CommandDenied(_))
         ));
         assert_eq!(
             execute::<0>(&store, "first", &context, TestCommand::Read, cx)
@@ -1626,7 +1630,7 @@ mod tests {
         );
         assert!(matches!(
             execute::<0>(&store, "first", &context, TestCommand::Unexpected, cx).await,
-            Err(ResourceAccessError::CommandDenied)
+            Err(ResourceAccessError::CommandDenied(_))
         ));
         for invalid_command in [
             serde_json::json!("unknown"),
@@ -1686,11 +1690,11 @@ mod tests {
         );
         assert!(matches!(
             execute::<0>(&restored, "first", &context, TestCommand::Read, cx).await,
-            Err(ResourceAccessError::CommandDenied)
+            Err(ResourceAccessError::CommandDenied(_))
         ));
         assert!(matches!(
             execute::<0>(&restored, "second", &context, TestCommand::Add(7), cx).await,
-            Err(ResourceAccessError::CommandDenied)
+            Err(ResourceAccessError::CommandDenied(_))
         ));
     }
 
@@ -1803,11 +1807,11 @@ mod tests {
         assert_eq!(snapshots.borrow().len(), 1, "incoming state must not echo");
         assert!(matches!(
             execute::<0>(&store, "first", &context, TestCommand::Unexpected, cx).await,
-            Err(ResourceAccessError::CommandDenied)
+            Err(ResourceAccessError::CommandDenied(_))
         ));
         assert!(matches!(
             execute::<0>(&store, "second", &context, TestCommand::Unexpected, cx).await,
-            Err(ResourceAccessError::CommandDenied)
+            Err(ResourceAccessError::CommandDenied(_))
         ));
 
         store.update(cx, |store, cx| {
@@ -1831,7 +1835,7 @@ mod tests {
         );
         assert!(matches!(
             execute::<0>(&store, "first", &context, TestCommand::Unexpected, cx).await,
-            Err(ResourceAccessError::CommandDenied)
+            Err(ResourceAccessError::CommandDenied(_))
         ));
     }
 
@@ -2146,7 +2150,7 @@ mod tests {
         assert_eq!(running.await.expect("running command allowed"), Ok(7));
         assert!(matches!(
             waiting.await,
-            Err(ResourceAccessError::CommandDenied)
+            Err(ResourceAccessError::CommandDenied(_))
         ));
     }
 
@@ -2513,7 +2517,7 @@ mod tests {
                 ResourcePermission::Denied => {
                     assert!(matches!(
                         pending.await,
-                        Err(ResourceAccessError::CommandDenied)
+                        Err(ResourceAccessError::CommandDenied(_))
                     ));
                     5
                 }
@@ -2523,7 +2527,7 @@ mod tests {
             for value in [7, 11] {
                 assert!(matches!(
                     execute::<0>(&store, "first", &context, TestCommand::Add(value), cx).await,
-                    Err(ResourceAccessError::CommandDenied)
+                    Err(ResourceAccessError::CommandDenied(_))
                 ));
             }
             next_permission.set(ResourcePermission::Allowed);
@@ -2691,7 +2695,7 @@ mod tests {
         assert_eq!(
             results
                 .iter()
-                .filter(|result| matches!(result, Err(ResourceAccessError::CommandDenied)))
+                .filter(|result| matches!(result, Err(ResourceAccessError::CommandDenied(_))))
                 .count(),
             1
         );
@@ -2725,7 +2729,7 @@ mod tests {
                 .expect("command approval pending");
             assert!(matches!(
                 pending.await,
-                Err(ResourceAccessError::CommandDenied)
+                Err(ResourceAccessError::CommandDenied(_))
             ));
         }
     }

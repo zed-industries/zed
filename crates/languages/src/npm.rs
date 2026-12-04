@@ -189,11 +189,17 @@ impl NpmInstaller {
 }
 
 fn command_error(error: ResourceAccessError, operation: impl FnOnce() -> String) -> anyhow::Error {
-    match error {
-        ResourceAccessError::CommandDenied => {
-            anyhow::Error::new(error).context(format!("Permission denied for {}", operation()))
+    match &error {
+        ResourceAccessError::CommandDenied(command) => {
+            let operation = if matches!(command, managed_resources::ResourceCommand::NpmVersion(_))
+            {
+                "npm --version".into()
+            } else {
+                operation()
+            };
+            anyhow::Error::new(error).context(format!("Permission denied for {operation}"))
         }
-        error => error.into(),
+        _ => error.into(),
     }
 }
 
@@ -203,6 +209,55 @@ mod tests {
     use gpui::{AppContext, TestAppContext, UpdateGlobal as _};
     use managed_resources::{ManagedResourceStore, ResourcePermission, ResourcePermissionRequest};
     use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, rc::Rc, sync::Arc};
+
+    #[test]
+    fn npm_denials_name_the_probe_instead_of_the_requested_operation() {
+        use managed_resources::{NpmVersion, ResourceCommand};
+
+        let probe = ResourceCommand::NpmVersion(NpmVersion {
+            node: "/bundled/node".into(),
+            npm: "/bundled/npm".into(),
+        });
+        for (command, operation) in [
+            (
+                ResourceCommand::NodeBinaryPath(NodeBinaryPath),
+                "access to the Node.js executable path",
+            ),
+            (
+                ResourceCommand::LatestNpmPackageVersion(LatestNpmPackageVersion {
+                    package: "typescript".into(),
+                    requirement: None,
+                }),
+                "npm info typescript",
+            ),
+            (
+                ResourceCommand::InstallNpmPackages(InstallNpmPackages {
+                    directory: "/server".into(),
+                    packages: vec![("typescript".into(), "5.0.0".into())],
+                }),
+                "npm install typescript@5.0.0",
+            ),
+        ] {
+            let error = command_error(ResourceAccessError::CommandDenied(probe.clone()), || {
+                operation.into()
+            });
+            assert_eq!(error.to_string(), "Permission denied for npm --version");
+            assert!(
+                matches!(error.downcast_ref::<ResourceAccessError>(), Some(ResourceAccessError::CommandDenied(denied)) if denied == &probe)
+            );
+
+            let error = command_error(ResourceAccessError::CommandDenied(command.clone()), || {
+                operation.into()
+            });
+            assert_eq!(
+                error.to_string(),
+                format!("Permission denied for {operation}")
+            );
+            assert!(
+                matches!(error.downcast_ref::<ResourceAccessError>(), Some(ResourceAccessError::CommandDenied(denied)) if denied == &command)
+            );
+        }
+    }
 
     #[gpui::test]
     async fn npm_installer_preserves_permissions_and_version_rules(cx: &mut TestAppContext) {
@@ -319,7 +374,7 @@ mod tests {
             assert!(error.to_string().contains(operation), "{error:#}");
             assert!(matches!(
                 error.downcast_ref::<ResourceAccessError>(),
-                Some(ResourceAccessError::CommandDenied)
+                Some(ResourceAccessError::CommandDenied(_))
             ));
         }
         assert!(!directory.path().join("npm.args").exists());

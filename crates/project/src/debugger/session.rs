@@ -3432,7 +3432,7 @@ async fn get_or_install_companion(
     )
     .await;
     let latest_version = match latest_version {
-        Err(managed_resources::ResourceAccessError::CommandDenied)
+        Err(managed_resources::ResourceAccessError::CommandDenied(_))
             if latest_installed_version.is_some() =>
         {
             None

@@ -2524,7 +2524,7 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
             .expect_err("BinaryPath denied");
         assert!(matches!(
             error.downcast_ref::<ResourceAccessError>(),
-            Some(ResourceAccessError::CommandDenied)
+            Some(ResourceAccessError::CommandDenied(_))
         ));
         binary_allowed.set(true);
         agent.package = "@scope/agent@1.2.3".into();
@@ -2593,7 +2593,7 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
             assert!(
                 matches!(
                     error.downcast_ref::<ResourceAccessError>(),
-                    Some(ResourceAccessError::CommandDenied)
+                    Some(ResourceAccessError::CommandDenied(_))
                 ),
                 "{problem}: {error:#}"
             );

@@ -1739,7 +1739,7 @@ mod tests {
         )
         .await
         .expect_err("permission denied");
-        assert!(matches!(error, ResourceAccessError::CommandDenied));
+        assert!(matches!(error, ResourceAccessError::CommandDenied(_)));
         assert_eq!(approvals.get(), 1);
         assert!(!directory.path().join("npm.args").exists());
 

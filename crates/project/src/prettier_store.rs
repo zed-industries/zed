@@ -908,7 +908,7 @@ impl PrettierInstance {
 fn is_installation_denied(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<ResourceAccessError>(),
-        Some(ResourceAccessError::Denied | ResourceAccessError::CommandDenied)
+        Some(ResourceAccessError::Denied | ResourceAccessError::CommandDenied(_))
     )
 }
 
@@ -1007,7 +1007,26 @@ mod tests {
 
         for (error, failures) in [
             (anyhow::Error::new(ResourceAccessError::Denied), 0),
-            (anyhow::Error::new(ResourceAccessError::CommandDenied), 0),
+            (
+                anyhow::Error::new(ResourceAccessError::CommandDenied(
+                    managed_resources::ResourceCommand::InstallNpmPackages(
+                        managed_resources::InstallNpmPackages {
+                            directory: "/prettier".into(),
+                            packages: vec![("prettier".into(), "3.0.0".into())],
+                        },
+                    ),
+                )),
+                0,
+            ),
+            (
+                anyhow::Error::new(ResourceAccessError::CommandDenied(
+                    managed_resources::ResourceCommand::NpmVersion(managed_resources::NpmVersion {
+                        node: "/bundled/node".into(),
+                        npm: "/bundled/npm".into(),
+                    }),
+                )),
+                0,
+            ),
             (anyhow!("npm install failed"), 1),
             (anyhow!("permission denied writing npm cache"), 1),
             (

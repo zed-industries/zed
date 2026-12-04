@@ -604,7 +604,7 @@ esac
         assert!(format!("{error:#}").contains("npm install @vtsls/language-server@latest"));
         assert!(matches!(
             error.downcast_ref::<ResourceAccessError>(),
-            Some(ResourceAccessError::CommandDenied)
+            Some(ResourceAccessError::CommandDenied(_))
         ));
         assert_eq!(
             *requested.borrow(),

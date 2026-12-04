@@ -13444,7 +13444,7 @@ mod tests {
                 Ok(_) => assert!(task.await.expect("allowed")),
                 Err(true) => assert!(matches!(
                     task.await,
-                    Err(ResourceAccessError::CommandDenied)
+                    Err(ResourceAccessError::CommandDenied(_))
                 )),
                 Err(false) => assert!(matches!(task.await, Err(ResourceAccessError::Denied))),
             }
@@ -13496,7 +13496,10 @@ mod tests {
                 match expected {
                     Ok(_) => assert!(repeated.expect("remembered approval")),
                     Err(true) => {
-                        assert!(matches!(repeated, Err(ResourceAccessError::CommandDenied)))
+                        assert!(matches!(
+                            repeated,
+                            Err(ResourceAccessError::CommandDenied(_))
+                        ))
                     }
                     Err(false) => assert!(matches!(repeated, Err(ResourceAccessError::Denied))),
                 }

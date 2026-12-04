@@ -337,7 +337,9 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
                         if allowed {
                             Ok(())
                         } else {
-                            Err(ResourceAccessError::CommandDenied)
+                            Err(ResourceAccessError::CommandDenied(
+                                ResourceCommand::NpmVersion(command),
+                            ))
                         }
                     }
                     .boxed_local()
@@ -424,7 +426,9 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
                 .context("post-install probe must require approval")?;
             assert!(matches!(
                 error.downcast_ref::<ResourceAccessError>(),
-                Some(ResourceAccessError::CommandDenied)
+                Some(ResourceAccessError::CommandDenied(
+                    ResourceCommand::NpmVersion(_)
+                ))
             ));
             let installation = fs::read_dir(data_directory.join("node"))?
                 .next()
@@ -442,7 +446,9 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
                 .context("existing runtime verification must require approval")?;
             assert!(matches!(
                 error.downcast_ref::<ResourceAccessError>(),
-                Some(ResourceAccessError::CommandDenied)
+                Some(ResourceAccessError::CommandDenied(
+                    ResourceCommand::NpmVersion(_)
+                ))
             ));
             assert!(!installation.join("bin/npm.args").exists());
             assert!(installation.join("bin/node").exists());
@@ -495,7 +501,9 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
                 .context("revalidation must require approval")?;
             assert!(matches!(
                 error.downcast_ref::<ResourceAccessError>(),
-                Some(ResourceAccessError::CommandDenied)
+                Some(ResourceAccessError::CommandDenied(
+                    ResourceCommand::NpmVersion(_)
+                ))
             ));
             assert!(!installation.join("bin/npm.args").exists());
             assert!(installation.join("bin/node").exists());
