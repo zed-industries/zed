@@ -2024,12 +2024,17 @@ pub(crate) async fn restore_or_create_workspace(
                             workspace_matching: workspace::WorkspaceMatching::None,
                             requesting_window: Some(window),
                             focus: Some(false),
+                            open_mode: workspace::OpenMode::Restore,
                             ..Default::default()
                         },
                         cx,
                     )
                     .await
-                    .map(Some)
+                    .and_then(|window| {
+                        window.read_with(cx, |multi_workspace, _| {
+                            multi_workspace.has_pending_restore().then_some(window)
+                        })
+                    })
                 }
             };
 

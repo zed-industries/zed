@@ -17,7 +17,9 @@ use remote::{
 pub use settings::SshConnection;
 use settings::{DevContainerConnection, ExtendingVec, RegisterSetting, Settings, WslConnection};
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
-use workspace::{AppState, MultiWorkspace, OpenOptions, Workspace, find_existing_workspace};
+use workspace::{
+    AppState, MultiWorkspace, OpenMode, OpenOptions, Workspace, find_existing_workspace,
+};
 
 pub use remote_connection::{
     RemoteClientDelegate, RemoteConnectionModal, RemoteConnectionPrompt, SshConnectionHeader,
@@ -128,6 +130,7 @@ pub async fn open_remote_project(
     cx: &mut AsyncApp,
 ) -> Result<WindowHandle<MultiWorkspace>> {
     let created_new_window = open_options.requesting_window.is_none();
+    let restoring = open_options.open_mode == OpenMode::Restore;
     // REVIEW: Startup has already chosen the front window. Reuse paths and new
     // connections both need this option so a background restore stays in the background.
     let focus = open_options.focus.unwrap_or(true);
@@ -256,6 +259,15 @@ pub async fn open_remote_project(
     };
 
     loop {
+        if restoring
+            && !window.read_with(cx, |multi_workspace, _| {
+                multi_workspace.is_active_restore_placeholder()
+            })?
+        {
+            workspace::finish_workspace_restore(window, cx).await?;
+            return Ok(window);
+        }
+
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         let delegate = window.update(cx, {
             let paths = paths.clone();
@@ -369,6 +381,7 @@ pub async fn open_remote_project(
                     app_state.clone(),
                     paths.clone(),
                     focus,
+                    restoring,
                     cx,
                 )
             })
@@ -982,6 +995,104 @@ mod tests {
         check_remote_restore_preserves_local_placeholder(cx, server_cx, false).await;
     }
 
+    fn create_remote_placeholder(
+        app_state: &Arc<AppState>,
+        connection_options: &RemoteConnectionOptions,
+        paths: &[PathBuf],
+        cx: &mut TestAppContext,
+    ) -> WindowHandle<MultiWorkspace> {
+        let saved = workspace::SerializedMultiWorkspace {
+            active_workspace: workspace::SessionWorkspace {
+                workspace_id: workspace::WorkspaceId::from_i64(0),
+                location: workspace::SerializedWorkspaceLocation::Remote(
+                    connection_options.clone(),
+                ),
+                paths: workspace::PathList::new(paths),
+                window_id: None,
+            },
+            state: Default::default(),
+        };
+        cx.update(|cx| workspace::create_workspace_window(&saved, app_state.clone(), cx))
+            .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_startup_remote_restore_keeps_workspace_selected_during_connection(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        use gpui::UpdateGlobal;
+        use settings::{SaturatingBool, SettingsStore};
+        use workspace::item::test::TestItem;
+
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(SaturatingBool(true));
+                });
+            });
+        });
+        let (connection_options, _headless) = init_remote_server(cx, server_cx).await;
+        let paths = vec![PathBuf::from(path!("/project"))];
+        let window = create_remote_placeholder(&app_state, &connection_options, &paths, cx);
+        let selected = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let selected_id = cx
+            .read(workspace::WorkspaceDb::global)
+            .next_id()
+            .await
+            .unwrap();
+        let _select_during_connection = cx.update(|cx| {
+            let selected = selected.clone();
+            cx.observe_new::<Project>(move |project, _, cx| {
+                if !project.is_remote() {
+                    return;
+                }
+                let selected = selected.clone();
+                cx.defer(move |cx| {
+                    window
+                        .update(cx, |multi_workspace, window, cx| {
+                            assert!(!multi_workspace.multi_workspace_enabled(cx));
+                            let selected = multi_workspace.test_add_workspace(selected, window, cx);
+                            selected.update(cx, |workspace, cx| {
+                                workspace.set_database_id(selected_id);
+                                let draft =
+                                    Box::new(cx.new(|cx| TestItem::new(cx).with_dirty(true)));
+                                workspace.add_item_to_active_pane(draft, None, true, window, cx);
+                            });
+                        })
+                        .unwrap();
+                });
+            })
+        });
+
+        let returned_window = open_remote_project(
+            connection_options,
+            paths,
+            app_state,
+            OpenOptions {
+                requesting_window: Some(window),
+                focus: Some(false),
+                open_mode: OpenMode::Restore,
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(returned_window, window);
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(!multi_workspace.has_pending_restore());
+                assert_eq!(multi_workspace.workspaces().count(), 1);
+                let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(workspace.project(), &selected);
+                let draft = workspace.active_item_as::<TestItem>(cx).unwrap();
+                assert!(draft.read(cx).is_dirty);
+            })
+            .unwrap();
+    }
+
     async fn check_remote_restore_preserves_local_placeholder(
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
@@ -995,20 +1106,7 @@ mod tests {
         let app_state = init_test(cx);
         let (connection_options, _headless) = init_remote_server(cx, server_cx).await;
         let paths = vec![PathBuf::from(path!("/project"))];
-        let saved = workspace::SerializedMultiWorkspace {
-            active_workspace: workspace::SessionWorkspace {
-                workspace_id: workspace::WorkspaceId::from_i64(0),
-                location: workspace::SerializedWorkspaceLocation::Remote(
-                    connection_options.clone(),
-                ),
-                paths: workspace::PathList::new(&paths),
-                window_id: None,
-            },
-            state: Default::default(),
-        };
-        let placeholder = cx
-            .update(|cx| workspace::create_workspace_window(&saved, app_state.clone(), cx))
-            .unwrap();
+        let placeholder = create_remote_placeholder(&app_state, &connection_options, &paths, cx);
         placeholder
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
@@ -1066,6 +1164,7 @@ mod tests {
             OpenOptions {
                 requesting_window: Some(placeholder),
                 focus: Some(false),
+                open_mode: OpenMode::Restore,
                 ..Default::default()
             },
             &mut cx.to_async(),

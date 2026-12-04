@@ -1548,7 +1548,7 @@ impl MultiWorkspace {
         });
     }
 
-    pub(crate) fn has_pending_restore(&self) -> bool {
+    pub fn has_pending_restore(&self) -> bool {
         self.pending_restore.is_some()
     }
 

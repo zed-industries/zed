@@ -12266,6 +12266,7 @@ pub fn open_remote_project_with_new_connection(
     app_state: Arc<AppState>,
     paths: Vec<PathBuf>,
     focus: bool,
+    restoring: bool,
     cx: &mut App,
 ) -> Task<
     Result<(
@@ -12317,6 +12318,7 @@ pub fn open_remote_project_with_new_connection(
             None,
             None,
             focus,
+            restoring,
             cx,
         )
         .await?;
@@ -12348,6 +12350,7 @@ pub fn open_remote_project_with_existing_connection(
             provisional_project_group_key,
             source_workspace,
             true,
+            false,
             cx,
         )
         .await?;
@@ -12366,6 +12369,7 @@ async fn open_remote_project_inner(
     provisional_project_group_key: Option<ProjectGroupKey>,
     source_workspace: Option<WeakEntity<Workspace>>,
     focus: bool,
+    restoring: bool,
     cx: &mut AsyncApp,
 ) -> Result<(
     WindowHandle<MultiWorkspace>,
@@ -12457,7 +12461,12 @@ async fn open_remote_project_inner(
 
     // Quit can save this workspace as soon as it is active,
     // so attach the saved tabs in the same update.
-    let (workspace, open_items_task) = window.update(cx, |multi_workspace, window, cx| {
+    let restored = window.update(cx, |multi_workspace, window, cx| {
+        // Connection setup and worktree creation yielded. The user may have picked
+        // a different workspace while the remote project was loading.
+        if restoring && !multi_workspace.is_active_restore_placeholder() {
+            return None;
+        }
         let new_workspace = cx.new(|cx| {
             let mut workspace = Workspace::new(Some(workspace_id), project, app_state, window, cx);
             workspace.keeps_saved_state_while_restoring = multi_workspace.has_pending_restore();
@@ -12470,7 +12479,9 @@ async fn open_remote_project_inner(
             workspace
         });
 
-        if let Some(project_group_key) = provisional_project_group_key {
+        if restoring {
+            multi_workspace.activate_restored_workspace(new_workspace.clone(), window, cx);
+        } else if let Some(project_group_key) = provisional_project_group_key {
             multi_workspace.activate_provisional_workspace(
                 new_workspace.clone(),
                 project_group_key,
@@ -12495,8 +12506,14 @@ async fn open_remote_project_inner(
             )
         });
 
-        (new_workspace, open_items_task)
+        Some((new_workspace, open_items_task))
     })?;
+    let Some((workspace, open_items_task)) = restored else {
+        finish_workspace_restore(window, cx).await?;
+        let workspace =
+            window.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())?;
+        return Ok((window, workspace, Vec::new()));
+    };
 
     if let Some(local_id) = preserved_local_id {
         // REVIEW: The remote restore now owns the saved session state. Give the original
