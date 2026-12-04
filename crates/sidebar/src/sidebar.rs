@@ -8250,6 +8250,21 @@ impl WorkspaceSidebar for Sidebar {
         self.cycle_thread_impl(forward, window, cx);
     }
 
+    fn import_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An open switcher may be previewing another workspace, and its
+        // focus-loss handler would switch back once the modal takes focus,
+        // hiding the modal. Dismiss it first so it restores the original
+        // workspace and focus, then open the modal there.
+        if let Some(thread_switcher) = self.thread_switcher.clone() {
+            thread_switcher.update(cx, |thread_switcher, cx| thread_switcher.dismiss(cx));
+            cx.defer_in(window, |this, window, cx| {
+                this.show_thread_import_modal("action", window, cx);
+            });
+            return;
+        }
+        self.show_thread_import_modal("action", window, cx);
+    }
+
     fn serialized_state(&self, _cx: &App) -> Option<String> {
         let serialized = SerializedSidebar {
             width: self.width_set_by_user.then(|| f32::from(self.width)),

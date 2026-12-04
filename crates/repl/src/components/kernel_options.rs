@@ -5,6 +5,7 @@ use crate::repl_store::ReplStore;
 use gpui::{AnyView, DismissEvent, FontWeight, SharedString, Task};
 use picker::{Picker, PickerDelegate};
 use project::WorktreeId;
+use std::rc::Rc;
 use std::sync::Arc;
 use ui::{ListItem, ListItemSpacing, PopoverMenu, PopoverMenuHandle, PopoverTrigger, prelude::*};
 
@@ -143,7 +144,7 @@ pub struct KernelPickerDelegate {
     filtered_entries: Vec<KernelPickerEntry>,
     selected_kernelspec: Option<KernelSpecification>,
     selected_index: usize,
-    on_select: OnSelect,
+    on_select: Rc<dyn Fn(KernelSpecification, &mut Window, &mut App)>,
 }
 
 impl<T, TT> KernelSelector<T, TT>
@@ -445,40 +446,45 @@ where
     T: PopoverTrigger + ButtonCommon,
     TT: Fn(&mut Window, &mut App) -> AnyView + 'static,
 {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let store = ReplStore::global(cx);
         store.update(cx, |store, cx| store.ensure_kernelspecs(cx));
-        let store = store.read(cx);
-
-        let all_entries = build_grouped_entries(store, self.worktree_id);
-        let selected_kernelspec = store.active_kernelspec(self.worktree_id, None, cx);
-        let selected_index = all_entries
-            .iter()
-            .position(|entry| {
-                if let KernelPickerEntry::Kernel { spec, .. } = entry {
-                    selected_kernelspec.as_ref() == Some(spec)
-                } else {
-                    false
-                }
-            })
-            .unwrap_or_else(|| KernelPickerDelegate::first_selectable_index(&all_entries));
-
-        let delegate = KernelPickerDelegate {
-            on_select: self.on_select,
-            all_entries: all_entries.clone(),
-            filtered_entries: all_entries,
-            selected_kernelspec,
-            selected_index,
-        };
-
-        let picker_view = cx.new(|cx| {
-            Picker::list(delegate, window, cx)
-                .list_measure_all()
-                .popover()
-        });
+        let on_select: Rc<dyn Fn(KernelSpecification, &mut Window, &mut App)> =
+            self.on_select.into();
+        let worktree_id = self.worktree_id;
 
         PopoverMenu::new("kernel-switcher")
-            .menu(move |_window, _cx| Some(picker_view.clone()))
+            .menu(move |window, cx| {
+                let store = ReplStore::global(cx);
+                let store = store.read(cx);
+
+                let all_entries = build_grouped_entries(store, worktree_id);
+                let selected_kernelspec = store.active_kernelspec(worktree_id, None, cx);
+                let selected_index = all_entries
+                    .iter()
+                    .position(|entry| {
+                        if let KernelPickerEntry::Kernel { spec, .. } = entry {
+                            selected_kernelspec.as_ref() == Some(spec)
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or_else(|| KernelPickerDelegate::first_selectable_index(&all_entries));
+
+                let delegate = KernelPickerDelegate {
+                    on_select: on_select.clone(),
+                    all_entries: all_entries.clone(),
+                    filtered_entries: all_entries,
+                    selected_kernelspec,
+                    selected_index,
+                };
+
+                Some(cx.new(|cx| {
+                    Picker::list(delegate, window, cx)
+                        .list_measure_all()
+                        .popover()
+                }))
+            })
             .trigger_with_tooltip(self.trigger, self.tooltip)
             .attach(gpui::Anchor::BottomLeft)
             .when_some(self.handle, |menu, handle| menu.with_handle(handle))
