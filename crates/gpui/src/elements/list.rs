@@ -15,7 +15,7 @@ use crate::{
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
-use sum_tree::{Bias, Dimensions, SumTree};
+use sum_tree::{Bias, SumTree};
 
 type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
 
@@ -713,21 +713,20 @@ impl ListState {
             return None;
         }
 
-        let mut cursor = state.items.cursor::<Dimensions<Count, Height>>(());
+        let mut cursor = state.items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
 
-        let scroll_top = cursor.start().1.0 + scroll_top.offset_in_item;
+        let scroll_top = cursor.start().height + scroll_top.offset_in_item;
 
         cursor.seek_forward(&Count(ix), Bias::Right);
-        if let Some(&ListItem::Measured { size, .. }) = cursor.item() {
-            let &Dimensions(Count(count), Height(top), _) = cursor.start();
-            if count == ix {
-                let top = bounds.top() + top - scroll_top;
-                return Some(Bounds::from_corners(
-                    point(bounds.left() + padding.left, top),
-                    point(bounds.right() - padding.right, top + size.height),
-                ));
-            }
+        if let Some(&ListItem::Measured { size, .. }) = cursor.item()
+            && cursor.start().count == ix
+        {
+            let top = bounds.top() + cursor.start().height - scroll_top;
+            return Some(Bounds::from_corners(
+                point(bounds.left() + padding.left, top),
+                point(bounds.right() - padding.right, top + size.height),
+            ));
         }
         None
     }
@@ -1699,16 +1698,6 @@ impl<'a> sum_tree::Dimension<'a, ListItemSummary> for Count {
 
     fn add_summary(&mut self, summary: &'a ListItemSummary, _: ()) {
         self.0 += summary.count;
-    }
-}
-
-impl<'a> sum_tree::Dimension<'a, ListItemSummary> for Height {
-    fn zero(_cx: ()) -> Self {
-        Default::default()
-    }
-
-    fn add_summary(&mut self, summary: &'a ListItemSummary, _: ()) {
-        self.0 += summary.height;
     }
 }
 
