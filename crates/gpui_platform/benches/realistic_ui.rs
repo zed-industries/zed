@@ -13,7 +13,8 @@
 //!
 //! Each benchmark measures one kind of frame that dominates real use: a full
 //! refresh, a cursor blink, typing with a completion menu open, scrolling an editor,
-//! moving the selection in the file tree, streaming a chat reply, and hovering.
+//! moving the selection in the file tree, streaming a chat reply, hovering,
+//! drag-resizing the window, and zooming the font size.
 //! Set `GPUI_BENCH_SCENE_STATS=1` to print the scene's primitive counts.
 //!
 //! Text needs the platform's real text system: `--features bench-support` enables
@@ -718,6 +719,7 @@ struct Editor {
     untyped_line: Option<(usize, HighlightedLine)>,
     edits: usize,
     scrolls: usize,
+    font_size: f32,
     status_bar: Entity<StatusBar>,
 }
 
@@ -744,12 +746,17 @@ impl Editor {
             untyped_line: None,
             edits: 0,
             scrolls: 0,
+            font_size: BUFFER_FONT_SIZE,
             status_bar,
         }
     }
 
+    fn line_height(&self) -> f32 {
+        self.font_size * (BUFFER_LINE_HEIGHT / BUFFER_FONT_SIZE)
+    }
+
     fn visible_line_count(&self, window: &Window) -> usize {
-        (window.viewport_size().height / px(BUFFER_LINE_HEIGHT)).ceil() as usize
+        (window.viewport_size().height / px(self.line_height())).ceil() as usize
     }
 
     /// Undoes the current burst of typing and starts the next one on `row`, so
@@ -858,6 +865,7 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let line_height = self.line_height();
         let visible = self.scroll_top
             ..(self.scroll_top + self.visible_line_count(window)).min(self.lines.len());
         let cursor = self.cursor;
@@ -874,8 +882,8 @@ impl Render for Editor {
             .overflow_hidden()
             .bg(Theme::editor())
             .font_family(BUFFER_FONT)
-            .text_size(px(BUFFER_FONT_SIZE))
-            .line_height(px(BUFFER_LINE_HEIGHT))
+            .text_size(px(self.font_size))
+            .line_height(px(line_height))
             .cursor(gpui::CursorStyle::IBeam)
             .on_mouse_down(gpui::MouseButton::Left, |_, _, _| {})
             .on_mouse_move(|_, _, _| {})
@@ -892,7 +900,7 @@ impl Render for Editor {
                     .children(visible.clone().map(|row| {
                         div()
                             .relative()
-                            .h(px(BUFFER_LINE_HEIGHT))
+                            .h(px(line_height))
                             .flex()
                             .justify_end()
                             .when(row == cursor.0, |this| this.text_color(Theme::text()))
@@ -922,7 +930,7 @@ impl Render for Editor {
                         let line = &self.lines[row];
                         div()
                             .relative()
-                            .h(px(BUFFER_LINE_HEIGHT))
+                            .h(px(line_height))
                             .flex_none()
                             .whitespace_nowrap()
                             .when(row == cursor.0, |this| this.bg(Theme::surface()))
@@ -968,7 +976,7 @@ impl Render for Editor {
                                         anchored()
                                             .position(point(
                                                 px(cursor.1 as f32 * 9.),
-                                                px(BUFFER_LINE_HEIGHT),
+                                                px(line_height),
                                             ))
                                             .snap_to_window_with_margin(px(8.))
                                             .child(self.render_completions()),
@@ -1442,6 +1450,8 @@ struct Workspace {
     panes: Vec<Entity<Pane>>,
     agent_panel: Entity<AgentPanel>,
     status_bar: Entity<StatusBar>,
+    ui_font_size: f32,
+    zooms: usize,
 }
 
 impl Workspace {
@@ -1480,11 +1490,27 @@ impl Workspace {
             panes,
             agent_panel: cx.new(|_| AgentPanel::new(0x2545_f491)),
             status_bar,
+            ui_font_size: 15.,
+            zooms: 0,
         }
     }
 
     fn editor(&self, cx: &App) -> Entity<Editor> {
         self.panes[0].read(cx).editor.clone()
+    }
+
+    fn set_font_size(&mut self, font_size: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui_font_size = font_size;
+        self.zooms += 1;
+        for pane in &self.panes {
+            let editor = pane.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.font_size = font_size;
+                cx.notify();
+            });
+        }
+        window.refresh();
+        cx.notify();
     }
 }
 
@@ -1495,7 +1521,10 @@ fn cached(view: impl Into<AnyView>) -> AnyElement {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let right_dock_width = ((f32::from(window.viewport_size().width) - WINDOW_WIDTH) * 0.25
+            + RIGHT_DOCK_WIDTH)
+            .clamp(280., RIGHT_DOCK_WIDTH);
         div()
             .id("workspace")
             .key_context("Workspace")
@@ -1504,7 +1533,7 @@ impl Render for Workspace {
             .size_full()
             .bg(Theme::background())
             .font_family(UI_FONT)
-            .text_size(px(15.))
+            .text_size(px(self.ui_font_size))
             .text_color(Theme::text())
             .on_action(|_: &gpui::NoAction, _, _| {})
             .on_mouse_move(|_, _, _| {})
@@ -1597,7 +1626,7 @@ impl Render for Workspace {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(RIGHT_DOCK_WIDTH))
+                            .w(px(right_dock_width))
                             .h_full()
                             .border_l_1()
                             .border_color(Theme::border())
@@ -1617,6 +1646,8 @@ enum Scenario {
     ProjectPanelNavigation,
     AgentStreaming,
     Hover,
+    WindowResize,
+    FontZoom,
 }
 
 impl fmt::Display for Scenario {
@@ -1629,6 +1660,8 @@ impl fmt::Display for Scenario {
             Scenario::ProjectPanelNavigation => "project-panel-navigation",
             Scenario::AgentStreaming => "agent-streaming",
             Scenario::Hover => "hover",
+            Scenario::WindowResize => "window-resize",
+            Scenario::FontZoom => "font-zoom",
         })
     }
 }
@@ -1642,7 +1675,24 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::ProjectPanelNavigation,
         Scenario::AgentStreaming,
         Scenario::Hover,
+        Scenario::WindowResize,
+        Scenario::FontZoom,
     ]
+}
+
+fn resize_viewport(step: usize) -> gpui::Size<gpui::Pixels> {
+    let phase = step % 32;
+    let delta = if phase < 16 { phase } else { 32 - phase } as f32;
+    size(
+        px(WINDOW_WIDTH - delta * 24.),
+        px(WINDOW_HEIGHT - delta * 12.),
+    )
+}
+
+fn zoom_font_size(step: usize) -> f32 {
+    let phase = step % 18;
+    let delta = if phase < 9 { phase } else { 18 - phase } as f32;
+    11. + delta
 }
 
 /// Mouse positions that sweep over project panel rows and tabs, as a pointer
@@ -1723,7 +1773,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
 
     let mut step = 0usize;
     match scenario {
-        Scenario::FullRefresh => cx.bench_renderer(workspace, |_, window, cx| {
+        Scenario::FullRefresh => cx.bench_renderer(workspace.clone(), |_, window, cx| {
             step += 1;
             window.refresh();
             cx.notify();
@@ -1758,7 +1808,7 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
             agent_panel.stream_word();
             cx.notify();
         }),
-        Scenario::Hover => cx.bench_renderer(workspace, |_, window, cx| {
+        Scenario::Hover => cx.bench_renderer(workspace.clone(), |_, window, cx| {
             step += 1;
             window.dispatch_event(
                 PlatformInput::MouseMove(MouseMoveEvent {
@@ -1769,16 +1819,29 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
                 cx,
             );
         }),
+        Scenario::WindowResize => window.bench_window(|window| {
+            step += 1;
+            window.simulate_resize(resize_viewport(step));
+        }),
+        Scenario::FontZoom => cx.bench_renderer(workspace.clone(), |workspace, window, cx| {
+            step += 1;
+            workspace.set_font_size(zoom_font_size(step), window, cx);
+        }),
     }
 
     // Every measured iteration must have done its scenario's work exactly once.
     assert!(step > 0, "no iterations were measured");
-    window.update(|_, cx| {
+    window.update(|window, cx| {
         let completed = match scenario {
             Scenario::Typing => editor.read(cx).edits,
             Scenario::EditorScroll => editor.read(cx).scrolls,
             Scenario::ProjectPanelNavigation => project_panel.read(cx).navigations,
             Scenario::AgentStreaming => agent_panel.read(cx).streamed_words,
+            Scenario::FontZoom => workspace.read(cx).zooms,
+            Scenario::WindowResize => {
+                assert_eq!(window.viewport_size(), resize_viewport(step));
+                step
+            }
             Scenario::FullRefresh | Scenario::CursorBlink | Scenario::Hover => step,
         };
         assert_eq!(completed, step, "{scenario} skipped or repeated work");
