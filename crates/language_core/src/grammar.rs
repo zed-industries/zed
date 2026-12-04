@@ -401,18 +401,20 @@ impl Grammar {
         queries: Vec<PendingQuery<'_>>,
         config: &mut LanguageConfig,
     ) -> Result<Self> {
-        let language = self.parseable_language()?;
         for PendingQuery {
             query_file,
             source,
             query,
         } in queries
         {
-            self = query
-                .unwrap_or_else(|| Query::new(&language, source))
-                .map_err(anyhow::Error::from)
-                .and_then(|query| self.with_compiled_query(query_file, query, config))
-                .with_context(|| format!("Error loading {}", query_file.file_name()))?;
+            self = match query {
+                Some(query) => query.map_err(anyhow::Error::from),
+                None => self
+                    .parseable_language()
+                    .and_then(|language| Ok(Query::new(&language, source)?)),
+            }
+            .and_then(|query| self.with_compiled_query(query_file, query, config))
+            .with_context(|| format!("Error loading {}", query_file.file_name()))?;
         }
         Ok(self)
     }
