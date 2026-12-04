@@ -12340,6 +12340,30 @@ pub(crate) mod tests {
             vec![14..19],
             "only the link label renders, so the destination must not match",
         );
+
+        thread.read_with(cx, |thread, cx| {
+            let markdown = thread
+                .entries()
+                .iter()
+                .find_map(|entry| match entry {
+                    AgentThreadEntry::AssistantMessage(message) => {
+                        message.chunks.iter().find_map(|chunk| match chunk {
+                            AssistantMessageChunk::Message { block, .. } => {
+                                block.markdowns().next()
+                            }
+                            AssistantMessageChunk::Thought { .. } => None,
+                        })
+                    }
+                    _ => None,
+                })
+                .expect("assistant message should have markdown");
+
+            assert_eq!(
+                markdown.read(cx).search_highlights(),
+                &[14..19],
+                "should only highlight the link label"
+            );
+        });
     }
 
     #[gpui::test]
