@@ -16684,9 +16684,11 @@ name = "settings_profile_selector"
 version = "0.1.0"
 dependencies = [
  "editor",
+ "fs",
  "fuzzy",
  "gpui",
  "menu",
+ "paths",
  "picker",
  "project",
  "serde_json",
