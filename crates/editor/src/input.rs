@@ -2080,20 +2080,33 @@ impl Editor {
 
                 if let Some(scope) = buffer.language_scope_at(selection.start) {
                     for (pair, enabled) in scope.brackets() {
-                        if !enabled || !pair.close {
+                        if !pair.close {
                             continue;
                         }
 
                         if buffer.contains_str_at(selection.start, &pair.end) {
                             let pair_start_len = pair.start.len();
-                            if buffer.contains_str_at(
-                                selection.start.saturating_sub_usize(pair_start_len),
-                                &pair.start,
-                            ) {
-                                selection.start -= pair_start_len;
-                                selection.end += pair.end.len();
+                            let pair_start = selection.start.saturating_sub_usize(pair_start_len);
+                            if buffer.contains_str_at(pair_start, &pair.start) {
+                                // A pair around the caret can be disabled in the caret's scope
+                                // when it is itself a string (e.g. an empty `""`). Accept it
+                                // if the pair is enabled just before its opening text.
+                                let enabled_before_pair = pair_start.0 == 0
+                                    || buffer
+                                        .language_scope_at(pair_start.saturating_sub_usize(1))
+                                        .is_some_and(|scope| {
+                                            scope.brackets().any(|(other, enabled)| {
+                                                enabled
+                                                    && other.start == pair.start
+                                                    && other.end == pair.end
+                                            })
+                                        });
+                                if enabled || enabled_before_pair {
+                                    selection.start -= pair_start_len;
+                                    selection.end += pair.end.len();
 
-                                return selection;
+                                    return selection;
+                                }
                             }
                         }
                     }
