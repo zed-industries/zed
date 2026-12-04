@@ -26,12 +26,6 @@ pub struct RunNpmSubcommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GlobalNpmRoot {
-    pub executable: PathBuf,
-    pub directory: PathBuf,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NpmVersion {
     pub node: PathBuf,
     pub npm: PathBuf,
@@ -44,7 +38,6 @@ pub enum ResourceCommand {
     InstallNpmPackages(InstallNpmPackages),
     LatestNpmPackageVersion(LatestNpmPackageVersion),
     RunNpmSubcommand(RunNpmSubcommand),
-    GlobalNpmRoot(GlobalNpmRoot),
     NpmVersion(NpmVersion),
 }
 
@@ -54,7 +47,6 @@ impl ResourceCommand {
             Self::NodeBinaryPath(_) => NpmCommandKind::BinaryPath,
             Self::InstallNpmPackages(_) => NpmCommandKind::Install,
             Self::LatestNpmPackageVersion(_) => NpmCommandKind::LatestVersion,
-            Self::GlobalNpmRoot(_) => NpmCommandKind::GlobalRoot,
             Self::NpmVersion(_) => NpmCommandKind::Version,
             Self::RunNpmSubcommand(command) if command.subcommand == "install" => {
                 NpmCommandKind::Install
@@ -65,12 +57,6 @@ impl ResourceCommand {
 
     pub fn description(&self) -> PermissionDescription {
         match self {
-            Self::GlobalNpmRoot(command) => PermissionDescription::default()
-                .emphasis("find globally installed npm packages")
-                .text(" with ")
-                .code(format!("{} root -g", command.executable.display()))
-                .text(" in ")
-                .code(command.directory.display().to_string()),
             Self::NpmVersion(command) => PermissionDescription::default()
                 .emphasis("validate the bundled npm runtime")
                 .text(" with ")

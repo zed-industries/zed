@@ -385,7 +385,6 @@ impl Render for ResourceApprovalNotification {
                                         NpmCommandKind::Install => "npm installs",
                                         NpmCommandKind::LatestVersion => "npm registry version lookups",
                                         NpmCommandKind::BinaryPath => "Node.js executable path lookups",
-                                        NpmCommandKind::GlobalRoot => "npm global package-directory lookups (npm root -g)",
                                         NpmCommandKind::Version => "bundled npm version checks (npm --version)",
                                         NpmCommandKind::Run => "other npm subcommands",
                                     };

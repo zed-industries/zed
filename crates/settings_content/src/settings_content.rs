@@ -66,7 +66,6 @@ pub enum NpmCommandKind {
     Install,
     BinaryPath,
     LatestVersion,
-    GlobalRoot,
     Version,
     Run,
 }
