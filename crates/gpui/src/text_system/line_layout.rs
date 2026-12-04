@@ -1,10 +1,11 @@
 use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
-use collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
 use smallvec::SmallVec;
 use std::{
     borrow::Borrow,
     cell::RefCell,
+    cmp,
     hash::{Hash, Hasher},
     ops::Range,
     sync::{
@@ -38,7 +39,194 @@ pub struct ShapedRun {
     /// The font id for this run
     pub font_id: FontId,
     /// The glyphs that make up this run
-    pub glyphs: Vec<ShapedGlyph>,
+    pub glyphs: ShapedGlyphs,
+}
+
+/// Glyphs in paint order, with the order of their source byte indices recorded.
+#[derive(Clone, Debug, Default)]
+pub struct ShapedGlyphs {
+    glyphs: Vec<ShapedGlyph>,
+    order: GlyphIndexOrder,
+}
+
+/// Order of source byte indices when visiting glyphs in paint order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GlyphIndexOrder {
+    /// The sequence is empty or all indices are equal.
+    #[default]
+    Constant,
+    /// Indices never decrease, and at least one pair increases.
+    Ascending,
+    /// Indices never increase, and at least one pair decreases.
+    Descending,
+    /// Indices both increase and decrease.
+    Unordered,
+}
+
+impl GlyphIndexOrder {
+    fn between(first: usize, second: usize) -> Self {
+        match first.cmp(&second) {
+            cmp::Ordering::Less => Self::Ascending,
+            cmp::Ordering::Equal => Self::Constant,
+            cmp::Ordering::Greater => Self::Descending,
+        }
+    }
+
+    fn combine(self, other: Self) -> Self {
+        use GlyphIndexOrder::{Ascending, Constant, Descending, Unordered};
+        match (self, other) {
+            (Constant, order) | (order, Constant) => order,
+            (Ascending, Ascending) => Ascending,
+            (Descending, Descending) => Descending,
+            (Ascending, Descending | Unordered)
+            | (Descending, Ascending | Unordered)
+            | (Unordered, Ascending | Descending | Unordered) => Unordered,
+        }
+    }
+}
+
+impl ShapedGlyphs {
+    /// Reuse a glyph buffer, scanning its indices in paint order to classify their order.
+    pub fn from_vec(glyphs: Vec<ShapedGlyph>) -> Self {
+        let mut order = GlyphIndexOrder::Constant;
+        for pair in glyphs.windows(2) {
+            order = order.combine(GlyphIndexOrder::between(pair[0].index, pair[1].index));
+            if order == GlyphIndexOrder::Unordered {
+                break;
+            }
+        }
+        Self { glyphs, order }
+    }
+
+    /// Create an empty sequence with room for at least `capacity` glyphs.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            glyphs: Vec::with_capacity(capacity),
+            order: GlyphIndexOrder::Constant,
+        }
+    }
+
+    /// Recover the glyph buffer for edits that may change its order.
+    pub fn into_vec(self) -> Vec<ShapedGlyph> {
+        self.glyphs
+    }
+
+    pub(crate) fn positions_mut(&mut self) -> impl Iterator<Item = &mut Point<Pixels>> {
+        self.glyphs.iter_mut().map(|glyph| &mut glyph.position)
+    }
+
+    /// Append a glyph in paint order.
+    pub fn push(&mut self, glyph: ShapedGlyph) {
+        if let Some(last) = self.last() {
+            self.order = self
+                .order
+                .combine(GlyphIndexOrder::between(last.index, glyph.index));
+        }
+        self.glyphs.push(glyph);
+    }
+
+    /// Move another sequence of glyphs onto the end of this one.
+    pub fn append(&mut self, other: &mut Self) {
+        if let (Some(last), Some(first)) = (self.last(), other.first()) {
+            self.order = self
+                .order
+                .combine(GlyphIndexOrder::between(last.index, first.index));
+        }
+        self.order = self.order.combine(std::mem::take(&mut other.order));
+        self.glyphs.append(&mut other.glyphs);
+    }
+
+    /// Move a segment's glyphs into the coordinate space of its containing line.
+    pub fn translate(&mut self, text_offset: usize, x_offset: Pixels) {
+        for glyph in &mut self.glyphs {
+            glyph.index += text_offset;
+            glyph.position.x += x_offset;
+        }
+    }
+
+    fn split_at_index(&self, byte_index: usize, x_offset: Pixels) -> (Self, Self) {
+        let rebase = |glyph: &ShapedGlyph| ShapedGlyph {
+            index: glyph.index - byte_index,
+            position: point(glyph.position.x - x_offset, glyph.position.y),
+            ..*glyph
+        };
+        let (left, right) = match self.order {
+            GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending => {
+                self.split_at(self.partition_point(|glyph| glyph.index < byte_index))
+            }
+            GlyphIndexOrder::Descending => {
+                let (right, left) =
+                    self.split_at(self.partition_point(|glyph| glyph.index >= byte_index));
+                (left, right)
+            }
+            GlyphIndexOrder::Unordered => {
+                let mut left = Self::default();
+                let mut right = Self::default();
+                for glyph in self.iter() {
+                    if glyph.index < byte_index {
+                        left.push(glyph.clone());
+                    } else {
+                        right.push(rebase(glyph));
+                    }
+                }
+                return (left, right);
+            }
+        };
+        let order = |slice: &[ShapedGlyph]| {
+            if slice.first().map(|g| g.index) == slice.last().map(|g| g.index) {
+                GlyphIndexOrder::Constant
+            } else {
+                self.order
+            }
+        };
+        (
+            Self {
+                glyphs: left.to_vec(),
+                order: order(left),
+            },
+            Self {
+                glyphs: right.iter().map(rebase).collect(),
+                order: order(right),
+            },
+        )
+    }
+}
+
+impl std::ops::Deref for ShapedGlyphs {
+    type Target = [ShapedGlyph];
+
+    fn deref(&self) -> &Self::Target {
+        &self.glyphs
+    }
+}
+
+impl FromIterator<ShapedGlyph> for ShapedGlyphs {
+    fn from_iter<T: IntoIterator<Item = ShapedGlyph>>(iter: T) -> Self {
+        let iter = iter.into_iter();
+        let mut result = Self::with_capacity(iter.size_hint().0);
+        for glyph in iter {
+            result.push(glyph);
+        }
+        result
+    }
+}
+
+impl<'a> IntoIterator for &'a ShapedGlyphs {
+    type Item = &'a ShapedGlyph;
+    type IntoIter = std::slice::Iter<'a, ShapedGlyph>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for ShapedGlyphs {
+    type Item = ShapedGlyph;
+    type IntoIter = std::vec::IntoIter<ShapedGlyph>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.glyphs.into_iter()
+    }
 }
 
 /// A single glyph, ready to paint.
@@ -144,25 +332,16 @@ impl LineLayout {
         let mut right_runs = Vec::new();
 
         for run in &self.runs {
-            let split_pos = run.glyphs.partition_point(|g| g.index < byte_index);
+            let (left_glyphs, right_glyphs) = run.glyphs.split_at_index(byte_index, x_offset);
 
-            if split_pos > 0 {
+            if !left_glyphs.is_empty() {
                 left_runs.push(ShapedRun {
                     font_id: run.font_id,
-                    glyphs: run.glyphs[..split_pos].to_vec(),
+                    glyphs: left_glyphs,
                 });
             }
 
-            if split_pos < run.glyphs.len() {
-                let right_glyphs = run.glyphs[split_pos..]
-                    .iter()
-                    .map(|g| ShapedGlyph {
-                        id: g.id,
-                        position: point(g.position.x - x_offset, g.position.y),
-                        index: g.index - byte_index,
-                        is_emoji: g.is_emoji,
-                    })
-                    .collect();
+            if !right_glyphs.is_empty() {
                 right_runs.push(ShapedRun {
                     font_id: run.font_id,
                     glyphs: right_glyphs,
@@ -783,19 +962,19 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
     let mut last_base_actual_x = px(0.);
 
     for run in layout.runs.iter_mut() {
-        for glyph in run.glyphs.iter_mut() {
-            let shaped_x = glyph.position.x;
+        for position in run.glyphs.positions_mut() {
+            let shaped_x = position.x;
 
             if shaped_x > last_base_shaped_x + force_width * 0.5 {
                 let forced_x = glyph_pos * force_width;
                 if (shaped_x - forced_x).abs() > px(1.) {
-                    glyph.position.x = forced_x;
+                    position.x = forced_x;
                 }
                 last_base_shaped_x = shaped_x;
-                last_base_actual_x = glyph.position.x;
+                last_base_actual_x = position.x;
                 glyph_pos += 1;
             } else {
-                glyph.position.x = last_base_actual_x + (shaped_x - last_base_shaped_x);
+                position.x = last_base_actual_x + (shaped_x - last_base_shaped_x);
             }
         }
     }
@@ -943,6 +1122,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn split_preserves_glyph_order_across_run_joins() {
+        for indices in [
+            [1, 1, 1, 1],
+            [0, 0, 2, 3],
+            [3, 1, 1, 0],
+            [1, 3, 0, 2],
+            [0, 2, 1, 0],
+        ] {
+            let source: Vec<_> = indices
+                .iter()
+                .enumerate()
+                .map(|(x, &index)| glyph_at(x as f32, index))
+                .collect();
+            for join in 0..=source.len() {
+                let mut glyphs = ShapedGlyphs::from_vec(source[..join].to_vec());
+                let mut suffix = source[join..].iter().cloned().collect();
+                glyphs.append(&mut suffix);
+                assert_eq!(glyphs.order, ShapedGlyphs::from_vec(source.clone()).order);
+                assert_eq!(suffix.order, GlyphIndexOrder::Constant);
+                for split in 0..=4 {
+                    let (left, right) = glyphs.split_at_index(split, px(10.));
+                    for (half, is_right) in [(left, false), (right, true)] {
+                        assert_eq!(half.order, ShapedGlyphs::from_vec(half.to_vec()).order);
+                        let actual = half.iter().map(|g| (g.index, g.position.x));
+                        let expected = source
+                            .iter()
+                            .filter(|g| (g.index >= split) == is_right)
+                            .map(|g| {
+                                if is_right {
+                                    (g.index - split, g.position.x - px(10.))
+                                } else {
+                                    (g.index, g.position.x)
+                                }
+                            });
+                        assert!(
+                            actual.eq(expected),
+                            "indices={indices:?}, join={join}, split={split}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn make_layout(glyphs: Vec<ShapedGlyph>) -> LineLayout {
         LineLayout {
             font_size: px(16.),
@@ -951,7 +1175,7 @@ mod tests {
             descent: px(4.),
             runs: vec![ShapedRun {
                 font_id: FontId(0),
-                glyphs,
+                glyphs: ShapedGlyphs::from_vec(glyphs),
             }],
             len: 0,
         }

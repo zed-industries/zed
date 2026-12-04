@@ -281,6 +281,11 @@ impl TestApp {
         self.platform.opened_url.borrow().clone()
     }
 
+    /// Get the path that was opened via `cx.open_with_system()`.
+    pub fn opened_path(&self) -> Option<std::path::PathBuf> {
+        self.platform.opened_path.borrow().clone()
+    }
+
     /// Check if a file path prompt is pending.
     pub fn did_prompt_for_new_path(&self) -> bool {
         self.platform.did_prompt_for_new_path()

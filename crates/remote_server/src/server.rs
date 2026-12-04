@@ -1,5 +1,6 @@
 mod global_skills;
 mod headless_project;
+mod tcp;
 
 #[cfg(test)]
 mod remote_editing_tests;
@@ -13,9 +14,7 @@ use collections::HashMap;
 use extension::ExtensionHostProxy;
 use fs::{Fs, RealFs};
 use futures::{
-    AsyncRead, AsyncWrite, AsyncWriteExt, FutureExt, SinkExt,
-    channel::{mpsc, oneshot},
-    select, select_biased,
+    AsyncRead, AsyncWrite, AsyncWriteExt, FutureExt, SinkExt, channel::mpsc, select, select_biased,
 };
 use git::GitHostingProviderRegistry;
 use gpui::{App, AppContext as _, Context, Entity, UpdateGlobal as _};
@@ -23,9 +22,8 @@ use gpui_tokio::Tokio;
 use http_client::{Url, read_proxy_from_env};
 use language::LanguageRegistry;
 use net::async_net::{UnixListener, UnixStream};
-use node_runtime::{NodeBinaryOptions, NodeRuntime};
 use paths::logs_dir;
-use project::{project_settings::ProjectSettings, trusted_worktrees};
+use project::trusted_worktrees;
 use proto::CrashReport;
 use release_channel::{AppCommitSha, AppVersion, RELEASE_CHANNEL, ReleaseChannel};
 #[cfg(unix)]
@@ -88,6 +86,12 @@ pub enum Commands {
         identifier: String,
     },
     Version,
+    Tcp {
+        address: std::net::SocketAddr,
+        timeout: u64,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     #[cfg(unix)]
     Exec,
 }
@@ -116,6 +120,19 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
         } => execute_proxy(identifier, reconnect).context("running proxy on the remote server"),
         #[cfg(unix)]
         Commands::Exec => execute_command(),
+        Commands::Tcp {
+            address,
+            timeout,
+            command,
+        } => smol::block_on(tcp::proxy(
+            address,
+            std::time::Duration::from_millis(timeout),
+            &command,
+            smol::net::TcpStream::connect,
+            smol::Unblock::new(std::io::stdin()),
+            smol::Unblock::new(std::io::stdout()),
+            tcp::stdin_closed(),
+        )),
         Commands::Version => {
             let release_channel = *RELEASE_CHANNEL;
             match release_channel {
@@ -728,18 +745,13 @@ pub fn execute_run(
         .unwrap();
 
     #[cfg(unix)]
-    let shell_env_loaded_rx = {
-        let (shell_env_loaded_tx, shell_env_loaded_rx) = oneshot::channel();
-        app.background_executor()
-            .spawn(async {
-                util::load_login_shell_environment().await.log_err();
-                shell_env_loaded_tx.send(()).ok();
-            })
-            .detach();
-        Some(shell_env_loaded_rx)
+    let shell_env_loaded = {
+        app.background_executor().spawn(async {
+            util::load_login_shell_environment().await.log_err();
+        })
     };
     #[cfg(windows)]
-    let shell_env_loaded_rx: Option<oneshot::Receiver<()>> = None;
+    let shell_env_loaded = gpui::Task::ready(());
 
     let git_hosting_provider_registry = Arc::new(GitHostingProviderRegistry::new());
     let run = move |cx: &mut App| {
@@ -785,7 +797,7 @@ pub fn execute_run(
 
         let project = cx.new(|cx| {
             let fs = RealFs::new(None, cx.background_executor().clone());
-            let node_settings_rx = initialize_settings(session.clone(), fs.clone(), cx);
+            initialize_settings(session.clone(), fs.clone(), cx);
 
             let proxy_url = read_proxy_settings(cx);
 
@@ -805,8 +817,11 @@ pub fn execute_run(
                 )
             };
 
-            let node_runtime =
-                NodeRuntime::new(http_client.clone(), shell_env_loaded_rx, node_settings_rx);
+            let managed_resources = HeadlessProject::create_managed_resources(session.clone(), cx);
+            cx.set_http_client(http_client.clone());
+            cx.set_global(managed_resources::ShellEnvironmentLoaded(
+                shell_env_loaded.shared(),
+            ));
 
             let mut languages = LanguageRegistry::new(cx.background_executor().clone());
             languages.set_language_server_download_dir(paths::languages_dir().clone());
@@ -817,7 +832,7 @@ pub fn execute_run(
                     session: session.clone(),
                     fs,
                     http_client,
-                    node_runtime,
+                    managed_resources,
                     languages,
                     extension_host_proxy,
                     startup_time,
@@ -1311,11 +1326,7 @@ where
     }
 }
 
-fn initialize_settings(
-    session: AnyProtoClient,
-    fs: Arc<dyn Fs>,
-    cx: &mut App,
-) -> watch::Receiver<Option<NodeBinaryOptions>> {
+fn initialize_settings(session: AnyProtoClient, fs: Arc<dyn Fs>, cx: &mut App) {
     let (user_settings_file_rx, watcher_task) =
         watch_config_file(cx.background_executor(), fs, paths::settings_file().clone());
 
@@ -1345,39 +1356,6 @@ fn initialize_settings(
             }
         }
     });
-
-    let (mut tx, rx) = watch::channel(None);
-    let mut node_settings = None;
-    cx.observe_global::<SettingsStore>(move |cx| {
-        let new_node_settings = &ProjectSettings::get_global(cx).node;
-        if Some(new_node_settings) != node_settings.as_ref() {
-            log::info!("Got new node settings: {new_node_settings:?}");
-            let options = NodeBinaryOptions {
-                allow_path_lookup: !new_node_settings.ignore_system_version,
-                // TODO: Implement this setting
-                allow_binary_download: true,
-                use_paths: new_node_settings.path.as_ref().map(|node_path| {
-                    let node_path = PathBuf::from(shellexpand::tilde(node_path).as_ref());
-                    let npm_path = new_node_settings
-                        .npm_path
-                        .as_ref()
-                        .map(|path| PathBuf::from(shellexpand::tilde(&path).as_ref()));
-                    (
-                        node_path.clone(),
-                        npm_path.unwrap_or_else(|| {
-                            let base_path = PathBuf::new();
-                            node_path.parent().unwrap_or(&base_path).join("npm")
-                        }),
-                    )
-                }),
-            };
-            node_settings = Some(new_node_settings.clone());
-            tx.send(Some(options)).ok();
-        }
-    })
-    .detach();
-
-    rx
 }
 
 pub fn handle_settings_file_changes(

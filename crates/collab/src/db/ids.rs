@@ -70,9 +70,7 @@ id_type!(ChannelId);
 id_type!(ChannelMemberId);
 id_type!(ContactId);
 id_type!(ExtensionId);
-id_type!(FlagId);
 id_type!(FollowerId);
-id_type!(HostedProjectId);
 id_type!(MessageId);
 id_type!(NotificationId);
 id_type!(NotificationKindId);
@@ -82,7 +80,6 @@ id_type!(ReplicaId);
 id_type!(RoomId);
 id_type!(RoomParticipantId);
 id_type!(ServerId);
-id_type!(SignupId);
 id_type!(UserId);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, DeriveValueType)]

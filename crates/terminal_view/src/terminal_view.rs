@@ -3121,7 +3121,7 @@ mod tests {
             Project::remote(
                 remote_client,
                 params.client.clone(),
-                params.node_runtime.clone(),
+                params.managed_resources.clone(),
                 params.user_store.clone(),
                 params.languages.clone(),
                 params.fs.clone(),

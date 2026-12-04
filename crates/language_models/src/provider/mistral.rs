@@ -84,11 +84,6 @@ struct GlobalMistralLanguageModelProvider(Arc<MistralLanguageModelProvider>);
 impl Global for GlobalMistralLanguageModelProvider {}
 
 impl MistralLanguageModelProvider {
-    pub fn try_global(cx: &App) -> Option<&Arc<MistralLanguageModelProvider>> {
-        cx.try_global::<GlobalMistralLanguageModelProvider>()
-            .map(|this| &this.0)
-    }
-
     pub fn global(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
