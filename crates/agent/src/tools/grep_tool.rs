@@ -202,6 +202,7 @@ impl AgentTool for GrepTool {
             let mut skips_remaining = input.offset;
             let mut matches_found = 0;
             let mut has_more_matches = false;
+            let mut limit_reached = false;
 
             'outer: loop {
                 let search_result = futures::select! {
@@ -214,7 +215,7 @@ impl AgentTool for GrepTool {
                 let (buffer, ranges) = match search_result {
                     Some(SearchResult::Buffer { buffer, ranges }) => (buffer, ranges),
                     Some(SearchResult::LimitReached) => {
-                        has_more_matches = true;
+                        limit_reached = true;
                         break;
                     }
                     Some(SearchResult::WaitingForScan | SearchResult::Searching) => continue,
@@ -394,7 +395,11 @@ impl AgentTool for GrepTool {
                 );
             }
 
-            if matches_found == 0 {
+            if limit_reached {
+                Ok(format!(
+                    "Found {matches_found} matches, but the search limit was reached and later matches may be missing. Use a narrower regex or include_pattern to find them:\n{output}"
+                ))
+            } else if matches_found == 0 {
                 Ok("No matches found".into())
             } else if has_more_matches {
                 Ok(format!(
@@ -1143,6 +1148,37 @@ mod tests {
             assert_eq!(
                 result, expected,
                 "regex: {regex}, max_ancestor_lines: {max_ancestor_lines}, context_lines: {context_lines}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_grep_reports_truncated_search(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.executor().allow_parking();
+
+        let fs = FakeFs::new(cx.executor());
+        let text = "x".repeat(10_001) + &"\n".repeat(6) + "TAIL x";
+        fs.insert_tree(path!("/root"), json!({ "file.txt": text }))
+            .await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+
+        for (offset, expected_matches) in [(0, 1), (10_001, 0)] {
+            let input = GrepToolInput {
+                regex: "x".to_string(),
+                include_pattern: None,
+                offset,
+                case_sensitive: false,
+                max_ancestor_lines: default_max_ancestor_lines(),
+                context_lines: default_context_lines(),
+            };
+            let result = run_grep_tool(input, project.clone(), cx).await;
+            assert!(
+                result.starts_with(&format!(
+                    "Found {expected_matches} matches, but the search limit was reached"
+                )),
+                "offset {offset}: {}",
+                result.lines().next().unwrap_or_default()
             );
         }
     }

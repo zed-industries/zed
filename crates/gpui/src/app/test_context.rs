@@ -450,6 +450,11 @@ impl TestAppContext {
         self.test_platform.opened_url.borrow().clone()
     }
 
+    /// The path that was opened with cx.open_with_system() during this test.
+    pub fn opened_path(&self) -> Option<PathBuf> {
+        self.test_platform.opened_path.borrow().clone()
+    }
+
     /// Returns the application identity configured during this test.
     pub fn app_identity(&self) -> Option<(SharedString, SharedString)> {
         self.test_platform.app_identity()
@@ -1059,6 +1064,13 @@ impl VisualTestContext {
         self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
     }
 
+    /// Simulates a screen reader connecting to this window.
+    pub fn simulate_accessibility_activation(&mut self) {
+        self.test_window(self.window)
+            .simulate_accessibility_activation();
+        self.background_executor.run_until_parked();
+    }
+
     /// Draw an element to the window. Useful for simulating events or actions
     pub fn draw<E>(
         &mut self,
@@ -1319,6 +1331,17 @@ mod tests {
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
+
+    #[gpui::test]
+    async fn test_open_with_system_and_register_url_scheme(cx: &mut TestAppContext) {
+        let path = PathBuf::from("/tmp/zed-test-platform");
+        cx.update(|cx| cx.open_with_system(&path));
+        assert_eq!(cx.opened_path(), Some(path));
+
+        cx.update(|cx| cx.register_url_scheme("zed-test-platform"))
+            .await
+            .expect("register_url_scheme should be a no-op in tests");
+    }
 
     #[gpui::test]
     fn test_mobile_lifecycle_subscriptions(cx: &mut TestAppContext) {

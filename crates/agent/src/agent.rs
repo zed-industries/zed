@@ -3400,19 +3400,15 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
     fn set_title(
         &self,
         session_id: &acp_v2::SessionId,
-        cx: &App,
-    ) -> Option<Rc<dyn acp_thread::AgentSessionSetTitle>> {
-        self.0.read_with(cx, |agent, _cx| {
-            agent
-                .sessions
-                .get(session_id)
-                .filter(|s| !s.thread.read(cx).is_subagent())
-                .map(|session| {
-                    Rc::new(NativeAgentSessionSetTitle {
-                        thread: session.thread.clone(),
-                    }) as _
-                })
-        })
+        title: SharedString,
+        cx: &mut App,
+    ) -> Option<Task<Result<SharedString>>> {
+        let thread = self.0.read(cx).sessions.get(session_id)?.thread.clone();
+        if thread.read(cx).is_subagent() {
+            return None;
+        }
+        thread.update(cx, |thread, cx| thread.set_title(title.clone(), cx));
+        Some(Task::ready(Ok(title)))
     }
 
     fn session_list(&self, cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
@@ -3645,18 +3641,6 @@ impl acp_thread::AgentSessionTruncate for NativeAgentSessionTruncate {
                 .log_err();
             Ok(())
         })
-    }
-}
-
-struct NativeAgentSessionSetTitle {
-    thread: Entity<Thread>,
-}
-
-impl acp_thread::AgentSessionSetTitle for NativeAgentSessionSetTitle {
-    fn run(&self, title: SharedString, cx: &mut App) -> Task<Result<()>> {
-        self.thread
-            .update(cx, |thread, cx| thread.set_title(title, cx));
-        Task::ready(Ok(()))
     }
 }
 
