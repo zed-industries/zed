@@ -662,6 +662,13 @@ mod tests {
             serde_json::json!(["allowed", "denied", "prompt"])
         );
         let validator = jsonschema::validator_for(&schema).expect("valid schema");
+        for settings in [
+            serde_json::json!({}),
+            serde_json::json!({"experimental": {}}),
+            serde_json::json!({"experimental": {"permissions": {}}}),
+        ] {
+            assert!(validator.is_valid(&settings), "{settings}");
+        }
         for resource in [
             serde_json::json!("npm"),
             serde_json::json!({"kind":"npm", "payload":{"name":"node"}}),

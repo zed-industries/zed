@@ -446,6 +446,7 @@ pub struct SettingsContent {
     /// Configuration for Node-related features
     pub node: Option<NodeBinarySettings>,
 
+    #[serde(default)]
     pub experimental: ExperimentalSettingsContent,
 
     pub proxy: Option<String>,
