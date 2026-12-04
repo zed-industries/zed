@@ -13491,6 +13491,47 @@ async fn test_search_multiline_crlf(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_search_reports_limit_when_only_file_is_truncated(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({ "one.txt": "x\n".repeat(Search::MAX_SEARCH_RESULT_RANGES + 2) }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let query = SearchQuery::text(
+        "x",
+        false,
+        false,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let search_results = project.update(cx, |project, cx| project.search(query, cx));
+    let mut reported_matches = 0;
+    let mut limit_reached = false;
+    while let Ok(result) = search_results.rx.recv().await {
+        match result {
+            SearchResult::Buffer { ranges, .. } => reported_matches += ranges.len(),
+            SearchResult::LimitReached => limit_reached = true,
+            SearchResult::WaitingForScan | SearchResult::Searching => {}
+        }
+    }
+
+    assert_eq!(reported_matches, Search::MAX_SEARCH_RESULT_RANGES + 1);
+    assert!(
+        limit_reached,
+        "Truncating the only matching file should report that the limit was reached"
+    );
+}
+
+#[gpui::test]
 async fn test_search_with_inclusions(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
