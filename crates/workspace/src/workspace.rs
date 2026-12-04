@@ -2619,9 +2619,6 @@ impl Workspace {
             }
         }
         for (source, panel_name, item) in dock_items {
-            source.update(cx, |pane, cx| {
-                pane.remove_item(item.item_id(), false, false, window, cx);
-            });
             // REVIEW: Keep the live item accessible in the center if its panel is unavailable
             // in the restored workspace.
             let pane = self
@@ -2629,9 +2626,8 @@ impl Workspace {
                 .find(|panel| panel.persistent_name() == panel_name)
                 .and_then(|panel| panel.pane(cx))
                 .unwrap_or_else(|| self.active_pane.clone());
-            pane.update(cx, |pane, cx| {
-                pane.append_restored_item(item, false, window, cx);
-            });
+
+            Pane::move_restored_item(&source, &pane, item, false, window, cx);
         }
     }
 

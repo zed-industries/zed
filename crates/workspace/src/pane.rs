@@ -1211,7 +1211,34 @@ impl Pane {
         }
     }
 
-    pub(crate) fn append_restored_item(
+    pub(crate) fn move_restored_item(
+        source: &Entity<Self>,
+        destination: &Entity<Self>,
+        item: Box<dyn ItemHandle>,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let item_id = item.item_id();
+        let path = source.update(cx, |pane, cx| {
+            pane.remove_item(item_id, false, false, window, cx);
+            pane.nav_history.path_for_item(item_id)
+        });
+        destination.update(cx, |pane, cx| {
+            // REVIEW: The source worktree may be absent from the destination project.
+            // Retain the absolute path so navigation can reopen the file after closing it.
+            if let Some(path) = path {
+                pane.nav_history
+                    .0
+                    .lock()
+                    .paths_by_item
+                    .insert(item_id, path);
+            }
+            pane.append_restored_item(item, activate, window, cx);
+        });
+    }
+
+    fn append_restored_item(
         &mut self,
         item: Box<dyn ItemHandle>,
         activate: bool,
@@ -6155,6 +6182,43 @@ mod tests {
             pane.unpin_tab_at(ix, window, cx);
         });
         assert_item_labels(&pane, ["C", "A", "B*"], cx);
+    }
+
+    #[gpui::test]
+    async fn test_moving_restored_item_retains_navigation_path(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let source = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let destination = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_pane(source.clone(), SplitDirection::Right, window, cx)
+        });
+        let absolute_path = PathBuf::from(util::path!("/placeholder/draft.txt"));
+        let (item, project_path) = source.update_in(cx, |pane, window, cx| {
+            let project_item = TestProjectItem::new_dirty(7, "draft.txt", cx);
+            let item: Box<dyn ItemHandle> =
+                Box::new(cx.new(|cx| TestItem::new(cx).with_project_items(&[project_item])));
+            let project_path = item.project_path(cx).unwrap();
+            pane.append_restored_item(item.clone(), true, window, cx);
+            pane.nav_history.0.lock().paths_by_item.insert(
+                item.item_id(),
+                (project_path.clone(), Some(absolute_path.clone())),
+            );
+            (item, project_path)
+        });
+        let item_id = item.item_id();
+
+        cx.update(|window, cx| {
+            Pane::move_restored_item(&source, &destination, item, true, window, cx);
+        });
+        destination.update_in(cx, |pane, window, cx| {
+            pane.remove_item(item_id, false, false, window, cx);
+            assert_eq!(
+                pane.nav_history.path_for_item(item_id),
+                Some((project_path, Some(absolute_path)))
+            );
+        });
     }
 
     #[gpui::test]

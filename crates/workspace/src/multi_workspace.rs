@@ -1522,13 +1522,8 @@ impl MultiWorkspace {
             .collect::<Vec<_>>();
         let destination = restored.read(cx).active_pane().clone();
         for (pane, item) in edits {
-            let item_id = item.item_id();
-            pane.update(cx, |pane, cx| {
-                pane.remove_item(item_id, false, false, window, cx)
-            });
-            destination.update(cx, |pane, cx| {
-                pane.append_restored_item(item, active_item_id == Some(item_id), window, cx);
-            });
+            let activate = active_item_id == Some(item.item_id());
+            crate::Pane::move_restored_item(&pane, &destination, item, activate, window, cx);
         }
     }
 
