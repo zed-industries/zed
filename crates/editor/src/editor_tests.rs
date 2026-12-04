@@ -37053,33 +37053,42 @@ fn test_run_indicators_after_edit_before_runnables_refresh(cx: &mut TestAppConte
         buffer.update(cx, |buffer, cx| {
             buffer.edit([(0..0, "\n".repeat(10))], None, cx)
         });
-        let anchor = old_snapshot.anchor_before(Point::new(2, 0));
-        editor.insert_runnables(&old_snapshot, (buffer_id, 2), runnable(anchor), cx);
+        for row in [2, 4] {
+            let anchor = old_snapshot.anchor_before(Point::new(row, 0));
+            editor.insert_runnables(&old_snapshot, (buffer_id, row), runnable(anchor), cx);
+        }
 
         let snapshot = editor.snapshot(window, cx);
         let rows =
             editor.active_run_indicators(Point::new(10, 0)..Point::new(15, 0), &snapshot, cx);
-        assert_eq!(rows, HashSet::from_iter([DisplayRow(12)]));
+        assert_eq!(rows, HashSet::from_iter([DisplayRow(12), DisplayRow(14)]));
 
-        // Rows of the current version don't make the older rows current.
+        // A refresh of the edited buffer replaces those rows. Rows are looked up by row: row 16
+        // is skipped, though its anchor is in the range.
         let new_snapshot = editor.buffer().read(cx).snapshot(cx);
-        let anchor = new_snapshot.anchor_before(Point::new(15, 0));
-        editor.insert_runnables(&new_snapshot, (buffer_id, 15), runnable(anchor), cx);
-
-        let snapshot = editor.snapshot(window, cx);
-        let rows =
-            editor.active_run_indicators(Point::new(10, 0)..Point::new(15, 0), &snapshot, cx);
-        assert_eq!(rows, HashSet::from_iter([DisplayRow(12), DisplayRow(15)]));
-
-        // After a refresh, rows are current and are looked up by row.
-        editor.clear_runnables(Some(buffer_id));
-        for row in [12, 15, 16] {
-            let anchor = new_snapshot.anchor_before(Point::new(row, 0));
+        for (row, anchor_row) in [(13, 13), (15, 15), (16, 14)] {
+            let anchor = new_snapshot.anchor_before(Point::new(anchor_row, 0));
             editor.insert_runnables(&new_snapshot, (buffer_id, row), runnable(anchor), cx);
         }
+        assert!(editor.runnables.runnables((buffer_id, 2)).is_none());
         let rows =
-            editor.active_run_indicators(Point::new(12, 0)..Point::new(15, 0), &snapshot, cx);
-        assert_eq!(rows, HashSet::from_iter([DisplayRow(12), DisplayRow(15)]));
+            editor.active_run_indicators(Point::new(13, 0)..Point::new(15, 0), &snapshot, cx);
+        assert_eq!(rows, HashSet::from_iter([DisplayRow(13), DisplayRow(15)]));
+
+        // An undone edit changes the version but not the text: a refresh keeps the rows.
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "a")], None, cx);
+            buffer.undo(cx);
+        });
+        let new_snapshot = editor.buffer().read(cx).snapshot(cx);
+        let anchor = new_snapshot.anchor_before(Point::new(16, 0));
+        editor.insert_runnables(&new_snapshot, (buffer_id, 16), runnable(anchor), cx);
+        let version = buffer.read(cx).version();
+        assert!(editor.runnables.has_cached(buffer_id, &version));
+        let snapshot = editor.snapshot(window, cx);
+        let rows =
+            editor.active_run_indicators(Point::new(13, 0)..Point::new(15, 0), &snapshot, cx);
+        assert_eq!(rows, HashSet::from_iter([DisplayRow(13), DisplayRow(15)]));
     });
 }
 

@@ -711,21 +711,18 @@ impl Editor {
             return;
         }
         // The buffer may have changed since the row was computed.
-        let Some(version) = snapshot
-            .buffer_for_id(buffer_id)
-            .map(|buffer| buffer.version())
-        else {
+        let Some(buffer) = snapshot.buffer_for_id(buffer_id) else {
             return;
         };
-        let (old_version, tasks) = self.runnables.runnables.entry(buffer_id).or_default();
-        if old_version.changed_since(version) {
+        let (version, tasks) = self.runnables.runnables.entry(buffer_id).or_default();
+        if version.changed_since(buffer.version()) {
             return;
         }
-        // Keep the oldest version of the stored rows: `runnables_in_rows` trusts rows only while
-        // the buffer is still at that version.
-        if tasks.is_empty() {
-            *old_version = version.clone();
+        // Stored rows share one version: rows computed before an edit give way to newer ones.
+        if !tasks.is_empty() && buffer.has_edits_since(version) {
+            tasks.clear();
         }
+        *version = buffer.version().clone();
         tasks.insert(row, new_tasks);
     }
 
