@@ -19701,6 +19701,122 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_subagent_card_offers_a_pending_ask_user_to_answer_from_the_parent(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let root_view = active_thread(&conversation_view, cx);
+        let (root, conversation) = root_view.read_with(cx, |view, _| {
+            (view.thread.clone(), view.conversation.clone())
+        });
+        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
+        let child_session_id = acp_v2::SessionId::new("asking-child");
+        let child_view = conversation_view.update_in(cx, |view, window, cx| {
+            let child = create_test_acp_thread(
+                Some(root_session_id.clone()),
+                child_session_id.0.as_ref(),
+                Rc::new(StubAgentConnection::new()),
+                view.project.clone(),
+                cx,
+            );
+            conversation.update(cx, |conversation, cx| {
+                conversation.register_thread(child.clone(), cx);
+            });
+            let child_view =
+                view.new_thread_view(child, conversation.clone(), false, None, window, cx);
+            view.as_connected_mut()
+                .expect("connected")
+                .threads
+                .insert(child_session_id.clone(), child_view.clone());
+            child_view
+        });
+        let child = child_view.read_with(cx, |view, _| view.thread.clone());
+        root.update(cx, |thread, cx| {
+            let spawn = acp_v1::ToolCall::new("spawn-child", "Running child")
+                .name("spawn_agent")
+                .status(acp_v1::ToolCallStatus::InProgress)
+                .meta(acp_v1::Meta::from_iter([(
+                    acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                    serde_json::to_value(acp_thread::SubagentSessionInfo {
+                        session_id: child_session_id.clone(),
+                        message_start_index: 0,
+                        message_end_index: None,
+                        run_in_background: true,
+                    })
+                    .expect("subagent session context"),
+                )]));
+            thread.upsert_tool_call(spawn, cx).expect("spawning tool");
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("subagent-elicitation-asking-child")
+                .is_none()
+        );
+
+        let response = child.update(cx, |thread, cx| {
+            thread
+                .request_elicitation(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(child_session_id.clone()),
+                            acp_v2::ElicitationSchema::new().string("other", true),
+                        ),
+                        "Should I run it?",
+                    ),
+                    cx,
+                )
+                .expect("child elicitation should be accepted")
+        });
+        cx.run_until_parked();
+
+        // The card is collapsed, yet the question shows on it, as a permission
+        // request would.
+        assert!(
+            cx.debug_bounds("subagent-elicitation-asking-child")
+                .is_some(),
+            "the subagent's question should show on its card in the parent"
+        );
+        let elicitation_id = child.read_with(cx, |thread, _| {
+            thread
+                .entries()
+                .iter()
+                .find_map(|entry| match entry {
+                    AgentThreadEntry::Elicitation(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .expect("child elicitation entry should exist")
+        });
+        let cancel = cx
+            .debug_bounds(Box::leak(
+                format!("elicitation-cancel-{}", elicitation_id.0).into_boxed_str(),
+            ))
+            .expect("the question's controls should be rendered on the card");
+        cx.simulate_click(cancel.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(
+            matches!(response.await.action, acp_v2::ElicitationAction::Cancel),
+            "answering on the parent's card should answer the subagent's question"
+        );
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("subagent-elicitation-asking-child")
+                .is_none()
+        );
+        root.read_with(cx, |thread, _| {
+            assert!(
+                !thread
+                    .entries()
+                    .iter()
+                    .any(|entry| matches!(entry, AgentThreadEntry::Elicitation(_)))
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_generic_permissions_pending_before_registration_render_without_another_event(
         cx: &mut TestAppContext,
     ) {

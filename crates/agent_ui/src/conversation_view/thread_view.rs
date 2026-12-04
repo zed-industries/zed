@@ -8224,14 +8224,55 @@ impl ThreadView {
             elicitation,
             self.agent_display_name.clone(),
             self.elicitation_form_states.get(&elicitation.id),
-            self.elicitation_card_handlers(cx),
+            Self::elicitation_card_handlers(cx.entity().downgrade()),
         )
         .render(cx)
     }
 
-    fn elicitation_card_handlers(&self, cx: &Context<Self>) -> ElicitationCardHandlers {
-        let view = cx.entity().downgrade();
+    /// The question a subagent is waiting for the user to answer, such as an
+    /// `ask_user`, drawn for its card in this thread. The card's controls act on
+    /// the subagent's own view, which holds the question and its form.
+    fn render_pending_subagent_elicitation(
+        subagent_view: &Entity<ThreadView>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let view = subagent_view.read(cx);
+        let thread = view.thread.read(cx);
+        let session_id = thread.session_id().clone();
+        let card = thread
+            .entries()
+            .iter()
+            .enumerate()
+            .find_map(|(entry_ix, entry)| {
+                let AgentThreadEntry::Elicitation(elicitation_id) = entry else {
+                    return None;
+                };
+                let (_, elicitation) = thread.elicitation(elicitation_id)?;
+                if !matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                    || !should_render_elicitation(elicitation)
+                {
+                    return None;
+                }
+                Some(
+                    ElicitationCard::new(
+                        entry_ix,
+                        elicitation,
+                        view.agent_display_name.clone(),
+                        view.elicitation_form_states.get(&elicitation.id),
+                        Self::elicitation_card_handlers(subagent_view.downgrade()),
+                    )
+                    .render(cx),
+                )
+            })?;
+        Some(
+            div()
+                .debug_selector(move || format!("subagent-elicitation-{session_id}"))
+                .child(card)
+                .into_any_element(),
+        )
+    }
 
+    fn elicitation_card_handlers(view: WeakEntity<ThreadView>) -> ElicitationCardHandlers {
         ElicitationCardHandlers::new(
             {
                 let view = view.clone();
@@ -12908,8 +12949,8 @@ impl ThreadView {
             }
         });
 
-        // The subagent asks for permission in its own thread; offer the request
-        // here too, as its card does.
+        // The subagent asks for permission, or asks the user a question, in its own
+        // thread; offer the request here too, as its card does.
         let permission_request = subagent_view
             .filter(|_| is_running)
             .and_then(|subagent_view| {
@@ -12935,6 +12976,20 @@ impl ThreadView {
                             window,
                             cx,
                         )),
+                )
+            })
+            .or_else(|| {
+                let elicitation = Self::render_pending_subagent_elicitation(
+                    subagent_view.filter(|_| is_running)?,
+                    cx,
+                )?;
+                Some(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(self.tool_card_border_color(cx))
+                        .overflow_hidden()
+                        .child(elicitation),
                 )
             });
 
@@ -13300,6 +13355,15 @@ impl ThreadView {
                     } else {
                         this
                     }
+                } else if is_running
+                    && let Some(elicitation) =
+                        Self::render_pending_subagent_elicitation(thread_view, cx)
+                {
+                    // A question the subagent asks the user is answered here, like a
+                    // permission request: the card's preview does not take clicks.
+                    this.child(Divider::horizontal().color(DividerColor::Border))
+                        .child(elicitation)
+                        .child(fullscreen_toggle)
                 } else {
                     this.when(is_expanded, |this| {
                         this.child(self.render_subagent_expanded_content(

@@ -2416,6 +2416,7 @@ impl<'a> ElicitationCard<'a> {
         let decline_id = self.elicitation.id.clone();
         let cancel_id = self.elicitation.id.clone();
         let dismiss_id = self.elicitation.id.clone();
+        let cancel_selector = self.elicitation.id.0.clone();
 
         h_flex()
             .w_full()
@@ -2460,12 +2461,16 @@ impl<'a> ElicitationCard<'a> {
                         }),
                 )
                 .child(
-                    Button::new(("elicitation-cancel", self.entry_ix), "Cancel")
-                        .tab_index(0_isize)
-                        .label_size(LabelSize::Small)
-                        .on_click(move |_, window, cx| {
-                            on_cancel(cancel_id.clone(), window, cx);
-                        }),
+                    div()
+                        .debug_selector(move || format!("elicitation-cancel-{cancel_selector}"))
+                        .child(
+                            Button::new(("elicitation-cancel", self.entry_ix), "Cancel")
+                                .tab_index(0_isize)
+                                .label_size(LabelSize::Small)
+                                .on_click(move |_, window, cx| {
+                                    on_cancel(cancel_id.clone(), window, cx);
+                                }),
+                        ),
                 )
             })
             .when(is_accepted_url, |this| {
