@@ -1428,8 +1428,6 @@ async fn restore_local_windows(
     }
     .unwrap_or_default();
 
-    let windows_to_restore = windows_to_restore;
-
     let mut error_count = 0;
     let mut restored_in_time = true;
     let mut matching_saved_workspace = false;
