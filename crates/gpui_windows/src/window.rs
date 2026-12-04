@@ -1181,8 +1181,13 @@ impl accesskit::ActionHandler for A11yActionHandler {
     }
 }
 
-#[implement(IDropTarget)]
+#[implement(IDropTarget, Agile = false)]
 struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
+
+// Published only as a non-agile IDropTarget in the window's STA. OLE delivers callbacks
+// and releases the registration on that thread; the private Rust implementation never escapes.
+unsafe impl Send for WindowsDragDropHandler {}
+unsafe impl Sync for WindowsDragDropHandler {}
 
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {

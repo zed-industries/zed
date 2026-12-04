@@ -133,7 +133,7 @@ enum GestureKind {
     Pinch,
 }
 
-#[windows_core::implement(IDirectManipulationViewportEventHandler)]
+#[windows_core::implement(IDirectManipulationViewportEventHandler, Agile = false)]
 struct DirectManipulationEventHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
@@ -145,8 +145,17 @@ struct DirectManipulationEventHandler {
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
 }
 
+// Published only as a non-agile interface in the window's STA. AddEventHandler delivers
+// callbacks on that window's thread, where the viewport is also abandoned and released.
+// The private Rust implementation is never transferred or shared across threads.
+unsafe impl Send for DirectManipulationEventHandler {}
+unsafe impl Sync for DirectManipulationEventHandler {}
+
 impl DirectManipulationEventHandler {
-    fn new(
+    /// # Safety
+    /// Confine the implementation and its shared state to the window's STA through final release.
+    /// Do not transfer or share it through an implementation downcast.
+    unsafe fn new(
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,

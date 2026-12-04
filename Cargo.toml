@@ -1019,8 +1019,8 @@ webrtc-sys = "0.3.23"
 # fix (wgpu#10230). Keep that fix and the WebGL resize fix (wgpu#10348) when updating.
 wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "40f4aac8ab1a6c7830f869a4eefd643322a897d5", default-features = false }
 which = "8"
-windows-core = "0.62"
-windows-registry = "0.6.0"
+windows-core = "0.101"
+windows-registry = "0.101"
 xkbcommon = { version = "0.8", default-features = false }
 yaml-rust2 = { version = "0.8", default-features = false }
 yawc = { version = "0.4", default-features = false }
@@ -1028,20 +1028,18 @@ zeroize = "1.8"
 zstd = { version = "0.13", default-features = false, features = ["legacy", "arrays"] }
 
 [workspace.dependencies.windows]
-version = "0.62"
+version = "0.101"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
-    "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Threading",
     "Win32_System_Variant",
-    "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",

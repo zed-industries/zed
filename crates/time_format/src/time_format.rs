@@ -608,7 +608,7 @@ mod windows {
     ) -> String {
         formatter
             .and_then(|formatter| formatter.Format(to_winrt_datetime(timestamp)).ok())
-            .map(|hstring| hstring.to_string())
+            .map(|hstring| hstring.to_string_lossy())
             .unwrap_or_else(|| {
                 if is_time {
                     super::format_timestamp_naive_time(*timestamp, true)
@@ -625,7 +625,7 @@ mod windows {
         let universal_time = duration_since_winrt_epoch.whole_nanoseconds() / 100;
 
         windows::Foundation::DateTime {
-            UniversalTime: universal_time as i64,
+            universal_time: universal_time as i64,
         }
     }
 }

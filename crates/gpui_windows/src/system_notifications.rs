@@ -177,7 +177,7 @@ impl Toasts {
                     .and_then(|arguments| arguments.cast::<ToastActivatedEventArgs>().ok())
                     .and_then(|arguments| arguments.Arguments().ok())
                     .filter(|arguments| !arguments.is_empty())
-                    .map(|arguments| SharedString::from(arguments.to_string()));
+                    .map(|arguments| SharedString::from(arguments.to_string_lossy()));
                 sender
                     .unbounded_send(SystemNotificationResponse {
                         tag: response_tag.clone(),

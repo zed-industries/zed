@@ -19,10 +19,7 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{Com::*, Threading::GetCurrentThreadId},
-        UI::{
-            Controls::{TASKDIALOG_NOTIFICATIONS, TDN_BUTTON_CLICKED},
-            WindowsAndMessaging::*,
-        },
+        UI::{Controls::TDN_BUTTON_CLICKED, WindowsAndMessaging::*},
     },
     core::{BOOL, HRESULT, w},
 };
@@ -213,14 +210,14 @@ fn cancellation_requested() -> bool {
 
 pub(crate) unsafe extern "system" fn task_dialog_callback(
     _: HWND,
-    notification: TASKDIALOG_NOTIFICATIONS,
+    notification: u32,
     button: WPARAM,
     _: LPARAM,
     has_cancel_button: isize,
 ) -> HRESULT {
     // WM_CLOSE requires TDF_ALLOW_DIALOG_CANCELLATION, which also enables Esc/X.
     // Only allow those user gestures when the prompt offered a Cancel button.
-    if notification == TDN_BUTTON_CLICKED
+    if notification == TDN_BUTTON_CLICKED.0 as u32
         && button.0 == IDCANCEL.0 as usize
         && has_cancel_button == 0
         && !cancellation_requested()
@@ -261,7 +258,7 @@ mod tests {
                     let result = unsafe {
                         task_dialog_callback(
                             HWND::default(),
-                            TDN_BUTTON_CLICKED,
+                            TDN_BUTTON_CLICKED.0 as u32,
                             WPARAM(button as usize),
                             LPARAM(0),
                             has_cancel_button as isize,
