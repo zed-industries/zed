@@ -78,9 +78,9 @@ EOF_CHECKSUM
     done
     # cargo-zigbuild 0.22.1 drops these FreeBSD libraries from Rust's linker arguments.
     cat > "$link_directory/libc.so" <<EOF_LINKER
-GROUP ( $sysroot/lib/libc.so.7 $sysroot/usr/lib/libc_nonshared.a
-    AS_NEEDED ( $sysroot/usr/lib/libkvm.so $sysroot/usr/lib/libprocstat.so
-        $sysroot/usr/lib/libmemstat.so $sysroot/usr/lib/libdevstat.so ) )
+GROUP ( "$sysroot/lib/libc.so.7" "$sysroot/usr/lib/libc_nonshared.a"
+    AS_NEEDED ( "$sysroot/usr/lib/libkvm.so" "$sysroot/usr/lib/libprocstat.so"
+        "$sysroot/usr/lib/libmemstat.so" "$sysroot/usr/lib/libdevstat.so" ) )
 EOF_LINKER
 
     # Zig does not ship the FreeBSD headers and startup objects needed by native dependencies.
@@ -98,9 +98,27 @@ kernel32_lib_dir=
 gcc_dir=
 darwin_sdk_dir=$darwin_sdk_dir
 EOF_LIBC
-    export CFLAGS_x86_64_unknown_freebsd="--sysroot=$sysroot -isystem $sysroot/usr/include"
+    export CC_SHELL_ESCAPED_FLAGS=1
+    export CFLAGS_x86_64_unknown_freebsd="--sysroot=\"$sysroot\" -isystem \"$sysroot/usr/include\""
     export CXXFLAGS_x86_64_unknown_freebsd="$CFLAGS_x86_64_unknown_freebsd"
-    export RUSTFLAGS="${RUSTFLAGS:-} --cfg tokio_unstable -C symbol-mangling-version=v0 -L native=$sysroot/usr/lib -L native=$sysroot/lib"
+    rustflags_separator=$(printf '\037')
+    if [ "${CARGO_ENCODED_RUSTFLAGS+x}" != x ]; then
+        CARGO_ENCODED_RUSTFLAGS=$(
+            set -f
+            separator=
+            # Match Cargo's whitespace splitting without expanding shell globs.
+            # shellcheck disable=SC2086
+            for flag in ${RUSTFLAGS:-}; do
+                printf '%s%s' "$separator" "$flag"
+                separator="$rustflags_separator"
+            done
+        )
+    fi
+    for flag in --cfg tokio_unstable -C symbol-mangling-version=v0 \
+        -L "native=$sysroot/usr/lib" -L "native=$sysroot/lib"; do
+        CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$rustflags_separator}$flag"
+    done
+    export CARGO_ENCODED_RUSTFLAGS
     export PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_freebsd="$sysroot"
     export PKG_CONFIG_LIBDIR_x86_64_unknown_freebsd="$sysroot/usr/libdata/pkgconfig"
 fi
