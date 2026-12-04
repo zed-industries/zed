@@ -483,7 +483,7 @@ impl ThreadSearchBar {
 
                                 // If the parsed markdown used the same source,
                                 // default to using it in order to filter out
-                                // non-renderd ranges, otherwise we need to
+                                // non-rendered ranges, otherwise we need to
                                 // parse the source again.
                                 let non_rendered_source_ranges = if parsed.source() == &source {
                                     parsed.non_rendered_source_ranges()
