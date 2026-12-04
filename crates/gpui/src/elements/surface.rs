@@ -11,7 +11,8 @@ use refineable::Refineable;
 /// A source of a surface's content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SurfaceSource {
-    /// A CoreVideo image buffer
+    /// A CoreVideo image buffer, in `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` or
+    /// `kCVPixelFormatType_32BGRA`
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     Surface(CFRetained<CVPixelBuffer>),
 }
