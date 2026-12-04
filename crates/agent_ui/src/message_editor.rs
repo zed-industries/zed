@@ -2116,19 +2116,19 @@ impl Render for MessageEditor {
 
                 let text_style = TextStyle {
                     color: cx.theme().colors().text,
-                    font_family: settings.agent_buffer_font_family().clone(),
-                    font_fallbacks: settings.buffer_font.fallbacks.clone(),
-                    font_features: settings.buffer_font.features.clone(),
-                    font_size: settings.agent_buffer_font_size(cx).into(),
-                    font_weight: settings.buffer_font.weight,
-                    line_height: relative(settings.buffer_line_height.value()),
+                    font_family: settings.agent_ui_font_family().clone(),
+                    font_fallbacks: settings.ui_font.fallbacks.clone(),
+                    font_features: settings.ui_font.features.clone(),
+                    font_size: settings.agent_ui_font_size(cx).into(),
+                    font_weight: settings.ui_font.weight,
+                    line_height: relative(1.5),
                     ..Default::default()
                 };
 
                 EditorElement::new(
                     &self.editor,
                     EditorStyle {
-                        background: cx.theme().colors().editor_background,
+                        background: gpui::transparent_black(),
                         local_player: cx.theme().players().local(),
                         text: text_style,
                         syntax: cx.theme().syntax().clone(),

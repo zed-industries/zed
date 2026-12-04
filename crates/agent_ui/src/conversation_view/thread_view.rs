@@ -31,6 +31,7 @@ use crate::ui::{
     TerminalToolHeader, fast_mode_button, thinking_effort_trigger,
 };
 use crate::unicode_confusables;
+use crate::vscode_style;
 
 use db::kvp::KeyValueStore;
 use gpui::List;
@@ -5623,7 +5624,7 @@ impl ThreadView {
         }
 
         let focus_handle = self.message_editor.focus_handle(cx);
-        let editor_bg_color = cx.theme().colors().editor_background;
+        let composer_focused = focus_handle.contains_focused(window, cx);
 
         let editor_expanded = self.editor_expanded;
         let (expand_icon, expand_tooltip) = if editor_expanded {
@@ -5654,15 +5655,14 @@ impl ThreadView {
         });
 
         h_flex()
-            .py_2()
-            .bg(editor_bg_color)
+            .pt_2()
+            .pb(px(16.))
+            .px(px(16.))
             .justify_center()
             .on_action(cx.listener(Self::handle_message_editor_move_up))
             .map(|this| {
                 if has_messages {
                     this.on_action(cx.listener(Self::expand_message_editor))
-                        .border_t_1()
-                        .border_color(cx.theme().colors().border)
                         .when(editor_expanded, |this| this.h(vh(0.8, window)))
                 } else {
                     this.flex_1().size_full()
@@ -5674,7 +5674,29 @@ impl ThreadView {
                     .when(max_content_width.is_none(), |this| this.w_full())
                     .min_w_0()
                     .when(fills_container, |this| this.h_full())
-                    .px_2()
+                    .pl(px(10.))
+                    .pr(px(6.))
+                    .py(px(6.))
+                    .rounded(vscode_style::RADIUS_LARGE)
+                    .border_1()
+                    .bg(vscode_style::input_background())
+                    .map(|this| {
+                        if composer_focused {
+                            this.border_color(vscode_style::claude_orange()).shadow(vec![
+                                gpui::BoxShadow::new(
+                                    px(0.),
+                                    px(0.),
+                                    vscode_style::claude_orange_glow(),
+                                )
+                                .spread_radius(px(3.)),
+                            ])
+                        } else {
+                            this.border_color(vscode_style::input_border()).shadow(vec![
+                                gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.1))
+                                    .blur_radius(px(2.)),
+                            ])
+                        }
+                    })
                     .flex_shrink_1()
                     .flex_grow_0()
                     .justify_between()
@@ -6883,15 +6905,12 @@ impl ThreadView {
             } else {
                 IconName::Send
             };
-            IconButton::new("send-message", send_icon)
-                .style(ButtonStyle::Filled)
-                .map(|this| {
-                    if is_editor_empty && !is_generating {
-                        this.disabled(true).icon_color(Color::Muted)
-                    } else {
-                        this.icon_color(Color::Accent)
-                    }
-                })
+            let send_disabled = is_editor_empty && !is_generating;
+            let button = IconButton::new("send-message", send_icon)
+                .style(ButtonStyle::Transparent)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Custom(vscode_style::send_button_foreground()))
+                .disabled(send_disabled)
                 .tooltip(move |_window, cx| {
                     if is_editor_empty && !is_generating {
                         Tooltip::for_action("Type to Send", &Chat, cx)
@@ -6930,7 +6949,16 @@ impl ThreadView {
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.send(window, cx);
-                }))
+                }));
+            h_flex()
+                .ml_0p5()
+                .size(vscode_style::SEND_BUTTON_SIZE)
+                .flex_none()
+                .justify_center()
+                .rounded(vscode_style::RADIUS_TOOL)
+                .bg(vscode_style::send_button_background())
+                .when(send_disabled, |this| this.opacity(0.5))
+                .child(button)
                 .into_any_element()
         }
     }
@@ -7656,9 +7684,6 @@ impl ThreadView {
                 let editing = self.editing_message == Some(entry_ix);
                 let editor_focus = editor.focus_handle(cx).is_focused(window);
                 let focus_border = cx.theme().colors().border_focused;
-                // Drop shadows render as a dark halo on transparent windows.
-                let opaque_window = cx.theme().window_background_appearance()
-                    == gpui::WindowBackgroundAppearance::Opaque;
 
                 let is_subagent = self.is_subagent();
                 let can_rewind = self
@@ -7683,11 +7708,11 @@ impl ThreadView {
                         if is_first_indented {
                             this.pt_0p5()
                         } else {
-                            this.pt_2()
+                            this.pt(vscode_style::MESSAGE_PADDING_Y)
                         }
                     })
-                    .pb_3()
-                    .px_2()
+                    .pb(vscode_style::MESSAGE_PADDING_Y)
+                    .px(vscode_style::LIST_PADDING_X)
                     .gap_1p5()
                     .w_full()
                     .child(
@@ -7695,17 +7720,12 @@ impl ThreadView {
                             .relative()
                             .child(
                                 div()
-                                    .py_3()
-                                    .px_2()
-                                    .rounded_md()
-                                    .bg(cx.theme().colors().editor_background)
+                                    .py(px(4.))
+                                    .px(px(6.))
+                                    .rounded(vscode_style::RADIUS_MEDIUM)
+                                    .bg(vscode_style::input_background())
                                     .border_1()
-                                    .when(is_indented, |this| {
-                                        this.py_2().px_2().when(opaque_window, |this| {
-                                            this.shadow_sm()
-                                        })
-                                    })
-                                    .border_color(cx.theme().colors().border)
+                                    .border_color(vscode_style::input_border())
                                     .map(|this| {
                                         if !is_editable {
                                             if is_subagent {
@@ -7719,10 +7739,7 @@ impl ThreadView {
                                         if editing && !editor_focus {
                                             return this.border_dashed()
                                         }
-                                        this.when(opaque_window, |this| this.shadow_md())
-                                            .hover(|s| {
-                                                s.border_color(focus_border.opacity(0.8))
-                                            })
+                                        this.cursor_pointer()
                                     })
                                     .text_xs()
                                     .child(editor.clone().into_any_element())
@@ -7856,8 +7873,8 @@ impl ThreadView {
                     Empty.into_any()
                 } else {
                     v_flex()
-                        .px_5()
-                        .py_1p5()
+                        .px(vscode_style::LIST_PADDING_X)
+                        .py(vscode_style::MESSAGE_PADDING_Y)
                         .when(is_thread_bottom, |this| this.pb_4())
                         .w_full()
                         .text_ui(cx)
@@ -8003,6 +8020,13 @@ impl ThreadView {
         };
 
         let thread = self.thread.clone();
+
+        let primary = match Self::timeline_dot(entry) {
+            Some((dot_color, pulsing)) if !assistant_message_is_blank => {
+                self.render_timeline_row(entry_ix, primary, dot_color, pulsing, cx)
+            }
+            _ => primary,
+        };
 
         let primary = if is_indented {
             let line_top = if is_first_indented {
@@ -9915,7 +9939,6 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let has_location = tool_call.locations.len() == 1;
         let card_header_id = SharedString::from(format!("inner-tool-call-header-{entry_ix}"));
 
         let failed_or_canceled = match tool_call.status() {
@@ -10419,26 +10442,20 @@ impl ThreadView {
                 if matches!(layout, ToolCallLayout::Embedded | ToolCallLayout::Floating) {
                     this
                 } else if use_card_layout {
-                    this.my_1p5()
-                        .rounded_md()
+                    this.my(vscode_style::MESSAGE_PADDING_Y)
+                        .rounded(vscode_style::RADIUS_TOOL)
                         .border_1()
                         .when(failed_or_canceled, |this| this.border_dashed())
                         .border_color(self.tool_card_border_color(cx))
-                        .bg(cx.theme().colors().editor_background)
+                        .bg(vscode_style::tool_background())
                         .overflow_hidden()
                 } else {
-                    this.my_1()
+                    this.my(vscode_style::MESSAGE_PADDING_Y)
                 }
             })
             .when(layout == ToolCallLayout::Standalone, |this| {
-                this.map(|this| {
-                    if has_location && !use_card_layout {
-                        this.ml_4()
-                    } else {
-                        this.ml_5()
-                    }
-                })
-                .mr_5()
+                this.ml(vscode_style::LIST_PADDING_X)
+                    .mr(vscode_style::LIST_PADDING_X)
             })
             .map(|this| {
                 if layout == ToolCallLayout::Floating {
@@ -12892,15 +12909,106 @@ impl ThreadView {
             .into_any_element()
     }
 
-    fn tool_card_header_bg(&self, cx: &Context<Self>) -> Hsla {
-        cx.theme()
-            .colors()
-            .element_background
-            .blend(cx.theme().colors().editor_foreground.opacity(0.025))
+    fn is_timeline_entry(entry: &AgentThreadEntry) -> bool {
+        !entry.is_indented()
+            && matches!(
+                entry,
+                AgentThreadEntry::AssistantMessage(_) | AgentThreadEntry::ToolCall(_)
+            )
     }
 
-    fn tool_card_border_color(&self, cx: &Context<Self>) -> Hsla {
-        cx.theme().colors().border.opacity(0.8)
+    fn timeline_dot(entry: &AgentThreadEntry) -> Option<(Hsla, bool)> {
+        if !Self::is_timeline_entry(entry) {
+            return None;
+        }
+        match entry {
+            AgentThreadEntry::AssistantMessage(_) => {
+                Some((vscode_style::secondary_foreground(), false))
+            }
+            AgentThreadEntry::ToolCall(tool_call) => Some(match tool_call.status() {
+                ToolCallStatus::Completed => (vscode_style::dot_success(), false),
+                ToolCallStatus::Failed | ToolCallStatus::Rejected | ToolCallStatus::Canceled => {
+                    (vscode_style::dot_failure(), false)
+                }
+                ToolCallStatus::WaitingForConfirmation => (vscode_style::dot_warning(), false),
+                ToolCallStatus::Paused => (vscode_style::secondary_foreground(), false),
+                ToolCallStatus::Pending | ToolCallStatus::InProgress => {
+                    (vscode_style::secondary_foreground(), true)
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    fn render_timeline_row(
+        &self,
+        entry_ix: usize,
+        content: AnyElement,
+        dot_color: Hsla,
+        pulsing: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let entries = self.thread.read(cx).entries();
+        let prev_is_timeline = entry_ix
+            .checked_sub(1)
+            .and_then(|ix| entries.get(ix))
+            .is_some_and(Self::is_timeline_entry);
+        let next_is_timeline = entries
+            .get(entry_ix + 1)
+            .is_some_and(Self::is_timeline_entry);
+
+        let dot_center = vscode_style::TIMELINE_DOT_TOP + vscode_style::TIMELINE_DOT_SIZE * 0.5;
+        let line = div()
+            .absolute()
+            .left(vscode_style::LIST_PADDING_X + vscode_style::TIMELINE_LINE_LEFT)
+            .w_px()
+            .bg(vscode_style::timeline_line())
+            .map(|line| match (prev_is_timeline, next_is_timeline) {
+                (true, true) => line.top_0().bottom_0(),
+                (true, false) => line.top_0().h(dot_center),
+                (false, _) => line.top(dot_center).bottom_0(),
+            });
+
+        let dot = div()
+            .absolute()
+            .left(vscode_style::LIST_PADDING_X + vscode_style::TIMELINE_DOT_LEFT)
+            .top(vscode_style::TIMELINE_DOT_TOP)
+            .size(vscode_style::TIMELINE_DOT_SIZE)
+            .rounded_full()
+            .bg(dot_color);
+        let dot = if pulsing {
+            dot.with_animation(
+                ("timeline-dot", entry_ix),
+                Animation::new(Duration::from_secs(1))
+                    .repeat()
+                    .with_easing(pulsating_between(0.2, 1.0)),
+                |dot, delta| dot.opacity(delta),
+            )
+            .into_any_element()
+        } else {
+            dot.into_any_element()
+        };
+
+        v_flex()
+            .relative()
+            .w_full()
+            .when(prev_is_timeline || next_is_timeline, |this| this.child(line))
+            .child(dot)
+            .child(
+                v_flex()
+                    .w_full()
+                    .pl(vscode_style::TIMELINE_INDENT)
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn tool_card_header_bg(&self, _cx: &Context<Self>) -> Hsla {
+        vscode_style::tool_background()
+    }
+
+    fn tool_card_border_color(&self, _cx: &Context<Self>) -> Hsla {
+        vscode_style::input_border()
     }
 
     fn tool_name_font_size(&self) -> Rems {
