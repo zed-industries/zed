@@ -80,6 +80,7 @@ use workspace::{
     Pane, SplitDirection, ToolbarItemLocation, ViewId, Workspace,
     item::{FollowEvent, FollowableItem, Item, ItemHandle, SaveOptions},
     register_project_item,
+    security_modal::SecurityModal,
 };
 
 fn display_ranges(editor: &Editor, cx: &mut Context<'_, Editor>) -> Vec<Range<DisplayPoint>> {
@@ -2386,6 +2387,372 @@ fn test_fold_at_level_with_crease_on_boundary_row(cx: &mut TestAppContext) {
             assert_eq!(editor.display_text(cx), "aaa\nbbb\nccc\nddd eee\nfff\n");
         })
         .unwrap();
+}
+
+#[gpui::test]
+async fn test_fold_at_current_indentation_level(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.set_state(
+        &"
+        ˇclass Foo:
+            def a():
+                print(1)
+
+        class Bar:
+            def b():
+                print(2)
+        "
+        .unindent(),
+    );
+
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at_current_indentation_level(
+            &actions::FoldAtCurrentIndentationLevel,
+            window,
+            cx,
+        );
+    });
+
+    cx.assert_display_state(
+        &"
+        ˇclass Foo:⋯
+
+        class Bar:⋯
+        "
+        .unindent(),
+    );
+
+    cx.update_editor(|editor, window, cx| {
+        editor.unfold_all(&actions::UnfoldAll, window, cx);
+    });
+
+    cx.set_selections_state(
+        &"
+        class Foo:
+            ˇdef a():
+                print(1)
+
+        class Bar:
+            def b():
+                print(2)
+        "
+        .unindent(),
+    );
+
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at_current_indentation_level(
+            &actions::FoldAtCurrentIndentationLevel,
+            window,
+            cx,
+        );
+    });
+
+    cx.assert_display_state(
+        &"
+        class Foo:
+            ˇdef a():⋯
+
+        class Bar:
+            def b():⋯
+        "
+        .unindent(),
+    );
+
+    let state = &"
+        class Foo:
+            def a():
+                if x:
+                    y()
+                ˇz()
+
+            def b():
+                if w:
+                    v()
+        "
+    .unindent();
+    cx.set_state(&state);
+
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at_current_indentation_level(
+            &actions::FoldAtCurrentIndentationLevel,
+            window,
+            cx,
+        );
+    });
+
+    cx.assert_editor_state(&state);
+    assert_eq!(
+        cx.display_text(),
+        "
+        class Foo:
+            def a():
+                if x:⋯
+                z()
+
+            def b():
+                if w:⋯
+        "
+        .unindent(),
+    )
+}
+
+#[gpui::test]
+async fn test_fold_at_current_indentation_level_no_ops(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+
+    // Nothing should be folded if cursor is at an empty line.
+    let state = "
+        ˇ
+        fn work() {
+            run();
+        }
+        "
+    .unindent();
+    cx.set_state(&state);
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at_current_indentation_level(
+            &actions::FoldAtCurrentIndentationLevel,
+            window,
+            cx,
+        );
+    });
+    cx.assert_display_state(&state);
+
+    // Nothing should be folded if cursor is on a blank line with only spaces.
+    let state = "
+        \x20\x20\x20\x20ˇ
+        fn work() {
+            run();
+        }
+        "
+    .unindent();
+    cx.set_state(&state);
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at_current_indentation_level(
+            &actions::FoldAtCurrentIndentationLevel,
+            window,
+            cx,
+        );
+    });
+    cx.assert_display_state(&state);
+
+    // Nothing should be folded if cursor is on a blank line with only tabs.
+    let state = "
+    fn work() {
+        run();
+    }
+    \tˇ"
+    .unindent();
+
+    cx.set_state(&state);
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at_current_indentation_level(
+            &actions::FoldAtCurrentIndentationLevel,
+            window,
+            cx,
+        );
+    });
+
+    cx.assert_editor_state(&state);
+    assert_eq!(
+        cx.display_text(),
+        "
+        fn work() {
+            run();
+        }
+        \x20\x20\x20\x20"
+            .unindent(),
+    );
+}
+
+#[gpui::test]
+async fn test_fold_at_current_indentation_level_with_multiple_cursors(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+
+    // The newest cursor is on the `b()` method, with the older one on the `Foo`
+    // class definition. Ensure that folding at the current indentation level
+    // will use the newest selection.
+    cx.set_state(
+        &"
+        ˇclass Foo:
+            def a():
+                print(1)
+
+        class Bar:
+            ˇdef b():
+                print(2)
+        "
+        .unindent(),
+    );
+
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at_current_indentation_level(
+            &actions::FoldAtCurrentIndentationLevel,
+            window,
+            cx,
+        );
+    });
+
+    assert_eq!(
+        cx.display_text(),
+        "
+        class Foo:
+            def a():⋯
+
+        class Bar:
+            def b():⋯
+        "
+        .unindent(),
+    );
+}
+
+#[gpui::test]
+async fn test_fold_at_current_indentation_level_on_less_spaces_than_tab_size(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |settings| {
+        settings.defaults.tab_size = NonZeroU32::new(4);
+        settings.defaults.hard_tabs = Some(false);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.set_state(
+        &"
+        class Foo:
+          ˇdef a():
+            print(1)
+
+        class Bar:
+          def b():
+            print(2)
+        "
+        .unindent(),
+    );
+
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at_current_indentation_level(
+            &actions::FoldAtCurrentIndentationLevel,
+            window,
+            cx,
+        );
+    });
+
+    cx.assert_display_state(
+        &"
+        class Foo:
+          ˇdef a():⋯
+
+        class Bar:
+          def b():⋯
+        "
+        .unindent(),
+    );
+}
+
+#[gpui::test]
+async fn test_fold_at_current_indentation_level_scans_past_single_row_crease(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let marked_text = "
+        fn first() «{}»
+
+        ˇfn second() «{
+            work();
+        }»
+        "
+    .unindent();
+
+    cx.set_state(&marked_text.replace(['«', '»'], ""));
+    let crease_ranges = cx.ranges(&marked_text.replace('ˇ', ""));
+
+    cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+
+        editor.insert_creases(
+            crease_ranges.iter().map(|range| {
+                let start = snapshot.anchor_before(MultiBufferOffset(range.start));
+                let end = snapshot.anchor_after(MultiBufferOffset(range.end));
+
+                Crease::simple(start..end, FoldPlaceholder::test())
+            }),
+            cx,
+        );
+        editor.fold_at_current_indentation_level(
+            &actions::FoldAtCurrentIndentationLevel,
+            window,
+            cx,
+        );
+    });
+
+    assert_eq!(
+        cx.display_text(),
+        "
+        fn first() ⋯
+
+        fn second() ⋯
+        "
+        .unindent(),
+    );
+}
+
+#[gpui::test]
+async fn test_fold_at_current_indentation_level_with_crease_on_shared_boundary_row(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let marked_text = "
+        fn first() «{
+            work();
+        ˇ}» fn second() «{}»
+
+        fn third() «{
+            work();
+        }»
+        "
+    .unindent();
+
+    cx.set_state(&marked_text.replace(['«', '»'], ""));
+    let crease_ranges = cx.ranges(&marked_text.replace('ˇ', ""));
+
+    cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+
+        editor.insert_creases(
+            crease_ranges.iter().map(|range| {
+                let start = snapshot.anchor_before(MultiBufferOffset(range.start));
+                let end = snapshot.anchor_after(MultiBufferOffset(range.end));
+
+                Crease::simple(start..end, FoldPlaceholder::test())
+            }),
+            cx,
+        );
+        editor.fold_at_current_indentation_level(
+            &actions::FoldAtCurrentIndentationLevel,
+            window,
+            cx,
+        );
+    });
+
+    cx.assert_display_state(
+        &"
+        fn first() {
+            work();
+        ˇ} fn second() ⋯
+
+        fn third() ⋯
+        "
+        .unindent(),
+    );
 }
 
 #[gpui::test]
@@ -8222,6 +8589,174 @@ async fn test_wrap_in_tag_does_nothing_in_unsupported_languages(cx: &mut TestApp
     "});
 }
 
+fn wrap_in_tag_test_language_config(name: &'static str, wraps: bool) -> LanguageConfig {
+    LanguageConfig {
+        name: name.into(),
+        wrap_characters: wraps.then(|| language::WrapCharactersConfig {
+            start_prefix: "<".into(),
+            start_suffix: ">".into(),
+            end_prefix: "</".into(),
+            end_suffix: ">".into(),
+        }),
+        ..LanguageConfig::default()
+    }
+}
+
+fn wrap_in_tag_test_language(name: &'static str, wraps: bool) -> Arc<Language> {
+    Arc::new(Language::new(
+        wrap_in_tag_test_language_config(name, wraps),
+        None,
+    ))
+}
+
+#[gpui::test]
+async fn test_wrap_in_tag_availability_in_singleton_without_syntax(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.set_state("ˇtest");
+    assert!(!is_action_available(&WrapSelectionsInTag, &mut cx));
+
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(Some(wrap_in_tag_test_language("Plain Text", false)), cx)
+    });
+    assert!(!is_action_available(&WrapSelectionsInTag, &mut cx));
+
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(Some(wrap_in_tag_test_language("JavaScript", true)), cx)
+    });
+    assert!(is_action_available(&WrapSelectionsInTag, &mut cx));
+}
+
+#[gpui::test]
+async fn test_wrap_in_tag_availability_in_injected_language(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    let html_language = Arc::new(
+        Language::new(
+            wrap_in_tag_test_language_config("HTML", false),
+            Some(tree_sitter_html::LANGUAGE.into()),
+        )
+        .with_injection_query(
+            r#"
+            (script_element
+                (raw_text) @injection.content
+                (#set! injection.language "javascript"))
+            "#,
+        )
+        .unwrap(),
+    );
+    let javascript_language = Arc::new(Language::new(
+        wrap_in_tag_test_language_config("JavaScript", true),
+        Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+    ));
+    cx.language_registry().add(html_language.clone());
+    cx.language_registry().add(javascript_language);
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(html_language), cx));
+
+    cx.set_state("<body>ˇ</body>");
+    assert!(!is_action_available(&WrapSelectionsInTag, &mut cx));
+
+    cx.set_state("<body>ˇ<script>var x = 1;</script></body>");
+    assert!(!is_action_available(&WrapSelectionsInTag, &mut cx));
+
+    cx.set_state("<body><script>var ˇx = 1;</script></body>");
+    assert!(is_action_available(&WrapSelectionsInTag, &mut cx));
+}
+
+#[gpui::test]
+async fn test_wrap_in_tag_availability_in_multibuffer(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let plain_text_buffer = cx.new(|cx| {
+        Buffer::local("one\ntwo", cx)
+            .with_language(wrap_in_tag_test_language("Plain Text", false), cx)
+    });
+    let wrappable_buffer = cx.new(|cx| {
+        Buffer::local("three\nfour", cx)
+            .with_language(wrap_in_tag_test_language("JavaScript", true), cx)
+    });
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            plain_text_buffer,
+            [Point::new(0, 0)..Point::new(1, 3)],
+            0,
+            cx,
+        );
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(1),
+            wrappable_buffer,
+            [Point::new(0, 0)..Point::new(1, 4)],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let (editor, cx) = cx.add_window_view(|window, cx| build_editor(multibuffer, window, cx));
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+
+    place_cursors_on_lines(&editor, &["one"], cx);
+    assert!(!is_action_available(&WrapSelectionsInTag, cx));
+
+    place_cursors_on_lines(&editor, &["three"], cx);
+    assert!(is_action_available(&WrapSelectionsInTag, cx));
+}
+
+#[gpui::test]
+async fn test_wrap_in_tag_availability_in_deleted_hunk(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let buffer = cx.new(|cx| {
+        Buffer::local("one\n", cx).with_language(wrap_in_tag_test_language("Plain Text", false), cx)
+    });
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let (editor, cx) = cx.add_window_view(|window, cx| build_editor(multibuffer, window, cx));
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+
+    let diff = cx.new(|cx| {
+        BufferDiff::new(
+            &buffer.read(cx).text_snapshot(),
+            Some(wrap_in_tag_test_language("JavaScript", true)),
+            None,
+            cx,
+        )
+    });
+    diff.update(cx, |diff, cx| {
+        diff.set_base_text(
+            Some("deleted\none\n".into()),
+            buffer.read(cx).text_snapshot(),
+            cx,
+        )
+    })
+    .await;
+    editor.update_in(cx, |editor, window, cx| {
+        editor
+            .buffer
+            .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+        editor.expand_all_diff_hunks(&Default::default(), window, cx);
+    });
+    cx.run_until_parked();
+    editor.update(cx, |editor, cx| {
+        assert_eq!(editor.text(cx), "deleted\none\n");
+    });
+
+    place_cursors_on_lines(&editor, &["one"], cx);
+    assert!(!is_action_available(&WrapSelectionsInTag, cx));
+
+    // The deleted line is read from the diff base text, which has its own language.
+    place_cursors_on_lines(&editor, &["deleted"], cx);
+    assert!(is_action_available(&WrapSelectionsInTag, cx));
+}
+
 #[gpui::test]
 async fn test_manipulate_immutable_lines_with_multi_selection(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
@@ -10682,6 +11217,57 @@ async fn test_cut_line_ends(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_cut_last_line(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    // The buffer ends with a newline, so the cursor is on its final, empty line.
+    cx.set_state("one\ntwo\nˇ");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("one\ntwoˇ");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("\n".to_string())
+    );
+
+    // Only one trailing empty line is removed per cut.
+    cx.set_state("one\n\nˇ");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("one\nˇ");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("\n".to_string())
+    );
+
+    // A last line with only spaces is a whole line too: the preceding
+    // newline is removed, consistent with non-last whitespace lines.
+    cx.set_state("one\ntwo\n   ˇ");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("one\ntwoˇ");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("   \n".to_string())
+    );
+
+    // A last line with text is also a whole line: the preceding newline
+    // is removed, consistent with non-last lines.
+    cx.set_state("one\ntwo\nthreeˇ");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("one\ntwoˇ");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("three\n".to_string())
+    );
+
+    // A buffer containing only an empty line has no preceding newline to cut.
+    cx.set_state("ˇ");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("ˇ");
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
+}
+
+#[gpui::test]
 async fn test_kill_ring_cut_accumulates_multi_line_kills(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -10924,6 +11510,24 @@ async fn test_editing_untitled_buffer_redetects_language(cx: &mut TestAppContext
         buffer.read_with(cx, |buffer, _| buffer.language().unwrap().name()),
         PLAIN_TEXT.name()
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[gpui::test]
+async fn test_empty_selections_keep_primary_selection(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let primary_text = |cx: &mut EditorTestContext| {
+        cx.update_editor(|_, _, cx| cx.read_from_primary())
+            .and_then(|item| item.text())
+    };
+
+    cx.set_state("«oneˇ» two");
+    assert_eq!(primary_text(&mut cx), Some("one".to_string()));
+
+    cx.set_selections_state("ˇone ˇtwo");
+    assert_eq!(primary_text(&mut cx), Some("one".to_string()));
 }
 
 #[gpui::test]
@@ -18296,7 +18900,7 @@ async fn test_snippet_placeholder_choices(cx: &mut TestAppContext) {
     let buffer = cx.update(|cx| MultiBuffer::build_simple(&text, cx));
     let (editor, cx) = cx.add_window_view(|window, cx| build_editor(buffer, window, cx));
 
-    _ = editor.update_in(cx, |editor, window, cx| {
+    editor.update_in(cx, |editor, window, cx| {
         let snippet = Snippet::parse("type ${1|,i32,u32|} = $2").unwrap();
 
         editor
@@ -18349,7 +18953,7 @@ async fn test_snippet_choices_menu_survives_completion_refresh(cx: &mut TestAppC
     let buffer = cx.update(|cx| MultiBuffer::build_simple(&text, cx));
     let (editor, cx) = cx.add_window_view(|window, cx| build_editor(buffer, window, cx));
 
-    _ = editor.update_in(cx, |editor, window, cx| {
+    editor.update_in(cx, |editor, window, cx| {
         let snippet = Snippet::parse("type ${1|i32,u32|} = $2").unwrap();
 
         editor
@@ -18404,7 +19008,7 @@ async fn test_snippet_tabstop_navigation_with_placeholders(cx: &mut TestAppConte
     let buffer = cx.update(|cx| MultiBuffer::build_simple(&text, cx));
     let (editor, cx) = cx.add_window_view(|window, cx| build_editor(buffer, window, cx));
 
-    _ = editor.update_in(cx, |editor, window, cx| {
+    editor.update_in(cx, |editor, window, cx| {
         let snippet = Snippet::parse("type ${1|,i32,u32|} = $2; $3").unwrap();
 
         editor
@@ -18468,7 +19072,7 @@ async fn test_snippet_tabstop_navigation_with_placeholders(cx: &mut TestAppConte
         );
     });
 
-    _ = editor.update_in(cx, |editor, window, cx| {
+    editor.update_in(cx, |editor, window, cx| {
         editor.select_all(&SelectAll, window, cx);
         editor.backspace(&Backspace, window, cx);
 
@@ -18631,6 +19235,53 @@ async fn test_snippet_indentation(cx: &mut TestAppContext) {
          *•
          */
         ˇ"});
+}
+
+#[gpui::test]
+async fn test_completion_ranks_case_matching_snippets_first(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|editor, _, cx| {
+        editor
+            .project()
+            .expect("editor has a project")
+            .update(cx, |project, cx| {
+                project.snippets().update(cx, |snippets, _cx| {
+                    snippets.add_snippet_for_test(
+                        None,
+                        PathBuf::from("test_snippets.json"),
+                        [r"\A", r"\a", r"\Abc", r"\abc", r"\other"]
+                            .into_iter()
+                            .map(|prefix| {
+                                Arc::new(project::snippet_provider::Snippet {
+                                    prefix: vec![prefix.to_string()],
+                                    body: "replacement".to_string(),
+                                    description: None,
+                                    name: prefix.to_string(),
+                                })
+                            })
+                            .collect(),
+                    );
+                });
+            });
+    });
+
+    cx.set_state(r"\aˇ");
+    cx.update_editor(|editor, window, cx| {
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, _, _| {
+        let context_menu = editor.context_menu.borrow();
+        let Some(CodeContextMenu::Completions(menu)) = context_menu.as_ref() else {
+            panic!("expected a completion menu");
+        };
+        assert_eq!(
+            completion_menu_entries(menu),
+            [r"\a", r"\abc", r"\A", r"\Abc"]
+        );
+    });
 }
 
 #[gpui::test]
@@ -19839,6 +20490,91 @@ async fn test_format_selections_action_available_for_cursor_when_range_formattin
     refresh_editor_actions(cx);
 
     assert!(cx.update(|window, cx| { window.is_action_available(&FormatSelections, cx) }));
+}
+
+#[gpui::test]
+async fn test_format_selections_action_follows_selected_buffer_in_multibuffer(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_file(path!("/file.rs"), "one\ntwo".into()).await;
+    fs.insert_file(path!("/notes.txt"), "three\nfour".into())
+        .await;
+
+    let project = Project::test(fs, [path!("/").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                document_range_formatting_provider: Some(lsp::OneOf::Left(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+
+    let rust_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/file.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let text_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/notes.txt"), cx)
+        })
+        .await
+        .unwrap();
+    let _language_server_handle = project.update(cx, |project, cx| {
+        project.register_buffer_with_language_servers(&rust_buffer, cx)
+    });
+    let _fake_server = fake_servers.next().await.unwrap();
+
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            text_buffer,
+            [Point::new(0, 0)..Point::new(1, 4)],
+            0,
+            cx,
+        );
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(1),
+            rust_buffer,
+            [Point::new(0, 0)..Point::new(1, 3)],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        build_editor_with_project(project.clone(), multibuffer, window, cx)
+    });
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+
+    place_cursors_on_lines(&editor, &["three", "four"], cx);
+    assert!(!is_action_available(&FormatSelections, cx));
+
+    place_cursors_on_lines(&editor, &["one"], cx);
+    assert!(is_action_available(&FormatSelections, cx));
+
+    place_cursors_on_lines(&editor, &["three", "four", "two"], cx);
+    assert!(is_action_available(&FormatSelections, cx));
+
+    // The end of the multibuffer is in the Rust buffer.
+    editor.update_in(cx, |editor, window, cx| {
+        editor.change_selections(SelectionEffects::default(), window, cx, |s| {
+            s.select_anchor_ranges([Anchor::Max..Anchor::Max]);
+        });
+    });
+    assert!(is_action_available(&FormatSelections, cx));
 }
 
 #[gpui::test]
@@ -22283,9 +23019,7 @@ async fn test_handle_input_for_show_signature_help_auto_signature_help_true(
 
     let mut cx = EditorLspTestContext::new_rust(
         lsp::ServerCapabilities {
-            signature_help_provider: Some(lsp::SignatureHelpOptions {
-                ..Default::default()
-            }),
+            signature_help_provider: Some(lsp::SignatureHelpOptions::default()),
             ..Default::default()
         },
         cx,
@@ -22603,9 +23337,7 @@ async fn test_handle_input_with_different_show_signature_settings(cx: &mut TestA
 
     let mut cx = EditorLspTestContext::new_rust(
         lsp::ServerCapabilities {
-            signature_help_provider: Some(lsp::SignatureHelpOptions {
-                ..Default::default()
-            }),
+            signature_help_provider: Some(lsp::SignatureHelpOptions::default()),
             ..Default::default()
         },
         cx,
@@ -22815,9 +23547,7 @@ async fn test_signature_help(cx: &mut TestAppContext) {
 
     let mut cx = EditorLspTestContext::new_rust(
         lsp::ServerCapabilities {
-            signature_help_provider: Some(lsp::SignatureHelpOptions {
-                ..Default::default()
-            }),
+            signature_help_provider: Some(lsp::SignatureHelpOptions::default()),
             ..Default::default()
         },
         cx,
@@ -23073,9 +23803,7 @@ async fn test_signature_help_multiple_signatures(cx: &mut TestAppContext) {
 
     let mut cx = EditorLspTestContext::new_rust(
         lsp::ServerCapabilities {
-            signature_help_provider: Some(lsp::SignatureHelpOptions {
-                ..Default::default()
-            }),
+            signature_help_provider: Some(lsp::SignatureHelpOptions::default()),
             ..Default::default()
         },
         cx,
@@ -25029,6 +25757,36 @@ async fn test_completion_reuse(cx: &mut TestAppContext) {
     cx.assert_editor_state("obj.abˇb");
     check_displayed_completions(vec!["ab", "abc"], &mut cx);
 
+    let (release_stale_response, stale_response_released) = oneshot::channel();
+    let mut stale_response_released = Some(stale_response_released);
+    let (stale_request_received, mut stale_requests) = mpsc::unbounded();
+    cx.set_request_handler::<lsp::request::Completion, _, _>(move |_, _, _| {
+        stale_request_received.unbounded_send(()).ok();
+        let stale_response_released = stale_response_released.take();
+        async move {
+            if let Some(stale_response_released) = stale_response_released {
+                stale_response_released.await.ok();
+            }
+            Ok(Some(lsp::CompletionResponse::Array(vec![
+                lsp::CompletionItem {
+                    label: String::from("a_only"),
+                    ..lsp::CompletionItem::default()
+                },
+            ])))
+        }
+    });
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Backspace, window, cx);
+    });
+    stale_requests.next().await;
+    cx.update_editor(|editor, window, cx| {
+        editor.handle_input("b", window, cx);
+    });
+    release_stale_response.send(()).ok();
+    cx.run_until_parked();
+    cx.assert_editor_state("obj.abˇb");
+    check_displayed_completions(vec!["ab", "abc"], &mut cx);
+
     // Backspace to delete "b" - since query was "ab" and is now "a", new request is made.
     cx.update_editor(|editor, window, cx| {
         editor.backspace(&Backspace, window, cx);
@@ -25812,9 +26570,7 @@ async fn test_as_is_completions(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(
         lsp::ServerCapabilities {
-            completion_provider: Some(lsp::CompletionOptions {
-                ..Default::default()
-            }),
+            completion_provider: Some(lsp::CompletionOptions::default()),
             ..Default::default()
         },
         cx,
@@ -25865,9 +26621,7 @@ async fn test_panic_during_c_completions(cx: &mut TestAppContext) {
     let mut cx = EditorLspTestContext::new(
         language,
         lsp::ServerCapabilities {
-            completion_provider: Some(lsp::CompletionOptions {
-                ..lsp::CompletionOptions::default()
-            }),
+            completion_provider: Some(lsp::CompletionOptions::default()),
             ..lsp::ServerCapabilities::default()
         },
         cx,
@@ -28832,92 +29586,58 @@ async fn test_on_type_formatting_not_scheduled_without_server_support(cx: &mut T
     let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
     cx.set_state("let a = bˇ;\n");
 
-    let task = cx.update_editor(|editor, window, cx| {
-        editor.trigger_on_type_formatting(".".to_owned(), window, cx)
-    });
+    let task =
+        cx.update_editor(|editor, _, cx| editor.trigger_on_type_formatting(".".to_owned(), cx));
 
     assert!(task.is_none());
 }
 
 #[gpui::test]
-async fn test_on_type_formatting_preserves_cursor_position(cx: &mut TestAppContext) {
+async fn test_on_type_formatting_advances_cursor_past_inserted_text(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
-    let mut cx = EditorLspTestContext::new_rust(
+    let yaml = Language::new(
+        LanguageConfig {
+            name: LanguageName::new_static("YAML"),
+            matcher: Arc::new(LanguageMatcher {
+                path_suffixes: vec![SharedString::new_static("yaml")],
+                ..LanguageMatcher::default()
+            }),
+            tab_size: Some(NonZeroU32::new(2).unwrap()),
+            ..LanguageConfig::default()
+        },
+        None,
+    );
+    let mut cx = EditorLspTestContext::new(
+        yaml,
         lsp::ServerCapabilities {
             document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                first_trigger_character: ".".to_string(),
+                first_trigger_character: String::from("\n"),
                 more_trigger_character: None,
             }),
-            ..Default::default()
+            ..lsp::ServerCapabilities::default()
         },
         cx,
     )
     .await;
 
-    cx.set_state("let a = bˇ;\n");
+    cx.set_state("test:\n  - aˇ\n");
 
     let mut request =
         cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, params, _| async move {
-            assert_eq!(
-                params.text_document_position.position,
-                lsp::Position::new(0, 10)
-            );
+            let position = params.text_document_position.position;
+            assert_eq!(position, lsp::Position::new(2, 2));
             Ok(Some(vec![lsp::TextEdit {
-                range: lsp::Range::new(lsp::Position::new(0, 10), lsp::Position::new(0, 11)),
-                new_text: "c;".to_string(),
+                range: lsp::Range::new(position, position),
+                new_text: String::from("- "),
             }]))
         });
 
-    cx.simulate_keystroke(".");
+    cx.update_editor(|editor, window, cx| editor.newline(&Newline, window, cx));
     cx.run_until_parked();
 
-    cx.assert_editor_state("let a = b.ˇc;\n");
+    cx.assert_editor_state("test:\n  - a\n  - ˇ\n");
     assert!(request.next().await.is_some());
-}
-
-#[gpui::test]
-async fn test_on_type_formatting_does_not_rewind_over_intervening_edits(cx: &mut TestAppContext) {
-    init_test(cx, |_| {});
-
-    let mut cx = EditorLspTestContext::new_rust(
-        lsp::ServerCapabilities {
-            document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                first_trigger_character: ".".to_string(),
-                more_trigger_character: None,
-            }),
-            ..Default::default()
-        },
-        cx,
-    )
-    .await;
-
-    cx.set_state("let a = bˇ;\n");
-
-    let (request_started_tx, request_started_rx) = oneshot::channel();
-    let (respond_tx, respond_rx) = oneshot::channel();
-    let mut request_started_tx = Some(request_started_tx);
-    let mut respond_rx = Some(respond_rx);
-    let _request =
-        cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(move |_, _, _| {
-            request_started_tx.take().unwrap().send(()).unwrap();
-            let respond_rx = respond_rx.take().unwrap();
-            async move {
-                respond_rx.await.unwrap();
-                Ok(Some(vec![lsp::TextEdit {
-                    range: lsp::Range::new(lsp::Position::new(0, 10), lsp::Position::new(0, 10)),
-                    new_text: "c".to_string(),
-                }]))
-            }
-        });
-
-    cx.simulate_keystroke(".");
-    request_started_rx.await.unwrap();
-    cx.update_buffer(|buffer, cx| buffer.edit([(10..10, "x")], None, cx));
-    respond_tx.send(()).unwrap();
-    cx.run_until_parked();
-
-    cx.assert_editor_state("let a = b.cxˇ;\n");
 }
 
 #[gpui::test]
@@ -28927,10 +29647,10 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
         let mut cx = EditorLspTestContext::new_typescript(
             lsp::ServerCapabilities {
                 document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                    first_trigger_character: "\n".to_string(),
+                    first_trigger_character: String::from("\n"),
                     more_trigger_character: None,
                 }),
-                ..Default::default()
+                ..lsp::ServerCapabilities::default()
             },
             cx,
         )
@@ -28941,21 +29661,15 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
             cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(None));
         }
 
-        // Mirrors Ruby LSP closing a block: a newline and the closing keyword inserted at the cursor.
         let mut request = cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(
             |_, params, _| async move {
                 let position = params.text_document_position.position;
                 assert_eq!(position, lsp::Position::new(1, 4));
-                Ok(Some(vec![
-                    lsp::TextEdit {
-                        range: lsp::Range::new(position, position),
-                        new_text: "\n".to_string(),
-                    },
-                    lsp::TextEdit {
-                        range: lsp::Range::new(position, position),
-                        new_text: "end".to_string(),
-                    },
-                ]))
+                let next_line = lsp::Position::new(position.line + 1, 0);
+                Ok(Some(vec![lsp::TextEdit {
+                    range: lsp::Range::new(next_line, next_line),
+                    new_text: String::from("end\n"),
+                }]))
             },
         );
 
@@ -29096,52 +29810,6 @@ async fn test_on_type_formatting_after_outdenting_trigger(cx: &mut TestAppContex
         cx.assert_editor_state("fn f() {\n    let n = 1;\n}ˇ\n");
         assert!(request.next().await.is_some());
     }
-}
-
-#[gpui::test]
-async fn test_on_type_formatting_does_not_pin_cursor_moved_while_autoindent_is_pending(
-    cx: &mut TestAppContext,
-) {
-    init_test(cx, |_| {});
-
-    let mut cx = EditorLspTestContext::new_typescript(
-        lsp::ServerCapabilities {
-            document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
-                first_trigger_character: ";".to_string(),
-                more_trigger_character: None,
-            }),
-            ..Default::default()
-        },
-        cx,
-    )
-    .await;
-
-    cx.set_state("function f() {\n    let a=1ˇ\n}\n");
-    cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(None));
-
-    let mut request =
-        cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, _, _| async move {
-            Ok(Some(vec![
-                lsp::TextEdit {
-                    range: lsp::Range::new(lsp::Position::new(1, 9), lsp::Position::new(1, 9)),
-                    new_text: " ".to_string(),
-                },
-                lsp::TextEdit {
-                    range: lsp::Range::new(lsp::Position::new(1, 10), lsp::Position::new(1, 10)),
-                    new_text: " ".to_string(),
-                },
-            ]))
-        });
-
-    cx.update_editor(|editor, window, cx| {
-        editor.handle_input(";", window, cx);
-        editor.move_left(&MoveLeft, window, cx);
-        editor.move_left(&MoveLeft, window, cx);
-    });
-    cx.run_until_parked();
-
-    cx.assert_editor_state("function f() {\n    let a = ˇ1;\n}\n");
-    assert!(request.next().await.is_some());
 }
 
 #[gpui::test]
@@ -30545,14 +31213,7 @@ async fn test_document_format_with_prettier(cx: &mut TestAppContext) {
         settings.defaults.prettier.get_or_insert_default().allowed = Some(true);
     });
 
-    let test_plugin = "test_plugin";
-    let _ = language_registry.register_fake_lsp(
-        "TypeScript",
-        FakeLspAdapter {
-            prettier_plugins: vec![test_plugin],
-            ..Default::default()
-        },
-    );
+    let _ = language_registry.register_fake_lsp("TypeScript", FakeLspAdapter::default());
 
     let prettier_format_suffix = project::TEST_PRETTIER_FORMAT_SUFFIX;
     let buffer = project
@@ -30640,14 +31301,7 @@ async fn test_document_format_with_prettier_explicit_language(cx: &mut TestAppCo
         settings.defaults.prettier.get_or_insert_default().allowed = Some(true);
     });
 
-    let test_plugin = "test_plugin";
-    let _ = language_registry.register_fake_lsp(
-        "TypeScript",
-        FakeLspAdapter {
-            prettier_plugins: vec![test_plugin],
-            ..Default::default()
-        },
-    );
+    let _ = language_registry.register_fake_lsp("TypeScript", FakeLspAdapter::default());
 
     let prettier_format_suffix = project::TEST_PRETTIER_FORMAT_SUFFIX;
     let buffer = project
@@ -30739,14 +31393,7 @@ async fn test_range_format_with_prettier(cx: &mut TestAppContext) {
         settings.defaults.prettier.get_or_insert_default().allowed = Some(true);
     });
 
-    let test_plugin = "test_plugin";
-    let _ = language_registry.register_fake_lsp(
-        "TypeScript",
-        FakeLspAdapter {
-            prettier_plugins: vec![test_plugin],
-            ..Default::default()
-        },
-    );
+    let _ = language_registry.register_fake_lsp("TypeScript", FakeLspAdapter::default());
 
     let prettier_range_format_suffix = project::TEST_PRETTIER_RANGE_FORMAT_SUFFIX;
     let buffer = project
@@ -30820,14 +31467,7 @@ async fn test_range_format_with_prettier_explicit_language(cx: &mut TestAppConte
         settings.defaults.prettier.get_or_insert_default().allowed = Some(true);
     });
 
-    let test_plugin = "test_plugin";
-    let _ = language_registry.register_fake_lsp(
-        "TypeScript",
-        FakeLspAdapter {
-            prettier_plugins: vec![test_plugin],
-            ..Default::default()
-        },
-    );
+    let _ = language_registry.register_fake_lsp("TypeScript", FakeLspAdapter::default());
 
     let prettier_range_format_suffix = project::TEST_PRETTIER_RANGE_FORMAT_SUFFIX;
     let buffer = project
@@ -34403,6 +35043,511 @@ async fn test_display_diff_hunks(cx: &mut TestAppContext) {
     );
 }
 
+fn diff_hunk_controls_rows(cx: &mut EditorTestContext) -> Vec<DisplayRow> {
+    cx.update_editor(|editor, _, _| {
+        let map = editor.last_position_map.as_ref().expect("editor was drawn");
+        map.diff_hunk_control_bounds
+            .iter()
+            .map(|(_, controls)| {
+                map.point_for_position(controls.center())
+                    .exact_unclipped
+                    .row()
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_avoid_cursor_row(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("before\nafter\n");
+    cx.set_index_text("before\nafter\n");
+    cx.set_state("before\nˇadded one\nadded two\nafter\n");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    // The cursor is on the hunk's first row.
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(0)]);
+
+    // A block takes the row above the hunk.
+    cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer.read(cx).snapshot(cx);
+        editor.insert_blocks(
+            [BlockProperties {
+                style: BlockStyle::Fixed,
+                placement: BlockPlacement::Above(snapshot.anchor_before(Point::new(1, 0))),
+                height: Some(1),
+                render: Arc::new(|_| div().into_any()),
+                priority: 0,
+            }],
+            None,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(3)]);
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_avoid_older_cursor_row(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("before\nafter\n");
+    cx.set_index_text("before\nafter\n");
+    // The newest cursor is on the hunk's first row, an older one on the row above.
+    cx.set_state("ˇbefore\nˇadded one\nadded two\nafter\n");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(2)]);
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_avoid_followed_cursor_row(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("before\nafter\n");
+    cx.set_index_text("before\nafter\n");
+    cx.set_state("before\nˇadded one\nadded two\nafter\n");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+        // While following, the editor's cursor mirrors the leader's and isn't a local one.
+        editor.leader_id = Some(CollaboratorId::Agent);
+    });
+    cx.run_until_parked();
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(0)]);
+
+    // Unlike a local cursor, the followed one is drawn in an unfocused editor too.
+    cx.update_editor(|_, window, cx| window.blur(cx));
+    cx.run_until_parked();
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(0)]);
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_go_below_hunk(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    // The next hunk starts two rows below the added line, leaving the row below free.
+    cx.set_head_text("after\nmiddle\nold\n");
+    cx.set_index_text("after\nmiddle\nold\n");
+    cx.set_state("ˇadded\nafter\nmiddle\nnew\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    // The cursor takes the hunk's only row and there is no row above it.
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(1)]);
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_hide_over_cursor(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    // The next hunk starts too close for the controls to go below this one.
+    cx.set_head_text("after\nold\n");
+    cx.set_index_text("after\nold\n");
+    let added_line = "word ".repeat(80);
+    cx.set_state(&format!("ˇ{added_line}\nafter\nnew\n"));
+    cx.update_editor(|editor, window, cx| {
+        editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    let controls_bounds = |cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, _| {
+            let map = editor.last_position_map.as_ref().expect("editor was drawn");
+            map.diff_hunk_control_bounds
+                .iter()
+                .map(|(_, controls)| {
+                    let column_at = |x| {
+                        map.point_for_position(gpui::point(x, controls.center().y))
+                            .exact_unclipped
+                    };
+                    (column_at(controls.left()), column_at(controls.right()))
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // With the cursor at the line start, the controls stay on the cursor row.
+    let bounds = controls_bounds(&mut cx);
+    let [(left, right)] = bounds.as_slice() else {
+        panic!("expected controls for the added line");
+    };
+    assert_eq!(left.row(), DisplayRow(0));
+    assert!(left.column() > 0, "controls are right-aligned");
+
+    let covered = DisplayPoint::new(DisplayRow(0), (left.column() + right.column()) / 2);
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_display_ranges([covered..covered]);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        controls_bounds(&mut cx),
+        Vec::new(),
+        "controls would cover the cursor"
+    );
+
+    // A block cursor in the column the controls start in reaches under them, even though
+    // it starts to their left.
+    let straddling = DisplayPoint::new(DisplayRow(0), left.column());
+    cx.update_editor(|editor, window, cx| {
+        editor.set_cursor_shape(CursorShape::Block, cx);
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_display_ranges([straddling..straddling]);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        controls_bounds(&mut cx),
+        Vec::new(),
+        "controls would cover the block cursor"
+    );
+
+    // An unfocused editor draws no cursor for the controls to cover.
+    cx.update_editor(|_, window, cx| window.blur(cx));
+    cx.run_until_parked();
+    assert_eq!(controls_bounds(&mut cx).len(), 1);
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_skip_block_at_viewport_bottom(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    cx.simulate_window_resize(cx.window, size(px(1000.), 10. * line_height));
+    cx.set_head_text("after\n");
+    cx.set_index_text("after\n");
+    let added_lines = (0..20)
+        .map(|ix| format!("added {ix}\n"))
+        .collect::<String>();
+    cx.set_state(&format!("ˇ{added_lines}after\n"));
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+        let snapshot = editor.buffer.read(cx).snapshot(cx);
+        editor.insert_blocks(
+            [BlockProperties {
+                style: BlockStyle::Fixed,
+                placement: BlockPlacement::Below(snapshot.anchor_after(Point::new(3, 0))),
+                height: Some(20),
+                render: Arc::new(|block| div().h(block.line_height * 20.).into_any()),
+                priority: 0,
+            }],
+            None,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // There is no row above the hunk, and its last visible row is inside the block.
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(0)]);
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_stay_above_horizontal_scrollbar(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    cx.simulate_window_resize(cx.window, size(px(1000.), 10. * line_height));
+    cx.set_head_text("after\n");
+    cx.set_index_text("after\n");
+    let added_lines = (0..40)
+        .map(|ix| format!("added {ix} {}\n", "word ".repeat(80)))
+        .collect::<String>();
+    cx.set_state(&format!("ˇ{added_lines}after\n"));
+    cx.update_editor(|editor, window, cx| {
+        editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    // The cursor is on the hunk's first row, so the controls are at the bottom of the
+    // editor. Returns how far above its bottom edge they end.
+    let space_below_controls = |cx: &mut EditorTestContext| {
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| {
+            let map = editor.last_position_map.as_ref().expect("editor was drawn");
+            let [(_, controls)] = map.diff_hunk_control_bounds.as_slice() else {
+                panic!("expected controls for the added lines");
+            };
+            map.text_hitbox.bounds.bottom() - controls.bottom()
+        })
+    };
+    let scrollbar_height = cx.update_editor(|editor, _, cx| editor.style(cx).scrollbar_width);
+    assert!(scrollbar_height > px(0.));
+
+    update_test_editor_settings(&mut cx, &|settings| {
+        settings.scrollbar.get_or_insert_default().show = Some(settings::ShowScrollbar::Always);
+    });
+    assert_eq!(space_below_controls(&mut cx), scrollbar_height);
+
+    update_test_editor_settings(&mut cx, &|settings| {
+        settings
+            .scrollbar
+            .get_or_insert_default()
+            .axes
+            .get_or_insert_default()
+            .horizontal = Some(false);
+    });
+    assert_eq!(space_below_controls(&mut cx), px(0.));
+
+    update_test_editor_settings(&mut cx, &|settings| {
+        let scrollbar = settings.scrollbar.get_or_insert_default();
+        scrollbar.axes.get_or_insert_default().horizontal = Some(true);
+        scrollbar.show = Some(settings::ShowScrollbar::Never);
+    });
+    assert_eq!(space_below_controls(&mut cx), px(0.));
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_with_block_at_viewport_top(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    cx.simulate_window_resize(cx.window, size(px(1000.), 10. * line_height));
+    cx.set_head_text("after\n");
+    cx.set_index_text("after\n");
+    let added_lines = (0..30)
+        .map(|ix| {
+            let cursor = if ix == 8 { "ˇ" } else { "" };
+            format!("{cursor}added {ix}\n")
+        })
+        .collect::<String>();
+    cx.set_state(&format!("{added_lines}after\n"));
+    cx.run_until_parked();
+    let block_row = cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+        let snapshot = editor.buffer.read(cx).snapshot(cx);
+        editor.insert_blocks(
+            [BlockProperties {
+                style: BlockStyle::Fixed,
+                placement: BlockPlacement::Below(snapshot.anchor_after(Point::new(3, 0))),
+                height: Some(1),
+                render: Arc::new(|block| div().h(block.line_height).into_any()),
+                priority: 0,
+            }],
+            None,
+            cx,
+        );
+        Point::new(3, 0)
+            .to_display_point(&editor.snapshot(window, cx))
+            .row()
+            .next_row()
+    });
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.set_scroll_position(gpui::Point::new(0., block_row.0 as f64), window, cx);
+    });
+    cx.run_until_parked();
+
+    // The block inside the hunk is the first row on screen.
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.snapshot(window, cx).is_block_line(block_row));
+    });
+    assert_eq!(
+        diff_hunk_controls_rows(&mut cx),
+        [DisplayRow(block_row.0 + 9)]
+    );
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_skip_previous_hunk_row(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("fn old() {\n    body\n}\nafter\n");
+    cx.set_index_text("fn old() {\n    body\n}\nafter\n");
+    cx.set_state("fn new() {\n    body\n}\nˇadded one\nadded two\nafter\n");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        // Folding the unchanged body into the changed line leaves no row between the hunks.
+        editor.fold_creases(
+            vec![Crease::simple(
+                Point::new(0, 10)..Point::new(2, 1),
+                FoldPlaceholder::test(),
+            )],
+            false,
+            window,
+            cx,
+        );
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    let hunks = cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        snapshot
+            .display_diff_hunks_for_rows(DisplayRow(0)..DisplayRow(u32::MAX), &Default::default())
+            .map(|hunk| hunk.start_row()..hunk.end_row())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        hunks,
+        [DisplayRow(0)..DisplayRow(2), DisplayRow(2)..DisplayRow(4)]
+    );
+
+    // The row above the cursor belongs to the first hunk.
+    assert_eq!(diff_hunk_controls_rows(&mut cx), [DisplayRow(3)]);
+}
+
+#[gpui::test]
+async fn test_diff_hunk_controls_skip_block_under_sticky_header(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    // A short block leaves the hunk's last visible row free for the controls.
+    assert_eq!(
+        controls_overlapping_block_under_sticky_header(cx, 3).await,
+        vec![false]
+    );
+    // A tall block covers every slot, so the controls are hidden.
+    assert_eq!(
+        controls_overlapping_block_under_sticky_header(cx, 20).await,
+        Vec::<bool>::new()
+    );
+}
+
+/// Scrolls a block inside a tall hunk to just under the sticky file header, and returns
+/// whether each drawn controls element overlaps a block row.
+async fn controls_overlapping_block_under_sticky_header(
+    cx: &mut TestAppContext,
+    block_height: u32,
+) -> Vec<bool> {
+    struct TestControls;
+
+    impl DiffHunkRenderer for TestControls {
+        fn render_hunk_controls(
+            &self,
+            _row: u32,
+            _status: &DiffHunkStatus,
+            _hunk_range: Range<Anchor>,
+            _is_created_file: bool,
+            _editor: &Entity<Editor>,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Option<AnyElement> {
+            Some(div().w(px(50.)).h(px(10.)).into_any_element())
+        }
+    }
+
+    let added_lines = (0..30)
+        .map(|ix| format!("added {ix}\n"))
+        .collect::<String>();
+    let buffer = cx.new(|cx| Buffer::local(format!("before\n{added_lines}after\n"), cx));
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer.clone(),
+            [Point::new(0, 0)..Point::new(32, 0)],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [path!("/").as_ref()], cx).await;
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        build_editor_with_project(project, multibuffer.clone(), window, cx)
+    });
+    let line_height = editor.update_in(cx, |editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    cx.simulate_resize(size(px(1000.), 10. * line_height));
+
+    let block_row = editor.update_in(cx, |editor, window, cx| {
+        editor.set_diff_hunk_renderer(Some(Arc::new(TestControls)), cx);
+        let diff = cx.new(|cx| {
+            BufferDiff::new_with_base_text("before\nafter\n", &buffer.read(cx).text_snapshot(), cx)
+        });
+        editor
+            .buffer
+            .update(cx, |buffer, cx| buffer.add_diff(diff, cx));
+        editor.expand_all_diff_hunks(&Default::default(), window, cx);
+
+        let snapshot = editor.buffer.read(cx).snapshot(cx);
+        editor.insert_blocks(
+            [BlockProperties {
+                style: BlockStyle::Fixed,
+                placement: BlockPlacement::Below(snapshot.anchor_after(Point::new(10, 0))),
+                height: Some(block_height),
+                render: Arc::new(move |block| {
+                    div().h(block.line_height * block_height as f32).into_any()
+                }),
+                priority: 0,
+            }],
+            None,
+            cx,
+        );
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([Point::new(20, 0)..Point::new(20, 0)]);
+        });
+        Point::new(10, 0)
+            .to_display_point(&editor.snapshot(window, cx))
+            .row()
+            .next_row()
+    });
+    cx.run_until_parked();
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.set_scroll_position(
+            gpui::Point::new(0., block_row.0 as f64 - FILE_HEADER_HEIGHT as f64),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    editor.update_in(cx, |editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        assert!(snapshot.is_block_line(block_row));
+        let map = editor.last_position_map.as_ref().expect("editor was drawn");
+        map.diff_hunk_control_bounds
+            .iter()
+            .map(|(_, controls)| {
+                [controls.top() + px(1.), controls.bottom() - px(1.)]
+                    .into_iter()
+                    .any(|y| {
+                        let row = map
+                            .point_for_position(gpui::point(controls.center().x, y))
+                            .exact_unclipped
+                            .row();
+                        snapshot.is_block_line(row)
+                    })
+            })
+            .collect()
+    })
+}
+
 #[gpui::test]
 async fn test_partially_staged_hunk(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
@@ -35150,6 +36295,64 @@ async fn test_goto_definition_no_fallback(cx: &mut TestAppContext) {
             "After unsuccessful fallback, no other editor should have been opened"
         );
     });
+}
+
+#[gpui::test]
+async fn test_goto_definition_queries_symbol_under_selection(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            definition_provider: Some(lsp::OneOf::Left(true)),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+
+    let cases = [
+        ("fn f() { ˇfirst + second; }", 9),
+        ("fn f() { «firstˇ» + second; }", 13),
+        ("fn f() { «ˇfirst» + second; }", 9),
+        ("fn f() { «first + sˇ»econd; }", 17),
+        ("fn f() { «ˇfirst + s»econd; }", 9),
+    ];
+    for (state, expected_column) in cases {
+        cx.set_state(state);
+        let expected_position = lsp::Position::new(0, expected_column);
+        let mut definition_requests = cx
+            .lsp
+            .set_request_handler::<lsp::request::GotoDefinition, _, _>(
+                move |params, _| async move {
+                    assert_eq!(
+                        params.text_document_position_params.position, expected_position,
+                        "wrong query position for {state:?}"
+                    );
+                    Ok(None)
+                },
+            );
+
+        cx.update_editor(|editor, window, cx| {
+            editor.go_to_definition(&GoToDefinition::default(), window, cx)
+        })
+        .await
+        .expect("go to definition failed");
+        definition_requests
+            .next()
+            .await
+            .expect("go to definition should query the server");
+
+        cx.update_editor(|editor, _, cx| {
+            editor
+                .definition_locations_of_kind(GotoDefinitionKind::Symbol, cx)
+                .expect("picker should query definitions")
+        })
+        .await
+        .expect("picker definition query failed");
+        definition_requests
+            .next()
+            .await
+            .expect("picker should query the server");
+    }
 }
 
 #[gpui::test]
@@ -38204,7 +39407,8 @@ async fn test_active_bookmarks(cx: &mut TestAppContext) {
     let active = ctx
         .editor
         .update_in(&mut ctx.cx, |editor: &mut Editor, window, cx| {
-            editor.active_bookmarks(DisplayRow(0)..DisplayRow(10), window, cx)
+            let snapshot = editor.snapshot(window, cx);
+            editor.active_bookmarks(DisplayRow(0)..DisplayRow(10), &snapshot, cx)
         });
     assert!(active.contains(&DisplayRow(1)));
     assert!(active.contains(&DisplayRow(3)));
@@ -38217,7 +39421,8 @@ async fn test_active_bookmarks(cx: &mut TestAppContext) {
     let active = ctx
         .editor
         .update_in(&mut ctx.cx, |editor: &mut Editor, window, cx| {
-            editor.active_bookmarks(DisplayRow(2)..DisplayRow(6), window, cx)
+            let snapshot = editor.snapshot(window, cx);
+            editor.active_bookmarks(DisplayRow(2)..DisplayRow(6), &snapshot, cx)
         });
     assert!(active.contains(&DisplayRow(3)));
     assert!(active.contains(&DisplayRow(5)));
@@ -38234,7 +39439,8 @@ async fn test_clearing_bookmark_store_notifies_editor(cx: &mut TestAppContext) {
     let active = ctx
         .editor
         .update_in(&mut ctx.cx, |editor: &mut Editor, window, cx| {
-            editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), window, cx)
+            let snapshot = editor.snapshot(window, cx);
+            editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), &snapshot, cx)
         });
     assert!(active.contains(&DisplayRow(1)));
     assert!(active.contains(&DisplayRow(3)));
@@ -38264,7 +39470,8 @@ async fn test_clearing_bookmark_store_notifies_editor(cx: &mut TestAppContext) {
     let active = ctx
         .editor
         .update_in(&mut ctx.cx, |editor: &mut Editor, window, cx| {
-            editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), window, cx)
+            let snapshot = editor.snapshot(window, cx);
+            editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), &snapshot, cx)
         });
     assert!(active.is_empty());
 }
@@ -38310,7 +39517,8 @@ async fn test_clear_bookmarks_action_repaints_workspace_editor(cx: &mut TestAppC
     });
 
     let active = editor.update_in(&mut cx, |editor, window, cx| {
-        editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), window, cx)
+        let snapshot = editor.snapshot(window, cx);
+        editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), &snapshot, cx)
     });
     assert!(active.contains(&DisplayRow(1)));
 
@@ -38334,7 +39542,8 @@ async fn test_clear_bookmarks_action_repaints_workspace_editor(cx: &mut TestAppC
         "workspace::ClearBookmarks should notify the editor so its gutter repaints"
     );
     let active = editor.update_in(&mut cx, |editor, window, cx| {
-        editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), window, cx)
+        let snapshot = editor.snapshot(window, cx);
+        editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), &snapshot, cx)
     });
     assert!(active.is_empty());
 }
@@ -41101,12 +42310,7 @@ async fn test_invisible_worktree_servers(cx: &mut TestAppContext) {
     let project = Project::test(fs, [path!("/root/a").as_ref()], cx).await;
     let language_registry = project.read_with(cx, |project, _| project.languages().clone());
     language_registry.add(rust_lang());
-    let _fake_servers = language_registry.register_fake_lsp(
-        "Rust",
-        FakeLspAdapter {
-            ..FakeLspAdapter::default()
-        },
-    );
+    let _fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
@@ -42219,9 +43423,7 @@ async fn test_mixed_completions_with_multi_word_snippet(cx: &mut TestAppContext)
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(
         lsp::ServerCapabilities {
-            completion_provider: Some(lsp::CompletionOptions {
-                ..Default::default()
-            }),
+            completion_provider: Some(lsp::CompletionOptions::default()),
             ..Default::default()
         },
         cx,
@@ -44582,12 +45784,7 @@ async fn test_race_in_multibuffer_save(cx: &mut TestAppContext) {
     let language = rust_lang();
     let language_registry = project.read_with(cx, |project, _| project.languages().clone());
     language_registry.add(language.clone());
-    let mut fake_servers = language_registry.register_fake_lsp(
-        "Rust",
-        FakeLspAdapter {
-            ..FakeLspAdapter::default()
-        },
-    );
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
 
     let buffer1 = project
         .update(cx, |project, cx| {
@@ -46900,6 +48097,80 @@ async fn test_tab_list_indent(cx: &mut TestAppContext) {
           ˇ- sub item
     "};
     cx.assert_editor_state(expected);
+}
+
+#[gpui::test]
+async fn test_stay_in_restricted_mode_is_remembered(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        project::trusted_worktrees::init(HashMap::default(), cx);
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/projects"),
+        json!({
+            "declined": {"main.rs": "", "nested": {"lib.rs": ""}},
+            "other": {"main.rs": ""},
+        }),
+    )
+    .await;
+
+    for (project_path, expect_prompt) in [
+        (path!("/projects/declined"), true),
+        (path!("/projects/declined"), false),
+        (path!("/projects/declined/nested"), true),
+        (path!("/projects/other"), true),
+        (path!("/projects/other"), false),
+    ] {
+        let project =
+            Project::test_with_worktree_trust(fs.clone(), [project_path.as_ref()], cx).await;
+        let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .next()
+                .expect("project should have a worktree")
+                .read(cx)
+                .id()
+        });
+        let trusted_worktrees = cx
+            .update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust global should exist"));
+        assert!(!trusted_worktrees.update(cx, |store, cx| {
+            store.can_trust(&worktree_store, worktree_id, cx)
+        }));
+
+        let (multi_workspace, window_cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(window_cx, |multi_workspace, _| {
+            multi_workspace.workspace().clone()
+        });
+        let has_modal = |window_cx: &mut VisualTestContext| {
+            workspace.read_with(window_cx, |workspace, cx| {
+                workspace.active_modal::<SecurityModal>(cx).is_some()
+            })
+        };
+
+        workspace.update_in(window_cx, |workspace, window, cx| {
+            workspace.show_worktree_trust_security_modal(false, window, cx);
+        });
+        window_cx.run_until_parked();
+        assert_eq!(has_modal(window_cx), expect_prompt, "{project_path}");
+
+        if !expect_prompt {
+            window_cx.dispatch_action(workspace::ToggleWorktreeSecurity);
+            window_cx.run_until_parked();
+            assert!(has_modal(window_cx), "{project_path}");
+        }
+        window_cx.dispatch_action(workspace::ToggleWorktreeSecurity);
+        window_cx.run_until_parked();
+        assert!(!has_modal(window_cx), "{project_path}");
+
+        assert!(!trusted_worktrees.update(window_cx, |store, cx| {
+            store.can_trust(&worktree_store, worktree_id, cx)
+        }));
+    }
 }
 
 #[gpui::test]
@@ -50222,6 +51493,30 @@ async fn setup_range_format_test_with_git<'a>(
     (project, editor, cx, fake_server)
 }
 
+fn is_action_available(action: &dyn Action, cx: &mut VisualTestContext) -> bool {
+    refresh_editor_actions(cx);
+    cx.update(|window, cx| window.is_action_available(action, cx))
+}
+
+fn place_cursors_on_lines(editor: &Entity<Editor>, lines: &[&str], cx: &mut VisualTestContext) {
+    editor.update_in(cx, |editor, window, cx| {
+        let text = editor.text(cx);
+        let ranges = lines
+            .iter()
+            .map(|line| {
+                let row = text
+                    .lines()
+                    .position(|candidate| candidate == *line)
+                    .unwrap() as u32;
+                Point::new(row, 0)..Point::new(row, 0)
+            })
+            .collect::<Vec<_>>();
+        editor.change_selections(SelectionEffects::default(), window, cx, |s| {
+            s.select_ranges(ranges);
+        });
+    });
+}
+
 fn refresh_editor_actions(cx: &mut VisualTestContext) {
     cx.executor().run_until_parked();
     cx.update(|window, cx| {
@@ -50735,6 +52030,99 @@ async fn test_lsp_show_document(cx: &mut TestAppContext) {
                 vec![Point::new(0, 3)..Point::new(0, 9)]
             );
         });
+    });
+}
+
+#[gpui::test]
+async fn test_lsp_show_document_in_active_editor_scrolling(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
+
+    let lines = (0..150)
+        .map(|index| format!("let line_{index} = {index};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cx.set_state(&format!("{lines}ˇ\n"));
+    cx.update_editor(|editor, window, cx| {
+        editor.set_scroll_position(gpui::point(0.0, 20.0), window, cx);
+    });
+    cx.run_until_parked();
+
+    let (scroll_top_before, visible_lines) = cx.update_editor(|editor, window, cx| {
+        (
+            editor.snapshot(window, cx).scroll_position().y,
+            editor.visible_line_count().unwrap(),
+        )
+    });
+    assert_eq!(scroll_top_before, 20.0);
+    assert!(visible_lines > 12.0);
+    let uri = cx.buffer_lsp_url.clone();
+    let response = cx
+        .lsp
+        .server
+        .request::<lsp::request::ShowDocument>(
+            lsp::ShowDocumentParams {
+                uri: uri.clone(),
+                external: None,
+                take_focus: Some(true),
+                selection: Some(lsp::Range::new(
+                    lsp::Position::new(25, 4),
+                    lsp::Position::new(25, 4),
+                )),
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("show document request should not error");
+    assert_eq!(response, lsp::ShowDocumentResult { success: true });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, window, cx| {
+        assert_eq!(
+            editor
+                .selections
+                .ranges::<Point>(&editor.display_snapshot(cx)),
+            vec![Point::new(25, 4)..Point::new(25, 4)]
+        );
+        assert_eq!(
+            editor.snapshot(window, cx).scroll_position().y,
+            scroll_top_before
+        );
+    });
+
+    let offscreen_row = (scroll_top_before + visible_lines + 30.0) as u32;
+    let response = cx
+        .lsp
+        .server
+        .request::<lsp::request::ShowDocument>(
+            lsp::ShowDocumentParams {
+                uri,
+                external: None,
+                take_focus: Some(true),
+                selection: Some(lsp::Range::new(
+                    lsp::Position::new(offscreen_row, 4),
+                    lsp::Position::new(offscreen_row, 4),
+                )),
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("show document request should not error");
+    assert_eq!(response, lsp::ShowDocumentResult { success: true });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, window, cx| {
+        assert_eq!(
+            editor
+                .selections
+                .ranges::<Point>(&editor.display_snapshot(cx)),
+            vec![Point::new(offscreen_row, 4)..Point::new(offscreen_row, 4)]
+        );
+        let scroll_top_after = editor.snapshot(window, cx).scroll_position().y;
+        let expected_centered = (offscreen_row as f64 - (visible_lines - 1.0) / 2.0).max(0.0);
+        assert!((scroll_top_after - expected_centered).abs() <= 1.0);
     });
 }
 

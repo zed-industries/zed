@@ -1039,16 +1039,16 @@ impl SshRemoteConnection {
         let dst_path =
             paths::remote_server_dir_relative().join(RelPath::from_unix_str(&binary_name).unwrap());
 
-        let binary_exists_on_server = self
-            .socket
-            .run_command(
-                self.ssh_shell_kind,
-                &dst_path.display(self.path_style()),
-                &["version"],
-                true,
-            )
-            .await
-            .is_ok();
+        let binary_exists_on_server = server_binary_responded(
+            self.socket
+                .run_command(
+                    self.ssh_shell_kind,
+                    &dst_path.display(self.path_style()),
+                    &["version"],
+                    false,
+                )
+                .await,
+        );
 
         #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
         if let Some(remote_server_path) = super::build_remote_server_from_source(
@@ -1643,12 +1643,18 @@ impl SshSocket {
         self.ssh_command(ShellKind::Posix, "sh", &["-s"], false)
     }
 
+    fn environment_posix_argument_command(&self, script: &str) -> Command {
+        self.ssh_command(ShellKind::Posix, "sh", &["-c", script], false)
+    }
+
     async fn environment_posix(&self) -> Result<RemoteEnvironment> {
         let script = RemoteEnvironment::posix_script();
-        let output = command_output(self.environment_posix_command(), Some(script.as_bytes()))
-            .await
-            .context("determining remote environment")?;
-        RemoteEnvironment::parse_posix(&output)
+        probe_environment_posix(
+            self.environment_posix_command(),
+            || self.environment_posix_argument_command(&script),
+            &script,
+        )
+        .await
     }
 
     /// Best-effort detection of the remote OS version. Failures are logged and
@@ -1759,6 +1765,23 @@ impl SshSocket {
     }
 }
 
+/// Whether running `<server binary> version` on the remote shows that the binary exists.
+///
+/// The exit status alone is not enough: some SSH servers report 0 for every command
+/// (Tailscale SSH on macOS, tailscale/tailscale#18256), so a missing binary looks like
+/// a successful run. The server always prints its version, so empty output means it
+/// did not run.
+fn server_binary_responded(version_output: Result<String>) -> bool {
+    match version_output {
+        Ok(output) if output.trim().is_empty() => {
+            log::warn!("remote server binary printed no version despite a successful exit status");
+            false
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
 async fn command_output(mut command: Command, input: Option<&[u8]>) -> Result<String> {
     let (output, write_result) = if let Some(input) = input {
         let mut child = command.kill_on_drop(true).spawn()?;
@@ -1784,6 +1807,28 @@ async fn command_output(mut command: Command, input: Option<&[u8]>) -> Result<St
     );
     write_result.with_context(|| format!("writing stdin for command {command:?}"))?;
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+async fn probe_environment_posix(
+    stdin_command: Command,
+    argument_command: impl FnOnce() -> Command,
+    script: &str,
+) -> Result<RemoteEnvironment> {
+    let output = command_output(stdin_command, Some(script.as_bytes()))
+        .await
+        .context("determining remote environment")?;
+    match RemoteEnvironment::parse_posix(&output) {
+        Ok(environment) => Ok(environment),
+        Err(error) => {
+            log::warn!(
+                "Failed to parse the remote environment probed via stdin, retrying with the script as an argument: {error:#}"
+            );
+            let output = command_output(argument_command(), None)
+                .await
+                .context("determining remote environment")?;
+            RemoteEnvironment::parse_posix(&output)
+        }
+    }
 }
 
 fn parse_port_number(port_str: &str) -> Result<u16> {
@@ -1862,7 +1907,6 @@ fn parse_port_forward_spec(spec: &str) -> Result<SshPortForwardOption> {
 
 impl SshConnectionOptions {
     pub fn parse_command_line(input: &str) -> Result<Self> {
-        let input = input.trim_start_matches("ssh ");
         let mut hostname: Option<String> = None;
         let mut username: Option<String> = None;
         let mut port: Option<u16> = None;
@@ -1878,14 +1922,18 @@ impl SshConnectionOptions {
             "-w",
         ];
 
-        let mut tokens = ShellKind::Posix
-            .split(input)
-            .context("invalid input")?
-            .into_iter();
+        let mut tokens = ShellKind::Posix.split(input).context("invalid input")?;
+        // The input may be a full command such as `ssh -p 2222 host`, possibly with
+        // shell-quoted tokens. Strip the executable after tokenizing so that `'ssh'`
+        // is recognized too, while a lone `ssh` is still treated as a hostname.
+        if tokens.len() > 1 && tokens[0] == "ssh" {
+            tokens.remove(0);
+        }
+        let mut tokens = tokens.into_iter();
 
         'outer: while let Some(arg) = tokens.next() {
             if ALLOWED_OPTS.contains(&(&arg as &str)) {
-                args.push(arg.to_string());
+                args.push(arg);
                 continue;
             }
             if arg == "-p" {
@@ -1902,11 +1950,11 @@ impl SshConnectionOptions {
                 username = Some(l.to_string());
                 continue;
             }
-            if arg == "-L" || arg.starts_with("-L") {
-                let forward_spec = if arg == "-L" {
+            if let Some(spec) = arg.strip_prefix("-L") {
+                let forward_spec = if spec.is_empty() {
                     tokens.next()
                 } else {
-                    Some(arg.strip_prefix("-L").unwrap().to_string())
+                    Some(spec.to_string())
                 };
 
                 if let Some(spec) = forward_spec {
@@ -1942,11 +1990,10 @@ impl SshConnectionOptions {
             // IPv6 addresses can be: 2001:db8::1 or [2001:db8::1]:22
             if input.starts_with('[') {
                 if let Some((rest, p)) = input.rsplit_once("]:") {
-                    input = rest.strip_prefix('[').unwrap_or(rest);
+                    input = rest.trim_prefix('[');
                     port = p.parse().ok();
                 } else if input.ends_with(']') {
-                    input = input.strip_prefix('[').unwrap_or(input);
-                    input = input.strip_suffix(']').unwrap_or(input);
+                    input = input.trim_prefix('[').trim_suffix(']');
                 }
             } else if let Some((rest, p)) = input.rsplit_once(':')
                 && !rest.contains(":")
@@ -2285,7 +2332,13 @@ fn build_command_windows(
     let byte_slice: Vec<u8> = utf16_bytes.iter().flat_map(|&u| u.to_le_bytes()).collect();
     let base64_encoded = base64::engine::general_purpose::STANDARD.encode(&byte_slice);
 
-    args.push(format!("powershell.exe -E {}", base64_encoded));
+    // Windows OpenSSH server automatically quotes the command for `ssh -T` (non-PTY),
+    // but leaves it unquoted for `ssh -t` (PTY).
+    // Related issue: https://github.com/PowerShell/Win32-OpenSSH/issues/2478
+    match interactive {
+        Interactive::Yes => args.push(format!("\"powershell.exe -E {}\"", base64_encoded)),
+        Interactive::No => args.push(format!("powershell.exe -E {}", base64_encoded)),
+    }
 
     Ok(CommandTemplate {
         program: "ssh".into(),
@@ -2585,6 +2638,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn environment_posix_probe_retries_when_stdin_is_consumed() -> Result<()> {
+        let socket = smol::block_on(SshSocket::new(
+            SshConnectionOptions::default(),
+            PathBuf::from("/tmp/zed-test.sock"),
+        ))?;
+        let script = RemoteEnvironment::posix_script();
+        let stdin_command = stdin_consuming_remote_shell(&socket.environment_posix_command())?;
+        let argument_command =
+            stdin_consuming_remote_shell(&socket.environment_posix_argument_command(&script))?;
+        let environment = smol::block_on(probe_environment_posix(
+            stdin_command,
+            move || argument_command,
+            &script,
+        ))?;
+        assert_eq!(environment.shell, "/bin/bash");
+        assert_eq!(environment.platform.arch.as_str(), std::env::consts::ARCH);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn version_query_failure_does_not_abort_probe() -> Result<()> {
         let command = if cfg!(target_os = "macos") {
             "sw_vers"
@@ -2707,6 +2781,15 @@ mod tests {
         .join("\0");
         assert_eq!(RemoteEnvironment::parse_windows(&output)?.shell, "cmd.exe");
         Ok(())
+    }
+
+    #[test]
+    fn server_binary_must_print_its_version() {
+        assert!(server_binary_responded(Ok("1.2.3\n".into())));
+        assert!(server_binary_responded(Ok("0123abc\n".into())));
+        assert!(!server_binary_responded(Ok(String::new())));
+        assert!(!server_binary_responded(Ok("\n".into())));
+        assert!(!server_binary_responded(Err(anyhow!("exit status 127"))));
     }
 
     #[test]
@@ -2888,6 +2971,114 @@ mod tests {
     }
 
     #[test]
+    fn test_build_command_windows() -> Result<()> {
+        use base64::Engine as _;
+
+        let encode_utf16_base64 = |script: &str| {
+            let utf16_bytes: Vec<u16> = script.encode_utf16().collect();
+            let byte_slice: Vec<u8> = utf16_bytes.iter().flat_map(|&u| u.to_le_bytes()).collect();
+            base64::engine::general_purpose::STANDARD.encode(&byte_slice)
+        };
+
+        let mut input_env = HashMap::default();
+        input_env.insert("INPUT_VAR".to_string(), "val".to_string());
+        let mut env = HashMap::default();
+        env.insert("SSH_VAR".to_string(), "ssh-val".to_string());
+
+        // Non-interactive command (Interactive::No should use -T and keep the command unquoted,
+        // because Windows OpenSSH already quotes the command in non-PTY mode)
+        let command = build_command_windows(
+            Some("remote_program".to_string()),
+            &["arg1".to_string(), "arg2".to_string()],
+            &input_env,
+            Some(r"C:\work".to_string()),
+            None,
+            env.clone(),
+            PathStyle::Windows,
+            "nu.exe",
+            ShellKind::Nushell,
+            vec!["-p".to_string(), "2222".to_string()],
+            vec![
+                "-l".to_string(),
+                "user".to_string(),
+                "--".to_string(),
+                "host".to_string(),
+            ],
+            Interactive::No,
+        )?;
+
+        let expected_non_interactive_exec = format!(
+            "powershell.exe -E {}",
+            encode_utf16_base64(r"Set-Location -Path C:\work ; &remote_program arg1 arg2")
+        );
+        assert_eq!(command.program, "ssh");
+        assert_eq!(
+            command.args.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "-p",
+                "2222",
+                "-o",
+                "LogLevel=ERROR",
+                "-T",
+                "-l",
+                "user",
+                "--",
+                "host",
+                &expected_non_interactive_exec,
+            ]
+        );
+        assert_eq!(command.env, env);
+
+        // Interactive command (Interactive::Yes should use -t and wrap the command in quotes,
+        // because Windows OpenSSH concatenates the command unquoted in PTY mode)
+        let command = build_command_windows(
+            None,
+            &[],
+            &input_env,
+            Some(r"D:\code\test_python".to_string()),
+            Some((1, "foo".to_owned(), 2)),
+            env.clone(),
+            PathStyle::Windows,
+            "nu.exe",
+            ShellKind::Nushell,
+            vec!["-p".to_string(), "2222".to_string()],
+            vec![
+                "-l".to_string(),
+                "user".to_string(),
+                "--".to_string(),
+                "host".to_string(),
+            ],
+            Interactive::Yes,
+        )?;
+
+        let expected_interactive_exec = format!(
+            "\"powershell.exe -E {}\"",
+            encode_utf16_base64(r"Set-Location -Path D:\code\test_python ; nu.exe")
+        );
+        assert_eq!(command.program, "ssh");
+        assert_eq!(
+            command.args.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "-p",
+                "2222",
+                "-L",
+                "1:foo:2",
+                "-o",
+                "LogLevel=ERROR",
+                "-t",
+                "-l",
+                "user",
+                "--",
+                "host",
+                &expected_interactive_exec,
+            ]
+        );
+        assert_eq!(command.env, env);
+
+        Ok(())
+    }
+
+    #[test]
     fn test_build_command_quotes_env_assignment() -> Result<()> {
         let mut input_env = HashMap::default();
         input_env.insert("ZED$(echo foo)".to_string(), "value".to_string());
@@ -3054,6 +3245,45 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_command_line_with_ssh_executable() -> Result<()> {
+        let opts = SshConnectionOptions::parse_command_line("ssh -p 2222 user@example.com")?;
+        assert_eq!(opts.host, "example.com".into());
+        assert_eq!(opts.username, Some("user".to_string()));
+        assert_eq!(opts.port, Some(2222));
+
+        let opts = SshConnectionOptions::parse_command_line(
+            "'ssh' '-i' '/Users/test/Library/Application Support/key' '-p' '64042' '-o' 'ControlMaster=auto' 'user@127.0.0.1'",
+        )?;
+        assert_eq!(opts.host, "127.0.0.1".into());
+        assert_eq!(opts.username, Some("user".to_string()));
+        assert_eq!(opts.port, Some(64042));
+        assert_eq!(
+            opts.args,
+            Some(vec![
+                "-i".to_string(),
+                "/Users/test/Library/Application Support/key".to_string(),
+                "-o".to_string(),
+                "ControlMaster=auto".to_string(),
+            ])
+        );
+
+        let opts = SshConnectionOptions::parse_command_line("\"ssh\" user@example.com")?;
+        assert_eq!(opts.host, "example.com".into());
+        assert_eq!(opts.username, Some("user".to_string()));
+
+        // A bare `ssh` is a hostname, not the executable.
+        let opts = SshConnectionOptions::parse_command_line("ssh")?;
+        assert_eq!(opts.host, "ssh".into());
+        assert_eq!(opts.username, None);
+
+        let opts = SshConnectionOptions::parse_command_line("ssh user@ssh")?;
+        assert_eq!(opts.host, "ssh".into());
+        assert_eq!(opts.username, Some("user".to_string()));
+
+        Ok(())
+    }
+
+    #[test]
     fn test_parse_port_forward_spec_ipv6() -> Result<()> {
         let pf = parse_port_forward_spec("[::1]:8080:[::1]:80")?;
         assert_eq!(pf.local_host, Some("::1".to_string()));
@@ -3174,5 +3404,23 @@ mod tests {
             options.ssh_destination_args(),
             ["--", "-oProxyCommand=touch /tmp/pwned"]
         );
+    }
+
+    #[cfg(unix)]
+    fn stdin_consuming_remote_shell(ssh_command: &Command) -> Result<Command> {
+        let remote_command = ssh_command
+            .get_args()
+            .last()
+            .context("Missing remote command")?
+            .to_string_lossy();
+        let mut command = util::command::new_command("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("cat > /dev/null; {remote_command}"))
+            .env("SHELL", "/bin/bash")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Ok(command)
     }
 }

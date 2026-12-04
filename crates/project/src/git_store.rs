@@ -11,7 +11,7 @@ use crate::{
     trusted_worktrees::{
         PathTrust, TrustedWorktrees, TrustedWorktreesEvent, TrustedWorktreesStore,
     },
-    worktree_store::{WorktreeStore, WorktreeStoreEvent},
+    worktree_store::{DeltaClone, WorktreeStore, WorktreeStoreEvent},
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use askpass::{AskPassDelegate, EncryptedPassword, IKnowWhatIAmDoingAndIHaveReadTheDocs};
@@ -22,6 +22,7 @@ use buffer_diff::{
 use client::ProjectId;
 use collections::HashMap;
 pub use conflict_set::{ConflictRegion, ConflictSet, ConflictSetSnapshot, ConflictSetUpdate};
+use encoding_rs::{ISO_2022_JP, UTF_8, UTF_16BE, UTF_16LE};
 use file_content::{decode_text, encode_text};
 use fs::{Fs, RemoveOptions};
 use futures::{
@@ -31,7 +32,7 @@ use futures::{
         oneshot::{self, Canceled},
     },
     future::{self, BoxFuture, Shared},
-    stream::{FuturesOrdered, FuturesUnordered},
+    stream::{self, FuturesOrdered, FuturesUnordered},
 };
 use git::{
     BuildPermalinkParams, GitHostingProviderRegistry, Oid, RunHook,
@@ -40,9 +41,9 @@ use git::{
     repository::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
-        GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus,
-        Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
+        PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
+        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -51,15 +52,15 @@ use git::{
     },
 };
 use gpui::{
-    App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, SharedString,
-    Subscription, Task, TaskExt, WeakEntity,
+    App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, Global,
+    SharedString, Subscription, Task, TaskExt, WeakEntity,
 };
 use language::{
     Anchor, Buffer, BufferEvent, Capability, Language, LanguageRegistry,
     proto::{deserialize_version, serialize_version},
 };
 use parking_lot::Mutex;
-use paths::{config_dir, home_dir};
+use paths::home_dir;
 use pending_op::{PendingOp, PendingOpId, PendingOps, PendingOpsSummary};
 use postage::stream::Stream as _;
 use rpc::{
@@ -71,12 +72,15 @@ use settings::{GitDiffBaseSetting, Settings, SettingsLocation, SettingsStore, Wo
 use smallvec::SmallVec;
 use smol::future::yield_now;
 use std::{
+    cell::RefCell,
     cmp::Ordering,
     collections::{BTreeSet, HashSet, VecDeque, hash_map::Entry},
+    ffi::{OsStr, OsString},
     future::Future,
     mem,
     ops::Range,
     path::{Path, PathBuf},
+    rc::{Rc, Weak},
     str::FromStr,
     sync::{
         Arc,
@@ -93,6 +97,7 @@ use util::{
     post_inc,
     rel_path::RelPath,
 };
+pub use worktree::is_submodule_git_dir;
 use worktree::{
     File, PathChange, PathKey, PathProgress, PathSummary, PathTarget, ProjectEntryId,
     UpdatedGitRepositoriesSet, UpdatedGitRepository, Worktree, WorktreeSettings,
@@ -110,7 +115,6 @@ pub struct GitStore {
     display_diffs: HashMap<RepositoryId, DisplayDiff>,
     worktree_ids: HashMap<RepositoryId, HashSet<WorktreeId>>,
     active_repo_id: Option<RepositoryId>,
-    #[allow(clippy::type_complexity)]
     loading_diffs:
         HashMap<(BufferId, DiffKind), Shared<Task<Result<Entity<BufferDiff>, Arc<anyhow::Error>>>>>,
     diffs: HashMap<BufferId, Entity<BufferGitState>>,
@@ -123,6 +127,11 @@ pub struct GitStore {
 const MIN_PARKED_REPOSITORY_DEPTH: usize = 2;
 
 pub const MAX_CONCURRENT_OBJECT_READS: usize = 16;
+
+/// Git matches every pathspec against every index entry, so the cost of a
+/// scoped `git status`/`git diff` grows with the number of paths. On large
+/// repositories a scan of the whole repository is cheaper than this many paths.
+const MAX_SCOPED_STATUS_PATHS: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct ParkedRepository {
@@ -213,6 +222,160 @@ fn pending_hunks(
             )
         })
         .collect()
+}
+
+struct DiffBaseLoad {
+    buffer_id: BufferId,
+    repo_path: RepoPath,
+    kind: DiffBaseLoadKind,
+}
+
+enum DiffBaseLoadKind {
+    /// HEAD and index text.
+    Committed(oneshot::Sender<Result<DiffBasesChange>>),
+    /// Index text.
+    Staged(oneshot::Sender<Result<Option<String>>>),
+}
+
+impl DiffBaseLoad {
+    fn revisions(&self) -> Vec<String> {
+        let path = self.repo_path.as_unix_str();
+        match self.kind {
+            DiffBaseLoadKind::Committed(_) => vec![format!("HEAD:{path}"), format!(":{path}")],
+            DiffBaseLoadKind::Staged(_) => vec![format!(":{path}")],
+        }
+    }
+
+    /// Sends this load's result, given the result of loading its `revisions`.
+    fn finish(self, texts: Result<Vec<Option<Vec<u8>>>>) {
+        match self.kind {
+            DiffBaseLoadKind::Committed(result_tx) => {
+                let result = texts.and_then(|texts| {
+                    let mut texts = texts.into_iter();
+                    let head = texts.next().flatten().map(decode_git_text).transpose()?;
+                    let index = texts.next().flatten().map(decode_git_text).transpose()?;
+                    Ok(if head == index {
+                        DiffBasesChange::SetBoth(head)
+                    } else {
+                        DiffBasesChange::SetEach { index, head }
+                    })
+                });
+                result_tx.send(result).ok();
+            }
+            // Like `GitRepository::load_index_text`, treats an unreadable index entry as a
+            // missing one, so the unstaged diff still opens.
+            DiffBaseLoadKind::Staged(result_tx) => {
+                let index = texts
+                    .context("failed to load index text")
+                    .warn_on_err()
+                    .and_then(|texts| texts.into_iter().next().flatten());
+                result_tx.send(index.map(decode_git_text).transpose()).ok();
+            }
+        }
+    }
+}
+
+/// Loads all groups' revisions with one `git cat-file` process. One unreadable revision fails the
+/// whole batch, so after a failure each group is retried in its own process.
+async fn load_revision_groups(
+    backend: &dyn GitRepository,
+    mut groups: Vec<Vec<String>>,
+) -> Vec<Result<Vec<Option<Vec<u8>>>>> {
+    // `git cat-file --batch` reads one revision per line, so `load_revisions` fails any batch with
+    // a newline in a revision. Loading those groups on their own keeps them from sending every
+    // other group to the retries below.
+    let separate_groups = groups
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, group)| group.iter().any(|revision| revision.contains('\n')))
+        .map(|(index, group)| (index, mem::take(group)))
+        .collect::<Vec<_>>();
+    let mut results = match backend.load_revisions(groups.concat()).await {
+        Ok(texts) => {
+            let mut texts = texts.into_iter();
+            groups
+                .iter()
+                .map(|group| Ok(texts.by_ref().take(group.len()).collect()))
+                .collect()
+        }
+        Err(error) if groups.len() == 1 => vec![Err(error)],
+        Err(error) => {
+            log::warn!(
+                "retrying {} revision groups separately: {error:#}",
+                groups.len()
+            );
+            let mut results = Vec::with_capacity(groups.len());
+            for group in groups {
+                results.push(backend.load_revisions(group).await);
+            }
+            results
+        }
+    };
+    for (index, group) in separate_groups {
+        if let Some(result) = results.get_mut(index) {
+            *result = backend.load_revisions(group).await;
+        }
+    }
+    results
+}
+
+async fn load_diff_bases(state: RepositoryState, loads: Vec<DiffBaseLoad>, cx: AsyncApp) {
+    match state {
+        RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+            // A batch can hold many texts, so decode them off the main thread.
+            cx.background_spawn(async move {
+                let groups = loads.iter().map(DiffBaseLoad::revisions).collect();
+                let results = load_revision_groups(backend.as_ref(), groups).await;
+                for (load, texts) in loads.into_iter().zip(results) {
+                    load.finish(texts);
+                }
+            })
+            .await;
+        }
+        RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+            use proto::open_uncommitted_diff_response::Mode;
+
+            let project_id = project_id.to_proto();
+            for load in loads {
+                let buffer_id = load.buffer_id.to_proto();
+                match load.kind {
+                    DiffBaseLoadKind::Committed(result_tx) => {
+                        let result = async {
+                            let response = client
+                                .request(proto::OpenUncommittedDiff {
+                                    project_id,
+                                    buffer_id,
+                                })
+                                .await?;
+                            let mode =
+                                Mode::try_from(response.mode).ok().context("Invalid mode")?;
+                            Ok(match mode {
+                                Mode::IndexMatchesHead => {
+                                    DiffBasesChange::SetBoth(response.committed_text)
+                                }
+                                Mode::IndexAndHead => DiffBasesChange::SetEach {
+                                    head: response.committed_text,
+                                    index: response.staged_text,
+                                },
+                            })
+                        }
+                        .await;
+                        result_tx.send(result).ok();
+                    }
+                    DiffBaseLoadKind::Staged(result_tx) => {
+                        let result = client
+                            .request(proto::OpenUnstagedDiff {
+                                project_id,
+                                buffer_id,
+                            })
+                            .await
+                            .map(|response| response.staged_text);
+                        result_tx.send(result).ok();
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn decode_git_text(bytes: Vec<u8>) -> Result<String> {
@@ -443,6 +606,7 @@ impl language::File for IndexTextFile {
             mtime: None,
             is_deleted: false,
             is_historic: true,
+            is_private: self.is_private,
         }
     }
 
@@ -451,20 +615,9 @@ impl language::File for IndexTextFile {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum GitAccess {
-    /// Either:
-    /// - the user owns `.git`
-    /// - the user doesn't own `.git`, but has both of:
-    ///   - OS-level read permissions
-    ///   - the directory is marked as safe (git config safe.directory)
-    Yes,
+struct GlobalGitConfigWritten;
 
-    /// The user is not the owner of `.git`, and one of the following is true:
-    /// - the directory is not marked as safe (git config safe.directory)
-    /// - the user does not have OS-level read permissions to `.git`
-    No,
-}
+impl Global for GlobalGitConfigWritten {}
 
 enum GitStoreState {
     Local {
@@ -619,6 +772,7 @@ pub struct RepositorySnapshot {
     pub branch: Option<Branch>,
     pub branch_list: Arc<[Branch]>,
     pub branch_list_error: Option<SharedString>,
+    pub remote_default_branch: Option<SharedString>,
     pub head_commit: Option<CommitDetails>,
     pub scan_id: u64,
     pub merge: MergeDetails,
@@ -697,6 +851,8 @@ pub struct Repository {
     job_debug_queue: job_debug_queue::GitJobDebugQueue,
     pending_ops: SumTree<PendingOps>,
     job_id: JobId,
+    // The most recent diff base load job's loads, and `job_id` just after that job was queued.
+    pending_diff_base_loads: (JobId, Weak<RefCell<Vec<DiffBaseLoad>>>),
     askpass_delegates: RemoteAskPassDelegates,
     latest_askpass_id: u64,
     repository_state: Shared<Task<Result<RepositoryState, String>>>,
@@ -911,7 +1067,7 @@ impl GitStore {
             Box::new([])
         } else {
             [
-                config_dir().join("git/config"),
+                git_xdg_config_path(std::env::var_os("XDG_CONFIG_HOME")),
                 home_dir().join(".gitconfig"),
             ]
             .into_iter()
@@ -1021,11 +1177,14 @@ impl GitStore {
 
         _subscriptions.push(cx.observe_global::<SettingsStore>(|this, cx| {
             let setting = ProjectSettings::get_global(cx).git.diff_base;
-            if setting != this.diff_base {
-                this.set_diff_base(setting, cx);
-            }
+            this.set_diff_base(setting, cx);
             this.activate_parked_repositories_where_parking_disabled(cx);
         }));
+        _subscriptions.push(
+            cx.observe_global::<GlobalGitConfigWritten>(|git_store, cx| {
+                git_store.rescan_repositories(cx)
+            }),
+        );
 
         let diff_base_setting = ProjectSettings::get_global(cx).git.diff_base;
         GitStore {
@@ -1115,6 +1274,25 @@ impl GitStore {
 
     pub fn is_local(&self) -> bool {
         matches!(self.state, GitStoreState::Local { .. })
+    }
+
+    pub fn rescan_after_global_config_write(cx: &mut App) {
+        cx.set_global(GlobalGitConfigWritten);
+    }
+
+    fn rescan_repositories(&mut self, cx: &mut Context<Self>) {
+        let GitStoreState::Local { downstream, .. } = &self.state else {
+            return;
+        };
+        let updates_tx = downstream
+            .as_ref()
+            .map(|downstream| downstream.updates_tx.clone());
+        for repository in self.repositories.values() {
+            repository.update(cx, |repository, cx| {
+                repository.schedule_scan(updates_tx.clone(), cx);
+            });
+        }
+        cx.emit(GitStoreEvent::GlobalConfigurationUpdated);
     }
 
     fn set_active_repo_id(&mut self, repo_id: RepositoryId, cx: &mut Context<Self>) {
@@ -1736,8 +1914,6 @@ impl GitStore {
                     });
 
                     let recalculation = this.update(cx, |this, cx| {
-                        this.loading_diffs.remove(&(buffer_id, diff_kind));
-
                         let git_store = cx.weak_entity();
                         let diff_state = this
                             .diffs
@@ -1765,6 +1941,11 @@ impl GitStore {
                     Ok(buffer_diff)
                 }
                 .await;
+                // Remove the entry on failure too, so the next call retries the load.
+                this.update(cx, |this, _| {
+                    this.loading_diffs.remove(&(buffer_id, diff_kind));
+                })
+                .ok();
                 result.map_err(Arc::new)
             })
             .shared();
@@ -2061,11 +2242,6 @@ impl GitStore {
         diff_state.read(cx).unstaged_diff.as_ref()?.upgrade()
     }
 
-    pub fn get_staged_diff(&self, buffer_id: BufferId, cx: &App) -> Option<Entity<BufferDiff>> {
-        let diff_state = self.diffs.get(&buffer_id)?;
-        diff_state.read(cx).staged_diff()
-    }
-
     pub fn get_uncommitted_diff(
         &self,
         buffer_id: BufferId,
@@ -2073,16 +2249,6 @@ impl GitStore {
     ) -> Option<Entity<BufferDiff>> {
         let diff_state = self.diffs.get(&buffer_id)?;
         diff_state.read(cx).uncommitted_diff.as_ref()?.upgrade()
-    }
-
-    pub fn get_diff_since_oid(
-        &self,
-        buffer_id: BufferId,
-        oid: Option<git::Oid>,
-        cx: &App,
-    ) -> Option<Entity<BufferDiff>> {
-        let diff_state = self.diffs.get(&buffer_id)?;
-        diff_state.read(cx).oid_diff(oid)
     }
 
     /// Whether this buffer's index text is known to match its committed text
@@ -2179,9 +2345,19 @@ impl GitStore {
         let line_ending = buffer.line_ending();
         let version = version.unwrap_or(buffer.version());
         let buffer_id = buffer.remote_id();
+        let head_blame = blame_at_head(
+            repo.read(cx),
+            repo_path.clone(),
+            buffer,
+            content.clone(),
+            cx,
+        );
 
         let repo = repo.downgrade();
         cx.spawn(async move |_, cx| {
+            if let Some(blame) = head_blame.await? {
+                return Ok(Some(blame));
+            }
             let repository_state = repo
                 .update(cx, |repo, _| repo.repository_state.clone())?
                 .await
@@ -2204,6 +2380,27 @@ impl GitStore {
                 }
             }
         })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn blame_buffer_at_head(
+        &self,
+        buffer: &Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Blame>>> {
+        let buffer = buffer.read(cx);
+        let Some((repo, repo_path)) =
+            self.repository_and_path_for_buffer_id(buffer.remote_id(), cx)
+        else {
+            return Task::ready(Err(anyhow!("failed to find a git repository for buffer")));
+        };
+        blame_at_head(
+            repo.read(cx),
+            repo_path,
+            buffer,
+            buffer.as_rope().clone(),
+            cx,
+        )
     }
 
     pub fn get_permalink_to_line(
@@ -2246,10 +2443,15 @@ impl GitStore {
         {
             return Task::ready(Err(anyhow!("no permalink available")));
         }
+        let GitStoreState::Local { fs, .. } = &self.state else {
+            return Task::ready(Err(anyhow!("no permalink available")));
+        };
+        let fs = fs.clone();
         let file_path = file.worktree.read(cx).absolutize(&file.path);
-        cx.spawn(async move |cx| {
-            let provider_registry = cx.update(GitHostingProviderRegistry::default_global);
-            get_permalink_in_rust_registry_src(provider_registry, file_path, selection)
+        let provider_registry = GitHostingProviderRegistry::default_global(cx);
+        cx.background_spawn(async move {
+            get_permalink_in_rust_registry_src(fs.as_ref(), provider_registry, file_path, selection)
+                .await
                 .context("no permalink available")
         })
     }
@@ -2446,32 +2648,35 @@ impl GitStore {
                     .iter()
                     .any(|repo_id| self.active_repo_id == Some(*repo_id));
 
-                for repo_id in repos_without_worktree {
-                    self.display_diffs.remove(&repo_id);
-                    self.repositories.remove(&repo_id);
-                    self.worktree_ids.remove(&repo_id);
+                for repo_id in &repos_without_worktree {
+                    self.display_diffs.remove(repo_id);
+                    self.repositories.remove(repo_id);
+                    self.worktree_ids.remove(repo_id);
                     if let Some(updates_tx) =
                         downstream.as_ref().map(|downstream| &downstream.updates_tx)
                     {
                         updates_tx
-                            .unbounded_send(DownstreamUpdate::RemoveRepository(repo_id))
+                            .unbounded_send(DownstreamUpdate::RemoveRepository(*repo_id))
                             .ok();
                     }
                 }
 
                 if is_active_repo_removed {
-                    if let Some((&repo_id, _)) = self.repositories.iter().next() {
-                        self.active_repo_id = Some(repo_id);
-                        cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(repo_id)));
-                    } else {
-                        self.active_repo_id = None;
-                        cx.emit(GitStoreEvent::ActiveRepositoryChanged(None));
-                    }
+                    self.select_fallback_active_repository(cx);
+                }
+                for repo_id in repos_without_worktree {
+                    cx.emit(GitStoreEvent::RepositoryRemoved(repo_id));
                 }
             }
             _ => {}
         }
     }
+
+    fn select_fallback_active_repository(&mut self, cx: &mut Context<Self>) {
+        self.active_repo_id = self.repositories.keys().next().copied();
+        cx.emit(GitStoreEvent::ActiveRepositoryChanged(self.active_repo_id));
+    }
+
     fn on_repository_event(
         &mut self,
         repo: Entity<Repository>,
@@ -2669,6 +2874,7 @@ impl GitStore {
                     .unbounded_send(DownstreamUpdate::RemoveRepository(id))
                     .ok();
             }
+            cx.emit(GitStoreEvent::RepositoryRemoved(id));
         }
     }
 
@@ -3157,6 +3363,23 @@ impl GitStore {
         &self.repositories
     }
 
+    /// The label to show for each repository, disambiguated against every other
+    /// repository in the workspace. See [`disambiguated_display_names`].
+    pub fn display_names(&self, cx: &App) -> HashMap<RepositoryId, SharedString> {
+        let path_style = self.worktree_store.read(cx).path_style();
+        let (ids, work_directory_abs_paths): (Vec<_>, Vec<_>) = self
+            .repositories
+            .iter()
+            .map(|(id, repository)| (*id, repository.read(cx).work_directory_abs_path.clone()))
+            .unzip();
+        ids.into_iter()
+            .zip(disambiguated_display_names(
+                &work_directory_abs_paths,
+                path_style,
+            ))
+            .collect()
+    }
+
     /// Returns the main repository working directory for the given worktree.
     /// For normal checkouts this equals the worktree's own path. For linked
     /// worktrees it points back to the main worktree, if one exists. Linked
@@ -3396,8 +3619,8 @@ impl GitStore {
                 client.send(update).log_err();
             }
             if this.active_repo_id == Some(id) {
-                this.active_repo_id = None;
-                cx.emit(GitStoreEvent::ActiveRepositoryChanged(None));
+                this.active_repo_id = this.repositories.keys().next().copied();
+                cx.emit(GitStoreEvent::ActiveRepositoryChanged(this.active_repo_id));
             }
             cx.emit(GitStoreEvent::RepositoryRemoved(id));
         });
@@ -4534,7 +4757,8 @@ impl GitStore {
             .update(&mut cx, |repository, cx| {
                 repository.open_commit_buffer(None, this.read(cx).buffer_store.clone(), cx)
             })
-            .await?;
+            .await?
+            .context("opening the commit message buffer was canceled")?;
 
         let buffer_id = buffer.read_with(&cx, |buffer, _| buffer.remote_id());
         this.update(&mut cx, |this, cx| {
@@ -4716,7 +4940,7 @@ impl GitStore {
                 Some(repository.update(cx, |repo, _| repo.load_commit_template_text()))
             })
             .context("missing repository")?;
-        let template = rx.await??;
+        let template = rx.await.unwrap_or(Ok(None))?;
         Ok(proto::LoadCommitTemplateResponse {
             template: template.map(|t| t.template),
         })
@@ -5112,6 +5336,14 @@ impl GitStore {
         coalesced
     }
 
+    fn limit_repo_paths(paths: Vec<RepoPath>) -> Vec<RepoPath> {
+        if paths.len() > MAX_SCOPED_STATUS_PATHS {
+            vec![RepoPath::from_rel_path(RelPath::empty())]
+        } else {
+            paths
+        }
+    }
+
     fn process_updated_entries(
         &self,
         worktree: &Entity<Worktree>,
@@ -5272,7 +5504,7 @@ impl BufferGitState {
     fn buffer_language_changed(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
         self.language = buffer.read(cx).language().cloned();
         self.language_changed = true;
-        let _ = self.recalculate_diffs(buffer.read(cx).text_snapshot(), cx);
+        self.recalculate_diffs(buffer.read(cx).text_snapshot(), cx);
     }
 
     fn reparse_conflict_markers(
@@ -5989,6 +6221,7 @@ impl RepositorySnapshot {
             branch: None,
             branch_list: Arc::from([]),
             branch_list_error: None,
+            remote_default_branch: None,
             head_commit: None,
             scan_id: 0,
             merge: Default::default(),
@@ -6036,6 +6269,7 @@ impl RepositorySnapshot {
                 .collect(),
             remote_upstream_url: self.remote_upstream_url.clone(),
             remote_origin_url: self.remote_origin_url.clone(),
+            remote_default_branch: self.remote_default_branch.as_ref().map(ToString::to_string),
             repository_dir_abs_path: Some(
                 self.repository_dir_abs_path.to_string_lossy().into_owned(),
             ),
@@ -6052,8 +6286,8 @@ impl RepositorySnapshot {
         let mut updated_statuses: Vec<proto::StatusEntry> = Vec::new();
         let mut removed_statuses: Vec<String> = Vec::new();
 
-        let mut new_statuses = self.statuses_by_path.iter().peekable();
-        let mut old_statuses = old.statuses_by_path.iter().peekable();
+        let mut new_statuses = self.statuses_by_path.iter();
+        let mut old_statuses = old.statuses_by_path.iter();
 
         let mut current_new_entry = new_statuses.next();
         let mut current_old_entry = old_statuses.next();
@@ -6123,6 +6357,7 @@ impl RepositorySnapshot {
                 .collect(),
             remote_upstream_url: self.remote_upstream_url.clone(),
             remote_origin_url: self.remote_origin_url.clone(),
+            remote_default_branch: self.remote_default_branch.as_ref().map(ToString::to_string),
             repository_dir_abs_path: Some(
                 self.repository_dir_abs_path.to_string_lossy().into_owned(),
             ),
@@ -6197,17 +6432,6 @@ impl RepositorySnapshot {
         Ok(self.path_style.join(&worktree_directory, project_name))
     }
 
-    /// The main worktree is the original checkout that other worktrees were
-    /// created from.
-    ///
-    /// For example, if you had both `~/code/zed` and `~/code/worktrees/zed-2`,
-    /// then `~/code/zed` is the main worktree and `~/code/worktrees/zed-2` is a linked worktree.
-    ///
-    /// Submodules also return `true` here, since they are not linked worktrees.
-    pub fn is_main_worktree(&self) -> bool {
-        !self.is_linked_worktree()
-    }
-
     /// Returns true if this repository is a linked worktree, that is, one that
     /// was created from another worktree.
     ///
@@ -6232,12 +6456,6 @@ impl RepositorySnapshot {
         self.statuses_by_path
             .get(&PathKey(path.as_ref().clone()), ())
             .cloned()
-    }
-
-    pub fn diff_stat_for_path(&self, path: &RepoPath) -> Option<DiffStat> {
-        self.statuses_by_path
-            .get(&PathKey(path.as_ref().clone()), ())
-            .and_then(|entry| entry.diff_stat)
     }
 
     pub fn abs_path_to_repo_path(&self, abs_path: &Path) -> Option<RepoPath> {
@@ -6289,6 +6507,67 @@ impl RepositorySnapshot {
             .to_string()
             .into()
     }
+}
+
+/// Computes the label to show for each of the given repositories: the leaf
+/// directory name on its own where that already identifies the repository, and
+/// as many parent components as it takes to tell colliding names apart where it
+/// does not.
+///
+/// A workspace that checks every project out into a directory of the same name
+/// would otherwise render as a list of identical rows — git submodules parked
+/// under `<service>/src`, or worktrees under `<project>/<worktree>`.
+pub fn disambiguated_display_names(
+    work_directory_abs_paths: &[Arc<Path>],
+    path_style: PathStyle,
+) -> Vec<SharedString> {
+    // Leaf first, so a depth counts back from the directory name. `Path` would split
+    // by the host's rules, but a remote project's paths follow the remote's style,
+    // so split on the project's own separators instead.
+    let components: Vec<Vec<String>> = work_directory_abs_paths
+        .iter()
+        .map(|path| {
+            let path = path.to_string_lossy();
+            let mut components: Vec<String> = path
+                .split(path_style.separators_ch())
+                // `.` and `..` are not names a label can be built from, and the
+                // `Path::components` this replaces dropped them too.
+                .filter(|component| !matches!(*component, "" | "." | ".."))
+                .map(str::to_owned)
+                .collect();
+            // A label is a suffix of the path, never the whole of it, which the root
+            // is already excluded from; drop a Windows drive prefix for the same
+            // reason, so a label is never capped at `C:`.
+            if path_style == PathStyle::Windows
+                && components
+                    .first()
+                    .is_some_and(|component| component.ends_with(':'))
+            {
+                components.remove(0);
+            }
+            components.reverse();
+            if components.is_empty() {
+                vec![path.into_owned()]
+            } else {
+                components
+            }
+        })
+        .collect();
+    let label = |components: &Vec<String>, detail: usize| -> String {
+        components
+            .iter()
+            .take(detail + 1)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(path_style.primary_separator())
+    };
+    let details = util::disambiguate::compute_disambiguation_details(&components, label);
+    components
+        .iter()
+        .zip(details)
+        .map(|(components, detail)| label(components, detail).into())
+        .collect()
 }
 
 pub fn stash_to_proto(entry: &StashEntry) -> proto::StashEntry {
@@ -6410,11 +6689,13 @@ impl Repository {
                     cx,
                 )
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|err| format!("{err:#}"))
             })
             .shared();
         self.job_sender.close_channel();
         self._worker_task = Task::ready(());
+        // Loads queued on the old worker are canceled with it, so later loads need a new job.
+        self.pending_diff_base_loads = Default::default();
         self.active_jobs.clear();
         self.job_debug_queue
             .mark_unfinished_complete(job_debug_queue::CompletedJobStatus::Skipped);
@@ -6499,6 +6780,7 @@ impl Repository {
             latest_askpass_id: 0,
             job_sender: mpsc::unbounded().0,
             job_id: 0,
+            pending_diff_base_loads: Default::default(),
             active_jobs: Default::default(),
             job_debug_queue: job_debug_queue::GitJobDebugQueue::new(),
             initial_graph_data: Default::default(),
@@ -6554,6 +6836,7 @@ impl Repository {
             active_jobs: Default::default(),
             job_debug_queue: job_debug_queue::GitJobDebugQueue::new(),
             job_id: 0,
+            pending_diff_base_loads: Default::default(),
             initial_graph_data: Default::default(),
             commit_data: Default::default(),
             commit_data_handler: CommitDataHandlerState::Closed,
@@ -6652,29 +6935,34 @@ impl Repository {
 
                 let buffer_diff_base_changes = cx
                     .background_spawn(async move {
-                        let mut revisions = Vec::new();
+                        let mut revision_groups = Vec::new();
                         for (_, repo_path, is_symlink, current_index_text, current_head_text) in
                             &repo_diff_state_updates
                         {
+                            let mut revisions = Vec::new();
                             if current_index_text.is_some() && !*is_symlink {
                                 revisions.push(format!(":{}", repo_path.as_unix_str()));
                             }
                             if current_head_text.is_some() && !*is_symlink {
                                 revisions.push(format!("HEAD:{}", repo_path.as_unix_str()));
                             }
+                            revision_groups.push(revisions);
                         }
-
-                        let mut loaded_revisions = backend
-                            .load_revisions(revisions)
-                            .await
-                            .log_err()
-                            .into_iter()
-                            .flatten();
+                        let loaded_groups =
+                            load_revision_groups(backend.as_ref(), revision_groups).await;
 
                         let mut changes = Vec::new();
-                        for (buffer, _, is_symlink, current_index_text, current_head_text) in
-                            &repo_diff_state_updates
+                        for (
+                            (buffer, _, is_symlink, current_index_text, current_head_text),
+                            loaded_revisions,
+                        ) in repo_diff_state_updates.iter().zip(loaded_groups)
                         {
+                            // A buffer whose texts fail to load keeps its current diff bases.
+                            let Some(loaded_revisions) = loaded_revisions.log_err() else {
+                                changes.push((buffer.clone(), None));
+                                continue;
+                            };
+                            let mut loaded_revisions = loaded_revisions.into_iter();
                             let index_text = (current_index_text.is_some() && !*is_symlink)
                                 .then(|| loaded_revisions.next().flatten())
                                 .flatten()
@@ -6874,10 +7162,6 @@ impl Repository {
         self.snapshot.status()
     }
 
-    pub fn diff_stat_for_path(&self, path: &RepoPath) -> Option<DiffStat> {
-        self.snapshot.diff_stat_for_path(path)
-    }
-
     pub fn cached_stash(&self) -> GitStash {
         self.snapshot.stash_entries.clone()
     }
@@ -6901,14 +7185,6 @@ impl Repository {
         self.snapshot.abs_path_to_repo_path(&abs_path)
     }
 
-    pub fn contains_sub_repo(&self, other: &Entity<Self>, cx: &App) -> bool {
-        other
-            .read(cx)
-            .snapshot
-            .work_directory_abs_path
-            .starts_with(&self.snapshot.work_directory_abs_path)
-    }
-
     pub fn commit_message_buffer(&self) -> Option<&Entity<Buffer>> {
         self.commit_message_buffer.as_ref()
     }
@@ -6918,10 +7194,10 @@ impl Repository {
         languages: Option<Arc<LanguageRegistry>>,
         buffer_store: Entity<BufferStore>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<Entity<Buffer>>> {
+    ) -> Task<Result<Option<Entity<Buffer>>>> {
         let id = self.id;
         if let Some(buffer) = self.commit_message_buffer.clone() {
-            return Task::ready(Ok(buffer));
+            return Task::ready(Ok(Some(buffer)));
         }
         let this = cx.weak_entity();
 
@@ -6967,7 +7243,7 @@ impl Repository {
             },
         );
 
-        cx.spawn(|_, _: &mut AsyncApp| async move { rx.await? })
+        cx.background_spawn(async move { rx.await.map_or(Ok(None), |buffer| buffer.map(Some)) })
     }
 
     fn open_local_commit_buffer(
@@ -7410,13 +7686,11 @@ impl Repository {
                 .initial_graph_data
                 .entry(graph_data_key.clone())
                 .and_modify(|graph_data| {
-                    if !graph_data.subscribers.is_empty() {
-                        graph_data.subscribers.retain(|sender| {
-                            sender
-                                .try_send(Ok(initial_graph_commit_data.clone()))
-                                .is_ok()
-                        });
-                    }
+                    graph_data.subscribers.retain(|sender| {
+                        sender
+                            .try_send(Ok(initial_graph_commit_data.clone()))
+                            .is_ok()
+                    });
 
                     for commit_data in initial_graph_commit_data {
                         graph_data
@@ -8588,6 +8862,7 @@ impl Repository {
     ) -> Result<()> {
         let branches_scan = backend.branches().await?;
         let branch_list_error = branches_scan.error;
+        let remote_default_branch = branches_scan.remote_default_branch;
         let branch_list: Arc<[Branch]> = branches_scan.branches.into();
         let branch = branch_list.iter().find(|branch| branch.is_head).cloned();
         log::info!("head branch after scan is {branch:?}");
@@ -8598,6 +8873,7 @@ impl Repository {
             this.snapshot.branch = branch;
             this.snapshot.branch_list = branch_list;
             this.snapshot.branch_list_error = branch_list_error;
+            this.snapshot.remote_default_branch = remote_default_branch;
             if head_changed {
                 cx.emit(RepositoryEvent::HeadChanged);
             }
@@ -9199,6 +9475,7 @@ impl Repository {
                     Ok(BranchesScanResult {
                         branches,
                         error: response.error.map(SharedString::from),
+                        remote_default_branch: None,
                     })
                 }
             }
@@ -9213,6 +9490,18 @@ impl Repository {
         self.snapshot
             .is_linked_worktree()
             .then_some(&self.work_directory_abs_path)
+    }
+
+    pub fn git_binary_path(&self, cx: &App) -> Task<Option<PathBuf>> {
+        let repository_state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            match repository_state.await {
+                Ok(RepositoryState::Local(LocalRepositoryState { backend, .. })) => {
+                    backend.git_binary_path()
+                }
+                Ok(RepositoryState::Remote(_)) | Err(_) => None,
+            }
+        })
     }
 
     pub fn worktrees(&mut self) -> oneshot::Receiver<Result<Vec<GitWorktree>>> {
@@ -10015,6 +10304,7 @@ impl Repository {
         self.snapshot.linked_worktrees = new_linked_worktrees;
         self.snapshot.remote_upstream_url = update.remote_upstream_url;
         self.snapshot.remote_origin_url = update.remote_origin_url;
+        self.snapshot.remote_default_branch = update.remote_default_branch.map(SharedString::from);
 
         let edits = update
             .removed_statuses
@@ -10211,25 +10501,13 @@ impl Repository {
         repo_path: RepoPath,
         cx: &App,
     ) -> Task<Result<Option<String>>> {
-        let rx = self.send_job("load_staged_text", None, move |state, _| async move {
-            match state {
-                RepositoryState::Local(LocalRepositoryState { backend, .. }) => backend
-                    .load_index_text(repo_path)
-                    .await
-                    .map(decode_git_text)
-                    .transpose(),
-                RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
-                    let response = client
-                        .request(proto::OpenUnstagedDiff {
-                            project_id: project_id.to_proto(),
-                            buffer_id: buffer_id.to_proto(),
-                        })
-                        .await?;
-                    Ok(response.staged_text)
-                }
-            }
+        let (result_tx, result_rx) = oneshot::channel();
+        self.queue_diff_base_load(DiffBaseLoad {
+            buffer_id,
+            repo_path,
+            kind: DiffBaseLoadKind::Staged(result_tx),
         });
-        cx.spawn(|_: &mut AsyncApp| async move { rx.await? })
+        cx.spawn(|_: &mut AsyncApp| async move { result_rx.await? })
     }
 
     fn load_committed_text(
@@ -10238,57 +10516,35 @@ impl Repository {
         repo_path: RepoPath,
         cx: &App,
     ) -> Task<Result<DiffBasesChange>> {
-        let rx = self.send_job("load_committed_text", None, move |state, _| async move {
-            match state {
-                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
-                    let revisions = vec![
-                        format!("HEAD:{}", repo_path.as_unix_str()),
-                        format!(":{}", repo_path.as_unix_str()),
-                    ];
-                    let mut loaded_revisions = backend.load_revisions(revisions).await?.into_iter();
-                    let committed_text = loaded_revisions
-                        .next()
-                        .flatten()
-                        .map(decode_git_text)
-                        .transpose()?;
-                    let staged_text = loaded_revisions
-                        .next()
-                        .flatten()
-                        .map(decode_git_text)
-                        .transpose()?;
-                    let diff_bases_change = if committed_text == staged_text {
-                        DiffBasesChange::SetBoth(committed_text)
-                    } else {
-                        DiffBasesChange::SetEach {
-                            index: staged_text,
-                            head: committed_text,
-                        }
-                    };
-                    anyhow::Ok(diff_bases_change)
-                }
-                RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
-                    use proto::open_uncommitted_diff_response::Mode;
-
-                    let response = client
-                        .request(proto::OpenUncommittedDiff {
-                            project_id: project_id.to_proto(),
-                            buffer_id: buffer_id.to_proto(),
-                        })
-                        .await?;
-                    let mode = Mode::try_from(response.mode).ok().context("Invalid mode")?;
-                    let bases = match mode {
-                        Mode::IndexMatchesHead => DiffBasesChange::SetBoth(response.committed_text),
-                        Mode::IndexAndHead => DiffBasesChange::SetEach {
-                            head: response.committed_text,
-                            index: response.staged_text,
-                        },
-                    };
-                    Ok(bases)
-                }
-            }
+        let (result_tx, result_rx) = oneshot::channel();
+        self.queue_diff_base_load(DiffBaseLoad {
+            buffer_id,
+            repo_path,
+            kind: DiffBaseLoadKind::Committed(result_tx),
         });
+        cx.spawn(|_: &mut AsyncApp| async move { result_rx.await? })
+    }
 
-        cx.spawn(|_: &mut AsyncApp| async move { rx.await? })
+    fn queue_diff_base_load(&mut self, load: DiffBaseLoad) {
+        // Joining only the most recently queued job keeps loads ordered with other git jobs.
+        let (next_job_id, loads) = &self.pending_diff_base_loads;
+        if *next_job_id == self.job_id
+            && let Some(loads) = loads.upgrade()
+        {
+            loads.borrow_mut().push(load);
+            return;
+        }
+        // The job owns the only `Rc`, so its loads are canceled if it's dropped without running,
+        // and no load can join once it starts.
+        let loads = Rc::new(RefCell::new(vec![load]));
+        let pending_loads = Rc::downgrade(&loads);
+        let _ = self.send_job("load_diff_bases", None, move |state, cx| async move {
+            let loads = Rc::into_inner(loads)
+                .map(RefCell::into_inner)
+                .unwrap_or_default();
+            load_diff_bases(state, loads, cx).await;
+        });
+        self.pending_diff_base_loads = (self.job_id, pending_loads);
     }
 
     pub fn load_commit_template_text(
@@ -10434,14 +10690,15 @@ impl Repository {
 
                 let changed_path_statuses = cx
                     .background_spawn(async move {
-                        let changed_paths = GitStore::coalesce_repo_paths(
-                            changed_paths
-                                .into_iter()
-                                .flatten()
-                                .collect::<BTreeSet<_>>()
-                                .into_iter()
-                                .collect(),
-                        );
+                        let changed_paths =
+                            GitStore::limit_repo_paths(GitStore::coalesce_repo_paths(
+                                changed_paths
+                                    .into_iter()
+                                    .flatten()
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect(),
+                            ));
                         let changed_paths_vec = changed_paths.iter().cloned().collect::<Vec<_>>();
 
                         let status_task = backend.status(&changed_paths_vec);
@@ -10626,18 +10883,16 @@ impl Repository {
         ids
     }
 
-    pub fn access(&mut self, _cx: &App) -> oneshot::Receiver<GitAccess> {
-        self.send_job("access", None, move |git_repo, _cx| async move {
-            match git_repo {
+    pub fn access(&self, cx: &App) -> Task<Result<GitAccess>> {
+        let repository_state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            match repository_state.await.map_err(|error| anyhow!(error))? {
                 // TODO: Correctly handle remote repositories, where the user
                 // that's running the Zed remote may not own the `.git/`
                 // directory. For now we just return `GitAccess::Yes` so that
                 // remoting continues working as expected.
-                RepositoryState::Remote(..) => GitAccess::Yes,
-                RepositoryState::Local(state) => match state.backend.check_access().await {
-                    Ok(_) => GitAccess::Yes,
-                    Err(_) => GitAccess::No,
-                },
+                RepositoryState::Remote(..) => Ok(GitAccess::Yes),
+                RepositoryState::Local(state) => state.backend.check_access().await,
             }
         })
     }
@@ -10820,28 +11075,6 @@ pub fn repo_identity_path(common_dir: &Path, path_style: PathStyle) -> &Path {
     }
 }
 
-/// Returns true if `git_dir` is a Git submodule's git directory.
-///
-/// Submodules store their git directory inside the superproject at
-/// `<superproject>/.git/modules/<name>`. Unlike a linked worktree, a submodule
-/// is an independent project whose identity is its own working directory, so its
-/// path must not be resolved to the superproject's `.git/modules/...` directory
-/// (from which the working directory cannot be derived).
-pub fn is_submodule_git_dir(git_dir: &Path) -> bool {
-    let mut previous_was_git_dir = false;
-    for component in git_dir.components() {
-        if let std::path::Component::Normal(name) = component {
-            if previous_was_git_dir && name == std::ffi::OsStr::new("modules") {
-                return true;
-            }
-            previous_was_git_dir = name.to_string_lossy().ends_with(".git");
-        } else {
-            previous_was_git_dir = false;
-        }
-    }
-    false
-}
-
 /// Returns a short name for a linked worktree suitable for UI display
 ///
 /// Uses the main worktree path to come up with a short name that disambiguates
@@ -10866,7 +11099,331 @@ pub fn linked_worktree_short_name(
     Some(name.into())
 }
 
-fn get_permalink_in_rust_registry_src(
+pub fn delta_checkout_short_name(
+    clone: &DeltaClone,
+    folder_path: &Path,
+    path_style: PathStyle,
+) -> Option<SharedString> {
+    let folder_path = clone.checkout_path.as_deref().unwrap_or(folder_path);
+    let namespace = path_style
+        .parent(&clone.path)
+        .and_then(|clone_parent| path_style.file_name(clone_parent))
+        .and_then(|namespace| namespace.to_str());
+    let clone_directory_name = path_style.file_name(&clone.path)?.to_str()?;
+    let clone_name = Some(clone_directory_name.trim_suffix(git::DOT_GIT))
+        .filter(|clone_name| !clone_name.is_empty());
+    let is_primary_checkout = !clone.is_linked_worktree && clone.checkout_path.is_some();
+    let linked_name = if !is_primary_checkout {
+        let folder_name = path_style.file_name(folder_path)?.to_str()?;
+        let repository_names = [
+            clone_name,
+            path_style
+                .file_name(repo_identity_path(&clone.path, path_style))
+                .and_then(|name| name.to_str()),
+        ];
+        let parent_name = path_style
+            .parent(folder_path)
+            .and_then(|folder_parent| path_style.file_name(folder_parent))
+            .and_then(|parent_name| parent_name.to_str())
+            .filter(|_| repository_names.contains(&Some(folder_name)));
+        Some(match parent_name {
+            Some(parent_name) => format!("{parent_name}/{folder_name}"),
+            None => folder_name.to_string(),
+        })
+    } else {
+        None
+    };
+    let is_in_namespace_folder = is_primary_checkout
+        && namespace.is_some_and(|namespace| {
+            std::iter::successors(Some(folder_path), |path| path_style.parent(path)).any(|path| {
+                path_style.file_name(path).and_then(|name| name.to_str()) == Some(namespace)
+            })
+        });
+    let name = [
+        namespace,
+        // Delta appends `-2`, `-3`, … to a mount path that is taken, so that suffix tells two checkouts of one namespace apart.
+        clone_name
+            .filter(|clone_name| !is_in_namespace_folder || is_numbered_mount_name(clone_name)),
+        linked_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("/");
+    (!name.is_empty()).then(|| name.into())
+}
+
+pub async fn discover_root_repository_group_path(
+    folder_path: &Path,
+    fs: &dyn Fs,
+) -> Option<PathBuf> {
+    let metadata = worktree::discover_confirmed_root_repo_metadata(folder_path, fs).await?;
+    Some(
+        root_repository_group_path(
+            folder_path,
+            &metadata.common_dir,
+            metadata.is_linked_worktree,
+            metadata.source_common_dir.as_deref(),
+            PathStyle::local(),
+        )
+        .to_path_buf(),
+    )
+}
+
+pub struct DeltaCheckout {
+    pub clone: DeltaClone,
+    pub repository_dir: Arc<Path>,
+    pub is_delta_clone: bool,
+}
+
+pub async fn discover_delta_checkouts(
+    source_common_dir: &Path,
+    listed_common_dir: Option<&Path>,
+    fs: &dyn Fs,
+) -> Vec<DeltaCheckout> {
+    let Ok(source_common_dir) = fs.canonicalize(source_common_dir).await else {
+        return Vec::new();
+    };
+    let listed_common_dir = match listed_common_dir {
+        Some(listed_common_dir) => Some(
+            fs.canonicalize(listed_common_dir)
+                .await
+                .unwrap_or_else(|_| listed_common_dir.to_path_buf()),
+        ),
+        None => None,
+    };
+    let source_common_dir = source_common_dir.as_path();
+    let repository_path = repo_identity_path(source_common_dir, PathStyle::local());
+    let is_dot_git = source_common_dir.file_name() == Some(OsStr::new(".git"));
+    let store_root = if is_dot_git {
+        source_common_dir.parent().unwrap_or(source_common_dir)
+    } else {
+        source_common_dir
+    };
+    let mut store_paths = vec![store_root.join(".delta").join("worktrees")];
+    let is_managed_repositories =
+        |path: &Path| path.file_name() == Some(OsStr::new("managed-repositories"));
+    let managed_root = if is_dot_git {
+        None
+    } else if source_common_dir
+        .parent()
+        .is_some_and(is_managed_repositories)
+    {
+        Some(source_common_dir)
+    } else {
+        source_common_dir
+            .parent()
+            .filter(|parent| parent.parent().is_some_and(is_managed_repositories))
+    };
+    if let Some(managed_root) = managed_root
+        && let Some(store_directory) = managed_root.parent().and_then(Path::parent)
+    {
+        store_paths.push(managed_root.join("worktrees"));
+        store_paths.push(store_directory.join("worktrees"));
+        if let Some(base_directory) = store_directory.parent() {
+            store_paths.push(base_directory.join("worktrees"));
+        }
+    }
+    let checkout_paths = read_store_entries(&store_paths, fs).await;
+    let mut delta_checkouts = verified_delta_checkouts(checkout_paths, &repository_path, fs).await;
+    let mut registry_paths = delta_checkouts
+        .iter()
+        .map(|checkout| checkout.clone.path.as_path())
+        .chain([source_common_dir])
+        .filter(|registry_path| listed_common_dir.as_deref() != Some(*registry_path))
+        .collect::<Vec<_>>();
+    registry_paths.sort();
+    registry_paths.dedup();
+    let registered_paths = read_registered_worktrees(&registry_paths, fs).await;
+    delta_checkouts.retain(is_in_its_clone_slot);
+    delta_checkouts.extend(verified_delta_checkouts(registered_paths, &repository_path, fs).await);
+    delta_checkouts.retain(|checkout| {
+        !checkout.clone.is_linked_worktree
+            || listed_common_dir.as_deref() != Some(checkout.clone.path.as_path())
+    });
+    delta_checkouts.sort_by(|a, b| a.clone.checkout_path.cmp(&b.clone.checkout_path));
+    delta_checkouts.dedup_by(|a, b| a.clone.checkout_path == b.clone.checkout_path);
+    delta_checkouts
+}
+
+const MAX_CONCURRENT_STORE_PROBES: usize = 16;
+
+async fn read_store_entries(store_paths: &[PathBuf], fs: &dyn Fs) -> Vec<PathBuf> {
+    let namespace_paths = future::join_all(store_paths.iter().map(|store_path| async move {
+        let is_redirected = fs
+            .canonicalize(store_path)
+            .await
+            .is_ok_and(|canonical_path| canonical_path != *store_path);
+        read_directory_paths(store_path, is_redirected, fs).await
+    }))
+    .await;
+    stream::iter(namespace_paths.into_iter().flatten())
+        .map(|namespace_path| async move { read_directory_paths(&namespace_path, false, fs).await })
+        .buffer_unordered(MAX_CONCURRENT_STORE_PROBES)
+        .flat_map(stream::iter)
+        .collect()
+        .await
+}
+
+fn is_in_its_clone_slot(checkout: &DeltaCheckout) -> bool {
+    let Some(checkout_path) = checkout.clone.checkout_path.as_deref() else {
+        return false;
+    };
+    let (Some(name), Some(namespace)) = (
+        checkout_path.file_name(),
+        checkout_path.parent().and_then(Path::file_name),
+    ) else {
+        return false;
+    };
+    let mut clone_name = name.to_os_string();
+    clone_name.push(".git");
+    checkout.clone.path.file_name() == Some(clone_name.as_os_str())
+        && checkout.clone.path.parent().and_then(Path::file_name) == Some(namespace)
+}
+
+async fn read_registered_worktrees(registry_paths: &[&Path], fs: &dyn Fs) -> Vec<PathBuf> {
+    let entry_paths = future::join_all(registry_paths.iter().map(|registry_path| async move {
+        read_directory_paths(&registry_path.join("worktrees"), false, fs).await
+    }))
+    .await;
+    future::join_all(
+        entry_paths
+            .into_iter()
+            .flatten()
+            .map(|entry_path| async move {
+                let gitdir_path = entry_path.join("gitdir");
+                if !fs.is_file(&gitdir_path).await {
+                    return None;
+                }
+                let gitdir = fs.load(&gitdir_path).await.ok()?;
+                let dot_git_path = entry_path.join(gitdir.trim_end());
+                Some(match dot_git_path.file_name() {
+                    Some(name) if name == OsStr::new(".git") => {
+                        dot_git_path.parent()?.to_path_buf()
+                    }
+                    _ => dot_git_path,
+                })
+            }),
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+async fn verified_delta_checkouts(
+    checkout_paths: Vec<PathBuf>,
+    repository_path: &Path,
+    fs: &dyn Fs,
+) -> Vec<DeltaCheckout> {
+    stream::iter(checkout_paths)
+        .map(|checkout_path| async move {
+            let checkout_path = fs.canonicalize(&checkout_path).await.ok()?;
+            let metadata =
+                worktree::discover_confirmed_root_repo_metadata(&checkout_path, fs).await?;
+            if metadata.source_common_dir.is_none() && !metadata.is_linked_worktree {
+                return None;
+            }
+            let group_path = root_repository_group_path(
+                &checkout_path,
+                &metadata.common_dir,
+                metadata.is_linked_worktree,
+                metadata.source_common_dir.as_deref(),
+                PathStyle::local(),
+            );
+            if group_path != repository_path {
+                return None;
+            }
+            Some(DeltaCheckout {
+                clone: DeltaClone {
+                    path: metadata.common_dir.to_path_buf(),
+                    is_linked_worktree: metadata.is_linked_worktree,
+                    checkout_path: Some(checkout_path),
+                },
+                repository_dir: metadata.repository_dir,
+                is_delta_clone: metadata.source_common_dir.is_some(),
+            })
+        })
+        .buffer_unordered(MAX_CONCURRENT_STORE_PROBES)
+        .filter_map(future::ready)
+        .collect()
+        .await
+}
+
+async fn read_directory_paths(
+    directory_path: &Path,
+    delta_names_only: bool,
+    fs: &dyn Fs,
+) -> Vec<PathBuf> {
+    if !fs.is_dir(directory_path).await {
+        return Vec::new();
+    }
+    let entries = match fs.read_dir(directory_path).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::debug!("reading Delta checkouts in {directory_path:?}: {error:#}");
+            return Vec::new();
+        }
+    };
+    let entries = entries
+        .filter_map(|entry| {
+            future::ready(entry.ok().filter(|entry| {
+                !delta_names_only || entry.file_name().is_some_and(is_delta_directory_name)
+            }))
+        })
+        .collect::<Vec<_>>()
+        .await;
+    stream::iter(entries)
+        .map(|entry| async move { is_plain_directory(&entry, fs).await.then_some(entry) })
+        .buffer_unordered(MAX_CONCURRENT_STORE_PROBES)
+        .filter_map(future::ready)
+        .collect()
+        .await
+}
+
+async fn is_plain_directory(path: &Path, fs: &dyn Fs) -> bool {
+    fs.read_link(path).await.is_err() && fs.is_dir(path).await
+}
+
+fn is_delta_directory_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.len() == 12
+            && name
+                .bytes()
+                .all(|byte| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&byte))
+    })
+}
+
+pub(crate) fn root_repository_group_path<'a>(
+    folder_path: &'a Path,
+    common_dir: &'a Path,
+    is_linked_worktree: bool,
+    source_common_dir: Option<&'a Path>,
+    path_style: PathStyle,
+) -> &'a Path {
+    if is_submodule_git_dir(common_dir) {
+        return folder_path;
+    }
+    let repository_path = repo_identity_path(common_dir, path_style);
+    if !is_linked_worktree
+        && repository_path != folder_path
+        && folder_path.starts_with(repository_path)
+    {
+        return folder_path;
+    }
+    source_common_dir.map_or(repository_path, |source_common_dir| {
+        repo_identity_path(source_common_dir, path_style)
+    })
+}
+
+fn is_numbered_mount_name(name: &str) -> bool {
+    name.rsplit_once('-').is_some_and(|(_, number)| {
+        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+async fn get_permalink_in_rust_registry_src(
+    fs: &dyn Fs,
     provider_registry: Arc<GitHostingProviderRegistry>,
     path: PathBuf,
     selection: Range<u32>,
@@ -10892,14 +11449,18 @@ fn get_permalink_in_rust_registry_src(
         package: CargoPackage,
     }
 
-    let Some((dir, cargo_vcs_info_json)) = path.ancestors().skip(1).find_map(|dir| {
-        let json = std::fs::read_to_string(dir.join(".cargo_vcs_info.json")).ok()?;
-        Some((dir, json))
-    }) else {
+    let mut cargo_vcs_info = None;
+    for dir in path.ancestors().skip(1) {
+        if let Ok(json) = fs.load(&dir.join(".cargo_vcs_info.json")).await {
+            cargo_vcs_info = Some((dir, json));
+            break;
+        }
+    }
+    let Some((dir, cargo_vcs_info_json)) = cargo_vcs_info else {
         bail!("No .cargo_vcs_info.json found in parent directories")
     };
     let cargo_vcs_info = serde_json::from_str::<CargoVcsInfo>(&cargo_vcs_info_json)?;
-    let cargo_toml = std::fs::read_to_string(dir.join("Cargo.toml"))?;
+    let cargo_toml = fs.load(&dir.join("Cargo.toml")).await?;
     let manifest = toml::from_str::<CargoToml>(&cargo_toml)?;
     let (provider, remote) = parse_git_remote_url(provider_registry, &manifest.package.repository)
         .context("parsing package.repository field of manifest")?;
@@ -11314,6 +11875,15 @@ async fn append_pattern_to_ignore_file(
     .await
 }
 
+fn git_xdg_config_path(xdg_config_home: Option<OsString>) -> PathBuf {
+    xdg_config_home
+        .filter(|config_home| !config_home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"))
+        .join("git")
+        .join("config")
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl Repository {
     pub fn set_branch_list_for_test(&mut self, branches: Vec<Branch>, cx: &mut Context<Self>) {
@@ -11329,6 +11899,130 @@ impl Repository {
                 CommitDataState::Loading(_) => None,
             })
             .collect()
+    }
+}
+
+fn blame_at_head(
+    repo: &Repository,
+    repo_path: RepoPath,
+    buffer: &Buffer,
+    content: Rope,
+    cx: &App,
+) -> Task<Result<Option<Blame>>> {
+    if buffer.encoding() == UTF_8 && !buffer.has_bom() {
+        return Task::ready(Ok(None));
+    }
+    let is_untracked = repo
+        .status_for_path(&repo_path)
+        .is_some_and(|entry| entry.status.is_untracked());
+    let Some(head_sha) = repo
+        .head_commit
+        .as_ref()
+        .map(|commit| commit.sha.clone())
+        .filter(|_| !is_untracked)
+    else {
+        return Task::ready(Ok(None));
+    };
+    let repository_state = repo.repository_state.clone();
+
+    cx.background_spawn(async move {
+        let revision: Oid = head_sha.parse()?;
+        let RepositoryState::Local(LocalRepositoryState { backend, .. }) =
+            repository_state.await.map_err(|err| anyhow!(err))?
+        else {
+            return Ok(None);
+        };
+        let Some(mut head) = backend
+            .load_textconv_revision(format!("{revision}:{}", repo_path.as_unix_str()))
+            .await
+            .ok()
+            .and_then(|content| decode_text(content).ok())
+        else {
+            return Ok(None);
+        };
+        if [ISO_2022_JP, UTF_16LE, UTF_16BE].contains(&head.encoding) {
+            return Ok(None);
+        }
+        if backend
+            .has_filter_or_ident_attribute(repo_path.clone())
+            .await
+            .log_err()
+            .unwrap_or(true)
+        {
+            return Ok(None);
+        }
+        if head.text.is_empty() {
+            return Ok(Some(Blame::default()));
+        }
+        text::LineEnding::normalize(&mut head.text);
+        let is_unchanged = content.chunks().equals_str(&head.text);
+
+        let Some(blame) = backend
+            .blame_at_revision(repo_path.clone(), revision)
+            .await
+            .with_context(|| format!("Failed to blame {:?}", repo_path.as_ref()))
+            .log_err()
+        else {
+            return Ok(None);
+        };
+        let buffer_text = (!is_unchanged).then(|| content.to_string());
+        let entries =
+            map_head_blame_through_diff(blame.entries, &head.text, buffer_text.as_deref());
+        Ok(entries.map(|entries| Blame { entries, ..blame }))
+    })
+}
+
+fn map_head_blame_through_diff(
+    head_entries: Vec<git::blame::BlameEntry>,
+    head_text: &str,
+    buffer_text: Option<&str>,
+) -> Option<Vec<git::blame::BlameEntry>> {
+    let head_row_count = head_text.split_inclusive('\n').count() as u32;
+    if head_entries.iter().map(|entry| entry.range.end).max() != Some(head_row_count) {
+        return None;
+    }
+    let Some(buffer_text) = buffer_text else {
+        return Some(head_entries);
+    };
+
+    let mut mapped = Vec::new();
+    let mut entry_ix = 0;
+    let mut head_row = 0;
+    let mut buffer_row = 0;
+    let mut keep_rows = |head_rows: Range<u32>, buffer_start: u32| {
+        while let Some(entry) = head_entries.get(entry_ix) {
+            let start = entry.range.start.max(head_rows.start);
+            let end = entry.range.end.min(head_rows.end);
+            if start < end {
+                mapped.push(git::blame::BlameEntry {
+                    range: start - head_rows.start + buffer_start
+                        ..end - head_rows.start + buffer_start,
+                    ..blame_entry_for_rows(entry, start..end)
+                });
+            }
+            if entry.range.end > head_rows.end {
+                break;
+            }
+            entry_ix += 1;
+        }
+    };
+    for (head_rows, buffer_rows) in buffer_diff::changed_row_ranges(head_text, buffer_text) {
+        keep_rows(head_row..head_rows.start, buffer_row);
+        head_row = head_rows.end;
+        buffer_row = buffer_rows.end;
+    }
+    keep_rows(head_row..head_row_count, buffer_row);
+    Some(mapped)
+}
+
+fn blame_entry_for_rows(
+    entry: &git::blame::BlameEntry,
+    rows: Range<u32>,
+) -> git::blame::BlameEntry {
+    git::blame::BlameEntry {
+        original_line_number: entry.original_line_number + (rows.start - entry.range.start),
+        range: rows,
+        ..entry.clone()
     }
 }
 
@@ -11350,6 +12044,119 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
+    }
+
+    fn head_blame(ranges: &[(u8, std::ops::Range<u32>)]) -> Vec<git::blame::BlameEntry> {
+        ranges
+            .iter()
+            .map(|(commit, range)| git::blame::BlameEntry {
+                sha: Oid::from_bytes(&[*commit; 20]).unwrap(),
+                range: range.clone(),
+                original_line_number: range.start + 1,
+                author: None,
+                author_mail: None,
+                author_time: None,
+                author_tz: None,
+                committer_name: None,
+                committer_email: None,
+                committer_time: None,
+                committer_tz: None,
+                summary: None,
+                previous: None,
+                filename: String::new(),
+                boundary: false,
+            })
+            .collect()
+    }
+
+    fn map_blame(
+        head_text: &str,
+        buffer_text: Option<&str>,
+        blame: &[(u8, std::ops::Range<u32>)],
+    ) -> Option<Vec<(u8, std::ops::Range<u32>)>> {
+        map_head_blame_through_diff(head_blame(blame), head_text, buffer_text).map(commit_rows)
+    }
+
+    fn commit_rows(entries: Vec<git::blame::BlameEntry>) -> Vec<(u8, std::ops::Range<u32>)> {
+        entries
+            .into_iter()
+            .map(|entry| (entry.sha.as_bytes()[0], entry.range))
+            .collect()
+    }
+
+    #[test]
+    fn test_map_head_blame_through_diff() {
+        let head = "a\nb\nc\nd\n";
+        let blame = [(1, 0..2), (2, 2..3), (3, 3..4)];
+
+        assert_eq!(
+            map_blame(head, None, &blame),
+            Some(vec![(1, 0..2), (2, 2..3), (3, 3..4)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nB\nc\nd\n"), &blame),
+            Some(vec![(1, 0..1), (2, 2..3), (3, 3..4)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nb\nx\ny\nc\nd\n"), &blame),
+            Some(vec![(1, 0..2), (2, 4..5), (3, 5..6)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nd\n"), &blame),
+            Some(vec![(1, 0..1), (3, 1..2)])
+        );
+        assert_eq!(
+            map_blame(head, Some("A\nb\nc\nd\n"), &blame),
+            Some(vec![(1, 1..2), (2, 2..3), (3, 3..4)])
+        );
+        assert_eq!(
+            map_blame(head, Some("x\na\nb\nc\nd\n"), &blame),
+            Some(vec![(1, 1..3), (2, 3..4), (3, 4..5)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nb\nc\nD\n"), &blame),
+            Some(vec![(1, 0..2), (2, 2..3)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nb\nc\n"), &blame),
+            Some(vec![(1, 0..2), (2, 2..3)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nb\nc\nd\ne\n"), &blame),
+            Some(vec![(1, 0..2), (2, 2..3), (3, 3..4)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nb\nc\nd"), &blame),
+            Some(vec![(1, 0..2), (2, 2..3)])
+        );
+        assert_eq!(
+            map_blame("a\nb\nc\nd", Some(head), &blame),
+            Some(vec![(1, 0..2), (2, 2..3)])
+        );
+        assert_eq!(
+            map_blame("a\nb\nc\nd", None, &blame),
+            Some(vec![(1, 0..2), (2, 2..3), (3, 3..4)])
+        );
+        assert_eq!(
+            map_blame("a\nb\nc\nd", Some("a\nb\nc\nd\ne"), &blame),
+            Some(vec![(1, 0..2), (2, 2..3)])
+        );
+        assert_eq!(map_blame(head, Some("\n"), &blame), Some(vec![]));
+        assert_eq!(map_blame(head, Some(""), &blame), Some(vec![]));
+        assert_eq!(
+            map_head_blame_through_diff(head_blame(&[(1, 0..4)]), head, Some("b\nX\nd\n"))
+                .unwrap()
+                .into_iter()
+                .map(|entry| (entry.range, entry.original_line_number))
+                .collect::<Vec<_>>(),
+            [(0..1, 2), (2..3, 4)]
+        );
+
+        for buffer_text in [None, Some("a\nB\nc\nd\n")] {
+            assert_eq!(map_blame(head, buffer_text, &[(1, 0..5)]), None);
+            assert_eq!(map_blame(head, buffer_text, &[(1, 0..3)]), None);
+            assert_eq!(map_blame(head, buffer_text, &[]), None);
+        }
     }
 
     #[gpui::test]
@@ -11680,6 +12487,73 @@ mod tests {
     }
 
     #[test]
+    fn test_disambiguated_display_names() {
+        fn names_in(path_style: PathStyle, paths: &[&str]) -> Vec<String> {
+            let paths: Vec<Arc<Path>> = paths
+                .iter()
+                .map(|path| Arc::from(Path::new(path)))
+                .collect();
+            disambiguated_display_names(&paths, path_style)
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect()
+        }
+        fn names(paths: &[&str]) -> Vec<String> {
+            names_in(PathStyle::Unix, paths)
+        }
+
+        // Distinct leaf names are left alone, however deeply they are nested.
+        assert_eq!(
+            names(&["/home/me/foo", "/home/me/nested/bar"]),
+            vec!["foo", "bar"]
+        );
+
+        // Submodules parked under a directory of the same name: only the
+        // colliding entries grow a parent component.
+        assert_eq!(
+            names(&[
+                "/work/platform",
+                "/work/platform/services/gateway/src",
+                "/work/platform/services/panel/src",
+            ]),
+            vec!["platform", "gateway/src", "panel/src"]
+        );
+
+        // One parent is not always enough.
+        assert_eq!(
+            names(&["/work/a/lib/protos", "/work/b/lib/protos"]),
+            vec!["a/lib/protos", "b/lib/protos"]
+        );
+
+        // Paths that stay equal all the way up terminate rather than growing
+        // forever, and a label never reaches past the first path component.
+        assert_eq!(
+            names(&["/work/src", "/work/src"]),
+            vec!["work/src", "work/src"]
+        );
+
+        assert!(names(&[]).is_empty());
+
+        // Windows paths are split and rejoined by the project's own separators,
+        // not the host's, so a Windows remote works from a Unix host. The drive
+        // letter is a prefix rather than a component a label can grow into.
+        assert_eq!(
+            names_in(
+                PathStyle::Windows,
+                &[r"C:\work\a\lib\protos", r"C:\work\b\lib\protos"],
+            ),
+            vec![r"a\lib\protos", r"b\lib\protos"]
+        );
+        assert_eq!(
+            names_in(PathStyle::Windows, &[r"C:\src", r"C:\src"]),
+            vec!["src", "src"]
+        );
+
+        // Relative components are not names a label can be built from.
+        assert_eq!(names(&["/work/./a/../b"]), vec!["b"]);
+    }
+
+    #[test]
     fn test_is_submodule_git_dir() {
         assert!(is_submodule_git_dir(Path::new("/Foo/.git/modules/Bar")));
         assert!(is_submodule_git_dir(Path::new(
@@ -11902,6 +12776,300 @@ mod tests {
                 "regular file should have a git diff base"
             );
         });
+    }
+
+    async fn setup_repository(
+        cx: &mut TestAppContext,
+        contents_by_path: &[(&str, String)],
+    ) -> (Arc<FakeFs>, Entity<Project>, Entity<Repository>) {
+        use util::path;
+
+        let project_root = Path::new(path!("/project"));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(project_root, json!({ ".git": {} })).await;
+        fs.set_head_and_index_for_repo(&project_root.join(".git"), contents_by_path);
+        let project = Project::test(fs.clone(), [project_root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        (fs, project, repository)
+    }
+
+    #[gpui::test]
+    async fn test_diff_base_loads_fail_when_their_job_is_dropped(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, repository) = setup_repository(cx, &[]).await;
+
+        let load_both = |repository: &mut Repository, cx: &mut Context<Repository>| {
+            let buffer_id = BufferId::new(1).unwrap();
+            (
+                repository.load_committed_text(buffer_id, repo_path("a.txt"), cx),
+                repository.load_staged_text(buffer_id, repo_path("a.txt"), cx),
+            )
+        };
+        let queued_loads = repository.update(cx, |repository, cx| {
+            let loads = load_both(repository, cx);
+            // Cancels the worker. Running the executor then drops its queued job and its end of
+            // the job channel.
+            repository._worker_task = Task::ready(());
+            loads
+        });
+        cx.run_until_parked();
+        let unsent_loads = repository.update(cx, load_both);
+        cx.run_until_parked();
+        for (committed, staged) in [queued_loads, unsent_loads] {
+            assert!(committed.now_or_never().expect("load hung").is_err());
+            assert!(staged.now_or_never().expect("load hung").is_err());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_diff_base_loads_join_only_the_newest_queued_job(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, repository) = setup_repository(cx, &[("a.txt", "old\n".into())]).await;
+
+        let ((committed, staged), index_write, staged_after_write) =
+            repository.update(cx, |repository, cx| {
+                let buffer_id = BufferId::new(1).unwrap();
+                let first_job_id = repository.job_id;
+                let batched_loads = (
+                    repository.load_committed_text(buffer_id, repo_path("a.txt"), cx),
+                    repository.load_staged_text(buffer_id, repo_path("a.txt"), cx),
+                );
+                assert_eq!(repository.job_id, first_job_id + 1);
+                let index_write = repository.spawn_set_index_text_job(
+                    repo_path("a.txt"),
+                    Some("new\n".into()),
+                    encoding_rs::UTF_8,
+                    false,
+                    None,
+                    cx,
+                );
+                let staged_after_write =
+                    repository.load_staged_text(buffer_id, repo_path("a.txt"), cx);
+                assert_eq!(repository.job_id, first_job_id + 3);
+                (batched_loads, index_write, staged_after_write)
+            });
+        assert!(matches!(
+            committed.await.unwrap(),
+            DiffBasesChange::SetBoth(Some(text)) if text == "old\n"
+        ));
+        assert_eq!(staged.await.unwrap().as_deref(), Some("old\n"));
+        index_write.await.unwrap().unwrap();
+        assert_eq!(staged_after_write.await.unwrap().as_deref(), Some("new\n"));
+    }
+
+    #[gpui::test]
+    async fn test_diff_base_load_with_unreadable_revision_fails_alone(cx: &mut TestAppContext) {
+        init_test(cx);
+        let paths = ["a.txt", "b.txt", "c.txt"];
+        let (fs, _, repository) =
+            setup_repository(cx, &paths.map(|path| (path, format!("{path}\n")))).await;
+        fs.with_git_state(Path::new(util::path!("/project/.git")), false, |state| {
+            state
+                .simulated_unreadable_revisions
+                .insert("HEAD:b.txt".into());
+        })
+        .unwrap();
+
+        let ([committed_a, committed_b, committed_c], staged_b) =
+            repository.update(cx, |repository, cx| {
+                let buffer_id = BufferId::new(1).unwrap();
+                (
+                    paths
+                        .map(|path| repository.load_committed_text(buffer_id, repo_path(path), cx)),
+                    repository.load_staged_text(buffer_id, repo_path("b.txt"), cx),
+                )
+            });
+        assert!(matches!(
+            committed_a.await.unwrap(),
+            DiffBasesChange::SetBoth(Some(text)) if text == "a.txt\n"
+        ));
+        assert!(committed_b.await.is_err());
+        assert!(matches!(
+            committed_c.await.unwrap(),
+            DiffBasesChange::SetBoth(Some(text)) if text == "c.txt\n"
+        ));
+        assert_eq!(staged_b.await.unwrap().as_deref(), Some("b.txt\n"));
+    }
+
+    #[gpui::test]
+    async fn test_diff_base_load_with_newline_in_path_loads_separately(cx: &mut TestAppContext) {
+        init_test(cx);
+        let paths = ["a.txt", "new\nline.txt", "c.txt"];
+        let (fs, _, repository) =
+            setup_repository(cx, &paths.map(|path| (path, format!("{path}\n")))).await;
+        let dot_git = Path::new(util::path!("/project/.git"));
+        cx.run_until_parked();
+        fs.with_git_state(dot_git, false, |state| state.load_revisions_calls.clear())
+            .unwrap();
+
+        let [committed_a, committed_newline, committed_c] =
+            repository.update(cx, |repository, cx| {
+                let buffer_id = BufferId::new(1).unwrap();
+                paths.map(|path| repository.load_committed_text(buffer_id, repo_path(path), cx))
+            });
+        assert!(matches!(
+            committed_a.await.unwrap(),
+            DiffBasesChange::SetBoth(Some(text)) if text == "a.txt\n"
+        ));
+        assert!(committed_newline.await.is_err());
+        assert!(matches!(
+            committed_c.await.unwrap(),
+            DiffBasesChange::SetBoth(Some(text)) if text == "c.txt\n"
+        ));
+        let calls = fs
+            .with_git_state(dot_git, false, |state| {
+                mem::take(&mut state.load_revisions_calls)
+            })
+            .unwrap();
+        assert_eq!(
+            calls,
+            [
+                vec!["HEAD:a.txt", ":a.txt", "HEAD:c.txt", ":c.txt"],
+                vec!["HEAD:new\nline.txt", ":new\nline.txt"],
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diff_base_load_after_worker_respawn_starts_a_new_job(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, project, repository) = setup_repository(cx, &[("a.txt", "a\n".into())]).await;
+        let environment = project.read_with(cx, |project, _| project.environment().downgrade());
+
+        let (canceled_load, load) = repository.update(cx, |repository, cx| {
+            let buffer_id = BufferId::new(1).unwrap();
+            let canceled_load = repository.load_staged_text(buffer_id, repo_path("a.txt"), cx);
+            repository.respawn_local_worker(environment, fs, true, cx);
+            let load = repository.load_staged_text(buffer_id, repo_path("a.txt"), cx);
+            (canceled_load, load)
+        });
+        assert!(canceled_load.await.is_err());
+        assert_eq!(load.await.unwrap().as_deref(), Some("a\n"));
+    }
+
+    #[gpui::test]
+    async fn test_diff_base_reload_with_unreadable_revision_fails_alone(cx: &mut TestAppContext) {
+        use util::path;
+
+        init_test(cx);
+        let project_root = Path::new(path!("/project"));
+        let dot_git = project_root.join(".git");
+        let names = ["a.txt", "b.txt", "c.txt"];
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            project_root,
+            json!({ ".git": {}, "a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n" }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(&dot_git, &names.map(|name| (name, format!("old {name}"))));
+        let project = Project::test(fs.clone(), [project_root], cx).await;
+        let mut buffers_and_diffs = Vec::new();
+        for name in names {
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(project_root.join(name), cx)
+                })
+                .await
+                .unwrap();
+            let diff = project
+                .update(cx, |project, cx| {
+                    project.open_uncommitted_diff(buffer.clone(), cx)
+                })
+                .await
+                .unwrap();
+            buffers_and_diffs.push((buffer, diff));
+        }
+
+        fs.with_git_state(&dot_git, false, |state| {
+            state
+                .simulated_unreadable_revisions
+                .insert("HEAD:b.txt".into());
+        })
+        .unwrap();
+        fs.set_head_and_index_for_repo(&dot_git, &names.map(|name| (name, format!("new {name}"))));
+        cx.run_until_parked();
+
+        let base_texts = buffers_and_diffs
+            .iter()
+            .map(|(_, diff)| diff.read_with(cx, |diff, cx| diff.base_text_string(cx)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            base_texts,
+            [
+                Some("new a.txt".into()),
+                Some("old b.txt".into()),
+                Some("new c.txt".into()),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_merge_base_list_announces_a_repeated_reload_failure_once(
+        cx: &mut TestAppContext,
+    ) {
+        use diff_buffer_list::{BranchDiffEvent, DiffBase, DiffBufferList};
+        use std::{cell::Cell, rc::Rc};
+        use util::path;
+
+        init_test(cx);
+
+        let project_root = Path::new(path!("/project"));
+        let dot_git = project_root.join(".git");
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(project_root, json!({ ".git": {}, "file.txt": "head\n" }))
+            .await;
+        fs.set_head_and_index_for_repo(&dot_git, &[("file.txt", "head\n".into())]);
+        // A merge base blob that can't be read makes every tree diff fail.
+        fs.with_git_state(&dot_git, false, |state| {
+            state
+                .merge_base_contents
+                .insert(repo_path("file.txt"), Oid::from_bytes(&[1; 20]).unwrap());
+        })
+        .unwrap();
+
+        let project = Project::test(fs.clone(), [project_root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let list = cx.new(|cx| {
+            DiffBufferList::new(
+                DiffBase::Merge {
+                    base_ref: "origin/main".into(),
+                },
+                git_store,
+                None,
+                cx,
+            )
+        });
+        let file_list_changes = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let file_list_changes = file_list_changes.clone();
+            cx.subscribe(&list, move |_, event, _| {
+                if matches!(event, BranchDiffEvent::FileListChanged) {
+                    file_list_changes.set(file_list_changes.get() + 1);
+                }
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        list.read_with(cx, |list, _| assert!(list.tree_diff_error().is_some()));
+        assert_eq!(file_list_changes.get(), 1);
+
+        for index_contents in ["staged\n", "head\n"] {
+            fs.set_index_for_repo(&dot_git, &[("file.txt", index_contents.into())]);
+            cx.run_until_parked();
+        }
+        list.read_with(cx, |list, _| assert!(list.tree_diff_error().is_some()));
+        assert_eq!(
+            file_list_changes.get(),
+            1,
+            "reloads that fail the same way again must not announce a new file list"
+        );
     }
 
     #[gpui::test]
@@ -12174,6 +13342,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    async fn test_open_diff_since_retries_after_failed_load(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({ ".git": {}, "file.txt": "new\n" }),
+        )
+        .await;
+        let dot_git = Path::new(util::path!("/project/.git"));
+        let project = Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repository = project.read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("repository")
+        });
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(util::path!("/project/file.txt"), cx)
+            })
+            .await
+            .expect("open buffer");
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let oid = git::Oid::from_bytes(&[1; 20]).expect("valid oid");
+
+        let error = git_store
+            .update(cx, |git_store, cx| {
+                git_store.open_diff_since(Some(oid), buffer.clone(), repository.clone(), cx)
+            })
+            .await
+            .expect_err("blob is missing");
+        assert_eq!(error.to_string(), "oid does not exist");
+
+        fs.with_git_state(dot_git, false, |state| {
+            state.oids.insert(oid, b"old\n".to_vec());
+        })
+        .expect("repository exists");
+        let diff = git_store
+            .update(cx, |git_store, cx| {
+                git_store.open_diff_since(Some(oid), buffer.clone(), repository, cx)
+            })
+            .await
+            .expect("retry loads the blob");
+        diff.read_with(cx, |diff, cx| {
+            assert_eq!(diff.base_text_string(cx).as_deref(), Some("old\n"));
+        });
     }
 
     #[gpui::test]
@@ -12886,6 +14103,19 @@ mod tests {
     }
 
     #[test]
+    fn limit_repo_paths_falls_back_to_root_above_threshold() {
+        let at_limit = (0..MAX_SCOPED_STATUS_PATHS)
+            .map(|index| repo_path(&format!("dir{index}/file.rs")))
+            .collect::<Vec<_>>();
+        assert_eq!(GitStore::limit_repo_paths(at_limit.clone()), at_limit);
+
+        let over_limit = (0..=MAX_SCOPED_STATUS_PATHS)
+            .map(|index| repo_path(&format!("dir{index}/file.rs")))
+            .collect::<Vec<_>>();
+        assert_eq!(GitStore::limit_repo_paths(over_limit), repo_paths(&[""]));
+    }
+
+    #[test]
     fn coalesce_repo_paths_keeps_existing_ancestors() {
         let coalesced = GitStore::coalesce_repo_paths(repo_paths(&[
             "src",
@@ -12895,6 +14125,105 @@ mod tests {
         ]));
 
         assert_eq!(coalesced, repo_paths(&["src", "tests/test.rs"]));
+    }
+
+    #[gpui::test]
+    async fn test_rescan_after_global_config_write(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({
+                ".git": {},
+                "a.txt": "a",
+            }),
+        )
+        .await;
+        let projects = [
+            Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await,
+            Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await,
+        ];
+        cx.run_until_parked();
+        let repositories = projects.each_ref().map(|project| {
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap())
+        });
+        let statuses = |cx: &mut TestAppContext| {
+            repositories.each_ref().map(|repository| {
+                repository.read_with(cx, |repository, _| {
+                    repository
+                        .status()
+                        .map(|entry| entry.status)
+                        .collect::<Vec<_>>()
+                })
+            })
+        };
+        assert_eq!(
+            statuses(cx),
+            [[FileStatus::Untracked], [FileStatus::Untracked]]
+        );
+
+        fs.with_git_state(Path::new(util::path!("/project/.git")), false, |state| {
+            state
+                .head_contents
+                .insert(repo_path("a.txt"), b"a".to_vec());
+            state
+                .index_contents
+                .insert(repo_path("a.txt"), b"a".to_vec());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            statuses(cx),
+            [[FileStatus::Untracked], [FileStatus::Untracked]]
+        );
+
+        cx.update(GitStore::rescan_after_global_config_write);
+        cx.run_until_parked();
+        assert_eq!(statuses(cx), [Vec::new(), Vec::new()]);
+    }
+
+    #[gpui::test]
+    async fn test_open_commit_buffer_when_repository_fails_to_open(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({
+                ".git": "gitdir: ./missing\n",
+                "a.txt": "a",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let buffer_store = project.read_with(cx, |project, _| project.buffer_store().clone());
+        let buffer = repository
+            .update(cx, |repository, cx| {
+                repository.open_commit_buffer(None, buffer_store, cx)
+            })
+            .await
+            .unwrap();
+        assert_eq!(buffer, None);
+    }
+
+    #[test]
+    fn test_git_xdg_config_path() {
+        let default_path = home_dir().join(".config").join("git").join("config");
+        assert_eq!(
+            [
+                Some(OsString::from(util::path!("/xdg"))),
+                Some(OsString::new()),
+                None,
+            ]
+            .map(git_xdg_config_path),
+            [
+                Path::new(util::path!("/xdg")).join("git").join("config"),
+                default_path.clone(),
+                default_path,
+            ],
+        );
     }
 
     #[test]
@@ -12951,6 +14280,7 @@ async fn compute_snapshot(
     let BranchesScanResult {
         branches,
         error: branch_list_error,
+        remote_default_branch,
     } = branches;
     let branch = branches.iter().find(|branch| branch.is_head).cloned();
     let branch_list: Arc<[Branch]> = branches.into();
@@ -12982,6 +14312,7 @@ async fn compute_snapshot(
             head_commit,
             remote_origin_url,
             remote_upstream_url,
+            remote_default_branch,
             linked_worktrees,
             scan_id: prev_snapshot.scan_id + 1,
             ..prev_snapshot
