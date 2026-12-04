@@ -3959,25 +3959,14 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         message: String,
         cx: &mut App,
     ) -> Result<()> {
-        let parent_thread = self.thread.clone();
-        let parent_acp_thread = self.acp_thread.clone();
-        cx.spawn(async move |cx| {
-            let subagent_session_id = subagent.id();
-            let result = subagent.send_in_background(message, cx).await;
-            // The call that stopped the agent already returned its outcome.
-            if result
-                .as_ref()
-                .is_err_and(|error| error.is::<StoppedByParent>())
-            {
-                return;
-            }
-            let stopped = cx.update(|cx| subagent.stopped_after_current_step(cx));
-            let message = background_agent_result_message(&subagent_session_id, result, stopped);
-            deliver_message_when_idle(parent_thread, parent_acp_thread, message, cx)
-                .await
-                .log_err();
-        })
-        .detach();
+        run_subagent_in_background_for(
+            self.agent.clone(),
+            subagent,
+            message,
+            self.thread.clone(),
+            self.acp_thread.clone(),
+            cx,
+        );
         Ok(())
     }
 
@@ -4096,10 +4085,11 @@ impl ThreadEnvironment for NativeThreadEnvironment {
     }
 
     fn deliver_background_message(&self, message: String, cx: &mut App) -> Result<()> {
+        let agent = self.agent.clone();
         let thread = self.thread.clone();
         let acp_thread = self.acp_thread.clone();
         cx.spawn(async move |cx| {
-            deliver_message_when_idle(thread, acp_thread, message, cx)
+            deliver_message_when_idle(agent, thread, acp_thread, message, cx)
                 .await
                 .log_err();
         })
@@ -4133,6 +4123,52 @@ impl std::fmt::Display for StoppedByParent {
 }
 
 impl std::error::Error for StoppedByParent {}
+
+/// The error a subagent's run ends with when the agent that started it sent a
+/// newer message while it was still working. The run of the newer message
+/// reports for both.
+#[derive(Debug)]
+struct SupersededByNewerMessage;
+
+impl std::fmt::Display for SupersededByNewerMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The agent received a newer message from you before it finished. Its result \
+             will come with the result of that message.",
+        )
+    }
+}
+
+impl std::error::Error for SupersededByNewerMessage {}
+
+/// Starts `message` on `subagent` without waiting for it. Its final message is
+/// delivered to `parent_thread` as a new message once it finishes.
+fn run_subagent_in_background_for(
+    agent: WeakEntity<NativeAgent>,
+    subagent: Rc<dyn SubagentHandle>,
+    message: String,
+    parent_thread: WeakEntity<Thread>,
+    parent_acp_thread: WeakEntity<AcpThread>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        let subagent_session_id = subagent.id();
+        let result = subagent.send_in_background(message, cx).await;
+        // The call that stopped the agent already returned its outcome, and the
+        // run of a newer message reports for the run it superseded.
+        if result.as_ref().is_err_and(|error| {
+            error.is::<StoppedByParent>() || error.is::<SupersededByNewerMessage>()
+        }) {
+            return;
+        }
+        let stopped = cx.update(|cx| subagent.stopped_after_current_step(cx));
+        let message = background_agent_result_message(&subagent_session_id, result, stopped);
+        deliver_message_when_idle(agent, parent_thread, parent_acp_thread, message, cx)
+            .await
+            .log_err();
+    })
+    .detach();
+}
 
 const BACKGROUND_AGENT_RESULT_PREFIX: &str = "<background_agent_result session_id=\"";
 
@@ -4286,37 +4322,137 @@ pub(crate) fn stopped_background_command_message(
     )
 }
 
-/// Delivers `message` to a thread as a new message. A thread that is mid-turn
-/// is steered: its turn ends at the next message boundary and the message
-/// follows, the way a steering message from the user does. An idle thread
-/// starts a new turn right away.
+/// Delivers `message`, the result of background work, to a thread as a new
+/// message. A thread that is mid-turn is steered: its turn ends at the next
+/// message boundary and the message follows, the way a steering message from
+/// the user does. An idle thread starts a new turn right away.
+///
+/// A subagent's run waits for the turns these messages start, so that it
+/// reports what the subagent did with them. A subagent that no run is under way
+/// for gets a run of its own, which reports to the agent that started it.
 async fn deliver_message_when_idle(
-    parent_thread: WeakEntity<Thread>,
-    parent_acp_thread: WeakEntity<AcpThread>,
+    agent: WeakEntity<NativeAgent>,
+    thread: WeakEntity<Thread>,
+    acp_thread: WeakEntity<AcpThread>,
     message: String,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    parent_thread.update(cx, |thread, _| thread.begin_background_result_delivery())?;
-    let idle = wait_until_not_generating(&parent_acp_thread, cx).await;
-    parent_thread.update(cx, |thread, _| thread.finish_background_result_delivery())?;
-    idle?;
+    thread.update(cx, |thread, _| {
+        thread.begin_waiting_for_idle();
+        thread.begin_background_delivery();
+    })?;
+    let idle = wait_until_not_generating(&acp_thread, cx).await;
+    thread.update(cx, |thread, _| thread.finish_waiting_for_idle())?;
+    let submitted = idle.and_then(|()| {
+        cx.update(|cx| submit_background_message(&agent, &thread, &acp_thread, message, cx))
+    });
+    let completion = match submitted {
+        Ok(Some(completion)) => completion,
+        Ok(None) => {
+            thread.update(cx, |thread, cx| thread.finish_background_delivery(None, cx))?;
+            return Ok(());
+        }
+        Err(error) => {
+            thread
+                .update(cx, |thread, cx| thread.finish_background_delivery(None, cx))
+                .ok();
+            return Err(error);
+        }
+    };
+    let outcome = completion.await;
+    thread.update(cx, |thread, cx| {
+        thread.finish_background_delivery(Some(outcome), cx)
+    })?;
+    Ok(())
+}
 
-    let acp_thread = parent_acp_thread
-        .upgrade()
-        .context("Parent thread no longer exists")?;
-    cx.update(|cx| {
-        let connection = acp_thread
-            .read(cx)
-            .connection()
-            .clone()
-            .into_any()
-            .downcast::<NativeAgentConnection>()
-            .map_err(|_| anyhow!("Parent connection is not native"))?;
-        connection
-            .send_and_wait_for_completion(acp_thread.clone(), vec![message.into()], cx)
-            .detach();
-        anyhow::Ok(())
-    })
+/// Starts the turn of a background result on an idle thread and returns how
+/// it ends, or `None` when the result went to a run of the subagent instead.
+fn submit_background_message(
+    agent: &WeakEntity<NativeAgent>,
+    thread: &WeakEntity<Thread>,
+    acp_thread: &WeakEntity<AcpThread>,
+    message: String,
+    cx: &mut App,
+) -> Result<Option<Task<Result<acp_v2::StopReason>>>> {
+    let thread = thread.upgrade().context("Thread no longer exists")?;
+    let acp_thread = acp_thread.upgrade().context("Thread no longer exists")?;
+    if let Some((subagent, parent_thread, parent_acp_thread)) =
+        subagent_without_run(agent, &thread, &acp_thread, cx)
+    {
+        run_subagent_in_background_for(
+            agent.clone(),
+            subagent,
+            message,
+            parent_thread,
+            parent_acp_thread,
+            cx,
+        );
+        return Ok(None);
+    }
+    let connection = acp_thread
+        .read(cx)
+        .connection()
+        .clone()
+        .into_any()
+        .downcast::<NativeAgentConnection>()
+        .map_err(|_| anyhow!("Thread connection is not native"))?;
+    Ok(Some(connection.send_and_wait_for_completion(
+        acp_thread,
+        vec![message.into()],
+        cx,
+    )))
+}
+
+/// When `thread` is a subagent that no run is under way for, a handle to start
+/// one, with the threads of the agent that started it.
+fn subagent_without_run(
+    agent: &WeakEntity<NativeAgent>,
+    thread: &Entity<Thread>,
+    acp_thread: &Entity<AcpThread>,
+    cx: &App,
+) -> Option<(
+    Rc<dyn SubagentHandle>,
+    WeakEntity<Thread>,
+    WeakEntity<AcpThread>,
+)> {
+    let subagent = thread.read(cx);
+    if subagent.has_subagent_run() {
+        return None;
+    }
+    let parent_session_id = subagent.parent_thread_id()?;
+    let session_id = subagent.id().clone();
+    let agent = agent.upgrade()?;
+    let parent = agent.read(cx).sessions.get(&parent_session_id)?;
+    let parent_thread = parent.thread.clone();
+    let parent_acp_thread = parent.acp_thread.clone();
+    let handle = NativeSubagentHandle::new(
+        session_id,
+        thread.clone(),
+        acp_thread.clone(),
+        parent_thread.clone(),
+    );
+    Some((
+        Rc::new(handle) as Rc<dyn SubagentHandle>,
+        parent_thread.downgrade(),
+        parent_acp_thread,
+    ))
+}
+
+/// Waits until no background result is on its way to `thread`, including the
+/// turns those results start.
+async fn wait_for_background_deliveries(thread: &Entity<Thread>, cx: &mut AsyncApp) {
+    let (changed_tx, mut changed_rx) = mpsc::unbounded();
+    let _subscription = cx.update(|cx| {
+        cx.observe(thread, move |_, _| {
+            changed_tx.unbounded_send(()).ok();
+        })
+    });
+    while thread.read_with(cx, |thread, _| thread.has_background_deliveries()) {
+        if changed_rx.next().await.is_none() {
+            return;
+        }
+    }
 }
 
 async fn wait_until_not_generating(
@@ -4399,7 +4535,9 @@ impl NativeSubagentHandle {
         let parent_thread = self.parent_thread.clone();
 
         cx.spawn(async move |cx| {
-            let (task, token_limit_rx, _subscription) = cx.update(|cx| {
+            let run = cx.update(|cx| {
+                let generating =
+                    acp_thread.read(cx).status() == acp_thread::ThreadStatus::Generating;
                 parent_thread
                     .update(cx, |parent_thread, cx| {
                         if in_background {
@@ -4409,8 +4547,20 @@ impl NativeSubagentHandle {
                         }
                     })
                     .ok();
-                thread.update(cx, |thread, _| thread.clear_stop_request());
+                thread.update(cx, |thread, _| {
+                    thread.clear_stop_request();
+                    thread.begin_subagent_run(generating)
+                })
+            });
 
+            // A message sent while the agent works steers it instead of interrupting
+            // it: the turn under way ends at its next message boundary, and this
+            // message starts the next one.
+            thread.update(cx, |thread, _| thread.begin_waiting_for_idle());
+            let idle = wait_until_not_generating(&acp_thread.downgrade(), cx).await;
+            thread.update(cx, |thread, _| thread.finish_waiting_for_idle());
+
+            let (task, token_limit_rx, _subscription) = cx.update(|cx| {
                 let ratio_before_prompt = thread
                     .read(cx)
                     .latest_token_usage()
@@ -4428,13 +4578,21 @@ impl NativeSubagentHandle {
                         }
                     },
                 );
-                let task = match acp_thread.read(cx).connection().clone().into_any()
-                    .downcast::<NativeAgentConnection>()
-                {
-                    Ok(connection) => connection.send_and_wait_for_completion(
-                        acp_thread.clone(), vec![message.into()], cx,
-                    ),
-                    Err(_) => Task::ready(Err(anyhow!("Subagent connection is not native"))),
+                // Stopped while its message waited for the step under way: the
+                // message is not sent.
+                let task = if run.was_stopped_by_parent() {
+                    Task::ready(Ok(acp_v2::StopReason::Cancelled))
+                } else {
+                    match idle.and_then(|()| {
+                        acp_thread.read(cx).connection().clone().into_any()
+                            .downcast::<NativeAgentConnection>()
+                            .map_err(|_| anyhow!("Subagent connection is not native"))
+                    }) {
+                        Ok(connection) => connection.send_and_wait_for_completion(
+                            acp_thread.clone(), vec![message.into()], cx,
+                        ),
+                        Err(error) => Task::ready(Err(error)),
+                    }
                 };
                 (task, token_limit_rx, subscription)
             });
@@ -4458,6 +4616,31 @@ impl NativeSubagentHandle {
                     }
                 }
             };
+
+            // Results of work the agent left in the background start more turns once
+            // this one ends. The run lasts until they are done, and reports how the
+            // last of them ended.
+            let stopped_by_parent = run.was_stopped_by_parent();
+            let response = if stopped_by_parent || response.is_err() {
+                response
+            } else {
+                thread.update(cx, |thread, _| thread.take_background_delivery_outcome());
+                wait_for_background_deliveries(&thread, cx).await;
+                thread
+                    .update(cx, |thread, _| thread.take_background_delivery_outcome())
+                    .unwrap_or(response)
+            };
+
+            // A newer message from the parent arrived while this run was working. Its
+            // run carries on from here and reports for both.
+            if run.was_superseded() {
+                return Err(anyhow::Error::new(SupersededByNewerMessage));
+            }
+            // Once a newer run has started, it owns the subagent's registration and
+            // state; this run only reports its own result.
+            let is_latest_run =
+                thread.read_with(cx, |thread, _| thread.is_latest_subagent_run(&run));
+
             let discard_partial_output = matches!(
                 &response,
                 Ok(acp_v2::StopReason::Cancelled | acp_v2::StopReason::Refusal)
@@ -4466,7 +4649,7 @@ impl NativeSubagentHandle {
             let result = match response {
                 Ok(reason) => match reason {
                     acp_v2::StopReason::Cancelled => {
-                        if thread.read_with(cx, |thread, _| thread.was_stopped_by_parent()) {
+                        if stopped_by_parent {
                             Err(anyhow::Error::new(StoppedByParent))
                         } else {
                             Err(anyhow!("User canceled"))
@@ -4504,15 +4687,17 @@ impl NativeSubagentHandle {
                 Err(error) => Err(error),
             };
 
-            parent_thread
-                .update(cx, |parent_thread, cx| {
-                    if in_background {
-                        parent_thread.unregister_background_subagent(&subagent_session_id, cx)
-                    } else {
-                        parent_thread.unregister_running_subagent(&subagent_session_id, cx)
-                    }
-                })
-                .ok();
+            if is_latest_run {
+                parent_thread
+                    .update(cx, |parent_thread, cx| {
+                        if in_background {
+                            parent_thread.unregister_background_subagent(&subagent_session_id, cx)
+                        } else {
+                            parent_thread.unregister_running_subagent(&subagent_session_id, cx)
+                        }
+                    })
+                    .ok();
+            }
 
             let result = if discard_partial_output {
                 result
@@ -4549,6 +4734,10 @@ impl NativeSubagentHandle {
                     acp_v2::StopReason::Error(acp_v2::ErrorStopReason::new().error(error))
                 }
             };
+            // A newer run's turn may be under way already, and must not read as idle.
+            if !is_latest_run {
+                return result;
+            }
             cx.update(|cx| {
                 let entry_count = acp_thread.read(cx).entries().len();
                 thread.update(cx, |thread, cx| {

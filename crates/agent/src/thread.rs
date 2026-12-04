@@ -58,7 +58,10 @@ use settings::{
     LanguageModelSelection, Settings, SettingsStore, ToolPermissionMode, update_settings_file,
 };
 use std::fmt::Write;
-use std::{cell::RefCell, ops::ControlFlow};
+use std::{
+    cell::{Cell, RefCell},
+    ops::ControlFlow,
+};
 use std::{
     collections::BTreeMap,
     marker::PhantomData,
@@ -793,6 +796,30 @@ pub struct ActiveSubagent {
     pub in_background: bool,
 }
 
+/// One run of a subagent for the agent that started it: from a message that
+/// agent sent until the subagent is idle with nothing left to deliver to it.
+/// Messages that work the subagent left in the background delivers meanwhile
+/// belong to the run, so it reports what the subagent did with them too.
+#[derive(Debug, Default)]
+pub(crate) struct SubagentRun {
+    superseded: Cell<bool>,
+    stopped_by_parent: Cell<bool>,
+}
+
+impl SubagentRun {
+    /// Whether the agent that started this run stopped it at once, with
+    /// `stop_agent` or by being stopped itself.
+    pub(crate) fn was_stopped_by_parent(&self) -> bool {
+        self.stopped_by_parent.get()
+    }
+
+    /// Whether a newer message from the same agent arrived while this run was
+    /// still working. The newer run then reports for both.
+    pub(crate) fn was_superseded(&self) -> bool {
+        self.superseded.get()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SubagentStopRequest {
     Immediately,
@@ -1494,10 +1521,19 @@ pub struct Thread {
     /// they outlive the turn that started them: cancelling or replacing that
     /// turn leaves them running.
     background_subagents: Vec<WeakEntity<Thread>>,
-    /// Background subagent results waiting for this thread to go idle. While
-    /// there are any, the running turn ends at its next message boundary, the
-    /// way it does for a steering message.
-    pending_background_results: usize,
+    /// Messages waiting for this thread to go idle: results of background work,
+    /// and messages from the agent that started this subagent. While there are
+    /// any, the running turn ends at its next message boundary, the way it does
+    /// for a steering message.
+    messages_waiting_for_idle: usize,
+    /// Results of background work being delivered to this thread, from when
+    /// they start waiting for it to go idle until the turn they start ends.
+    background_deliveries: usize,
+    /// How the turn of the latest delivered background result ended, until a
+    /// subagent run takes it.
+    background_delivery_outcome: Option<Result<acp_v2::StopReason>>,
+    /// The run of this subagent under way for the agent that started it, if any.
+    subagent_run: std::rc::Weak<SubagentRun>,
     /// How the agent that started this subagent asked its current run to stop,
     /// if it did.
     stop_request: Option<SubagentStopRequest>,
@@ -1654,7 +1690,10 @@ impl Thread {
             ui_scroll_position: None,
             running_subagents: Vec::new(),
             background_subagents: Vec::new(),
-            pending_background_results: 0,
+            messages_waiting_for_idle: 0,
+            background_deliveries: 0,
+            background_delivery_outcome: None,
+            subagent_run: std::rc::Weak::new(),
             stop_request: None,
             background_commands: Vec::new(),
             inherits_parent_model_settings: true,
@@ -2094,7 +2133,10 @@ impl Thread {
             }),
             running_subagents: Vec::new(),
             background_subagents: Vec::new(),
-            pending_background_results: 0,
+            messages_waiting_for_idle: 0,
+            background_deliveries: 0,
+            background_delivery_outcome: None,
+            subagent_run: std::rc::Weak::new(),
             stop_request: None,
             background_commands: Vec::new(),
             inherits_parent_model_settings: true,
@@ -2639,7 +2681,7 @@ impl Thread {
 
     pub fn end_turn_at_next_boundary(&self) -> bool {
         self.end_turn_at_next_boundary
-            || self.pending_background_results > 0
+            || self.messages_waiting_for_idle > 0
             || self.stop_request == Some(SubagentStopRequest::AtNextBoundary)
     }
 
@@ -2652,11 +2694,10 @@ impl Thread {
     /// Cancels this subagent's run on behalf of the agent that started it.
     pub(crate) fn stop_for_parent(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self.stop_request = Some(SubagentStopRequest::Immediately);
+        if let Some(run) = self.subagent_run.upgrade() {
+            run.stopped_by_parent.set(true);
+        }
         self.request_cancel(cx)
-    }
-
-    pub(crate) fn was_stopped_by_parent(&self) -> bool {
-        self.stop_request == Some(SubagentStopRequest::Immediately)
     }
 
     /// Records that the turn ended at a message boundary with work left to do.
@@ -2680,14 +2721,71 @@ impl Thread {
     }
 
     /// Asks the running turn, if any, to end at its next message boundary so
-    /// that a background subagent's result can be delivered. Holds until the
-    /// matching `finish_background_result_delivery`.
-    pub(crate) fn begin_background_result_delivery(&mut self) {
-        self.pending_background_results += 1;
+    /// that a message can be delivered without interrupting it. Holds until the
+    /// matching `finish_waiting_for_idle`.
+    pub(crate) fn begin_waiting_for_idle(&mut self) {
+        self.messages_waiting_for_idle += 1;
     }
 
-    pub(crate) fn finish_background_result_delivery(&mut self) {
-        self.pending_background_results = self.pending_background_results.saturating_sub(1);
+    pub(crate) fn finish_waiting_for_idle(&mut self) {
+        self.messages_waiting_for_idle = self.messages_waiting_for_idle.saturating_sub(1);
+    }
+
+    /// Counts a result of background work from when it starts waiting for this
+    /// thread to go idle, so that a subagent run waits for the turn it starts.
+    pub(crate) fn begin_background_delivery(&mut self) {
+        self.background_deliveries += 1;
+    }
+
+    /// A background result was delivered and its turn ended as `outcome`, or it
+    /// was not delivered here (`None`).
+    pub(crate) fn finish_background_delivery(
+        &mut self,
+        outcome: Option<Result<acp_v2::StopReason>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.background_deliveries = self.background_deliveries.saturating_sub(1);
+        if let Some(outcome) = outcome {
+            self.background_delivery_outcome = Some(outcome);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn has_background_deliveries(&self) -> bool {
+        self.background_deliveries > 0
+    }
+
+    /// How the turn of the latest background result delivered here ended, if
+    /// one ended since the last call.
+    pub(crate) fn take_background_delivery_outcome(
+        &mut self,
+    ) -> Option<Result<acp_v2::StopReason>> {
+        self.background_delivery_outcome.take()
+    }
+
+    /// Starts a run of this subagent for the agent that started it. A run that
+    /// is still working, because the subagent is `generating` or has background
+    /// results on the way, is superseded: the new run reports for both.
+    pub(crate) fn begin_subagent_run(&mut self, generating: bool) -> Rc<SubagentRun> {
+        if (generating || self.has_background_deliveries())
+            && let Some(previous) = self.subagent_run.upgrade()
+        {
+            previous.superseded.set(true);
+        }
+        let run = Rc::new(SubagentRun::default());
+        self.subagent_run = Rc::downgrade(&run);
+        run
+    }
+
+    /// Whether `run` is the latest run of this subagent.
+    pub(crate) fn is_latest_subagent_run(&self, run: &Rc<SubagentRun>) -> bool {
+        std::ptr::eq(self.subagent_run.as_ptr(), Rc::as_ptr(run))
+    }
+
+    /// Whether a run of this subagent is under way, which then reports what
+    /// the subagent does with the background results delivered to it.
+    pub(crate) fn has_subagent_run(&self) -> bool {
+        self.subagent_run.strong_count() > 0
     }
 
     fn accumulate_token_usage(&mut self, update: language_model::TokenUsage) {
@@ -4797,8 +4895,17 @@ impl Thread {
         self.tools.contains_key(name)
     }
 
+    /// A subagent appears once, in the list of the latest run that started it.
     pub(crate) fn register_running_subagent(&mut self, subagent: WeakEntity<Thread>) {
-        self.running_subagents.push(subagent);
+        self.background_subagents
+            .retain(|s| s.entity_id() != subagent.entity_id());
+        if !self
+            .running_subagents
+            .iter()
+            .any(|s| s.entity_id() == subagent.entity_id())
+        {
+            self.running_subagents.push(subagent);
+        }
     }
 
     pub(crate) fn unregister_running_subagent(
@@ -4817,7 +4924,15 @@ impl Thread {
         subagent: WeakEntity<Thread>,
         cx: &mut Context<Self>,
     ) {
-        self.background_subagents.push(subagent);
+        self.running_subagents
+            .retain(|s| s.entity_id() != subagent.entity_id());
+        if !self
+            .background_subagents
+            .iter()
+            .any(|s| s.entity_id() == subagent.entity_id())
+        {
+            self.background_subagents.push(subagent);
+        }
         cx.notify();
     }
 

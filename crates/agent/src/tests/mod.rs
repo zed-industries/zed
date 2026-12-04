@@ -7116,6 +7116,395 @@ async fn test_background_subagent_result_starts_a_turn_on_the_idle_parent(cx: &m
     });
 }
 
+/// A parent thread whose turn has just started a subagent in the background.
+/// The parent's turn and the subagent's first request both wait on the model.
+struct BackgroundSubagentTest {
+    fake: Arc<FakeLanguageModelProvider>,
+    model: language_model::LanguageModel,
+    agent: Entity<NativeAgent>,
+    thread: Entity<Thread>,
+    subagent_session_id: acp_v2::SessionId,
+    parent_request: LanguageModelRequest,
+    subagent_request: LanguageModelRequest,
+    _project: Entity<Project>,
+    _acp_thread: Entity<acp_thread::AcpThread>,
+}
+
+/// The parent and the subagent share a model, so their requests are told apart
+/// by the parent's prompt, which the subagent never sees.
+fn is_parent_request(request: &LanguageModelRequest) -> bool {
+    request_text(request).contains("PARENT_MARKER")
+}
+
+fn request_text(request: &LanguageModelRequest) -> String {
+    request
+        .messages
+        .iter()
+        .map(|message| message.string_contents())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn spawn_agent_tool_use(id: &str, input: SpawnAgentToolInput) -> LanguageModelToolUse {
+    LanguageModelToolUse {
+        id: id.into(),
+        name: SpawnAgentTool::NAME.into(),
+        raw_input: serde_json::to_string(&input).unwrap(),
+        input: language_model::LanguageModelToolUseInput::Json(
+            serde_json::to_value(&input).unwrap(),
+        ),
+        is_input_complete: true,
+        thought_signature: None,
+    }
+}
+
+/// Also returns the parent's turn, which resolves once it ends.
+async fn start_background_subagent(
+    cx: &mut TestAppContext,
+) -> (BackgroundSubagentTest, Task<Result<acp_v2::StopReason>>) {
+    let fake = init_test(cx);
+    cx.update(|cx| {
+        cx.update_flags(true, vec!["subagents".to_string()]);
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/", json!({ "a": { "b.md": "Lorem" } }))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/a").as_ref()], cx).await;
+    let thread_store = cx.new(|cx| ThreadStore::new(cx));
+    let agent =
+        cx.update(|cx| NativeAgent::new(thread_store.clone(), Templates::new(), fs.clone(), cx));
+    let connection = Rc::new(NativeAgentConnection(agent.clone()));
+
+    let acp_thread = cx
+        .update(|cx| {
+            connection
+                .clone()
+                .new_session(project.clone(), PathList::new(&[Path::new("")]), cx)
+        })
+        .await
+        .unwrap();
+    let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+    let thread = agent.read_with(cx, |agent, _| {
+        agent.sessions.get(&session_id).unwrap().thread.clone()
+    });
+    let model = fake.model("thread");
+    thread.update(cx, |thread, cx| {
+        thread.set_model(model.clone(), cx);
+    });
+    cx.run_until_parked();
+
+    let send = cx.update(|cx| {
+        connection.send_and_wait_for_completion(
+            acp_thread.clone(),
+            vec!["PARENT_MARKER".into()],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let request = fake.pending_completions_for(&model).pop().unwrap();
+    fake.send_text(&model, &request, "spawning subagent");
+    fake.send_event(
+        &model,
+        &request,
+        LanguageModelCompletionEvent::ToolUse(spawn_agent_tool_use(
+            "subagent_1",
+            SpawnAgentToolInput {
+                label: "label".to_string(),
+                message: "subagent task prompt".to_string(),
+                session_id: None,
+                model: None,
+                run_in_background: true,
+            },
+        )),
+    );
+    fake.end_stream(&model, &request);
+    cx.run_until_parked();
+
+    let subagent_session_id = thread.read_with(cx, |thread, cx| {
+        let active = thread.active_subagents(cx);
+        assert_eq!(active.len(), 1);
+        active[0].session_id.clone()
+    });
+    let pending = fake.pending_completions_for(&model);
+    let parent_request = pending
+        .iter()
+        .find(|request| is_parent_request(request))
+        .expect("the parent's turn should continue after the tool call")
+        .clone();
+    let subagent_request = pending
+        .iter()
+        .find(|request| !is_parent_request(request))
+        .expect("the subagent should be running")
+        .clone();
+
+    let test = BackgroundSubagentTest {
+        fake,
+        model,
+        agent,
+        thread,
+        subagent_session_id,
+        parent_request,
+        subagent_request,
+        _project: project,
+        _acp_thread: acp_thread,
+    };
+    (test, send)
+}
+
+impl BackgroundSubagentTest {
+    fn pending_parent_requests(&self) -> Vec<LanguageModelRequest> {
+        self.fake
+            .pending_completions_for(&self.model)
+            .into_iter()
+            .filter(|request| is_parent_request(request))
+            .collect()
+    }
+
+    fn pending_subagent_requests(&self) -> Vec<LanguageModelRequest> {
+        self.fake
+            .pending_completions_for(&self.model)
+            .into_iter()
+            .filter(|request| !is_parent_request(request))
+            .collect()
+    }
+
+    fn background_results(&self) -> Vec<LanguageModelRequest> {
+        self.pending_parent_requests()
+            .into_iter()
+            .filter(|request| request_text(request).contains("<background_agent_result"))
+            .collect()
+    }
+
+    /// Delivers the result of a command the subagent left running in the
+    /// background, as the terminal tool does when the command finishes.
+    fn finish_subagent_background_command(
+        &self,
+        output: &str,
+        cx: &mut TestAppContext,
+    ) -> Task<Result<()>> {
+        let (thread, acp_thread) = self.agent.read_with(cx, |agent, _| {
+            let session = agent.sessions.get(&self.subagent_session_id).unwrap();
+            (session.thread.downgrade(), session.acp_thread.clone())
+        });
+        let agent = self.agent.downgrade();
+        let message =
+            background_command_result_message(&acp_v2::TerminalId::new("term"), "make", output);
+        cx.update(|cx| {
+            cx.spawn(async move |cx| {
+                deliver_message_when_idle(agent, thread, acp_thread, message, cx).await
+            })
+        })
+    }
+}
+
+#[gpui::test]
+async fn test_follow_up_to_a_working_background_subagent_steers_it(cx: &mut TestAppContext) {
+    let (test, send) = start_background_subagent(cx).await;
+    let (fake, model) = (test.fake.clone(), test.model.clone());
+
+    // The parent sends a follow-up while the subagent is on its first step.
+    fake.send_event(
+        &model,
+        &test.parent_request,
+        LanguageModelCompletionEvent::ToolUse(spawn_agent_tool_use(
+            "follow_up_1",
+            SpawnAgentToolInput {
+                label: String::new(),
+                message: "FOLLOW_UP_MARKER".to_string(),
+                session_id: Some(test.subagent_session_id.clone()),
+                model: None,
+                run_in_background: true,
+            },
+        )),
+    );
+    fake.end_stream(&model, &test.parent_request);
+    cx.run_until_parked();
+
+    assert_eq!(
+        test.pending_subagent_requests(),
+        vec![test.subagent_request.clone()],
+        "the follow-up must wait for the step under way instead of interrupting it"
+    );
+    let parent_request = test
+        .pending_parent_requests()
+        .pop()
+        .expect("the parent's turn should continue after the follow-up");
+    fake.send_text(&model, &parent_request, "Carrying on");
+    fake.end_stream(&model, &parent_request);
+    cx.run_until_parked();
+
+    // The step calls a tool, so the turn would go on; it ends at that boundary
+    // instead, to take the follow-up.
+    fake.send_text(&model, &test.subagent_request, "FIRST_STEP_MARKER");
+    fake.send_event(
+        &model,
+        &test.subagent_request,
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: "step_1".into(),
+            name: "no_such_tool".into(),
+            raw_input: "{}".to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(json!({})),
+            is_input_complete: true,
+            thought_signature: None,
+        }),
+    );
+    fake.end_stream(&model, &test.subagent_request);
+    cx.run_until_parked();
+
+    assert!(
+        test.background_results().is_empty(),
+        "the run of the first message must not report on its own"
+    );
+    let follow_up = test
+        .pending_subagent_requests()
+        .pop()
+        .expect("the follow-up should start the subagent's next turn");
+    let follow_up_text = request_text(&follow_up);
+    assert!(
+        follow_up_text.contains("FIRST_STEP_MARKER"),
+        "{follow_up_text}"
+    );
+    assert!(
+        follow_up_text.contains("FOLLOW_UP_MARKER"),
+        "{follow_up_text}"
+    );
+
+    fake.send_text(&model, &follow_up, "FINAL_ANSWER_MARKER");
+    fake.end_stream(&model, &follow_up);
+    cx.run_until_parked();
+    send.await.unwrap();
+
+    let results = test.background_results();
+    assert_eq!(results.len(), 1, "one result covers both messages");
+    let delivered = request_text(&results[0]);
+    assert!(delivered.contains("status=\"completed\""), "{delivered}");
+    assert!(delivered.contains("FINAL_ANSWER_MARKER"), "{delivered}");
+    assert!(!delivered.contains("User canceled"), "{delivered}");
+
+    fake.send_text(&model, &results[0], "Thanks");
+    fake.end_stream(&model, &results[0]);
+    cx.run_until_parked();
+    assert!(fake.pending_completions_for(&model).is_empty());
+    test.thread.read_with(cx, |thread, cx| {
+        assert!(thread.active_subagents(cx).is_empty());
+    });
+}
+
+#[gpui::test]
+async fn test_background_result_reaching_a_working_subagent_belongs_to_its_run(
+    cx: &mut TestAppContext,
+) {
+    let (test, send) = start_background_subagent(cx).await;
+    let (fake, model) = (test.fake.clone(), test.model.clone());
+    fake.send_text(&model, &test.parent_request, "Carrying on");
+    fake.end_stream(&model, &test.parent_request);
+    cx.run_until_parked();
+
+    // A command the subagent left running finishes while it works.
+    let delivery = test.finish_subagent_background_command("COMMAND_OUTPUT_MARKER", cx);
+    cx.run_until_parked();
+    assert_eq!(
+        test.pending_subagent_requests(),
+        vec![test.subagent_request.clone()],
+        "the command's result must not interrupt the step under way"
+    );
+
+    fake.send_text(&model, &test.subagent_request, "FIRST_STEP_MARKER");
+    fake.end_stream(&model, &test.subagent_request);
+    cx.run_until_parked();
+
+    assert!(
+        test.background_results().is_empty(),
+        "the run is not over while the command's result is on its way"
+    );
+    let after_command = test
+        .pending_subagent_requests()
+        .pop()
+        .expect("the command's result should start the subagent's next turn");
+    let after_command_text = request_text(&after_command);
+    assert!(
+        after_command_text.contains("COMMAND_OUTPUT_MARKER"),
+        "{after_command_text}"
+    );
+
+    fake.send_text(&model, &after_command, "AFTER_COMMAND_MARKER");
+    fake.end_stream(&model, &after_command);
+    cx.run_until_parked();
+    delivery.await.unwrap();
+    send.await.unwrap();
+
+    let results = test.background_results();
+    assert_eq!(results.len(), 1);
+    let delivered = request_text(&results[0]);
+    assert!(delivered.contains("status=\"completed\""), "{delivered}");
+    assert!(delivered.contains("AFTER_COMMAND_MARKER"), "{delivered}");
+    assert!(!delivered.contains("User canceled"), "{delivered}");
+
+    fake.send_text(&model, &results[0], "Thanks");
+    fake.end_stream(&model, &results[0]);
+    cx.run_until_parked();
+    assert!(fake.pending_completions_for(&model).is_empty());
+}
+
+#[gpui::test]
+async fn test_background_result_waking_an_idle_subagent_reaches_its_parent(
+    cx: &mut TestAppContext,
+) {
+    let (test, send) = start_background_subagent(cx).await;
+    let (fake, model) = (test.fake.clone(), test.model.clone());
+    fake.send_text(&model, &test.parent_request, "Carrying on");
+    fake.end_stream(&model, &test.parent_request);
+    cx.run_until_parked();
+    send.await.unwrap();
+    fake.send_text(&model, &test.subagent_request, "FIRST_RESULT_MARKER");
+    fake.end_stream(&model, &test.subagent_request);
+    cx.run_until_parked();
+
+    let results = test.background_results();
+    assert_eq!(results.len(), 1);
+    assert!(request_text(&results[0]).contains("FIRST_RESULT_MARKER"));
+    fake.send_text(&model, &results[0], "Thanks");
+    fake.end_stream(&model, &results[0]);
+    cx.run_until_parked();
+    test.thread.read_with(cx, |thread, cx| {
+        assert!(thread.active_subagents(cx).is_empty());
+    });
+
+    // A command the subagent left running finishes after it reported back.
+    let delivery = test.finish_subagent_background_command("COMMAND_OUTPUT_MARKER", cx);
+    cx.run_until_parked();
+    delivery.await.unwrap();
+
+    test.thread.read_with(cx, |thread, cx| {
+        let active = thread.active_subagents(cx);
+        assert_eq!(active.len(), 1, "the woken subagent works for its parent");
+        assert!(active[0].in_background);
+    });
+    let woken = test
+        .pending_subagent_requests()
+        .pop()
+        .expect("the command's result should start a turn on the subagent");
+    assert!(request_text(&woken).contains("COMMAND_OUTPUT_MARKER"));
+    fake.send_text(&model, &woken, "WOKEN_RESULT_MARKER");
+    fake.end_stream(&model, &woken);
+    cx.run_until_parked();
+
+    let results = test.background_results();
+    assert_eq!(results.len(), 1);
+    let delivered = request_text(&results[0]);
+    assert!(delivered.contains("status=\"completed\""), "{delivered}");
+    assert!(delivered.contains("WOKEN_RESULT_MARKER"), "{delivered}");
+
+    fake.send_text(&model, &results[0], "Thanks");
+    fake.end_stream(&model, &results[0]);
+    cx.run_until_parked();
+    assert!(fake.pending_completions_for(&model).is_empty());
+    test.thread.read_with(cx, |thread, cx| {
+        assert!(thread.active_subagents(cx).is_empty());
+    });
+}
+
 #[gpui::test]
 async fn test_stopping_background_work_stops_a_subagent_and_a_command_on_the_idle_parent(
     cx: &mut TestAppContext,
