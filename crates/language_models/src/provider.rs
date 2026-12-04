@@ -21,6 +21,7 @@ pub mod open_router;
 pub mod openai_subscribed;
 pub mod opencode;
 
+pub mod respan;
 pub mod vercel_ai_gateway;
 pub mod x_ai;
 pub mod x_ai_subscribed;
