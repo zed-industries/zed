@@ -1400,7 +1400,8 @@ mod tests {
         let contents = mermaid_contents("graph A");
         let source_offset = 0;
         markdown.update(cx, |markdown, _| {
-            markdown.parsed_markdown.mermaid_diagrams.insert(
+            let parsed = Arc::make_mut(&mut markdown.parsed_markdown);
+            parsed.mermaid_diagrams.insert(
                 source_offset,
                 ParsedMarkdownMermaidDiagram {
                     content_range: 0..contents.contents.len(),
@@ -1545,7 +1546,8 @@ mod tests {
         let contents = mermaid_contents("graph A");
         let source_offset = 0;
         markdown.update(cx, |markdown, _| {
-            markdown.parsed_markdown.mermaid_diagrams.insert(
+            let parsed = Arc::make_mut(&mut markdown.parsed_markdown);
+            parsed.mermaid_diagrams.insert(
                 source_offset,
                 ParsedMarkdownMermaidDiagram {
                     content_range: 0..contents.contents.len(),

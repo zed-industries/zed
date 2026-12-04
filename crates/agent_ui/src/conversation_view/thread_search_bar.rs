@@ -15,7 +15,8 @@ use gpui::{
     TextStyle, WeakEntity, actions, prelude::*,
 };
 use markdown::{
-    Markdown, MarkdownOptions, filter_non_rendered_matches, parse_non_rendered_source_ranges,
+    Markdown, MarkdownOptions, ParsedMarkdown, filter_non_rendered_matches,
+    parse_non_rendered_source_ranges,
 };
 use multi_buffer::{Anchor, Event as MultiBufferEvent, MultiBufferOffset, MultiBufferSnapshot};
 use project::search::SearchQuery;
@@ -115,6 +116,7 @@ enum SearchTarget {
         markdown: Entity<Markdown>,
         source: SharedString,
         options: MarkdownOptions,
+        parsed: Arc<ParsedMarkdown>,
     },
 }
 
@@ -370,13 +372,16 @@ impl ThreadSearchBar {
                     if acp_subagent_card(thread, entry_ix, message, cx).is_some() => {}
                 _ => {
                     for markdown in collect_markdowns(entry_ix, entry, &entry_view_state, cx) {
-                        let source = markdown.read(cx).source().clone();
-                        let options = markdown.read(cx).options();
+                        let document = markdown.read(cx);
+                        let source = document.source().clone();
+                        let options = document.options();
+                        let parsed = document.parsed_markdown_snapshot();
                         targets.push(SearchTarget::Markdown {
                             entry_ix,
                             markdown,
                             source,
                             options,
+                            parsed,
                         });
                     }
                     if let AgentThreadEntry::ToolCall(tool_call) = entry
@@ -469,14 +474,25 @@ impl ThreadSearchBar {
                                 markdown,
                                 source,
                                 options,
+                                parsed,
                             } => {
                                 let ranges = query.search_str(&source);
                                 if ranges.is_empty() {
                                     return None;
                                 }
+
+                                // If the parsed markdown used the same source,
+                                // default to using it in order to filter out
+                                // non-renderd ranges, otherwise we need to
+                                // parse the source again.
+                                let non_rendered_source_ranges = if parsed.source() == &source {
+                                    parsed.non_rendered_source_ranges()
+                                } else {
+                                    parse_non_rendered_source_ranges(&source, options)
+                                };
                                 let ranges = filter_non_rendered_matches(
                                     ranges,
-                                    &parse_non_rendered_source_ranges(&source, options),
+                                    &non_rendered_source_ranges,
                                 );
                                 if ranges.is_empty() {
                                     return None;
