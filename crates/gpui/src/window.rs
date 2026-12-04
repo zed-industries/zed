@@ -1490,6 +1490,7 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    pub(crate) character_coordinates_dirty: Rc<Cell<bool>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
@@ -1964,6 +1965,7 @@ impl Window {
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
+        let character_coordinates_dirty = Rc::new(Cell::new(false));
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
 
         platform_window
@@ -2130,6 +2132,7 @@ impl Window {
             let needs_present = needs_present.clone();
             let scene_animation_interval = scene_animation_interval.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
+            let character_coordinates_dirty = character_coordinates_dirty.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
             let mut frame_pacer = FramePacer::default();
@@ -2191,6 +2194,7 @@ impl Window {
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
                     || has_next_frame_callbacks
+                    || character_coordinates_dirty.get()
                     || request_frame_options.require_presentation
                     || needs_present.get()
                     || high_rate_input;
@@ -2328,10 +2332,25 @@ impl Window {
                         .log_err();
                 }
 
+                if character_coordinates_dirty.take() {
+                    handle
+                        .update(&mut cx, |_, window, cx| {
+                            window.flush_character_coordinates(cx);
+                        })
+                        .with_context(|| {
+                            format!(
+                                "updating IME character coordinates for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
+                }
+
                 handle
                     .update(&mut cx, |_, window, _| {
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
+                            || window.character_coordinates_dirty.get()
                             || window.scene_animation_interval.get().is_some()
                         {
                             window.platform_window.schedule_frame();
@@ -2352,6 +2371,7 @@ impl Window {
                 // source explicitly.
                 if invalidator.is_dirty()
                     || !next_frame_callbacks.borrow().is_empty()
+                    || character_coordinates_dirty.get()
                     || scene_animation_interval.get().is_some()
                 {
                     invalidator.wake_platform();
@@ -2689,6 +2709,7 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
+            character_coordinates_dirty,
             next_hitbox_id: HitboxId(0),
             native_views: Vec::new(),
             next_native_view_id: 0,
@@ -3344,6 +3365,9 @@ impl Window {
         let count = callbacks.len();
         for callback in callbacks {
             callback(self, cx);
+        }
+        if self.character_coordinates_dirty.take() {
+            self.flush_character_coordinates(cx);
         }
         count
     }
@@ -7610,16 +7634,22 @@ impl Window {
         self.platform_window.toggle_simple_fullscreen();
     }
 
+    fn flush_character_coordinates(&mut self, cx: &mut App) {
+        if let Some(mut input_handler) = self.platform_window.take_input_handler() {
+            if let Some(bounds) = input_handler.selected_bounds(self, cx) {
+                self.platform_window.update_ime_position(bounds);
+            }
+            self.platform_window.set_input_handler(input_handler);
+        }
+    }
+
     /// Updates the IME panel position suggestions for languages like japanese, chinese.
     pub fn invalidate_character_coordinates(&self) {
-        self.on_next_frame(|window, cx| {
-            if let Some(mut input_handler) = window.platform_window.take_input_handler() {
-                if let Some(bounds) = input_handler.selected_bounds(window, cx) {
-                    window.platform_window.update_ime_position(bounds);
-                }
-                window.platform_window.set_input_handler(input_handler);
-            }
-        });
+        self.character_coordinates_dirty.set(true);
+        self.platform_window.schedule_frame();
+        // Character coordinate updates create frame demand without dirtying the
+        // window, so the platform's frame source must be woken explicitly.
+        self.invalidator.wake_platform();
     }
 
     /// Present a platform dialog.
@@ -9996,6 +10026,37 @@ mod tests {
 
         assert!(test_window.simulate_scheduled_frame());
         assert!(callback_ran.get());
+    }
+
+    #[gpui::test]
+    fn invalidated_character_coordinates_wake_a_parked_render_loop(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let test_window = cx.test_window(window.into());
+
+        assert!(test_window.simulate_scheduled_frame());
+        assert!(test_window.simulate_scheduled_frame());
+        assert!(!test_window.frame_scheduled());
+
+        let baseline = test_window.frame_wake_count();
+        cx.update_window(window.into(), |_, window, _| {
+            window.active.set(true);
+            window.invalidate_character_coordinates();
+        })
+        .unwrap();
+        assert!(
+            test_window.frame_scheduled(),
+            "invalidating character coordinates on a parked window must schedule a frame"
+        );
+        assert!(
+            test_window.frame_wake_count() > baseline,
+            "invalidating character coordinates on a parked window must wake the frame source"
+        );
+
+        assert!(test_window.simulate_scheduled_frame());
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(!window.character_coordinates_dirty.get());
+        })
+        .unwrap();
     }
 
     struct RootView {
