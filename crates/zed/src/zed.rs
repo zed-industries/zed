@@ -9348,9 +9348,10 @@ mod tests {
         add_unsaved_buffer(window, "draft", cx).await;
         restart_startup_test_session(&app_state, cx).await;
 
+        let outside_url = url::Url::from_file_path(Path::new(path!("/outside.txt"))).unwrap();
         let (request, _cli) = cli_connection(cli_open_request(
             &[],
-            &["file:///outside.txt".to_owned()],
+            &[outside_url.to_string()],
             cli::OpenBehavior::Default,
             None,
         ));
