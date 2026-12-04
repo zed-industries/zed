@@ -20457,6 +20457,69 @@ mod tests {
         });
     }
 
+    async fn open_workspace_with_pending_restore(
+        app_state: Arc<AppState>,
+        saved_id: Option<WorkspaceId>,
+        mode: OpenMode,
+        cx: &mut TestAppContext,
+    ) -> OpenResult {
+        let window = cx.add_window(|window, cx| {
+            let placeholder =
+                cx.new(|cx| Workspace::new_placeholder(app_state.clone(), window, cx));
+            let mut multi_workspace = MultiWorkspace::new(placeholder, window, cx);
+            multi_workspace.set_pending_restore(MultiWorkspaceState {
+                active_workspace_id: saved_id,
+                ..Default::default()
+            });
+            multi_workspace
+        });
+        cx.update(|cx| {
+            Workspace::new_local(Vec::new(), app_state, Some(window), None, None, mode, cx)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_quit_flush_uses_workspace_selected_in_place_of_placeholder(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let app_state = cx.update(AppState::test);
+        let db = cx.read(WorkspaceDb::global);
+        let saved_id = db.next_id().await.unwrap();
+        let selected = open_workspace_with_pending_restore(
+            app_state.clone(),
+            Some(saved_id),
+            OpenMode::Activate,
+            cx,
+        )
+        .await;
+        let (selected_id, session_id) = selected.workspace.read_with(cx, |workspace, _| {
+            (
+                workspace.database_id().unwrap(),
+                workspace.session_id().unwrap(),
+            )
+        });
+        let tasks = selected
+            .window
+            .update(cx, |multi_workspace, window, cx| {
+                assert!(multi_workspace.has_pending_restore());
+                multi_workspace.flush_pending_serialization(window, cx)
+            })
+            .unwrap();
+        futures::future::join_all(tasks).await;
+
+        let locations = db
+            .last_session_workspace_locations(&session_id, None, app_state.fs.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(locations.len(), 1);
+        let restored = cx.read(|cx| read_serialized_multi_workspaces(locations, cx));
+        assert_eq!(restored[0].active_workspace.workspace_id, selected_id);
+        assert_eq!(restored[0].state.active_workspace_id, Some(selected_id));
+    }
+
     #[gpui::test]
     async fn test_startup_restore_keeps_workspace_selected_during_loading(cx: &mut TestAppContext) {
         init_test(cx);
@@ -20543,27 +20606,9 @@ mod tests {
     async fn test_placeholder_collapse_keeps_the_held_restore_candidate(cx: &mut TestAppContext) {
         init_test(cx);
         let app_state = cx.update(AppState::test);
-        let window = cx.add_window(|window, cx| {
-            let workspace = cx.new(|cx| Workspace::new_placeholder(app_state.clone(), window, cx));
-            let mut multi_workspace = MultiWorkspace::new(workspace, window, cx);
-            multi_workspace.set_pending_restore(MultiWorkspaceState::default());
-            multi_workspace
-        });
-        let candidate = cx
-            .update(|cx| {
-                Workspace::new_local(
-                    Vec::new(),
-                    app_state,
-                    Some(window),
-                    None,
-                    None,
-                    OpenMode::Restore,
-                    cx,
-                )
-            })
-            .await
-            .unwrap()
-            .workspace;
+        let restored =
+            open_workspace_with_pending_restore(app_state, None, OpenMode::Restore, cx).await;
+        let candidate = restored.workspace;
         cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |settings| {
@@ -20571,7 +20616,8 @@ mod tests {
                 });
             });
         });
-        window
+        restored
+            .window
             .update(cx, |multi_workspace, window, cx| {
                 assert!(!multi_workspace.multi_workspace_enabled(cx));
                 assert!(

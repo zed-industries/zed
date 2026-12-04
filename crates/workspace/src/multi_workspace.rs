@@ -317,6 +317,12 @@ struct PendingRestoreState {
     state: MultiWorkspaceState,
 }
 
+impl PendingRestoreState {
+    fn contains(&self, workspace_id: EntityId) -> bool {
+        self.placeholder_id == workspace_id || self.candidate_id == Some(workspace_id)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RemovalIntent {
     KeepProject,
@@ -1566,7 +1572,10 @@ impl MultiWorkspace {
             return true;
         }
 
-        if self.is_active_restore_placeholder() {
+        if let Some(pending) = &mut self.pending_restore
+            && pending.placeholder_id == self.active_workspace_id.get()
+        {
+            pending.candidate_id = Some(restored.entity_id());
             self.activate(restored, None, window, cx);
             return true;
         }
@@ -1671,15 +1680,13 @@ impl MultiWorkspace {
         }
 
         let displayed_workspace = self.workspace().clone();
-        let candidate_id = self
-            .pending_restore
-            .as_ref()
-            .and_then(|pending| pending.candidate_id);
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
             // A hidden restore candidate still needs its session binding when it takes over.
             if workspace != displayed_workspace
-                && !self.is_restore_placeholder(&workspace)
-                && Some(workspace.entity_id()) != candidate_id
+                && !self
+                    .pending_restore
+                    .as_ref()
+                    .is_some_and(|pending| pending.contains(workspace.entity_id()))
             {
                 self.detach_workspace(&workspace, cx);
             }
@@ -1732,10 +1739,16 @@ impl MultiWorkspace {
         }
     }
 
+    fn pending_restore_for_active_workspace(&self) -> Option<&PendingRestoreState> {
+        self.pending_restore
+            .as_ref()
+            .filter(|pending| pending.contains(self.active_workspace_id.get()))
+    }
+
     pub fn serialize(&mut self, cx: &mut Context<Self>) {
         // REVIEW: The placeholder has only provisional state. Wait for the saved sidebar and
         // project groups to be applied before writing the live window state.
-        if self.pending_restore.is_some() {
+        if self.pending_restore_for_active_workspace().is_some() {
             return;
         }
         self._serialize_task = Some(cx.spawn(async move |this, cx| {
@@ -1748,9 +1761,12 @@ impl MultiWorkspace {
 
     fn serialize_now(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         let state = self
-            .pending_restore
-            .as_ref()
-            .map(|pending| pending.state.clone())
+            .pending_restore_for_active_workspace()
+            .map(|pending| {
+                let mut state = pending.state.clone();
+                state.active_workspace_id = self.database_id(cx).or(state.active_workspace_id);
+                state
+            })
             .unwrap_or_else(|| MultiWorkspaceState {
                 active_workspace_id: self.workspace().read(cx).database_id(),
                 project_groups: self
@@ -1780,12 +1796,16 @@ impl MultiWorkspace {
         let serialization = self.serialize_now(cx);
         // REVIEW: If the user quits mid-restore, carry the saved workspace forward under the
         // placeholder's current session and window IDs so the next launch can retry it.
-        let pending_binding = self.pending_restore.as_ref().and_then(|pending| {
-            Some((
-                pending.state.active_workspace_id?,
-                self.workspace().read(cx).session_id(),
-            ))
-        });
+        let pending_binding = self
+            .pending_restore
+            .as_ref()
+            .filter(|_| self.is_active_restore_placeholder())
+            .and_then(|pending| {
+                Some((
+                    pending.state.active_workspace_id?,
+                    self.workspace().read(cx).session_id(),
+                ))
+            });
         let db = crate::WorkspaceDb::global(cx);
         let window_id = self.window_id.as_u64();
 
