@@ -1374,6 +1374,11 @@ impl InlineAssistant {
         let old_snapshot = codegen.snapshot(cx);
         let old_buffer = codegen.old_buffer(cx);
         let deleted_row_ranges = codegen.diff(cx).deleted_row_ranges.clone();
+        let removed_lines = Some((old_buffer.entity_id(), deleted_row_ranges.clone()));
+        if decorations.removed_lines == removed_lines {
+            return;
+        }
+        decorations.removed_lines = removed_lines;
 
         editor.update(cx, |editor, cx| {
             let old_blocks = mem::take(&mut decorations.removed_line_block_ids);
@@ -1659,6 +1664,7 @@ impl InlineAssist {
                 prompt_block_id,
                 prompt_editor: prompt_editor.clone(),
                 removed_line_block_ids: Default::default(),
+                removed_lines: None,
                 model_explanation: Some(tool_description_block_id),
                 end_block_id,
             }),
@@ -1763,6 +1769,7 @@ struct InlineAssistDecorations {
     prompt_block_id: CustomBlockId,
     prompt_editor: Entity<PromptEditor<BufferCodegen>>,
     removed_line_block_ids: HashSet<CustomBlockId>,
+    removed_lines: Option<(gpui::EntityId, Vec<(Anchor, std::ops::RangeInclusive<u32>)>)>,
     model_explanation: Option<CustomBlockId>,
     end_block_id: CustomBlockId,
 }
@@ -2165,7 +2172,7 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use util::path;
-    use workspace::{MultiWorkspace, OpenOptions, pane::CloseAllItems};
+    use workspace::{MultiWorkspace, OpenOptions, SERIALIZATION_THROTTLE_TIME, SaveIntent};
 
     #[gpui::test]
     async fn test_accepted_assist_releases_buffer(cx: &mut TestAppContext) {
@@ -2203,7 +2210,7 @@ mod tests {
             editor.buffer().read(cx).as_singleton().unwrap().downgrade()
         });
         let thread_store = cx.update(|_, cx| cx.new(|cx| ThreadStore::new(cx)));
-        cx.update(|window, cx| {
+        let assist_id = cx.update(|window, cx| {
             InlineAssistant::update_global(cx, |assistant, cx| {
                 let assist_id = assistant
                     .assist(
@@ -2211,11 +2218,24 @@ mod tests {
                         workspace.downgrade(),
                         project.downgrade(),
                         thread_store,
-                        None,
+                        Some("delete".into()),
                         window,
                         cx,
                     )
                     .unwrap();
+                assistant.start_assist(assist_id, window, cx);
+                assist_id
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            InlineAssistant::update_global(cx, |assistant, cx| {
+                let decorations = assistant.assists[&assist_id].decorations.as_ref().unwrap();
+                let block_ids = decorations.removed_line_block_ids.clone();
+                assert_eq!(block_ids.len(), 1);
+                assistant.update_editor_blocks(&editor, assist_id, window, cx);
+                let decorations = assistant.assists[&assist_id].decorations.as_ref().unwrap();
+                assert_eq!(decorations.removed_line_block_ids, block_ids);
                 assistant.finish_assist(assist_id, false, window, cx);
             })
         });
@@ -2223,12 +2243,14 @@ mod tests {
         workspace
             .update_in(cx, |workspace, window, cx| {
                 workspace.active_pane().update(cx, |pane, cx| {
-                    pane.close_all_items(&CloseAllItems::default(), window, cx)
+                    pane.close_items(window, cx, SaveIntent::Skip, &|_| true)
                 })
             })
             .await
             .unwrap();
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
         cx.run_until_parked();
+        cx.update(|_, _| {});
 
         assert!(buffer.upgrade().is_none());
     }
