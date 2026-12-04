@@ -12813,7 +12813,13 @@ pub(crate) async fn prepare_window_to_close(
                     });
                 }
             }
-            multi_workspace.activate(originally_active, None, window, cx);
+            // Restoration can replace the original placeholder while the prompt is open.
+            if multi_workspace
+                .workspaces()
+                .any(|workspace| workspace == &originally_active)
+            {
+                multi_workspace.activate(originally_active, None, window, cx);
+            }
         })
         .log_err();
 
@@ -14545,6 +14551,76 @@ mod tests {
         assert!(!workspace.read_with(cx, |workspace, _| workspace.removing));
         let remaining_windows = cx.update(|_window, cx| cx.windows().len());
         assert_eq!(remaining_windows, 1);
+    }
+
+    #[gpui::test]
+    async fn test_cancelling_close_keeps_a_restored_placeholder_draft(cx: &mut TestAppContext) {
+        init_test(cx);
+        let app_state = cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(settings::SaturatingBool(true));
+                });
+            });
+            AppState::test(cx)
+        });
+        let path = path!("/saved-project");
+        app_state.fs.as_fake().insert_tree(path, json!({})).await;
+        let saved = SerializedMultiWorkspace {
+            active_workspace: SessionWorkspace {
+                workspace_id: WorkspaceId::from_i64(0),
+                location: SerializedWorkspaceLocation::Local,
+                paths: PathList::new(&[path]),
+                window_id: None,
+            },
+            state: Default::default(),
+        };
+        let window = cx
+            .update(|cx| create_workspace_window(&saved, app_state.clone(), cx))
+            .unwrap();
+        let mut async_cx = cx.to_async();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let draft = cx.new(|cx| TestItem::new(cx).with_dirty(true));
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.add_item_to_active_pane(
+                        Box::new(draft.clone()),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                });
+                multi_workspace.close_window(&CloseWindow, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+
+        assert!(
+            restore_local_workspace_in_window(window, &saved, app_state, &mut async_cx)
+                .await
+                .unwrap()
+        );
+        finish_workspace_restore(window, &mut async_cx)
+            .await
+            .unwrap();
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert!(workspace.database_id().is_some());
+                assert_eq!(
+                    workspace.active_item_as::<TestItem>(cx),
+                    Some(draft.clone())
+                );
+                assert!(draft.read(cx).is_dirty);
+                assert!(!workspace.removing);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
