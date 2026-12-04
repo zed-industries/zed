@@ -11,7 +11,8 @@ use language_model::{
     LanguageModelEffortLevel, LanguageModelId, LanguageModelName, LanguageModelProvider,
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelProviderState,
     LanguageModelRequest, LanguageModelToolChoiceSupport, ModelRateLimiters,
-    PromptCompactionStrategy, ProviderSettingsView, RateLimiter, env_var, unavailable_error,
+    PromptCompactionStrategy, ProviderSettingsView, RateLimiter, X_AI_PROVIDER_ID,
+    X_AI_PROVIDER_NAME, env_var, unavailable_error,
 };
 pub use settings::XaiAvailableModel as AvailableModel;
 use settings::{Settings, SettingsStore};
@@ -20,8 +21,8 @@ use strum::IntoEnumIterator;
 use ui::IconName;
 use x_ai::XAI_API_URL;
 
-const PROVIDER_ID: LanguageModelProviderId = LanguageModelProviderId::new("x_ai");
-const PROVIDER_NAME: LanguageModelProviderName = LanguageModelProviderName::new("xAI");
+const PROVIDER_ID: LanguageModelProviderId = X_AI_PROVIDER_ID;
+const PROVIDER_NAME: LanguageModelProviderName = X_AI_PROVIDER_NAME;
 
 const API_KEY_ENV_VAR_NAME: &str = "XAI_API_KEY";
 static API_KEY_ENV_VAR: LazyLock<EnvVar> = env_var!(API_KEY_ENV_VAR_NAME);
@@ -223,7 +224,7 @@ impl LanguageModelProvider for XAiLanguageModelProvider {
     }
 
     fn icon(&self) -> IconOrSvg {
-        IconOrSvg::Icon(IconName::AiXAi)
+        IconOrSvg::Icon(IconName::AiSpacexsi)
     }
 
     fn default_model(&self, cx: &App) -> Option<LanguageModel> {

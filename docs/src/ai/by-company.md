@@ -37,10 +37,10 @@ Claude Pro and Max subscriptions are separate from Anthropic API credits. If you
 
 ## Google / Gemini / Gemini CLI {#google-gemini}
 
-| Path          | Support level                    | What you get                                      | Account / billing     | Setup                                                                                         |
-| ------------- | -------------------------------- | ------------------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------- |
-| Google AI API | Configured in Zed                | Gemini models through API access                  | Google AI API billing | [Use API Access](./use-api-access.md#google-ai)                                               |
-| Gemini CLI    | Hosted in Zed or run in terminal | Gemini CLI as an External Agent or native CLI/TUI | Owned by Gemini CLI   | [External Agents](./external-agents.md#gemini-cli), [Terminal Threads](./terminal-threads.md) |
+| Path       | Support level                    | What you get                                      | Account / billing   | Setup                                                                                         |
+| ---------- | -------------------------------- | ------------------------------------------------- | ------------------- | --------------------------------------------------------------------------------------------- |
+| Gemini API | Configured in Zed                | Gemini models through API access                  | Gemini API billing  | [Use API Access](./use-api-access.md#google-ai)                                               |
+| Gemini CLI | Hosted in Zed or run in terminal | Gemini CLI as an External Agent or native CLI/TUI | Owned by Gemini CLI | [External Agents](./external-agents.md#gemini-cli), [Terminal Threads](./terminal-threads.md) |
 
 ## GitHub / Copilot {#github-copilot}
 
@@ -114,4 +114,4 @@ Paid DeepSeek usage is API access in Zed, not subscription sign-in.
 
 ## Other API Providers {#other-api-providers}
 
-For Mistral, xAI, and OpenAI-compatible endpoints that are not listed above, see [Use API Access](./use-api-access.md).
+For Mistral, SpaceXSI, and OpenAI-compatible endpoints that are not listed above, see [Use API Access](./use-api-access.md).
