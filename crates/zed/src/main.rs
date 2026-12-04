@@ -48,9 +48,8 @@ use remote::RemoteConnectionOptions;
 use reqwest_client::ReqwestClient;
 
 use assets::Assets;
-use node_runtime::{NodeBinaryOptions, NodeRuntime};
 use parking_lot::Mutex;
-use project::{Project, ProjectGroupKey, project_settings::ProjectSettings, trusted_worktrees};
+use project::{Project, ProjectGroupKey, trusted_worktrees};
 use recent_projects::{RemoteSettings, open_remote_project};
 use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use session::{AppSession, Session};
@@ -451,18 +450,14 @@ fn main() {
         paths::keymap_file().clone(),
     );
 
-    let (shell_env_loaded_tx, shell_env_loaded_rx) = oneshot::channel();
-    if !stdout_is_a_pty() {
-        app.background_executor()
-            .spawn(async {
-                #[cfg(unix)]
-                util::load_login_shell_environment().await.log_err();
-                shell_env_loaded_tx.send(()).ok();
-            })
-            .detach();
+    let shell_env_loaded = if !stdout_is_a_pty() {
+        app.background_executor().spawn(async {
+            #[cfg(unix)]
+            util::load_login_shell_environment().await.log_err();
+        })
     } else {
-        drop(shell_env_loaded_tx)
-    }
+        gpui::Task::ready(())
+    };
 
     app.on_open_urls({
         let open_listener = open_listener.clone();
@@ -542,37 +537,15 @@ fn main() {
         let mut languages = LanguageRegistry::new(cx.background_executor().clone());
         languages.set_language_server_download_dir(paths::languages_dir().clone());
         let languages = Arc::new(languages);
-        let (mut tx, rx) = watch::channel(None);
-        cx.observe_global::<SettingsStore>(move |cx| {
-            let settings = &ProjectSettings::get_global(cx).node;
-            let options = NodeBinaryOptions {
-                allow_path_lookup: !settings.ignore_system_version,
-                // TODO: Expose this setting
-                allow_binary_download: true,
-                use_paths: settings.path.as_ref().map(|node_path| {
-                    let node_path = PathBuf::from(shellexpand::tilde(node_path).as_ref());
-                    let npm_path = settings
-                        .npm_path
-                        .as_ref()
-                        .map(|path| PathBuf::from(shellexpand::tilde(&path).as_ref()));
-                    (
-                        node_path.clone(),
-                        npm_path.unwrap_or_else(|| {
-                            let base_path = PathBuf::new();
-                            node_path.parent().unwrap_or(&base_path).join("npm")
-                        }),
-                    )
-                }),
-            };
-            tx.send(Some(options)).log_err();
-        })
-        .detach();
+        cx.set_global(managed_resources::ShellEnvironmentLoaded(
+            shell_env_loaded.shared(),
+        ));
         ui::observe_scrollbar_settings::<SettingsStore>(cx);
 
-        let node_runtime = NodeRuntime::new(client.http_client(), Some(shell_env_loaded_rx), rx);
+        let managed_resources = AppState::create_managed_resources(fs.clone(), cx);
 
         debug_adapter_extension::init(extension_host_proxy.clone(), cx);
-        languages::init(languages.clone(), fs.clone(), node_runtime.clone(), cx);
+        languages::init(languages.clone(), fs.clone(), managed_resources.clone(), cx);
         let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
         let workspace_store = cx.new(|cx| WorkspaceStore::new(client.clone(), cx));
 
@@ -656,13 +629,13 @@ fn main() {
         let app_session = cx.new(|cx| AppSession::new(session, cx));
 
         let app_state = Arc::new(AppState {
+            managed_resources,
             languages,
             client: client.clone(),
             user_store,
             fs: fs.clone(),
             build_window_options,
             workspace_store,
-            node_runtime,
             session: app_session,
         });
         AppState::set_global(app_state.clone(), cx);
@@ -676,7 +649,7 @@ fn main() {
             extension_host_proxy.clone(),
             app_state.fs.clone(),
             app_state.client.clone(),
-            app_state.node_runtime.clone(),
+            app_state.managed_resources.clone(),
             cx,
         );
 

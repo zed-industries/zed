@@ -7,7 +7,6 @@ use gpui::{AppContext as _, Bounds, KeyBinding, WindowBounds, WindowOptions, act
 
 use client::{Client, UserStore};
 use language::LanguageRegistry;
-use node_runtime::NodeRuntime;
 use project::Project;
 use reqwest_client::ReqwestClient;
 use session::{AppSession, Session};
@@ -62,16 +61,15 @@ fn main() {
             .foreground_executor()
             .block_on(Session::new(session_id, kvp));
         let session = cx.new(|cx| AppSession::new(session, cx));
-        let node_runtime = NodeRuntime::unavailable();
 
         let app_state = Arc::new(AppState {
+            managed_resources: AppState::create_managed_resources(fs.clone(), cx),
             languages,
             client,
             user_store,
             workspace_store,
             fs,
             build_window_options: |_, _| Default::default(),
-            node_runtime,
             session,
         });
         AppState::set_global(app_state.clone(), cx);
@@ -95,7 +93,7 @@ fn main() {
 
                     let project = Project::local(
                         app_state.client.clone(),
-                        app_state.node_runtime.clone(),
+                        app_state.managed_resources.clone(),
                         app_state.user_store.clone(),
                         app_state.languages.clone(),
                         app_state.fs.clone(),
