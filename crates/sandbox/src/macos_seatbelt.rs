@@ -358,7 +358,9 @@ fn generate_seatbelt_config(
 ; runs in its own dedicated PTY, so the only TTY it can inject into is that
 ; throwaway PTY, not the user's interactive terminal. The regex is also anchored
 ; so it matches only `/dev/ttysNNN` device nodes.
+; SSH disables passphrase echo through /dev/tty, the caller's controlling TTY.
 (allow file-ioctl
+    (literal "/dev/tty")
     (regex #"^/dev/ttys[0-9]+$"))
 "#
     .to_string();
@@ -784,7 +786,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(config.contains("(allow file-ioctl"));
+        assert!(config.contains("(allow file-ioctl\n    (literal \"/dev/tty\")"));
         assert!(config.contains("/dev/ptmx"));
         assert!(config.contains("^/dev/ttys[0-9]+"));
     }
