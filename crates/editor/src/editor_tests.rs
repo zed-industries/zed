@@ -18214,6 +18214,58 @@ async fn test_always_treat_brackets_as_autoclosed_delete(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_quotes(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    let language = Arc::new(
+        Language::new(
+            LanguageConfig {
+                name: "Rust".into(),
+                brackets: serde_json::from_value(json!([
+                    { "start": "\"", "end": "\"", "close": true, "newline": false, "not_in": ["string", "comment"] },
+                ])).unwrap(),
+                autoclose_before: ";".into(),
+                ..Default::default()
+            },
+            Some(tree_sitter_rust::LANGUAGE.into())
+        )
+        .with_override_query("(string_literal) @string (line_comment) @comment")
+        .unwrap()
+    );
+
+    cx.language_registry().add(language.clone());
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(Some(language), cx);
+    });
+
+    cx.set_state(
+        &r#"
+            let x = "ˇ";
+            let y = "hello \"ˇ\"";
+            // "ˇ"
+        "#
+        .unindent(),
+    );
+
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+
+    cx.assert_editor_state(
+        &r#"
+            let x = ˇ;
+            let y = "hello \ˇ\"";
+            // ˇ"
+        "#
+        .unindent(),
+    );
+}
+
+#[gpui::test]
 async fn test_auto_replace_emoji_shortcode(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

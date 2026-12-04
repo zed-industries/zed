@@ -2080,22 +2080,43 @@ impl Editor {
 
                 if let Some(scope) = buffer.language_scope_at(selection.start) {
                     for (pair, enabled) in scope.brackets() {
-                        if !enabled || !pair.close {
+                        if !pair.close {
                             continue;
                         }
 
-                        if buffer.contains_str_at(selection.start, &pair.end) {
-                            let pair_start_len = pair.start.len();
-                            if buffer.contains_str_at(
-                                selection.start.saturating_sub_usize(pair_start_len),
-                                &pair.start,
-                            ) {
-                                selection.start -= pair_start_len;
-                                selection.end += pair.end.len();
+                        let pair_start_len = pair.start.len();
+                        if selection.start.0 < pair_start_len {
+                            continue;
+                        }
 
-                                return selection;
+                        let pair_start = selection.start - pair_start_len;
+                        if !buffer.contains_str_at(selection.start, &pair.end)
+                            || !buffer.contains_str_at(pair_start, &pair.start)
+                        {
+                            continue;
+                        }
+
+                        if !enabled {
+                            let enabled_outside = pair_start.0 > 0
+                                && buffer
+                                    .language_scope_at(pair_start - 1)
+                                    .and_then(|outer_scope| {
+                                        outer_scope
+                                            .brackets()
+                                            .find(|(outer_pair, _)| *outer_pair == pair)
+                                            .map(|(_, outer_enabled)| outer_enabled)
+                                    })
+                                    .unwrap_or(false);
+
+                            if !enabled_outside {
+                                continue;
                             }
                         }
+
+                        selection.start = pair_start;
+                        selection.end += pair.end.len();
+
+                        return selection;
                     }
                 }
 
