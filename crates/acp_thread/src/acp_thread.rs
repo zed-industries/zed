@@ -3925,6 +3925,8 @@ pub struct AcpThread {
     /// One GPUI asset claim per image ID that has entered `entries`. Replaced images keep
     /// their claim until truncation or release.
     image_claims: HashMap<u64, Arc<gpui::Image>>,
+    /// Number of leading entries whose images `NewEntry` has claimed.
+    claimed_entry_count: usize,
 }
 
 enum IdleSleepPrevention {
@@ -4193,7 +4195,11 @@ impl AcpThread {
                     this.update_idle_sleep_prevention(cx);
                 }
                 AcpThreadEvent::NewEntry => {
-                    this.claim_images(this.entries.len().saturating_sub(1), cx)
+                    // One update can push several entries before this handler runs.
+                    for ix in this.claimed_entry_count..this.entries.len() {
+                        this.claim_images(ix, cx);
+                    }
+                    this.claimed_entry_count = this.entries.len();
                 }
                 AcpThreadEvent::EntryUpdated(ix) => this.claim_images(*ix, cx),
                 AcpThreadEvent::PromptUpdated
@@ -4281,6 +4287,7 @@ impl AcpThread {
             streaming_text_buffer: None,
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
             image_claims: HashMap::default(),
+            claimed_entry_count: 0,
         }
     }
 
@@ -6218,6 +6225,7 @@ impl AcpThread {
             })
             .collect::<Vec<_>>();
         self.entries.truncate(index);
+        self.claimed_entry_count = self.claimed_entry_count.min(index);
         let images = self
             .entries
             .iter()
@@ -10242,6 +10250,23 @@ mod tests {
         cx.update(|window, cx| image.clone().get_render_image(window, cx));
         first.update(cx, |thread, cx| thread.truncate_entries(0, cx));
         assert!(!is_cached(cx), "truncation releases the image");
+    }
+
+    #[gpui::test]
+    async fn test_claims_images_of_entries_pushed_in_one_update(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let cx = cx.add_empty_window();
+        let image = thread.update(cx, |thread, cx| {
+            thread.push_user_content_block(None, message_test_image(), cx);
+            thread.push_assistant_content_block("reply".into(), false, cx);
+            thread.entries[0].images()[0].clone()
+        });
+        cx.update(|window, cx| image.clone().get_render_image(window, cx));
+
+        drop(thread);
+        cx.update(|_, _| {});
+        assert!(!cx.read(|cx| image.is_asset_cached(cx)));
     }
 
     #[gpui::test]
