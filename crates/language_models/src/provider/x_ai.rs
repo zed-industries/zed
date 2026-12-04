@@ -12,7 +12,7 @@ use language_model::{
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelProviderState,
     LanguageModelRequest, LanguageModelToolChoiceSupport, ModelRateLimiters,
     PromptCompactionStrategy, ProviderSettingsView, RateLimiter, X_AI_PROVIDER_ID,
-    X_AI_PROVIDER_NAME, env_var, unavailable_error,
+    X_AI_PROVIDER_NAME, unavailable_error,
 };
 pub use settings::XaiAvailableModel as AvailableModel;
 use settings::{Settings, SettingsStore};
@@ -24,8 +24,20 @@ use x_ai::XAI_API_URL;
 const PROVIDER_ID: LanguageModelProviderId = X_AI_PROVIDER_ID;
 const PROVIDER_NAME: LanguageModelProviderName = X_AI_PROVIDER_NAME;
 
-const API_KEY_ENV_VAR_NAME: &str = "XAI_API_KEY";
-static API_KEY_ENV_VAR: LazyLock<EnvVar> = env_var!(API_KEY_ENV_VAR_NAME);
+static API_KEY_ENV_VAR: LazyLock<EnvVar> = LazyLock::new(|| {
+    select_api_key_env_var(
+        EnvVar::new("GROK_API_KEY".into()),
+        EnvVar::new("XAI_API_KEY".into()),
+    )
+});
+
+fn select_api_key_env_var(key: EnvVar, legacy_key: EnvVar) -> EnvVar {
+    if legacy_key.value.is_some() {
+        key.or(legacy_key)
+    } else {
+        key
+    }
+}
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct XAiSettings {
@@ -224,7 +236,7 @@ impl LanguageModelProvider for XAiLanguageModelProvider {
     }
 
     fn icon(&self) -> IconOrSvg {
-        IconOrSvg::Icon(IconName::AiSpacexsi)
+        IconOrSvg::Icon(IconName::AiGrok)
     }
 
     fn default_model(&self, cx: &App) -> Option<LanguageModel> {
@@ -415,6 +427,29 @@ fn language_model(model: &x_ai::Model) -> LanguageModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_grok_api_key_and_falls_back_to_xai_api_key() {
+        for (grok, xai, expected_name, expected_value) in [
+            (Some("new"), Some("old"), "GROK_API_KEY", Some("new")),
+            (Some("new"), None, "GROK_API_KEY", Some("new")),
+            (None, Some("old"), "XAI_API_KEY", Some("old")),
+            (None, None, "GROK_API_KEY", None),
+        ] {
+            let selected = select_api_key_env_var(
+                EnvVar {
+                    name: "GROK_API_KEY".into(),
+                    value: grok.map(str::to_owned),
+                },
+                EnvVar {
+                    name: "XAI_API_KEY".into(),
+                    value: xai.map(str::to_owned),
+                },
+            );
+            assert_eq!(selected.name.as_str(), expected_name);
+            assert_eq!(selected.value.as_deref(), expected_value);
+        }
+    }
 
     #[test]
     fn grok_43_supports_selectable_thinking_effort_levels() {

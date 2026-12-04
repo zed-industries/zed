@@ -66,7 +66,7 @@ impl LanguageModelProvider for XAiSubscribedProvider {
     }
 
     fn icon(&self) -> IconOrSvg {
-        IconOrSvg::Icon(IconName::AiGrok)
+        IconOrSvg::Icon(IconName::AiXSubscription)
     }
 
     fn default_model(&self, _cx: &App) -> Option<LanguageModel> {

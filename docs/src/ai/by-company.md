@@ -114,4 +114,4 @@ Paid DeepSeek usage is API access in Zed, not subscription sign-in.
 
 ## Other API Providers {#other-api-providers}
 
-For Mistral, SpaceXSI, and OpenAI-compatible endpoints that are not listed above, see [Use API Access](./use-api-access.md).
+For Mistral, Grok API, and OpenAI-compatible endpoints that are not listed above, see [Use API Access](./use-api-access.md).

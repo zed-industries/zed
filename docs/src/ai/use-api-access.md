@@ -23,7 +23,7 @@ Zed supports these first-class API providers for model-backed Zed AI features:
   - [Custom Mistral Models](#mistral-custom-models)
 - [DeepSeek](#deepseek)
   - [Custom DeepSeek Models](#deepseek-custom-models)
-- [SpaceXSI](#xai)
+- [Grok API](#xai)
   - [Custom Grok Models](#xai-custom-models)
 - [OpenCode API](#opencode)
   - [Custom OpenCode Models](#opencode-custom-models)
@@ -52,7 +52,7 @@ Zed also reads provider-specific environment variables. Non-empty [environment v
 | Gemini API        | `GEMINI_API_KEY`, falling back to `GOOGLE_AI_API_KEY` |
 | Mistral           | `MISTRAL_API_KEY`                                     |
 | DeepSeek          | `DEEPSEEK_API_KEY`                                    |
-| SpaceXSI          | `XAI_API_KEY`                                         |
+| Grok API          | `GROK_API_KEY`, falling back to `XAI_API_KEY`         |
 | OpenCode          | `OPENCODE_API_KEY`                                    |
 | OpenRouter        | `OPENROUTER_API_KEY`                                  |
 | Vercel AI Gateway | `VERCEL_AI_GATEWAY_API_KEY`                           |
@@ -80,7 +80,7 @@ Configure them with `language_models.<provider>.custom_headers`:
 }
 ```
 
-`custom_headers` is supported by Amazon Bedrock, Anthropic, DeepSeek, Gemini API, LM Studio, Mistral, Ollama, OpenAI, OpenAI-compatible providers, OpenCode, OpenRouter, [Vercel AI Gateway](./use-a-gateway.md), and SpaceXSI.
+`custom_headers` is supported by Amazon Bedrock, Anthropic, DeepSeek, Gemini API, LM Studio, Mistral, Ollama, OpenAI, OpenAI-compatible providers, OpenCode, OpenRouter, [Vercel AI Gateway](./use-a-gateway.md), and Grok API.
 
 Headers managed by Zed for each provider, such as `Authorization`, `Content-Type`, `Accept`, and provider-specific authentication headers, are ignored with a warning if you try to override them.
 
@@ -302,15 +302,15 @@ limits, or a custom endpoint.
 }
 ```
 
-### SpaceXSI {#xai}
+### Grok API {#xai}
 
-Use the SpaceXSI provider with an API key from the SpaceXSI Console.
+Use the Grok API provider with an API key from the Grok Console.
 
-1. [Create an API key in the SpaceXSI Console](https://console.x.ai/team/default/api-keys).
-2. Open Agent Settings with {#action agent::OpenSettings} and go to the SpaceXSI section.
-3. Enter your SpaceXSI API key.
+1. [Create an API key in the Grok Console](https://console.x.ai/team/default/api-keys).
+2. Open Agent Settings with {#action agent::OpenSettings} and go to the Grok API section.
+3. Enter your Grok API key.
 
-Zed also reads `XAI_API_KEY` from the local Zed process environment.
+Zed reads `GROK_API_KEY`, falling back to `XAI_API_KEY`, from the local Zed process environment.
 
 #### Custom Grok Models {#xai-custom-models}
 

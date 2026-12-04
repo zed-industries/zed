@@ -23,7 +23,7 @@ use url::form_urlencoded;
 
 pub const PROVIDER_ID: LanguageModelProviderId = LanguageModelProviderId::new("x_ai_subscribed");
 pub const PROVIDER_NAME: LanguageModelProviderName =
-    LanguageModelProviderName::new("Grok Subscription");
+    LanguageModelProviderName::new("X Subscription");
 
 pub use x_ai::XAI_API_URL;
 const XAI_AUTHORIZE_URL: &str = "https://auth.x.ai/oauth2/authorize";
@@ -40,7 +40,7 @@ const CALLBACK_PORT: u16 = 56121;
 const CALLBACK_PATH: &str = "/callback";
 
 const INFERENCE_FORBIDDEN_MESSAGE: &str = "Login succeeded, but this Grok account cannot use the API \
-    (HTTP 403). Some plans do not include this access. You can also use the separate SpaceXSI provider \
+    (HTTP 403). Some plans do not include this access. You can also use the separate Grok API provider \
     with an API key from console.x.ai.";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
