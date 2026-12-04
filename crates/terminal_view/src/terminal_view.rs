@@ -1916,6 +1916,11 @@ impl Item for TerminalView {
         }
     }
 
+    fn preserve_on_placeholder_restore(&self, _: &App) -> bool {
+        // Dropping a terminal can terminate its shell even with no bell or running task.
+        true
+    }
+
     fn has_conflict(&self, _cx: &App) -> bool {
         false
     }

@@ -1475,7 +1475,7 @@ impl MultiWorkspace {
             && old_active_workspace.read(cx).database_id().is_none()
             && workspace.read(cx).project().read(cx).is_local()
         {
-            Self::move_placeholder_edits(&old_active_workspace, &workspace, window, cx);
+            Self::move_placeholder_items(&old_active_workspace, &workspace, window, cx);
         }
 
         // REVIEW: The destination panels may still be loading. Detaching now can drop the last
@@ -1501,7 +1501,7 @@ impl MultiWorkspace {
         cx.notify();
     }
 
-    fn move_placeholder_edits(
+    fn move_placeholder_items(
         placeholder: &Entity<Workspace>,
         restored: &Entity<Workspace>,
         window: &mut Window,
@@ -1509,19 +1509,19 @@ impl MultiWorkspace {
     ) {
         let placeholder = placeholder.read(cx);
         let active_item_id = placeholder.active_item(cx).map(|item| item.item_id());
-        // REVIEW: Move the existing item handles so edits, selections, and undo history survive.
-        let edits = placeholder
+        // Move live handles so editor history and running shells survive the handoff.
+        let items = placeholder
             .panes()
             .iter()
             .flat_map(|pane| {
                 pane.read(cx)
                     .items()
-                    .filter(|item| item.is_dirty(cx))
+                    .filter(|item| item.preserve_on_placeholder_restore(cx))
                     .map(|item| (pane.clone(), item.boxed_clone()))
             })
             .collect::<Vec<_>>();
         let destination = restored.read(cx).active_pane().clone();
-        for (pane, item) in edits {
+        for (pane, item) in items {
             let activate = active_item_id == Some(item.item_id());
             crate::Pane::move_restored_item(&pane, &destination, item, activate, window, cx);
         }
@@ -1577,7 +1577,10 @@ impl MultiWorkspace {
         let workspace = self.workspace().read(cx);
         (pending.placeholder_id == self.active_workspace_id.get()
             && workspace.database_id().is_none()
-            && (workspace.items(cx).any(|item| item.is_dirty(cx)) || workspace.has_dock_items(cx)))
+            && (workspace
+                .items(cx)
+                .any(|item| item.preserve_on_placeholder_restore(cx))
+                || workspace.has_dock_items(cx)))
         .then_some(&pending.state)
     }
 

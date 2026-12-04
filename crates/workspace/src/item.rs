@@ -279,6 +279,11 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     fn is_dirty(&self, _: &App) -> bool {
         false
     }
+
+    fn preserve_on_placeholder_restore(&self, cx: &App) -> bool {
+        self.is_dirty(cx)
+    }
+
     fn capability(&self, _: &App) -> Capability {
         Capability::ReadWrite
     }
@@ -543,6 +548,7 @@ pub trait ItemHandle: 'static + Send {
     fn item_id(&self) -> EntityId;
     fn to_any_view(&self) -> AnyView;
     fn is_dirty(&self, cx: &App) -> bool;
+    fn preserve_on_placeholder_restore(&self, cx: &App) -> bool;
     fn capability(&self, cx: &App) -> Capability;
     fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>>;
     fn toggle_read_only(&self, window: &mut Window, cx: &mut App);
@@ -1066,6 +1072,10 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn is_dirty(&self, cx: &App) -> bool {
         self.read(cx).is_dirty(cx)
+    }
+
+    fn preserve_on_placeholder_restore(&self, cx: &App) -> bool {
+        self.read(cx).preserve_on_placeholder_restore(cx)
     }
 
     fn capability(&self, cx: &App) -> Capability {

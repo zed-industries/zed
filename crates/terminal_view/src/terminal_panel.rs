@@ -2284,6 +2284,24 @@ mod tests {
         })
     }
 
+    fn display_terminal_view(
+        workspace: &Workspace,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<TerminalView> {
+        let terminal = display_terminal(cx);
+        cx.new(|cx| {
+            TerminalView::new(
+                terminal,
+                workspace.weak_handle(),
+                workspace.database_id(),
+                workspace.project().downgrade(),
+                window,
+                cx,
+            )
+        })
+    }
+
     #[gpui::test]
     async fn test_session_restore_preserves_terminals_in_placeholder_dock(cx: &mut TestAppContext) {
         init_test(cx);
@@ -2310,12 +2328,22 @@ mod tests {
             .update(|cx| workspace::create_workspace_window(&saved, app_state.clone(), cx))
             .unwrap();
 
-        let terminal_id = window_handle
+        let (terminal_id, center_terminal_id) = window_handle
             .update(cx, |multi_workspace, window, cx| {
                 assert!(multi_workspace.multi_workspace_enabled(cx));
                 multi_workspace.workspace().update(cx, |workspace, cx| {
                     let clean_tab = cx.new(workspace::item::test::TestItem::new);
                     workspace.add_item_to_active_pane(Box::new(clean_tab), None, false, window, cx);
+                    let center_view = display_terminal_view(workspace, window, cx);
+                    assert!(!workspace::item::Item::is_dirty(center_view.read(cx), cx));
+                    let center_terminal_id = center_view.entity_id();
+                    workspace.add_item_to_active_pane(
+                        Box::new(center_view),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
                     let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
                     let terminal_id = panel.update(cx, |panel, cx| {
                         let project = workspace.project().clone();
@@ -2329,17 +2357,7 @@ mod tests {
                         panel
                             .center
                             .split(&panel.active_pane, &pane, SplitDirection::Right);
-                        let terminal = display_terminal(cx);
-                        let view = cx.new(|cx| {
-                            TerminalView::new(
-                                terminal,
-                                workspace.weak_handle(),
-                                workspace.database_id(),
-                                project.downgrade(),
-                                window,
-                                cx,
-                            )
-                        });
+                        let view = display_terminal_view(workspace, window, cx);
                         let terminal_id = view.entity_id();
                         pane.update(cx, |pane, cx| {
                             pane.add_item(Box::new(view), false, false, None, window, cx);
@@ -2347,7 +2365,7 @@ mod tests {
                         terminal_id
                     });
                     workspace.add_panel(panel, window, cx);
-                    terminal_id
+                    (terminal_id, center_terminal_id)
                 })
             })
             .unwrap();
@@ -2389,6 +2407,15 @@ mod tests {
                 let panel = multi_workspace.panel::<TerminalPanel>(cx).unwrap();
                 let pane = panel.read(cx).active_pane.read(cx);
                 assert_eq!(pane.active_item().unwrap().item_id(), terminal_id);
+                assert_eq!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item(cx)
+                        .unwrap()
+                        .item_id(),
+                    center_terminal_id,
+                );
             })
             .unwrap();
     }
@@ -2411,18 +2438,9 @@ mod tests {
                 multi_workspace.workspace().update(cx, |workspace, cx| {
                     let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
                     workspace.set_terminal_provider(TerminalProvider(panel.clone()));
-                    let terminal = display_terminal(cx);
-                    let view = cx.new(|cx| {
-                        let mut view = TerminalView::new(
-                            terminal,
-                            workspace.weak_handle(),
-                            None,
-                            workspace.project().downgrade(),
-                            window,
-                            cx,
-                        );
-                        view.set_custom_title(Some("Local shell".into()), cx);
-                        view
+                    let view = display_terminal_view(workspace, window, cx);
+                    view.update(cx, |view, cx| {
+                        view.set_custom_title(Some("Local shell".into()), cx)
                     });
                     panel.read(cx).active_pane.clone().update(cx, |pane, cx| {
                         pane.add_item(Box::new(view.clone()), false, false, None, window, cx);
