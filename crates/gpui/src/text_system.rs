@@ -236,6 +236,8 @@ pub struct TextSystem {
     font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
+    /// Which decoration boundaries can be dropped when coalescing font runs, by font and size.
+    run_merge_policies: RwLock<FxHashMap<(FontId, u32), RunMergePolicy>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
     font_generation: Arc<AtomicUsize>,
@@ -259,6 +261,7 @@ impl TextSystem {
             platform_text_system,
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
+            run_merge_policies: RwLock::default(),
             font_ids_by_font: RwLock::default(),
             wrapper_pool: Mutex::default(),
             fallback_font_stack: smallvec![
@@ -304,6 +307,7 @@ impl TextSystem {
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
         self.font_ids_by_font.write().clear();
+        self.run_merge_policies.write().clear();
         self.missing_glyph_reporter.reset();
         self.font_generation.fetch_add(1, Ordering::Release);
         Ok(())
@@ -575,6 +579,33 @@ impl TextSystem {
             .recommended_rendering_mode(font_id, font_size)
     }
 
+    /// Classifies which printable ASCII decoration boundaries can be merged without altering any
+    /// shaped glyph or position:
+    /// - [`RunMergePolicy::ExactAsciiPairs`] built directly from the font's OpenType
+    ///   `GSUB`/`GPOS`/`kern` tables via `ttf-parser` when available and no Apple AAT shaping
+    ///   tables (`morx`/`mort`/`kerx`) or Graphite tables (`Silf`) are present.
+    /// - [`RunMergePolicy::AtSpaces`] or [`RunMergePolicy::None`] from a one-time shaper probe
+    ///   when the font uses AAT tables or the platform does not expose raw tables.
+    fn run_merge_policy(&self, font_id: FontId, font_size: Pixels) -> RunMergePolicy {
+        let key = (font_id, font_size.0.to_bits());
+        if let Some(policy) = self.run_merge_policies.read().get(&key) {
+            return policy.clone();
+        }
+
+        let generation = self.font_generation.load(Ordering::Acquire);
+        let policy =
+            compute_run_merge_policy(self.platform_text_system.as_ref(), font_id, font_size);
+
+        let mut policies = self.run_merge_policies.write();
+        if self.font_generation.load(Ordering::Acquire) == generation {
+            if policies.len() >= MAX_RUN_MERGE_POLICY_ENTRIES {
+                policies.clear();
+            }
+            policies.insert(key, policy.clone());
+        }
+        policy
+    }
+
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
         let mut font_error = None;
         let font_id = {
@@ -646,6 +677,24 @@ struct WindowFontCache {
     font_metrics: Vec<Option<FontMetrics>>,
 }
 
+const MAX_RUN_MERGE_POLICY_ENTRIES: usize = 256;
+const ASCII_PRINTABLE_START: u8 = b' ';
+const ASCII_PRINTABLE_END: u8 = b'~';
+const ASCII_PRINTABLE_COUNT: usize = (ASCII_PRINTABLE_END - ASCII_PRINTABLE_START + 1) as usize;
+const ALL_PRINTABLE_ASCII_MASK: u128 = (1u128 << ASCII_PRINTABLE_COUNT) - 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RunMergePolicy {
+    /// Keep runs split at every decoration boundary.
+    None,
+    /// Merge across printable ASCII boundaries adjacent to a space.
+    AtSpaces,
+    /// Exact printable-ASCII pair interaction table parsed from the font's OpenType
+    /// `GSUB`/`GPOS`/`kern` tables. Bit `(after - b' ')` in `pairs[before - b' ']` is set
+    /// whenever `before | after` can participate in any multi-glyph substitution or positioning
+    /// rule.
+    ExactAsciiPairs(Arc<[u128; ASCII_PRINTABLE_COUNT]>),
+}
 /// The GPUI text layout subsystem.
 #[derive(Deref)]
 pub struct WindowTextSystem {
@@ -839,6 +888,7 @@ impl WindowTextSystem {
         let mut lines = SmallVec::new();
         let max_wrap_lines = line_clamp;
         let mut wrapped_lines = 0;
+        let mut last_policy = None::<(FontId, RunMergePolicy)>;
 
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
@@ -875,7 +925,13 @@ impl WindowTextSystem {
                 let font_id = self.resolve_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
-                    && !decoration_changed
+                    && (!decoration_changed
+                        || (is_printable_ascii_boundary(&line_text, run_start - line_start)
+                            && can_merge_runs_at(
+                                &line_text,
+                                run_start - line_start,
+                                self.cached_run_merge_policy(font_id, font_size, &mut last_policy),
+                            )))
                 {
                     font_run.len += run_len_within_line;
                 } else {
@@ -972,7 +1028,7 @@ impl WindowTextSystem {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
-        let font_runs = self.font_runs(runs);
+        let font_runs = self.font_runs(text.as_ref(), font_size, runs);
         let layout = self
             .line_layout_cache
             .layout_line(text, font_size, &font_runs, force_width);
@@ -980,11 +1036,13 @@ impl WindowTextSystem {
         layout
     }
 
-    fn font_runs(&self, runs: &[TextRun]) -> Vec<FontRun> {
+    fn font_runs(&self, text: &str, font_size: Pixels, runs: &[TextRun]) -> Vec<FontRun> {
         let mut last_run = None::<&TextRun>;
+        let mut last_policy = None::<(FontId, RunMergePolicy)>;
         let mut font_runs = self.font_runs_buffer.take();
         font_runs.clear();
 
+        let mut run_start = 0;
         for run in runs.iter() {
             let decoration_changed = if let Some(last_run) = last_run
                 && last_run.color == run.color
@@ -1002,7 +1060,13 @@ impl WindowTextSystem {
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
-                && !decoration_changed
+                && (!decoration_changed
+                    || (is_printable_ascii_boundary(text, run_start)
+                        && can_merge_runs_at(
+                            text,
+                            run_start,
+                            self.cached_run_merge_policy(font_id, font_size, &mut last_policy),
+                        )))
             {
                 font_run.len += run.len;
             } else {
@@ -1011,9 +1075,30 @@ impl WindowTextSystem {
                     font_id,
                 });
             }
+            run_start += run.len;
         }
 
         font_runs
+    }
+
+    fn cached_run_merge_policy<'a>(
+        &self,
+        font_id: FontId,
+        font_size: Pixels,
+        last_policy: &'a mut Option<(FontId, RunMergePolicy)>,
+    ) -> &'a RunMergePolicy {
+        let cached = match last_policy {
+            Some((last_font_id, _)) if *last_font_id == font_id => last_policy,
+            slot => {
+                let policy = self.text_system.run_merge_policy(font_id, font_size);
+                *slot = Some((font_id, policy));
+                slot
+            }
+        };
+        match cached {
+            Some((_, policy)) => policy,
+            None => &RunMergePolicy::None,
+        }
     }
 
     /// Returns the shaped layout width of for the given character, in the given font and size.
@@ -1036,6 +1121,740 @@ impl WindowTextSystem {
     /// Returns the shaped layout width of an `em`.
     pub fn em_layout_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
         self.layout_width(font_id, font_size, 'm')
+    }
+}
+
+fn compute_run_merge_policy(
+    platform_text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    font_size: Pixels,
+) -> RunMergePolicy {
+    if let Some(pairs) = analyze_opentype_ascii_pairs(platform_text_system, font_id) {
+        return RunMergePolicy::ExactAsciiPairs(pairs);
+    }
+    if probe_spaces_are_inert(platform_text_system, font_id, font_size) {
+        RunMergePolicy::AtSpaces
+    } else {
+        RunMergePolicy::None
+    }
+}
+
+/// Parses the font's OpenType `GSUB`, `GPOS`, `kern`, and `GDEF` tables via `ttf-parser` to build
+/// an exact 95x95 bit matrix of printable ASCII pairs `(before, after)` that can interact across
+/// a run boundary in any multi-glyph substitution or positioning lookup.
+///
+/// Returns `None` when the platform does not expose font tables, when the font carries Apple AAT
+/// (`morx`/`mort`/`kerx`) or Graphite (`Silf`) shaping tables, or when any table cannot be parsed
+/// completely, causing the caller to fall back to the empirical space-inertness probe.
+fn analyze_opentype_ascii_pairs(
+    platform_text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+) -> Option<Arc<[u128; ASCII_PRINTABLE_COUNT]>> {
+    // Apple AAT (`morx`/`mort`/`kerx`) and Graphite (`Silf`) state machines can substitute or
+    // reposition glyphs outside OpenType GSUB/GPOS/kern.
+    if platform_text_system.font_table(font_id, b"morx").is_some()
+        || platform_text_system.font_table(font_id, b"mort").is_some()
+        || platform_text_system.font_table(font_id, b"kerx").is_some()
+        || platform_text_system.font_table(font_id, b"Silf").is_some()
+    {
+        return None;
+    }
+
+    let head = platform_text_system.font_table(font_id, b"head")?;
+    let hhea = platform_text_system.font_table(font_id, b"hhea")?;
+    let maxp = platform_text_system.font_table(font_id, b"maxp")?;
+    let cmap = platform_text_system.font_table(font_id, b"cmap")?;
+    let gdef = platform_text_system.font_table(font_id, b"GDEF");
+    let gsub = platform_text_system.font_table(font_id, b"GSUB");
+    let gpos = platform_text_system.font_table(font_id, b"GPOS");
+    let kern = platform_text_system.font_table(font_id, b"kern");
+
+    let raw_tables = ttf_parser::RawFaceTables {
+        head: &head,
+        hhea: &hhea,
+        maxp: &maxp,
+        cmap: Some(&cmap),
+        gdef: gdef.as_deref(),
+        gsub: gsub.as_deref(),
+        gpos: gpos.as_deref(),
+        kern: kern.as_deref(),
+        ..Default::default()
+    };
+    let face = ttf_parser::Face::from_raw_tables(raw_tables).ok()?;
+    let tables = face.tables();
+    if tables.cmap.is_none()
+        || (gdef.is_some() && tables.gdef.is_none())
+        || (gsub.is_some() && tables.gsub.is_none())
+        || (gpos.is_some() && tables.gpos.is_none())
+        || (kern.is_some() && tables.kern.is_none())
+    {
+        return None;
+    }
+
+    analyze_opentype_face_ascii_pairs(&face).map(Arc::new)
+}
+
+fn analyze_opentype_face_ascii_pairs(
+    face: &ttf_parser::Face<'_>,
+) -> Option<[u128; ASCII_PRINTABLE_COUNT]> {
+    use ttf_parser::{GlyphId, gpos, gsub};
+
+    let tables = face.tables();
+    if tables.morx.is_some() || tables.kerx.is_some() {
+        return None;
+    }
+
+    // Map each glyph reachable from printable ASCII back to the bitmask of printable ASCII bytes
+    // that can produce it. Missing cmap entries stay marked so fallback boundaries never merge.
+    let mut analyzer = OpenTypePairAnalyzer::new(face);
+
+    // Propagate reachability through GSUB so chained lookups on substituted glyphs stay covered.
+    if let Some(gsub) = tables.gsub {
+        analyzer.propagate_gsub_closure(gsub)?;
+    }
+
+    if let Some(gsub) = tables.gsub {
+        for lookup in gsub.lookups {
+            let skipped = analyzer.lookup_skipped(lookup.flags, tables.gdef);
+            let mut parsed = 0usize;
+            for subtable in lookup.subtables.into_iter::<gsub::SubstitutionSubtable>() {
+                parsed += 1;
+                match subtable {
+                    gsub::SubstitutionSubtable::Single(_)
+                    | gsub::SubstitutionSubtable::Multiple(_)
+                    | gsub::SubstitutionSubtable::Alternate(_) => {}
+                    gsub::SubstitutionSubtable::Ligature(sub) => {
+                        let entries: Vec<_> = analyzer
+                            .glyph_to_ascii
+                            .iter()
+                            .filter_map(|(&glyph, &mask)| {
+                                let set = sub.ligature_sets.get(sub.coverage.get(glyph)?)?;
+                                Some((mask, set))
+                            })
+                            .collect();
+                        for (first_mask, set) in entries {
+                            for ligature in set {
+                                let mut seq = vec![first_mask];
+                                seq.extend(
+                                    ligature
+                                        .components
+                                        .into_iter()
+                                        .map(|c| analyzer.glyph_mask(c)),
+                                );
+                                analyzer.record_sequence(&seq, skipped);
+                            }
+                        }
+                    }
+                    gsub::SubstitutionSubtable::Context(ctx) => {
+                        analyzer.record_context(ctx, skipped)
+                    }
+                    gsub::SubstitutionSubtable::ChainContext(ctx) => {
+                        analyzer.record_chained_context(ctx, skipped);
+                    }
+                    gsub::SubstitutionSubtable::ReverseChainSingle(rev) => {
+                        let mut seq: Vec<_> = rev
+                            .backtrack_coverages
+                            .into_iter()
+                            .map(|cov| analyzer.coverage_mask(cov))
+                            .collect();
+                        seq.reverse();
+                        seq.push(analyzer.coverage_mask(rev.coverage));
+                        seq.extend(
+                            rev.lookahead_coverages
+                                .into_iter()
+                                .map(|cov| analyzer.coverage_mask(cov)),
+                        );
+                        analyzer.record_sequence(&seq, skipped);
+                    }
+                }
+            }
+            if parsed != usize::from(lookup.subtables.len()) {
+                return None;
+            }
+        }
+    }
+
+    if let Some(gpos) = tables.gpos {
+        let non_zero = |record: gpos::ValueRecord<'_>| {
+            record.x_placement != 0
+                || record.y_placement != 0
+                || record.x_advance != 0
+                || record.y_advance != 0
+                || record.x_placement_device.is_some()
+                || record.y_placement_device.is_some()
+                || record.x_advance_device.is_some()
+                || record.y_advance_device.is_some()
+        };
+        for lookup in gpos.lookups {
+            let skipped = analyzer.lookup_skipped(lookup.flags, tables.gdef);
+            let mut parsed = 0usize;
+            for subtable in lookup.subtables.into_iter::<gpos::PositioningSubtable>() {
+                parsed += 1;
+                match subtable {
+                    gpos::PositioningSubtable::Single(_) => {}
+                    gpos::PositioningSubtable::Pair(gpos::PairAdjustment::Format1 {
+                        coverage,
+                        sets,
+                    }) => {
+                        let glyph_list: Vec<_> = analyzer
+                            .glyph_to_ascii
+                            .iter()
+                            .map(|(&g, &m)| (g, m))
+                            .collect();
+                        for &(first, first_mask) in &glyph_list {
+                            let Some(set) = coverage.get(first).and_then(|ix| sets.get(ix)) else {
+                                continue;
+                            };
+                            for &(second, second_mask) in &glyph_list {
+                                if let Some((v1, v2)) = set.get(second)
+                                    && (non_zero(v1) || non_zero(v2))
+                                {
+                                    analyzer.record_pair(first_mask, second_mask, skipped);
+                                }
+                            }
+                        }
+                    }
+                    gpos::PositioningSubtable::Pair(gpos::PairAdjustment::Format2 {
+                        coverage,
+                        classes: (first_classes, second_classes),
+                        matrix,
+                    }) => {
+                        let (mut first_masks, mut second_masks) = (
+                            FxHashMap::<u16, u128>::default(),
+                            FxHashMap::<u16, u128>::default(),
+                        );
+                        for (&glyph, &mask) in &analyzer.glyph_to_ascii {
+                            if coverage.get(glyph).is_some() {
+                                *first_masks.entry(first_classes.get(glyph)).or_insert(0) |= mask;
+                            }
+                            *second_masks.entry(second_classes.get(glyph)).or_insert(0) |= mask;
+                        }
+                        for (&c1, &m1) in &first_masks {
+                            for (&c2, &m2) in &second_masks {
+                                if let Some((v1, v2)) = matrix.get((c1, c2))
+                                    && (non_zero(v1) || non_zero(v2))
+                                {
+                                    analyzer.record_pair(m1, m2, skipped);
+                                }
+                            }
+                        }
+                    }
+                    gpos::PositioningSubtable::Cursive(sub) => {
+                        let mask = analyzer.coverage_mask(sub.coverage);
+                        analyzer.record_pair(mask, mask, skipped);
+                    }
+                    gpos::PositioningSubtable::MarkToBase(sub) => analyzer.record_pair(
+                        analyzer.coverage_mask(sub.base_coverage),
+                        analyzer.coverage_mask(sub.mark_coverage),
+                        skipped,
+                    ),
+                    gpos::PositioningSubtable::MarkToLigature(sub) => analyzer.record_pair(
+                        analyzer.coverage_mask(sub.ligature_coverage),
+                        analyzer.coverage_mask(sub.mark_coverage),
+                        skipped,
+                    ),
+                    gpos::PositioningSubtable::MarkToMark(sub) => analyzer.record_pair(
+                        analyzer.coverage_mask(sub.mark2_coverage),
+                        analyzer.coverage_mask(sub.mark1_coverage),
+                        skipped,
+                    ),
+                    gpos::PositioningSubtable::Context(ctx) => {
+                        analyzer.record_context(ctx, skipped)
+                    }
+                    gpos::PositioningSubtable::ChainContext(ctx) => {
+                        analyzer.record_chained_context(ctx, skipped);
+                    }
+                }
+            }
+            if parsed != usize::from(lookup.subtables.len()) {
+                return None;
+            }
+        }
+    }
+
+    if let Some(kern) = tables.kern {
+        let glyph_list: Vec<(GlyphId, u128)> = analyzer
+            .glyph_to_ascii
+            .iter()
+            .map(|(&g, &m)| (g, m))
+            .collect();
+        for subtable in kern.subtables {
+            if !subtable.horizontal {
+                continue;
+            }
+            if subtable.has_state_machine || subtable.has_cross_stream || subtable.variable {
+                return None;
+            }
+            for &(first, first_mask) in &glyph_list {
+                for &(second, second_mask) in &glyph_list {
+                    if subtable
+                        .glyphs_kerning(first, second)
+                        .is_some_and(|k| k != 0)
+                    {
+                        analyzer.record_pair(first_mask, second_mask, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    Some(analyzer.pairs)
+}
+
+struct OpenTypePairAnalyzer {
+    glyph_to_ascii: FxHashMap<ttf_parser::GlyphId, u128>,
+    pairs: [u128; ASCII_PRINTABLE_COUNT],
+}
+
+impl OpenTypePairAnalyzer {
+    fn new(face: &ttf_parser::Face<'_>) -> Self {
+        let mut glyph_to_ascii: FxHashMap<ttf_parser::GlyphId, u128> = FxHashMap::default();
+        let mut missing_mask = 0u128;
+        for byte in ASCII_PRINTABLE_START..=ASCII_PRINTABLE_END {
+            let bit = 1u128 << (byte - ASCII_PRINTABLE_START);
+            if let Some(glyph_id) = face.glyph_index(byte as char) {
+                *glyph_to_ascii.entry(glyph_id).or_insert(0) |= bit;
+            } else {
+                missing_mask |= bit;
+            }
+        }
+        let mut analyzer = Self {
+            glyph_to_ascii,
+            pairs: [0; ASCII_PRINTABLE_COUNT],
+        };
+        if missing_mask != 0 {
+            analyzer.record_pair(missing_mask, ALL_PRINTABLE_ASCII_MASK, 0);
+            analyzer.record_pair(ALL_PRINTABLE_ASCII_MASK, missing_mask, 0);
+        }
+        analyzer
+    }
+
+    fn glyph_mask(&self, glyph: ttf_parser::GlyphId) -> u128 {
+        self.glyph_to_ascii.get(&glyph).copied().unwrap_or(0)
+    }
+
+    fn lookup_skipped(
+        &self,
+        flags: ttf_parser::opentype_layout::LookupFlags,
+        gdef: Option<ttf_parser::gdef::Table<'_>>,
+    ) -> u128 {
+        let mark_filtered = flags.ignore_marks()
+            || flags.mark_attachment_type() != 0
+            || flags.use_mark_filtering_set();
+        if !flags.ignore_base_glyphs() && !flags.ignore_ligatures() && !mark_filtered {
+            return 0;
+        }
+        let Some(gdef) = gdef else {
+            return if flags.ignore_base_glyphs() || flags.ignore_ligatures() {
+                ALL_PRINTABLE_ASCII_MASK
+            } else {
+                0
+            };
+        };
+        self.glyph_to_ascii
+            .iter()
+            .fold(0u128, |skipped, (&glyph, &mask)| {
+                let is_skipped = match gdef.glyph_class(glyph) {
+                    Some(ttf_parser::gdef::GlyphClass::Base) | None => flags.ignore_base_glyphs(),
+                    Some(ttf_parser::gdef::GlyphClass::Ligature) => flags.ignore_ligatures(),
+                    Some(ttf_parser::gdef::GlyphClass::Mark) => mark_filtered,
+                    Some(ttf_parser::gdef::GlyphClass::Component) => false,
+                };
+                if is_skipped { skipped | mask } else { skipped }
+            })
+    }
+
+    fn coverage_mask(&self, coverage: ttf_parser::opentype_layout::Coverage<'_>) -> u128 {
+        self.glyph_to_ascii
+            .iter()
+            .fold(0u128, |mask, (&glyph, &bits)| {
+                if coverage.get(glyph).is_some() {
+                    mask | bits
+                } else {
+                    mask
+                }
+            })
+    }
+
+    fn class_mask(
+        &self,
+        classes: ttf_parser::opentype_layout::ClassDefinition<'_>,
+        target: u16,
+    ) -> u128 {
+        self.glyph_to_ascii
+            .iter()
+            .fold(0u128, |mask, (&glyph, &bits)| {
+                if classes.get(glyph) == target {
+                    mask | bits
+                } else {
+                    mask
+                }
+            })
+    }
+
+    fn propagate(&mut self, destination: ttf_parser::GlyphId, mask: u128) -> bool {
+        if mask == 0 {
+            return false;
+        }
+        let entry = self.glyph_to_ascii.entry(destination).or_insert(0);
+        let updated = *entry | mask;
+        if updated != *entry {
+            *entry = updated;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn propagate_gsub_closure(
+        &mut self,
+        gsub: ttf_parser::opentype_layout::LayoutTable<'_>,
+    ) -> Option<()> {
+        use ttf_parser::{GlyphId, gsub::*};
+
+        let mut snapshot = Vec::new();
+        for _ in 0..64 {
+            let mut changed = false;
+            snapshot.clear();
+            snapshot.extend(
+                self.glyph_to_ascii
+                    .iter()
+                    .map(|(&glyph, &mask)| (glyph, mask)),
+            );
+            for lookup in gsub.lookups {
+                let mut parsed = 0usize;
+                for subtable in lookup.subtables.into_iter::<SubstitutionSubtable>() {
+                    parsed += 1;
+                    match subtable {
+                        SubstitutionSubtable::Single(single) => {
+                            for &(glyph, mask) in &snapshot {
+                                let dst = match single {
+                                    SingleSubstitution::Format1 { coverage, delta } => coverage
+                                        .get(glyph)
+                                        .map(|_| GlyphId(glyph.0.wrapping_add(delta as u16))),
+                                    SingleSubstitution::Format2 {
+                                        coverage,
+                                        substitutes,
+                                    } => coverage.get(glyph).and_then(|ix| substitutes.get(ix)),
+                                };
+                                if let Some(dst) = dst {
+                                    changed |= self.propagate(dst, mask);
+                                }
+                            }
+                        }
+                        SubstitutionSubtable::Multiple(multiple) => {
+                            for &(glyph, mask) in &snapshot {
+                                if let Some(seq) = multiple
+                                    .coverage
+                                    .get(glyph)
+                                    .and_then(|ix| multiple.sequences.get(ix))
+                                {
+                                    for dst in seq.substitutes {
+                                        changed |= self.propagate(dst, mask);
+                                    }
+                                }
+                            }
+                        }
+                        SubstitutionSubtable::Alternate(alternate) => {
+                            for &(glyph, mask) in &snapshot {
+                                if let Some(set) = alternate
+                                    .coverage
+                                    .get(glyph)
+                                    .and_then(|ix| alternate.alternate_sets.get(ix))
+                                {
+                                    for dst in set.alternates {
+                                        changed |= self.propagate(dst, mask);
+                                    }
+                                }
+                            }
+                        }
+                        SubstitutionSubtable::Ligature(sub) => {
+                            let mut first_masks: FxHashMap<u16, u128> = FxHashMap::default();
+                            for &(glyph, mask) in &snapshot {
+                                if let Some(ix) = sub.coverage.get(glyph) {
+                                    *first_masks.entry(ix).or_insert(0) |= mask;
+                                }
+                            }
+                            for (ix, set) in sub.ligature_sets.into_iter().enumerate() {
+                                let first = first_masks.get(&(ix as u16)).copied().unwrap_or(0);
+                                for lig in set {
+                                    let combined = lig
+                                        .components
+                                        .into_iter()
+                                        .fold(first, |acc, c| acc | self.glyph_mask(c));
+                                    changed |= self.propagate(lig.glyph, combined);
+                                }
+                            }
+                        }
+                        SubstitutionSubtable::ReverseChainSingle(rev) => {
+                            for &(glyph, mask) in &snapshot {
+                                if let Some(dst) = rev
+                                    .coverage
+                                    .get(glyph)
+                                    .and_then(|ix| rev.substitutes.get(ix))
+                                {
+                                    changed |= self.propagate(dst, mask);
+                                }
+                            }
+                        }
+                        SubstitutionSubtable::Context(_)
+                        | SubstitutionSubtable::ChainContext(_) => {}
+                    }
+                }
+                if parsed != usize::from(lookup.subtables.len()) {
+                    return None;
+                }
+            }
+            if !changed {
+                return Some(());
+            }
+        }
+        None
+    }
+
+    fn mark_raw_pair(&mut self, left: u128, right: u128) {
+        let right = right & ALL_PRINTABLE_ASCII_MASK;
+        if right == 0 {
+            return;
+        }
+        let mut remaining = left & ALL_PRINTABLE_ASCII_MASK;
+        while remaining != 0 {
+            self.pairs[remaining.trailing_zeros() as usize] |= right;
+            remaining &= remaining - 1;
+        }
+    }
+
+    fn record_pair(&mut self, left: u128, right: u128, skipped: u128) {
+        self.mark_raw_pair(left, right);
+        if skipped != 0 && left != 0 && right != 0 {
+            self.mark_raw_pair(left, skipped);
+            self.mark_raw_pair(skipped, right);
+            self.mark_raw_pair(skipped, skipped);
+        }
+    }
+
+    fn record_sequence(&mut self, sequence: &[u128], skipped: u128) {
+        for window in sequence.windows(2) {
+            self.record_pair(window[0], window[1], skipped);
+        }
+    }
+
+    fn record_context(
+        &mut self,
+        context: ttf_parser::opentype_layout::ContextLookup<'_>,
+        skipped: u128,
+    ) {
+        use ttf_parser::{GlyphId, opentype_layout::ContextLookup};
+
+        match context {
+            ContextLookup::Format1 { coverage, sets } => {
+                let entries: Vec<_> = self
+                    .glyph_to_ascii
+                    .iter()
+                    .filter_map(|(&g, &m)| Some((m, sets.get(coverage.get(g)?)?)))
+                    .collect();
+                for (first_mask, set) in entries {
+                    for rule in set {
+                        let mut seq = vec![first_mask];
+                        seq.extend(rule.input.into_iter().map(|g| self.glyph_mask(GlyphId(g))));
+                        self.record_sequence(&seq, skipped);
+                    }
+                }
+            }
+            ContextLookup::Format2 {
+                coverage,
+                classes,
+                sets,
+            } => {
+                let cov_mask = self.coverage_mask(coverage);
+                for (first_class, set) in sets.into_iter().enumerate() {
+                    let first_mask = cov_mask & self.class_mask(classes, first_class as u16);
+                    if first_mask == 0 {
+                        continue;
+                    }
+                    for rule in set {
+                        let mut seq = vec![first_mask];
+                        seq.extend(rule.input.into_iter().map(|c| self.class_mask(classes, c)));
+                        self.record_sequence(&seq, skipped);
+                    }
+                }
+            }
+            ContextLookup::Format3 {
+                coverage,
+                coverages,
+                ..
+            } => {
+                let mut seq = vec![self.coverage_mask(coverage)];
+                seq.extend(coverages.into_iter().map(|cov| self.coverage_mask(cov)));
+                self.record_sequence(&seq, skipped);
+            }
+        }
+    }
+
+    fn record_chained_context(
+        &mut self,
+        chained: ttf_parser::opentype_layout::ChainedContextLookup<'_>,
+        skipped: u128,
+    ) {
+        use ttf_parser::{GlyphId, opentype_layout::ChainedContextLookup};
+
+        match chained {
+            ChainedContextLookup::Format1 { coverage, sets } => {
+                let entries: Vec<_> = self
+                    .glyph_to_ascii
+                    .iter()
+                    .filter_map(|(&g, &m)| Some((m, sets.get(coverage.get(g)?)?)))
+                    .collect();
+                for (first_mask, set) in entries {
+                    for rule in set {
+                        let mut seq: Vec<_> = rule
+                            .backtrack
+                            .into_iter()
+                            .map(|g| self.glyph_mask(GlyphId(g)))
+                            .collect();
+                        seq.reverse();
+                        seq.push(first_mask);
+                        seq.extend(rule.input.into_iter().map(|g| self.glyph_mask(GlyphId(g))));
+                        seq.extend(
+                            rule.lookahead
+                                .into_iter()
+                                .map(|g| self.glyph_mask(GlyphId(g))),
+                        );
+                        self.record_sequence(&seq, skipped);
+                    }
+                }
+            }
+            ChainedContextLookup::Format2 {
+                coverage,
+                backtrack_classes,
+                input_classes,
+                lookahead_classes,
+                sets,
+            } => {
+                let cov_mask = self.coverage_mask(coverage);
+                for (first_class, set) in sets.into_iter().enumerate() {
+                    let first_mask = cov_mask & self.class_mask(input_classes, first_class as u16);
+                    if first_mask == 0 {
+                        continue;
+                    }
+                    for rule in set {
+                        let mut seq: Vec<_> = rule
+                            .backtrack
+                            .into_iter()
+                            .map(|c| self.class_mask(backtrack_classes, c))
+                            .collect();
+                        seq.reverse();
+                        seq.push(first_mask);
+                        seq.extend(
+                            rule.input
+                                .into_iter()
+                                .map(|c| self.class_mask(input_classes, c)),
+                        );
+                        seq.extend(
+                            rule.lookahead
+                                .into_iter()
+                                .map(|c| self.class_mask(lookahead_classes, c)),
+                        );
+                        self.record_sequence(&seq, skipped);
+                    }
+                }
+            }
+            ChainedContextLookup::Format3 {
+                coverage,
+                backtrack_coverages,
+                input_coverages,
+                lookahead_coverages,
+                ..
+            } => {
+                let mut seq: Vec<_> = backtrack_coverages
+                    .into_iter()
+                    .map(|cov| self.coverage_mask(cov))
+                    .collect();
+                seq.reverse();
+                seq.push(self.coverage_mask(coverage));
+                seq.extend(
+                    input_coverages
+                        .into_iter()
+                        .map(|cov| self.coverage_mask(cov)),
+                );
+                seq.extend(
+                    lookahead_coverages
+                        .into_iter()
+                        .map(|cov| self.coverage_mask(cov)),
+                );
+                self.record_sequence(&seq, skipped);
+            }
+        }
+    }
+}
+
+fn probe_spaces_are_inert(
+    platform_text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    font_size: Pixels,
+) -> bool {
+    let probe = (b'!'..=ASCII_PRINTABLE_END).fold(String::from("  "), |mut probe, character| {
+        probe.push(character as char);
+        probe.push(' ');
+        probe
+    });
+    let merged_layout = platform_text_system.layout_line(
+        &probe,
+        font_size,
+        &[FontRun {
+            len: probe.len(),
+            font_id,
+        }],
+    );
+    let split_runs = vec![FontRun { len: 1, font_id }; probe.len()];
+    let split_layout = platform_text_system.layout_line(&probe, font_size, &split_runs);
+    let collect_glyphs = |layout: &LineLayout| {
+        layout
+            .runs
+            .iter()
+            .flat_map(|run| {
+                run.glyphs
+                    .iter()
+                    .map(move |glyph| (run.font_id, glyph.id, glyph.index, glyph.position))
+            })
+            .collect::<Vec<_>>()
+    };
+    let (merged, split) = (
+        collect_glyphs(&merged_layout),
+        collect_glyphs(&split_layout),
+    );
+    // Split runs alternate between two font sizes one float step apart to keep the shaper
+    // from joining them, which moves glyphs by far less than any kerning would.
+    merged.len() == split.len()
+        && merged.iter().zip(&split).all(|(merged, split)| {
+            (merged.0, merged.1, merged.2) == (split.0, split.1, split.2)
+                && (merged.3.x - split.3.x).abs() <= px(0.01)
+                && (merged.3.y - split.3.y).abs() <= px(0.01)
+        })
+}
+
+fn is_printable_ascii_boundary(text: &str, offset: usize) -> bool {
+    let bytes = text.as_bytes();
+    offset > 0
+        && offset < bytes.len()
+        && (ASCII_PRINTABLE_START..=ASCII_PRINTABLE_END).contains(&bytes[offset - 1])
+        && (ASCII_PRINTABLE_START..=ASCII_PRINTABLE_END).contains(&bytes[offset])
+}
+
+/// Whether `offset` (already verified as a printable ASCII boundary) can be merged across a
+/// decoration change under `policy` without changing any glyph or position.
+fn can_merge_runs_at(text: &str, offset: usize, policy: &RunMergePolicy) -> bool {
+    let bytes = text.as_bytes();
+    let before = bytes[offset - 1];
+    let after = bytes[offset];
+    match policy {
+        RunMergePolicy::None => false,
+        RunMergePolicy::AtSpaces => before == b' ' || after == b' ',
+        RunMergePolicy::ExactAsciiPairs(pairs) => {
+            (pairs[(before - ASCII_PRINTABLE_START) as usize] >> (after - ASCII_PRINTABLE_START))
+                & 1
+                == 0
+        }
     }
 }
 
@@ -1560,6 +2379,215 @@ pub(crate) mod font_resolution_tests {
             1000 + overflow_font.0 as u32
         );
         assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
+    }
+
+    struct StubTextSystem {
+        kerns_spaces: std::sync::atomic::AtomicBool,
+        last_layout_runs: Mutex<Vec<FontRun>>,
+        font_data: Option<&'static [u8]>,
+        inject_morx: bool,
+    }
+
+    impl StubTextSystem {
+        fn new() -> Self {
+            Self {
+                kerns_spaces: Default::default(),
+                last_layout_runs: Mutex::default(),
+                font_data: None,
+                inject_morx: false,
+            }
+        }
+    }
+
+    impl PlatformTextSystem for StubTextSystem {
+        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn font_id(&self, _descriptor: &Font) -> Result<FontId> {
+            Ok(FontId(1))
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem::new().font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem::new().glyph_for_char(font_id, ch)
+        }
+        fn font_table(&self, _font_id: FontId, tag: &[u8; 4]) -> Option<Vec<u8>> {
+            if self.inject_morx && tag == b"morx" {
+                return Some(vec![0; 8]);
+            }
+            ttf_parser::RawFace::parse(self.font_data?, 0)
+                .ok()?
+                .table(ttf_parser::Tag::from_bytes(tag))
+                .map(|slice| slice.to_vec())
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            NoopTextSystem::new().glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            *self.last_layout_runs.lock() = runs.to_vec();
+            let mut layout = NoopTextSystem::new().layout_line(text, font_size, runs);
+            if self.kerns_spaces.load(Ordering::SeqCst) {
+                let run_starts = runs
+                    .iter()
+                    .scan(0, |start, run| {
+                        let run_start = *start;
+                        *start += run.len;
+                        Some(run_start)
+                    })
+                    .collect::<Vec<_>>();
+                let mut shift = px(0.);
+                for run in &mut layout.runs {
+                    let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+                    for glyph in &mut glyphs {
+                        if glyph.index > 0
+                            && text.as_bytes()[glyph.index - 1] == b' '
+                            && !run_starts.contains(&glyph.index)
+                        {
+                            shift += px(1.);
+                        }
+                        glyph.position.x -= shift;
+                    }
+                    run.glyphs = ShapedGlyphs::from_vec(glyphs);
+                }
+            }
+            layout
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[test]
+    fn runs_merge_next_to_spaces_only_when_spaces_are_inert() {
+        let text = "let x = y.z;";
+        let token_lens = [3, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        let runs = token_lens
+            .iter()
+            .enumerate()
+            .map(|(token_ix, &len)| TextRun {
+                len,
+                font: font("Test Mono"),
+                color: crate::hsla(token_ix as f32 / 10., 1., 0.5, 1.),
+                ..TextRun::default()
+            })
+            .collect::<Vec<_>>();
+        for kerns_spaces in [false, true] {
+            let platform = Arc::new(StubTextSystem::new());
+            platform.kerns_spaces.store(kerns_spaces, Ordering::SeqCst);
+            let text_system = Arc::new(TextSystem::new(platform.clone()));
+            let window_text_system = WindowTextSystem::new(text_system.clone());
+            let expected_lens = if kerns_spaces {
+                token_lens.to_vec()
+            } else {
+                vec![9, 1, 1, 1]
+            };
+
+            window_text_system.layout_line(text, px(14.), &runs, None);
+            let lens = |platform: &StubTextSystem| {
+                platform
+                    .last_layout_runs
+                    .lock()
+                    .iter()
+                    .map(|run| run.len)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(lens(&platform), expected_lens);
+
+            // A second window sharing the TextSystem reuses the cached probe result.
+            let second_window = WindowTextSystem::new(text_system);
+            platform.kerns_spaces.store(!kerns_spaces, Ordering::SeqCst);
+            second_window.layout_line(text, px(14.), &runs, None);
+            assert_eq!(lens(&platform), expected_lens);
+            platform.kerns_spaces.store(kerns_spaces, Ordering::SeqCst);
+
+            window_text_system
+                .shape_text(text.into(), px(15.), &runs, None, None)
+                .unwrap();
+            assert_eq!(lens(&platform), expected_lens);
+        }
+    }
+
+    #[test]
+    fn opentype_table_analysis_splits_real_ligature_and_kerning_pairs_and_merges_inert_ones() {
+        let lilex_face = ttf_parser::Face::parse(
+            include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf"),
+            0,
+        )
+        .unwrap();
+        let lilex_policy = RunMergePolicy::ExactAsciiPairs(Arc::new(
+            analyze_opentype_face_ascii_pairs(&lilex_face).unwrap(),
+        ));
+        let can_merge = |policy: &RunMergePolicy, text: &str, offset: usize| {
+            is_printable_ascii_boundary(text, offset) && can_merge_runs_at(text, offset, policy)
+        };
+
+        assert!(can_merge(&lilex_policy, "Vec::with_capacity", 3)); // c | :
+        assert!(!can_merge(&lilex_policy, "Vec::with_capacity", 4)); // : | :
+        assert!(can_merge(&lilex_policy, "Vec::with_capacity", 5)); // : | w
+        assert!(can_merge(&lilex_policy, "foo(bar);", 3)); // o | (
+        assert!(can_merge(&lilex_policy, "foo(bar);", 4)); // ( | b
+        assert!(can_merge(&lilex_policy, "foo(bar);", 8)); // ) | ; (no ligature in Lilex)
+        assert!(!can_merge(&lilex_policy, "0xFF", 1)); // 0 | x
+        assert!(!can_merge(&lilex_policy, "0xFF", 2)); // x | F
+        assert!(can_merge(&lilex_policy, "0xFF", 3)); // F | F
+        assert!(!can_merge(&lilex_policy, "10:20", 2)); // 0 | :
+        assert!(!can_merge(&lilex_policy, "10:20", 3)); // : | 2
+        assert!(!can_merge(&lilex_policy, "a->b", 2)); // - | >
+        assert!(!can_merge(&lilex_policy, "a===b", 2)); // = | =
+        assert!(can_merge(&lilex_policy, "a b", 1)); // a | space
+        assert!(can_merge(&lilex_policy, "a b", 2)); // space | b
+
+        let plex_face = ttf_parser::Face::parse(
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
+            0,
+        )
+        .unwrap();
+        let plex_policy = RunMergePolicy::ExactAsciiPairs(Arc::new(
+            analyze_opentype_face_ascii_pairs(&plex_face).unwrap(),
+        ));
+        assert!(can_merge(&plex_policy, "a b", 1)); // space is inert in IBM Plex Sans
+        assert!(can_merge(&plex_policy, "a b", 2));
+        assert!(!can_merge(&plex_policy, "AV", 1)); // GPOS kerning pair
+        assert!(!can_merge(&plex_policy, "fi", 1)); // GSUB ligature pair
+        assert!(can_merge(&plex_policy, "foo(bar)", 4)); // non-kerning pair merges too
+    }
+
+    #[test]
+    fn opentype_table_analysis_falls_back_when_aat_morx_table_is_present() {
+        let lilex = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        let mut platform = StubTextSystem::new();
+        platform.font_data = Some(lilex);
+        assert!(matches!(
+            compute_run_merge_policy(&platform, FontId(1), px(14.)),
+            RunMergePolicy::ExactAsciiPairs(_)
+        ));
+
+        platform.inject_morx = true;
+        assert_eq!(
+            compute_run_merge_policy(&platform, FontId(1), px(14.)),
+            RunMergePolicy::AtSpaces
+        );
     }
 }
 

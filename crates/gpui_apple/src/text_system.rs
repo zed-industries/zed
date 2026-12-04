@@ -213,6 +213,16 @@ impl PlatformTextSystem for AppleTextSystem {
         self.0.read().glyph_for_char(font_id, ch)
     }
 
+    fn font_table(&self, font_id: FontId, tag: &[u8; 4]) -> Option<Vec<u8>> {
+        self.0
+            .read()
+            .fonts
+            .get(font_id.0)?
+            .native_font()
+            .get_font_table(u32::from_be_bytes(*tag))
+            .map(|data| data.bytes().to_vec())
+    }
+
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         self.0.read().raster_bounds(params)
     }
@@ -1164,6 +1174,71 @@ mod tests {
         // Runs of different fonts that both fall back to Geeza Pro for Arabic.
         assert_eq!(glyphs("لا", &[(helvetica, 4)]).len(), 1, "لا as one run");
         assert_eq!(glyphs("لا", &[(helvetica, 2), (times, 2)]).len(), 2);
+    }
+
+    #[test]
+    fn test_merging_runs_at_spaces_keeps_every_glyph() {
+        let platform = Arc::new(AppleTextSystem::new());
+        platform
+            .add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!(
+                    "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+                )),
+                std::borrow::Cow::Borrowed(include_bytes!(
+                    "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+                )),
+            ])
+            .unwrap();
+        let text_system =
+            gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform.clone())));
+        let glyphs = |layout: &gpui::LineLayout| {
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|glyph| (run.font_id, glyph.id, glyph.index, glyph.position.x))
+                })
+                .collect::<Vec<_>>()
+        };
+        // Helvetica kerns a space with its neighbors (and uses AAT `morx`), Menlo uses AAT `morx`
+        // with inert spaces, while Lilex and IBM Plex Sans use exact OpenType table analysis.
+        for family in ["Lilex", "IBM Plex Sans", "Menlo", "Helvetica"] {
+            let font_id = platform.font_id(&font(family)).unwrap();
+            for line in [
+                "    let mut result = Vec::with_capacity(items.len()); // -> collect",
+                "fn main() -> Result<(), Error> { x != y && a >= b || c <= d }",
+                "Tea Time: AV To Yo, \"quoted\" <!-- comment --> www 0xFF 10:20 1/2 fi fl",
+            ] {
+                // Every character in its own color, so every boundary is a candidate.
+                let runs = line
+                    .chars()
+                    .enumerate()
+                    .map(|(ix, character)| gpui::TextRun {
+                        len: character.len_utf8(),
+                        font: font(family),
+                        color: gpui::hsla(ix as f32 / 128., 1., 0.5, 1.),
+                        ..gpui::TextRun::default()
+                    })
+                    .collect::<Vec<_>>();
+                let font_runs = runs
+                    .iter()
+                    .map(|run| FontRun {
+                        font_id,
+                        len: run.len,
+                    })
+                    .collect::<Vec<_>>();
+                let merged = glyphs(&text_system.layout_line(line, px(14.), &runs, None));
+                let split = glyphs(&platform.layout_line(line, px(14.), &font_runs));
+                assert_eq!(merged.len(), split.len(), "{family}: {line}");
+                for (merged, split) in merged.into_iter().zip(split) {
+                    assert_eq!(merged.0, split.0, "{family}: {line}");
+                    assert_eq!((merged.1, merged.2), (split.1, split.2), "{family}: {line}");
+                    assert!((merged.3 - split.3).abs() <= px(0.01), "{family}: {line}");
+                }
+            }
+        }
     }
 
     #[test]
