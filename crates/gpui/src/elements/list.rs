@@ -308,10 +308,10 @@ impl ListState {
     /// be measured even though they are not visible. This can help ensure
     /// that the list doesn't flicker or pop in when scrolling.
     pub fn new(item_count: usize, alignment: ListAlignment, overdraw: Pixels) -> Self {
-        let state = Self(Rc::new(RefCell::new(StateInner {
+        Self(Rc::new(RefCell::new(StateInner {
             last_layout_bounds: None,
             last_padding: None,
-            items: SumTree::default(),
+            items: Self::unmeasured_items(item_count, None),
             scroll_anchor: None,
             alignment,
             overdraw,
@@ -321,9 +321,17 @@ impl ListState {
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
-        })));
-        state.splice(0..0, item_count);
-        state
+        })))
+    }
+
+    fn unmeasured_items(count: usize, size_hint: Option<Size<Pixels>>) -> SumTree<ListItem> {
+        SumTree::from_iter(
+            (0..count).map(|_| ListItem::Unmeasured {
+                size_hint,
+                focus_handle: None,
+            }),
+            (),
+        )
     }
 
     /// Set the list to measure all items in the list in the first layout phase.
@@ -341,7 +349,17 @@ impl ListState {
     /// converges to the exact size over time. This is a cheaper alternative to [`Self::measure_all`]
     /// for lists where items have roughly uniform heights (e.g. table rows).
     pub fn with_uniform_item_height(self, height: Pixels) -> Self {
-        self.apply_uniform_item_height(height);
+        {
+            let mut state = self.0.borrow_mut();
+            let size_hint = size(px(0.), height);
+            state.items = SumTree::from_iter(
+                state.items.iter().map(|item| ListItem::Unmeasured {
+                    size_hint: Some(item.size_hint().unwrap_or(size_hint)),
+                    focus_handle: item.focus_handle(),
+                }),
+                (),
+            );
+        }
         self
     }
 
@@ -349,39 +367,23 @@ impl ListState {
     ///
     /// Note that this will cause scroll events to be dropped until the next paint.
     pub fn reset(&self, element_count: usize) {
-        let old_count = {
-            let state = &mut *self.0.borrow_mut();
-            state.reset = true;
-            state.measuring_behavior.reset();
-            state.set_scroll_anchor(None);
-            state.scrollbar_drag_start_height = None;
-            state.items.summary().count
-        };
-
-        self.splice(0..old_count, element_count);
+        self.reset_with_size_hint(element_count, None);
     }
 
     /// Reset the list to `element_count` items, pre-populating every item with a
     /// uniform height hint so the scrollbar thumb is correctly sized from the first
     /// frame even for off-screen items.
     pub fn reset_with_uniform_height(&self, element_count: usize, height: Pixels) {
-        self.reset(element_count);
-        self.apply_uniform_item_height(height);
+        self.reset_with_size_hint(element_count, Some(size(px(0.), height)));
     }
 
-    fn apply_uniform_item_height(&self, height: Pixels) {
-        let size_hint = Size {
-            width: px(0.),
-            height,
-        };
+    fn reset_with_size_hint(&self, count: usize, size_hint: Option<Size<Pixels>>) {
         let mut state = self.0.borrow_mut();
-        state.items = SumTree::from_iter(
-            state.items.iter().map(|item| ListItem::Unmeasured {
-                size_hint: Some(item.size_hint().unwrap_or(size_hint)),
-                focus_handle: item.focus_handle(),
-            }),
-            (),
-        );
+        state.reset = true;
+        state.measuring_behavior.reset();
+        state.set_scroll_anchor(None);
+        state.scrollbar_drag_start_height = None;
+        state.items = Self::unmeasured_items(count, size_hint);
     }
 
     /// Remeasure all items while preserving proportional scroll position.
