@@ -1165,6 +1165,7 @@ impl ProjectPanel {
             let file_name = Path::new(entry_file_name(entry, worktree.root_name()));
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
+            let is_gitignore = !is_dir && file_name == Path::new(git::GITIGNORE);
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
 
             let settings = ProjectPanelSettings::get_global(cx);
@@ -1270,7 +1271,12 @@ impl ProjectPanel {
                                             Box::new(git::RestoreFile { skip_prompt: false }),
                                         )
                                     })
-                                    .action("Add to .gitignore", Box::new(git::AddToGitignore))
+                                    .when(!is_gitignore, |menu| {
+                                        menu.action(
+                                            "Add to .gitignore",
+                                            Box::new(git::AddToGitignore),
+                                        )
+                                    })
                                     .action(
                                         "Add to .git/info/exclude",
                                         Box::new(git::AddToGitInfoExclude),
@@ -2750,6 +2756,9 @@ impl ProjectPanel {
         maybe!({
             let selection = self.selection?;
             let (_, entry) = self.selected_sub_entry(cx)?;
+            if entry.path.file_name() == Some(git::GITIGNORE) {
+                return None;
+            }
             let is_dir = entry.is_dir();
             let project = self.project.read(cx);
 
