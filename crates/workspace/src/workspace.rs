@@ -11571,6 +11571,20 @@ pub fn find_existing_workspace(
                         }
 
                         let paths = paths_for_candidate(abs_paths, host, project.path_style(cx));
+                        let requested_paths = paths
+                            .iter()
+                            .map(|path| (path.to_path_buf(), false))
+                            .collect::<Vec<_>>();
+                        let workspace_paths = project
+                            .worktrees(cx)
+                            .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                            .collect::<Vec<_>>();
+                        if !open_options
+                            .workspace_matching
+                            .matches_paths(&requested_paths, &workspace_paths)
+                        {
+                            continue;
+                        }
                         let visibility = match open_options.workspace_matching {
                             WorkspaceMatching::None => None,
                             WorkspaceMatching::MatchExact => {
@@ -11657,6 +11671,34 @@ pub enum WorkspaceMatching {
     MatchSubdirectory,
 }
 
+impl WorkspaceMatching {
+    pub fn matches_paths(
+        &self,
+        requested_paths: &[(PathBuf, bool)],
+        workspace_paths: &[impl AsRef<Path>],
+    ) -> bool {
+        requested_paths
+            .iter()
+            .any(|(requested_path, is_directory)| {
+                workspace_paths.iter().any(|workspace_path| {
+                    let workspace_path = workspace_path.as_ref();
+                    match self {
+                        Self::None => false,
+                        Self::MatchExact => {
+                            requested_path == workspace_path
+                                || (!is_directory && requested_path.starts_with(workspace_path))
+                        }
+                        Self::MatchSubpaths => {
+                            requested_path != workspace_path
+                                && requested_path.starts_with(workspace_path)
+                        }
+                        Self::MatchSubdirectory => requested_path.starts_with(workspace_path),
+                    }
+                })
+            })
+    }
+}
+
 #[derive(Clone)]
 pub struct OpenOptions {
     pub visible: Option<OpenVisible>,
@@ -11696,6 +11738,24 @@ impl OpenOptions {
             WorkspaceMatching::None | WorkspaceMatching::MatchSubpaths
         ) && self.open_mode != OpenMode::NewWindow
     }
+}
+
+pub async fn should_fallback_to_existing_workspace(
+    fs: &dyn Fs,
+    paths: &[impl AsRef<Path>],
+    open_options: &OpenOptions,
+) -> bool {
+    if !open_options.should_reuse_existing_window() {
+        return false;
+    }
+
+    let metadata = paths.iter().map(|path| fs.metadata(path.as_ref()));
+    futures::future::join_all(metadata)
+        .await
+        .into_iter()
+        // Missing paths fall through as file requests in the opener's fallback behavior.
+        .filter_map(|result| result.ok().flatten())
+        .all(|metadata| !metadata.is_dir)
 }
 
 /// The result of opening a workspace via [`open_paths`], [`Workspace::new_local`],
@@ -11845,20 +11905,17 @@ pub fn open_paths(
 
         // Fallback: if no workspace contains the paths and all paths are files,
         // prefer an existing local workspace window (active window first).
-        if open_options.should_reuse_existing_window() && reuse_target.is_none() {
-            let all_paths = abs_paths.iter().map(|path| app_state.fs.metadata(path));
-            let all_metadatas = futures::future::join_all(all_paths)
-                .await
-                .into_iter()
-                .filter_map(|result| result.ok().flatten());
-
-            if all_metadatas.into_iter().all(|file| !file.is_dir) {
-                reuse_target = cx
-                    .update(|cx| {
-                        preferred_workspace_target(&ProjectHost::Local, OpenVisible::None, cx)
-                    })
-                    .or(reuse_target);
-            }
+        if reuse_target.is_none()
+            && should_fallback_to_existing_workspace(
+                app_state.fs.as_ref(),
+                &abs_paths,
+                &open_options,
+            )
+            .await
+        {
+            reuse_target = cx
+                .update(|cx| preferred_workspace_target(&ProjectHost::Local, OpenVisible::None, cx))
+                .or(reuse_target);
         }
 
         // Fallback for directories: when no flag is specified and no existing
