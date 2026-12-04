@@ -1459,7 +1459,8 @@ impl Settings for ManagedResourceSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         Self(
             content
-                .experimental_permissions
+                .experimental
+                .permissions
                 .clone()
                 .expect("default resource permissions")
                 .into(),
@@ -1478,7 +1479,7 @@ impl AppState {
                 cx.global::<SettingsStore>().update_settings_file(
                     fs.clone(),
                     move |settings, _| {
-                        settings.experimental_permissions = Some(snapshot);
+                        settings.experimental.permissions = Some(snapshot);
                     },
                 );
             })
@@ -13315,62 +13316,62 @@ mod tests {
         for (settings, answers, expected) in [
             (r#"{}"#, vec![], Ok(true)),
             (
-                r#"{"experimental.permissions":{"management":"ask"}}"#,
+                r#"{"experimental":{"permissions":{"management":"ask"}}}"#,
                 vec!["Deny"],
                 Err(false),
             ),
             (
-                r#"{"experimental.permissions":{"management":"ask"}}"#,
+                r#"{"experimental":{"permissions":{"management":"ask"}}}"#,
                 vec!["Deny Always"],
                 Err(false),
             ),
             (
-                r#"{"experimental.permissions":{"default":"prompt"}}"#,
+                r#"{"experimental":{"permissions":{"default":"prompt"}}}"#,
                 vec!["Deny Always"],
                 Err(true),
             ),
             (
-                r#"{"experimental.permissions":{"management":"ask"}}"#,
+                r#"{"experimental":{"permissions":{"management":"ask"}}}"#,
                 vec!["Dismiss"],
                 Err(false),
             ),
             (
-                r#"{"experimental.permissions":{"management":"ask","default":"prompt"}}"#,
+                r#"{"experimental":{"permissions":{"management":"ask","default":"prompt"}}}"#,
                 vec!["Allow Always", "Allow Always"],
                 Ok(true),
             ),
             (
-                r#"{"experimental.permissions":{"management":"ask","default":"prompt"}}"#,
+                r#"{"experimental":{"permissions":{"management":"ask","default":"prompt"}}}"#,
                 vec!["Allow", "Dismiss"],
                 Err(true),
             ),
             (
-                r#"{"experimental.permissions":{"management":"ask","default":"prompt"}}"#,
+                r#"{"experimental":{"permissions":{"management":"ask","default":"prompt"}}}"#,
                 vec!["Allow", "Allow"],
                 Ok(true),
             ),
             (
-                r#"{"experimental.permissions":{"default":"allowed","resources":[{"resource":"npm","management":"ask"}]}}"#,
+                r#"{"experimental":{"permissions":{"default":"allowed","resources":[{"resource":"npm","management":"ask"}]}}}"#,
                 vec!["Allow"],
                 Ok(true),
             ),
             (
-                r#"{"experimental.permissions":{"resources":[{"resource":"npm","commands":[{"command":"run","permission":"prompt"}]}]}}"#,
+                r#"{"experimental":{"permissions":{"resources":[{"resource":"npm","commands":[{"command":"run","permission":"prompt"}]}]}}}"#,
                 vec!["Dismiss"],
                 Err(true),
             ),
             (
-                r#"{"experimental.permissions":{"resources":[{"resource":"npm","commands":[{"command":"run","permission":"allowed"}]}]}}"#,
+                r#"{"experimental":{"permissions":{"resources":[{"resource":"npm","commands":[{"command":"run","permission":"allowed"}]}]}}}"#,
                 vec![],
                 Ok(true),
             ),
             (
-                r#"{"experimental.permissions":{"default":"denied"}}"#,
+                r#"{"experimental":{"permissions":{"default":"denied"}}}"#,
                 vec![],
                 Err(true),
             ),
             (
-                r#"{"experimental.permissions":{"management":"never"}}"#,
+                r#"{"experimental":{"permissions":{"management":"never"}}}"#,
                 vec![],
                 Err(false),
             ),
@@ -13457,7 +13458,7 @@ mod tests {
                     .expect("saved settings");
                 let persisted = settings::SettingsContent::parse_json_with_comments(&persisted)
                     .expect("settings JSONC");
-                let permissions = serde_json::to_value(persisted.experimental_permissions)
+                let permissions = serde_json::to_value(persisted.experimental.permissions)
                     .expect("permission settings");
                 let rules = &permissions["resources"];
                 assert_eq!(
@@ -13720,7 +13721,7 @@ mod tests {
             serde_json::from_str(&persisted).expect("valid settings");
         assert_eq!(persisted["proxy"], "http://localhost:1234");
         assert_eq!(
-            persisted["experimental.permissions"],
+            persisted["experimental"]["permissions"],
             serde_json::to_value(store.read_with(cx, |store, _| store.permissions()))
                 .expect("snapshot")
         );
@@ -13735,7 +13736,7 @@ mod tests {
         let written = cx.update(|cx| {
             cx.global::<SettingsStore>()
                 .update_settings_file_with_completion(fs.clone(), |settings, _| {
-                    settings.experimental_permissions = Some(
+                    settings.experimental.permissions = Some(
                         serde_json::from_value(json!({"default":"allowed","resources":[]}))
                             .expect("replacement state"),
                     );
@@ -13758,7 +13759,7 @@ mod tests {
                         WorktreeId::from_usize(1),
                         settings::LocalSettingsPath::InWorktree(rel_path("project").into()),
                         settings::LocalSettingsKind::Settings,
-                        Some(r#"{"experimental.permissions":{"default":"denied"}}"#),
+                        Some(r#"{"experimental":{"permissions":{"default":"denied"}}}"#),
                         cx,
                     )
                     .expect("project settings");

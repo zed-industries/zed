@@ -775,7 +775,8 @@ mod tests {
 
         fn from_settings(content: &SettingsContent) -> Self {
             content
-                .experimental_permissions
+                .experimental
+                .permissions
                 .clone()
                 .expect("default permissions")
                 .into()
@@ -1487,45 +1488,45 @@ mod tests {
         for (settings, allowed, acquired) in [
             (r#"{}"#, true, true),
             (
-                r#"{"experimental.permissions":{"default":"denied","resources":[
+                r#"{"experimental":{"permissions":{"default":"denied","resources":[
                     {"resource":"npm","management":"automatic","commands":[{"permission":"allowed","command":"install"}]}
-                ]}}"#,
+                ]}}}"#,
                 true,
                 true,
             ),
             (
-                r#"{"experimental.permissions":{"default":"allowed","resources":[
+                r#"{"experimental":{"permissions":{"default":"allowed","resources":[
                     {"resource":"npm","commands":[{"permission":"denied","command":"install"}]}
-                ]}}"#,
+                ]}}}"#,
                 false,
                 true,
             ),
             (
-                r#"{"experimental.permissions":{"management":"never"}}"#,
+                r#"{"experimental":{"permissions":{"management":"never"}}}"#,
                 false,
                 false,
             ),
             (
-                r#"{"experimental.permissions":{
+                r#"{"experimental":{"permissions":{
                 "default":"denied",
                 "resources":[{"resource":{"kind":"npm","payload":{"name":"counter-0-first"}},"management":"automatic","commands":[{"permission":"allowed","command":"install"}]}]
-            }}"#,
+            }}}"#,
                 true,
                 true,
             ),
             (
-                r#"{"experimental.permissions":{
+                r#"{"experimental":{"permissions":{
                 "default":"allowed",
                 "resources":[{"resource":{"kind":"npm","payload":{"name":"counter-0-first"}},"management":"never"}]
-            }}"#,
+            }}}"#,
                 false,
                 false,
             ),
             (
-                r#"{"experimental.permissions":{
+                r#"{"experimental":{"permissions":{
                 "default":"allowed",
                 "resources":[{"resource":{"kind":"npm","payload":{"name":"counter-0-first"}},"commands":[{"permission":"denied","command":"install"}]}]
-            }}"#,
+            }}}"#,
                 false,
                 true,
             ),
@@ -1563,7 +1564,7 @@ mod tests {
     async fn command_rules_match_kinds_and_prompt_each_time(cx: &mut TestAppContext) {
         let content = SettingsContent::parse_json_with_comments(
             r#"{
-            "experimental.permissions": {
+            "experimental": {"permissions": {
                 "default": "denied",
                 "resources": [{
                     "resource": {"kind":"npm","payload":{"name":"counter-0-first"}},
@@ -1574,7 +1575,7 @@ mod tests {
                         {"permission":"allowed","command":"binary_path"}
                     ]
                 }]
-            }
+            }}
         }"#,
         )
         .expect("settings");
@@ -1696,10 +1697,10 @@ mod tests {
     async fn acquisition_prompt_is_not_remembered(cx: &mut TestAppContext) {
         let content = SettingsContent::parse_json_with_comments(
             r#"{
-            "experimental.permissions": {
+            "experimental": {"permissions": {
                 "default":"allowed",
                 "resources":[{"resource":{"kind":"npm","payload":{"name":"counter-0-first"}},"management":"ask"}]
-            }
+            }}
         }"#,
         )
         .expect("settings");

@@ -93,7 +93,8 @@ impl settings::Settings for ManagedResourceSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         Self(
             content
-                .experimental_permissions
+                .experimental
+                .permissions
                 .clone()
                 .expect("default resource permissions")
                 .into(),
@@ -180,7 +181,7 @@ impl HeadlessProject {
             let written = cx.global::<SettingsStore>().update_server_settings_file(
                 this.fs.clone(),
                 move |settings| {
-                    settings.experimental_permissions = Some(snapshot);
+                    settings.experimental.permissions = Some(snapshot);
                 },
             );
             cx.spawn(async move |_, _| written.await?)

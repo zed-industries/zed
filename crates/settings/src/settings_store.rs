@@ -2035,11 +2035,11 @@ mod tests {
         store
             .set_user_settings(
                 &serde_json::json!({
-                    "experimental.permissions": {
+                    "experimental": {"permissions": {
                         "default": "allowed",
                         "management": "ask",
                         "resources": rules
-                    }
+                    }}
                 })
                 .to_string(),
                 cx,
@@ -2048,7 +2048,7 @@ mod tests {
         store
             .set_server_settings(
                 r#"{
-            "experimental.permissions": {"management": "automatic"}
+            "experimental": {"permissions": {"management": "automatic"}}
         }"#,
                 cx,
             )
@@ -2057,7 +2057,8 @@ mod tests {
         let permissions = serde_json::to_value(
             store
                 .merged_settings()
-                .experimental_permissions
+                .experimental
+                .permissions
                 .as_ref()
                 .expect("permissions"),
         )
@@ -2066,12 +2067,17 @@ mod tests {
         assert_eq!(permissions["default"], "allowed");
         assert_eq!(permissions["resources"], rules);
 
+        let serialized = serde_json::to_value(store.merged_settings()).expect("serialize settings");
+        assert_eq!(serialized["experimental"]["permissions"], permissions);
+        assert!(serialized.get("experimental.permissions").is_none());
+
         let host = serde_json::to_value(
             store
                 .server_settings
                 .as_ref()
                 .expect("host settings")
-                .experimental_permissions
+                .experimental
+                .permissions
                 .as_ref()
                 .expect("host permissions"),
         )
@@ -2082,12 +2088,13 @@ mod tests {
         );
 
         store
-            .set_server_settings(r#"{"experimental.permissions":{"resources":[]}}"#, cx)
+            .set_server_settings(r#"{"experimental":{"permissions":{"resources":[]}}}"#, cx)
             .expect("explicit empty override");
         assert_eq!(
             store
                 .merged_settings()
-                .experimental_permissions
+                .experimental
+                .permissions
                 .as_ref()
                 .expect("permissions")
                 .resources,
@@ -2099,19 +2106,22 @@ mod tests {
     fn malformed_command_policy_preserves_last_valid_settings(cx: &mut App) {
         let mut store = SettingsStore::new(cx, &test_settings());
         store
-            .set_user_settings(r#"{"experimental.permissions":{"default":"denied"}}"#, cx)
+            .set_user_settings(
+                r#"{"experimental":{"permissions":{"default":"denied"}}}"#,
+                cx,
+            )
             .expect("valid policy");
         for command in [
             serde_json::json!("unknown"),
             serde_json::json!({"kind":"install"}),
         ] {
-            let invalid = serde_json::json!({"experimental.permissions":{
+            let invalid = serde_json::json!({"experimental":{"permissions":{
                 "default":"allowed",
                 "resources":[{"resource":"npm","commands":[
                     {"command":"install","permission":"allowed"},
                     {"command":command,"permission":"denied"}
                 ]}]
-            }});
+            }}});
             assert!(
                 store
                     .set_user_settings(&invalid.to_string(), cx)
@@ -2121,7 +2131,8 @@ mod tests {
             assert_eq!(
                 store
                     .merged_settings()
-                    .experimental_permissions
+                    .experimental
+                    .permissions
                     .as_ref()
                     .expect("policy retained")
                     .default,

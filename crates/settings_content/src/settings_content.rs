@@ -38,6 +38,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+#[serde(default)]
+pub struct ExperimentalSettingsContent {
+    /// Permissions for acquiring and executing managed resources.
+    pub permissions: Option<ResourcePermissionsContent>,
+}
+
 /// Policies for managing binaries and executing commands.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
 #[serde(default)]
@@ -439,9 +446,7 @@ pub struct SettingsContent {
     /// Configuration for Node-related features
     pub node: Option<NodeBinarySettings>,
 
-    /// Permissions for acquiring and executing managed resources.
-    #[serde(rename = "experimental.permissions")]
-    pub experimental_permissions: Option<ResourcePermissionsContent>,
+    pub experimental: ExperimentalSettingsContent,
 
     pub proxy: Option<String>,
 
@@ -578,7 +583,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         instrumentation,
     },
     // A malformed permission policy must not be dropped in favor of default allowances.
-    defaults: { experimental_permissions: "experimental.permissions" },
+    defaults: { experimental },
 });
 
 fallible_options::flattened_deserialize!(UserSettingsContent {

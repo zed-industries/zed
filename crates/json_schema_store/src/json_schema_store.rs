@@ -655,7 +655,7 @@ mod tests {
         let rule = resolve(&commands["items"]);
         assert_eq!(
             resolve(&rule["properties"]["command"])["enum"],
-            serde_json::json!(["install", "binary_path", "latest_version", "run"])
+            serde_json::json!(["install", "binary_path", "latest_version", "version", "run"])
         );
         assert_eq!(
             resolve(&rule["properties"]["permission"])["enum"],
@@ -670,15 +670,16 @@ mod tests {
                 ("install", "prompt", true),
                 ("binary_path", "allowed", true),
                 ("latest_version", "denied", true),
+                ("version", "prompt", true),
                 ("installed_version", "allowed", false),
                 ("run", "prompt", true),
                 ("unknown", "allowed", false),
                 ("install", "unknown", false),
             ] {
-                let settings = serde_json::json!({"experimental.permissions":{"resources":[{
+                let settings = serde_json::json!({"experimental":{"permissions":{"resources":[{
                     "resource":resource,
                     "commands":[{"command":command,"permission":permission}]
-                }]}});
+                }]}}});
                 assert_eq!(validator.is_valid(&settings), valid, "{settings}");
             }
         }

@@ -79,7 +79,8 @@ pub fn init(cx: &mut App) -> Arc<AgentCliAppState> {
         ManagedResourceStore::new(
             cx.global::<SettingsStore>()
                 .raw_default_settings()
-                .experimental_permissions
+                .experimental
+                .permissions
                 .clone()
                 .unwrap_or_default()
                 .into(),

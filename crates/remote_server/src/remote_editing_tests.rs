@@ -7682,22 +7682,22 @@ async fn managed_resource_approvals_reach_the_client(
     for (settings, answer, denied) in [
         (r#"{}"#, None, false),
         (
-            r#"{"experimental.permissions":{"management":"ask"}}"#,
+            r#"{"experimental":{"permissions":{"management":"ask"}}}"#,
             Some("Deny"),
             true,
         ),
         (
-            r#"{"experimental.permissions":{"management":"ask"}}"#,
+            r#"{"experimental":{"permissions":{"management":"ask"}}}"#,
             Some("Allow"),
             false,
         ),
         (
-            r#"{"experimental.permissions":{"default":"allowed","resources":[{"resource":"npm","management":"ask"}]}}"#,
+            r#"{"experimental":{"permissions":{"default":"allowed","resources":[{"resource":"npm","management":"ask"}]}}}"#,
             Some("Deny"),
             true,
         ),
         (
-            r#"{"experimental.permissions":{"management":"never"}}"#,
+            r#"{"experimental":{"permissions":{"management":"never"}}}"#,
             None,
             true,
         ),
@@ -7826,15 +7826,17 @@ async fn ssh_always_approvals_use_desktop_user_settings(
     })
     .await;
     let initial_settings =
-        r#"{"proxy":"http://desktop:1234","experimental.permissions":{"default":"prompt"}}"#;
+        r#"{"proxy":"http://desktop:1234","experimental":{"permissions":{"default":"prompt"}}}"#;
     cx.update_global(|settings: &mut SettingsStore, cx| {
         settings.set_user_settings(initial_settings, cx)
     })
     .expect("initial desktop settings");
     server_cx
         .update_global(|settings: &mut SettingsStore, cx| {
-            settings
-                .set_server_settings(r#"{"experimental.permissions":{"management":"never"}}"#, cx)
+            settings.set_server_settings(
+                r#"{"experimental":{"permissions":{"management":"never"}}}"#,
+                cx,
+            )
         })
         .expect("management-only host override");
     cx.update(|cx| theme_settings::init(theme::LoadThemes::JustBase, cx));
@@ -7923,7 +7925,7 @@ async fn ssh_always_approvals_use_desktop_user_settings(
         }
         let saved: serde_json::Value = serde_json::from_str(&saved).expect("settings JSON");
         assert_eq!(saved["proxy"], "http://desktop:1234");
-        let rule = saved["experimental.permissions"]["resources"]
+        let rule = saved["experimental"]["permissions"]["resources"]
             .as_array()
             .expect("rules")
             .iter()
@@ -8010,7 +8012,7 @@ async fn managed_resource_snapshots_use_server_settings(
     fs.create_dir(paths::settings_file().parent().expect("settings directory"))
         .await
         .expect("create settings directory");
-    let initial = r#"{"proxy":"http://remote:1234","experimental.permissions":{"default":"allowed","resources":[]}}"#;
+    let initial = r#"{"proxy":"http://remote:1234","experimental":{"permissions":{"default":"allowed","resources":[]}}}"#;
     fs.insert_file(paths::settings_file(), initial.as_bytes().to_vec())
         .await;
     server_cx.update_global(|settings: &mut SettingsStore, cx| {
@@ -8044,7 +8046,7 @@ async fn managed_resource_snapshots_use_server_settings(
     .expect("valid settings");
     assert_eq!(persisted["proxy"], "http://remote:1234");
     assert_eq!(
-        persisted["experimental.permissions"],
+        persisted["experimental"]["permissions"],
         serde_json::to_value(store.read_with(server_cx, |store, _| store.permissions()))
             .expect("snapshot")
     );
