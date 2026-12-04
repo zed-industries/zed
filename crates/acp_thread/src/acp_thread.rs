@@ -10263,6 +10263,8 @@ mod tests {
             thread.entries[0].images()[0].clone()
         });
         cx.update(|window, cx| image.clone().get_render_image(window, cx));
+        thread.update(cx, |thread, cx| thread.truncate_entries(1, cx));
+        assert!(cx.read(|cx| image.is_asset_cached(cx)));
 
         drop(thread);
         cx.update(|_, _| {});
