@@ -497,24 +497,15 @@ impl ListState {
     ) {
         let state = &mut *self.0.borrow_mut();
 
-        let mut old_items = state.items.cursor::<Count>(());
-        let mut new_items = old_items.slice(&Count(old_range.start), Bias::Right);
-        old_items.seek_forward(&Count(old_range.end), Bias::Right);
-
         let mut spliced_count = 0;
-        new_items.extend(
-            focus_handles.into_iter().map(|focus_handle| {
-                spliced_count += 1;
-                ListItem::Unmeasured {
-                    size_hint: None,
-                    focus_handle,
-                }
-            }),
-            (),
-        );
-        new_items.append(old_items.suffix(), ());
-        drop(old_items);
-        state.items = new_items;
+        let replacements = focus_handles.into_iter().map(|focus_handle| {
+            spliced_count += 1;
+            ListItem::Unmeasured {
+                size_hint: None,
+                focus_handle,
+            }
+        });
+        state.items = replace_item_range(&state.items, old_range.clone(), replacements);
 
         if let Some(anchor) = state.scroll_anchor.as_mut() {
             if anchor.provisional && old_range.start <= anchor.position.item_ix {
@@ -829,6 +820,19 @@ impl ListState {
         let item_bounds = self.bounds_for_item(ix)?;
         Some(item_bounds.top() >= viewport_bounds.bottom())
     }
+}
+
+fn replace_item_range(
+    items: &SumTree<ListItem>,
+    range: Range<usize>,
+    replacements: impl IntoIterator<Item = ListItem>,
+) -> SumTree<ListItem> {
+    let mut cursor = items.cursor::<Count>(());
+    let mut result = cursor.slice(&Count(range.start), Bias::Right);
+    cursor.seek_forward(&Count(range.end), Bias::Right);
+    result.extend(replacements, ());
+    result.append(cursor.suffix(), ());
+    result
 }
 
 impl StateInner {
@@ -1203,12 +1207,7 @@ impl StateInner {
         }
 
         let measured_range = cursor.start().0..(cursor.start().0 + measured_items.len());
-        let mut cursor = old_items.cursor::<Count>(());
-        let mut new_items = cursor.slice(&Count(measured_range.start), Bias::Right);
-        new_items.extend(measured_items, ());
-        cursor.seek(&Count(measured_range.end), Bias::Right);
-        new_items.append(cursor.suffix(), ());
-        self.items = new_items;
+        self.items = replace_item_range(&old_items, measured_range, measured_items);
 
         // If follow_tail mode is on but the user scrolled away
         // (is_following is false), check whether the current scroll
