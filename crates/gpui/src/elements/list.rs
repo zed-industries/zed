@@ -881,14 +881,7 @@ impl StateInner {
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
         } else {
-            let (start, ..) =
-                self.items
-                    .find::<ListItemSummary, _>((), &Height(new_scroll_top), Bias::Right);
-            let scroll_top = ListOffset {
-                item_ix: start.count,
-                offset_in_item: new_scroll_top - start.height,
-            };
-            self.set_scroll_anchor(Some(scroll_top));
+            self.set_scroll_anchor(Some(self.list_offset_at_y(new_scroll_top)));
         }
 
         if delta.y > px(0.) {
@@ -937,6 +930,16 @@ impl StateInner {
             Bias::Right,
         );
         start.height + logical_scroll_top.offset_in_item
+    }
+
+    fn list_offset_at_y(&self, y: Pixels) -> ListOffset {
+        let (start, ..) = self
+            .items
+            .find::<ListItemSummary, _>((), &Height(y), Bias::Right);
+        ListOffset {
+            item_ix: start.count,
+            offset_in_item: y - start.height,
+        }
     }
 
     fn is_item_ready(&self, index: usize, cx: &App) -> bool {
@@ -1405,15 +1408,7 @@ impl StateInner {
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
         } else {
-            let (start, _, _) =
-                self.items
-                    .find::<ListItemSummary, _>((), &Height(new_scroll_top), Bias::Right);
-
-            let scroll_top = ListOffset {
-                item_ix: start.count,
-                offset_in_item: new_scroll_top - start.height,
-            };
-            self.set_scroll_anchor(Some(scroll_top));
+            self.set_scroll_anchor(Some(self.list_offset_at_y(new_scroll_top)));
         }
     }
 }
