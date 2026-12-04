@@ -6,7 +6,7 @@ use crate::{
     task_context::ContextProvider, with_parser,
 };
 use anyhow::{Context as _, Result, anyhow};
-use collections::{BTreeSet, FxHashMap, HashMap, HashSet, hash_map};
+use collections::{FxHashMap, HashMap, HashSet, hash_map};
 pub use language_core::{
     BinaryStatus, LanguageName, LanguageQueries, LanguageServerStatusUpdate, QueryFile,
     QueryFileContents, QueryFiles, ServerHealth,
@@ -1058,7 +1058,7 @@ impl LanguageRegistry {
         server_id: LanguageServerId,
         name: &LanguageServerName,
         binary: lsp::LanguageServerBinary,
-        workspace_folders: BTreeSet<lsp::Uri>,
+        workspace_folders: collections::BTreeSet<lsp::Uri>,
         cx: &mut gpui::AsyncApp,
     ) -> Option<lsp::LanguageServer> {
         let mut state = self.state.write();
