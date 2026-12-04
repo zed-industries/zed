@@ -37070,6 +37070,16 @@ fn test_run_indicators_after_edit_before_runnables_refresh(cx: &mut TestAppConte
         let rows =
             editor.active_run_indicators(Point::new(10, 0)..Point::new(15, 0), &snapshot, cx);
         assert_eq!(rows, HashSet::from_iter([DisplayRow(12), DisplayRow(15)]));
+
+        // After a refresh, rows are current and are looked up by row.
+        editor.clear_runnables(Some(buffer_id));
+        for row in [12, 15, 16] {
+            let anchor = new_snapshot.anchor_before(Point::new(row, 0));
+            editor.insert_runnables(&new_snapshot, (buffer_id, row), runnable(anchor), cx);
+        }
+        let rows =
+            editor.active_run_indicators(Point::new(12, 0)..Point::new(15, 0), &snapshot, cx);
+        assert_eq!(rows, HashSet::from_iter([DisplayRow(12), DisplayRow(15)]));
     });
 }
 

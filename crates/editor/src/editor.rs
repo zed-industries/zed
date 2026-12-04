@@ -4258,6 +4258,7 @@ impl Editor {
         snapshot: &EditorSnapshot,
         cx: &App,
     ) -> HashSet<DisplayRow> {
+        let mut scanned_buffers = HashSet::default();
         snapshot
             .buffer_snapshot()
             .range_to_buffer_ranges(range.start..range.end)
@@ -4265,7 +4266,8 @@ impl Editor {
             .flat_map(|(buffer, buffer_range, _)| {
                 let rows = buffer.offset_to_point(buffer_range.start.0).row
                     ..=buffer.offset_to_point(buffer_range.end.0).row;
-                self.runnables.runnables_in_rows(buffer, rows)
+                self.runnables
+                    .runnables_in_rows(buffer, rows, &mut scanned_buffers)
             })
             .filter_map(|tasks| {
                 let multibuffer_point = tasks.offset.to_point(&snapshot.buffer_snapshot());
