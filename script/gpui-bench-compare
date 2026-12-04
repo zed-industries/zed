@@ -50,6 +50,7 @@ import time
 TARGETS = (
     "randomized_element_tree",
     "realistic_ui",
+    "dashboard_table",
     "primitives",
     "inspector_render",
 )
@@ -73,6 +74,7 @@ CORE = {
         r"TextPanels/first populated installed font/panels/32$)"
     ),
     "realistic_ui": r"^RealisticUi/frame/",
+    "dashboard_table": r"^DashboardTable/frame/(refresh|hover|scroll)-(300|3000)$",
     # Overlapping paint cases, including the random ones with large paths and text,
     # primarily stress GPU overdraw, not draw ordering; GPU queue backpressure makes
     # their instruction counts vary by up to ~16% within a run.

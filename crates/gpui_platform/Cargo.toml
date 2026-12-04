@@ -53,6 +53,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "dashboard_table"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "realistic_ui"
 harness = false
 required-features = ["bench-support"]
