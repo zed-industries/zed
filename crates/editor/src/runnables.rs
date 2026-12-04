@@ -6,7 +6,7 @@ use gpui::{
     App, AppContext as _, AsyncWindowContext, ClickEvent, Context, Entity, Focusable as _,
     MouseButton, Task, Window,
 };
-use language::{Buffer, BufferRow, Runnable};
+use language::{Buffer, BufferRow, BufferSnapshot, Runnable};
 use lsp::LanguageServerName;
 use multi_buffer::{Anchor, BufferOffset, MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
 use project::{Location, Project, TaskSourceKind, project_settings::ProjectSettings};
@@ -47,10 +47,20 @@ impl RunnableData {
         self.runnables.get(&buffer_id)?.1.get(&buffer_row)
     }
 
-    pub fn all_runnables(&self) -> impl Iterator<Item = &RunnableTasks> {
-        self.runnables
-            .values()
-            .flat_map(|(_, tasks)| tasks.values())
+    pub fn runnables_in_rows(
+        &self,
+        buffer: &BufferSnapshot,
+        rows: std::ops::RangeInclusive<BufferRow>,
+    ) -> impl Iterator<Item = &RunnableTasks> {
+        let entry = self.runnables.get(&buffer.remote_id());
+        // Rows match the buffer only at the version they were computed for.
+        let rows = match entry {
+            Some((version, _)) if buffer.version().changed_since(version) => 0..=BufferRow::MAX,
+            _ => rows,
+        };
+        entry
+            .into_iter()
+            .flat_map(move |(_, tasks)| tasks.range(rows.clone()).map(|(_, tasks)| tasks))
     }
 
     pub fn task_status(
@@ -299,7 +309,7 @@ impl Editor {
 
             let rows = Self::runnable_rows(
                 project,
-                multi_buffer_snapshot,
+                multi_buffer_snapshot.clone(),
                 prefer_lsp && !lsp_tasks_by_rows.is_empty(),
                 new_rows,
                 cx.clone(),
@@ -311,31 +321,14 @@ impl Editor {
                         editor.clear_runnables(Some(buffer_id));
                     }
 
-                    for ((buffer_id, row), mut new_tasks) in rows {
-                        let Some(buffer) = editor.buffer().read(cx).buffer(buffer_id) else {
-                            continue;
-                        };
-
-                        if let Some(lsp_tasks) = lsp_tasks_by_rows.remove(&(buffer_id, row)) {
+                    for (key, mut new_tasks) in rows {
+                        if let Some(lsp_tasks) = lsp_tasks_by_rows.remove(&key) {
                             new_tasks.templates.extend(lsp_tasks.templates);
                         }
-                        editor.insert_runnables(
-                            buffer_id,
-                            buffer.read(cx).version(),
-                            row,
-                            new_tasks,
-                        );
+                        editor.insert_runnables(&multi_buffer_snapshot, key, new_tasks, cx);
                     }
-                    for ((buffer_id, row), new_tasks) in lsp_tasks_by_rows {
-                        let Some(buffer) = editor.buffer().read(cx).buffer(buffer_id) else {
-                            continue;
-                        };
-                        editor.insert_runnables(
-                            buffer_id,
-                            buffer.read(cx).version(),
-                            row,
-                            new_tasks,
-                        );
+                    for (key, new_tasks) in lsp_tasks_by_rows {
+                        editor.insert_runnables(&multi_buffer_snapshot, key, new_tasks, cx);
                     }
                 })
                 .ok();
@@ -700,18 +693,34 @@ impl Editor {
             }))
     }
 
-    fn insert_runnables(
+    /// Inserts tasks keyed by a row of `snapshot`, the snapshot the row was computed against.
+    pub(crate) fn insert_runnables(
         &mut self,
-        buffer: BufferId,
-        version: Global,
-        row: BufferRow,
+        snapshot: &MultiBufferSnapshot,
+        (buffer_id, row): (BufferId, BufferRow),
         new_tasks: RunnableTasks,
+        cx: &App,
     ) {
-        let (old_version, tasks) = self.runnables.runnables.entry(buffer).or_default();
-        if !old_version.changed_since(&version) {
-            *old_version = version;
-            tasks.insert(row, new_tasks);
+        if self.buffer.read(cx).buffer(buffer_id).is_none() {
+            return;
         }
+        // The buffer may have changed since the row was computed.
+        let Some(version) = snapshot
+            .buffer_for_id(buffer_id)
+            .map(|buffer| buffer.version())
+        else {
+            return;
+        };
+        let (old_version, tasks) = self.runnables.runnables.entry(buffer_id).or_default();
+        if old_version.changed_since(version) {
+            return;
+        }
+        // Keep the oldest version of the stored rows: `runnables_in_rows` trusts rows only while
+        // the buffer is still at that version.
+        if tasks.is_empty() {
+            *old_version = version.clone();
+        }
+        tasks.insert(row, new_tasks);
     }
 
     fn runnable_rows(

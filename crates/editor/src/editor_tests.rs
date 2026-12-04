@@ -37032,6 +37032,48 @@ async fn test_find_enclosing_node_with_task(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_run_indicators_after_edit_before_runnables_refresh(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let buffer = cx.new(|cx| Buffer::local("a\n".repeat(20), cx));
+    let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| build_editor(multi_buffer, window, cx));
+
+    _ = editor.update(cx, |editor, window, cx| {
+        let buffer_id = buffer.read(cx).remote_id();
+        let runnable = |offset| RunnableTasks {
+            templates: Vec::new(),
+            offset,
+            column: 0,
+            extra_variables: HashMap::default(),
+            context_range: BufferOffset(0)..BufferOffset(0),
+        };
+
+        // A refresh can store rows computed before an edit.
+        let old_snapshot = editor.buffer().read(cx).snapshot(cx);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "\n".repeat(10))], None, cx)
+        });
+        let anchor = old_snapshot.anchor_before(Point::new(2, 0));
+        editor.insert_runnables(&old_snapshot, (buffer_id, 2), runnable(anchor), cx);
+
+        let snapshot = editor.snapshot(window, cx);
+        let rows =
+            editor.active_run_indicators(Point::new(10, 0)..Point::new(15, 0), &snapshot, cx);
+        assert_eq!(rows, HashSet::from_iter([DisplayRow(12)]));
+
+        // Rows of the current version don't make the older rows current.
+        let new_snapshot = editor.buffer().read(cx).snapshot(cx);
+        let anchor = new_snapshot.anchor_before(Point::new(15, 0));
+        editor.insert_runnables(&new_snapshot, (buffer_id, 15), runnable(anchor), cx);
+
+        let snapshot = editor.snapshot(window, cx);
+        let rows =
+            editor.active_run_indicators(Point::new(10, 0)..Point::new(15, 0), &snapshot, cx);
+        assert_eq!(rows, HashSet::from_iter([DisplayRow(12), DisplayRow(15)]));
+    });
+}
+
+#[gpui::test]
 async fn test_toggle_code_actions_build_tasks_context_error_notifies(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

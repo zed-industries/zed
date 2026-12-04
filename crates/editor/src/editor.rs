@@ -4258,8 +4258,15 @@ impl Editor {
         snapshot: &EditorSnapshot,
         cx: &App,
     ) -> HashSet<DisplayRow> {
-        self.runnables
-            .all_runnables()
+        snapshot
+            .buffer_snapshot()
+            .range_to_buffer_ranges(range.start..range.end)
+            .into_iter()
+            .flat_map(|(buffer, buffer_range, _)| {
+                let rows = buffer.offset_to_point(buffer_range.start.0).row
+                    ..=buffer.offset_to_point(buffer_range.end.0).row;
+                self.runnables.runnables_in_rows(buffer, rows)
+            })
             .filter_map(|tasks| {
                 let multibuffer_point = tasks.offset.to_point(&snapshot.buffer_snapshot());
                 if multibuffer_point < range.start || multibuffer_point > range.end {
