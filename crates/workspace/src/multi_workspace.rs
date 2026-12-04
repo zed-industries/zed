@@ -324,6 +324,11 @@ pub struct ProjectGroupState {
     pub expanded: bool,
 }
 
+struct PendingRestoreState {
+    placeholder_id: EntityId,
+    state: MultiWorkspaceState,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RemovalIntent {
     KeepProject,
@@ -344,6 +349,7 @@ pub struct MultiWorkspace {
     window_id: WindowId,
     held: Vec<HeldWorkspace>,
     project_groups: Vec<ProjectGroupState>,
+    pending_restore: Option<PendingRestoreState>,
     /// Source of truth for which workspace is presented in this window, shared
     /// with each member `Workspace` so they can tell whether they own the
     /// platform window's title and edited indicator. This only exists to prevent
@@ -418,6 +424,7 @@ impl MultiWorkspace {
             sidebar_overlay: None,
             pending_bindings_popup: None,
             pending_removal_tasks: Vec::new(),
+            pending_restore: None,
             _serialize_task: None,
             _subscriptions: vec![release_subscription, settings_subscription],
             previous_focus_handle: None,
@@ -827,7 +834,7 @@ impl MultiWorkspace {
 
     /// Ensures `workspace` has a row in `held`, registering it on first
     /// insert, and returns the row's index.
-    fn hold(
+    pub(crate) fn hold(
         &mut self,
         workspace: Entity<Workspace>,
         window: &Window,
@@ -908,22 +915,18 @@ impl MultiWorkspace {
         groups: Vec<SerializedProjectGroupState>,
         _cx: &mut Context<Self>,
     ) {
-        let mut restored: Vec<ProjectGroupState> = Vec::new();
-        for SerializedProjectGroupState { key, expanded } in groups {
-            if key.path_list().paths().is_empty() {
-                continue;
-            }
-            if restored.iter().any(|group| group.key == key) {
-                continue;
-            }
-            restored.push(ProjectGroupState { key, expanded });
-        }
-        for existing in std::mem::take(&mut self.project_groups) {
-            if !restored.iter().any(|group| group.key == existing.key) {
-                restored.push(existing);
-            }
-        }
-        self.project_groups = restored;
+        // REVIEW: Saved groups keep their order and expansion state. A group created while the
+        // placeholder was visible still belongs in the sidebar if it has no saved counterpart.
+        let mut seen = collections::HashSet::default();
+        self.project_groups = groups
+            .into_iter()
+            .filter(|group| !group.key.path_list().is_empty())
+            .map(
+                |SerializedProjectGroupState { key, expanded }| ProjectGroupState { key, expanded },
+            )
+            .chain(std::mem::take(&mut self.project_groups))
+            .filter(|group| seen.insert(group.key.clone()))
+            .collect();
     }
 
     pub fn replace_project_group(
@@ -1479,7 +1482,21 @@ impl MultiWorkspace {
             .map_or(0, |max| max + 1);
         self.held[displayed].activated_at = Some(stamp);
 
-        if !should_retain_workspaces && !old_active_was_retained {
+        // REVIEW: Only local projects can take over edits from the local placeholder. An occupied
+        // placeholder stays in its own local window when a remote project restores.
+        if self.is_restore_placeholder(&old_active_workspace)
+            && old_active_workspace.read(cx).database_id().is_none()
+            && workspace.read(cx).project().read(cx).is_local()
+        {
+            Self::move_placeholder_edits(&old_active_workspace, &workspace, window, cx);
+        }
+
+        // REVIEW: The destination panels may still be loading. Detaching now can drop the last
+        // reference to a running terminal and shut down its shell.
+        if !should_retain_workspaces
+            && !old_active_was_retained
+            && !self.is_restore_placeholder(&old_active_workspace)
+        {
             self.detach_workspace(&old_active_workspace, cx);
         }
 
@@ -1495,6 +1512,142 @@ impl MultiWorkspace {
         self.serialize(cx);
         self.focus_active_workspace(window, cx);
         cx.notify();
+    }
+
+    fn move_placeholder_edits(
+        placeholder: &Entity<Workspace>,
+        restored: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let placeholder = placeholder.read(cx);
+        let active_item_id = placeholder.active_item(cx).map(|item| item.item_id());
+        // REVIEW: Move the existing item handles so edits, selections, and undo history survive.
+        let edits = placeholder
+            .panes()
+            .iter()
+            .flat_map(|pane| {
+                pane.read(cx)
+                    .items()
+                    .filter(|item| item.is_dirty(cx))
+                    .map(|item| (pane.clone(), item.boxed_clone()))
+            })
+            .collect::<Vec<_>>();
+        let destination = restored.read(cx).active_pane().clone();
+        for (pane, item) in edits {
+            let item_id = item.item_id();
+            pane.update(cx, |pane, cx| {
+                pane.remove_item(item_id, false, false, window, cx)
+            });
+            destination.update(cx, |pane, cx| {
+                pane.append_restored_item(item, active_item_id == Some(item_id), window, cx);
+            });
+        }
+    }
+
+    pub(crate) fn set_pending_restore(&mut self, state: MultiWorkspaceState) {
+        self.pending_restore = Some(PendingRestoreState {
+            placeholder_id: self.active_workspace_id.get(),
+            state,
+        });
+    }
+
+    pub(crate) fn has_pending_restore(&self) -> bool {
+        self.pending_restore.is_some()
+    }
+
+    pub fn is_active_restore_placeholder(&self) -> bool {
+        self.is_restore_placeholder(self.workspace())
+    }
+
+    pub fn activate_restored_workspace(
+        &mut self,
+        restored: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.workspace() == &restored {
+            return true;
+        }
+
+        if self.is_active_restore_placeholder() {
+            self.activate(restored, None, window, cx);
+            return true;
+        }
+
+        // A user-selected workspace now owns the window. Drop the unused restore
+        // candidate, but preserve it if the user already adopted it.
+        if let Some(index) = self.held_index(&restored)
+            && self.held[index].activated_at.is_none()
+            && !self.held[index].pinned
+        {
+            self.detach_workspace(&restored, cx);
+        }
+
+        false
+    }
+
+    pub(super) fn restore_state_for_occupied_placeholder(
+        &self,
+        cx: &App,
+    ) -> Option<&MultiWorkspaceState> {
+        let pending = self.pending_restore.as_ref()?;
+        let workspace = self.workspace().read(cx);
+        (pending.placeholder_id == self.active_workspace_id.get()
+            && workspace.database_id().is_none()
+            && (workspace.items(cx).any(|item| item.is_dirty(cx)) || workspace.has_dock_items(cx)))
+        .then_some(&pending.state)
+    }
+
+    fn is_restore_placeholder(&self, workspace: &Entity<Workspace>) -> bool {
+        self.pending_restore
+            .as_ref()
+            .is_some_and(|pending| pending.placeholder_id == workspace.entity_id())
+    }
+
+    fn inactive_restore_placeholder(&self) -> Option<&Entity<Workspace>> {
+        self.workspaces().find(|workspace| {
+            *workspace != self.workspace() && self.is_restore_placeholder(workspace)
+        })
+    }
+
+    pub(super) fn panels_task_for_restore(
+        &self,
+        cx: &App,
+    ) -> Option<futures::future::Shared<Task<()>>> {
+        let placeholder = self.inactive_restore_placeholder()?;
+        if placeholder.read(cx).has_dock_items(cx) {
+            self.workspace().read(cx).panels_task()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn finish_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_restore.is_none() || self.is_restore_placeholder(self.workspace()) {
+            return;
+        }
+
+        if let Some(placeholder) = self.inactive_restore_placeholder().cloned() {
+            // REVIEW: Even an "empty" workspace can have live dock items, since is_empty
+            // only checks center panes and visible worktrees.
+            self.workspace().update(cx, |workspace, cx| {
+                workspace.restore_placeholder_dock_items(&placeholder, window, cx);
+            });
+            let state = placeholder.read(cx);
+            if (state.database_id().is_none() && state.is_empty(cx))
+                || (!self.multi_workspace_enabled(cx) && !self.is_workspace_retained(&placeholder))
+            {
+                self.detach_workspace(&placeholder, cx);
+            }
+        }
+
+        self.clear_pending_restore(cx);
+    }
+
+    pub(super) fn clear_pending_restore(&mut self, cx: &mut Context<Self>) {
+        self.pending_restore = None;
+        self.serialize(cx);
     }
 
     /// Promotes the currently active workspace to persistent if it is
@@ -1520,7 +1673,7 @@ impl MultiWorkspace {
 
         let displayed_workspace = self.workspace().clone();
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
-            if workspace != displayed_workspace {
+            if workspace != displayed_workspace && !self.is_restore_placeholder(&workspace) {
                 self.detach_workspace(&workspace, cx);
             }
         }
@@ -1573,6 +1726,11 @@ impl MultiWorkspace {
     }
 
     pub fn serialize(&mut self, cx: &mut Context<Self>) {
+        // REVIEW: The placeholder has only provisional state. Wait for the saved sidebar and
+        // project groups to be applied before writing the live window state.
+        if self.pending_restore.is_some() {
+            return;
+        }
         self._serialize_task = Some(cx.spawn(async move |this, cx| {
             let Ok(task) = this.update(cx, |this, cx| this.serialize_now(cx)) else {
                 return;
@@ -1582,21 +1740,25 @@ impl MultiWorkspace {
     }
 
     fn serialize_now(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
-        let state = MultiWorkspaceState {
-            active_workspace_id: self.workspace().read(cx).database_id(),
-            project_groups: self
-                .project_groups
-                .iter()
-                .map(|group| {
-                    crate::persistence::model::SerializedProjectGroup::from_group(
-                        &group.key,
-                        group.expanded,
-                    )
-                })
-                .collect::<Vec<_>>(),
-            sidebar_open: self.sidebar_open,
-            sidebar_state: self.sidebar.as_ref().and_then(|s| s.serialized_state(cx)),
-        };
+        let state = self
+            .pending_restore
+            .as_ref()
+            .map(|pending| pending.state.clone())
+            .unwrap_or_else(|| MultiWorkspaceState {
+                active_workspace_id: self.workspace().read(cx).database_id(),
+                project_groups: self
+                    .project_groups
+                    .iter()
+                    .map(|group| {
+                        crate::persistence::model::SerializedProjectGroup::from_group(
+                            &group.key,
+                            group.expanded,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                sidebar_open: self.sidebar_open,
+                sidebar_state: self.sidebar.as_ref().and_then(|s| s.serialized_state(cx)),
+            });
         let window_id = self.window_id;
         let kvp = db::kvp::KeyValueStore::global(cx);
         async move {
@@ -1609,7 +1771,25 @@ impl MultiWorkspace {
     pub fn flush_serialization(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self._serialize_task.take();
         let serialization = self.serialize_now(cx);
-        cx.spawn(async move |_, _| serialization.await)
+        // REVIEW: If the user quits mid-restore, carry the saved workspace forward under the
+        // placeholder's current session and window IDs so the next launch can retry it.
+        let pending_binding = self.pending_restore.as_ref().and_then(|pending| {
+            Some((
+                pending.state.active_workspace_id?,
+                self.workspace().read(cx).session_id(),
+            ))
+        });
+        let db = crate::WorkspaceDb::global(cx);
+        let window_id = self.window_id.as_u64();
+
+        cx.spawn(async move |_, _| {
+            if let Some((workspace_id, session_id)) = pending_binding {
+                db.set_session_binding(workspace_id, session_id, Some(window_id))
+                    .await
+                    .log_err();
+            }
+            serialization.await;
+        })
     }
 
     pub fn flush_pending_serialization(

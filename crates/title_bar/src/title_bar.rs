@@ -253,9 +253,17 @@ impl Render for TitleBar {
 
         let mut children = <ArrayVec<_, 5>>::new();
 
-        let mut project_name = None;
+        // REVIEW: The custom title bar renders before any worktree exists. Give it
+        // the saved project name that the native title uses during the same interval.
+        let mut project_name = self.workspace.upgrade().and_then(|workspace| {
+            workspace
+                .read(cx)
+                .placeholder_project_name()
+                .map(SharedString::from)
+        });
         let mut repository = None;
         let mut linked_worktree_name = None;
+
         if let Some(worktree) = self.effective_active_worktree(cx) {
             let path_style = worktree.read(cx).path_style();
             repository = self.get_repository_for_worktree(&worktree, path_style, cx);

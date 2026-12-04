@@ -128,6 +128,9 @@ pub async fn open_remote_project(
     cx: &mut AsyncApp,
 ) -> Result<WindowHandle<MultiWorkspace>> {
     let created_new_window = open_options.requesting_window.is_none();
+    // REVIEW: Startup has already chosen the front window. Reuse paths and new
+    // connections both need this option so a background restore stays in the background.
+    let focus = open_options.focus.unwrap_or(true);
 
     let existing = find_existing_workspace(
         &paths,
@@ -152,7 +155,9 @@ pub async fn open_remote_project(
         });
         if let Some(reconnecting_client) = reconnecting_client {
             existing_window.update(cx, |multi_workspace, window, cx| {
-                window.activate_window();
+                if focus {
+                    window.activate_window();
+                }
                 multi_workspace.activate(existing_workspace.clone(), None, window, cx);
             })?;
             wait_while_reconnecting(&reconnecting_client, cx).await;
@@ -173,7 +178,9 @@ pub async fn open_remote_project(
 
             let open_results = existing_window
                 .update(cx, |multi_workspace, window, cx| {
-                    window.activate_window();
+                    if focus {
+                        window.activate_window();
+                    }
                     multi_workspace.activate(existing_workspace.clone(), None, window, cx);
                     existing_workspace.update(cx, |workspace, cx| {
                         workspace.open_paths(
@@ -232,23 +239,11 @@ pub async fn open_remote_project(
         let mut options =
             cx.update(|cx| (app_state.build_window_options)(workspace_position.display, cx));
         options.window_bounds = workspace_position.window_bounds;
+        options.focus &= focus;
 
         let window = cx.open_window(options, |window, cx| {
-            let project = project::Project::local(
-                app_state.client.clone(),
-                app_state.node_runtime.clone(),
-                app_state.user_store.clone(),
-                app_state.languages.clone(),
-                app_state.fs.clone(),
-                None,
-                project::LocalProjectFlags {
-                    init_worktree_trust: false,
-                    ..Default::default()
-                },
-                cx,
-            );
             let workspace = cx.new(|cx| {
-                let mut workspace = Workspace::new(None, project, app_state.clone(), window, cx);
+                let mut workspace = Workspace::new_placeholder(app_state.clone(), window, cx);
                 workspace.centered_layout = workspace_position.centered_layout;
                 workspace
             });
@@ -267,7 +262,9 @@ pub async fn open_remote_project(
             let connection_options = connection_options.clone();
             let initial_workspace = initial_workspace.clone();
             move |_multi_workspace: &mut MultiWorkspace, window, cx| {
-                window.activate_window();
+                if focus {
+                    window.activate_window();
+                }
                 initial_workspace.update(cx, |workspace, cx| {
                     workspace.hide_modal(window, cx);
                     workspace.toggle_modal(window, cx, |window, cx| {
@@ -371,6 +368,7 @@ pub async fn open_remote_project(
                     delegate.clone(),
                     app_state.clone(),
                     paths.clone(),
+                    focus,
                     cx,
                 )
             })
@@ -426,8 +424,11 @@ pub async fn open_remote_project(
                 });
             }
 
-            Ok((_, items)) => {
+            // REVIEW: If the user started editing or opened a terminal during the
+            // connection, the remote project may have restored into a separate window.
+            Ok((window, items)) => {
                 navigate_to_positions(&window, items, &paths_with_positions, cx);
+                return Ok(window);
             }
         }
 
@@ -914,6 +915,196 @@ mod tests {
         drop(connect_guard);
 
         (opts, headless)
+    }
+
+    #[gpui::test]
+    async fn test_open_remote_project_without_refocusing(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let (connection_options, _headless) = init_remote_server(cx, server_cx).await;
+        let window = cx.add_window(|window, _| {
+            window.activate_window();
+            gpui::Empty
+        });
+        cx.run_until_parked();
+
+        let mut async_cx = cx.to_async();
+        let mut remote_window = None;
+        for _ in 0..2 {
+            let opened_window = open_remote_project(
+                connection_options.clone(),
+                vec![PathBuf::from(path!("/project"))],
+                app_state.clone(),
+                OpenOptions {
+                    focus: Some(false),
+                    ..Default::default()
+                },
+                &mut async_cx,
+            )
+            .await
+            .expect("remote workspace should open");
+            cx.run_until_parked();
+            assert_eq!(cx.read(|cx| cx.active_window()), Some(window.into()));
+            if let Some(previous_window) = remote_window {
+                assert_eq!(opened_window, previous_window);
+            }
+            opened_window
+                .read_with(cx, |multi_workspace, cx| {
+                    assert!(
+                        multi_workspace
+                            .workspace()
+                            .read(cx)
+                            .project()
+                            .read(cx)
+                            .is_remote()
+                    );
+                })
+                .expect("remote window should exist");
+            remote_window = Some(opened_window);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_startup_restore_preserves_remote_placeholder_buffer_edits(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        check_remote_restore_preserves_local_placeholder(cx, server_cx, true).await;
+    }
+
+    #[gpui::test]
+    async fn test_startup_restore_preserves_remote_placeholder_dock_items(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        check_remote_restore_preserves_local_placeholder(cx, server_cx, false).await;
+    }
+
+    async fn check_remote_restore_preserves_local_placeholder(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+        with_draft: bool,
+    ) {
+        use workspace::{
+            dock::{DockPosition, test::TestPanel},
+            item::test::TestItem,
+        };
+
+        let app_state = init_test(cx);
+        let (connection_options, _headless) = init_remote_server(cx, server_cx).await;
+        let paths = vec![PathBuf::from(path!("/project"))];
+        let saved = workspace::SerializedMultiWorkspace {
+            active_workspace: workspace::SessionWorkspace {
+                workspace_id: workspace::WorkspaceId::from_i64(0),
+                location: workspace::SerializedWorkspaceLocation::Remote(
+                    connection_options.clone(),
+                ),
+                paths: workspace::PathList::new(&paths),
+                window_id: None,
+            },
+            state: Default::default(),
+        };
+        let placeholder = cx
+            .update(|cx| workspace::create_workspace_window(&saved, app_state.clone(), cx))
+            .unwrap();
+        placeholder
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        let editor = if with_draft {
+            let editor = placeholder
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.workspace().update(cx, |workspace, cx| {
+                        Editor::new_in_workspace(workspace, window, cx)
+                    })
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            placeholder
+                .update(cx, |_, window, cx| {
+                    editor.update(cx, |editor, cx| editor.insert("local draft", window, cx));
+                })
+                .unwrap();
+            Some(editor)
+        } else {
+            placeholder
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.workspace().update(cx, |workspace, cx| {
+                        let pane = cx.new(|cx| {
+                            workspace::Pane::new(
+                                workspace.weak_handle(),
+                                workspace.project().clone(),
+                                Default::default(),
+                                None,
+                                Box::new(workspace::NewFile),
+                                false,
+                                window,
+                                cx,
+                            )
+                        });
+                        pane.update(cx, |pane, cx| {
+                            let item = cx.new(TestItem::new);
+                            pane.add_item(Box::new(item), false, false, None, window, cx);
+                        });
+                        let panel = cx.new(|cx| {
+                            let mut panel = TestPanel::new(DockPosition::Bottom, 0, cx);
+                            panel.pane = Some(pane);
+                            panel
+                        });
+                        workspace.add_panel(panel, window, cx);
+                    });
+                })
+                .unwrap();
+            None
+        };
+        let remote_window = open_remote_project(
+            connection_options,
+            paths,
+            app_state,
+            OpenOptions {
+                requesting_window: Some(placeholder),
+                focus: Some(false),
+                ..Default::default()
+            },
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        workspace::finish_workspace_restore(remote_window, &mut cx.to_async())
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_ne!(placeholder, remote_window);
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(placeholder.into()));
+        assert!(
+            remote_window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .project()
+                        .read(cx)
+                        .is_remote()
+                })
+                .unwrap()
+        );
+        placeholder
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert!(workspace.database_id().is_some());
+                assert!(workspace.project().read(cx).is_local());
+                if let Some(editor) = editor {
+                    assert_eq!(workspace.active_item_as::<Editor>(cx), Some(editor.clone()));
+                    assert_eq!(editor.read(cx).text(cx), "local draft");
+                } else {
+                    let panel = workspace.panel::<TestPanel>(cx).unwrap();
+                    let pane = panel.read(cx).pane.as_ref().unwrap();
+                    assert_eq!(pane.read(cx).items_len(), 1);
+                }
+            })
+            .unwrap();
     }
 
     #[gpui::test]

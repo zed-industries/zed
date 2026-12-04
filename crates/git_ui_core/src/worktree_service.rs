@@ -1240,10 +1240,12 @@ async fn open_worktree_workspace(
     remote_connection::dismiss_connection_modal(&modal_workspace, cx);
     let new_workspace = result?;
 
-    let panels_task = new_workspace.update(cx, |workspace, _cx| workspace.take_panels_task());
+    // REVIEW: Startup restoration may be waiting on the same panel initialization.
+    // Keep its task in the workspace so either caller can still await it.
+    let panels_task = new_workspace.read_with(cx, |workspace, _| workspace.panels_task());
 
     if let Some(task) = panels_task {
-        task.await.log_err();
+        task.await;
     }
 
     new_workspace

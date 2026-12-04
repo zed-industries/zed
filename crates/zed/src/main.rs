@@ -75,9 +75,10 @@ use util::{
 use uuid::Uuid;
 use workspace::{
     AppState, MultiWorkspace, PathList, SerializedWorkspaceLocation, SessionWorkspace, Toast,
-    WorkspaceSettings, WorkspaceStore,
+    WorkspaceSettings, WorkspaceStore, apply_restored_multiworkspace_state,
+    create_workspace_window,
     notifications::{NotificationId, NotifyResultExt},
-    restore_multiworkspace,
+    restore_local_workspace_in_window,
 };
 use zed::{
     OpenListener, OpenRequest, RawOpenRequest, app_menus, build_window_options,
@@ -968,13 +969,8 @@ fn main() {
             }),
         };
 
-        let (first_window_tx, first_window_rx) = oneshot::channel::<()>();
-        let first_window_tx = Rc::new(RefCell::new(Some(first_window_tx)));
-        let _first_window_subscription = cx.observe_new::<MultiWorkspace>(move |_, _, _| {
-            if runs_full_restore && let Some(tx) = first_window_tx.borrow_mut().take() {
-                tx.send(()).ok();
-            }
-        });
+        let (first_workspace_ready, workspace_observer) =
+            observe_first_ready_workspace(runs_full_restore, cx);
 
         let restore_finished = cx.background_spawn(restore_task).shared();
 
@@ -999,15 +995,16 @@ fn main() {
         component_preview::init(app_state.clone(), cx);
 
         cx.spawn(async move |cx| {
-            let _first_window_subscription = _first_window_subscription;
-            let first_window_placed = first_window_rx.shared();
+            let _workspace_observer = workspace_observer;
+            let first_workspace_ready = first_workspace_ready.shared();
+
             while let Some(urls) = open_rx.next().await {
                 // On a macOS cold launch, `zed <path>` arrives here after startup already
-                // began restoring the session, so wait for a restored window to exist before
-                // matching. Otherwise this open sees no windows and spawns a redundant one (#61346).
+                // began restoring the session. Wait until a restored workspace can match its
+                // project roots, or the request can create a redundant window (#61346).
                 futures::select_biased! {
                     _ = restore_finished.clone() => {}
-                    _ = first_window_placed.clone() => {}
+                    _ = first_workspace_ready.clone() => {}
                 }
                 cx.update(|cx| {
                     if let Some(request) = OpenRequest::parse(urls, cx).log_err() {
@@ -1018,6 +1015,40 @@ fn main() {
         })
         .detach();
     });
+}
+
+fn observe_first_ready_workspace(
+    runs_full_restore: bool,
+    cx: &App,
+) -> (oneshot::Receiver<()>, gpui::Subscription) {
+    let (sender, ready) = oneshot::channel();
+    let sender = Rc::new(RefCell::new(Some(sender)));
+    let subscription = cx.observe_new::<MultiWorkspace>(move |multi_workspace, _, cx| {
+        if !runs_full_restore || sender.borrow().is_none() {
+            return;
+        }
+        if multi_workspace.database_id(cx).is_some() {
+            if let Some(sender) = sender.borrow_mut().take() {
+                sender.send(()).ok();
+            }
+        } else {
+            // REVIEW: Startup placeholders are visible before their saved roots
+            // exist. Release queued requests when the real workspace takes over.
+            let sender = sender.clone();
+            cx.subscribe_self(move |multi_workspace, event, cx| {
+                if matches!(
+                    event,
+                    workspace::MultiWorkspaceEvent::ActiveWorkspaceChanged { .. }
+                ) && multi_workspace.database_id(cx).is_some()
+                    && let Some(sender) = sender.borrow_mut().take()
+                {
+                    sender.send(()).ok();
+                }
+            })
+            .detach();
+        }
+    });
+    (ready, subscription)
 }
 
 const STARTUP_RESTORE_WAIT: Duration = Duration::from_secs(5);
@@ -1317,6 +1348,7 @@ async fn restore_local_windows(
             let fs = fs.clone();
             async move |cx| {
                 let mut multi_workspaces = restorable_workspaces(cx, &app_state).await?;
+                multi_workspaces.reverse();
                 if requested.joins_restored_windows {
                     multi_workspaces.sort_by_key(|multi_workspace| {
                         let roots = multi_workspace.active_workspace.paths.paths();
@@ -1360,7 +1392,7 @@ async fn restore_local_windows(
             })
         });
         let restoring =
-            cx.update(|cx| workspace::open_saved_workspace(&saved, app_state.clone(), true, cx));
+            cx.update(|cx| workspace::open_saved_workspace(&saved, app_state.clone(), cx));
         drop(project_created);
         let mut restoring = restoring
             .then({
@@ -1369,7 +1401,9 @@ async fn restore_local_windows(
                 let workspace_id = saved.workspace_id;
                 async move |window| {
                     let window = window?;
-                    workspace::restore_native_window_state(window, workspace_id, &mut cx);
+                    cx.update(|cx| {
+                        workspace::restore_native_window_state(window, workspace_id, cx);
+                    });
                     workspace::apply_restored_multiworkspace_state(window, &state, fs, &mut cx)
                         .await;
                     anyhow::Ok(window)
@@ -1480,23 +1514,28 @@ fn restore_errors_message(error_count: usize) -> String {
     }
 }
 
-fn show_toast_in_active_workspace(message: &str, cx: &mut App) -> bool {
-    if let Some(window) = cx.active_window()
-        && let Some(multi_workspace) = window.downcast::<MultiWorkspace>()
-    {
-        multi_workspace
-            .update(cx, |multi_workspace, _, cx| {
-                multi_workspace.workspace().update(cx, |workspace, cx| {
-                    workspace.show_toast(
-                        Toast::new(NotificationId::unique::<()>(), message.to_string()),
-                        cx,
-                    )
-                });
-            })
-            .ok();
-        return true;
+fn show_toast_in_active_workspace(message: &str, cx: &mut App) {
+    if let Some(window) = cx.active_window().and_then(|window| window.downcast()) {
+        show_toast_in_workspace(window, message, cx);
     }
-    false
+}
+
+fn show_toast_in_workspace(
+    window: WindowHandle<MultiWorkspace>,
+    message: &str,
+    cx: &mut App,
+) -> bool {
+    window
+        .update(cx, |multi_workspace, _, cx| {
+            multi_workspace.workspace().update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    Toast::new(NotificationId::unique::<()>(), message.to_owned()),
+                    cx,
+                );
+            });
+        })
+        .log_err()
+        .is_some()
 }
 
 fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut App) {
@@ -1538,13 +1577,13 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                     let multi_workspace =
                         workspace::get_any_active_multi_workspace(app_state, cx.clone()).await?;
 
-                    let panels_task = multi_workspace.update(cx, |multi_workspace, _, cx| {
-                        multi_workspace
-                            .workspace()
-                            .update(cx, |workspace, _| workspace.take_panels_task())
+                    // REVIEW: The deep link needs the agent panel to exist before
+                    // sending its prompt. Startup can be awaiting this same task.
+                    let panels_task = multi_workspace.read_with(cx, |multi_workspace, cx| {
+                        multi_workspace.workspace().read(cx).panels_task()
                     })?;
                     if let Some(task) = panels_task {
-                        task.await.log_err();
+                        task.await;
                     }
 
                     multi_workspace.update(cx, |multi_workspace, window, cx| {
@@ -1919,17 +1958,57 @@ pub(crate) async fn restore_or_create_workspace(
     cx: &mut AsyncApp,
 ) -> Result<()> {
     let kvp = cx.update(|cx| KeyValueStore::global(cx));
+    let mut pending_restore_error = None;
+
     if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
         let mut error_count = 0;
-        for multi_workspace in multi_workspaces {
-            let result = match &multi_workspace.active_workspace.location {
-                SerializedWorkspaceLocation::Local => {
-                    restore_multiworkspace(multi_workspace, app_state.clone(), cx)
-                        .await
-                        .map(|_| ())
+
+        let created_windows = cx.update(|cx| {
+            let mut created_windows = Vec::with_capacity(multi_workspaces.len());
+
+            // REVIEW: The session stores windows front-to-back, but showing an unfocused window can
+            // still raise it. Creating back-to-front preserves the background stack even if
+            // native restoration is skipped because the saved display is disconnected.
+            for multi_workspace in multi_workspaces.into_iter().rev() {
+                match create_workspace_window(&multi_workspace, app_state.clone(), cx) {
+                    Ok(window) => created_windows.push((window, multi_workspace)),
+                    Err(error) => {
+                        log::error!("Failed to create workspace window: {error:#}");
+                        error_count += 1;
+                    }
                 }
-                SerializedWorkspaceLocation::Remote(connection_options) => {
-                    let mut connection_options = connection_options.clone();
+            }
+
+            // REVIEW: Give the front window the first chance to load its project and tabs.
+            created_windows.reverse();
+
+            // REVIEW: Activate once, before any async load gives the user a chance to change focus.
+            if let Some((window, _)) = created_windows.first() {
+                window
+                    .update(cx, |_, window, _cx| window.activate_window())
+                    .log_err();
+            }
+
+            created_windows
+        });
+
+        for (window, multi_workspace) in created_windows {
+            // REVIEW: The user can close a placeholder while an earlier window is still loading.
+            if window.read_with(cx, |_, _| ()).is_err() {
+                continue;
+            }
+
+            let result = match multi_workspace.active_workspace.location {
+                SerializedWorkspaceLocation::Local => restore_local_workspace_in_window(
+                    window,
+                    &multi_workspace,
+                    app_state.clone(),
+                    cx,
+                )
+                .await
+                .map(|restored| restored.then_some(window)),
+
+                SerializedWorkspaceLocation::Remote(mut connection_options) => {
                     if let RemoteConnectionOptions::Ssh(options) = &mut connection_options {
                         cx.update(|cx| {
                             RemoteSettings::get_global(cx)
@@ -1937,121 +2016,125 @@ pub(crate) async fn restore_or_create_workspace(
                         });
                     }
 
-                    let paths = multi_workspace
-                        .active_workspace
-                        .paths
-                        .paths()
-                        .iter()
-                        .map(PathBuf::from)
-                        .collect::<Vec<_>>();
-                    let state = multi_workspace.state.clone();
-                    async {
-                        let window = open_remote_project(
-                            connection_options,
-                            paths,
-                            app_state.clone(),
-                            workspace::OpenOptions {
-                                // Each saved window must retain its own project roots,
-                                // even when some roots also appear in another window.
-                                workspace_matching: workspace::WorkspaceMatching::None,
-                                ..Default::default()
-                            },
-                            cx,
-                        )
-                        .await?;
-                        workspace::apply_restored_multiworkspace_state(
-                            window,
-                            &state,
-                            app_state.fs.clone(),
-                            cx,
-                        )
-                        .await;
-                        Ok::<(), anyhow::Error>(())
-                    }
+                    open_remote_project(
+                        connection_options,
+                        multi_workspace.active_workspace.paths.paths().to_vec(),
+                        app_state.clone(),
+                        workspace::OpenOptions {
+                            // Each saved window must retain its own project roots,
+                            // even when some roots also appear in another window.
+                            workspace_matching: workspace::WorkspaceMatching::None,
+                            requesting_window: Some(window),
+                            focus: Some(false),
+                            ..Default::default()
+                        },
+                        cx,
+                    )
                     .await
+                    .map(Some)
                 }
             };
 
-            if let Err(error) = result {
-                log::error!("Failed to restore workspace: {error:#}");
-                error_count += 1;
+            let mut restore_failed = result.is_err();
+            match result {
+                Ok(Some(restored_window)) => {
+                    // REVIEW: Remote restoration can keep an occupied placeholder
+                    // local. The saved sidebar belongs to the returned remote window.
+                    apply_restored_multiworkspace_state(
+                        restored_window,
+                        &multi_workspace.state,
+                        app_state.fs.clone(),
+                        cx,
+                    )
+                    .await;
+                }
+                Ok(None) => continue,
+                Err(error) => {
+                    if window.read_with(cx, |_, _| ()).is_err() {
+                        continue;
+                    }
+                    log::error!("Failed to restore workspace: {error:#}");
+                }
             }
+
+            if let Ok(true) = window.read_with(cx, |multi_workspace, cx| {
+                multi_workspace.database_id(cx).is_none()
+                    && multi_workspace.is_active_restore_placeholder()
+            }) {
+                // A failed or cancelled restoration must leave a usable, persistent workspace.
+                let fallback = async {
+                    let result = cx
+                        .update(|cx| {
+                            workspace::Workspace::new_local(
+                                Vec::new(),
+                                app_state.clone(),
+                                Some(window),
+                                None,
+                                None,
+                                workspace::OpenMode::Restore,
+                                cx,
+                            )
+                        })
+                        .await?;
+                    window.update(cx, |multi_workspace, window, cx| {
+                        multi_workspace.activate_restored_workspace(result.workspace, window, cx);
+                    })?;
+                    workspace::finish_workspace_restore(window, cx).await
+                }
+                .await;
+
+                if let Err(error) = fallback
+                    && window.read_with(cx, |_, _| ()).is_ok()
+                {
+                    log::error!("Failed to create fallback workspace: {error:#}");
+                    restore_failed = true;
+                }
+            }
+
+            error_count += usize::from(restore_failed);
         }
 
         if error_count > 0 {
             let message = restore_errors_message(error_count);
 
-            // Try to find an active workspace to show the toast
-            let toast_shown = cx.update(|cx| show_toast_in_active_workspace(&message, cx));
+            let toast_shown = cx.update(|cx| {
+                cx.active_window()
+                    .into_iter()
+                    .chain(cx.windows())
+                    .filter_map(|window| window.downcast())
+                    .any(|window| show_toast_in_workspace(window, &message, cx))
+            });
 
-            // If we couldn't show a toast (no windows opened successfully),
-            // open a fallback empty workspace and show the error there
             if !toast_shown {
                 log::error!("All workspace restorations failed. Opening fallback empty workspace.");
-                cx.update(|cx| {
-                    workspace::open_new(
-                        Default::default(),
-                        app_state.clone(),
-                        cx,
-                        |workspace, _window, cx| {
-                            workspace.show_toast(
-                                Toast::new(NotificationId::unique::<()>(), message),
-                                cx,
-                            );
-                        },
-                    )
-                })
-                .await?;
+                pending_restore_error = Some(message);
             }
         }
 
-        // If the user cancelled a failed remote connection at startup,
-        // open_remote_project returns Ok but removes the window, so error_count
-        // stays 0 and the toast fallback above does not trigger. Without this
-        // check, Zed would exit silently.
-        if cx.update(|cx| cx.windows().is_empty()) {
-            cx.update(|cx| {
-                workspace::open_new(
-                    Default::default(),
-                    app_state.clone(),
-                    cx,
-                    |workspace, window, cx| {
-                        let restore_on_startup =
-                            WorkspaceSettings::get_global(cx).restore_on_startup;
-                        match restore_on_startup {
-                            workspace::RestoreOnStartupBehavior::Launchpad => {}
-                            _ => {
-                                Editor::new_file(workspace, &Default::default(), window, cx);
-                            }
-                        }
-                    },
-                )
-            })
-            .await?;
+        if pending_restore_error.is_none() && cx.update(|cx| !cx.windows().is_empty()) {
+            return Ok(());
         }
     } else if matches!(kvp.read_kvp(FIRST_OPEN), Ok(None)) {
-        cx.update(|cx| show_onboarding_view(app_state, cx)).await?;
-    } else {
-        cx.update(|cx| {
-            workspace::open_new(
-                Default::default(),
-                app_state,
-                cx,
-                |workspace, window, cx| {
-                    let restore_on_startup = WorkspaceSettings::get_global(cx).restore_on_startup;
-                    match restore_on_startup {
-                        workspace::RestoreOnStartupBehavior::Launchpad => {}
-                        _ => {
-                            Editor::new_file(workspace, &Default::default(), window, cx);
-                        }
-                    }
-                },
-            )
-        })
-        .await?;
+        return cx.update(|cx| show_onboarding_view(app_state, cx)).await;
     }
 
-    Ok(())
+    cx.update(|cx| {
+        workspace::open_new(
+            Default::default(),
+            app_state,
+            cx,
+            move |workspace, window, cx| {
+                if let Some(message) = pending_restore_error {
+                    workspace.show_toast(Toast::new(NotificationId::unique::<()>(), message), cx);
+                } else if WorkspaceSettings::get_global(cx).restore_on_startup
+                    != workspace::RestoreOnStartupBehavior::Launchpad
+                {
+                    Editor::new_file(workspace, &Default::default(), window, cx);
+                }
+            },
+        )
+    })
+    .await
 }
 
 async fn restorable_workspaces(
@@ -2107,24 +2190,14 @@ pub(crate) async fn restorable_workspace_locations(
         }
         workspace::RestoreOnStartupBehavior::LastSession => {
             if let Some(last_session_id) = last_session_id {
-                let ordered = last_session_window_stack.is_some();
-
-                let mut locations = workspace::last_session_workspace_locations(
+                workspace::last_session_workspace_locations(
                     &db,
                     &last_session_id,
                     last_session_window_stack,
                     app_state.fs.as_ref(),
                 )
                 .await
-                .filter(|locations| !locations.is_empty());
-
-                // Since last_session_window_order returns the windows ordered front-to-back
-                // we need to open the window that was frontmost last.
-                if ordered && let Some(locations) = locations.as_mut() {
-                    locations.reverse();
-                }
-
-                locations
+                .filter(|locations| !locations.is_empty())
             } else {
                 None
             }

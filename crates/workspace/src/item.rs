@@ -2,7 +2,7 @@ use crate::{
     CollaboratorId, DelayedDebouncedEditAction, FollowableViewRegistry, ItemNavHistory,
     SerializableItemRegistry, ToolbarItemLocation, ViewId, Workspace, WorkspaceId,
     invalid_item_view::InvalidItemView,
-    pane::{self, Pane},
+    pane::{self, Pane, SelectedEntry},
     persistence::model::ItemId,
     searchable::SearchableItemHandle,
     workspace_settings::{AutosaveSetting, WorkspaceSettings},
@@ -498,6 +498,21 @@ pub trait ItemHandle: 'static + Send {
     ) -> AnyElement;
     fn project_path(&self, cx: &App) -> Option<ProjectPath>;
     fn project_entry_ids(&self, cx: &App) -> SmallVec<[ProjectEntryId; 3]>;
+    // REVIEW: A transferred placeholder tab can still hold an entry ID from its original
+    // project. Include the worktree so equal IDs from different projects stay distinct.
+    fn singleton_entry(&self, cx: &App) -> Option<SelectedEntry> {
+        if self.buffer_kind(cx) == ItemBufferKind::Singleton
+            && let [entry_id] = self.project_entry_ids(cx).as_slice()
+            && let Some(path) = self.project_path(cx)
+        {
+            Some(SelectedEntry {
+                worktree_id: path.worktree_id,
+                entry_id: *entry_id,
+            })
+        } else {
+            None
+        }
+    }
     fn project_paths(&self, cx: &App) -> SmallVec<[ProjectPath; 3]>;
     fn project_item_model_ids(&self, cx: &App) -> SmallVec<[EntityId; 3]>;
     fn for_each_project_item(
