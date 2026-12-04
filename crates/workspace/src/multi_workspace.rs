@@ -313,6 +313,7 @@ pub struct ProjectGroupState {
 
 struct PendingRestoreState {
     placeholder_id: EntityId,
+    candidate_id: Option<EntityId>,
     state: MultiWorkspaceState,
 }
 
@@ -1527,9 +1528,22 @@ impl MultiWorkspace {
         }
     }
 
+    pub(crate) fn hold_restoring_workspace(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pending) = &mut self.pending_restore {
+            pending.candidate_id = Some(workspace.entity_id());
+        }
+        self.hold(workspace, window, cx);
+    }
+
     pub(crate) fn set_pending_restore(&mut self, state: MultiWorkspaceState) {
         self.pending_restore = Some(PendingRestoreState {
             placeholder_id: self.active_workspace_id.get(),
+            candidate_id: None,
             state,
         });
     }
@@ -1657,8 +1671,16 @@ impl MultiWorkspace {
         }
 
         let displayed_workspace = self.workspace().clone();
+        let candidate_id = self
+            .pending_restore
+            .as_ref()
+            .and_then(|pending| pending.candidate_id);
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
-            if workspace != displayed_workspace && !self.is_restore_placeholder(&workspace) {
+            // A hidden restore candidate still needs its session binding when it takes over.
+            if workspace != displayed_workspace
+                && !self.is_restore_placeholder(&workspace)
+                && Some(workspace.entity_id()) != candidate_id
+            {
                 self.detach_workspace(&workspace, cx);
             }
         }

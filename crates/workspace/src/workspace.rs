@@ -2412,7 +2412,11 @@ impl Workspace {
                             OpenMode::Restore => {
                                 // REVIEW: Hold the root while its tabs load. activate() applies the
                                 // usual retention rules, while add() pins unconditionally.
-                                multi_workspace.hold(workspace.clone(), window, cx);
+                                multi_workspace.hold_restoring_workspace(
+                                    workspace.clone(),
+                                    window,
+                                    cx,
+                                );
                             }
                             OpenMode::NewWindow => {
                                 unreachable!()
@@ -11963,7 +11967,7 @@ fn open_workspace_by_id(
         let (window, workspace) = if let Some(window) = requesting_window {
             let workspace = window.update(cx, |multi_workspace, window, cx| {
                 let workspace = cx.new(|cx| build_workspace(window, cx));
-                multi_workspace.hold(workspace.clone(), window, cx);
+                multi_workspace.hold_restoring_workspace(workspace.clone(), window, cx);
                 workspace
             })?;
             (window, workspace)
@@ -20438,6 +20442,52 @@ mod tests {
                 assert!(!multi_workspace.has_pending_restore());
                 assert!(selected.read(cx).session_id().is_some());
                 assert!(selected.read(cx).active_item(cx).unwrap().is_dirty(cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_placeholder_collapse_keeps_the_held_restore_candidate(cx: &mut TestAppContext) {
+        init_test(cx);
+        let app_state = cx.update(AppState::test);
+        let window = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::new_placeholder(app_state.clone(), window, cx));
+            let mut multi_workspace = MultiWorkspace::new(workspace, window, cx);
+            multi_workspace.set_pending_restore(MultiWorkspaceState::default());
+            multi_workspace
+        });
+        let candidate = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    Vec::new(),
+                    app_state,
+                    Some(window),
+                    None,
+                    None,
+                    OpenMode::Restore,
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .workspace;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(settings::SaturatingBool(true));
+                });
+            });
+        });
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                assert!(!multi_workspace.multi_workspace_enabled(cx));
+                assert!(
+                    multi_workspace
+                        .workspaces()
+                        .any(|workspace| workspace == &candidate)
+                );
+                assert!(multi_workspace.activate_restored_workspace(candidate.clone(), window, cx));
+                assert!(candidate.read(cx).session_id().is_some());
             })
             .unwrap();
     }
