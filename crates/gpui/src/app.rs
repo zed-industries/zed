@@ -60,8 +60,8 @@ use crate::{
     PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
     Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
     SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
-    ThermalState, Window, WindowAppearance, WindowBounds, WindowButtonLayout, WindowHandle,
-    WindowId, WindowInvalidator, WindowingRequest,
+    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
+    WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
 };
@@ -1077,7 +1077,6 @@ pub struct App {
 #[derive(Clone)]
 pub(crate) struct WindowUpdateEntry {
     window_id: WindowId,
-    bounds: WindowBounds,
     display_id: Option<DisplayId>,
     pending_image_drops: Vec<Arc<RenderImage>>,
 }
@@ -1735,34 +1734,27 @@ impl App {
 
     /// Returns the display containing the window that is currently focused at the platform level.
     pub fn active_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        let (display_id, _) = self.active_window_placement()?;
-        self.find_display(display_id?)
-    }
-
-    pub(crate) fn active_window_placement(&self) -> Option<(Option<DisplayId>, WindowBounds)> {
         let window_id = self.active_window()?.window_id();
-
-        if let Some(state) = self
+        let display_id = if let Some(state) = self
             .window_update_stack
             .iter()
             .rev()
             .find(|state| state.window_id == window_id)
         {
-            return Some((state.display_id, state.bounds));
-        }
-
-        let window = self.windows.get(window_id)?.as_ref()?;
-        Some((window.display_id(), window.last_window_bounds()))
+            state.display_id
+        } else {
+            self.windows.get(window_id)?.as_ref()?.display_id()
+        };
+        self.find_display(display_id?)
     }
 
-    pub(crate) fn sync_window_update_entry(&mut self, window: &Window) {
+    pub(crate) fn sync_window_update_display(&mut self, window: &Window) {
         if let Some(state) = self
             .window_update_stack
             .iter_mut()
             .rev()
             .find(|state| state.window_id == window.handle.id)
         {
-            state.bounds = window.last_window_bounds();
             state.display_id = window.display_id();
         }
     }
@@ -1803,7 +1795,6 @@ impl App {
                 Ok(mut window) => {
                     cx.window_update_stack.push(WindowUpdateEntry {
                         window_id: id,
-                        bounds: window.last_window_bounds(),
                         display_id: window.display_id(),
                         pending_image_drops: Vec::new(),
                     });
@@ -3542,7 +3533,6 @@ impl App {
 
             cx.window_update_stack.push(WindowUpdateEntry {
                 window_id: window.handle.id,
-                bounds: window.last_window_bounds(),
                 display_id: window.display_id(),
                 pending_image_drops: Vec::new(),
             });
@@ -4104,6 +4094,18 @@ mod test {
             assert_eq!(tab_ids(controller, ids[2]), vec![ids[2]]);
             assert_eq!(tab_ids(controller, ids[3]), vec![ids[3]]);
         });
+    }
+
+    #[gpui::test]
+    fn active_display_is_available_during_window_update(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                let display = cx.active_display().expect("active window has a display");
+                assert_eq!(Some(display.id()), window.display_id());
+            })
+            .expect("window exists");
     }
 
     #[gpui::test]
