@@ -2,7 +2,7 @@
 use crate::{
     debugger_panel::DebugPanel,
     session::running::stack_frame_list::{
-        StackFrameEntry, StackFrameFilter, stack_frame_filter_key,
+        CopyStackFrames, StackFrameEntry, StackFrameFilter, stack_frame_filter_key,
     },
     tests::{active_debug_session_panel, init_test, init_test_workspace, start_debug_session},
 };
@@ -177,6 +177,139 @@ async fn test_fetch_initial_stack_frames_and_go_to_stack_frame(
             assert_eq!(stack_frames, stack_frame_list.dap_stack_frames(cx));
         });
     });
+}
+
+#[gpui::test]
+async fn test_copy_stack_frames(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor.clone());
+
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+           "src": {
+               "test.js": "",
+           }
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    let client = session.update(cx, |session, _| session.adapter_client().unwrap());
+    client.on_request::<Scopes, _>(move |_, _| Ok(dap::ScopesResponse { scopes: vec![] }));
+
+    client.on_request::<Threads, _>(move |_, _| {
+        Ok(dap::ThreadsResponse {
+            threads: vec![dap::Thread {
+                id: 1,
+                name: "Thread 1".into(),
+            }],
+        })
+    });
+
+    let stack_frames = vec![
+        StackFrame {
+            id: 1,
+            name: "frame_one".into(),
+            source: Some(dap::Source {
+                name: Some("test.js".into()),
+                path: Some(path!("/project/src/test.js").into()),
+                source_reference: None,
+                presentation_hint: None,
+                origin: None,
+                sources: None,
+                adapter_data: None,
+                checksums: None,
+            }),
+            line: 3,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            can_restart: None,
+            instruction_pointer_reference: None,
+            module_id: None,
+            presentation_hint: None,
+        },
+        StackFrame {
+            id: 2,
+            name: "frame_two".into(),
+            source: None,
+            line: 0,
+            column: 0,
+            end_line: None,
+            end_column: None,
+            can_restart: None,
+            instruction_pointer_reference: None,
+            module_id: None,
+            presentation_hint: None,
+        },
+    ];
+
+    client.on_request::<StackTrace, _>(move |_, args| {
+        assert_eq!(1, args.thread_id);
+
+        Ok(dap::StackTraceResponse {
+            stack_frames: stack_frames.clone(),
+            total_frames: None,
+        })
+    });
+
+    client
+        .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
+            reason: dap::StoppedEventReason::Pause,
+            description: None,
+            thread_id: Some(1),
+            preserve_focus_hint: None,
+            text: None,
+            all_threads_stopped: None,
+            hit_breakpoint_ids: None,
+        }))
+        .await;
+
+    cx.run_until_parked();
+
+    let stack_frame_list = active_debug_session_panel(workspace, cx).update(cx, |session, cx| {
+        session
+            .running_state()
+            .update(cx, |state, _| state.stack_frame_list().clone())
+    });
+
+    stack_frame_list.update_in(cx, |stack_frame_list, window, cx| {
+        stack_frame_list.copy_stack_frames(&CopyStackFrames, window, cx);
+    });
+
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text()),
+        Some(format!(
+            "frame_one at {}:3\nframe_two",
+            path!("/project/src/test.js")
+        ))
+    );
+
+    // With the user-frames filter on, only frames from the visible worktree are copied.
+    stack_frame_list.update(cx, |stack_frame_list, cx| {
+        stack_frame_list
+            .toggle_frame_filter(Some(project::debugger::session::ThreadStatus::Stopped), cx);
+        assert_eq!(
+            stack_frame_list.list_filter(),
+            StackFrameFilter::OnlyUserFrames
+        );
+    });
+
+    stack_frame_list.update_in(cx, |stack_frame_list, window, cx| {
+        stack_frame_list.copy_stack_frames(&CopyStackFrames, window, cx);
+    });
+
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text()),
+        Some(format!("frame_one at {}:3", path!("/project/src/test.js")))
+    );
 }
 
 #[gpui::test]

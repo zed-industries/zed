@@ -7,8 +7,9 @@ use dap::StackFrameId;
 use dap::adapters::DebugAdapterName;
 use db::kvp::KeyValueStore;
 use gpui::{
-    Action, AnyElement, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, ListState,
-    Subscription, Task, TaskExt, WeakEntity, list,
+    Action, AnyElement, ClipboardItem, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, ListState, MouseButton, MouseDownEvent, Point, Subscription, Task, TaskExt,
+    WeakEntity, actions, anchored, deferred, list,
 };
 use util::{debug_panic, paths::PathStyle};
 
@@ -17,7 +18,7 @@ use language::PointUtf16;
 use project::debugger::breakpoint_store::ActiveStackFrame;
 use project::debugger::session::{Session, SessionEvent, StackFrame, ThreadStatus};
 use project::{ProjectItem, ProjectPath};
-use ui::{Tooltip, WithScrollbar, prelude::*};
+use ui::{ContextMenu, Tooltip, WithScrollbar, prelude::*};
 use workspace::{Workspace, WorkspaceId};
 
 use super::RunningState;
@@ -27,6 +28,14 @@ pub enum StackFrameListEvent {
     SelectedStackFrameChanged(StackFrameId),
     BuiltEntries,
 }
+
+actions!(
+    stack_frame_list,
+    [
+        /// Copies the stack frames shown in this list to the clipboard.
+        CopyStackFrames,
+    ]
+);
 
 /// Represents the filter applied to the stack frame list
 #[derive(PartialEq, Eq, Copy, Clone, Debug)]
@@ -78,6 +87,7 @@ pub struct StackFrameList {
     filter_entries_indices: Vec<usize>,
     error: Option<SharedString>,
     _refresh_task: Task<()>,
+    open_context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -141,6 +151,7 @@ impl StackFrameList {
             list_filter,
             list_state,
             _refresh_task: Task::ready(()),
+            open_context_menu: None,
         };
         this.schedule_refresh(true, window, cx);
         this
@@ -214,6 +225,10 @@ impl StackFrameList {
 
     pub fn opened_stack_frame_id(&self) -> Option<StackFrameId> {
         self.opened_stack_frame_id
+    }
+
+    pub(super) fn has_open_context_menu(&self) -> bool {
+        self.open_context_menu.is_some()
     }
 
     pub(super) fn schedule_refresh(
@@ -541,7 +556,7 @@ impl StackFrameList {
     fn render_label_entry(
         &self,
         stack_frame: &dap::StackFrame,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         h_flex()
             .rounded_md()
@@ -553,6 +568,12 @@ impl StackFrameList {
             .on_any_mouse_down(|_, _, cx| {
                 cx.stop_propagation();
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.deploy_context_menu(event.position, window, cx);
+                }),
+            )
             .child(
                 v_flex().justify_center().gap_0p5().child(
                     Label::new(stack_frame.name.clone())
@@ -611,6 +632,12 @@ impl StackFrameList {
             .on_any_mouse_down(|_, _, cx| {
                 cx.stop_propagation();
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.deploy_context_menu(event.position, window, cx);
+                }),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.selected_ix = Some(ix);
                 this.activate_selected_entry(window, cx);
@@ -714,6 +741,12 @@ impl StackFrameList {
             .on_any_mouse_down(|_, _, cx| {
                 cx.stop_propagation();
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.deploy_context_menu(event.position, window, cx);
+                }),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.selected_ix = Some(ix);
                 this.activate_selected_entry(window, cx);
@@ -897,13 +930,108 @@ impl StackFrameList {
     }
 
     fn render_list(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().p_1().size_full().child(
-            list(
-                self.list_state.clone(),
-                cx.processor(|this, ix, _window, cx| this.render_entry(ix, cx)),
+        div()
+            .p_1()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.deploy_context_menu(event.position, window, cx);
+                }),
             )
-            .size_full(),
-        )
+            .child(
+                list(
+                    self.list_state.clone(),
+                    cx.processor(|this, ix, _window, cx| this.render_entry(ix, cx)),
+                )
+                .size_full(),
+            )
+    }
+
+    /// Opens the context menu at `position`. Right-click handlers must be
+    /// registered after any stop-propagating `on_any_mouse_down` in the same
+    /// element chain, since bubble-phase listeners run in reverse order.
+    fn deploy_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let no_frames = match self.list_filter {
+            StackFrameFilter::All => self.entries.is_empty(),
+            StackFrameFilter::OnlyUserFrames => self.filter_entries_indices.is_empty(),
+        };
+        let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+            menu.action_disabled_when(
+                no_frames,
+                "Copy Stack Frames",
+                CopyStackFrames.boxed_clone(),
+            )
+            .context(self.focus_handle.clone())
+        });
+
+        cx.focus_view(&context_menu, window);
+        let subscription = cx.subscribe_in(
+            &context_menu,
+            window,
+            |this, _, _: &DismissEvent, window, cx| {
+                if this.open_context_menu.as_ref().is_some_and(|context_menu| {
+                    context_menu.0.focus_handle(cx).contains_focused(window, cx)
+                }) {
+                    cx.focus_self(window);
+                }
+                this.open_context_menu.take();
+                cx.notify();
+            },
+        );
+
+        self.open_context_menu = Some((context_menu, position, subscription));
+        cx.notify();
+    }
+
+    pub(crate) fn copy_stack_frames(
+        &mut self,
+        _: &CopyStackFrames,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let displayed_entries: Box<dyn Iterator<Item = &StackFrameEntry>> = match self.list_filter {
+            StackFrameFilter::All => Box::new(self.entries.iter()),
+            StackFrameFilter::OnlyUserFrames => Box::new(
+                self.filter_entries_indices
+                    .iter()
+                    .filter_map(|ix| self.entries.get(*ix)),
+            ),
+        };
+
+        let mut lines = Vec::new();
+        for entry in displayed_entries {
+            match entry {
+                StackFrameEntry::Label(stack_frame) => lines.push(stack_frame.name.clone()),
+                StackFrameEntry::Normal(stack_frame) => {
+                    lines.push(Self::stack_frame_as_text(stack_frame))
+                }
+                StackFrameEntry::Collapsed(stack_frames) => {
+                    lines.extend(stack_frames.iter().map(Self::stack_frame_as_text))
+                }
+            }
+        }
+
+        if !lines.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
+        }
+    }
+
+    fn stack_frame_as_text(stack_frame: &dap::StackFrame) -> String {
+        let location = stack_frame
+            .source
+            .as_ref()
+            .and_then(|source| source.path.clone().or_else(|| source.name.clone()))
+            .map(|path| format!(" at {path}:{}", stack_frame.line));
+        match location {
+            Some(location) => format!("{}{location}", stack_frame.name),
+            None => stack_frame.name.clone(),
+        }
     }
 
     pub(crate) fn render_control_strip(&self) -> AnyElement {
@@ -941,6 +1069,7 @@ impl Render for StackFrameList {
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_last))
             .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::copy_stack_frames))
             .when_some(self.error.clone(), |el, error| {
                 el.child(
                     h_flex()
@@ -958,6 +1087,15 @@ impl Render for StackFrameList {
                 )
             })
             .child(self.render_list(window, cx))
+            .children(self.open_context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .anchor(gpui::Anchor::TopLeft)
+                        .child(menu.clone()),
+                )
+                .with_priority(1)
+            }))
             .vertical_scrollbar_for(&self.list_state, window, cx)
     }
 }
