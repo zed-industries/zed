@@ -27907,21 +27907,20 @@ fn test_background_highlights_batched_anchor_resolution(cx: &mut TestAppContext)
                     .collect::<Vec<_>>();
                 let length = offsets.len();
                 let mut ranges = [
-                    0..1,
-                    1..0,
-                    1..3,
-                    2..6,
-                    6..6,
-                    6..8,
-                    8..10,
-                    10..12,
-                    12..length - 8,
-                    length - 10..length - 4,
-                    length - 2..length - 2,
+                    (0, 1),
+                    (1, 0),
+                    (1, 3),
+                    (2, 6),
+                    (6, 6),
+                    (6, 8),
+                    (8, 10),
+                    (10, 12),
+                    (12, length - 8),
+                    (length - 10, length - 4),
+                    (length - 2, length - 2),
                 ]
-                .map(|range| {
-                    buffer.anchor_before(offsets[range.start])
-                        ..buffer.anchor_after(offsets[range.end])
+                .map(|(start, end)| {
+                    buffer.anchor_before(offsets[start])..buffer.anchor_after(offsets[end])
                 });
                 ranges[0].start = Anchor::Min;
                 ranges.last_mut().expect("fixture ranges").end = Anchor::Max;
