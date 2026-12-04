@@ -10099,7 +10099,16 @@ mod tests {
         .await;
         let windows = cx.windows();
         assert_eq!(windows.len(), 1);
-        windows[0].downcast::<MultiWorkspace>().unwrap()
+        let window = windows[0].downcast::<MultiWorkspace>().unwrap();
+        assert!(
+            window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace.workspace().read(cx).is_restoring()
+                })
+                .unwrap(),
+            "the startup wait must end before the saved tabs are restored"
+        );
+        window
     }
 
     fn open_tab_with_text(
