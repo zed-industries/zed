@@ -1149,6 +1149,7 @@ impl StartupRequest {
 
 struct RequestedPaths {
     paths: Vec<String>,
+    matching_paths: Vec<String>,
     is_explicit: bool,
     reuses_windows: bool,
     workspace_matching: workspace::WorkspaceMatching,
@@ -1163,6 +1164,7 @@ impl RequestedPaths {
             && (!request.open_paths.is_empty() || !request.diff_paths.is_empty());
         opens_local_paths.then(|| Self {
             paths: request.open_paths.clone(),
+            matching_paths: request.open_paths.clone(),
             is_explicit: true,
             reuses_windows: !request.open_paths.is_empty()
                 && request.diff_paths.is_empty()
@@ -1195,6 +1197,7 @@ impl RequestedPaths {
             open_behavior,
             dev_container,
             env,
+            cwd,
             ..
         } = request
         else {
@@ -1226,6 +1229,14 @@ impl RequestedPaths {
         }
         Some(Self {
             paths: paths.clone(),
+            matching_paths: if paths.is_empty() && !diff_paths.is_empty() {
+                cwd.as_ref()
+                    .map(|cwd| cwd.to_string_lossy().into_owned())
+                    .into_iter()
+                    .collect()
+            } else {
+                paths.clone()
+            },
             is_explicit: !paths.is_empty() || !diff_paths.is_empty(),
             reuses_windows: !paths.is_empty()
                 && diff_paths.is_empty()
@@ -1247,12 +1258,13 @@ impl RequestedPaths {
     }
 }
 
+#[derive(Clone)]
 struct RequestedProject {
     is_explicit: bool,
-    can_reuse_saved_workspace: bool,
+    can_match_saved_workspace: bool,
     should_fallback_to_existing_workspace: bool,
     paths: Vec<PathBuf>,
-    path_directories: Vec<bool>,
+    matching_paths: Vec<(PathBuf, bool)>,
     roots: Vec<PathBuf>,
     repositories: PathList,
     workspace_matching: workspace::WorkspaceMatching,
@@ -1261,6 +1273,20 @@ struct RequestedProject {
 
 impl RequestedProject {
     async fn new(fs: &dyn Fs, db: &workspace::WorkspaceDb, requested: &RequestedPaths) -> Self {
+        let matching_paths = derive_paths_with_position(fs, &requested.matching_paths)
+            .await
+            .into_iter()
+            .map(|path| path.path)
+            .collect::<Vec<_>>();
+        let mut matching_path_directories = Vec::with_capacity(matching_paths.len());
+        for path in &matching_paths {
+            matching_path_directories.push(fs.is_dir(path).await);
+        }
+        let matching_paths = resolved_paths(fs, &matching_paths).await;
+        let matching_paths = matching_paths
+            .into_iter()
+            .zip(matching_path_directories)
+            .collect();
         let paths = derive_paths_with_position(fs, &requested.paths)
             .await
             .into_iter()
@@ -1289,29 +1315,16 @@ impl RequestedProject {
         let repositories = PathList::new(&repository_paths(fs, &roots).await);
         Self {
             is_explicit: requested.is_explicit,
-            can_reuse_saved_workspace: requested.reuses_windows,
+            can_match_saved_workspace: requested.reuses_windows
+                || (requested.paths.is_empty() && !requested.matching_paths.is_empty()),
             should_fallback_to_existing_workspace,
             paths,
-            path_directories,
+            matching_paths,
             roots,
             repositories,
             workspace_matching: requested.workspace_matching.clone(),
             joins_restored_windows,
         }
-    }
-
-    fn matches_workspace_paths(&self, paths: &[PathBuf]) -> bool {
-        if !self.can_reuse_saved_workspace {
-            return false;
-        }
-        let requested_paths = self
-            .paths
-            .iter()
-            .cloned()
-            .zip(self.path_directories.iter().copied())
-            .collect::<Vec<_>>();
-        self.workspace_matching
-            .matches_paths(&requested_paths, paths)
     }
 
     async fn opens(&self, fs: &dyn Fs, roots: &[PathBuf]) -> bool {
@@ -1363,13 +1376,17 @@ async fn restore_local_windows(
         restore_on_startup,
         workspace::RestoreOnStartupBehavior::LastWorkspace
     );
-    let can_join_restored_window = requested.joins_restored_windows;
+    let can_join_restored_window = requested.joins_restored_windows
+        || (!requested.matching_paths.is_empty()
+            && requested.paths.is_empty()
+            && requested.is_explicit);
     let has_last_workspace_request = skip_unmatched_last_workspace && requested.is_explicit;
     let fs = app_state.fs.clone();
     let mut windows_to_restore = cx
         .spawn({
             let app_state = app_state.clone();
             let fs = fs.clone();
+            let requested = requested.clone();
             async move |cx| {
                 let mut multi_workspaces = restorable_workspaces(cx, &app_state).await?;
                 if requested.joins_restored_windows {
@@ -1382,23 +1399,15 @@ async fn restore_local_windows(
                     });
                 }
                 let mut windows_to_restore = Vec::new();
-                let mut matching_saved_workspace = false;
                 for multi_workspace in multi_workspaces {
                     if has_last_workspace_request {
-                        let matches_active_workspace = multi_workspace.active_workspace.location
-                            == SerializedWorkspaceLocation::Local
-                            && (requested.matches_workspace_paths(
-                                multi_workspace.active_workspace.paths.paths(),
-                            ) || requested.should_fallback_to_existing_workspace);
-                        let matches_project_group =
-                            multi_workspace.state.project_groups.iter().any(|group| {
-                                ProjectGroupKey::from(group.clone()).host().is_none()
-                                    && (requested.matches_workspace_paths(
-                                        ProjectGroupKey::from(group.clone()).path_list().paths(),
-                                    ) || requested.should_fallback_to_existing_workspace)
-                            });
-                        if matches_active_workspace || matches_project_group {
-                            matching_saved_workspace = true;
+                        let has_local_workspace =
+                            multi_workspace.active_workspace.location
+                                == SerializedWorkspaceLocation::Local
+                                || multi_workspace.state.project_groups.iter().any(|group| {
+                                    ProjectGroupKey::from(group.clone()).host().is_none()
+                                });
+                        if has_local_workspace {
                             windows_to_restore.push(multi_workspace);
                         }
                         continue;
@@ -1409,7 +1418,7 @@ async fn restore_local_windows(
                             .await,
                     );
                 }
-                Some((windows_to_restore, matching_saved_workspace))
+                Some(windows_to_restore)
             }
         })
         .fuse();
@@ -1419,13 +1428,11 @@ async fn restore_local_windows(
     }
     .unwrap_or_default();
 
-    let (windows_to_restore, matching_saved_workspace) = windows_to_restore;
-    if has_last_workspace_request && !matching_saved_workspace {
-        return (true, false);
-    }
+    let windows_to_restore = windows_to_restore;
 
     let mut error_count = 0;
     let mut restored_in_time = true;
+    let mut matching_saved_workspace = false;
     for multi_workspace in windows_to_restore {
         let saved = multi_workspace.active_workspace;
         let state = multi_workspace.state;
@@ -1464,6 +1471,34 @@ async fn restore_local_windows(
         };
         match restored {
             Some(Ok(window)) => {
+                let matches_requested_paths = has_last_workspace_request
+                    && requested.can_match_saved_workspace
+                    && (requested.should_fallback_to_existing_workspace
+                        || cx.update(|cx| {
+                            window.read(cx).is_ok_and(|multi_workspace| {
+                                let matching_paths = requested
+                                    .matching_paths
+                                    .iter()
+                                    .map(|(path, _is_directory)| path.as_path())
+                                    .collect::<Vec<_>>();
+                                multi_workspace.workspaces().any(|workspace| {
+                                    workspace::workspace_path_visibility(
+                                        workspace.read(cx).project().read(cx),
+                                        &matching_paths,
+                                        &requested.workspace_matching,
+                                        cx,
+                                    )
+                                    .is_some()
+                                })
+                            })
+                        }));
+                if has_last_workspace_request && !matches_requested_paths {
+                    window
+                        .update(cx, |_, window, _| window.remove_window())
+                        .log_err();
+                    continue;
+                }
+                matching_saved_workspace |= matches_requested_paths;
                 window
                     .update(cx, |_, window, _| window.activate_window())
                     .log_err();

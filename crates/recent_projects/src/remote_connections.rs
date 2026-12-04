@@ -810,7 +810,6 @@ mod tests {
                 }),
             )
             .await;
-
         server_cx.update(HeadlessProject::init);
         let http_client = Arc::new(BlockedHttpClient);
         let node_runtime = NodeRuntime::unavailable();
@@ -888,7 +887,6 @@ mod tests {
                 }),
             )
             .await;
-
         server_cx.update(HeadlessProject::init);
         let http_client = Arc::new(BlockedHttpClient);
         let node_runtime = NodeRuntime::unavailable();
@@ -1041,6 +1039,96 @@ mod tests {
             still_first_window, first_window,
             "The window handle should be the same after reuse"
         );
+    }
+
+    #[gpui::test]
+    async fn test_add_matches_windows_remote_workspace_instead_of_focused_local_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/unrelated"), json!({ "note.txt": "local" }))
+            .await;
+        let (opts, _headless) = init_remote_server(cx, server_cx).await;
+        cx.update(|cx| remote::MockConnection::set_path_style(&opts, PathStyle::Windows, cx));
+
+        let mut async_cx = cx.to_async();
+        let remote_window = open_remote_project(
+            opts.clone(),
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            &mut async_cx,
+        )
+        .await
+        .expect("open Windows-style remote workspace");
+        assert_eq!(
+            remote_window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .project()
+                        .read(cx)
+                        .path_style(cx)
+                })
+                .unwrap(),
+            PathStyle::Windows
+        );
+
+        let local_window = cx
+            .update(|cx| {
+                workspace::open_paths(
+                    &[PathBuf::from(path!("/unrelated"))],
+                    app_state.clone(),
+                    workspace::OpenOptions {
+                        workspace_matching: workspace::WorkspaceMatching::None,
+                        add_dirs_to_sidebar: false,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("open unrelated local workspace")
+            .window;
+        local_window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+
+        let opened_window = open_remote_project(
+            opts,
+            vec![PathBuf::from(path!("/project/src/lib.rs"))],
+            app_state,
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::MatchSubdirectory,
+                ..Default::default()
+            },
+            &mut async_cx,
+        )
+        .await
+        .expect("Add should reuse the matching Windows-style remote workspace");
+
+        assert_eq!(opened_window, remote_window);
+        assert_ne!(opened_window, local_window);
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+        let opened_path = opened_window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .active_item(cx)
+                    .and_then(|item| item.project_path(cx))
+                    .map(|path| path.path.as_unix_str().to_owned())
+            })
+            .unwrap();
+        assert_eq!(opened_path.as_deref(), Some("src/lib.rs"));
     }
 
     #[gpui::test]

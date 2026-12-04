@@ -11571,32 +11571,12 @@ pub fn find_existing_workspace(
                         }
 
                         let paths = paths_for_candidate(abs_paths, host, project.path_style(cx));
-                        let requested_paths = paths
-                            .iter()
-                            .map(|path| (path.to_path_buf(), false))
-                            .collect::<Vec<_>>();
-                        let workspace_paths = project
-                            .worktrees(cx)
-                            .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                            .collect::<Vec<_>>();
-                        if !open_options
-                            .workspace_matching
-                            .matches_paths(&requested_paths, &workspace_paths)
-                        {
-                            continue;
-                        }
-                        let visibility = match open_options.workspace_matching {
-                            WorkspaceMatching::None => None,
-                            WorkspaceMatching::MatchExact => {
-                                project.visibility_for_paths(&paths, true, cx)
-                            }
-                            WorkspaceMatching::MatchSubpaths => {
-                                project.visibility_for_subpaths(&paths, cx)
-                            }
-                            WorkspaceMatching::MatchSubdirectory => {
-                                project.visibility_for_paths(&paths, false, cx)
-                            }
-                        };
+                        let visibility = workspace_path_visibility(
+                            project,
+                            &paths,
+                            &open_options.workspace_matching,
+                            cx,
+                        );
 
                         let match_priority = visibility
                             .map(|visible| (visible, Some(window.into()) == active_window));
@@ -11653,6 +11633,20 @@ pub fn find_existing_workspace(
     })
 }
 
+pub fn workspace_path_visibility(
+    project: &Project,
+    paths: &[impl AsRef<Path>],
+    matching: &WorkspaceMatching,
+    cx: &App,
+) -> Option<bool> {
+    match matching {
+        WorkspaceMatching::None => None,
+        WorkspaceMatching::MatchExact => project.visibility_for_paths(paths, true, cx),
+        WorkspaceMatching::MatchSubpaths => project.visibility_for_subpaths(paths, cx),
+        WorkspaceMatching::MatchSubdirectory => project.visibility_for_paths(paths, false, cx),
+    }
+}
+
 /// Controls whether to reuse an existing workspace whose worktrees contain the
 /// given paths, and how broadly to match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -11671,39 +11665,12 @@ pub enum WorkspaceMatching {
     MatchSubdirectory,
 }
 
-impl WorkspaceMatching {
-    pub fn matches_paths(
-        &self,
-        requested_paths: &[(PathBuf, bool)],
-        workspace_paths: &[impl AsRef<Path>],
-    ) -> bool {
-        requested_paths
-            .iter()
-            .any(|(requested_path, is_directory)| {
-                workspace_paths.iter().any(|workspace_path| {
-                    let workspace_path = workspace_path.as_ref();
-                    match self {
-                        Self::None => false,
-                        Self::MatchExact => {
-                            requested_path == workspace_path
-                                || (!is_directory && requested_path.starts_with(workspace_path))
-                        }
-                        Self::MatchSubpaths => {
-                            requested_path != workspace_path
-                                && requested_path.starts_with(workspace_path)
-                        }
-                        Self::MatchSubdirectory => requested_path.starts_with(workspace_path),
-                    }
-                })
-            })
-    }
-}
-
 #[derive(Clone)]
 pub struct OpenOptions {
     pub visible: Option<OpenVisible>,
     pub focus: Option<bool>,
     pub workspace_matching: WorkspaceMatching,
+    pub matching_paths: Option<Vec<PathBuf>>,
     /// Whether to add unmatched directories to the existing window's sidebar
     /// rather than opening a new window. Defaults to true, matching the default
     /// `cli_default_open_behavior` setting.
@@ -11721,6 +11688,7 @@ impl Default for OpenOptions {
             visible: None,
             focus: None,
             workspace_matching: WorkspaceMatching::default(),
+            matching_paths: None,
             add_dirs_to_sidebar: true,
             wait: false,
             requesting_window: None,
@@ -11898,8 +11866,9 @@ pub fn open_paths(
     let abs_paths = abs_paths.to_vec();
 
     cx.spawn(async move |cx| {
+        let matching_paths = open_options.matching_paths.as_deref().unwrap_or(&abs_paths);
         let mut reuse_target =
-            find_existing_workspace(&abs_paths, &open_options, &ProjectHost::Local, cx);
+            find_existing_workspace(matching_paths, &open_options, &ProjectHost::Local, cx);
 
         let mut creation_window = open_options.requesting_window;
 
@@ -11908,7 +11877,7 @@ pub fn open_paths(
         if reuse_target.is_none()
             && should_fallback_to_existing_workspace(
                 app_state.fs.as_ref(),
-                &abs_paths,
+                matching_paths,
                 &open_options,
             )
             .await

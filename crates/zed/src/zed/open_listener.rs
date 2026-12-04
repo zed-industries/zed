@@ -646,8 +646,15 @@ pub async fn handle_cli_request(
             }
 
             if open_behavior == cli::OpenBehavior::Default {
+                let behavior_paths = if paths.is_empty() && !diff_paths.is_empty() {
+                    cwd.iter()
+                        .map(|cwd| cwd.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                } else {
+                    paths.clone()
+                };
                 match resolve_open_behavior(
-                    &paths,
+                    &behavior_paths,
                     &app_state,
                     responses.as_ref(),
                     &mut requests,
@@ -977,10 +984,10 @@ async fn open_workspaces(
 }
 
 async fn open_local_workspace(
-    mut workspace_paths: Vec<String>,
+    workspace_paths: Vec<String>,
     diff_paths: Vec<[String; 2]>,
     diff_all: bool,
-    open_options: workspace::OpenOptions,
+    mut open_options: workspace::OpenOptions,
     cwd: Option<PathBuf>,
     responses: &dyn CliResponseSink,
     app_state: &Arc<AppState>,
@@ -988,27 +995,10 @@ async fn open_local_workspace(
 ) -> bool {
     let user_provided_paths = !workspace_paths.is_empty();
 
-    // When only diff paths are provided (no regular paths), add the CLI's
-    // working directory so the workspace opens with the right context.
-    // Note: must use the CLI process's cwd (forwarded via `cli_cwd`), not
-    // `std::env::current_dir()`, since the Zed app process's cwd is typically
-    // `/` on macOS bundles or the launch dir of an already-running instance.
-    if !user_provided_paths
-        && !diff_paths.is_empty()
-        && let Some(cwd) = cwd
-    {
-        // Avoid adding cwd as a root to the focused window with `--add`.
-        // Without a focused local window, retain cwd for workspace matching.
-        let add_to_active_window = open_options.workspace_matching
-            == workspace::WorkspaceMatching::MatchSubdirectory
-            && cx.update(|cx| {
-                let active_window = cx.active_window();
-                workspace::workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
-                    .any(|window| Some(window.into()) == active_window)
-            });
-        if !add_to_active_window {
-            workspace_paths.push(cwd.to_string_lossy().to_string());
-        }
+    // Diff-only requests use the CLI cwd to choose a workspace, while keeping
+    // it out of the paths opened as project roots or diff operands.
+    if !user_provided_paths && !diff_paths.is_empty() {
+        open_options.matching_paths = cwd.map(|cwd| vec![cwd]);
     }
 
     let paths_with_position =

@@ -9534,6 +9534,13 @@ mod tests {
         window
             .read_with(cx, |multi_workspace, cx| {
                 let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(
+                    workspace
+                        .items_of_type::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                        .count(),
+                    1,
+                    "the diff request should open one file diff view"
+                );
                 let diff_view = workspace
                     .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
                     .expect("the requested diff view should be active");
@@ -9549,6 +9556,247 @@ mod tests {
                         .active_project_path(cx)
                         .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx)),
                     Some(PathBuf::from(path!("/new.txt")))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_session_diff_only_restores_the_cwd_workspace_once(cx: &mut TestAppContext) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": { "old.txt": "old", "new.txt": "new" },
+                }),
+            )
+            .await;
+        let window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[
+                path!("/project/old.txt").to_owned(),
+                path!("/project/new.txt").to_owned(),
+            ]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::Default,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: Some(PathBuf::from(path!("/project"))),
+        });
+        open_on_startup(request, &app_state, cx).await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
+        assert_eq!(
+            windows[0]
+                .1
+                .iter()
+                .filter(|(text, dirty)| text == "draft" && *dirty)
+                .count(),
+            1
+        );
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(
+                    workspace
+                        .items_of_type::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                        .count(),
+                    1,
+                    "the diff request should open one file diff view"
+                );
+                let diff_view = workspace
+                    .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                    .expect("the requested diff view should be active");
+                let diff_view = diff_view.read(cx);
+                assert_eq!(
+                    workspace
+                        .active_item(cx)
+                        .map(|item| item.tab_content_text(0, cx).to_string()),
+                    Some("old.txt ↔ new.txt".to_owned())
+                );
+                assert_eq!(
+                    diff_view
+                        .active_project_path(cx)
+                        .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx)),
+                    Some(PathBuf::from(path!("/project/new.txt")))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_ignored_file_does_not_restore_parent_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                    settings.workspace.cli_default_open_behavior =
+                        Some(settings::CliDefaultOpenBehavior::NewWindow);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": {
+                        ".git": {},
+                        ".gitignore": "ignored/\n",
+                        "ignored": { "file.txt": "requested" },
+                        "tracked.txt": "tracked",
+                    },
+                }),
+            )
+            .await;
+        let window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(window, "saved draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let file_url =
+            url::Url::from_file_path(Path::new(path!("/project/ignored/file.txt"))).unwrap();
+        let (request, _cli) = cli_connection(cli_open_request(
+            &[],
+            &[file_url.to_string()],
+            cli::OpenBehavior::Default,
+            None,
+        ));
+        open_on_startup(request, &app_state, cx).await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 1);
+        assert_ne!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
+        assert!(
+            !windows[0]
+                .1
+                .iter()
+                .any(|(text, dirty)| text == "saved draft" && *dirty)
+        );
+        assert_eq!(cx.windows().len(), 1);
+        let requested_path = PathBuf::from(path!("/project/ignored/file.txt"));
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                let editor = workspace
+                    .active_item_as::<Editor>(cx)
+                    .expect("the ignored requested file should be active");
+                assert_eq!(
+                    editor
+                        .read(cx)
+                        .active_project_path(cx)
+                        .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx)),
+                    Some(requested_path)
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_tracked_file_reuses_parent_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                    settings.workspace.cli_default_open_behavior =
+                        Some(settings::CliDefaultOpenBehavior::NewWindow);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": {
+                        ".git": {},
+                        ".gitignore": "ignored/\n",
+                        "ignored": { "file.txt": "ignored" },
+                        "tracked.txt": "tracked",
+                    },
+                }),
+            )
+            .await;
+        let window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(window, "saved draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let file_url = url::Url::from_file_path(Path::new(path!("/project/tracked.txt"))).unwrap();
+        let (request, _cli) = cli_connection(cli_open_request(
+            &[],
+            &[file_url.to_string()],
+            cli::OpenBehavior::Default,
+            None,
+        ));
+        open_on_startup(request, &app_state, cx).await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
+        assert_eq!(
+            windows[0]
+                .1
+                .iter()
+                .filter(|(text, dirty)| text == "saved draft" && *dirty)
+                .count(),
+            1
+        );
+        let requested_path = PathBuf::from(path!("/project/tracked.txt"));
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                let editor = workspace
+                    .active_item_as::<Editor>(cx)
+                    .expect("the tracked requested file should be active");
+                assert_eq!(
+                    editor
+                        .read(cx)
+                        .active_project_path(cx)
+                        .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx)),
+                    Some(requested_path)
                 );
             })
             .unwrap();
