@@ -513,8 +513,9 @@ mod tests {
             // same point instead.
             (point(px(100.), px(100.)), point(px(120.), px(120.))),
         ] {
-            let window =
-                cx.open_window(size(px(800.), px(600.)), |_, _| LocalTestView { parent_origin });
+            let window = cx.open_window(size(px(800.), px(600.)), |_, _| LocalTestView {
+                parent_origin,
+            });
 
             cx.run_until_parked();
 
