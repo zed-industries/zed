@@ -288,6 +288,11 @@ async fn test_workspace_folders_without_change_notifications(cx: &mut TestAppCon
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(path!("/root"), json!({ "main.rs": "fn main() {}" }))
         .await;
+    fs.insert_tree(
+        path!("/external"),
+        json!({ "dependency.rs": "pub fn dependency() {}" }),
+    )
+    .await;
     let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
     let languages = project.read_with(cx, |project, _| project.languages().clone());
     languages.add(rust_lang());
@@ -307,7 +312,7 @@ async fn test_workspace_folders_without_change_notifications(cx: &mut TestAppCon
             ..Default::default()
         },
     );
-    let (_buffer, _handle) = project
+    let (buffer, _handle) = project
         .update(cx, |project, cx| {
             project.open_local_buffer_with_lsp(path!("/root/main.rs"), cx)
         })
@@ -315,20 +320,58 @@ async fn test_workspace_folders_without_change_notifications(cx: &mut TestAppCon
         .expect("Rust file opens");
     let mut server = servers.next().await.expect("Rust server starts");
     cx.run_until_parked();
+    let server_id = server.server.server_id();
     let root_uri = Uri::from_file_path(path!("/root")).expect("valid workspace URI");
     assert_eq!(
         server.server.workspace_folders(),
         BTreeSet::from([root_uri])
     );
-    server.server.set_workspace_folders(BTreeSet::new());
+
+    // Ensure that no notification is sent on server startup.
+    assert!(
+        server
+            .try_receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
+            .now_or_never()
+            .flatten()
+            .is_none(),
+    );
+
+    // Opening an external file ensures we keep the server alive even after
+    // removing its original worktree.
+    let external_uri =
+        Uri::from_file_path(path!("/external/dependency.rs")).expect("valid external document URI");
+    let _external_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_via_lsp(external_uri, server_id, cx)
+        })
+        .await
+        .expect("external file opens in the existing server");
     cx.run_until_parked();
+    let root_id = buffer.read_with(cx, |buffer, cx| {
+        buffer.file().expect("file-backed buffer").worktree_id(cx)
+    });
+    project.update(cx, |project, cx| project.remove_worktree(root_id, cx));
+    cx.run_until_parked();
+    project.read_with(cx, |project, cx| {
+        assert!(
+            project
+                .lsp_store()
+                .read(cx)
+                .language_server_for_id(server_id)
+                .is_some()
+        );
+    });
+
+    // Ensure that the server's workspace folders are now empty but no
+    // notification was sent, as the language server does not opt in to change
+    // notifications.
     assert!(server.server.workspace_folders().is_empty());
     assert!(
         server
             .try_receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
             .now_or_never()
             .flatten()
-            .is_none()
+            .is_none(),
     );
 }
 
