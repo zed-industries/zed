@@ -32,7 +32,7 @@ pub enum StackFrameListEvent {
 actions!(
     stack_frame_list,
     [
-        /// Copies the stack frames shown in this list to the clipboard.
+        /// Copies the visible stack frames of the active debug session to the clipboard.
         CopyStackFrames,
     ]
 );
@@ -961,9 +961,12 @@ impl StackFrameList {
             StackFrameFilter::All => self.entries.is_empty(),
             StackFrameFilter::OnlyUserFrames => self.filter_entries_indices.is_empty(),
         };
+        // Stale frames stay visible after termination, but the workspace-scope
+        // action handler is unregistered for terminated sessions.
+        let copy_disabled = no_frames || self.session.read(cx).is_terminated();
         let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
             menu.action_disabled_when(
-                no_frames,
+                copy_disabled,
                 "Copy Stack Frames",
                 CopyStackFrames.boxed_clone(),
             )
@@ -989,12 +992,7 @@ impl StackFrameList {
         cx.notify();
     }
 
-    pub(crate) fn copy_stack_frames(
-        &mut self,
-        _: &CopyStackFrames,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn copy_stack_frames(&mut self, cx: &mut Context<Self>) {
         let displayed_entries: Box<dyn Iterator<Item = &StackFrameEntry>> = match self.list_filter {
             StackFrameFilter::All => Box::new(self.entries.iter()),
             StackFrameFilter::OnlyUserFrames => Box::new(
@@ -1063,13 +1061,13 @@ impl Render for StackFrameList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .track_focus(&self.focus_handle)
+            .key_context("StackFrameList")
             .size_full()
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_last))
             .on_action(cx.listener(Self::confirm))
-            .on_action(cx.listener(Self::copy_stack_frames))
             .when_some(self.error.clone(), |el, error| {
                 el.child(
                     h_flex()

@@ -12,7 +12,7 @@ use dap::{
 };
 use db::kvp::KeyValueStore;
 use editor::{Editor, ToPoint as _};
-use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
+use gpui::{Action, BackgroundExecutor, ClipboardItem, Focusable, TestAppContext, VisualTestContext};
 use project::{FakeFs, Project};
 use serde_json::json;
 use std::sync::Arc;
@@ -278,8 +278,8 @@ async fn test_copy_stack_frames(executor: BackgroundExecutor, cx: &mut TestAppCo
             .update(cx, |state, _| state.stack_frame_list().clone())
     });
 
-    stack_frame_list.update_in(cx, |stack_frame_list, window, cx| {
-        stack_frame_list.copy_stack_frames(&CopyStackFrames, window, cx);
+    stack_frame_list.update(cx, |stack_frame_list, cx| {
+        stack_frame_list.copy_stack_frames(cx);
     });
 
     assert_eq!(
@@ -301,10 +301,46 @@ async fn test_copy_stack_frames(executor: BackgroundExecutor, cx: &mut TestAppCo
         );
     });
 
-    stack_frame_list.update_in(cx, |stack_frame_list, window, cx| {
-        stack_frame_list.copy_stack_frames(&CopyStackFrames, window, cx);
+    stack_frame_list.update(cx, |stack_frame_list, cx| {
+        stack_frame_list.copy_stack_frames(cx);
     });
 
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text()),
+        Some(format!("frame_one at {}:3", path!("/project/src/test.js")))
+    );
+
+    // Focus the debug panel root, deliberately not the frames list.
+    let debug_panel = workspace
+        .update(cx, |workspace, _window, cx| {
+            workspace.panel::<DebugPanel>(cx).unwrap()
+        })
+        .unwrap();
+    debug_panel.update_in(cx, |debug_panel, window, cx| {
+        debug_panel.focus_handle(cx).focus(window, cx);
+    });
+    cx.run_until_parked();
+
+    let available_actions = cx.update(|window, cx| {
+        window
+            .available_actions(cx)
+            .into_iter()
+            .map(|action| action.name())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        available_actions
+            .iter()
+            .any(|name| *name == CopyStackFrames.name()),
+        "CopyStackFrames should be available in the command palette: {available_actions:?}"
+    );
+
+    // Dispatching from outside the frames list must reach the workspace-scope
+    // handler: it replaces the clipboard marker with the copied frames.
+    cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("marker".into())));
+    cx.dispatch_action(CopyStackFrames);
+    cx.run_until_parked();
     assert_eq!(
         cx.update(|_, cx| cx.read_from_clipboard())
             .and_then(|item| item.text()),
