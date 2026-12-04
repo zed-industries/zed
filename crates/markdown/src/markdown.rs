@@ -5049,7 +5049,7 @@ struct RenderedFootnoteRef {
 impl RenderedText {
     fn bounds_for_source_range(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
         let mut all_bounds = Vec::new();
-        for line in self.lines.iter() {
+        for line in self.visible_lines() {
             let Some(first_mapping) = line.source_mappings.first() else {
                 continue;
             };
@@ -5087,6 +5087,7 @@ impl RenderedText {
     fn source_index_for_utf16_index(&self, utf16_index: usize) -> usize {
         let mut line_start_utf16 = 0;
         let mut last_source_end = 0;
+        let line_count = self.visible_lines().count();
 
         for (line_index, line) in self.visible_lines().enumerate() {
             let line_text = line.layout.text();
@@ -5104,7 +5105,7 @@ impl RenderedText {
             }
 
             line_start_utf16 = line_end_utf16;
-            if line_index + 1 < self.lines.len() {
+            if line_index + 1 < line_count {
                 line_start_utf16 += 1;
             }
         }

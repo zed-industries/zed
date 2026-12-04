@@ -1923,7 +1923,7 @@ mod tests {
             }
         }
         ensure_theme_initialized(cx);
-        let source = "```mermaid\ngraph TD\nA --> B\nC --> D\n```\n\nafter";
+        let source = "é\n\n```mermaid\ngraph TD\nA --> B\nC --> D\n```\n\n😀";
         let (_, cx) = cx.add_window_view(|_, _| TestWindow);
         let markdown = cx.new(|cx| {
             Markdown::new_with_options(
@@ -1941,14 +1941,25 @@ mod tests {
         let row = source.find("A --> B").unwrap();
         let row = row..row + "A --> B".len();
         let (rendered_text, _) = draw_markdown_element(markdown.clone(), cx);
-        assert_eq!(rendered_text.text_for_range(0..source.len()), "after");
+        assert_eq!(rendered_text.text_for_range(0..source.len()), "é\n😀");
+        let emoji = source.find('😀').unwrap();
+        let emoji_bounds = rendered_text.bounds_for_source_range(emoji..source.len());
+        let separator_and_emoji = rendered_text.source_range_for_utf16_range(1..4);
+        assert_eq!(
+            rendered_text
+                .bounds_for_source_range(separator_and_emoji)
+                .first(),
+            emoji_bounds.first()
+        );
 
-        markdown.update(cx, |markdown, _| markdown.toggle_mermaid_tab(0));
+        markdown.update(cx, |markdown, _| {
+            markdown.toggle_mermaid_tab(source.find("```").unwrap())
+        });
         let (rendered_text, _) = draw_markdown_element(markdown.clone(), cx);
         assert_eq!(rendered_text.text_for_range(row.clone()), "A --> B");
         let whole = rendered_text.text_for_range(0..source.len());
-        assert!(whole.starts_with("graph TD\nA --> B"), "{whole:?}");
-        assert!(whole.ends_with("after"), "{whole:?}");
+        assert!(whole.starts_with("é\ngraph TD\nA --> B"), "{whole:?}");
+        assert!(whole.ends_with("😀"), "{whole:?}");
 
         let code_line = rendered_text
             .lines
