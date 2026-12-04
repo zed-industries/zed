@@ -73,6 +73,10 @@ impl ResourceExecutionBill {
 pub type ResourceAction<Resource> =
     Box<dyn FnOnce() -> LocalBoxFuture<'static, anyhow::Result<Resource>>>;
 
+/// Authorizes verification commands without recursively acquiring their resource.
+pub type AuthorizeResourceCommand =
+    Rc<dyn Fn(ResourceCommand) -> LocalBoxFuture<'static, Result<(), ResourceAccessError>>>;
+
 /// Discovery and verification must be local. Any network checks, installation,
 /// or updates belong inside the deferred action, which returns a verified resource.
 pub enum ResourceAcquisition<Resource> {
@@ -102,6 +106,7 @@ pub trait ManagedResource: Sized + Send + Sync + 'static {
     async fn obtain(
         key: &Self::Key,
         context: &Self::Context,
+        authorize_command: AuthorizeResourceCommand,
     ) -> anyhow::Result<ResourceAcquisition<Self>>;
 }
 
@@ -304,6 +309,15 @@ pub enum ResourceAccessError {
     ConflictingResourceType,
     #[error("the managed resource store was dropped")]
     StoreDropped,
+}
+
+impl ResourceAccessError {
+    fn from_obtain(error: anyhow::Error) -> Self {
+        match error.downcast::<Self>() {
+            Ok(error) => error,
+            Err(error) => Self::Obtain(Arc::new(error)),
+        }
+    }
 }
 
 type RequestApproval = dyn Fn(ResourcePermissionRequest, &mut App) -> Task<ResourcePermission>;
@@ -527,17 +541,39 @@ impl ManagedResourceStore {
                                     return Ok(resource as Arc<dyn Any + Send + Sync>);
                                 }
                             }
-                            let acquisition = Resource::obtain(&key, &context)
+                            let authorize_command: AuthorizeResourceCommand = Rc::new({
+                                let this = this.clone();
+                                let id = id.clone();
+                                let bill = bill.clone();
+                                let cx = cx.clone();
+                                move |command| {
+                                    let this = this.clone();
+                                    let id = id.clone();
+                                    let bill = bill.clone();
+                                    let mut cx = cx.clone();
+                                    async move {
+                                        Self::ensure_command_permission(
+                                            &this,
+                                            &id,
+                                            command.kind(),
+                                            command,
+                                            bill,
+                                            &mut cx,
+                                        )
+                                        .await
+                                    }
+                                    .boxed_local()
+                                }
+                            });
+                            let acquisition = Resource::obtain(&key, &context, authorize_command)
                                 .await
-                                .map_err(|error| ResourceAccessError::Obtain(Arc::new(error)))?;
+                                .map_err(ResourceAccessError::from_obtain)?;
                             let resource = match acquisition {
                                 // Normal use never starts an optional management attempt.
                                 ResourceAcquisition::Ready { resource, .. } => resource,
                                 ResourceAcquisition::RequiresAction(action) => {
                                     Self::ensure_permission(&this, &id, &bill, cx).await?;
-                                    action().await.map_err(|error| {
-                                        ResourceAccessError::Obtain(Arc::new(error))
-                                    })?
+                                    action().await.map_err(ResourceAccessError::from_obtain)?
                                 }
                             };
                             Ok(Arc::new(resource) as Arc<dyn Any + Send + Sync>)
@@ -615,41 +651,61 @@ impl ManagedResourceStore {
         cx.spawn(async move |this, cx| {
             let resource = acquisition.await?;
             let command_kind = command.command_kind().into();
-            let request_approval = this
-                .read_with(cx, |this, _| this.request_approval.clone())
-                .map_err(|_| ResourceAccessError::StoreDropped)?;
-            let request = ResourcePermissionRequest::ExecuteCommand {
-                resource: id.clone(),
-                command: command.permission_command(),
+            Self::ensure_command_permission(
+                &this,
+                &id,
+                command_kind,
+                command.permission_command(),
                 bill,
-            };
-            let permission = this
-                .read_with(cx, |this, _| {
-                    this.permissions.command_permission(&id, &command_kind)
-                })
-                .map_err(|_| ResourceAccessError::StoreDropped)?;
-            let permission = match permission {
-                Some(ResourcePermission::Allowed) => ResourcePermission::Allowed,
-                Some(ResourcePermission::Denied) => ResourcePermission::Denied,
-                Some(ResourcePermission::Prompt) | None => {
-                    cx.update(|cx| request_approval(request, cx)).await
-                }
-            };
-            let current_permission = this
-                .read_with(cx, |this, _| {
-                    this.permissions.command_permission(&id, &command_kind)
-                })
-                .map_err(|_| ResourceAccessError::StoreDropped)?;
-            let permission = match current_permission {
-                Some(ResourcePermission::Allowed) => ResourcePermission::Allowed,
-                Some(ResourcePermission::Denied) => ResourcePermission::Denied,
-                Some(ResourcePermission::Prompt) | None => permission,
-            };
-            if permission != ResourcePermission::Allowed {
-                return Err(ResourceAccessError::CommandDenied);
-            }
+                cx,
+            )
+            .await?;
             Ok(command.run(&resource, cx.background_executor()).await)
         })
+    }
+
+    async fn ensure_command_permission(
+        this: &WeakEntity<Self>,
+        id: &ResourceId,
+        command_kind: NpmCommandKind,
+        command: ResourceCommand,
+        bill: ResourceExecutionBill,
+        cx: &mut AsyncApp,
+    ) -> Result<(), ResourceAccessError> {
+        let request_approval = this
+            .read_with(cx, |this, _| this.request_approval.clone())
+            .map_err(|_| ResourceAccessError::StoreDropped)?;
+        let request = ResourcePermissionRequest::ExecuteCommand {
+            resource: id.clone(),
+            command,
+            bill,
+        };
+        let permission = this
+            .read_with(cx, |this, _| {
+                this.permissions.command_permission(id, &command_kind)
+            })
+            .map_err(|_| ResourceAccessError::StoreDropped)?;
+        let permission = match permission {
+            Some(ResourcePermission::Allowed) => ResourcePermission::Allowed,
+            Some(ResourcePermission::Denied) => ResourcePermission::Denied,
+            Some(ResourcePermission::Prompt) | None => {
+                cx.update(|cx| request_approval(request, cx)).await
+            }
+        };
+        let current_permission = this
+            .read_with(cx, |this, _| {
+                this.permissions.command_permission(id, &command_kind)
+            })
+            .map_err(|_| ResourceAccessError::StoreDropped)?;
+        let permission = match current_permission {
+            Some(ResourcePermission::Allowed) => ResourcePermission::Allowed,
+            Some(ResourcePermission::Denied) => ResourcePermission::Denied,
+            Some(ResourcePermission::Prompt) | None => permission,
+        };
+        if permission != ResourcePermission::Allowed {
+            return Err(ResourceAccessError::CommandDenied);
+        }
+        Ok(())
     }
 
     async fn ensure_permission(
@@ -917,6 +973,7 @@ mod tests {
         async fn obtain(
             key: &Self::Key,
             context: &Self::Context,
+            _: AuthorizeResourceCommand,
         ) -> anyhow::Result<ResourceAcquisition<Self>> {
             let value = context.update_value.unwrap_or(key.len());
             let action: ResourceAction<Self> = Box::new({
@@ -1130,6 +1187,122 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn acquisition_verification_uses_command_permissions(cx: &mut TestAppContext) {
+        struct VerifiedResource;
+        impl ManagedResource for VerifiedResource {
+            type Key = bool;
+            type Context = ();
+            type CommandKind = NpmCommandKind;
+
+            fn context(_: &mut App) -> Task<anyhow::Result<Rc<()>>> {
+                Task::ready(Ok(Rc::new(())))
+            }
+
+            fn id(_: &bool) -> ResourceId {
+                TestResource::id(&"verification")
+            }
+
+            async fn obtain(
+                deferred: &bool,
+                _: &(),
+                authorize: AuthorizeResourceCommand,
+            ) -> anyhow::Result<ResourceAcquisition<Self>> {
+                let verify: ResourceAction<Self> = Box::new(move || {
+                    async move {
+                        authorize(ResourceCommand::NpmVersion(NpmVersion {
+                            node: "/bundled/node".into(),
+                            npm: "/bundled/npm".into(),
+                        }))
+                        .await?;
+                        Ok(Self)
+                    }
+                    .boxed_local()
+                });
+                if *deferred {
+                    Ok(ResourceAcquisition::RequiresAction(verify))
+                } else {
+                    Ok(ResourceAcquisition::Ready {
+                        resource: verify().await?,
+                        action: None,
+                    })
+                }
+            }
+        }
+
+        for deferred in [false, true] {
+            let (response, receiver) = oneshot::channel();
+            let receiver = Cell::new(Some(receiver));
+            let requests = Rc::new(RefCell::new(Vec::new()));
+            let permissions = serde_json::from_value(serde_json::json!({
+                "default": "allowed",
+                "resources": [{"resource": "npm", "commands": [{"command": "version", "permission": "prompt"}]}]
+            })).expect("version policy");
+            let store = cx.new(|_| {
+                ManagedResourceStore::new(permissions, {
+                    let requests = requests.clone();
+                    move |request, cx| {
+                        requests.borrow_mut().push(request);
+                        let receiver = receiver.take().expect("one pending verification");
+                        cx.spawn(async move |_| receiver.await.expect("approval response"))
+                    }
+                })
+            });
+            let mut acquisition = ManagedResourceStore::acquire::<VerifiedResource>(
+                &store,
+                deferred,
+                test_bill(),
+                &mut cx.to_async(),
+            );
+            cx.run_until_parked();
+            assert!(poll!(&mut acquisition).is_pending());
+            assert_eq!(requests.borrow().len(), 1);
+            let request = requests.borrow()[0].clone();
+            assert!(
+                matches!(&request, ResourcePermissionRequest::ExecuteCommand { command: ResourceCommand::NpmVersion(_), bill, .. } if bill == &test_bill())
+            );
+            response
+                .send(ResourcePermission::Denied)
+                .expect("verification pending");
+            assert!(matches!(
+                acquisition.await,
+                Err(ResourceAccessError::CommandDenied)
+            ));
+
+            store.update(cx, |store, cx| {
+                store.remember_permission(&request, ResourcePermission::Denied, cx)
+            });
+            assert!(matches!(
+                ManagedResourceStore::acquire::<VerifiedResource>(
+                    &store,
+                    deferred,
+                    test_bill(),
+                    &mut cx.to_async()
+                )
+                .await,
+                Err(ResourceAccessError::CommandDenied)
+            ));
+            store.update(cx, |store, cx| {
+                store.remember_permission(&request, ResourcePermission::Allowed, cx)
+            });
+            assert!(
+                ManagedResourceStore::acquire::<VerifiedResource>(
+                    &store,
+                    deferred,
+                    test_bill(),
+                    &mut cx.to_async()
+                )
+                .await
+                .is_ok()
+            );
+            assert_eq!(
+                requests.borrow().len(),
+                1,
+                "saved rules must not prompt again"
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn acquisition_actions_are_lazy_and_return_resources(cx: &mut TestAppContext) {
         for available_value in [None, Some(17)] {
             let context = TestContext {
@@ -1137,9 +1310,13 @@ mod tests {
                 update_value: Some(41),
                 ..Default::default()
             };
-            let acquisition = TestResource::obtain(&"first", &context)
-                .await
-                .expect("discovery");
+            let acquisition = TestResource::obtain(
+                &"first",
+                &context,
+                Rc::new(|_| async { Ok(()) }.boxed_local()),
+            )
+            .await
+            .expect("discovery");
             assert_eq!(context.obtain_count.get(), 0);
             let action = match acquisition {
                 ResourceAcquisition::Ready { resource, action } => {
@@ -2054,7 +2231,11 @@ mod tests {
                 TestResource::id(&"first")
             }
 
-            async fn obtain(_: &(), _: &()) -> anyhow::Result<ResourceAcquisition<Self>> {
+            async fn obtain(
+                _: &(),
+                _: &(),
+                _: AuthorizeResourceCommand,
+            ) -> anyhow::Result<ResourceAcquisition<Self>> {
                 panic!("a conflicting identity must not be acquired")
             }
         }

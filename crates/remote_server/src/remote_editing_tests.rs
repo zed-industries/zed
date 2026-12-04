@@ -7650,7 +7650,11 @@ async fn managed_resource_approvals_reach_the_client(
                 payload: NpmResourceId { name: key.clone() },
             }
         }
-        async fn obtain(_: &String, _: &()) -> anyhow::Result<ResourceAcquisition<Self>> {
+        async fn obtain(
+            _: &String,
+            _: &(),
+            _: managed_resources::AuthorizeResourceCommand,
+        ) -> anyhow::Result<ResourceAcquisition<Self>> {
             Ok(ResourceAcquisition::RequiresAction(Box::new(|| {
                 async { anyhow::bail!("management attempt reached") }.boxed_local()
             })))
@@ -7772,7 +7776,11 @@ async fn ssh_always_approvals_use_desktop_user_settings(
                 payload: NpmResourceId { name: key.clone() },
             }
         }
-        async fn obtain(_: &String, _: &()) -> anyhow::Result<ResourceAcquisition<Self>> {
+        async fn obtain(
+            _: &String,
+            _: &(),
+            _: managed_resources::AuthorizeResourceCommand,
+        ) -> anyhow::Result<ResourceAcquisition<Self>> {
             Ok(ResourceAcquisition::Ready {
                 resource: Self,
                 action: None,

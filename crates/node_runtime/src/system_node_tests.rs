@@ -9,9 +9,12 @@
 use crate as node_runtime;
 use anyhow::{Context as _, Result};
 use async_compression::futures::bufread::GzipEncoder;
-use futures::AsyncReadExt as _;
+use futures::{AsyncReadExt as _, FutureExt as _};
 use http_client::{FakeHttpClient, Response};
-use managed_resources::{ManagedResource, ManagedResourceCommand, ResourceAcquisition};
+use managed_resources::{
+    AuthorizeResourceCommand, ManagedResource, ManagedResourceCommand, ResourceAccessError,
+    ResourceAcquisition, ResourceCommand,
+};
 use node_runtime::{
     InstallNpmPackages, NodeBinaryOptions, NodeDiscoveryError, NodeRuntime, Npm, NpmContext,
     SystemNode,
@@ -21,6 +24,7 @@ use std::{
     env, fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -171,6 +175,8 @@ fn managed_npm_obtains_and_installs_packages() -> Result<()> {
         paths::set_custom_data_dir(&directory.join("data").to_string_lossy());
         return smol::block_on(async {
             let npm_path = directory.join("npm");
+            let authorize_command: AuthorizeResourceCommand =
+                Rc::new(|_| panic!("system Node discovery must not request bundled npm approval"));
             let key = "example-language-server".to_owned();
             assert_eq!(
                 serde_json::to_value(Npm::id(&key))?,
@@ -184,7 +190,8 @@ fn managed_npm_obtains_and_installs_packages() -> Result<()> {
                     ..Default::default()
                 },
             };
-            let ResourceAcquisition::Ready { resource, .. } = Npm::obtain(&key, &context).await?
+            let ResourceAcquisition::Ready { resource, .. } =
+                Npm::obtain(&key, &context, authorize_command.clone()).await?
             else {
                 anyhow::bail!("configured Node must be usable without npm");
             };
@@ -210,7 +217,7 @@ fn managed_npm_obtains_and_installs_packages() -> Result<()> {
             )?;
             fs::set_permissions(&npm_path, fs::Permissions::from_mode(0o755))?;
             let ResourceAcquisition::Ready { resource, action } =
-                Npm::obtain(&key, &context).await?
+                Npm::obtain(&key, &context, authorize_command.clone()).await?
             else {
                 anyhow::bail!("configured NPM must be ready");
             };
@@ -224,7 +231,11 @@ fn managed_npm_obtains_and_installs_packages() -> Result<()> {
 
             let options = std::mem::take(&mut context.options);
             assert!(!npm.is_current(&context));
-            assert!(Npm::obtain(&key, &context).await.is_err());
+            assert!(
+                Npm::obtain(&key, &context, authorize_command.clone())
+                    .await
+                    .is_err()
+            );
             let installation_directory = directory.join("language server");
             fs::create_dir(&installation_directory)?;
             let install = || InstallNpmPackages {
@@ -277,14 +288,18 @@ fn managed_npm_obtains_and_installs_packages() -> Result<()> {
             assert!(error.to_string().contains("installation failed"));
             context.options = options;
             assert!(matches!(
-                Npm::obtain(&key, &context).await?,
+                Npm::obtain(&key, &context, authorize_command.clone()).await?,
                 ResourceAcquisition::Ready { .. }
             ));
             fs::write(
                 directory.join("node"),
                 "#!/bin/sh\necho 'broken node' >&2\nexit 7\n",
             )?;
-            assert!(Npm::obtain(&key, &context).await.is_err());
+            assert!(
+                Npm::obtain(&key, &context, authorize_command.clone())
+                    .await
+                    .is_err()
+            );
             Ok(())
         });
     }
@@ -308,6 +323,26 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
         paths::set_custom_data_dir(&data_directory.to_string_lossy());
         return smol::block_on(async {
             let downloads = Arc::new(AtomicUsize::new(0));
+            let allow_version = Rc::new(std::cell::Cell::new(false));
+            let authorize_command: AuthorizeResourceCommand = Rc::new({
+                let allow_version = allow_version.clone();
+                move |command| {
+                    let ResourceCommand::NpmVersion(command) = command else {
+                        panic!("expected bundled version approval")
+                    };
+                    assert_eq!(command.node.file_name(), Some(std::ffi::OsStr::new("node")));
+                    assert_eq!(command.npm.file_name(), Some(std::ffi::OsStr::new("npm")));
+                    let allowed = allow_version.get();
+                    async move {
+                        if allowed {
+                            Ok(())
+                        } else {
+                            Err(ResourceAccessError::CommandDenied)
+                        }
+                    }
+                    .boxed_local()
+                }
+            });
             let http = FakeHttpClient::create({
                 let downloads = downloads.clone();
                 move |request| {
@@ -358,9 +393,17 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
                 http,
                 options: NodeBinaryOptions::default(),
             };
-            assert!(Npm::obtain(&key, &context).await.is_err());
+            assert!(
+                Npm::obtain(&key, &context, authorize_command.clone())
+                    .await
+                    .is_err()
+            );
             context.options.allow_path_lookup = true;
-            assert!(Npm::obtain(&key, &context).await.is_err());
+            assert!(
+                Npm::obtain(&key, &context, authorize_command.clone())
+                    .await
+                    .is_err()
+            );
             assert_eq!(downloads.load(SeqCst), 0);
             assert!(!data_directory.join("node").exists());
 
@@ -368,18 +411,49 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
                 allow_binary_download: true,
                 ..Default::default()
             };
-            let ResourceAcquisition::RequiresAction(action) = Npm::obtain(&key, &context).await?
+            let ResourceAcquisition::RequiresAction(action) =
+                Npm::obtain(&key, &context, authorize_command.clone()).await?
             else {
                 anyhow::bail!("missing NPM must require an acquisition action");
             };
             assert_eq!(downloads.load(SeqCst), 0);
             assert!(!data_directory.join("node").exists());
-            let npm = action().await?;
+            let error = action()
+                .await
+                .err()
+                .context("post-install probe must require approval")?;
+            assert!(matches!(
+                error.downcast_ref::<ResourceAccessError>(),
+                Some(ResourceAccessError::CommandDenied)
+            ));
             let installation = fs::read_dir(data_directory.join("node"))?
                 .next()
                 .transpose()?
                 .context("expected an installed Node runtime")?
                 .path();
+            assert!(
+                !installation.join("bin/npm.args").exists(),
+                "denied probe must not execute"
+            );
+            assert_eq!(downloads.load(SeqCst), 1);
+            let error = Npm::obtain(&key, &context, authorize_command.clone())
+                .await
+                .err()
+                .context("existing runtime verification must require approval")?;
+            assert!(matches!(
+                error.downcast_ref::<ResourceAccessError>(),
+                Some(ResourceAccessError::CommandDenied)
+            ));
+            assert!(!installation.join("bin/npm.args").exists());
+            assert!(installation.join("bin/node").exists());
+            assert_eq!(downloads.load(SeqCst), 1, "denial must not reinstall");
+
+            allow_version.set(true);
+            let ResourceAcquisition::Ready { resource: npm, .. } =
+                Npm::obtain(&key, &context, authorize_command.clone()).await?
+            else {
+                anyhow::bail!("retry must reuse the downloaded installation");
+            };
             let arguments = fs::read_to_string(installation.join("bin/npm.args"))?;
             assert!(arguments.lines().any(|argument| argument == "--version"));
             let package_directory = directory.join("language server");
@@ -399,13 +473,38 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
             );
 
             assert!(matches!(
-                Npm::obtain(&key, &context).await?,
+                Npm::obtain(&key, &context, authorize_command.clone()).await?,
                 ResourceAcquisition::Ready { action: None, .. }
             ));
             assert_eq!(downloads.load(SeqCst), 1);
 
+            // Another acquisition can finish installing while management approval is pending.
+            let retained = directory.join("retained-node");
+            fs::rename(&installation, &retained)?;
+            let ResourceAcquisition::RequiresAction(action) =
+                Npm::obtain(&key, &context, authorize_command.clone()).await?
+            else {
+                anyhow::bail!("missing runtime must require management");
+            };
+            fs::rename(&retained, &installation)?;
+            fs::remove_file(installation.join("bin/npm.args"))?;
+            allow_version.set(false);
+            let error = action()
+                .await
+                .err()
+                .context("revalidation must require approval")?;
+            assert!(matches!(
+                error.downcast_ref::<ResourceAccessError>(),
+                Some(ResourceAccessError::CommandDenied)
+            ));
+            assert!(!installation.join("bin/npm.args").exists());
+            assert!(installation.join("bin/node").exists());
+            assert_eq!(downloads.load(SeqCst), 1);
+            allow_version.set(true);
+
             fs::remove_dir_all(&installation)?;
-            let ResourceAcquisition::RequiresAction(action) = Npm::obtain(&key, &context).await?
+            let ResourceAcquisition::RequiresAction(action) =
+                Npm::obtain(&key, &context, authorize_command.clone()).await?
             else {
                 anyhow::bail!("missing NPM must require an acquisition action");
             };
@@ -422,7 +521,11 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
             assert_eq!(downloads.load(SeqCst), 2);
 
             context.options = NodeBinaryOptions::default();
-            assert!(Npm::obtain(&key, &context).await.is_err());
+            assert!(
+                Npm::obtain(&key, &context, authorize_command.clone())
+                    .await
+                    .is_err()
+            );
             assert_eq!(downloads.load(SeqCst), 2);
             Ok(())
         });

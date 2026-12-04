@@ -13274,7 +13274,11 @@ mod tests {
                     },
                 }
             }
-            async fn obtain(_: &(), _: &()) -> Result<ResourceAcquisition<Self>> {
+            async fn obtain(
+                _: &(),
+                _: &(),
+                _: managed_resources::AuthorizeResourceCommand,
+            ) -> Result<ResourceAcquisition<Self>> {
                 Ok(ResourceAcquisition::RequiresAction(Box::new(|| {
                     async { Ok(Self) }.boxed_local()
                 })))

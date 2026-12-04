@@ -8,13 +8,12 @@ use chrono::{DateTime, Utc};
 use futures::{AsyncReadExt, FutureExt as _, channel::oneshot, future::Shared};
 use gpui::{App, Task};
 use http_client::{Host, HttpClient, Url};
-use log::Level;
+use managed_resources::{
+    AuthorizeResourceCommand, ManagedResource, ManagedResourceCommand, NpmResourceId, NpmVersion,
+    ResourceAcquisition, ResourceCommand, ResourceId, ShellEnvironmentLoaded,
+};
 pub use managed_resources::{
     InstallNpmPackages, LatestNpmPackageVersion, NodeBinaryPath, RunNpmSubcommand,
-};
-use managed_resources::{
-    ManagedResource, ManagedResourceCommand, NpmResourceId, ResourceAcquisition, ResourceCommand,
-    ResourceId, ShellEnvironmentLoaded,
 };
 use semver::{Version, VersionReq};
 use serde::Deserialize;
@@ -110,7 +109,11 @@ impl ManagedResource for Npm {
         self.options == context.options
     }
 
-    async fn obtain(_: &Self::Key, context: &NpmContext) -> Result<ResourceAcquisition<Self>> {
+    async fn obtain(
+        _: &Self::Key,
+        context: &NpmContext,
+        authorize_command: AuthorizeResourceCommand,
+    ) -> Result<ResourceAcquisition<Self>> {
         // Keep the acquisition options fixed so commands cannot switch to an unapproved source.
         let runtime = NodeRuntime::new(
             context.http.clone(),
@@ -130,7 +133,7 @@ impl ManagedResource for Npm {
                 let instance = ManagedNodeRuntime {
                     installation_path: ManagedNodeRuntime::installation_path()?,
                 };
-                if instance.is_valid().await {
+                if instance.is_valid(&authorize_command).await? {
                     Some(Box::new(instance))
                 } else {
                     None
@@ -157,7 +160,9 @@ impl ManagedResource for Npm {
             let http = context.http.clone();
             Ok(ResourceAcquisition::RequiresAction(Box::new(move || {
                 async move {
-                    let instance = ManagedNodeRuntime::install_if_needed(&http).await?;
+                    let instance =
+                        ManagedNodeRuntime::install_if_needed(&http, &authorize_command).await?;
+                    authorize_command(instance.version_command()).await?;
                     instance
                         .run_npm_subcommand(None, http.proxy(), "--version", &[])
                         .await?;
@@ -372,40 +377,13 @@ impl NodeRuntime {
         };
 
         let instance = if options.allow_binary_download {
-            let (log_level, why_using_managed) = match system_node_error {
-                Some(err @ DetectError::Other(_)) => (Level::Warn, err.to_string()),
-                Some(err @ DetectError::NotInPath(_)) => (Level::Info, err.to_string()),
-                None => (
-                    Level::Info,
-                    "`node.ignore_system_version` is `true` in settings".to_string(),
-                ),
-            };
-            match ManagedNodeRuntime::install_if_needed(&state.http).await {
-                Ok(instance) => {
-                    log::log!(
-                        log_level,
-                        "using Zed managed Node.js at {} since {}",
-                        instance.installation_path.display(),
-                        why_using_managed
-                    );
-                    Box::new(instance) as Box<dyn NodeRuntimeTrait>
-                }
-                Err(err) => {
-                    // failure case is cached, since downloading + installing may be expensive. The
-                    // downside of this is that it may fail due to an intermittent network issue.
-                    //
-                    // TODO: Have `install_if_needed` indicate which failure cases are retryable
-                    // and/or have shared tracking of when internet is available.
-                    Box::new(UnavailableNodeRuntime {
-                        error_message: format!(
-                            "failure while downloading and/or installing Zed managed Node.js, \
-                            restart Zed to retry: {}",
-                            err
-                        )
+            // Only resource acquisition has the caller's permission context.
+            Box::new(UnavailableNodeRuntime {
+                error_message:
+                    "bundled Node.js must be acquired through the managed resource store"
+                        .to_owned()
                         .into(),
-                    }) as Box<dyn NodeRuntimeTrait>
-                }
-            }
+            }) as Box<dyn NodeRuntimeTrait>
         } else if let Some(system_node_error) = system_node_error {
             // failure case not cached, since it's cheap to check again
             //
@@ -771,13 +749,21 @@ impl ManagedNodeRuntime {
         Ok(paths::data_dir().join("node").join(folder_name))
     }
 
-    async fn is_valid(&self) -> bool {
+    fn version_command(&self) -> ResourceCommand {
+        ResourceCommand::NpmVersion(NpmVersion {
+            node: self.installation_path.join(Self::NODE_PATH),
+            npm: self.installation_path.join(Self::NPM_PATH),
+        })
+    }
+
+    async fn is_valid(&self, authorize_command: &AuthorizeResourceCommand) -> Result<bool> {
         let node_dir = &self.installation_path;
         let node_binary = node_dir.join(Self::NODE_PATH);
         let npm_file = node_dir.join(Self::NPM_PATH);
         let node_ca_certs = env::var(NODE_CA_CERTS_ENV_VAR).unwrap_or_else(|_| String::new());
 
         if fs::metadata(&node_binary).await.is_ok() {
+            authorize_command(self.version_command()).await?;
             let result = util::command::new_command(&node_binary)
                 .kill_on_drop(true)
                 .env(NODE_CA_CERTS_ENV_VAR, node_ca_certs)
@@ -791,14 +777,14 @@ impl ManagedNodeRuntime {
             match result {
                 Ok(output) => {
                     if output.status.success() {
-                        true
+                        Ok(true)
                     } else {
                         log::warn!(
                             "Zed managed Node.js binary at {} failed check with output: {:?}",
                             node_binary.display(),
                             output
                         );
-                        false
+                        Ok(false)
                     }
                 }
                 Err(err) => {
@@ -807,15 +793,18 @@ impl ManagedNodeRuntime {
                         node_binary.display(),
                         err
                     );
-                    false
+                    Ok(false)
                 }
             }
         } else {
-            false
+            Ok(false)
         }
     }
 
-    async fn install_if_needed(http: &Arc<dyn HttpClient>) -> Result<Self> {
+    async fn install_if_needed(
+        http: &Arc<dyn HttpClient>,
+        authorize_command: &AuthorizeResourceCommand,
+    ) -> Result<Self> {
         log::info!("Node runtime install_if_needed");
 
         let runtime = Self {
@@ -823,7 +812,7 @@ impl ManagedNodeRuntime {
         };
         let node_dir = &runtime.installation_path;
         let node_containing_dir = paths::data_dir().join("node");
-        if !runtime.is_valid().await {
+        if !runtime.is_valid(authorize_command).await? {
             _ = fs::remove_dir_all(&node_containing_dir).await;
             fs::create_dir(&node_containing_dir)
                 .await
