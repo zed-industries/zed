@@ -9790,11 +9790,23 @@ impl Editor {
                 .position(|range| range.start.cmp(&search_range.end, buffer_snapshot).is_ge())
                 .map_or(ranges.len(), |index| start_ix + index);
             let mut index = start_ix;
-            // Flattened endpoints only stay ordered while ranges don't overlap.
-            // Restart anchor traversal at overlaps without reordering highlights.
-            for ranges in ranges[start_ix..end_ix]
-                .chunk_by(|previous, next| previous.end.cmp(&next.start, buffer_snapshot).is_le())
-            {
+            // Forward traversal requires ordered endpoints both within and between ranges.
+            // Zero-width search matches can have a right-biased start and left-biased end.
+            for ranges in ranges[start_ix..end_ix].chunk_by(|previous, next| {
+                previous.end.cmp(&next.start, buffer_snapshot).is_le()
+                    && previous.start.cmp(&previous.end, buffer_snapshot).is_le()
+                    && next.start.cmp(&next.end, buffer_snapshot).is_le()
+            }) {
+                if let [range] = ranges
+                    && range.start.cmp(&range.end, buffer_snapshot).is_gt()
+                {
+                    let start = range.start.to_display_point(display_snapshot);
+                    let end = range.end.to_display_point(display_snapshot);
+                    results.push((start..end, color_fetcher(&index, theme)));
+                    index += 1;
+                    continue;
+                }
+
                 let mut start = None;
                 buffer_snapshot.summaries_for_anchors_cb(
                     ranges.iter().flat_map(|range| [&range.start, &range.end]),

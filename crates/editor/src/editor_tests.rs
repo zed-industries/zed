@@ -27908,6 +27908,7 @@ fn test_background_highlights_batched_anchor_resolution(cx: &mut TestAppContext)
                 let length = offsets.len();
                 let mut ranges = [
                     0..1,
+                    1..0,
                     1..3,
                     2..6,
                     6..6,
@@ -27927,8 +27928,8 @@ fn test_background_highlights_batched_anchor_resolution(cx: &mut TestAppContext)
                 editor.splice_inlays(
                     &[],
                     vec![
-                        inlays::Inlay::mock_hint(0, ranges[1].start, "hint"),
-                        inlays::Inlay::mock_hint(1, ranges[2].end, "hint"),
+                        inlays::Inlay::mock_hint(0, ranges[2].start, "hint"),
+                        inlays::Inlay::mock_hint(1, ranges[3].end, "hint"),
                     ],
                     cx,
                 );
