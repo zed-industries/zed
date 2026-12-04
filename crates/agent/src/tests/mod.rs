@@ -5413,6 +5413,106 @@ fn tool_names_for_completion(completion: &LanguageModelRequest) -> Vec<String> {
         .collect()
 }
 
+#[gpui::test]
+async fn test_registries_share_one_tool_changes_subscription(cx: &mut TestAppContext) {
+    use context_server::types::{Request as _, requests};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/test"), json!({})).await;
+    let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+    let context_server_store = project.read_with(cx, |project, _| project.context_server_store());
+    let _first_registry = cx.new(|cx| ContextServerRegistry::new(context_server_store.clone(), cx));
+    let _second_registry =
+        cx.new(|cx| ContextServerRegistry::new(context_server_store.clone(), cx));
+
+    let name = "modern_server";
+    cx.update(|cx| {
+        let mut settings = ProjectSettings::get_global(cx).clone();
+        settings.context_servers.insert(
+            name.into(),
+            project::project_settings::ContextServerSettings::Stdio {
+                enabled: true,
+                remote: false,
+                command: ContextServerCommand {
+                    path: "somebinary".into(),
+                    args: Vec::new(),
+                    env: None,
+                    timeout: None,
+                },
+            },
+        );
+        ProjectSettings::override_global(settings, cx);
+    });
+
+    let tools_list_requests = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(
+        context_server::test::create_modern_fake_transport(
+            name,
+            context_server::types::ServerCapabilities {
+                tools: Some(context_server::types::ToolsCapabilities {
+                    list_changed: Some(true),
+                }),
+                ..Default::default()
+            },
+            cx.executor(),
+        )
+        .on_raw_request(requests::ListTools::METHOD, {
+            let tools_list_requests = tools_list_requests.clone();
+            move |_params| {
+                tools_list_requests.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Ok(json!({
+                        "resultType": "complete",
+                        "tools": [],
+                        "ttlMs": 0,
+                        "cacheScope": "private",
+                    }))
+                }
+            }
+        })
+        // An unanswered subscription stays open.
+        .ignore_requests(requests::SubscriptionsListen::METHOD),
+    );
+    let sent_messages = transport.sent_messages();
+    context_server_store.update(cx, |store, cx| {
+        store.start_server(
+            Arc::new(ContextServer::new(
+                ContextServerId(name.into()),
+                transport.clone(),
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let subscriptions = context_server::test::messages_with_method(
+        &sent_messages.lock(),
+        requests::SubscriptionsListen::METHOD,
+    );
+    assert_eq!(subscriptions.len(), 1);
+
+    let tools_list_requests_before = tools_list_requests.load(Ordering::SeqCst);
+    transport
+        .send_to_client(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed",
+            "params": {
+                "_meta": {
+                    context_server::types::meta_keys::SUBSCRIPTION_ID: subscriptions[0]["id"],
+                },
+            },
+        }))
+        .unwrap();
+    cx.run_until_parked();
+    // Each registry reloads its tools once.
+    assert_eq!(
+        tools_list_requests.load(Ordering::SeqCst) - tools_list_requests_before,
+        2
+    );
+}
+
 fn setup_context_server(
     name: &'static str,
     tools: Vec<context_server::types::Tool>,
@@ -5445,7 +5545,7 @@ fn setup_context_server(
         .on_request::<context_server::types::requests::Initialize, _>(move |_params| async move {
             context_server::types::InitializeResponse {
                 protocol_version: context_server::types::ProtocolVersion(
-                    context_server::types::LATEST_PROTOCOL_VERSION.to_string(),
+                    context_server::types::LATEST_LEGACY_PROTOCOL_VERSION.to_string(),
                 ),
                 server_info: context_server::types::Implementation {
                     name: name.into(),

@@ -115,37 +115,36 @@ impl ContextServerRegistry {
         server_store: &Entity<ContextServerStore>,
         cx: &mut Context<Self>,
     ) -> RegisteredContextServer {
-        let tools_updated_subscription = server_store
+        let client = server_store
             .read(cx)
             .get_running_server(server_id)
-            .and_then(|server| {
-                let client = server.client()?;
+            .and_then(|server| server.client())
+            .filter(|client| client.capable(context_server::protocol::ServerCapability::Tools));
 
-                if !client.capable(context_server::protocol::ServerCapability::Tools) {
-                    return None;
-                }
+        // Servers speaking MCP 2026-07-28 send these on a `subscriptions/listen`
+        // stream, which the `ContextServer` opens once for all consumers.
+        let tools_updated_subscription = client.map(|client| {
+            let server_id = server_id.clone();
+            let this = cx.entity().downgrade();
 
-                let server_id = server.id();
-                let this = cx.entity().downgrade();
-
-                Some(client.on_notification(
-                    "notifications/tools/list_changed",
-                    Box::new(move |_params, cx: AsyncApp| {
-                        let server_id = server_id.clone();
-                        let this = this.clone();
-                        cx.spawn(async move |cx| {
-                            this.update(cx, |this, cx| {
-                                log::info!(
-                                    "Received tools/list_changed notification for server {}",
-                                    server_id
-                                );
-                                this.reload_tools_for_server(server_id, cx);
-                            })
+            client.on_notification(
+                "notifications/tools/list_changed",
+                Box::new(move |_params, cx: AsyncApp| {
+                    let server_id = server_id.clone();
+                    let this = this.clone();
+                    cx.spawn(async move |cx| {
+                        this.update(cx, |this, cx| {
+                            log::info!(
+                                "Received tools/list_changed notification for server {}",
+                                server_id
+                            );
+                            this.reload_tools_for_server(server_id, cx);
                         })
-                        .detach();
-                    }),
-                ))
-            });
+                    })
+                    .detach();
+                }),
+            )
+        });
 
         RegisteredContextServer {
             tools: BTreeMap::default(),

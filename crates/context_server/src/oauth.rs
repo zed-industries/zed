@@ -33,6 +33,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use url::Url;
 
+pub use oauth_callback_server::OAuthAuthorizationError;
+
 /// The CIMD URL where Zed's OAuth client metadata document is hosted.
 pub const CIMD_URL: &str = "https://zed.dev/oauth/client-metadata.json";
 
@@ -142,6 +144,8 @@ pub struct ProtectedResourceMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthServerMetadata {
     pub issuer: Url,
+    #[serde(default)]
+    pub issuer_identifier: String,
     pub authorization_endpoint: Url,
     pub token_endpoint: Url,
     pub registration_endpoint: Option<Url>,
@@ -149,6 +153,8 @@ pub struct AuthServerMetadata {
     pub grant_types_supported: Option<Vec<String>>,
     pub code_challenge_methods_supported: Option<Vec<String>>,
     pub client_id_metadata_document_supported: bool,
+    #[serde(default)]
+    pub authorization_response_iss_parameter_supported: bool,
 }
 
 /// The result of client registration — either CIMD or DCR.
@@ -726,6 +732,7 @@ pub fn dcr_registration_body(
 
     let mut body = serde_json::json!({
         "client_name": "Zed",
+        "application_type": "native",
         "redirect_uris": [redirect_uri],
         "grant_types": grant_types,
         "response_types": ["code"],
@@ -821,7 +828,18 @@ pub async fn fetch_auth_server_metadata(
     for url in &candidate_urls {
         match fetch_json::<AuthServerMetadataResponse>(http_client, url).await {
             Ok(response) => {
-                let reported_issuer = response.issuer.unwrap_or_else(|| issuer.clone());
+                // RFC 8414 Section 3.3: metadata without an issuer, or with a
+                // different one, must not be used.
+                let issuer_identifier = response
+                    .issuer
+                    .clone()
+                    .ok_or_else(|| anyhow!("Auth server metadata at {url} has no issuer"))?;
+                let reported_issuer = Url::parse(&issuer_identifier).map_err(|err| {
+                    anyhow!(
+                        "Failed to parse issuer URL in auth server metadata: {}",
+                        err
+                    )
+                })?;
 
                 if reported_issuer != *issuer {
                     bail!(
@@ -833,6 +851,7 @@ pub async fn fetch_auth_server_metadata(
 
                 return Ok(AuthServerMetadata {
                     issuer: reported_issuer,
+                    issuer_identifier,
                     grant_types_supported: response.grant_types_supported,
                     authorization_endpoint: response
                         .authorization_endpoint
@@ -845,6 +864,9 @@ pub async fn fetch_auth_server_metadata(
                     code_challenge_methods_supported: response.code_challenge_methods_supported,
                     client_id_metadata_document_supported: response
                         .client_id_metadata_document_supported
+                        .unwrap_or(false),
+                    authorization_response_iss_parameter_supported: response
+                        .authorization_response_iss_parameter_supported
                         .unwrap_or(false),
                 });
             }
@@ -1066,6 +1088,7 @@ async fn post_token_request(
 pub struct OAuthCallback {
     pub code: String,
     pub state: String,
+    pub iss: Option<String>,
 }
 
 impl std::fmt::Debug for OAuthCallback {
@@ -1073,6 +1096,7 @@ impl std::fmt::Debug for OAuthCallback {
         f.debug_struct("OAuthCallback")
             .field("code", &"[redacted]")
             .field("state", &"[redacted]")
+            .field("iss", &self.iss)
             .finish()
     }
 }
@@ -1085,6 +1109,7 @@ impl OAuthCallback {
         Ok(Self {
             code: params.code,
             state: params.state,
+            iss: params.iss,
         })
     }
 }
@@ -1110,6 +1135,7 @@ pub fn start_callback_server() -> Result<(String, BoxFuture<'static, Result<OAut
             Ok(Ok(params)) => Ok(OAuthCallback {
                 code: params.code,
                 state: params.state,
+                iss: params.iss,
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(anyhow!(
@@ -1119,6 +1145,63 @@ pub fn start_callback_server() -> Result<(String, BoxFuture<'static, Result<OAut
     }
     .boxed();
     Ok((redirect_uri, future))
+}
+
+/// Validate the issuer identifier received in an OAuth authorization response
+/// against the authorization server's metadata per RFC 9207 Section 2.4 and the
+/// MCP specification.
+///
+/// If `callback_iss` is present, it is compared against `metadata.issuer_identifier`
+/// using simple exact string comparison without URL normalization, case folding,
+/// or trailing slash removal.
+///
+/// If `callback_iss` is absent, the response is rejected if the authorization server
+/// advertised `authorization_response_iss_parameter_supported: true` in its metadata;
+/// otherwise the response is accepted.
+pub fn validate_issuer(callback_iss: Option<&str>, metadata: &AuthServerMetadata) -> Result<()> {
+    match callback_iss {
+        Some(iss) => {
+            if iss != metadata.issuer_identifier {
+                bail!(
+                    "OAuth authorization response issuer mismatch: expected '{}', got '{}'",
+                    metadata.issuer_identifier,
+                    iss
+                );
+            }
+            Ok(())
+        }
+        None => {
+            if metadata.authorization_response_iss_parameter_supported {
+                bail!(
+                    "OAuth authorization response missing required 'iss' parameter; server advertises support ('{}')",
+                    metadata.issuer_identifier
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Produce an error to surface to the caller when an OAuth callback returns an
+/// authorization error redirect.
+///
+/// Evaluates state matching and issuer validation. Per the MCP specification and
+/// RFC 9207, if the issuer validation fails or the state mismatches, the server's
+/// returned `error` and `error_description` MUST NOT be displayed or acted upon.
+pub fn authorization_error_for_display(
+    error: &oauth_callback_server::OAuthAuthorizationError,
+    expected_state: &str,
+    metadata: &AuthServerMetadata,
+) -> anyhow::Error {
+    if error.state.as_deref() != Some(expected_state) {
+        return anyhow!("OAuth state parameter mismatch (possible CSRF)");
+    }
+
+    if let Err(err) = validate_issuer(error.iss.as_deref(), metadata) {
+        return err;
+    }
+
+    anyhow!("{error}")
 }
 
 // -- JSON fetch helper -------------------------------------------------------
@@ -1161,7 +1244,7 @@ struct ProtectedResourceMetadataResponse {
 #[derive(Debug, Deserialize)]
 struct AuthServerMetadataResponse {
     #[serde(default)]
-    issuer: Option<Url>,
+    issuer: Option<String>,
     #[serde(default)]
     authorization_endpoint: Option<Url>,
     #[serde(default)]
@@ -1176,6 +1259,8 @@ struct AuthServerMetadataResponse {
     code_challenge_methods_supported: Option<Vec<String>>,
     #[serde(default)]
     client_id_metadata_document_supported: Option<bool>,
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1670,6 +1755,7 @@ mod tests {
     fn test_registration_strategy_prefers_cimd() {
         let metadata = AuthServerMetadata {
             issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer_identifier: "https://auth.example.com".into(),
             authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
             token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
             registration_endpoint: Some(Url::parse("https://auth.example.com/register").unwrap()),
@@ -1677,6 +1763,7 @@ mod tests {
             code_challenge_methods_supported: Some(vec!["S256".into()]),
             client_id_metadata_document_supported: true,
             grant_types_supported: None,
+            authorization_response_iss_parameter_supported: false,
         };
         assert_eq!(
             determine_registration_strategy(&metadata),
@@ -1691,6 +1778,7 @@ mod tests {
         let reg_endpoint = Url::parse("https://auth.example.com/register").unwrap();
         let metadata = AuthServerMetadata {
             issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer_identifier: "https://auth.example.com".into(),
             authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
             token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
             registration_endpoint: Some(reg_endpoint.clone()),
@@ -1698,6 +1786,7 @@ mod tests {
             code_challenge_methods_supported: Some(vec!["S256".into()]),
             client_id_metadata_document_supported: false,
             grant_types_supported: None,
+            authorization_response_iss_parameter_supported: false,
         };
         assert_eq!(
             determine_registration_strategy(&metadata),
@@ -1711,6 +1800,7 @@ mod tests {
     fn test_registration_strategy_unavailable() {
         let metadata = AuthServerMetadata {
             issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer_identifier: "https://auth.example.com".into(),
             authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
             token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
             registration_endpoint: None,
@@ -1718,6 +1808,7 @@ mod tests {
             code_challenge_methods_supported: Some(vec!["S256".into()]),
             client_id_metadata_document_supported: false,
             grant_types_supported: None,
+            authorization_response_iss_parameter_supported: false,
         };
         assert_eq!(
             determine_registration_strategy(&metadata),
@@ -1768,6 +1859,7 @@ mod tests {
     fn test_build_authorization_url() {
         let metadata = AuthServerMetadata {
             issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer_identifier: "https://auth.example.com".into(),
             authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
             token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
             registration_endpoint: None,
@@ -1775,6 +1867,7 @@ mod tests {
             code_challenge_methods_supported: Some(vec!["S256".into()]),
             client_id_metadata_document_supported: true,
             grant_types_supported: None,
+            authorization_response_iss_parameter_supported: false,
         };
         let pkce = PkceChallenge {
             verifier: "test_verifier".into(),
@@ -1811,6 +1904,7 @@ mod tests {
     fn test_build_authorization_url_omits_empty_scope() {
         let metadata = AuthServerMetadata {
             issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer_identifier: "https://auth.example.com".into(),
             authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
             token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
             registration_endpoint: None,
@@ -1818,6 +1912,7 @@ mod tests {
             code_challenge_methods_supported: Some(vec!["S256".into()]),
             client_id_metadata_document_supported: false,
             grant_types_supported: None,
+            authorization_response_iss_parameter_supported: false,
         };
         let pkce = PkceChallenge {
             verifier: "v".into(),
@@ -1910,6 +2005,7 @@ mod tests {
         // When server metadata is unavailable, include all supported grant types.
         let body = dcr_registration_body("http://127.0.0.1:12345/callback", None, &[]);
         assert_eq!(body["client_name"], "Zed");
+        assert_eq!(body["application_type"], "native");
         assert_eq!(body["redirect_uris"][0], "http://127.0.0.1:12345/callback");
         assert_eq!(body["grant_types"][0], "authorization_code");
         assert_eq!(body["grant_types"][1], "refresh_token");
@@ -2467,6 +2563,7 @@ mod tests {
 
             let metadata = AuthServerMetadata {
                 issuer: Url::parse("https://auth.example.com").unwrap(),
+                issuer_identifier: "https://auth.example.com".into(),
                 authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
                 token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
                 registration_endpoint: None,
@@ -2474,6 +2571,7 @@ mod tests {
                 code_challenge_methods_supported: Some(vec!["S256".into()]),
                 client_id_metadata_document_supported: true,
                 grant_types_supported: None,
+                authorization_response_iss_parameter_supported: false,
             };
 
             let tokens = exchange_code(
@@ -2544,6 +2642,7 @@ mod tests {
 
             let metadata = AuthServerMetadata {
                 issuer: Url::parse("https://auth.example.com").unwrap(),
+                issuer_identifier: "https://auth.example.com".into(),
                 authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
                 token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
                 registration_endpoint: None,
@@ -2551,6 +2650,7 @@ mod tests {
                 code_challenge_methods_supported: Some(vec!["S256".into()]),
                 client_id_metadata_document_supported: true,
                 grant_types_supported: None,
+                authorization_response_iss_parameter_supported: false,
             };
 
             let result = exchange_code(
@@ -2726,11 +2826,222 @@ mod tests {
             "unexpected error: {}",
             err_msg
         );
-        assert!(
-            err_msg.contains("no description"),
-            "unexpected error: {}",
-            err_msg
+    }
+
+    #[test]
+    fn test_oauth_callback_parse_query_with_iss() {
+        let callback = OAuthCallback::parse_query(
+            "code=test_auth_code&state=test_state&iss=https%3A%2F%2Fauth.example.com",
+        )
+        .unwrap();
+        assert_eq!(callback.code, "test_auth_code");
+        assert_eq!(callback.state, "test_state");
+        assert_eq!(callback.iss.as_deref(), Some("https://auth.example.com"));
+    }
+
+    #[test]
+    fn test_oauth_callback_parse_query_empty_iss() {
+        let callback =
+            OAuthCallback::parse_query("code=test_auth_code&state=test_state&iss=").unwrap();
+        assert_eq!(callback.code, "test_auth_code");
+        assert_eq!(callback.state, "test_state");
+        assert_eq!(callback.iss.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn test_oauth_callback_parse_query_typed_error() {
+        let result = OAuthCallback::parse_query(
+            "error=access_denied&error_description=User%20denied%20access&state=test_state&iss=https%3A%2F%2Fauth.example.com",
         );
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        let auth_error = err
+            .downcast_ref::<OAuthAuthorizationError>()
+            .expect("expected OAuthAuthorizationError");
+        assert_eq!(auth_error.error, "access_denied");
+        assert_eq!(
+            auth_error.error_description.as_deref(),
+            Some("User denied access")
+        );
+        assert_eq!(auth_error.state.as_deref(), Some("test_state"));
+        assert_eq!(auth_error.iss.as_deref(), Some("https://auth.example.com"));
+    }
+
+    // -- Issuer validation tests ---------------------------------------------
+
+    fn test_auth_server_metadata(
+        issuer_identifier: &str,
+        iss_supported: bool,
+    ) -> AuthServerMetadata {
+        AuthServerMetadata {
+            issuer: Url::parse("https://auth.example.com").unwrap(),
+            issuer_identifier: issuer_identifier.to_string(),
+            authorization_endpoint: Url::parse("https://auth.example.com/authorize").unwrap(),
+            token_endpoint: Url::parse("https://auth.example.com/token").unwrap(),
+            registration_endpoint: None,
+            scopes_supported: None,
+            grant_types_supported: None,
+            code_challenge_methods_supported: Some(vec!["S256".to_string()]),
+            client_id_metadata_document_supported: false,
+            authorization_response_iss_parameter_supported: iss_supported,
+        }
+    }
+
+    #[test]
+    fn test_validate_issuer() {
+        let issuer = "https://auth.example.com";
+        for (callback_iss, iss_supported, expected_error) in [
+            (Some(issuer), false, None),
+            (Some(issuer), true, None),
+            (
+                Some("https://attacker.example.com"),
+                false,
+                Some("issuer mismatch"),
+            ),
+            // Exact string comparison: no URL normalization, case folding, or
+            // default port removal.
+            (
+                Some("https://auth.example.com/"),
+                false,
+                Some("issuer mismatch"),
+            ),
+            (
+                Some("HTTPS://AUTH.EXAMPLE.COM"),
+                false,
+                Some("issuer mismatch"),
+            ),
+            (
+                Some("https://auth.example.com:443"),
+                false,
+                Some("issuer mismatch"),
+            ),
+            (Some(""), false, Some("issuer mismatch")),
+            (None, false, None),
+            (None, true, Some("advertises support")),
+        ] {
+            let metadata = test_auth_server_metadata(issuer, iss_supported);
+            let result = validate_issuer(callback_iss, &metadata);
+            let case = format!("iss={callback_iss:?}, iss_supported={iss_supported}");
+            match expected_error {
+                None => assert!(result.is_ok(), "{case}: {result:?}"),
+                Some(expected) => {
+                    let error = result.expect_err(&case).to_string();
+                    assert!(error.contains(expected), "{case}: {error}");
+                }
+            }
+        }
+    }
+
+    // -- authorization_error_for_display tests -------------------------------
+
+    #[test]
+    fn test_authorization_error_for_display() {
+        let issuer = "https://auth.example.com";
+        let metadata = test_auth_server_metadata(issuer, true);
+        // The server's error and description are shown only when both state and
+        // issuer validate.
+        for (state, iss, expected_message, shows_server_error) in [
+            (
+                "wrong_state",
+                Some(issuer),
+                "OAuth state parameter mismatch (possible CSRF)",
+                false,
+            ),
+            (
+                "expected_state",
+                Some("https://attacker.example.com"),
+                "issuer mismatch",
+                false,
+            ),
+            ("expected_state", None, "advertises support", false),
+            ("expected_state", Some(issuer), "access_denied", true),
+        ] {
+            let error = OAuthAuthorizationError {
+                error: "access_denied".to_string(),
+                error_description: Some("Server error details".to_string()),
+                state: Some(state.to_string()),
+                iss: iss.map(str::to_string),
+            };
+            let message =
+                authorization_error_for_display(&error, "expected_state", &metadata).to_string();
+            let case = format!("state={state}, iss={iss:?}: {message}");
+            assert!(message.contains(expected_message), "{case}");
+            assert_eq!(
+                message.contains("access_denied"),
+                shows_server_error,
+                "{case}"
+            );
+            assert_eq!(
+                message.contains("Server error details"),
+                shows_server_error,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fetch_auth_server_metadata_issuer_identifier_exact_and_rfc9207_flag() {
+        gpui::block_on(async {
+            let client = make_fake_http_client(|req| {
+                Box::pin(async move {
+                    let uri = req.uri().to_string();
+                    if uri.contains(".well-known/oauth-authorization-server") {
+                        json_response(
+                            200,
+                            r#"{
+                                "issuer": "https://auth.example.com:443/tenant",
+                                "authorization_endpoint": "https://auth.example.com/authorize",
+                                "token_endpoint": "https://auth.example.com/token",
+                                "code_challenge_methods_supported": ["S256"],
+                                "authorization_response_iss_parameter_supported": true
+                            }"#,
+                        )
+                    } else {
+                        json_response(404, "{}")
+                    }
+                })
+            });
+
+            let issuer = Url::parse("https://auth.example.com:443/tenant").unwrap();
+            let metadata = fetch_auth_server_metadata(&client, &issuer).await.unwrap();
+
+            // issuer_identifier must preserve the string exactly as written in the metadata document
+            assert_eq!(
+                metadata.issuer_identifier,
+                "https://auth.example.com:443/tenant"
+            );
+            assert!(metadata.authorization_response_iss_parameter_supported);
+        });
+    }
+
+    #[test]
+    fn test_fetch_auth_server_metadata_rejects_missing_issuer() {
+        gpui::block_on(async {
+            let client = make_fake_http_client(|req| {
+                Box::pin(async move {
+                    let uri = req.uri().to_string();
+                    if uri.contains(".well-known/oauth-authorization-server") {
+                        json_response(
+                            200,
+                            r#"{
+                                "authorization_endpoint": "https://auth.example.com/authorize",
+                                "token_endpoint": "https://auth.example.com/token",
+                                "code_challenge_methods_supported": ["S256"]
+                            }"#,
+                        )
+                    } else {
+                        json_response(404, "{}")
+                    }
+                })
+            });
+
+            let issuer = Url::parse("https://auth.example.com").unwrap();
+            let error = fetch_auth_server_metadata(&client, &issuer)
+                .await
+                .expect_err("metadata without an issuer must not be used");
+
+            assert!(error.to_string().contains("no issuer"), "{error}");
+        });
     }
 
     // -- McpOAuthTokenProvider tests -----------------------------------------
