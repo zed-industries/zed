@@ -18830,6 +18830,7 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes(cx: &mut T
             LanguageConfig {
                 name: "Rust".into(),
                 brackets: serde_json::from_value(json!([
+                    { "start": "(", "end": ")", "close": true, "newline": true },
                     { "start": "\"", "end": "\"", "close": true, "newline": false, "not_in": ["string"] },
                 ]))
                 .unwrap(),
@@ -18867,6 +18868,19 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes(cx: &mut T
         editor.backspace(&Default::default(), window, cx);
     });
     cx.assert_editor_state(&r#"let x = "\ˇ";"#);
+
+    // Multi-byte character before the opening bracket or quote: both are removed.
+    cx.set_state(&r#"fn café(ˇ) {}"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"fn caféˇ {}"#);
+
+    cx.set_state(&r#"let x = é"ˇ";"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"let x = éˇ;"#);
 }
 
 #[gpui::test]

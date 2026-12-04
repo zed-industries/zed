@@ -2088,20 +2088,32 @@ impl Editor {
                             let pair_start_len = pair.start.len();
                             let pair_start = selection.start.saturating_sub_usize(pair_start_len);
                             if buffer.contains_str_at(pair_start, &pair.start) {
-                                // A pair around the caret can be disabled in the caret's scope
-                                // when it is itself a string (e.g. an empty `""`). Accept it
-                                // if the pair is enabled just before its opening text.
-                                let enabled_before_pair = pair_start.0 == 0
-                                    || buffer
-                                        .language_scope_at(pair_start.saturating_sub_usize(1))
-                                        .is_some_and(|scope| {
-                                            scope.brackets().any(|(other, enabled)| {
-                                                enabled
-                                                    && other.start == pair.start
-                                                    && other.end == pair.end
-                                            })
-                                        });
-                                if enabled || enabled_before_pair {
+                                // The pair is disabled in the caret's scope when the pair is
+                                // itself a string or comment (e.g. an empty `""`). Accept it
+                                // if the pair is enabled just before its opening text (one
+                                // character back). This makes any empty adjacent pair whose
+                                // opening is in an enabled context behave like an autoclosed
+                                // pair (e.g. `/*ˇ */`, `r"ˇ"`).
+                                let enabled_before_pair = enabled
+                                    || match buffer.reversed_chars_at(pair_start).next() {
+                                        None => true,
+                                        Some(previous) => {
+                                            let previous_start = pair_start
+                                                .saturating_sub_usize(previous.len_utf8());
+                                            buffer.language_scope_at(previous_start).is_some_and(
+                                                |scope| {
+                                                    scope.brackets().any(
+                                                        |(other, other_enabled)| {
+                                                            other_enabled
+                                                                && other.start == pair.start
+                                                                && other.end == pair.end
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                        }
+                                    };
+                                if enabled_before_pair {
                                     selection.start -= pair_start_len;
                                     selection.end += pair.end.len();
 
