@@ -92,6 +92,7 @@ fn run_example() {
 
 #[cfg(not(target_family = "wasm"))]
 fn main() {
+    env_logger::init();
     run_example();
 }
 

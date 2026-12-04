@@ -1,4 +1,4 @@
-use std::{any::Any, fmt::Debug, ops::Not, time::Duration};
+use std::{any::Any, fmt::Debug, ops::Not, sync::Arc, time::Duration};
 use web_time::Instant;
 
 use gpui::{
@@ -13,7 +13,7 @@ use gpui::{
 };
 use gpui_util::ResultExt;
 use smallvec::SmallVec;
-use theme::ActiveTheme as _;
+use theme::{ActiveTheme as _, Theme};
 
 use std::ops::Range;
 
@@ -81,6 +81,7 @@ where
 {
     let element_id = config.id.take().unwrap_or_else(|| caller_location.into());
     let track_color = config.track_color;
+    let theme = config.theme.clone();
     let track_corner_radii = inner_corner_radii(parent_style, window.rem_size());
     let has_border = config.border;
     let reveal_policy = config.reveal_policy;
@@ -95,6 +96,7 @@ where
     state.update(cx, |state, cx| {
         state.0.update(cx, |state, _cx| {
             state.update_colors(track_color, has_border);
+            state.theme = theme;
             state.track_corner_radii = track_corner_radii;
             state.reveal_policy = reveal_policy;
         })
@@ -437,6 +439,7 @@ pub struct Scrollbars<T: ScrollableHandle = ScrollHandle> {
     style: Option<ScrollbarStyle>,
     reveal_policy: ScrollbarRevealPolicy,
     track_color: Option<Hsla>,
+    theme: Option<Arc<Theme>>,
     border: bool,
 }
 
@@ -465,6 +468,7 @@ impl Scrollbars {
             style: None,
             reveal_policy: ScrollbarRevealPolicy::default(),
             track_color: None,
+            theme: None,
             border: false,
         }
     }
@@ -505,6 +509,7 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
             visibility,
             get_visibility,
             track_color,
+            theme,
             border,
             style,
             reveal_policy,
@@ -517,6 +522,7 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
             tracked_entity: tracked_entity_id,
             visibility,
             track_color,
+            theme,
             border,
             get_visibility,
             style,
@@ -542,6 +548,11 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
     pub fn with_track_along(mut self, along: ScrollAxes, background_color: Hsla) -> Self {
         self.visibility = along.apply_to(self.visibility, ReservedSpace::Track);
         self.track_color = Some(background_color);
+        self
+    }
+
+    pub fn theme(mut self, theme: Arc<Theme>) -> Self {
+        self.theme = Some(theme);
         self
     }
 
@@ -700,6 +711,7 @@ struct ScrollbarState<T: ScrollableHandle = ScrollHandle> {
     get_visibility: fn(&App) -> ShowScrollbar,
     visibility: Point<ReservedSpace>,
     track_color: Option<TrackColors>,
+    theme: Option<Arc<Theme>>,
     track_corner_radii: Corners<Pixels>,
     reveal_policy: ScrollbarRevealPolicy,
     show_state: VisibilityState,
@@ -733,6 +745,7 @@ impl<T: ScrollableHandle> ScrollbarState<T> {
                 background: color,
                 has_border: config.border,
             }),
+            theme: config.theme,
             track_corner_radii,
             show_behavior,
             get_visibility: config.get_visibility,
@@ -1450,12 +1463,11 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
 
         let bounds = Bounds::new(self.origin + origin, size);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            let colors = cx.theme().colors();
-
             let capture_phase;
 
             if self.state.read(cx).visible() {
                 let state = self.state.read(cx);
+                let colors = state.theme.as_ref().unwrap_or_else(|| cx.theme()).colors();
                 let thumb_state = &state.thumb_state;
                 let style = state.style;
                 let track_corner_radii = state.track_corner_radii;
@@ -1488,7 +1500,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
 
                     let blend_color = track_config
                         .as_ref()
-                        .map(|(_, colors)| colors.background)
+                        .map(|(_, track_colors)| track_colors.background)
                         .unwrap_or(colors.surface_background);
 
                     let blending_color = if hovered || reserved_space.needs_scroll_track() {
@@ -1503,10 +1515,10 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                         thumb_color.fade_out(fade);
                     }
 
-                    if let Some((track_bounds, colors)) = track_config {
-                        let has_border = colors.has_border;
+                    if let Some((track_bounds, track_colors)) = track_config {
+                        let has_border = track_colors.has_border;
 
-                        let mut track_color = colors.background;
+                        let mut track_color = track_colors.background;
                         if let Some(fade) = autohide_fade
                             && !has_border
                         {
@@ -1575,7 +1587,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                                         ..Default::default()
                                     },
                                 },
-                                cx.theme().colors().border_variant.opacity(0.6),
+                                colors.border_variant.opacity(0.6),
                                 BorderStyle::Solid,
                             ));
                         }
@@ -1879,5 +1891,68 @@ mod tests {
         };
 
         assert!(current.changed_independently_of_content(previous, ScrollbarAxis::Vertical));
+    }
+
+    #[gpui::test]
+    fn test_custom_theme_applies_to_track_border(cx: &mut TestAppContext) {
+        let custom_border_variant = gpui::red();
+        let custom_theme = cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+
+            let mut custom_theme = cx.theme().as_ref().clone();
+            assert_ne!(custom_theme.colors().border_variant, custom_border_variant);
+            custom_theme.styles.colors.border_variant = custom_border_variant;
+            Arc::new(custom_theme)
+        });
+
+        struct BorderedScrollbarView {
+            scroll_handle: ScrollHandle,
+            theme: Arc<Theme>,
+        }
+
+        impl Render for BorderedScrollbarView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let track_bg = self.theme.colors().editor_background;
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .size(px(100.))
+                    .custom_scrollbars(
+                        Scrollbars::always_visible(ScrollAxes::Vertical)
+                            .tracked_scroll_handle(&self.scroll_handle)
+                            .theme(self.theme.clone())
+                            .with_stable_track_along(ScrollAxes::Vertical, track_bg),
+                        window,
+                        cx,
+                    )
+                    .child(
+                        gpui::div()
+                            .id("scroll-body")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .child(gpui::div().h(px(400.)).w_full()),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| BorderedScrollbarView {
+            scroll_handle: ScrollHandle::new(),
+            theme: custom_theme,
+        });
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        cx.update(|window, _| {
+            let border_colors = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| !quad.border_color.is_transparent())
+                .map(|quad| quad.border_color)
+                .collect::<Vec<_>>();
+            assert_eq!(border_colors, [custom_border_variant.opacity(0.6)]);
+        });
     }
 }
