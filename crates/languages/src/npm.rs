@@ -1,10 +1,12 @@
 use anyhow::Result;
 use gpui::AsyncApp;
 use language::LspAdapter;
-use managed_resources::{ExecutionBillRoot, ManagedResourceStore, ResourceExecutionBill};
+use managed_resources::{
+    ExecutionBillRoot, ManagedResourceStore, ResourceAccessError, ResourceExecutionBill,
+};
 use node_runtime::{
-    InstallNpmPackages, InstalledNpmPackageVersion, LatestNpmPackageVersion, NodeBinaryPath, Npm,
-    RunNpmSubcommand, VersionStrategy,
+    InstallNpmPackages, LatestNpmPackageVersion, NodeBinaryPath, Npm, RunNpmSubcommand,
+    VersionStrategy,
 };
 use semver::{Version, VersionReq};
 use std::{
@@ -23,6 +25,7 @@ impl NpmInstaller {
     pub fn new(
         node: &gpui::Entity<ManagedResourceStore>,
         adapter: &impl LspAdapter,
+        source: gpui::EntityId,
         cx: AsyncApp,
     ) -> Self {
         Self {
@@ -32,6 +35,7 @@ impl NpmInstaller {
                     name: adapter.name().0,
                 },
                 reasoning: vec!["Set up the language server".into()],
+                source: Some(source),
             },
             cx,
         }
@@ -45,7 +49,8 @@ impl NpmInstaller {
             self.bill.clone(),
             &mut self.cx.clone(),
         )
-        .await?
+        .await
+        .map_err(|error| command_error(error, || "access to the Node.js executable path".into()))?
     }
 
     pub async fn npm_package_latest_version(&self, package: &str) -> Result<Version> {
@@ -68,7 +73,15 @@ impl NpmInstaller {
             self.bill.clone(),
             &mut self.cx.clone(),
         )
-        .await?
+        .await
+        .map_err(|error| {
+            command_error(error, || match requirement {
+                Some(requirement) => {
+                    format!("npm info {package} (version requirement {requirement})")
+                }
+                None => format!("npm info {package}"),
+            })
+        })?
     }
 
     pub async fn npm_install_latest_packages(
@@ -101,7 +114,19 @@ impl NpmInstaller {
             self.bill.clone(),
             &mut self.cx.clone(),
         )
-        .await?
+        .await
+        .map_err(|error| {
+            command_error(error, || {
+                format!(
+                    "npm install {}",
+                    packages
+                        .iter()
+                        .map(|(name, version)| format!("{name}@{version}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            })
+        })?
     }
 
     pub async fn run_npm_subcommand(
@@ -121,7 +146,18 @@ impl NpmInstaller {
             self.bill.clone(),
             &mut self.cx.clone(),
         )
-        .await?
+        .await
+        .map_err(|error| {
+            command_error(error, || {
+                format!(
+                    "npm {}",
+                    std::iter::once(subcommand)
+                        .chain(args.iter().copied())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            })
+        })?
     }
 
     pub async fn should_install_npm_package(
@@ -131,17 +167,14 @@ impl NpmInstaller {
         directory: &Path,
         strategy: VersionStrategy<'_>,
     ) -> Result<bool> {
-        let installed = ManagedResourceStore::execute::<Npm, _>(
+        let npm = ManagedResourceStore::acquire::<Npm>(
             &self.node,
             "node".into(),
-            InstalledNpmPackageVersion {
-                directory: directory.into(),
-                package: package.into(),
-            },
             self.bill.clone(),
             &mut self.cx.clone(),
         )
         .await?;
+        let installed = npm.installed_package_version(directory, package).await;
         let Some(installed) = installed.log_err().flatten() else {
             return Ok(true);
         };
@@ -152,6 +185,15 @@ impl NpmInstaller {
             VersionStrategy::Pin(version) => installed != *version,
             VersionStrategy::Latest(version) => installed < *version,
         })
+    }
+}
+
+fn command_error(error: ResourceAccessError, operation: impl FnOnce() -> String) -> anyhow::Error {
+    match error {
+        ResourceAccessError::CommandDenied => {
+            anyhow::Error::new(error).context(format!("Permission denied for {}", operation()))
+        }
+        error => error.into(),
     }
 }
 
@@ -231,10 +273,10 @@ mod tests {
         });
         let runtime = store;
         let adapter = crate::css::CssLspAdapter::new(runtime.clone());
-        let installer = NpmInstaller::new(&runtime, &adapter, cx.to_async());
+        let installer = NpmInstaller::new(&runtime, &adapter, runtime.entity_id(), cx.to_async());
         let older = Version::new(3, 0, 0);
         assert!(
-            installer
+            !installer
                 .should_install_npm_package(
                     "example",
                     &executable,
@@ -242,15 +284,44 @@ mod tests {
                     VersionStrategy::Latest(&older)
                 )
                 .await
-                .is_err(),
-            "denial must not become a cache miss"
+                .expect("metadata does not require command approval")
         );
-        assert!(
-            installer
-                .npm_install_packages(directory.path(), &[("example", "3.0.0")])
-                .await
-                .is_err()
-        );
+        for (error, operation) in [
+            (
+                installer.binary_path().await.expect_err("binary denied"),
+                "Node.js executable path",
+            ),
+            (
+                installer
+                    .npm_package_latest_version_with_requirement(
+                        "typescript",
+                        Some(&VersionReq::parse("<7").expect("requirement")),
+                    )
+                    .await
+                    .expect_err("lookup denied"),
+                "npm info typescript (version requirement <7)",
+            ),
+            (
+                installer
+                    .npm_install_packages(directory.path(), &[("example", "3.0.0")])
+                    .await
+                    .expect_err("install denied"),
+                "npm install example@3.0.0",
+            ),
+            (
+                installer
+                    .run_npm_subcommand(None, "view", &["example", "version"])
+                    .await
+                    .expect_err("subcommand denied"),
+                "npm view example version",
+            ),
+        ] {
+            assert!(error.to_string().contains(operation), "{error:#}");
+            assert!(matches!(
+                error.downcast_ref::<ResourceAccessError>(),
+                Some(ResourceAccessError::CommandDenied)
+            ));
+        }
         assert!(!directory.path().join("npm.args").exists());
         allow.set(true);
         assert_eq!(

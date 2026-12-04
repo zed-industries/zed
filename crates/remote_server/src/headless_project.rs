@@ -136,9 +136,12 @@ impl HeadlessProject {
             ManagedResourceStore::new(
                 ManagedResourceSettings::get_global(cx).0.clone(),
                 move |request, cx| {
+                    let Some(request_json) = serde_json::to_string(&request).log_err() else {
+                        return Task::ready(ResourcePermission::Denied);
+                    };
                     let response = session.request(proto::ResourceApprovalRequest {
                         project_id: REMOTE_SERVER_PROJECT_ID,
-                        description: request.description(),
+                        request_json,
                     });
                     cx.spawn(async move |_| {
                         if response

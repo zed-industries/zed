@@ -16,7 +16,7 @@ use gpui::{
 };
 use http_client::HttpClient;
 use itertools::Itertools as _;
-use managed_resources::ManagedResourceStore;
+use managed_resources::{ManagedResourceCommand, ManagedResourceStore};
 use percent_encoding::percent_decode_str;
 use remote::RemoteClient;
 use rpc::{AnyProtoClient, TypedEnvelope, proto};
@@ -560,7 +560,7 @@ impl AgentServerStore {
             return Task::ready(Ok(login));
         };
         let resources = resources.clone();
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             let path = ManagedResourceStore::execute::<node_runtime::Npm, _>(
                 &resources,
                 "node".into(),
@@ -570,6 +570,7 @@ impl AgentServerStore {
                         name: "Agent login".into(),
                     },
                     reasoning: vec!["Run the agent's terminal login command".into()],
+                    source: Some(this.entity_id()),
                 },
                 cx,
             )
@@ -1575,6 +1576,7 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                             name: registry_id.into(),
                         },
                         reasoning: vec!["Start the registry agent".into()],
+                        source: Some(project_environment.entity_id()),
                     },
                     cx,
                 )
@@ -1698,31 +1700,51 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
             let (package_name, package_spec) = bounded_npm_package_spec(&package);
             let node_modules_dir = install_dir.join("node_modules");
             let bill = managed_resources::ResourceExecutionBill {
-                root: managed_resources::ExecutionBillRoot::AgentServer { name: registry_id.into() },
+                root: managed_resources::ExecutionBillRoot::AgentServer {
+                    name: registry_id.into(),
+                },
                 reasoning: vec!["Set up the registry agent".into()],
+                source: Some(project_environment.entity_id()),
             };
-            install_npx_package(&managed_resources, &install_dir, &package_spec, &bill, cx).await?;
-            if let Some(incomplete_package_dir) =
-                find_incomplete_npm_package(fs.as_ref(), &node_modules_dir).await?
-            {
-                log::warn!(
-                    "npm package at {incomplete_package_dir:?} is missing its package.json, reinstalling {package_name}"
-                );
-                fs.remove_dir(
-                    &node_modules_dir,
-                    RemoveOptions {
-                        recursive: true,
-                        ignore_if_not_exists: true,
+            let (cached_executable, repair) =
+                match cached_npx_executable(fs.as_ref(), &node_modules_dir, &package).await {
+                    Ok(executable) => (executable, false),
+                    Err(error) => {
+                        log::warn!("Unusable cached npm agent {package_name}: {error:#}");
+                        (None, true)
+                    }
+                };
+            let executable = if let Some(executable) = cached_executable {
+                executable
+            } else {
+                ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                    &managed_resources,
+                    "node".into(),
+                    InstallNpxPackage {
+                        fs: fs.clone(),
+                        command: node_runtime::RunNpmSubcommand {
+                            directory: Some(install_dir.clone()),
+                            subcommand: "install".into(),
+                            args: vec![package_spec, "--save-exact".into()],
+                        },
+                        node_modules_dir: node_modules_dir.clone(),
+                        repair,
                     },
+                    bill.clone(),
+                    cx,
                 )
-                .await
-                .with_context(|| format!("removing {node_modules_dir:?}"))?;
-                install_npx_package(&managed_resources, &install_dir, &package_spec, &bill, cx).await?;
-            }
-            let executable =
-                node_runtime::read_package_executable(node_modules_dir, package_name).await?;
+                .await??;
+                npx_package_executable(fs.as_ref(), &node_modules_dir, package_name).await?
+            };
 
-            let node_binary = ManagedResourceStore::execute::<node_runtime::Npm, _>(&managed_resources, "node".into(), node_runtime::NodeBinaryPath, bill, cx).await??;
+            let node_binary = ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                &managed_resources,
+                "node".into(),
+                node_runtime::NodeBinaryPath,
+                bill,
+                cx,
+            )
+            .await??;
             env.extend(node_runtime::npm_command_env(&node_binary));
             env.extend(distribution_env);
             env.extend(extra_env);
@@ -1738,7 +1760,9 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
                 env: Some(env),
             };
 
-            Ok(ResolvedAgentServerCommand::without_installation_lease(command))
+            Ok(ResolvedAgentServerCommand::without_installation_lease(
+                command,
+            ))
         })
     }
 
@@ -1763,26 +1787,87 @@ fn npx_install_lock(install_dir: &Path) -> Arc<async_lock::Mutex<()>> {
         .clone()
 }
 
-async fn install_npx_package(
-    managed_resources: &Entity<ManagedResourceStore>,
-    install_dir: &Path,
+struct InstallNpxPackage {
+    fs: Arc<dyn Fs>,
+    command: node_runtime::RunNpmSubcommand,
+    node_modules_dir: PathBuf,
+    repair: bool,
+}
+
+impl ManagedResourceCommand<node_runtime::Npm> for InstallNpxPackage {
+    type Output = Result<()>;
+
+    fn command_kind(&self) -> node_runtime::NpmCommandKind {
+        self.command.command_kind()
+    }
+
+    fn permission_command(&self) -> managed_resources::ResourceCommand {
+        self.command.permission_command()
+    }
+
+    async fn run(
+        self,
+        resource: &node_runtime::Npm,
+        executor: &gpui::BackgroundExecutor,
+    ) -> Self::Output {
+        // npm may trust its hidden lockfile instead of repairing missing files. Clear the
+        // unusable installation only after Install is approved, not while checking the cache.
+        if self.repair {
+            self.fs
+                .remove_dir(
+                    &self.node_modules_dir,
+                    RemoveOptions {
+                        recursive: true,
+                        ignore_if_not_exists: true,
+                    },
+                )
+                .await
+                .with_context(|| format!("removing {:?}", self.node_modules_dir))?;
+        }
+        self.command.run(resource, executor).await?;
+        Ok(())
+    }
+}
+
+async fn cached_npx_executable(
+    fs: &dyn Fs,
+    node_modules_dir: &Path,
     package_spec: &str,
-    bill: &managed_resources::ResourceExecutionBill,
-    cx: &mut AsyncApp,
-) -> Result<()> {
-    ManagedResourceStore::execute::<node_runtime::Npm, _>(
-        managed_resources,
-        "node".into(),
-        node_runtime::RunNpmSubcommand {
-            directory: Some(install_dir.to_path_buf()),
-            subcommand: "install".into(),
-            args: vec![package_spec.into(), "--save-exact".into()],
-        },
-        bill.clone(),
-        cx,
-    )
-    .await??;
-    Ok(())
+) -> Result<Option<PathBuf>> {
+    let (package_name, _) = bounded_npm_package_spec(package_spec);
+    let installed =
+        node_runtime::read_package_installed_version(node_modules_dir.to_path_buf(), package_name)
+            .await?
+            .context("npm agent is not installed")?;
+    let executable = npx_package_executable(fs, node_modules_dir, package_name).await?;
+
+    // Registry pins are installed as version ceilings by bounded_npm_package_spec.
+    // Tags and other npm specs cannot be compared using Rust's semver range syntax.
+    let Some((_, version)) = package_spec.rsplit_once('@') else {
+        return Ok(None);
+    };
+    let Ok(version) = Version::parse(version) else {
+        return Ok(None);
+    };
+    let requirement = semver::VersionReq::parse(&format!("<={version}"))?;
+    Ok(requirement.matches(&installed).then_some(executable))
+}
+
+async fn npx_package_executable(
+    fs: &dyn Fs,
+    node_modules_dir: &Path,
+    package_name: &str,
+) -> Result<PathBuf> {
+    if let Some(incomplete) = find_incomplete_npm_package(fs, node_modules_dir).await? {
+        bail!("npm package at {incomplete:?} is missing its package.json");
+    }
+    let executable =
+        node_runtime::read_package_executable(node_modules_dir.to_path_buf(), package_name).await?;
+    anyhow::ensure!(
+        fs.is_file(&executable).await,
+        "missing npm executable {executable:?}"
+    );
+    Ok(executable)
 }
 
 /// Returns the first top-level package directory in `node_modules` that has no package.json.
@@ -1836,10 +1921,8 @@ async fn npm_package_dir_entries(fs: &dyn Fs, dir: &Path) -> Result<Vec<PathBuf>
 /// People are using min-release-age more frequently. Which means a fresh registry will likely have
 /// new package versions than the user can install.
 /// We set the version to now be a ceiling and not an exact pin instead. This allows npm to resolve
-/// the latest version it can find that satisfies the constraint. npm seems to check regularly enough
-/// that new versions are available. This does have a few downsides:
-/// - The user might have an older cached version of the package that satisfies the constraint, until
-///   npm checks for updates again.
+/// the latest version it can find that satisfies the constraint. This does have a few downsides:
+/// - A healthy cached version that satisfies the constraint is reused without checking for updates.
 /// - The registry args/env may not be valid for the resolved version.
 ///
 /// This is a best-effort attempt to install a version that works without overriding the user's
@@ -2262,6 +2345,303 @@ mod tests {
             bounded_npm_package_spec("agent-package@latest"),
             ("agent-package", "agent-package@latest".to_string())
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn registry_npx_reuses_healthy_installations(cx: &mut TestAppContext) {
+        use gpui::UpdateGlobal as _;
+        use managed_resources::{
+            ResourceAccessError, ResourcePermission, ResourcePermissionRequest,
+        };
+        use node_runtime::NpmCommandKind;
+        use std::{
+            cell::{Cell, RefCell},
+            os::unix::fs::PermissionsExt,
+            rc::Rc,
+        };
+
+        // Node's scratch directory uses a process-global data path.
+        if std::env::var_os("ZED_REGISTRY_NPX_TEST_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "agent_server_store::tests::registry_npx_reuses_healthy_installations",
+                    "--nocapture",
+                ])
+                .env("ZED_REGISTRY_NPX_TEST_CHILD", "1")
+                .env("ITERATIONS", "1")
+                .output()
+                .expect("isolated test");
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("test directory");
+        paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
+        let node = directory.path().join("node");
+        let npm = directory.path().join("npm");
+        std::fs::write(&node, "#!/bin/sh\necho v22.0.0\n").expect("node fixture");
+        std::fs::write(&npm, r#"#!/bin/sh
+set -eu
+if test -f preserve-tree; then
+    test -f node_modules/sentinel
+else
+    test ! -e node_modules
+fi
+printf '%s\n' "$@" >> "$0.args"
+mkdir -p node_modules/@scope/agent/bin
+printf '%s' '{"version":"1.2.3","bin":{"agent":"bin/agent.js"}}' > node_modules/@scope/agent/package.json
+printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
+"#).expect("npm fixture");
+        for binary in [&node, &npm] {
+            std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755))
+                .expect("executable fixture");
+        }
+        init_test_settings(cx);
+        cx.update(|cx| {
+            cx.set_http_client(Arc::new(http_client::BlockedHttpClient));
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        path: Some(node.to_string_lossy().into_owned()),
+                        npm_path: Some(npm.to_string_lossy().into_owned()),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        let install_allowed = Rc::new(Cell::new(false));
+        let binary_allowed = Rc::new(Cell::new(true));
+        let requested = Rc::new(RefCell::new(Vec::new()));
+        let store = cx.new(|_| {
+            let install_allowed = install_allowed.clone();
+            let binary_allowed = binary_allowed.clone();
+            let requested = requested.clone();
+            ManagedResourceStore::new(Default::default(), move |request, _| {
+                let ResourcePermissionRequest::ExecuteCommand { command, .. } = request else {
+                    panic!("configured Node must not need management");
+                };
+                let kind = command.kind();
+                requested.borrow_mut().push(kind);
+                let allowed = match kind {
+                    NpmCommandKind::BinaryPath => binary_allowed.get(),
+                    NpmCommandKind::Install => install_allowed.get(),
+                    _ => panic!("unexpected npm operation: {kind:?}"),
+                };
+                Task::ready(if allowed {
+                    ResourcePermission::Allowed
+                } else {
+                    ResourcePermission::Denied
+                })
+            })
+        });
+        let fs: Arc<dyn Fs> = fs::RealFs::new(None, cx.executor());
+        let mut agent = cx.update(|cx| {
+            let worktree_store =
+                cx.new(|cx| WorktreeStore::local(false, fs.clone(), WorktreeIdCounter::get(cx)));
+            let project_environment = cx.new(|cx| {
+                ProjectEnvironment::new(
+                    Some(HashMap::default()),
+                    worktree_store.downgrade(),
+                    None,
+                    false,
+                    cx,
+                )
+            });
+            LocalRegistryNpxAgent {
+                fs,
+                managed_resources: store,
+                project_environment,
+                registry_id: "test-agent".into(),
+                version: "1.2.3".into(),
+                package: "@scope/agent@1.2.3".into(),
+                args: vec!["--stdio".into()],
+                distribution_env: HashMap::from_iter([(
+                    "PRECEDENCE".into(),
+                    "distribution".into(),
+                )]),
+                settings_env: HashMap::from_iter([("PRECEDENCE".into(), "settings".into())]),
+                new_version_available_tx: None,
+            }
+        });
+        let install_dir = paths::external_agents_dir().join("registry/npx/test-agent");
+        let node_modules = install_dir.join("node_modules");
+        let package_dir = node_modules.join("@scope/agent");
+        let executable = package_dir.join("bin/agent.js");
+        std::fs::create_dir_all(executable.parent().expect("bin directory"))
+            .expect("package directory");
+        std::fs::write(&executable, "cached agent").expect("cached executable");
+        for (version, ceiling) in [
+            ("1.2.3", "1.2.3"),
+            ("1.0.0", "1.2.3"),
+            ("1.2.3-beta.1", "1.2.3-beta.2"),
+        ] {
+            agent.package = format!("@scope/agent@{ceiling}").into();
+            std::fs::write(
+                package_dir.join("package.json"),
+                format!(r#"{{"version":"{version}","bin":{{"agent":"bin/agent.js"}}}}"#),
+            )
+            .expect("cached manifest");
+            let command = agent
+                .get_command(
+                    vec!["--extra".into()],
+                    HashMap::from_iter([("PRECEDENCE".into(), "extra".into())]),
+                    &mut cx.to_async(),
+                )
+                .await
+                .expect("healthy cached launch")
+                .command;
+            assert_eq!(command.path, node);
+            assert_eq!(
+                command.args,
+                [
+                    executable.to_string_lossy().into_owned(),
+                    "--stdio".into(),
+                    "--extra".into()
+                ]
+            );
+            assert_eq!(
+                command
+                    .env
+                    .as_ref()
+                    .and_then(|env| env.get("PRECEDENCE"))
+                    .map(String::as_str),
+                Some("settings")
+            );
+            assert_eq!(
+                std::fs::read_to_string(&executable).expect("cached executable"),
+                "cached agent"
+            );
+        }
+        assert_eq!(*requested.borrow(), [NpmCommandKind::BinaryPath; 3]);
+        assert!(!npm.with_extension("args").exists());
+        binary_allowed.set(false);
+        let error = agent
+            .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+            .await
+            .expect_err("BinaryPath denied");
+        assert!(matches!(
+            error.downcast_ref::<ResourceAccessError>(),
+            Some(ResourceAccessError::CommandDenied)
+        ));
+        binary_allowed.set(true);
+        agent.package = "@scope/agent@1.2.3".into();
+
+        for problem in [
+            "missing",
+            "newer-version",
+            "prerelease",
+            "manifest",
+            "bin",
+            "executable",
+            "dependency",
+            "tag",
+            "range",
+            "unversioned",
+        ] {
+            requested.borrow_mut().clear();
+            install_allowed.set(false);
+            let preserve_tree = matches!(
+                problem,
+                "newer-version" | "prerelease" | "tag" | "range" | "unversioned"
+            );
+            let preserve_marker = install_dir.join("preserve-tree");
+            if preserve_tree {
+                std::fs::write(&preserve_marker, "").expect("preserve healthy installation");
+            } else if preserve_marker.exists() {
+                std::fs::remove_file(&preserve_marker).expect("repair broken installation");
+            }
+            std::fs::write(
+                package_dir.join("package.json"),
+                r#"{"version":"1.2.3","bin":{"agent":"bin/agent.js"}}"#,
+            )
+            .expect("cached manifest");
+            match problem {
+                "missing" => std::fs::remove_dir_all(&package_dir).expect("remove package"),
+                "newer-version" | "prerelease" => {
+                    let version = if problem == "newer-version" {
+                        "1.3.0"
+                    } else {
+                        "1.2.3-beta.1"
+                    };
+                    std::fs::write(
+                        package_dir.join("package.json"),
+                        format!(r#"{{"version":"{version}","bin":"bin/agent.js"}}"#),
+                    )
+                    .expect("mismatched manifest");
+                }
+                "manifest" => std::fs::write(package_dir.join("package.json"), "invalid json")
+                    .expect("broken manifest"),
+                "bin" => std::fs::write(package_dir.join("package.json"), r#"{"version":"1.2.3"}"#)
+                    .expect("missing bin"),
+                "executable" => std::fs::remove_file(&executable).expect("remove executable"),
+                "dependency" => std::fs::create_dir_all(node_modules.join("@dependency/broken"))
+                    .expect("incomplete dependency"),
+                "tag" => agent.package = "@scope/agent@latest".into(),
+                "range" => agent.package = "@scope/agent@^1.2.0".into(),
+                "unversioned" => agent.package = "@scope/agent".into(),
+                _ => unreachable!(),
+            }
+            let sentinel = node_modules.join("sentinel");
+            std::fs::write(&sentinel, "preserve until approved").expect("sentinel");
+            let error = agent
+                .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+                .await
+                .expect_err(problem);
+            assert!(
+                matches!(
+                    error.downcast_ref::<ResourceAccessError>(),
+                    Some(ResourceAccessError::CommandDenied)
+                ),
+                "{problem}: {error:#}"
+            );
+            assert_eq!(*requested.borrow(), [NpmCommandKind::Install], "{problem}");
+            assert_eq!(
+                std::fs::read_to_string(&sentinel).expect("denial must preserve cache"),
+                "preserve until approved"
+            );
+
+            install_allowed.set(true);
+            let command = agent
+                .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+                .await
+                .expect(problem)
+                .command;
+            assert_eq!(command.path, node);
+            assert_eq!(
+                command.args.first(),
+                Some(&executable.to_string_lossy().into_owned())
+            );
+            assert_eq!(
+                std::fs::read_to_string(&executable).expect("installed executable"),
+                "repaired agent"
+            );
+            assert_eq!(sentinel.exists(), preserve_tree, "{problem}");
+            assert_eq!(
+                *requested.borrow(),
+                [
+                    NpmCommandKind::Install,
+                    NpmCommandKind::Install,
+                    NpmCommandKind::BinaryPath
+                ]
+            );
+
+            agent.package = "@scope/agent@1.2.3".into();
+            install_allowed.set(false);
+            requested.borrow_mut().clear();
+            let installed_args = std::fs::read(npm.with_extension("args")).expect("npm ran");
+            agent
+                .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+                .await
+                .expect("repaired cache reused");
+            assert_eq!(*requested.borrow(), [NpmCommandKind::BinaryPath]);
+            assert_eq!(
+                std::fs::read(npm.with_extension("args")).expect("npm args"),
+                installed_args
+            );
+        }
     }
 
     #[test]

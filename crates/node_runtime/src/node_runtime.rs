@@ -9,12 +9,16 @@ use futures::{AsyncReadExt, FutureExt as _, channel::oneshot, future::Shared};
 use gpui::{App, Task};
 use http_client::{Host, HttpClient, Url};
 use log::Level;
+pub use managed_resources::{
+    InstallNpmPackages, LatestNpmPackageVersion, NodeBinaryPath, RunNpmSubcommand,
+};
 use managed_resources::{
-    ManagedResource, ManagedResourceCommand, NpmResourceId, ResourceAcquisition, ResourceId,
-    ShellEnvironmentLoaded,
+    ManagedResource, ManagedResourceCommand, NpmResourceId, ResourceAcquisition, ResourceCommand,
+    ResourceId, ShellEnvironmentLoaded,
 };
 use semver::{Version, VersionReq};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+pub use settings::NpmCommandKind;
 use smol::io::BufReader;
 use smol::{fs, lock::Mutex};
 use std::collections::HashMap;
@@ -150,9 +154,18 @@ impl ManagedResource for Npm {
             })
         } else {
             let options = context.options.clone();
+            let http = context.http.clone();
             Ok(ResourceAcquisition::RequiresAction(Box::new(move || {
                 async move {
-                    runtime.run_npm_subcommand(None, "--version", &[]).await?;
+                    let instance = ManagedNodeRuntime::install_if_needed(&http).await?;
+                    instance
+                        .run_npm_subcommand(None, http.proxy(), "--version", &[])
+                        .await?;
+                    {
+                        let mut state = runtime.state.lock().await;
+                        state.instance = Some(Box::new(instance));
+                        state.last_options = Some(options.clone());
+                    }
                     Ok(Self { runtime, options })
                 }
                 .boxed_local()
@@ -161,23 +174,6 @@ impl ManagedResource for Npm {
     }
 }
 
-pub struct InstallNpmPackages {
-    pub directory: PathBuf,
-    pub packages: Vec<(String, String)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum NpmCommandKind {
-    Install,
-    BinaryPath,
-    LatestVersion,
-    InstalledVersion,
-    Run,
-}
-
-pub struct NodeBinaryPath;
-
 impl ManagedResourceCommand<Npm> for NodeBinaryPath {
     type Output = Result<PathBuf>;
 
@@ -185,19 +181,13 @@ impl ManagedResourceCommand<Npm> for NodeBinaryPath {
         NpmCommandKind::BinaryPath
     }
 
-    fn permission_description(&self, _: &Npm) -> managed_resources::PermissionDescription {
-        managed_resources::PermissionDescription::default()
-            .emphasis("get the Node.js executable path")
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::NodeBinaryPath(self.clone())
     }
 
     async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
         npm.runtime.binary_path().await
     }
-}
-
-pub struct LatestNpmPackageVersion {
-    pub package: String,
-    pub requirement: Option<VersionReq>,
 }
 
 impl ManagedResourceCommand<Npm> for LatestNpmPackageVersion {
@@ -207,15 +197,8 @@ impl ManagedResourceCommand<Npm> for LatestNpmPackageVersion {
         NpmCommandKind::LatestVersion
     }
 
-    fn permission_description(&self, _: &Npm) -> managed_resources::PermissionDescription {
-        let description = managed_resources::PermissionDescription::default()
-            .emphasis("query the npm registry")
-            .text(" for the latest version of ")
-            .code(&self.package);
-        match &self.requirement {
-            Some(requirement) => description.text(" matching ").code(requirement.to_string()),
-            None => description,
-        }
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::LatestNpmPackageVersion(self.clone())
     }
 
     async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
@@ -225,30 +208,14 @@ impl ManagedResourceCommand<Npm> for LatestNpmPackageVersion {
     }
 }
 
-pub struct InstalledNpmPackageVersion {
-    pub directory: PathBuf,
-    pub package: String,
-}
-
-impl ManagedResourceCommand<Npm> for InstalledNpmPackageVersion {
-    type Output = Result<Option<Version>>;
-
-    fn command_kind(&self) -> NpmCommandKind {
-        NpmCommandKind::InstalledVersion
-    }
-
-    fn permission_description(&self, _: &Npm) -> managed_resources::PermissionDescription {
-        managed_resources::PermissionDescription::default()
-            .emphasis("look up the installed version")
-            .text(" of ")
-            .code(&self.package)
-            .text(" in ")
-            .code(self.directory.display().to_string())
-    }
-
-    async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
-        npm.runtime
-            .npm_package_installed_version(&self.directory, &self.package)
+impl Npm {
+    pub async fn installed_package_version(
+        &self,
+        directory: &Path,
+        package: &str,
+    ) -> Result<Option<Version>> {
+        self.runtime
+            .npm_package_installed_version(directory, package)
             .await
     }
 }
@@ -260,19 +227,8 @@ impl ManagedResourceCommand<Npm> for InstallNpmPackages {
         NpmCommandKind::Install
     }
 
-    fn permission_description(&self, _: &Npm) -> managed_resources::PermissionDescription {
-        let mut description = managed_resources::PermissionDescription::default()
-            .emphasis("install npm packages")
-            .text(" ");
-        for (index, (name, version)) in self.packages.iter().enumerate() {
-            if index > 0 {
-                description = description.text(", ");
-            }
-            description = description.code(format!("{name}@{version}"));
-        }
-        description
-            .text(" in ")
-            .code(self.directory.display().to_string())
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::InstallNpmPackages(self.clone())
     }
 
     async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
@@ -287,12 +243,6 @@ impl ManagedResourceCommand<Npm> for InstallNpmPackages {
     }
 }
 
-pub struct RunNpmSubcommand {
-    pub directory: Option<PathBuf>,
-    pub subcommand: String,
-    pub args: Vec<String>,
-}
-
 impl ManagedResourceCommand<Npm> for RunNpmSubcommand {
     type Output = Result<Output>;
 
@@ -304,20 +254,8 @@ impl ManagedResourceCommand<Npm> for RunNpmSubcommand {
         }
     }
 
-    fn permission_description(&self, _: &Npm) -> managed_resources::PermissionDescription {
-        let mut description = managed_resources::PermissionDescription::default()
-            .emphasis("run npm")
-            .text(" ")
-            .code(&self.subcommand);
-        for argument in &self.args {
-            description = description.text(" ").code(argument);
-        }
-        if let Some(directory) = &self.directory {
-            description = description
-                .text(" in ")
-                .code(directory.display().to_string());
-        }
-        description
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::RunNpmSubcommand(self.clone())
     }
 
     async fn run(self, npm: &Npm, executor: &gpui::BackgroundExecutor) -> Self::Output {
@@ -1685,7 +1623,7 @@ mod tests {
     async fn builtin_commands_use_shared_permissions_and_configured_runtime(
         cx: &mut gpui::TestAppContext,
     ) {
-        use super::{InstalledNpmPackageVersion, Npm, RunNpmSubcommand};
+        use super::{Npm, RunNpmSubcommand};
         use gpui::{AppContext as _, UpdateGlobal as _};
         use managed_resources::{
             ExecutionBillRoot, ManagedResource, ManagedResourceStore, ResourceAccessError,
@@ -1742,6 +1680,7 @@ mod tests {
                 name: "test-agent".into(),
             },
             reasoning: vec!["Install the agent".into()],
+            source: None,
         };
         let allow = Rc::new(Cell::new(false));
         let approvals = Rc::new(Cell::new(0));
@@ -1787,21 +1726,11 @@ mod tests {
             });
         };
         configure(cx, &directory.path().join("missing-node"), &npm);
-        let installed = || InstalledNpmPackageVersion {
-            directory: directory.path().to_path_buf(),
-            package: "example".into(),
-        };
         let mut app = cx.to_async();
         assert!(
-            ManagedResourceStore::execute::<Npm, _>(
-                &store,
-                "node".into(),
-                installed(),
-                bill.clone(),
-                &mut app
-            )
-            .await
-            .is_err(),
+            ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill.clone(), &mut app)
+                .await
+                .is_err(),
             "package metadata must not bypass acquiring Node"
         );
         assert_eq!(approvals.get(), 0);
@@ -1857,34 +1786,27 @@ mod tests {
                 .to_str()
                 .expect("UTF-8 path")
         );
+        allow.set(false);
         assert_eq!(
-            ManagedResourceStore::execute::<Npm, _>(
-                &store,
-                "node".into(),
-                installed(),
-                bill.clone(),
-                &mut app
-            )
-            .await
-            .expect("permission allowed")
-            .expect("lookup succeeded"),
+            ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill.clone(), &mut app)
+                .await
+                .expect("runtime acquired")
+                .installed_package_version(directory.path(), "example")
+                .await
+                .expect("lookup succeeded"),
             Some(Version::new(3, 1, 4))
         );
-        assert_eq!(approvals.get(), 3);
+        assert_eq!(approvals.get(), 2, "metadata needs no command approval");
 
         fs::write(package_directory.join("package.json"), "invalid json")
             .expect("invalid package metadata");
         assert!(
-            ManagedResourceStore::execute::<Npm, _>(
-                &store,
-                "node".into(),
-                installed(),
-                bill.clone(),
-                &mut app
-            )
-            .await
-            .expect("permission failures stay separate from command failures")
-            .is_err()
+            ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill.clone(), &mut app)
+                .await
+                .expect("runtime acquired")
+                .installed_package_version(directory.path(), "example")
+                .await
+                .is_err()
         );
         configure(cx, &directory.path().join("missing-node"), &npm);
         assert!(
@@ -1892,14 +1814,45 @@ mod tests {
                 &store,
                 "node".into(),
                 NodeBinaryPath,
-                bill,
+                bill.clone(),
                 &mut app
             )
             .await
             .is_err(),
             "changed options must not reuse a stale runtime"
         );
-        assert_eq!(approvals.get(), 4);
+        assert_eq!(approvals.get(), 2);
+
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        ignore_system_version: Some(true),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        for (policy, expected_prompts) in [("never", 0), ("ask", 1)] {
+            let prompts = Rc::new(Cell::new(0));
+            let store = cx.new(|_| {
+                let prompts = prompts.clone();
+                ManagedResourceStore::new(
+                    serde_json::from_value(serde_json::json!({"management": policy}))
+                        .expect("management policy"),
+                    move |request, _| {
+                        assert!(matches!(request, ResourcePermissionRequest::Manage { .. }));
+                        prompts.set(prompts.get() + 1);
+                        gpui::Task::ready(ResourcePermission::Denied)
+                    },
+                )
+            });
+            let result =
+                ManagedResourceStore::acquire::<Npm>(&store, "node".into(), bill.clone(), &mut app)
+                    .await;
+            assert!(matches!(result, Err(ResourceAccessError::Denied)));
+            assert_eq!(prompts.get(), expected_prompts);
+        }
     }
 
     #[test]
@@ -1918,14 +1871,6 @@ mod tests {
                 kind,
             );
         }
-        assert_eq!(
-            super::InstalledNpmPackageVersion {
-                directory: PathBuf::from("/tmp/package"),
-                package: "typescript".into(),
-            }
-            .command_kind(),
-            NpmCommandKind::InstalledVersion
-        );
         assert_eq!(NodeBinaryPath.command_kind(), NpmCommandKind::BinaryPath);
         assert_eq!(
             LatestNpmPackageVersion {

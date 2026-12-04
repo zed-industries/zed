@@ -47,7 +47,8 @@ pub struct ResourcePermissionsContent {
     /// Policy for management attempts, including network checks, downloads and updates.
     pub management: Option<ResourceManagement>,
     /// Ordered resource rules. The first matching entry wins.
-    pub resources: Vec<ResourcePermissionContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<ResourcePermissionContent>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -56,7 +57,18 @@ pub struct ResourcePermissionContent {
     pub management: Option<ResourceManagement>,
     /// Ordered command rules. The first matching command wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub commands: Vec<CommandPermissionRule<serde_json::Value>>,
+    pub commands: Vec<CommandPermissionRule<NpmCommandKind>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NpmCommandKind {
+    Install,
+    BinaryPath,
+    LatestVersion,
+    GlobalRoot,
+    Version,
+    Run,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -95,6 +107,8 @@ pub struct NpmResourceId {
 impl ResourcePermissionsContent {
     pub fn resource(&self, id: &ResourceId) -> Option<&ResourcePermissionContent> {
         self.resources
+            .as_deref()
+            .unwrap_or_default()
             .iter()
             .find(|entry| entry.resource.matches(id))
     }
@@ -104,19 +118,21 @@ impl ResourcePermissionsContent {
         id: ResourceId,
         permission: Option<ResourcePermission>,
     ) {
-        let insertion_position = self
-            .resources
+        if permission.is_none() && self.resources.is_none() {
+            return;
+        }
+        let resources = self.resources.get_or_insert_default();
+        let insertion_position = resources
             .iter()
             .position(|entry| entry.resource.matches(&id))
-            .unwrap_or(self.resources.len());
+            .unwrap_or(resources.len());
         let specifier = ResourceSpecifier::Specific(id);
-        let position = self
-            .resources
+        let position = resources
             .iter()
             .position(|entry| entry.resource == specifier);
         if permission.is_some() {
             let mut entry = if let Some(position) = position {
-                self.resources.remove(position)
+                resources.remove(position)
             } else {
                 ResourcePermissionContent {
                     resource: specifier,
@@ -125,12 +141,12 @@ impl ResourcePermissionsContent {
                 }
             };
             entry.management = permission.map(Into::into);
-            self.resources.insert(insertion_position, entry);
+            resources.insert(insertion_position, entry);
         } else if let Some(position) = position {
-            let entry = &mut self.resources[position];
+            let entry = &mut resources[position];
             entry.management = None;
             if entry.commands.is_empty() {
-                self.resources.remove(position);
+                resources.remove(position);
             }
         }
     }
@@ -555,7 +571,6 @@ fallible_options::flattened_deserialize!(SettingsContent {
     options: {
         call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
-        experimental_permissions: "experimental.permissions",
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
@@ -563,7 +578,8 @@ fallible_options::flattened_deserialize!(SettingsContent {
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
         instrumentation,
     },
-    defaults: {},
+    // A malformed permission policy must not be dropped in favor of default allowances.
+    defaults: { experimental_permissions: "experimental.permissions" },
 });
 
 fallible_options::flattened_deserialize!(UserSettingsContent {

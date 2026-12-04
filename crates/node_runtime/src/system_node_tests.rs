@@ -234,7 +234,7 @@ fn managed_npm_obtains_and_installs_packages() -> Result<()> {
                     ("another-package".into(), "4.5.6".into()),
                 ],
             };
-            let description = install().permission_description(&npm).to_string();
+            let description = install().permission_command().description().to_string();
             for detail in [
                 "@example/server",
                 "1.2.3",
@@ -311,7 +311,7 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
             let http = FakeHttpClient::create({
                 let downloads = downloads.clone();
                 move |request| {
-                    downloads.fetch_add(1, SeqCst);
+                    let download = downloads.fetch_add(1, SeqCst);
                     async move {
                         assert_eq!(request.uri().host(), Some("nodejs.org"));
                         let folder = request
@@ -326,7 +326,11 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
                             ("bin/node", "#!/bin/sh\nexec /bin/sh \"$@\"\n"),
                             (
                                 "bin/npm",
-                                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n",
+                                if download == 0 {
+                                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n"
+                                } else {
+                                    "#!/bin/sh\nexit 1\n"
+                                },
                             ),
                         ] {
                             let mut header = async_tar::Header::new_gnu();
@@ -399,9 +403,27 @@ fn managed_npm_downloads_only_when_allowed() -> Result<()> {
                 ResourceAcquisition::Ready { action: None, .. }
             ));
             assert_eq!(downloads.load(SeqCst), 1);
+
+            fs::remove_dir_all(&installation)?;
+            let ResourceAcquisition::RequiresAction(action) = Npm::obtain(&key, &context).await?
+            else {
+                anyhow::bail!("missing NPM must require an acquisition action");
+            };
+            assert_eq!(downloads.load(SeqCst), 1);
+            let error = action()
+                .await
+                .err()
+                .context("invalid npm must be rejected")?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("failed to execute npm --version")
+            );
+            assert_eq!(downloads.load(SeqCst), 2);
+
             context.options = NodeBinaryOptions::default();
             assert!(Npm::obtain(&key, &context).await.is_err());
-            assert_eq!(downloads.load(SeqCst), 1);
+            assert_eq!(downloads.load(SeqCst), 2);
             Ok(())
         });
     }

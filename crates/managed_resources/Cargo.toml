@@ -16,12 +16,12 @@ doctest = false
 anyhow.workspace = true
 futures.workspace = true
 gpui.workspace = true
-schemars.workspace = true
+semver.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
 settings_content.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
 settings.workspace = true

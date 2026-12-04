@@ -19,7 +19,7 @@ use language::{
     language_settings::{Formatter, LanguageSettings},
 };
 use lsp::{LanguageServer, LanguageServerId, LanguageServerName};
-use managed_resources::ManagedResourceStore;
+use managed_resources::{ManagedResourceStore, ResourceAccessError};
 use paths::default_prettier_dir;
 use prettier::Prettier;
 use settings::Settings;
@@ -295,6 +295,7 @@ impl PrettierStore {
                 new_server_id,
                 prettier_dir,
                 node,
+                prettier_store.entity_id(),
                 request_timeout,
                 cx.clone(),
             )
@@ -345,7 +346,9 @@ impl PrettierStore {
                             } = &mut project.default_prettier.prettier
                             {
                                 *installation_task = None;
-                                *attempts += 1;
+                                if !is_installation_denied(&e) {
+                                    *attempts += 1;
+                                }
                             }
                         })?;
                         anyhow::bail!(
@@ -621,7 +624,9 @@ impl PrettierStore {
                                 log::error!("Failed to install default prettier: {e:#}");
                                 prettier_store.update(cx, |prettier_store, _| {
                                     if let PrettierInstallation::NotInstalled { attempts, not_installed_plugins, .. } = &mut prettier_store.default_prettier.prettier {
-                                        *attempts += 1;
+                                        if !is_installation_denied(&e) {
+                                            *attempts += 1;
+                                        }
                                         new_plugins.extend(not_installed_plugins.iter().cloned());
                                         installation_attempt = *attempts;
                                         needs_install = true;
@@ -655,7 +660,7 @@ impl PrettierStore {
                             log::info!("Initializing default prettier with plugins {new_plugins:?}");
                             let installed_plugins = new_plugins.clone();
                             async {
-                                install_prettier_packages(fs.as_ref(), new_plugins, node, cx).await?;
+                                install_prettier_packages(fs.as_ref(), new_plugins, node, prettier_store.entity_id(), cx).await?;
                                 // Save the server file last, so the reinstall need could be determined by the absence of the file.
                                 save_prettier_server_file(fs.as_ref()).await?;
                                 anyhow::Ok(())
@@ -900,10 +905,18 @@ impl PrettierInstance {
     }
 }
 
+fn is_installation_denied(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ResourceAccessError>(),
+        Some(ResourceAccessError::Denied | ResourceAccessError::CommandDenied)
+    )
+}
+
 async fn install_prettier_packages(
     fs: &dyn Fs,
     plugins_to_install: HashSet<Arc<str>>,
     node: Entity<ManagedResourceStore>,
+    source: gpui::EntityId,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<()> {
     let packages_to_install = plugins_to_install
@@ -942,6 +955,7 @@ async fn install_prettier_packages(
                 name: "Prettier".into(),
             },
             reasoning: vec!["Install Prettier and its plugins".into()],
+            source: Some(source),
         },
         cx,
     )
@@ -976,4 +990,63 @@ async fn should_write_prettier_server_file(fs: &dyn Fs) -> bool {
         return true;
     };
     prettier_server_file_contents != prettier::PRETTIER_SERVER_JS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    async fn denied_installations_preserve_the_retry_budget(cx: &mut TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let node = cx.new(|_| ManagedResourceStore::default());
+        let worktrees = cx.new(|_| WorktreeStore::local(true, fs.clone(), Default::default()));
+        let languages = Arc::new(LanguageRegistry::new(cx.executor()));
+        let store = cx.new(|cx| PrettierStore::new(node, fs, languages, worktrees, cx));
+
+        for (error, failures) in [
+            (anyhow::Error::new(ResourceAccessError::Denied), 0),
+            (anyhow::Error::new(ResourceAccessError::CommandDenied), 0),
+            (anyhow!("npm install failed"), 1),
+            (anyhow!("permission denied writing npm cache"), 1),
+            (
+                anyhow::Error::new(ResourceAccessError::Obtain(Arc::new(anyhow!(
+                    "Node unavailable"
+                )))),
+                1,
+            ),
+        ] {
+            let task = store.update(cx, |store, cx| {
+                store.default_prettier.prettier = PrettierInstallation::NotInstalled {
+                    attempts: prettier::FAIL_THRESHOLD,
+                    installation_task: Some(
+                        Task::ready(Err(Arc::new(error.context("prettier & plugins install"))))
+                            .shared(),
+                    ),
+                    not_installed_plugins: HashSet::default(),
+                };
+                store
+                    .default_prettier
+                    .prettier_task(&store.node, None, cx)
+                    .expect("installation result")
+            });
+            assert!(
+                task.await.is_err(),
+                "a denied installation must not succeed"
+            );
+            store.read_with(cx, |store, _| {
+                let PrettierInstallation::NotInstalled {
+                    attempts,
+                    installation_task,
+                    ..
+                } = &store.default_prettier.prettier
+                else {
+                    panic!("failed installation must remain uninstalled");
+                };
+                assert_eq!(*attempts, prettier::FAIL_THRESHOLD + failures);
+                assert!(installation_task.is_none());
+            });
+        }
+    }
 }

@@ -72,19 +72,18 @@ impl JsDebugAdapter {
                 name: Self::ADAPTER_NAME.into(),
             },
             reasoning: vec!["Set up WebAssembly debugging".into()],
+            source: delegate.resource_permission_source(),
         };
         let installed_version =
-            managed_resources::ManagedResourceStore::execute::<node_runtime::Npm, _>(
+            managed_resources::ManagedResourceStore::acquire::<node_runtime::Npm>(
                 &node_runtime,
                 "node".into(),
-                node_runtime::InstalledNpmPackageVersion {
-                    directory: js_debug_directory.clone(),
-                    package: Self::DWARF_DEBUGGING_PACKAGE_NAME.into(),
-                },
                 bill.clone(),
                 cx,
             )
-            .await??
+            .await?
+            .installed_package_version(&js_debug_directory, Self::DWARF_DEBUGGING_PACKAGE_NAME)
+            .await?
             .map(|version| version.to_string());
         if installed_version.as_deref() == Some(Self::DWARF_DEBUGGING_PACKAGE_VERSION) {
             return Ok(());
@@ -224,6 +223,7 @@ impl JsDebugAdapter {
                             name: Self::ADAPTER_NAME.into(),
                         },
                         reasoning: vec!["Start the JavaScript debug adapter".into()],
+                        source: delegate.resource_permission_source(),
                     },
                     cx,
                 )

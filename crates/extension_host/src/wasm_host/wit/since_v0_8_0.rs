@@ -784,14 +784,31 @@ impl nodejs::Host for WasmState {
         &mut self,
         package_name: String,
     ) -> wasmtime::Result<Result<Option<String>, String>> {
-        let reason = format!("Find the installed version of {package_name}");
-        self.execute_node_command(
-            node_runtime::InstalledNpmPackageVersion {
-                directory: self.work_dir(),
-                package: package_name,
+        let store = self.host.managed_resources.clone();
+        let bill = managed_resources::ResourceExecutionBill {
+            root: managed_resources::ExecutionBillRoot::Extension {
+                id: self.manifest.id.clone().into(),
             },
-            reason,
-        )
+            reasoning: vec![format!("Find the installed version of {package_name}").into()],
+            source: self.language_server_status_source,
+        };
+        let acquisition = self
+            .on_main_thread(async move |cx| {
+                managed_resources::ManagedResourceStore::acquire::<node_runtime::Npm>(
+                    &store,
+                    "node".into(),
+                    bill,
+                    cx,
+                )
+            })
+            .await;
+        let directory = self.work_dir();
+        async move {
+            acquisition
+                .await?
+                .installed_package_version(&directory, &package_name)
+                .await
+        }
         .await
         .map(|option| option.map(|version| version.to_string()))
         .to_wasmtime_result()
@@ -834,6 +851,7 @@ impl WasmState {
                 id: self.manifest.id.clone().into(),
             },
             reasoning: vec![reason.into()],
+            source: self.language_server_status_source,
         };
         let task = self
             .on_main_thread(async move |cx| {
@@ -960,18 +978,15 @@ echo v22.0.0
             language_server_status_source: None,
         };
         assert!(
-            ManagedResourceStore::execute::<Npm, _>(
+            ManagedResourceStore::acquire::<Npm>(
                 &cx.new(|_| ManagedResourceStore::default()),
                 "node".into(),
-                node_runtime::InstalledNpmPackageVersion {
-                    directory: state.work_dir(),
-                    package: "test-package".into()
-                },
                 managed_resources::ResourceExecutionBill {
                     root: ExecutionBillRoot::Extension {
                         id: "test-extension".into()
                     },
-                    reasoning: vec![]
+                    reasoning: vec![],
+                    source: None,
                 },
                 &mut cx.to_async(),
             )
@@ -1062,6 +1077,7 @@ echo v22.0.0
             "2.3.4"
         );
         assert_eq!(approvals.get(), 6);
+        allow.set(false);
         assert_eq!(
             nodejs::Host::npm_package_installed_version(&mut state, "test-package".into())
                 .await
@@ -1076,16 +1092,7 @@ echo v22.0.0
                 .expect("runtime lookup"),
             None
         );
-        assert_eq!(approvals.get(), 8);
-        allow.set(false);
-        assert!(
-            nodejs::Host::npm_package_installed_version(&mut state, "test-package".into())
-                .await
-                .expect("host response")
-                .is_err()
-        );
-        assert_eq!(approvals.get(), 9);
-        allow.set(true);
+        assert_eq!(approvals.get(), 6, "metadata needs no command approval");
         std::fs::write(
             state
                 .work_dir()
@@ -1107,7 +1114,7 @@ echo v22.0.0
                 .is_err(),
             "cached runtime must not bypass new settings"
         );
-        assert_eq!(approvals.get(), 10);
+        assert_eq!(approvals.get(), 6);
     }
 }
 

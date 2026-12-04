@@ -276,6 +276,7 @@ impl Prettier {
         _: LanguageServerId,
         prettier_dir: PathBuf,
         _: gpui::Entity<ManagedResourceStore>,
+        _: gpui::EntityId,
         _: Duration,
         _: AsyncApp,
     ) -> anyhow::Result<Self> {
@@ -290,6 +291,7 @@ impl Prettier {
         server_id: LanguageServerId,
         prettier_dir: PathBuf,
         node: gpui::Entity<ManagedResourceStore>,
+        source: gpui::EntityId,
         request_timeout: Duration,
         mut cx: AsyncApp,
     ) -> anyhow::Result<Self> {
@@ -315,6 +317,7 @@ impl Prettier {
                     name: "Prettier".into(),
                 },
                 reasoning: vec!["Start the Prettier server".into()],
+                source: Some(source),
             },
             &mut cx,
         )

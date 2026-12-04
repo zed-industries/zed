@@ -156,11 +156,11 @@ impl LspInstaller for JsonLspAdapter {
 
     async fn fetch_latest_server_version(
         &self,
-        _: &Arc<dyn LspAdapterDelegate>,
+        delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
         cx: &mut AsyncApp,
     ) -> Result<Self::BinaryVersion> {
-        crate::npm::NpmInstaller::new(&self.node, self, cx.clone())
+        crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx.clone())
             .npm_package_latest_version(Self::PACKAGE_NAME)
             .await
     }
@@ -187,10 +187,10 @@ impl LspInstaller for JsonLspAdapter {
         &self,
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
+        delegate: &Arc<dyn LspAdapterDelegate>,
         cx: AsyncApp,
     ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<> {
-        let node = crate::npm::NpmInstaller::new(&self.node, self, cx);
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let version = version.clone();
         let container_dir = container_dir.clone();
 
@@ -222,10 +222,10 @@ impl LspInstaller for JsonLspAdapter {
         &self,
         _latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
+        delegate: &Arc<dyn LspAdapterDelegate>,
         cx: AsyncApp,
     ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
-        let node = crate::npm::NpmInstaller::new(&self.node, self, cx);
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
 
         async move {
             let server_path = container_dir.join(SERVER_PATH);
@@ -244,12 +244,12 @@ impl LspInstaller for JsonLspAdapter {
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
-        _: &dyn LspAdapterDelegate,
+        delegate: &dyn LspAdapterDelegate,
         cx: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         get_cached_server_binary(
             container_dir,
-            &crate::npm::NpmInstaller::new(&self.node, self, cx),
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
         )
         .await
     }

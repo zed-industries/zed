@@ -642,6 +642,7 @@ impl DapStore {
             worktree.read(cx).snapshot(),
             console,
             local_store.node_runtime.clone(),
+            local_store.environment.entity_id(),
             local_store.http_client.clone(),
             local_store.toolchain_store.clone(),
             local_store
@@ -984,6 +985,7 @@ pub struct DapAdapterDelegate {
     console: mpsc::UnboundedSender<String>,
     worktree: worktree::Snapshot,
     node_runtime: Entity<ManagedResourceStore>,
+    resource_permission_source: gpui::EntityId,
     http_client: Arc<dyn HttpClient>,
     toolchain_store: Arc<dyn LanguageToolchainStore>,
     load_shell_env_task: Shared<Task<Option<HashMap<String, String>>>>,
@@ -996,6 +998,7 @@ impl DapAdapterDelegate {
         worktree: worktree::Snapshot,
         status: mpsc::UnboundedSender<String>,
         node_runtime: Entity<ManagedResourceStore>,
+        resource_permission_source: gpui::EntityId,
         http_client: Arc<dyn HttpClient>,
         toolchain_store: Arc<dyn LanguageToolchainStore>,
         load_shell_env_task: Shared<Task<Option<HashMap<String, String>>>>,
@@ -1007,6 +1010,7 @@ impl DapAdapterDelegate {
             worktree,
             http_client,
             node_runtime,
+            resource_permission_source,
             toolchain_store,
             load_shell_env_task,
             is_headless,
@@ -1029,6 +1033,10 @@ impl dap::adapters::DapDelegate for DapAdapterDelegate {
 
     fn managed_resources(&self) -> Entity<ManagedResourceStore> {
         self.node_runtime.clone()
+    }
+
+    fn resource_permission_source(&self) -> Option<gpui::EntityId> {
+        Some(self.resource_permission_source)
     }
 
     fn fs(&self) -> Arc<dyn Fs> {

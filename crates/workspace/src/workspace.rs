@@ -75,7 +75,6 @@ pub use item::{
 };
 use itertools::Itertools;
 use language::{Buffer, LanguageRegistry, Rope, language_settings::all_language_settings};
-#[cfg(test)]
 use managed_resources::ResourcePermission;
 use managed_resources::{ManagedResourceStore, ResourcePermissions, StateUpdated};
 pub use modal_layer::*;
@@ -1965,16 +1964,21 @@ impl Workspace {
                 }
 
                 project::Event::ResourceApproval(request) => {
-                    let answer = window.prompt(
-                        PromptLevel::Warning,
-                        "Allow managed resource operation on the remote host?",
-                        Some(&request.description),
-                        &["Allow", "Deny"],
+                    let host = match this.project.read(cx).remote_connection_options(cx) {
+                        Some(RemoteConnectionOptions::Ssh(options)) => {
+                            Some(options.connection_string().into())
+                        }
+                        _ => None,
+                    };
+                    let answer = this.request_resource_approval(
+                        request.request.clone(),
+                        host,
+                        this.app_state.managed_resources.downgrade(),
                         cx,
                     );
                     let response = request.response.clone();
                     cx.spawn(async move |_, _| {
-                        let allowed = answer.await.log_err() == Some(0);
+                        let allowed = answer.await == ResourcePermission::Allowed;
                         response.send(allowed).await.log_err();
                     })
                     .detach();
@@ -13259,7 +13263,7 @@ mod tests {
         impl ManagedResource for TestResource {
             type Key = ();
             type Context = ();
-            type CommandKind = ();
+            type CommandKind = managed_resources::NpmCommandKind;
             fn context(_: &mut App) -> Task<Result<Rc<()>>> {
                 Task::ready(Ok(Rc::new(())))
             }
@@ -13278,9 +13282,17 @@ mod tests {
         }
         impl ManagedResourceCommand<Self> for TestResource {
             type Output = bool;
-            fn command_kind(&self) {}
-            fn permission_description(&self, _: &Self) -> managed_resources::PermissionDescription {
-                "Run test command".into()
+            fn command_kind(&self) -> managed_resources::NpmCommandKind {
+                managed_resources::NpmCommandKind::Run
+            }
+            fn permission_command(&self) -> managed_resources::ResourceCommand {
+                managed_resources::ResourceCommand::RunNpmSubcommand(
+                    managed_resources::RunNpmSubcommand {
+                        directory: None,
+                        subcommand: "test".into(),
+                        args: vec![],
+                    },
+                )
             }
             async fn run(self, _: &Self, _: &gpui::BackgroundExecutor) -> bool {
                 true
@@ -13339,12 +13351,12 @@ mod tests {
                 Ok(true),
             ),
             (
-                r#"{"experimental.permissions":{"resources":[{"resource":"npm","commands":[{"command":null,"permission":"prompt"}]}]}}"#,
+                r#"{"experimental.permissions":{"resources":[{"resource":"npm","commands":[{"command":"run","permission":"prompt"}]}]}}"#,
                 vec!["Dismiss"],
                 Err(true),
             ),
             (
-                r#"{"experimental.permissions":{"resources":[{"resource":"npm","commands":[{"command":null,"permission":"allowed"}]}]}}"#,
+                r#"{"experimental.permissions":{"resources":[{"resource":"npm","commands":[{"command":"run","permission":"allowed"}]}]}}"#,
                 vec![],
                 Ok(true),
             ),
@@ -13375,6 +13387,7 @@ mod tests {
                             id: "test-extension".into(),
                         },
                         reasoning: vec!["Test approval".into()],
+                        source: None,
                     },
                     TestResource,
                     cx,
@@ -13453,7 +13466,7 @@ mod tests {
                     let permission = if deny_persist { "denied" } else { "allowed" };
                     assert_eq!(
                         rules[0]["commands"],
-                        json!([{"command":null,"permission":permission}])
+                        json!([{"command":"run","permission":permission}])
                     );
                     if !deny_persist {
                         assert_eq!(rules[0]["management"], "automatic");
@@ -13468,6 +13481,7 @@ mod tests {
                                 id: "another-extension".into(),
                             },
                             reasoning: vec![],
+                            source: None,
                         },
                         TestResource,
                         cx,
@@ -13511,21 +13525,30 @@ mod tests {
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         let store = cx.update(|_, cx| AppState::create_managed_resources(fs, cx));
         let request = |name: &str, cx: &mut gpui::VisualTestContext| {
-            TestAppContext::update(cx, |cx| {
-                crate::notifications::request_resource_approval(
+            workspace.update(cx, |workspace, cx| {
+                workspace.request_resource_approval(
                     ResourcePermissionRequest::ExecuteCommand {
                         resource: ResourceId::Npm {
                             payload: NpmResourceId {
                                 name: "node".into(),
                             },
                         },
-                        description: format!("run {name}").into(),
-                        payload: serde_json::json!("run"),
+                        command: managed_resources::ResourceCommand::RunNpmSubcommand(
+                            managed_resources::RunNpmSubcommand {
+                                directory: None,
+                                subcommand: name.into(),
+                                args: vec![],
+                            },
+                        ),
                         bill: ResourceExecutionBill {
                             root: ExecutionBillRoot::Extension { id: name.into() },
                             reasoning: vec![format!("Set up {name}").into()],
+                            source: None,
                         },
                     },
+                    (name == "tailwind").then(|| {
+                        "developer@very-long-build-host.production.example.com:2222".into()
+                    }),
                     store.downgrade(),
                     cx,
                 )
@@ -13542,6 +13565,7 @@ mod tests {
 
         let mut first = request("eslint", cx);
         cx.run_until_parked();
+        assert!(cx.debug_bounds("Resource approval host").is_none());
         let notification_ids = workspace.read_with(cx, |workspace, _| workspace.notification_ids());
         assert_eq!(notification_ids.len(), 1);
         click("Permission details toggle", cx);
@@ -13564,10 +13588,26 @@ mod tests {
         assert!(cx.debug_bounds("Permission details").is_none());
         click("ICON-ChevronRight", cx);
         assert!(cx.debug_bounds("Approval 3 of 3").is_some());
+        let host = cx
+            .debug_bounds("Resource approval host")
+            .expect("SSH address");
+        let previous = cx
+            .debug_bounds("ICON-ChevronLeft")
+            .expect("previous request");
+        let close = cx.debug_bounds("ICON-Close").expect("close control");
+        assert!(
+            host.right() <= previous.left(),
+            "address must leave room for queue controls"
+        );
+        assert!(
+            host.top() < close.bottom() && host.bottom() > close.top(),
+            "address must share the header row"
+        );
         click("ICON-ChevronRight", cx);
         assert!(cx.debug_bounds("Approval 3 of 3").is_some());
         click("ICON-ChevronLeft", cx);
         assert!(cx.debug_bounds("Approval 2 of 3").is_some());
+        assert!(cx.debug_bounds("Resource approval host").is_none());
         click("ICON-ChevronRight", cx);
         click("Permission details toggle", cx);
         assert!((&mut first).now_or_never().is_none());
@@ -13596,6 +13636,7 @@ mod tests {
         );
         assert!(cx.debug_bounds("Resource approvals: 1").is_some());
         assert!(cx.debug_bounds("ICON-ChevronRight").is_none());
+        assert!(cx.debug_bounds("Resource approval host").is_none());
         assert!(cx.debug_bounds("Permission details").is_none());
         click("Deny", cx);
         assert_eq!(first.await, ResourcePermission::Denied);

@@ -78,7 +78,7 @@ impl LspInstaller for BashLspAdapter {
         Self::get_cached_server_binary(
             container_dir,
             env,
-            &crate::npm::NpmInstaller::new(&self.node, self, cx),
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
         )
         .await
     }
@@ -106,7 +106,7 @@ impl LspInstaller for BashLspAdapter {
         delegate: &Arc<dyn LspAdapterDelegate>,
         cx: AsyncApp,
     ) -> impl Future<Output = Result<Option<lsp::LanguageServerBinary>>> + use<> {
-        let node = crate::npm::NpmInstaller::new(&self.node, self, cx);
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let version = version.clone();
         let container_dir = container_dir.clone();
         let delegate = delegate.clone();
@@ -140,11 +140,11 @@ impl LspInstaller for BashLspAdapter {
 
     async fn fetch_latest_server_version(
         &self,
-        _: &Arc<dyn LspAdapterDelegate>,
+        delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
         cx: &mut gpui::AsyncApp,
     ) -> Result<Self::BinaryVersion> {
-        crate::npm::NpmInstaller::new(&self.node, self, cx.clone())
+        crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx.clone())
             .npm_package_latest_version(Self::PACKAGE_NAME)
             .await
     }
@@ -156,7 +156,7 @@ impl LspInstaller for BashLspAdapter {
         delegate: &Arc<dyn LspAdapterDelegate>,
         cx: AsyncApp,
     ) -> impl Future<Output = Result<lsp::LanguageServerBinary>> + use<> {
-        let node = crate::npm::NpmInstaller::new(&self.node, self, cx);
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let delegate = delegate.clone();
 
         async move {

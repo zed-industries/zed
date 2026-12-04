@@ -10,6 +10,9 @@
 //! In order to interact with a resource, you ought to implement [ManagedResourceCommand].
 //! One example of a resource is a language server binary. Zed may need to install it on user's behalf. The user may also want us to use the binary available on their system.
 //! But then, whenever we want to invoke said binary, we should let the user know as well, as running arbitrary processes on their PC might affect their machine state.
+mod commands;
+pub use commands::*;
+
 use futures::{
     FutureExt,
     future::{LocalBoxFuture, Shared},
@@ -20,7 +23,9 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 use settings_content::ResourcePermissionsContent;
-pub use settings_content::{CommandPermissionRule, NpmResourceId, ResourceId, ResourcePermission};
+pub use settings_content::{
+    CommandPermissionRule, NpmCommandKind, NpmResourceId, ResourceId, ResourcePermission,
+};
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
@@ -39,7 +44,7 @@ impl Default for ShellEnvironmentLoaded {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionBillRoot {
     Extension { id: SharedString },
     Debugger { name: SharedString },
@@ -48,10 +53,13 @@ pub enum ExecutionBillRoot {
     AgentServer { name: SharedString },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceExecutionBill {
     pub root: ExecutionBillRoot,
     pub reasoning: Vec<SharedString>,
+    /// The project or project-owned entity that initiated this operation.
+    #[serde(skip)]
+    pub source: Option<gpui::EntityId>,
 }
 
 impl ResourceExecutionBill {
@@ -78,16 +86,9 @@ pub enum ResourceAcquisition<Resource> {
 pub trait ManagedResource: Sized + Send + Sync + 'static {
     type Key: 'static;
     type Context: ?Sized + 'static;
-    type CommandKind: Serialize + serde::de::DeserializeOwned + PartialEq + schemars::JsonSchema;
+    type CommandKind: Into<NpmCommandKind>;
 
     fn context(cx: &mut App) -> Task<anyhow::Result<Rc<Self::Context>>>;
-
-    fn commands_schema() -> schemars::Schema {
-        schemars::generate::SchemaSettings::draft2019_09()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<Vec<CommandPermissionRule<Self::CommandKind>>>()
-    }
 
     /// Must be stable across restarts and unique to this resource type and key.
     /// Override `is_current` when configuration changes require replacing the cached resource.
@@ -160,8 +161,7 @@ pub trait ManagedResourceCommand<Resource: ManagedResource>: Sized + 'static {
 
     fn command_kind(&self) -> Resource::CommandKind;
 
-    /// Describe the specific operation for approval without performing it.
-    fn permission_description(&self, resource: &Resource) -> PermissionDescription;
+    fn permission_command(&self) -> ResourceCommand;
 
     /// Await background work so completion, errors, and cancellation follow this command.
     fn run(
@@ -171,7 +171,7 @@ pub trait ManagedResourceCommand<Resource: ManagedResource>: Sized + 'static {
     ) -> impl Future<Output = Self::Output>;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourcePermissionRequest {
     Manage {
         resource: ResourceId,
@@ -179,13 +179,18 @@ pub enum ResourcePermissionRequest {
     },
     ExecuteCommand {
         resource: ResourceId,
-        description: PermissionDescription,
-        payload: serde_json::Value,
+        command: ResourceCommand,
         bill: ResourceExecutionBill,
     },
 }
 
 impl ResourcePermissionRequest {
+    pub fn source(&self) -> Option<gpui::EntityId> {
+        match self {
+            Self::Manage { bill, .. } | Self::ExecuteCommand { bill, .. } => bill.source,
+        }
+    }
+
     pub fn summary(&self) -> PermissionDescription {
         let (resource, operation, bill) = match self {
             Self::Manage { resource, bill } => (
@@ -197,10 +202,10 @@ impl ResourcePermissionRequest {
             ),
             Self::ExecuteCommand {
                 resource,
-                description,
+                command,
                 bill,
                 ..
-            } => (resource, description.clone(), bill),
+            } => (resource, command.description(), bill),
         };
         let requester = match &bill.root {
             ExecutionBillRoot::Extension { id } => format!("Extension {id}"),
@@ -265,24 +270,21 @@ impl ResourcePermissions {
             .map(Into::into)
     }
 
-    fn command_permission<Resource: ManagedResource>(
+    fn command_permission(
         &self,
         id: &ResourceId,
-        command_kind: &Resource::CommandKind,
-    ) -> Result<Option<ResourcePermission>, ResourceAccessError> {
-        let mut permission = None;
-        if let Some(resource) = self.content.resource(id) {
-            for rule in &resource.commands {
-                // Validate every rule, including those after the first match, so an
-                // invalid configuration cannot silently grant command access.
-                let kind: Resource::CommandKind = serde_json::from_value(rule.command.clone())
-                    .map_err(|error| ResourceAccessError::CommandSettings(Arc::new(error)))?;
-                if permission.is_none() && kind == *command_kind {
-                    permission = Some(rule.permission);
-                }
-            }
-        }
-        Ok(permission.or(self.content.default))
+        command_kind: &NpmCommandKind,
+    ) -> Option<ResourcePermission> {
+        self.content
+            .resource(id)
+            .and_then(|resource| {
+                resource
+                    .commands
+                    .iter()
+                    .find(|rule| rule.command == *command_kind)
+            })
+            .map(|rule| rule.permission)
+            .or(self.content.default)
     }
 
     fn set_permission(&mut self, id: ResourceId, permission: ResourcePermission) {
@@ -296,10 +298,6 @@ pub enum ResourceAccessError {
     Denied,
     #[error("permission to execute the managed resource command was denied")]
     CommandDenied,
-    #[error("failed to identify the managed resource command: {0}")]
-    CommandPayload(#[source] Arc<serde_json::Error>),
-    #[error("invalid managed resource command settings: {0}")]
-    CommandSettings(#[source] Arc<serde_json::Error>),
     #[error("failed to obtain the managed resource: {0}")]
     Obtain(#[source] Arc<anyhow::Error>),
     #[error("the managed resource identity is already in use by another resource type")]
@@ -347,6 +345,26 @@ impl ManagedResourceStore {
             resources: HashMap::new(),
             request_approval: Rc::new(request_approval),
         }
+    }
+
+    pub fn acquire<Resource: ManagedResource>(
+        store: &Entity<Self>,
+        key: Resource::Key,
+        bill: ResourceExecutionBill,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<Arc<Resource>, ResourceAccessError>> {
+        let store = store.clone();
+        cx.spawn(async move |cx| {
+            let context = cx
+                .update(Resource::context)
+                .await
+                .map_err(|error| ResourceAccessError::Obtain(Arc::new(error)))?;
+            store
+                .update(cx, |store, cx| {
+                    store.acquire_current_resource::<Resource>(key, context, bill, cx)
+                })
+                .await
+        })
     }
 
     pub fn execute<Resource: ManagedResource, Output: 'static>(
@@ -442,26 +460,25 @@ impl ManagedResourceStore {
             ResourcePermissionRequest::Manage { .. } => {
                 entry.management = Some(permission.into());
             }
-            ResourcePermissionRequest::ExecuteCommand { payload, .. } => {
-                entry.commands.retain(|rule| rule.command != *payload);
+            ResourcePermissionRequest::ExecuteCommand { command, .. } => {
+                let kind = command.kind();
+                entry.commands.retain(|rule| rule.command != kind);
                 entry.commands.insert(
                     0,
                     CommandPermissionRule {
                         permission,
-                        command: payload.clone(),
+                        command: kind,
                     },
                 );
             }
         }
-        content
-            .resources
-            .retain(|rule| rule.resource != entry.resource);
-        let position = content
-            .resources
+        let resources = content.resources.get_or_insert_default();
+        resources.retain(|rule| rule.resource != entry.resource);
+        let position = resources
             .iter()
             .position(|rule| rule.resource.matches(id))
-            .unwrap_or(content.resources.len());
-        content.resources.insert(position, entry);
+            .unwrap_or(resources.len());
+        resources.insert(position, entry);
         if let Some(resource) = self.resources.get_mut(id) {
             resource.permission_revision = resource.permission_revision.wrapping_add(1);
         }
@@ -544,20 +561,13 @@ impl ManagedResourceStore {
         }
     }
 
-    /// Resource approval and acquisition are shared; commands may run concurrently.
-    /// Dropping the returned task cancels that command, not shared acquisition.
-    /// Management permission only gates deferred actions, never existing resources.
-    /// Revocation cannot cancel commands or management attempts already running.
-    /// Resource implementations are responsible for coordinating mutations with use.
-    pub fn execute_command<Resource: ManagedResource, Output: 'static>(
+    fn acquire_current_resource<Resource: ManagedResource>(
         &mut self,
         key: Resource::Key,
         context: Rc<Resource::Context>,
         bill: ResourceExecutionBill,
-        command: impl ManagedResourceCommand<Resource, Output = Output>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<Output, ResourceAccessError>> {
-        let id = Resource::id(&key);
+    ) -> Task<Result<Arc<Resource>, ResourceAccessError>> {
         let key = Rc::new(key);
         let mut acquisition =
             self.acquire_resource::<Resource>(key.clone(), context.clone(), bill.clone(), cx);
@@ -583,24 +593,41 @@ impl ManagedResourceStore {
                     })
                     .map_err(|_| ResourceAccessError::StoreDropped)?;
             };
-            let command_kind = command.command_kind();
-            let payload = serde_json::to_value(&command_kind)
-                .map_err(|error| ResourceAccessError::CommandPayload(Arc::new(error)))?;
+            Ok(resource)
+        })
+    }
+
+    /// Resource approval and acquisition are shared; commands may run concurrently.
+    /// Dropping the returned task cancels that command, not shared acquisition.
+    /// Management permission only gates deferred actions, never existing resources.
+    /// Revocation cannot cancel commands or management attempts already running.
+    /// Resource implementations are responsible for coordinating mutations with use.
+    pub fn execute_command<Resource: ManagedResource, Output: 'static>(
+        &mut self,
+        key: Resource::Key,
+        context: Rc<Resource::Context>,
+        bill: ResourceExecutionBill,
+        command: impl ManagedResourceCommand<Resource, Output = Output>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Output, ResourceAccessError>> {
+        let id = Resource::id(&key);
+        let acquisition = self.acquire_current_resource::<Resource>(key, context, bill.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            let resource = acquisition.await?;
+            let command_kind = command.command_kind().into();
             let request_approval = this
                 .read_with(cx, |this, _| this.request_approval.clone())
                 .map_err(|_| ResourceAccessError::StoreDropped)?;
             let request = ResourcePermissionRequest::ExecuteCommand {
                 resource: id.clone(),
-                description: command.permission_description(&resource),
-                payload: payload.clone(),
+                command: command.permission_command(),
                 bill,
             };
             let permission = this
                 .read_with(cx, |this, _| {
-                    this.permissions
-                        .command_permission::<Resource>(&id, &command_kind)
+                    this.permissions.command_permission(&id, &command_kind)
                 })
-                .map_err(|_| ResourceAccessError::StoreDropped)??;
+                .map_err(|_| ResourceAccessError::StoreDropped)?;
             let permission = match permission {
                 Some(ResourcePermission::Allowed) => ResourcePermission::Allowed,
                 Some(ResourcePermission::Denied) => ResourcePermission::Denied,
@@ -610,10 +637,9 @@ impl ManagedResourceStore {
             };
             let current_permission = this
                 .read_with(cx, |this, _| {
-                    this.permissions
-                        .command_permission::<Resource>(&id, &command_kind)
+                    this.permissions.command_permission(&id, &command_kind)
                 })
-                .map_err(|_| ResourceAccessError::StoreDropped)??;
+                .map_err(|_| ResourceAccessError::StoreDropped)?;
             let permission = match current_permission {
                 Some(ResourcePermission::Allowed) => ResourcePermission::Allowed,
                 Some(ResourcePermission::Denied) => ResourcePermission::Denied,
@@ -734,7 +760,46 @@ mod tests {
                 "Provide completions".into(),
                 "Ensure the server is installed".into(),
             ],
+            source: None,
         }
+    }
+
+    #[gpui::test]
+    fn approval_transport_preserves_commands_not_descriptions(cx: &mut TestAppContext) {
+        let mut bill = test_bill();
+        bill.source = Some(cx.new(|_| ()).entity_id());
+        let request = ResourcePermissionRequest::ExecuteCommand {
+            resource: TestResource::id(&"node"),
+            command: ResourceCommand::RunNpmSubcommand(RunNpmSubcommand {
+                directory: Some("/remote/project".into()),
+                subcommand: "install".into(),
+                args: vec!["@example/server@1.2.3".into(), "--ignore-scripts".into()],
+            }),
+            bill,
+        };
+        let serialized = serde_json::to_value(&request).expect("serialize request");
+        let body = &serialized["ExecuteCommand"];
+        assert!(body.get("description").is_none());
+        assert!(body["bill"].get("source").is_none());
+        assert_eq!(
+            body["command"]["arguments"]["args"],
+            serde_json::json!(["@example/server@1.2.3", "--ignore-scripts"])
+        );
+        let decoded: ResourcePermissionRequest =
+            serde_json::from_value(serialized).expect("deserialize request");
+        assert_eq!(decoded.source(), None);
+        assert_eq!(decoded.summary(), request.summary());
+        assert_eq!(decoded.details(), request.details());
+        let ResourcePermissionRequest::ExecuteCommand { command, .. } = decoded else {
+            panic!("command request")
+        };
+        assert_eq!(command.kind(), NpmCommandKind::Install);
+        assert!(
+            command
+                .description()
+                .to_string()
+                .contains("/remote/project")
+        );
     }
 
     fn execute<const KIND: u8>(
@@ -979,14 +1044,24 @@ mod tests {
         assert_eq!(replacement.obtain_count.get(), 1);
     }
 
-    #[derive(Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
-    #[serde(rename_all = "snake_case")]
     enum TestCommandKind {
         Read,
         Add,
         Wait,
         Fail,
         Unexpected,
+    }
+
+    impl From<TestCommandKind> for NpmCommandKind {
+        fn from(kind: TestCommandKind) -> Self {
+            match kind {
+                TestCommandKind::Read => Self::BinaryPath,
+                TestCommandKind::Add => Self::Install,
+                TestCommandKind::Wait => Self::Run,
+                TestCommandKind::Fail => Self::Run,
+                TestCommandKind::Unexpected => Self::LatestVersion,
+            }
+        }
     }
 
     impl<const KIND: u8> ManagedResourceCommand<Counter<KIND>> for TestCommand {
@@ -1002,19 +1077,30 @@ mod tests {
             }
         }
 
-        fn permission_description(&self, resource: &Counter<KIND>) -> PermissionDescription {
-            let operation = match self {
-                Self::Read => "Read".into(),
-                Self::Add(value) => format!("Add {value}"),
-                Self::Wait { value, .. } => format!("Wait and add {value}"),
-                Self::Fail => "Fail".into(),
-                Self::Unexpected => "Unexpected command".into(),
-            };
-            format!(
-                "{operation} (current value: {})",
-                resource.value.load(SeqCst)
-            )
-            .into()
+        fn permission_command(&self) -> ResourceCommand {
+            match self {
+                Self::Read => ResourceCommand::NodeBinaryPath(NodeBinaryPath),
+                Self::Add(value) => ResourceCommand::InstallNpmPackages(InstallNpmPackages {
+                    directory: Default::default(),
+                    packages: vec![("counter".into(), value.to_string())],
+                }),
+                Self::Wait { value, .. } => ResourceCommand::RunNpmSubcommand(RunNpmSubcommand {
+                    directory: None,
+                    subcommand: "wait".into(),
+                    args: vec![value.to_string()],
+                }),
+                Self::Fail => ResourceCommand::RunNpmSubcommand(RunNpmSubcommand {
+                    directory: None,
+                    subcommand: "fail".into(),
+                    args: vec![],
+                }),
+                Self::Unexpected => {
+                    ResourceCommand::LatestNpmPackageVersion(LatestNpmPackageVersion {
+                        package: "counter".into(),
+                        requirement: None,
+                    })
+                }
+            }
         }
 
         async fn run(
@@ -1146,7 +1232,7 @@ mod tests {
                 {
                     "resource":{"kind":"npm","payload":{"name":"counter-0-first"}},
                     "management":"automatic",
-                    "commands":[{"permission":"allowed","command":"read"}]
+                    "commands":[{"permission":"allowed","command":"binary_path"}]
                 },
                 {"resource":"npm","management":"never"}
             ]
@@ -1177,7 +1263,12 @@ mod tests {
             Err(ResourceAccessError::Denied)
         ));
 
-        permissions.content.resources.swap(0, 1);
+        permissions
+            .content
+            .resources
+            .as_mut()
+            .expect("resource rules")
+            .swap(0, 1);
         let store = cx.new(|_| {
             ManagedResourceStore::new(permissions, |_, _| {
                 panic!("configured permissions must not prompt")
@@ -1222,14 +1313,14 @@ mod tests {
             (r#"{}"#, true, true),
             (
                 r#"{"experimental.permissions":{"default":"denied","resources":[
-                    {"resource":"npm","management":"automatic","commands":[{"permission":"allowed","command":"add"}]}
+                    {"resource":"npm","management":"automatic","commands":[{"permission":"allowed","command":"install"}]}
                 ]}}"#,
                 true,
                 true,
             ),
             (
                 r#"{"experimental.permissions":{"default":"allowed","resources":[
-                    {"resource":"npm","commands":[{"permission":"denied","command":"add"}]}
+                    {"resource":"npm","commands":[{"permission":"denied","command":"install"}]}
                 ]}}"#,
                 false,
                 true,
@@ -1242,7 +1333,7 @@ mod tests {
             (
                 r#"{"experimental.permissions":{
                 "default":"denied",
-                "resources":[{"resource":{"kind":"npm","payload":{"name":"counter-0-first"}},"management":"automatic","commands":[{"permission":"allowed","command":"add"}]}]
+                "resources":[{"resource":{"kind":"npm","payload":{"name":"counter-0-first"}},"management":"automatic","commands":[{"permission":"allowed","command":"install"}]}]
             }}"#,
                 true,
                 true,
@@ -1258,7 +1349,7 @@ mod tests {
             (
                 r#"{"experimental.permissions":{
                 "default":"allowed",
-                "resources":[{"resource":{"kind":"npm","payload":{"name":"counter-0-first"}},"commands":[{"permission":"denied","command":"add"}]}]
+                "resources":[{"resource":{"kind":"npm","payload":{"name":"counter-0-first"}},"commands":[{"permission":"denied","command":"install"}]}]
             }}"#,
                 false,
                 true,
@@ -1303,9 +1394,9 @@ mod tests {
                     "resource": {"kind":"npm","payload":{"name":"counter-0-first"}},
                     "management": "automatic",
                     "commands": [
-                        {"permission":"prompt","command":"add"},
-                        {"permission":"allowed","command":"add"},
-                        {"permission":"allowed","command":"read"}
+                        {"permission":"prompt","command":"install"},
+                        {"permission":"allowed","command":"install"},
+                        {"permission":"allowed","command":"binary_path"}
                     ]
                 }]
             }
@@ -1364,18 +1455,15 @@ mod tests {
             serde_json::json!("unknown"),
             serde_json::json!({"kind": "read"}),
         ] {
-            let mut invalid_permissions = permissions.clone();
-            invalid_permissions.content.resources[0]
-                .commands
-                .push(CommandPermissionRule {
-                    command: invalid_command,
-                    permission: ResourcePermission::Allowed,
-                });
-            store.update(cx, |store, cx| store.replace_state(invalid_permissions, cx));
-            assert!(matches!(
-                execute::<0>(&store, "first", &context, TestCommand::Read, cx).await,
-                Err(ResourceAccessError::CommandSettings(_))
-            ));
+            let mut invalid_permissions = serde_json::to_value(&permissions).expect("serialize");
+            invalid_permissions["resources"][0]["commands"]
+                .as_array_mut()
+                .expect("command rules")
+                .push(serde_json::json!({
+                    "command": invalid_command,
+                    "permission": "allowed",
+                }));
+            assert!(serde_json::from_value::<ResourcePermissions>(invalid_permissions).is_err());
         }
         assert_eq!(prompts.get(), 3);
     }
@@ -1385,8 +1473,8 @@ mod tests {
         let permissions = serde_json::from_value(serde_json::json!({
             "default": "allowed",
             "resources": [{"resource":"npm", "management":"automatic", "commands":[
-                {"command":"add", "permission":"prompt"},
-                {"command":"read", "permission":"denied"}
+                {"command":"install", "permission":"prompt"},
+                {"command":"binary_path", "permission":"denied"}
             ]}]
         }))
         .expect("permissions");
@@ -1396,8 +1484,10 @@ mod tests {
         let context = Rc::new(TestContext::default());
         let request = ResourcePermissionRequest::ExecuteCommand {
             resource: TestResource::id(&"first"),
-            description: "Add".into(),
-            payload: serde_json::json!("add"),
+            command: ResourceCommand::InstallNpmPackages(InstallNpmPackages {
+                directory: Default::default(),
+                packages: vec![],
+            }),
             bill: test_bill(),
         };
         store.update(cx, |store, cx| {
@@ -1470,7 +1560,7 @@ mod tests {
     async fn state_snapshots_round_trip_without_echoing(cx: &mut TestAppContext) {
         let initial: ResourcePermissions = serde_json::from_value(serde_json::json!({
             "default":"allowed",
-            "resources":[{"resource":{"kind":"npm","payload":{"name":"counter-0-first"}},"commands":[{"permission":"allowed","command":"add"}]}]
+            "resources":[{"resource":{"kind":"npm","payload":{"name":"counter-0-first"}},"commands":[{"permission":"allowed","command":"install"}]}]
         })).expect("initial state");
         let store =
             cx.new(|_| ManagedResourceStore::new(initial, |_, _| panic!("must not prompt")));
@@ -1504,12 +1594,7 @@ mod tests {
             Some(ResourcePermission::Denied)
         );
         assert_eq!(
-            persisted
-                .command_permission::<TestResource>(
-                    &TestResource::id(&"first"),
-                    &TestCommandKind::Add
-                )
-                .expect("valid settings"),
+            persisted.command_permission(&TestResource::id(&"first"), &NpmCommandKind::Install),
             Some(ResourcePermission::Allowed)
         );
         let restored = cx.new(|_| {
@@ -1526,12 +1611,14 @@ mod tests {
             let resource = updated
                 .content
                 .resources
+                .as_mut()
+                .expect("resource rules")
                 .first_mut()
                 .expect("resource rule");
             resource.management = Some(ResourcePermission::Allowed.into());
             resource.commands = vec![CommandPermissionRule {
                 permission: ResourcePermission::Denied,
-                command: serde_json::json!("unexpected"),
+                command: NpmCommandKind::LatestVersion,
             }];
             store.replace_state(updated, cx);
         });
@@ -1562,7 +1649,7 @@ mod tests {
             resource.commands,
             vec![CommandPermissionRule {
                 permission: ResourcePermission::Denied,
-                command: serde_json::json!("unexpected"),
+                command: NpmCommandKind::LatestVersion,
             }]
         );
         assert!(matches!(
@@ -1979,7 +2066,7 @@ mod tests {
                 TestCommandKind::Unexpected
             }
 
-            fn permission_description(&self, _: &Self) -> PermissionDescription {
+            fn permission_command(&self) -> ResourceCommand {
                 panic!("a conflicting resource must not request command approval")
             }
 
@@ -2227,8 +2314,10 @@ mod tests {
                     },
                     ResourcePermissionRequest::ExecuteCommand {
                         resource: TestResource::id(&"first"),
-                        description: "Add 7 (current value: 5)".into(),
-                        payload: serde_json::json!("add"),
+                        command: ResourceCommand::InstallNpmPackages(InstallNpmPackages {
+                            directory: Default::default(),
+                            packages: vec![("counter".into(), "7".into())]
+                        }),
                         bill: test_bill(),
                     },
                 ]
@@ -2279,6 +2368,7 @@ mod tests {
                 name: "example-server".into(),
             },
             reasoning: vec!["Provide completions".into()],
+            source: None,
         };
         let first_bill = base.because("Read the installed server version");
         let second_bill = base.because("Install a newer server version");
@@ -2345,11 +2435,14 @@ mod tests {
                 bill: first_bill.clone(),
             })
         );
-        for (command, expected_bill) in [("read", &first_bill), ("add", &second_bill)] {
+        for (command, expected_bill) in [
+            (NpmCommandKind::BinaryPath, &first_bill),
+            (NpmCommandKind::Install, &second_bill),
+        ] {
             assert!(requests.borrow().iter().any(|request| matches!(
                 request,
-                ResourcePermissionRequest::ExecuteCommand { payload, bill, .. }
-                    if payload == command && bill == expected_bill
+                ResourcePermissionRequest::ExecuteCommand { command: actual_command, bill, .. }
+                    if actual_command.kind() == command && bill == expected_bill
             )));
         }
 
@@ -2358,6 +2451,7 @@ mod tests {
                 id: "another-extension".into(),
             },
             reasoning: vec!["Inspect the existing resource".into()],
+            source: None,
         };
         let result = store.update(cx, |store, cx| {
             store.execute_command::<TestResource, _>(
@@ -2439,7 +2533,7 @@ mod tests {
             assert_eq!(context.obtain_count.get(), 1);
             store.update(cx, |store, cx| {
                 let state = if explicit_rule {
-                    serde_json::json!({"resources":[{"resource":"npm","commands":[{"command":"unexpected","permission":"denied"}]}]})
+                    serde_json::json!({"resources":[{"resource":"npm","commands":[{"command":"latest_version","permission":"denied"}]}]})
                 } else {
                     serde_json::json!({"default":"denied"})
                 };

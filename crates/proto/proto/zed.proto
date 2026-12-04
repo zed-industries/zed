@@ -629,7 +629,7 @@ message KillKernel {
 
 message ResourceApprovalRequest {
   uint64 project_id = 1;
-  string description = 2;
+  string request_json = 2;
 }
 
 message ResourceApprovalResponse {

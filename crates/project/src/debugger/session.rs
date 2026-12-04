@@ -3122,7 +3122,9 @@ impl Session {
                 if let Some(companion_port) = this.read_with(cx, |this, _| this.companion_port)? {
                     companion_port
                 } else {
-                    let task = cx.spawn(async move |cx| spawn_companion(node_runtime, cx).await);
+                    let source = this.entity_id();
+                    let task =
+                        cx.spawn(async move |cx| spawn_companion(node_runtime, source, cx).await);
                     match task.await {
                         Ok((port, child)) => {
                             companion_process = Some(child);
@@ -3290,6 +3292,7 @@ struct KillCompanionBrowserParams {
 
 async fn spawn_companion(
     node_runtime: Entity<ManagedResourceStore>,
+    source: gpui::EntityId,
     cx: &mut AsyncApp,
 ) -> Result<(u16, util::command::Child)> {
     let binary_path = ManagedResourceStore::execute::<node_runtime::Npm, _>(
@@ -3301,13 +3304,14 @@ async fn spawn_companion(
                 name: "JavaScript".into(),
             },
             reasoning: vec!["Start the browser debug companion".into()],
+            source: Some(source),
         },
         cx,
     )
     .await?
     .context("getting node path")?;
     let path = cx
-        .spawn(async move |cx| get_or_install_companion(node_runtime, cx).await)
+        .spawn(async move |cx| get_or_install_companion(node_runtime, source, cx).await)
         .await?;
     log::info!("will launch js-debug-companion version {path:?}");
 
@@ -3340,6 +3344,7 @@ async fn spawn_companion(
 
 async fn get_or_install_companion(
     node: Entity<ManagedResourceStore>,
+    source: gpui::EntityId,
     cx: &mut AsyncApp,
 ) -> Result<PathBuf> {
     const PACKAGE_NAME: &str = "@zed-industries/js-debug-companion-cli";
@@ -3363,19 +3368,13 @@ async fn get_or_install_companion(
         )
         .await?
         .context("installing latest companion package")?;
-        let version = ManagedResourceStore::execute::<node_runtime::Npm, _>(
-            &node,
-            "node".into(),
-            node_runtime::InstalledNpmPackageVersion {
-                directory: temp_dir.path().to_path_buf(),
-                package: PACKAGE_NAME.into(),
-            },
-            bill,
-            cx,
-        )
-        .await?
-        .context("getting installed companion version")?
-        .context("companion was not installed")?;
+        let version =
+            ManagedResourceStore::acquire::<node_runtime::Npm>(&node, "node".into(), bill, cx)
+                .await?
+                .installed_package_version(temp_dir.path(), PACKAGE_NAME)
+                .await
+                .context("getting installed companion version")?
+                .context("companion was not installed")?;
         let version_folder = dir.join(version.to_string());
         smol::fs::rename(temp_dir.path(), &version_folder)
             .await
@@ -3419,6 +3418,7 @@ async fn get_or_install_companion(
             name: "JavaScript".into(),
         },
         reasoning: vec!["Set up the browser debug companion".into()],
+        source: Some(source),
     };
     let latest_version = ManagedResourceStore::execute::<node_runtime::Npm, _>(
         &node,
@@ -3430,8 +3430,15 @@ async fn get_or_install_companion(
         bill.clone(),
         cx,
     )
-    .await?
-    .log_err();
+    .await;
+    let latest_version = match latest_version {
+        Err(managed_resources::ResourceAccessError::CommandDenied)
+            if latest_installed_version.is_some() =>
+        {
+            None
+        }
+        result => result?.log_err(),
+    };
 
     let path = if let Some((installed_path, installed_version)) = latest_installed_version {
         if let Some(latest_version) = latest_version

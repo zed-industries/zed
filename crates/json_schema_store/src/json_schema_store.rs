@@ -351,7 +351,6 @@ async fn resolve_dynamic_schema(
                         deprecation_messages,
                     });
                 inject_feature_flags_schema(&mut schema);
-                inject_resource_commands_schema(&mut schema);
                 schema
             })
         }
@@ -524,15 +523,6 @@ fn inject_feature_flags_schema(schema: &mut serde_json::Value) {
     defs.insert(schema_name.into_owned(), enriched);
 }
 
-fn inject_resource_commands_schema(schema: &mut serde_json::Value) {
-    use managed_resources::ManagedResource;
-
-    let Some(properties) = schema.pointer_mut("/$defs/ResourcePermissionContent/properties") else {
-        return;
-    };
-    properties["commands"] = node_runtime::Npm::commands_schema().to_value();
-}
-
 fn generate_jsonc_schema() -> serde_json::Value {
     let generator = schemars::generate::SchemaSettings::draft2019_09()
         .with_transform(DefaultDenyUnknownFields)
@@ -651,18 +641,24 @@ mod tests {
             .pointer("/$defs/ResourcePermissionContent/properties/commands")
             .expect("commands available for completion");
         assert_eq!(commands["type"], "array");
+        let resolve = |value: &serde_json::Value| {
+            schema
+                .pointer(
+                    value["$ref"]
+                        .as_str()
+                        .expect("schema reference")
+                        .strip_prefix('#')
+                        .expect("local reference"),
+                )
+                .expect("referenced schema")
+        };
+        let rule = resolve(&commands["items"]);
         assert_eq!(
-            commands["items"]["properties"]["command"]["enum"],
-            serde_json::json!([
-                "install",
-                "binary_path",
-                "latest_version",
-                "installed_version",
-                "run"
-            ])
+            resolve(&rule["properties"]["command"])["enum"],
+            serde_json::json!(["install", "binary_path", "latest_version", "run"])
         );
         assert_eq!(
-            commands["items"]["properties"]["permission"]["enum"],
+            resolve(&rule["properties"]["permission"])["enum"],
             serde_json::json!(["allowed", "denied", "prompt"])
         );
         let validator = jsonschema::validator_for(&schema).expect("valid schema");
@@ -674,7 +670,7 @@ mod tests {
                 ("install", "prompt", true),
                 ("binary_path", "allowed", true),
                 ("latest_version", "denied", true),
-                ("installed_version", "allowed", true),
+                ("installed_version", "allowed", false),
                 ("run", "prompt", true),
                 ("unknown", "allowed", false),
                 ("install", "unknown", false),

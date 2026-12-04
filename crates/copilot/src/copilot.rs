@@ -1344,6 +1344,7 @@ async fn get_copilot_lsp(
             name: "GitHub Copilot".into(),
         },
         reasoning: vec!["Set up the Copilot language server".into()],
+        source: None,
     };
     let latest_version = ManagedResourceStore::execute::<node_runtime::Npm, _>(
         &node_runtime,
@@ -1371,17 +1372,15 @@ async fn get_copilot_lsp(
     {
         true
     } else {
-        ManagedResourceStore::execute::<node_runtime::Npm, _>(
+        ManagedResourceStore::acquire::<node_runtime::Npm>(
             &node_runtime,
             "node".into(),
-            node_runtime::InstalledNpmPackageVersion {
-                directory: paths::copilot_dir().clone(),
-                package: PACKAGE_NAME.into(),
-            },
             bill.clone(),
             cx,
         )
         .await?
+        .installed_package_version(paths::copilot_dir(), PACKAGE_NAME)
+        .await
         .log_err()
         .flatten()
         .is_none_or(|installed| installed < latest_version)
@@ -1448,6 +1447,127 @@ mod tests {
         paths::PathStyle,
         rel_path::{RelPath, rel_path},
     };
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[gpui::test]
+    async fn up_to_date_copilot_uses_native_binary_without_installing(cx: &mut TestAppContext) {
+        use gpui::UpdateGlobal as _;
+        use managed_resources::{NpmCommandKind, ResourcePermission, ResourcePermissionRequest};
+        use std::{cell::RefCell, os::unix::fs::PermissionsExt, rc::Rc};
+
+        // Copilot and Node acquisition both use the process-global data directory.
+        if env::var_os("ZED_COPILOT_INSTALL_TEST_CHILD").is_none() {
+            let output = std::process::Command::new(env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "tests::up_to_date_copilot_uses_native_binary_without_installing",
+                    "--nocapture",
+                ])
+                .env("ZED_COPILOT_INSTALL_TEST_CHILD", "1")
+                .env("ITERATIONS", "1")
+                .output()
+                .expect("isolated test process");
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        cx.executor().allow_parking();
+        let directory = util::test::TempTree::new(json!({}));
+        paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
+        let node = directory.path().join("node");
+        let npm = directory.path().join("npm");
+        std::fs::write(&node, "#!/bin/sh\necho v22.0.0\n").expect("node fixture");
+        std::fs::write(
+            &npm,
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> "$0.args"
+case " $* " in
+  *" info "*) echo '{"dist-tags":{"latest":"1.27.0"},"versions":["1.27.0"]}' ;;
+  *" install "*) exit 1 ;;
+  *) echo null ;;
+esac
+"#,
+        )
+        .expect("npm fixture");
+        for binary in [&node, &npm] {
+            std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755))
+                .expect("executable fixture");
+        }
+        let package = paths::copilot_dir().join("node_modules/@github/copilot-language-server");
+        std::fs::create_dir_all(package.join("dist")).expect("cached package directory");
+        std::fs::write(package.join("package.json"), r#"{"version":"1.27.0"}"#)
+            .expect("installed version");
+        std::fs::write(package.join("dist/language-server.js"), "cached server")
+            .expect("cached server script");
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        };
+        let architecture = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        };
+        let native_binary = paths::copilot_dir()
+            .join(format!(
+                "node_modules/@github/copilot-language-server-{platform}-{architecture}"
+            ))
+            .join("copilot-language-server");
+        std::fs::create_dir_all(native_binary.parent().expect("native package directory"))
+            .expect("native package");
+        std::fs::write(&native_binary, "#!/bin/sh\nexit 0\n").expect("native executable");
+        std::fs::set_permissions(&native_binary, std::fs::Permissions::from_mode(0o755))
+            .expect("native executable permissions");
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        path: Some(node.to_string_lossy().into_owned()),
+                        npm_path: Some(npm.to_string_lossy().into_owned()),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        let requested = Rc::new(RefCell::new(Vec::new()));
+        let store = cx.new(|_| {
+            let requested = requested.clone();
+            ManagedResourceStore::new(Default::default(), move |request, _| {
+                let ResourcePermissionRequest::ExecuteCommand { command, .. } = request else {
+                    panic!("configured runtime must not need management");
+                };
+                let kind = command.kind();
+                requested.borrow_mut().push(kind);
+                Task::ready(if kind == NpmCommandKind::LatestVersion {
+                    ResourcePermission::Allowed
+                } else {
+                    ResourcePermission::Denied
+                })
+            })
+        });
+        let binary = get_copilot_lsp(
+            fs::RealFs::new(None, cx.executor()),
+            store,
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("up-to-date Copilot installation");
+        assert_eq!(binary, native_binary);
+        assert_eq!(*requested.borrow(), vec![NpmCommandKind::LatestVersion]);
+        let arguments = std::fs::read_to_string(npm.with_extension("args")).expect("npm ran");
+        assert!(arguments.lines().any(|argument| argument == "info"));
+        assert!(
+            arguments
+                .lines()
+                .any(|argument| argument == "@github/copilot-language-server")
+        );
+        assert!(!arguments.lines().any(|argument| argument == "install"));
+    }
 
     #[gpui::test]
     async fn test_copilot_does_not_start_when_ai_disabled(cx: &mut TestAppContext) {

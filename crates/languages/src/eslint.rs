@@ -106,7 +106,7 @@ impl LspInstaller for EsLintLspAdapter {
         cx: AsyncApp,
     ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
-        let node = crate::npm::NpmInstaller::new(&self.node, self, cx);
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
 
         async move {
             let destination_path = Self::build_destination_path(&container_dir);
@@ -162,10 +162,10 @@ impl LspInstaller for EsLintLspAdapter {
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
-        _: &dyn LspAdapterDelegate,
+        delegate: &dyn LspAdapterDelegate,
         cx: AsyncApp,
     ) -> Option<LanguageServerBinary> {
-        let node = crate::npm::NpmInstaller::new(&self.node, self, cx);
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let server_path =
             Self::build_destination_path(&container_dir).join(EsLintLspAdapter::SERVER_PATH);
         fs::metadata(&server_path).await.ok()?;

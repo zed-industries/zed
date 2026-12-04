@@ -336,13 +336,13 @@ pub struct ToastLink {
 
 #[derive(Clone, Debug)]
 pub struct ResourceApprovalRequest {
-    pub description: String,
+    pub request: managed_resources::ResourcePermissionRequest,
     pub response: async_channel::Sender<bool>,
 }
 
 impl PartialEq for ResourceApprovalRequest {
     fn eq(&self, other: &Self) -> bool {
-        self.description == other.description && self.response.same_channel(&other.response)
+        self.request == other.request && self.response.same_channel(&other.response)
     }
 }
 
@@ -5915,10 +5915,11 @@ impl Project {
         envelope: TypedEnvelope<proto::ResourceApprovalRequest>,
         mut cx: AsyncApp,
     ) -> Result<proto::ResourceApprovalResponse> {
+        let request = serde_json::from_str(&envelope.payload.request_json)?;
         let (response, receiver) = async_channel::bounded(1);
         this.update(&mut cx, |_, cx| {
             cx.emit(Event::ResourceApproval(ResourceApprovalRequest {
-                description: envelope.payload.description,
+                request,
                 response,
             }));
         });

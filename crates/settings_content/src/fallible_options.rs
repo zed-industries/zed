@@ -78,13 +78,13 @@ macro_rules! flattened_deserialize {
     ($type_name:ty {
         sections: { $($section:ident),* $(,)? },
         options: { $($option_field:ident $(: $option_key:literal)?),* $(,)? },
-        defaults: { $($default_field:ident),* $(,)? } $(,)?
+        defaults: { $($default_field:ident $(: $default_key:literal)?),* $(,)? } $(,)?
     }) => {
         impl $type_name {
             #[doc(hidden)]
             pub const NAMED_DESERIALIZE_KEYS: &'static [&'static str] = &[
                 $($crate::fallible_options::flattened_deserialize!(@key $option_field $(, $option_key)?),)*
-                $(stringify!($default_field),)*
+                $($crate::fallible_options::flattened_deserialize!(@key $default_field $(, $default_key)?),)*
             ];
         }
 
@@ -106,7 +106,7 @@ macro_rules! flattened_deserialize {
                         let $default_field =
                             $crate::fallible_options::take_default_field(
                                 &mut object,
-                                stringify!($default_field),
+                                $crate::fallible_options::flattened_deserialize!(@key $default_field $(, $default_key)?),
                             )?;
                     )*
                     let rest = serde_json::Value::Object(object);

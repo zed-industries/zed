@@ -73,6 +73,7 @@ pub struct SuppressEvent;
 struct PendingResourceApproval {
     id: usize,
     request: managed_resources::ResourcePermissionRequest,
+    host: Option<SharedString>,
     store: WeakEntity<managed_resources::ManagedResourceStore>,
     sender: futures::channel::oneshot::Sender<managed_resources::ResourcePermission>,
     _cancellation: Task<()>,
@@ -100,6 +101,7 @@ impl ResourceApprovalNotification {
     fn enqueue(
         &mut self,
         request: managed_resources::ResourcePermissionRequest,
+        host: Option<SharedString>,
         store: WeakEntity<managed_resources::ManagedResourceStore>,
         sender: futures::channel::oneshot::Sender<managed_resources::ResourcePermission>,
         cx: &mut Context<Self>,
@@ -130,6 +132,7 @@ impl ResourceApprovalNotification {
         self.pending.push_back(PendingResourceApproval {
             id,
             request,
+            host,
             store,
             sender,
             _cancellation: cancellation,
@@ -222,46 +225,90 @@ pub(crate) fn request_resource_approval(
 ) -> Task<managed_resources::ResourcePermission> {
     use managed_resources::ResourcePermission;
 
-    let window = cx
-        .active_window()
-        .and_then(|window| window.downcast::<MultiWorkspace>())
-        .or_else(|| {
-            cx.windows()
-                .into_iter()
-                .find_map(|window| window.downcast::<MultiWorkspace>())
-        });
-    let Some(window) = window else {
+    let workspace = if let Some(source) = request.source() {
+        cx.windows().into_iter().find_map(|window| {
+            let window = window.downcast::<MultiWorkspace>()?;
+            let multi_workspace = window.read(cx).ok()?;
+            multi_workspace
+                .workspaces()
+                .find(|workspace| {
+                    let project = workspace.read(cx).project();
+                    if project.entity_id() == source {
+                        return true;
+                    }
+                    let project = project.read(cx);
+                    project.lsp_store().entity_id() == source
+                        || project.environment().entity_id() == source
+                        || project.agent_server_store().entity_id() == source
+                        || project.dap_store().entity_id() == source
+                        || project
+                            .lsp_store()
+                            .read(cx)
+                            .prettier_store()
+                            .is_some_and(|store| store.entity_id() == source)
+                        || project
+                            .dap_store()
+                            .read(cx)
+                            .sessions()
+                            .any(|session| session.entity_id() == source)
+                })
+                .cloned()
+        })
+    } else {
+        cx.active_window()
+            .and_then(|window| window.downcast::<MultiWorkspace>())
+            .or_else(|| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|window| window.downcast::<MultiWorkspace>())
+            })
+            .and_then(|window| window.read(cx).ok().map(|view| view.workspace().clone()))
+    };
+    let Some(workspace) = workspace else {
         return Task::ready(ResourcePermission::Denied);
     };
-    let (sender, receiver) = futures::channel::oneshot::channel();
-    window
-        .update(cx, |multi_workspace, _, cx| {
-            multi_workspace.workspace().update(cx, |workspace, cx| {
-                let existing = workspace.notifications.iter().find_map(|(_, view)| {
-                    view.clone().downcast::<ResourceApprovalNotification>().ok()
-                });
-                let notification = existing.unwrap_or_else(|| {
-                    let notification = cx.new(|cx| ResourceApprovalNotification {
-                        pending: Default::default(),
-                        next_id: 0,
-                        selected: 0,
-                        expanded: false,
-                        focus_handle: cx.focus_handle(),
-                    });
-                    workspace.show_notification(
-                        NotificationId::unique::<ResourceApprovalNotification>(),
-                        cx,
-                        |_| notification.clone(),
-                    );
-                    notification
-                });
-                notification.update(cx, |notification, cx| {
-                    notification.enqueue(request, store, sender, cx)
-                });
+    workspace.update(cx, |workspace, cx| {
+        workspace.request_resource_approval(request, None, store, cx)
+    })
+}
+
+impl Workspace {
+    pub(crate) fn request_resource_approval(
+        &mut self,
+        request: managed_resources::ResourcePermissionRequest,
+        host: Option<SharedString>,
+        store: WeakEntity<managed_resources::ManagedResourceStore>,
+        cx: &mut Context<Self>,
+    ) -> Task<managed_resources::ResourcePermission> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let existing = self
+            .notifications
+            .iter()
+            .find_map(|(_, view)| view.clone().downcast::<ResourceApprovalNotification>().ok());
+        let notification = existing.unwrap_or_else(|| {
+            let notification = cx.new(|cx| ResourceApprovalNotification {
+                pending: Default::default(),
+                next_id: 0,
+                selected: 0,
+                expanded: false,
+                focus_handle: cx.focus_handle(),
             });
+            self.show_notification(
+                NotificationId::unique::<ResourceApprovalNotification>(),
+                cx,
+                |_| notification.clone(),
+            );
+            notification
+        });
+        notification.update(cx, |notification, cx| {
+            notification.enqueue(request, host, store, sender, cx)
+        });
+        cx.spawn(async move |_, _| {
+            receiver
+                .await
+                .unwrap_or(managed_resources::ResourcePermission::Denied)
         })
-        .log_err();
-    cx.spawn(async move |_| receiver.await.unwrap_or(ResourcePermission::Denied))
+    }
 }
 
 impl Render for ResourceApprovalNotification {
@@ -328,9 +375,24 @@ impl Render for ResourceApprovalNotification {
                             Color::Error
                         })
                         .when(remember, |button| {
-                            button.tooltip(Tooltip::text(format!(
-                                "{label} this operation for this resource from any requester."
-                            )))
+                            let tooltip = match request {
+                                managed_resources::ResourcePermissionRequest::Manage { .. } => format!(
+                                    "{label} this operation for this resource from any requester."
+                                ),
+                                managed_resources::ResourcePermissionRequest::ExecuteCommand { command, .. } => {
+                                    use managed_resources::NpmCommandKind;
+                                    let operations = match command.kind() {
+                                        NpmCommandKind::Install => "npm installs",
+                                        NpmCommandKind::LatestVersion => "npm registry version lookups",
+                                        NpmCommandKind::BinaryPath => "Node.js executable path lookups",
+                                        NpmCommandKind::GlobalRoot => "npm global package-directory lookups (npm root -g)",
+                                        NpmCommandKind::Version => "bundled npm version checks (npm --version)",
+                                        NpmCommandKind::Run => "other npm subcommands",
+                                    };
+                                    format!("{label} all {operations} through Zed, from any requester. Not limited to these packages or arguments, or to a specific Node/npm executable.")
+                                }
+                            };
+                            button.tooltip(Tooltip::text(tooltip))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.respond(id, permission, remember, cx)
@@ -363,9 +425,31 @@ impl Render for ResourceApprovalNotification {
                     .debug_selector(move || format!("Resource approvals: {pending_count}"))
                     .justify_between()
                     .gap_2()
-                    .child(Label::new("Permission required"))
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .child(Label::new("Permission required").flex_shrink_0())
+                            .when_some(entry.host.clone(), |this, host| {
+                                this.child(
+                                    div()
+                                        .id("resource-approval-host")
+                                        .debug_selector(|| "Resource approval host".to_owned())
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .tooltip(Tooltip::text(host.to_string()))
+                                        .child(
+                                            Label::new(format!("({host})"))
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted)
+                                                .truncate_middle(),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
                             .gap_1()
                             .when(pending_count > 1, |this| {
                                 this.child(
@@ -2167,6 +2251,108 @@ mod tests {
     use crate::tests::init_test;
 
     use super::*;
+
+    #[gpui::test]
+    async fn resource_approval_routes_to_originating_project(cx: &mut TestAppContext) {
+        use managed_resources::{
+            ExecutionBillRoot, NpmResourceId, ResourceExecutionBill, ResourceId,
+            ResourcePermission, ResourcePermissionRequest,
+        };
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let active_project = Project::test(fs.clone(), [], cx).await;
+        let originating_project = Project::test(fs.clone(), [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::test_new(active_project, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let active = multi_workspace.read_with(cx, |view, _| view.workspace().clone());
+        let origin = cx.update(|window, cx| {
+            cx.new(|cx| Workspace::test_new(originating_project.clone(), window, cx))
+        });
+        multi_workspace.update_in(cx, |view, window, cx| view.add(origin.clone(), window, cx));
+        let store = cx.update(|_, cx| crate::AppState::create_managed_resources(fs, cx));
+        let sources = originating_project.read_with(cx, |project, _| {
+            [
+                originating_project.entity_id(),
+                project.lsp_store().entity_id(),
+                project.environment().entity_id(),
+                project.agent_server_store().entity_id(),
+                project.dap_store().entity_id(),
+            ]
+        });
+        for source in sources.into_iter().map(Some).chain([None]) {
+            let task = cx.cx.update(|cx| {
+                request_resource_approval(
+                    ResourcePermissionRequest::Manage {
+                        resource: ResourceId::Npm {
+                            payload: NpmResourceId {
+                                name: "node".into(),
+                            },
+                        },
+                        bill: ResourceExecutionBill {
+                            root: ExecutionBillRoot::LanguageServer {
+                                name: "test".into(),
+                            },
+                            reasoning: vec![],
+                            source,
+                        },
+                    },
+                    store.downgrade(),
+                    cx,
+                )
+            });
+            let (expected, other) = if source.is_some() {
+                (&origin, &active)
+            } else {
+                (&active, &origin)
+            };
+            other.read_with(cx, |workspace, _| {
+                assert!(workspace.notifications.is_empty())
+            });
+            let notification = expected.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.notifications.len(), 1);
+                workspace.notifications[0]
+                    .1
+                    .clone()
+                    .downcast::<ResourceApprovalNotification>()
+                    .expect("resource approval notification")
+            });
+            notification.update(cx, |notification, cx| notification.dismiss(cx));
+            assert_eq!(task.await, ResourcePermission::Denied);
+            cx.run_until_parked();
+        }
+
+        let closed_source = cx.new(|_| ()).entity_id();
+        let task = cx.cx.update(|cx| {
+            request_resource_approval(
+                ResourcePermissionRequest::Manage {
+                    resource: ResourceId::Npm {
+                        payload: NpmResourceId {
+                            name: "node".into(),
+                        },
+                    },
+                    bill: ResourceExecutionBill {
+                        root: ExecutionBillRoot::LanguageServer {
+                            name: "closed".into(),
+                        },
+                        reasoning: vec![],
+                        source: Some(closed_source),
+                    },
+                },
+                store.downgrade(),
+                cx,
+            )
+        });
+        assert_eq!(task.await, ResourcePermission::Denied);
+        active.read_with(cx, |workspace, _| {
+            assert!(workspace.notifications.is_empty())
+        });
+        origin.read_with(cx, |workspace, _| {
+            assert!(workspace.notifications.is_empty())
+        });
+    }
 
     #[gpui::test]
     async fn test_notification_auto_dismiss_with_notifications_from_multiple_language_servers(

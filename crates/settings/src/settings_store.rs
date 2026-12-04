@@ -2024,6 +2024,112 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn host_management_policy_preserves_synced_command_rules(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &test_settings());
+        let rules = serde_json::json!([{
+            "resource": "npm",
+            "management": null,
+            "commands": [{"command": "install", "permission": "prompt"}]
+        }]);
+        store
+            .set_user_settings(
+                &serde_json::json!({
+                    "experimental.permissions": {
+                        "default": "allowed",
+                        "management": "ask",
+                        "resources": rules
+                    }
+                })
+                .to_string(),
+                cx,
+            )
+            .unwrap();
+        store
+            .set_server_settings(
+                r#"{
+            "experimental.permissions": {"management": "automatic"}
+        }"#,
+                cx,
+            )
+            .expect("valid host settings");
+
+        let permissions = serde_json::to_value(
+            store
+                .merged_settings()
+                .experimental_permissions
+                .as_ref()
+                .expect("permissions"),
+        )
+        .expect("serialize permissions");
+        assert_eq!(permissions["management"], "automatic");
+        assert_eq!(permissions["default"], "allowed");
+        assert_eq!(permissions["resources"], rules);
+
+        let host = serde_json::to_value(
+            store
+                .server_settings
+                .as_ref()
+                .expect("host settings")
+                .experimental_permissions
+                .as_ref()
+                .expect("host permissions"),
+        )
+        .expect("serialize host permissions");
+        assert!(
+            host.get("resources").is_none(),
+            "serializing omitted rules must not turn them into an explicit empty override"
+        );
+
+        store
+            .set_server_settings(r#"{"experimental.permissions":{"resources":[]}}"#, cx)
+            .expect("explicit empty override");
+        assert_eq!(
+            store
+                .merged_settings()
+                .experimental_permissions
+                .as_ref()
+                .expect("permissions")
+                .resources,
+            Some(Vec::new())
+        );
+    }
+
+    #[gpui::test]
+    fn malformed_command_policy_preserves_last_valid_settings(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &test_settings());
+        store
+            .set_user_settings(r#"{"experimental.permissions":{"default":"denied"}}"#, cx)
+            .expect("valid policy");
+        for command in [
+            serde_json::json!("unknown"),
+            serde_json::json!({"kind":"install"}),
+        ] {
+            let invalid = serde_json::json!({"experimental.permissions":{
+                "default":"allowed",
+                "resources":[{"resource":"npm","commands":[
+                    {"command":"install","permission":"allowed"},
+                    {"command":command,"permission":"denied"}
+                ]}]
+            }});
+            assert!(
+                store
+                    .set_user_settings(&invalid.to_string(), cx)
+                    .result()
+                    .is_err()
+            );
+            assert_eq!(
+                store
+                    .merged_settings()
+                    .experimental_permissions
+                    .as_ref()
+                    .expect("policy retained")
+                    .default,
+                Some(settings_content::ResourcePermission::Denied)
+            );
+        }
+    }
+
     #[track_caller]
     fn check_settings_update(
         store: &mut SettingsStore,

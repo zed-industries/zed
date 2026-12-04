@@ -33,6 +33,9 @@ pub trait DapDelegate: Send + Sync + 'static {
     fn worktree_root_path(&self) -> &Path;
     fn http_client(&self) -> Arc<dyn HttpClient>;
     fn managed_resources(&self) -> gpui::Entity<ManagedResourceStore>;
+    fn resource_permission_source(&self) -> Option<gpui::EntityId> {
+        None
+    }
     fn toolchain_store(&self) -> Arc<dyn LanguageToolchainStore>;
     fn fs(&self) -> Arc<dyn Fs>;
     fn output_to_console(&self, msg: String);
