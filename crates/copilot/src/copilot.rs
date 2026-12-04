@@ -1459,8 +1459,9 @@ mod tests {
         use std::{cell::RefCell, os::unix::fs::PermissionsExt, rc::Rc};
 
         // Copilot and Node acquisition both use the process-global data directory.
+        cx.executor().allow_parking();
         if env::var_os("ZED_COPILOT_INSTALL_TEST_CHILD").is_none() {
-            let output = std::process::Command::new(env::current_exe().expect("test executable"))
+            let output = util::command::new_command(env::current_exe().expect("test executable"))
                 .args([
                     "--exact",
                     "tests::up_to_date_copilot_uses_native_binary_without_installing",
@@ -1469,11 +1470,11 @@ mod tests {
                 .env("ZED_COPILOT_INSTALL_TEST_CHILD", "1")
                 .env("ITERATIONS", "1")
                 .output()
+                .await
                 .expect("isolated test process");
             assert!(output.status.success(), "{output:?}");
             return;
         }
-        cx.executor().allow_parking();
         let directory = util::test::TempTree::new(json!({}));
         paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
         let node = directory.path().join("node");

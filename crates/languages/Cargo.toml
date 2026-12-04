@@ -87,4 +87,3 @@ tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
 tree-sitter = { workspace = true, features = ["wasm"] }
 unindent.workspace = true
-watch.workspace = true

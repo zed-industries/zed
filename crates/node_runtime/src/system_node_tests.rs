@@ -32,6 +32,10 @@ use std::{
 };
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "This standalone subprocess test needs wall-clock timers, not GPUI's deterministic dispatcher"
+)]
 fn cancelling_npm_stops_its_process() -> Result<()> {
     use futures::{
         FutureExt as _,

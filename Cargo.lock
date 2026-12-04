@@ -5395,7 +5395,6 @@ dependencies = [
  "libc",
  "log",
  "managed_resources",
- "node_runtime",
  "open_ai",
  "paths",
  "pretty_assertions",
@@ -5407,7 +5406,6 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
- "shellexpand",
  "similar",
  "smol",
  "sqlez",
@@ -5419,7 +5417,6 @@ dependencies = [
  "toml 0.9.8",
  "util",
  "wasmtime",
- "watch",
  "workspace",
  "zeta_prompt",
 ]
@@ -5978,7 +5975,6 @@ dependencies = [
  "language_models",
  "languages",
  "managed_resources",
- "node_runtime",
  "paths",
  "project",
  "prompt_store",
@@ -5987,12 +5983,10 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
- "shellexpand",
  "terminal_view",
  "theme",
  "theme_settings",
  "util",
- "watch",
 ]
 
 [[package]]
@@ -6186,7 +6180,6 @@ dependencies = [
  "wasmparser 0.254.2",
  "wasmtime",
  "wasmtime-wasi",
- "watch",
  "zlog",
  "ztracing",
 ]
@@ -9975,7 +9968,6 @@ dependencies = [
  "unindent",
  "url",
  "util",
- "watch",
 ]
 
 [[package]]
@@ -14254,14 +14246,12 @@ dependencies = [
  "http_client",
  "language",
  "managed_resources",
- "node_runtime",
  "project",
  "release_channel",
  "remote",
  "rpassword",
  "semver",
  "settings",
- "watch",
 ]
 
 [[package]]
@@ -15358,7 +15348,6 @@ dependencies = [
  "lsp",
  "managed_resources",
  "net",
- "node_runtime",
  "paths",
  "pretty_assertions",
  "project",
@@ -15386,7 +15375,6 @@ dependencies = [
  "unindent",
  "util",
  "uuid",
- "watch",
  "workspace",
  "worktree",
  "zlog",
@@ -22852,7 +22840,6 @@ dependencies = [
  "mimalloc",
  "miniprofiler_ui",
  "nix 0.30.1",
- "node_runtime",
  "notifications",
  "onboarding",
  "outline",
@@ -22887,7 +22874,6 @@ dependencies = [
  "settings",
  "settings_profile_selector",
  "settings_ui",
- "shellexpand",
  "sidebar",
  "smol",
  "snippet_provider",
@@ -22919,7 +22905,6 @@ dependencies = [
  "uuid",
  "vim",
  "vim_mode_setting",
- "watch",
  "web_search",
  "web_search_providers",
  "which_key",

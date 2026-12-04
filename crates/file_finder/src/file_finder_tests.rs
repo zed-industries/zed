@@ -567,7 +567,7 @@ async fn test_remote_unix_absolute_path_outside_project(
                 session,
                 fs: server_app_state.fs.clone(),
                 http_client: server_app_state.client.http_client(),
-                node_runtime: server_app_state.node_runtime.clone(),
+                managed_resources: server_app_state.managed_resources.clone(),
                 languages: server_app_state.languages.clone(),
                 extension_host_proxy: Arc::default(),
                 startup_time: std::time::Instant::now(),
@@ -582,7 +582,7 @@ async fn test_remote_unix_absolute_path_outside_project(
         Project::remote(
             remote,
             app_state.client.clone(),
-            app_state.node_runtime.clone(),
+            app_state.managed_resources.clone(),
             app_state.user_store.clone(),
             app_state.languages.clone(),
             app_state.fs.clone(),

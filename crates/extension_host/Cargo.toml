@@ -72,7 +72,6 @@ reqwest_client.workspace = true
 theme = { workspace = true, features = ["test-support"] }
 theme_settings.workspace = true
 theme_extension.workspace = true
-watch.workspace = true
 zlog.workspace = true
 
 [[bench]]

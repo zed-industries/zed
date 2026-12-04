@@ -2362,8 +2362,9 @@ mod tests {
         };
 
         // Node's scratch directory uses a process-global data path.
+        cx.executor().allow_parking();
         if std::env::var_os("ZED_REGISTRY_NPX_TEST_CHILD").is_none() {
-            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            let output = smol::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args([
                     "--exact",
                     "agent_server_store::tests::registry_npx_reuses_healthy_installations",
@@ -2372,12 +2373,12 @@ mod tests {
                 .env("ZED_REGISTRY_NPX_TEST_CHILD", "1")
                 .env("ITERATIONS", "1")
                 .output()
+                .await
                 .expect("isolated test");
             assert!(output.status.success(), "{output:?}");
             return;
         }
 
-        cx.executor().allow_parking();
         let directory = tempfile::tempdir().expect("test directory");
         paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
         let node = directory.path().join("node");

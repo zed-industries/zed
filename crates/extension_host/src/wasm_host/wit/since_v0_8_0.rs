@@ -792,6 +792,10 @@ impl nodejs::Host for WasmState {
             reasoning: vec![format!("Find the installed version of {package_name}").into()],
             source: self.language_server_status_source,
         };
+        #[expect(
+            clippy::async_yields_async,
+            reason = "Await acquisition outside the shared main-thread message queue so approvals do not block other calls"
+        )]
         let acquisition = self
             .on_main_thread(async move |cx| {
                 managed_resources::ManagedResourceStore::acquire::<node_runtime::Npm>(
@@ -853,6 +857,10 @@ impl WasmState {
             reasoning: vec![reason.into()],
             source: self.language_server_status_source,
         };
+        #[expect(
+            clippy::async_yields_async,
+            reason = "Await execution outside the shared main-thread message queue so approvals do not block other calls"
+        )]
         let task = self
             .on_main_thread(async move |cx| {
                 managed_resources::ManagedResourceStore::execute::<node_runtime::Npm, _>(

@@ -526,70 +526,64 @@ impl ManagedResourceStore {
         } else {
             let value = entry.value.clone();
             let pending = cx
-                .spawn({
-                    let id = id;
-                    let bill = bill;
-                    let context = context;
-                    let key = key;
-                    async move |this, cx| {
-                        let result = async {
-                            if let Some(value) = value {
-                                let resource = value
-                                    .downcast::<Resource>()
-                                    .map_err(|_| ResourceAccessError::ConflictingResourceType)?;
-                                if resource.is_current(&context) {
-                                    return Ok(resource as Arc<dyn Any + Send + Sync>);
-                                }
+                .spawn(async move |this, cx| {
+                    let result = async {
+                        if let Some(value) = value {
+                            let resource = value
+                                .downcast::<Resource>()
+                                .map_err(|_| ResourceAccessError::ConflictingResourceType)?;
+                            if resource.is_current(&context) {
+                                return Ok(resource as Arc<dyn Any + Send + Sync>);
                             }
-                            let authorize_command: AuthorizeResourceCommand = Rc::new({
+                        }
+                        let authorize_command: AuthorizeResourceCommand = Rc::new({
+                            let this = this.clone();
+                            let id = id.clone();
+                            let bill = bill.clone();
+                            let cx = cx.clone();
+                            move |command| {
                                 let this = this.clone();
                                 let id = id.clone();
                                 let bill = bill.clone();
-                                let cx = cx.clone();
-                                move |command| {
-                                    let this = this.clone();
-                                    let id = id.clone();
-                                    let bill = bill.clone();
-                                    let mut cx = cx.clone();
-                                    async move {
-                                        Self::ensure_command_permission(
-                                            &this,
-                                            &id,
-                                            command.kind(),
-                                            command,
-                                            bill,
-                                            &mut cx,
-                                        )
-                                        .await
-                                    }
-                                    .boxed_local()
+                                let mut cx = cx.clone();
+                                async move {
+                                    Self::ensure_command_permission(
+                                        &this,
+                                        &id,
+                                        command.kind(),
+                                        command,
+                                        bill,
+                                        &mut cx,
+                                    )
+                                    .await
                                 }
-                            });
-                            let acquisition = Resource::obtain(&key, &context, authorize_command)
-                                .await
-                                .map_err(ResourceAccessError::from_obtain)?;
-                            let resource = match acquisition {
-                                // Normal use never starts an optional management attempt.
-                                ResourceAcquisition::Ready { resource, .. } => resource,
-                                ResourceAcquisition::RequiresAction(action) => {
-                                    Self::ensure_permission(&this, &id, &bill, cx).await?;
-                                    action().await.map_err(ResourceAccessError::from_obtain)?
-                                }
-                            };
-                            Ok(Arc::new(resource) as Arc<dyn Any + Send + Sync>)
-                        }
-                        .await;
-                        this.update(cx, |this, _| {
-                            if let Some(entry) = this.resources.get_mut(&id) {
-                                entry.pending = None;
-                                if let Ok(value) = &result {
-                                    entry.value = Some(value.clone());
-                                }
+                                .boxed_local()
                             }
-                        })
-                        .map_err(|_| ResourceAccessError::StoreDropped)?;
-                        result
+                        });
+                        let acquisition = Resource::obtain(&key, &context, authorize_command)
+                            .await
+                            .map_err(ResourceAccessError::from_obtain)?;
+                        let resource = match acquisition {
+                            // Normal use never starts an optional management attempt.
+                            ResourceAcquisition::Ready { resource, .. } => resource,
+                            ResourceAcquisition::RequiresAction(action) => {
+                                Self::ensure_permission(&this, &id, &bill, cx).await?;
+                                action().await.map_err(ResourceAccessError::from_obtain)?
+                            }
+                        };
+                        Ok(Arc::new(resource) as Arc<dyn Any + Send + Sync>)
                     }
+                    .await;
+                    this.update(cx, |this, _| {
+                        if let Some(entry) = this.resources.get_mut(&id) {
+                            entry.pending = None;
+                            if let Ok(value) = &result {
+                                entry.value = Some(value.clone());
+                            }
+                        }
+                    })
+                    .map_err(|_| ResourceAccessError::StoreDropped)?;
+                    result
                 })
                 .shared();
             entry.pending = Some(pending.clone());
@@ -1819,20 +1813,22 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(snapshots.borrow().len(), 2);
-        let snapshots = snapshots.borrow();
-        let persisted = snapshots.last().expect("clear snapshot");
-        let resource = persisted
-            .content
-            .resource(&TestResource::id(&"first"))
-            .expect("command permissions retained");
-        assert_eq!(resource.management, None);
-        assert_eq!(
-            resource.commands,
-            vec![CommandPermissionRule {
-                permission: ResourcePermission::Denied,
-                command: NpmCommandKind::LatestVersion,
-            }]
-        );
+        {
+            let snapshots = snapshots.borrow();
+            let persisted = snapshots.last().expect("clear snapshot");
+            let resource = persisted
+                .content
+                .resource(&TestResource::id(&"first"))
+                .expect("command permissions retained");
+            assert_eq!(resource.management, None);
+            assert_eq!(
+                resource.commands,
+                vec![CommandPermissionRule {
+                    permission: ResourcePermission::Denied,
+                    command: NpmCommandKind::LatestVersion,
+                }]
+            );
+        }
         assert!(matches!(
             execute::<0>(&store, "first", &context, TestCommand::Unexpected, cx).await,
             Err(ResourceAccessError::CommandDenied(_))

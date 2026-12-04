@@ -262,9 +262,10 @@ mod tests {
     #[gpui::test]
     async fn npm_installer_preserves_permissions_and_version_rules(cx: &mut TestAppContext) {
         // Node discovery resets a cache beneath the global data directory.
+        cx.executor().allow_parking();
         if std::env::var_os("ZED_LSP_NPM_TEST_CHILD").is_none() {
             let output =
-                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                smol::process::Command::new(std::env::current_exe().expect("test executable"))
                     .args([
                         "--exact",
                         "npm::tests::npm_installer_preserves_permissions_and_version_rules",
@@ -273,11 +274,11 @@ mod tests {
                     .env("ZED_LSP_NPM_TEST_CHILD", "1")
                     .env("ITERATIONS", "1")
                     .output()
+                    .await
                     .expect("isolated test");
             assert!(output.status.success(), "{output:?}");
             return;
         }
-        cx.executor().allow_parking();
         let directory = tempfile::tempdir().expect("runtime directory");
         paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
         let node = directory.path().join("node");

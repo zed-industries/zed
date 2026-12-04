@@ -457,9 +457,10 @@ mod tests {
         };
 
         // Node discovery uses a process-global data directory.
+        cx.executor().allow_parking();
         if std::env::var_os("ZED_VTSLS_TEST_CHILD").is_none() {
             let output =
-                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                smol::process::Command::new(std::env::current_exe().expect("test executable"))
                     .args([
                         "--exact",
                         "vtsls::tests::cached_vtsls_starts_when_update_lookup_is_denied",
@@ -468,11 +469,11 @@ mod tests {
                     .env("ZED_VTSLS_TEST_CHILD", "1")
                     .env("ITERATIONS", "1")
                     .output()
+                    .await
                     .expect("isolated test");
             assert!(output.status.success(), "{output:?}");
             return;
         }
-        cx.executor().allow_parking();
         let directory = tempfile::tempdir().expect("runtime directory");
         paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
         let node = directory.path().join("node");

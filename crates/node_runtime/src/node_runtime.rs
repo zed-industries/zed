@@ -1518,7 +1518,7 @@ mod tests {
 
     use anyhow::{Result, bail};
     use http_client::Url;
-    use managed_resources::{ManagedResourceCommand as _, ResourcePermission};
+    use managed_resources::ManagedResourceCommand as _;
     use semver::{Version, VersionReq};
 
     use super::{
@@ -1616,14 +1616,15 @@ mod tests {
         use gpui::{AppContext as _, UpdateGlobal as _};
         use managed_resources::{
             ExecutionBillRoot, ManagedResource, ManagedResourceStore, ResourceAccessError,
-            ResourceExecutionBill, ResourcePermissionRequest,
+            ResourceExecutionBill, ResourcePermission, ResourcePermissionRequest,
         };
         use std::{cell::Cell, os::unix::fs::PermissionsExt, rc::Rc, sync::Arc};
 
         // Node acquisition resets its cache, so isolate the global data directory
         // from the user's installation and from other tests in this process.
+        cx.executor().allow_parking();
         if env::var_os("ZED_BUILTIN_NODE_TEST_CHILD").is_none() {
-            let output = std::process::Command::new(env::current_exe().expect("test executable"))
+            let output = smol::process::Command::new(env::current_exe().expect("test executable"))
                 .args([
                     "--exact",
                     "tests::builtin_commands_use_shared_permissions_and_configured_runtime",
@@ -1632,6 +1633,7 @@ mod tests {
                 .env("ZED_BUILTIN_NODE_TEST_CHILD", "1")
                 .env("ITERATIONS", "1")
                 .output()
+                .await
                 .expect("isolated test process");
             assert!(
                 output.status.success(),
@@ -1641,7 +1643,6 @@ mod tests {
             );
             return;
         }
-        cx.executor().allow_parking();
         let directory = tempfile::tempdir().expect("temporary runtime");
         paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
         let node = directory.path().join("node");
@@ -1893,7 +1894,7 @@ mod tests {
                 ],
             },
             InstallNpmPackages {
-                directory: command.directory.clone(),
+                directory: command.directory,
                 packages: vec![("typescript".into(), "5.8.3".into())],
             },
         ] {

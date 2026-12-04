@@ -37,7 +37,6 @@ language_model.workspace = true
 language_models.workspace = true
 languages = { workspace = true, features = ["load-grammars"] }
 managed_resources.workspace = true
-node_runtime.workspace = true
 paths.workspace = true
 project.workspace = true
 prompt_store.workspace = true
@@ -46,9 +45,7 @@ reqwest_client.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
-shellexpand.workspace = true
 terminal_view.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
 util.workspace = true
-watch.workspace = true
