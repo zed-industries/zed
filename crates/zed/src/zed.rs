@@ -10679,11 +10679,11 @@ mod tests {
             .as_fake()
             .insert_tree(
                 path!("/"),
-                json!({ "project": { "file.txt": "project file" }, "notes.txt": "notes" }),
+                json!({ "project": { "file.txt": "project file", "notes.txt": "notes" } }),
             )
             .await;
         let notes_window = open_test_workspace_paths(
-            vec![PathBuf::from(path!("/notes.txt"))],
+            vec![PathBuf::from(path!("/project/notes.txt"))],
             app_state.clone(),
             cx,
         )
@@ -10700,8 +10700,14 @@ mod tests {
         cx.run_until_parked();
         let edited_notes = startup_windows(cx)
             .into_iter()
-            .find(|(roots, _)| roots == &[PathBuf::from(path!("/notes.txt"))])
+            .find(|(roots, _)| roots == &[PathBuf::from(path!("/project/notes.txt"))])
             .unwrap();
+        assert!(
+            edited_notes
+                .1
+                .iter()
+                .any(|(text, dirty)| { text.contains("unsaved ") && *dirty })
+        );
         open_test_workspace_paths(
             vec![PathBuf::from(path!("/project"))],
             app_state.clone(),
@@ -10710,10 +10716,15 @@ mod tests {
         .await;
         restart_startup_test_session(&app_state, cx).await;
 
-        let (request, _cli) = cli_request(&[path!("/notes.txt")], cli::OpenBehavior::Default);
+        let (request, _cli) =
+            cli_request(&[path!("/project/notes.txt")], cli::OpenBehavior::Default);
         open_on_startup(request, &app_state, cx).await;
 
         assert_eq!(startup_windows(cx), vec![edited_notes]);
+        assert_eq!(
+            active_window_roots(cx),
+            vec![PathBuf::from(path!("/project/notes.txt"))]
+        );
     }
 
     #[gpui::test]

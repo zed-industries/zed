@@ -1278,6 +1278,7 @@ struct RequestedProject {
     can_match_saved_workspace: bool,
     preserves_saved_diff_workspace: bool,
     should_fallback_to_existing_workspace: bool,
+    has_saved_workspace_for_requested_paths: bool,
     paths: Vec<PathBuf>,
     matching_paths: Vec<(PathBuf, bool)>,
     roots: Vec<PathBuf>,
@@ -1318,13 +1319,15 @@ impl RequestedProject {
         for path in &paths {
             path_directories.push(fs.is_dir(path).await);
         }
+        let has_saved_workspace_for_paths = db.has_workspace_for_roots(&paths);
         let joins_restored_windows = requested.reuses_windows
-            && !db.has_workspace_for_roots(&paths)
+            && !has_saved_workspace_for_paths
             && !path_directories.iter().any(|is_directory| *is_directory);
         let paths = resolved_paths(fs, &workspace_paths).await;
+        let has_saved_workspace_for_requested_paths = db.has_workspace_for_roots(&paths);
         let should_fallback_to_existing_workspace = requested.reuses_windows
             && !paths.is_empty()
-            && !db.has_workspace_for_roots(&paths)
+            && !has_saved_workspace_for_requested_paths
             && workspace::should_fallback_to_existing_workspace(
                 fs,
                 &paths,
@@ -1342,6 +1345,7 @@ impl RequestedProject {
                 || requested.preserves_saved_diff_workspace,
             preserves_saved_diff_workspace: requested.preserves_saved_diff_workspace,
             should_fallback_to_existing_workspace,
+            has_saved_workspace_for_requested_paths,
             paths,
             matching_paths,
             roots,
@@ -1379,6 +1383,11 @@ impl RequestedProject {
             return Ok(true);
         }
         if self.workspace_matching == workspace::WorkspaceMatching::None {
+            return Ok(false);
+        }
+        if self.has_saved_workspace_for_requested_paths
+            && PathList::new(saved.paths.paths()) != PathList::new(&self.paths)
+        {
             return Ok(false);
         }
 
