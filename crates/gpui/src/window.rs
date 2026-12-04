@@ -25,7 +25,7 @@ use crate::{
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    WindowVisibility, black, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1442,6 +1442,51 @@ enum InputModality {
     Mouse,
     Keyboard,
     Touch,
+}
+
+/// What painting a glyph needs from the window, computed once per line by `paint_line`.
+pub(crate) struct GlyphPaintState {
+    content_mask: ContentMask<ScaledPixels>,
+    can_use_subpixel_rendering: Option<bool>,
+    subpixel_rendering: bool,
+    raw_color: Option<Hsla>,
+    color: Hsla,
+    dilation: u8,
+}
+
+impl GlyphPaintState {
+    pub(crate) fn set_font(&mut self, font_id: FontId, font_size: Pixels, window: &Window) {
+        // Some platforms lock the window to read its background appearance, so it's read at
+        // most once per state, and only when the platform supports subpixel rendering.
+        let can_use_subpixel_rendering =
+            *self.can_use_subpixel_rendering.get_or_insert_with(|| {
+                window.platform_window.is_subpixel_rendering_supported()
+                    && window.platform_window.background_appearance()
+                        == WindowBackgroundAppearance::Opaque
+            });
+        self.subpixel_rendering = can_use_subpixel_rendering
+            && match window.text_rendering_mode.get() {
+                TextRenderingMode::PlatformDefault => window
+                    .text_system()
+                    .recommended_rendering_mode(font_id, font_size),
+                mode => mode,
+            } == TextRenderingMode::Subpixel;
+    }
+
+    pub(crate) fn set_color(&mut self, color: Hsla, window: &Window) {
+        if self.raw_color == Some(color) {
+            return;
+        }
+        self.raw_color = Some(color);
+        self.dilation = window.text_system().glyph_dilation_for_color(color);
+        self.color = color.opacity(window.element_opacity);
+    }
+
+    pub(crate) fn ensure_color(&mut self, default: Hsla, window: &Window) {
+        if self.raw_color.is_none() {
+            self.set_color(default, window);
+        }
+    }
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
@@ -5679,8 +5724,34 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let element_opacity = self.element_opacity();
-        let scale_factor = self.scale_factor();
+        let mut state = self.glyph_paint_state();
+        state.set_font(font_id, font_size, self);
+        state.set_color(color, self);
+        self.paint_glyph_with_state(&state, origin, font_id, glyph_id, font_size)
+    }
+
+    /// Captures what painting glyphs needs from the window, so that painting a line computes
+    /// it once rather than for every glyph.
+    pub(crate) fn glyph_paint_state(&self) -> GlyphPaintState {
+        GlyphPaintState {
+            content_mask: self.snapped_content_mask(),
+            can_use_subpixel_rendering: None,
+            subpixel_rendering: false,
+            raw_color: None,
+            color: black(),
+            dilation: 0,
+        }
+    }
+
+    pub(crate) fn paint_glyph_with_state(
+        &mut self,
+        state: &GlyphPaintState,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+    ) -> Result<()> {
+        let scale_factor = self.scale_factor;
         let glyph_origin = origin.scale(scale_factor);
 
         let quantized_origin = Point::new(
@@ -5694,8 +5765,6 @@ impl Window {
             (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
-        let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -5703,8 +5772,8 @@ impl Window {
             subpixel_variant,
             scale_factor,
             is_emoji: false,
-            subpixel_rendering,
-            dilation,
+            subpixel_rendering: state.subpixel_rendering,
+            dilation: state.dilation,
         };
 
         let (raster_bounds, tile) =
@@ -5715,15 +5784,14 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
 
-            if subpixel_rendering {
+            if state.subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
                     order: 0,
                     pad: 0,
                     bounds,
-                    content_mask,
-                    color: color.opacity(element_opacity),
+                    content_mask: state.content_mask,
+                    color: state.color,
                     tile,
                     transformation: TransformationMatrix::unit(),
                 });
@@ -5732,35 +5800,14 @@ impl Window {
                     order: 0,
                     animation: SpriteAnimationId::NONE,
                     bounds,
-                    content_mask,
-                    color: color.opacity(element_opacity),
+                    content_mask: state.content_mask,
+                    color: state.color,
                     tile,
                     transformation: TransformationMatrix::unit(),
                 });
             }
         }
         Ok(())
-    }
-
-    fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
-        // Checked first because it's cheap, while some platforms lock the window to read its
-        // background appearance, and this runs for every glyph.
-        if !self.platform_window.is_subpixel_rendering_supported() {
-            return false;
-        }
-
-        if self.platform_window.background_appearance() != WindowBackgroundAppearance::Opaque {
-            return false;
-        }
-
-        let mode = match self.text_rendering_mode.get() {
-            TextRenderingMode::PlatformDefault => self
-                .text_system()
-                .recommended_rendering_mode(font_id, font_size),
-            mode => mode,
-        };
-
-        mode == TextRenderingMode::Subpixel
     }
 
     /// Paints an emoji glyph into the scene for the next frame at the current z-index.
@@ -5780,7 +5827,19 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let scale_factor = self.scale_factor();
+        let state = self.glyph_paint_state();
+        self.paint_emoji_with_state(&state, origin, font_id, glyph_id, font_size)
+    }
+
+    pub(crate) fn paint_emoji_with_state(
+        &mut self,
+        state: &GlyphPaintState,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+    ) -> Result<()> {
+        let scale_factor = self.scale_factor;
         let glyph_origin = origin.scale(scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
         let params = RenderGlyphParams {
@@ -5802,8 +5861,6 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
-            let opacity = self.element_opacity();
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {
                 order: 0,
@@ -5811,9 +5868,9 @@ impl Window {
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
-                content_mask,
+                content_mask: state.content_mask,
                 tile,
-                opacity,
+                opacity: self.element_opacity,
             });
         }
         Ok(())
