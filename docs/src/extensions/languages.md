@@ -499,6 +499,33 @@ impl zed::Extension for MyExtension {
 }
 ```
 
+### Client Commands {#client-commands}
+
+To handle a language server's code action command in your extension, list its
+ID in that server's `client_commands` field and implement the
+`language_server_client_command` hook:
+
+```toml
+[language_servers.my-language-server]
+name = "My Language LSP"
+languages = ["My Language"]
+client_commands = ["myLanguage.runTest"]
+```
+
+Command IDs are case-sensitive and must match exactly. Prefixes and wildcards
+do not match. Leaving the list empty or omitting it opts that server out of
+extension command handling.
+
+The hook can show locations or schedule a task. Declaring a command here does
+not grant permission to run tasks or advertise the command as a server
+capability. If the ID is unlisted or the hook declines it, Zed forwards the
+command with `workspace/executeCommand` only if that server advertises it. If
+the hook fails or times out, Zed reports the error without forwarding the
+command.
+
+Zed handles `editor.action.showReferences`, `editor.action.goToLocations`, and
+`editor.action.peekLocations` itself, even if you list them in `client_commands`.
+
 ### Opt-In Language Servers
 
 If your extension ships a language server that users should only run when they opt in (for example, an alternative to the primary language server), list the languages it should not start for by default in `opt_in_languages`. Every language listed there must also be listed in `languages`:

@@ -10121,6 +10121,10 @@ async fn test_full_buffer_formatting_edit_preserves_unchanged_anchors(
 async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
+    const CUSTOM_COMMAND: &str = "example.custom";
+    const UNADVERTISED_COMMAND: &str = "example.unadvertised";
+    let hook_calls = Arc::new(Mutex::new(Vec::new()));
+    let server_calls = Arc::new(Mutex::new(Vec::new()));
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(
         path!("/dir"),
@@ -10137,6 +10141,25 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     let mut fake_language_servers = language_registry.register_fake_lsp(
         "TypeScript",
         FakeLspAdapter {
+            is_extension: true,
+            client_command_handler: Some(Box::new({
+                let hook_calls = hook_calls.clone();
+                move |name, arguments| {
+                    // This fake models a manifest that declares only CUSTOM_COMMAND.
+                    let fail = if name == CUSTOM_COMMAND {
+                        hook_calls.lock().push(name.to_owned());
+                        arguments == [json!("fail")]
+                    } else {
+                        false
+                    };
+                    Box::pin(async move {
+                        if fail {
+                            anyhow::bail!("client command hook failed");
+                        }
+                        Ok(None)
+                    })
+                }
+            })),
             capabilities: lsp::ServerCapabilities {
                 code_action_provider: Some(lsp::CodeActionProviderCapability::Options(
                     lsp::CodeActionOptions {
@@ -10148,6 +10171,7 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
                     commands: vec![
                         "_the/command".to_string(),
                         "editor.action.showReferences".to_string(),
+                        CUSTOM_COMMAND.to_string(),
                     ],
                     ..lsp::ExecuteCommandOptions::default()
                 }),
@@ -10172,7 +10196,7 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     });
     fake_server
         .set_request_handler::<lsp::request::CodeActionRequest, _, _>(|_, _| async move {
-            Ok(Some(vec![
+            let mut actions = vec![
                 lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
                     title: "The code action".into(),
                     data: Some(serde_json::json!({
@@ -10241,7 +10265,20 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
                     }),
                     ..lsp::CodeAction::default()
                 }),
-            ]))
+            ];
+            actions.push(lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+                title: "Unadvertised command revealed during resolution".into(),
+                data: Some(json!({ "command": UNADVERTISED_COMMAND })),
+                ..Default::default()
+            }));
+            actions.extend([None, Some(vec![json!("fail")])].map(|arguments| {
+                lsp::CodeActionOrCommand::Command(lsp::Command {
+                    title: CUSTOM_COMMAND.into(),
+                    command: CUSTOM_COMMAND.into(),
+                    arguments,
+                })
+            }));
+            Ok(Some(actions))
         })
         .next()
         .await;
@@ -10281,10 +10318,14 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     // edits, we must execute the given command.
     fake_server.set_request_handler::<lsp::request::CodeActionResolveRequest, _, _>(
         |mut action, _| async move {
-            if action.data.is_some() {
+            if let Some(command) = action
+                .data
+                .as_ref()
+                .and_then(|data| data["command"].as_str())
+            {
                 action.command = Some(lsp::Command {
                     title: "The command".into(),
-                    command: "_the/command".into(),
+                    command: command.into(),
                     arguments: Some(vec![json!("the-argument")]),
                 });
             }
@@ -10297,10 +10338,14 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     fake_server
         .set_request_handler::<lsp::request::ExecuteCommand, _, _>({
             let fake = fake_server.clone();
+            let server_calls = server_calls.clone();
             move |params, _| {
-                assert_eq!(params.command, "_the/command");
+                server_calls.lock().push(params.command.clone());
                 let fake = fake.clone();
                 async move {
+                    if params.command != "_the/command" {
+                        return Ok(None);
+                    }
                     fake.server
                         .request::<lsp::request::ApplyWorkspaceEdit>(
                             lsp::ApplyWorkspaceEditParams {
@@ -10339,6 +10384,7 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     // sent by the language server in its `workspaceEdit` request.
     let transaction = apply.await.unwrap();
     assert!(transaction.0.contains_key(&buffer));
+    assert_eq!(server_calls.lock().as_slice(), ["_the/command"]);
     buffer.update(cx, |buffer, cx| {
         assert_eq!(buffer.text(), "Xa");
         buffer.undo(cx);
@@ -10398,6 +10444,7 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
         Some(language::ClientCommand::ShowLocations(arguments))
             if arguments == vec![json!("source"), json!("/dir/a.ts"), json!([])]
     );
+    assert_eq!(server_calls.lock().as_slice(), ["_the/command"]);
 
     let apply = project.update(cx, |project, cx| {
         project.apply_code_action_with_client_command(
@@ -10423,6 +10470,45 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
         return;
     };
     assert_eq!(buffer_transaction.edit_ids.len(), 2);
+    assert_eq!(
+        server_calls.lock().as_slice(),
+        ["_the/command", "_the/command"]
+    );
+
+    let expected = ["_the/command", "_the/command", CUSTOM_COMMAND];
+    for (index, should_fail, expected_calls) in [(4, false, 2), (5, false, 3), (6, true, 3)] {
+        let action = actions
+            .get(index)
+            .cloned()
+            .expect("expected command action");
+        let result = project
+            .update(cx, |project, cx| {
+                project.apply_code_action_with_client_command(buffer.clone(), action, true, cx)
+            })
+            .await;
+        if should_fail {
+            let error = result.err().expect("hook failure should reach the caller");
+            let message = format!("{error:#}");
+            let server_name = fake_server.server.name();
+            for expected in [
+                CUSTOM_COMMAND,
+                server_name.0.as_ref(),
+                "client command hook failed",
+            ] {
+                assert!(message.contains(expected), "{message}");
+            }
+        } else {
+            let (transaction, client_command) = result.expect("apply command action");
+            assert!(transaction.0.is_empty());
+            assert!(client_command.is_none());
+        }
+        cx.run_until_parked();
+        assert_eq!(server_calls.lock().as_slice(), &expected[..expected_calls]);
+    }
+    assert_eq!(
+        hook_calls.lock().as_slice(),
+        [CUSTOM_COMMAND, CUSTOM_COMMAND]
+    );
 }
 
 #[gpui::test]

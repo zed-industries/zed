@@ -1005,6 +1005,12 @@ pub struct LanguageScope {
 
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-support"))]
+pub type FakeClientCommandHandler = Box<
+    dyn Send + Sync + Fn(&str, &[Value]) -> LocalBoxFuture<'static, Result<Option<ClientCommand>>>,
+>;
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct FakeLspAdapter {
     pub name: &'static str,
     pub initialization_options: Option<Value>,
@@ -1016,6 +1022,8 @@ pub struct FakeLspAdapter {
     pub opt_in_languages: HashSet<LanguageName>,
 
     pub capabilities: lsp::ServerCapabilities,
+    pub is_extension: bool,
+    pub client_command_handler: Option<FakeClientCommandHandler>,
     pub initializer: Option<Box<dyn 'static + Send + Sync + Fn(&mut lsp::FakeLanguageServer)>>,
     pub label_for_completion: Option<
         Box<
@@ -1681,6 +1689,8 @@ impl Default for FakeLspAdapter {
         Self {
             name: "the-fake-language-server",
             capabilities: lsp::LanguageServer::full_capabilities(),
+            is_extension: false,
+            client_command_handler: None,
             initializer: None,
             disk_based_diagnostics_progress_token: None,
             initialization_options: None,
@@ -1750,6 +1760,18 @@ impl LspAdapter for FakeLspAdapter {
         LanguageServerName(self.name.into())
     }
 
+    async fn client_command(
+        &self,
+        command_name: &str,
+        arguments: &[Value],
+        _path_style: PathStyle,
+    ) -> Result<Option<ClientCommand>> {
+        match &self.client_command_handler {
+            Some(handler) => handler(command_name, arguments).await,
+            None => Ok(None),
+        }
+    }
+
     fn disk_based_diagnostic_sources(&self) -> Vec<String> {
         self.disk_based_diagnostics_sources.clone()
     }
@@ -1812,7 +1834,7 @@ impl LspAdapter for FakeLspAdapter {
     }
 
     fn is_extension(&self) -> bool {
-        false
+        self.is_extension
     }
 }
 

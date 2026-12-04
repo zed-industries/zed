@@ -5192,39 +5192,55 @@ fn lsp_pull_cancelled_with_retrigger(error: &anyhow::Error) -> bool {
         .is_some_and(|response_error| response_error.should_retrigger())
 }
 
-fn resolve_client_command(
+async fn resolve_client_command(
+    adapter: &dyn LspAdapter,
     command_name: &str,
     arguments: &[Value],
-    extension_client_command: Result<Option<language::ClientCommand>>,
+    path_style: PathStyle,
+    request_timeout: Duration,
+    background_executor: &BackgroundExecutor,
 ) -> Result<Option<language::ClientCommand>> {
-    match extension_client_command {
-        Ok(Some(client_command)) => Ok(Some(client_command)),
-        Ok(None) => Ok(builtin_client_command(command_name, arguments)),
-        Err(error) if is_builtin_client_command(command_name) => {
-            log::warn!(
-                "failed to resolve extension client command '{command_name}': {error}; falling back to built-in handling"
-            );
-            Ok(builtin_client_command(command_name, arguments))
-        }
-        Err(error) => Err(error),
+    let is_extension = adapter.is_extension();
+    if is_extension && let Some(command) = builtin_client_command(command_name, arguments) {
+        return Ok(Some(command));
     }
+
+    let hook = adapter.client_command(command_name, arguments, path_style);
+    let result = if is_extension
+        && request_timeout != Duration::ZERO
+        && request_timeout != Duration::MAX
+    {
+        hook.with_timeout(request_timeout, background_executor)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "timed out resolving client command '{command_name}' for {} after {request_timeout:?}",
+                    adapter.name()
+                )
+            })?
+    } else {
+        hook.await
+    };
+    let command = result.with_context(|| {
+        format!(
+            "failed to resolve client command '{command_name}' for {}",
+            adapter.name()
+        )
+    })?;
+    Ok(command.or_else(|| builtin_client_command(command_name, arguments)))
 }
 
 fn builtin_client_command(
     command_name: &str,
     arguments: &[Value],
 ) -> Option<language::ClientCommand> {
-    is_builtin_client_command(command_name)
-        .then(|| language::ClientCommand::ShowLocations(arguments.to_vec()))
-}
-
-fn is_builtin_client_command(command_name: &str) -> bool {
     matches!(
         command_name,
         "editor.action.showReferences"
             | "editor.action.goToLocations"
             | "editor.action.peekLocations"
     )
+    .then(|| language::ClientCommand::ShowLocations(arguments.to_vec()))
 }
 
 impl LspStore {
@@ -7131,35 +7147,15 @@ impl LspStore {
                 let command = action.lsp_action.command().cloned();
                 let client_command = if let Some(command) = command.as_ref() {
                     let arguments = command.arguments.as_deref().unwrap_or_default();
-                    let extension_client_command = if adapter.adapter.is_extension()
-                        && request_timeout != Duration::ZERO
-                        && request_timeout != Duration::MAX
-                    {
-                        let background_executor = cx.background_executor();
-                        adapter
-                            .adapter
-                            .client_command(&command.command, arguments, path_style)
-                            .with_timeout(request_timeout, &background_executor)
-                            .await
-                            .map_err(|_| {
-                                anyhow!(
-                                    "timed out resolving client command '{}' after {request_timeout:?}",
-                                    command.command
-                                )
-                            })
-                            .and_then(|result| result)
-                    } else {
-                        adapter
-                            .adapter
-                            .client_command(&command.command, arguments, path_style)
-                            .await
-                    };
-
                     resolve_client_command(
+                        adapter.adapter.as_ref(),
                         &command.command,
                         arguments,
-                        extension_client_command,
-                    )?
+                        path_style,
+                        request_timeout,
+                        cx.background_executor(),
+                    )
+                    .await?
                 } else {
                     None
                 };
@@ -18377,47 +18373,194 @@ mod tests {
         }
     }
 
-    #[test]
-    fn built_in_client_command_falls_back_after_extension_error() {
+    #[gpui::test]
+    async fn reserved_client_commands_bypass_extension(executor: BackgroundExecutor) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let adapter = language::FakeLspAdapter {
+            is_extension: true,
+            client_command_handler: Some(Box::new({
+                let calls = calls.clone();
+                move |name, _| {
+                    calls.lock().push(name.to_owned());
+                    Box::pin(async { Ok(None) })
+                }
+            })),
+            ..Default::default()
+        };
         let arguments = vec![Value::String("source".into())];
-        let client_command = resolve_client_command(
+        for name in [
             "editor.action.showReferences",
+            "editor.action.goToLocations",
+            "editor.action.peekLocations",
+        ] {
+            let result = resolve_client_command(
+                &adapter,
+                name,
+                &arguments,
+                PathStyle::Unix,
+                Duration::from_secs(1),
+                &executor,
+            )
+            .await
+            .expect("resolve reserved command");
+            assert!(
+                matches!(result, Some(language::ClientCommand::ShowLocations(actual)) if actual == arguments)
+            );
+        }
+        let calls = calls.lock();
+        assert!(
+            calls.is_empty(),
+            "extension hook called for reserved commands: {calls:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn custom_client_command_uses_extension_result(executor: BackgroundExecutor) {
+        let adapter = language::FakeLspAdapter {
+            is_extension: true,
+            client_command_handler: Some(Box::new(|name, arguments| {
+                let result = match name {
+                    "extension.locations" => Ok(Some(language::ClientCommand::ShowLocations(
+                        arguments.to_vec(),
+                    ))),
+                    "extension.task" => Ok(Some(language::ClientCommand::ScheduleTask(
+                        task::TaskTemplate {
+                            label: "Extension task".into(),
+                            ..Default::default()
+                        },
+                    ))),
+                    _ => Ok(None),
+                };
+                Box::pin(async move { result })
+            })),
+            ..Default::default()
+        };
+        let arguments = vec![Value::String("source".into())];
+        let resolve = |name| {
+            resolve_client_command(
+                &adapter,
+                name,
+                &arguments,
+                PathStyle::Unix,
+                Duration::from_secs(1),
+                &executor,
+            )
+        };
+        assert!(matches!(
+            resolve("extension.locations").await.expect("resolve locations"),
+            Some(language::ClientCommand::ShowLocations(actual)) if actual == arguments
+        ));
+        assert!(matches!(
+            resolve("extension.task").await.expect("resolve task"),
+            Some(language::ClientCommand::ScheduleTask(task)) if task.label == "Extension task"
+        ));
+        assert!(
+            resolve("extension.decline")
+                .await
+                .expect("decline command")
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn native_client_command_has_precedence(executor: BackgroundExecutor) {
+        let adapter = language::FakeLspAdapter {
+            client_command_handler: Some(Box::new(|name, _| {
+                let handled = name == "editor.action.showReferences";
+                let failed = name == "editor.action.peekLocations";
+                Box::pin(async move {
+                    if failed {
+                        anyhow::bail!("native hook failed");
+                    }
+                    Ok(handled.then(|| {
+                        language::ClientCommand::ShowLocations(vec![Value::String("native".into())])
+                    }))
+                })
+            })),
+            ..Default::default()
+        };
+        let arguments = vec![Value::String("builtin".into())];
+        for (name, expected) in [
+            ("editor.action.showReferences", "native"),
+            ("editor.action.goToLocations", "builtin"),
+        ] {
+            let result = resolve_client_command(
+                &adapter,
+                name,
+                &arguments,
+                PathStyle::Unix,
+                Duration::from_secs(1),
+                &executor,
+            )
+            .await
+            .expect("resolve native command");
+            assert!(matches!(
+                result, Some(language::ClientCommand::ShowLocations(actual))
+                    if actual == [Value::String(expected.into())]
+            ));
+        }
+
+        let command = "editor.action.peekLocations";
+        let error = resolve_client_command(
+            &adapter,
+            command,
             &arguments,
-            Err(anyhow!("extension failed")),
+            PathStyle::Unix,
+            Duration::from_secs(1),
+            &executor,
         )
-        .expect("built-in command should fall back after extension errors");
-
-        assert!(matches!(
-            client_command,
-            Some(language::ClientCommand::ShowLocations(arguments))
-                if arguments == vec![Value::String("source".into())]
-        ));
+        .await
+        .expect_err("native hook error must not fall back to a built-in");
+        let message = format!("{error:#}");
+        for expected in [adapter.name, command, "native hook failed"] {
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
-    #[test]
-    fn custom_client_command_errors_are_propagated() {
-        let result =
-            resolve_client_command("extension.command", &[], Err(anyhow!("extension failed")));
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn extension_client_command_overrides_builtin_command() {
-        let extension_command =
-            language::ClientCommand::ShowLocations(vec![Value::String("extension".into())]);
-        let client_command = resolve_client_command(
-            "editor.action.showReferences",
-            &[],
-            Ok(Some(extension_command)),
-        )
-        .expect("extension command should resolve");
-
-        assert!(matches!(
-            client_command,
-            Some(language::ClientCommand::ShowLocations(arguments))
-                if arguments == vec![Value::String("extension".into())]
-        ));
+    #[gpui::test]
+    async fn extension_client_command_reports_hook_error_and_timeout(executor: BackgroundExecutor) {
+        let adapter = language::FakeLspAdapter {
+            is_extension: true,
+            client_command_handler: Some(Box::new({
+                let executor = executor.clone();
+                move |name, _| {
+                    let delayed = name == "extension.slow";
+                    let executor = executor.clone();
+                    Box::pin(async move {
+                        if delayed {
+                            executor.timer(Duration::from_secs(2)).await;
+                            Ok(None)
+                        } else {
+                            anyhow::bail!("extension hook failed");
+                        }
+                    })
+                }
+            })),
+            ..Default::default()
+        };
+        let resolve = |name, timeout| {
+            resolve_client_command(&adapter, name, &[], PathStyle::Unix, timeout, &executor)
+        };
+        for (command, cause) in [
+            ("extension.failure", "extension hook failed"),
+            ("extension.slow", "timed out"),
+        ] {
+            let error = resolve(command, Duration::from_secs(1))
+                .await
+                .expect_err("hook should fail");
+            let message = format!("{error:#}");
+            for expected in [adapter.name, command, cause] {
+                assert!(message.contains(expected), "{message}");
+            }
+        }
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            assert!(
+                resolve("extension.slow", timeout)
+                    .await
+                    .expect("timeout disabled")
+                    .is_none()
+            );
+        }
     }
 
     #[test]
