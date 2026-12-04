@@ -151,17 +151,13 @@ pub(crate) struct ReleaseBundleJobs {
 
 impl ReleaseBundleJobs {
     pub fn required_jobs_succeeded(&self, deps: &[&NamedJob]) -> String {
-        let conditions = deps
-            .iter()
-            .copied()
-            .chain(
+        required_jobs_succeeded(
+            deps.iter().copied().chain(
                 self.jobs()
                     .into_iter()
                     .filter(|job| job.name != self.freebsd_x86_64.name),
-            )
-            .map(|job| format!("needs.{}.result == 'success'", job.name))
-            .collect::<Vec<_>>();
-        format!("!cancelled() && {}", conditions.join(" && "))
+            ),
+        )
     }
 
     pub fn jobs(&self) -> Vec<&NamedJob> {
@@ -191,6 +187,14 @@ impl ReleaseBundleJobs {
             self.windows_x86_64,
         ]
     }
+}
+
+pub(crate) fn required_jobs_succeeded<'a>(jobs: impl IntoIterator<Item = &'a NamedJob>) -> String {
+    let conditions = jobs
+        .into_iter()
+        .map(|job| format!("needs.{}.result == 'success'", job.name))
+        .collect::<Vec<_>>();
+    format!("!cancelled() && {}", conditions.join(" && "))
 }
 
 pub(crate) fn create_sentry_release() -> Step<Use> {
@@ -407,6 +411,9 @@ fn validate_release_assets(deps: &[&NamedJob]) -> NamedJob {
 
     named::job(
         dependant_job(deps)
+            .cond(Expression::new(required_jobs_succeeded(
+                deps.iter().copied(),
+            )))
             .runs_on(runners::LINUX_SMALL)
             // The release is still a draft at this point, and draft releases are
             // only visible to tokens with write access to repository contents.
@@ -419,6 +426,9 @@ fn validate_release_assets(deps: &[&NamedJob]) -> NamedJob {
 
 fn release_compliance_check(deps: &[&NamedJob], non_blocking_outcome: JobOutput) -> NamedJob {
     let job = dependant_job(deps)
+        .cond(Expression::new(required_jobs_succeeded(
+            deps.iter().copied(),
+        )))
         .runs_on(runners::LINUX_LARGE)
         .add_step(
             steps::checkout_repo()
@@ -487,8 +497,9 @@ fn auto_release_preview(deps: &[&NamedJob]) -> (NamedJob, JobOutput) {
     let job = named::job(
         dependant_job(deps)
             .runs_on(runners::LINUX_SMALL)
-            .cond(Expression::new(indoc::indoc!(
-                r#"startsWith(github.ref, 'refs/tags/v') && endsWith(github.ref, '-pre')"#
+            .cond(Expression::new(format!(
+                "{} && startsWith(github.ref, 'refs/tags/v') && endsWith(github.ref, '-pre')",
+                required_jobs_succeeded(deps.iter().copied())
             )))
             .add_step(authenticate)
             .add_step(

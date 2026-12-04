@@ -728,7 +728,7 @@ jobs:
   publish_snap_x86_64:
     needs:
     - update_nightly_tag
-    if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
+    if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions') && (!cancelled() && needs.update_nightly_tag.result == 'success')
     runs-on: ubuntu-24.04
     steps:
     - name: steps::checkout_repo
@@ -758,7 +758,7 @@ jobs:
   publish_snap_aarch64:
     needs:
     - update_nightly_tag
-    if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
+    if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions') && (!cancelled() && needs.update_nightly_tag.result == 'success')
     runs-on: ubuntu-24.04-arm
     steps:
     - name: steps::checkout_repo

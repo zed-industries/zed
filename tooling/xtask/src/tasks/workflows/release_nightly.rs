@@ -2,7 +2,7 @@ use crate::tasks::workflows::{
     nix_build::build_nix,
     release::{
         ReleaseBundleJobs, create_sentry_release, download_workflow_artifacts, notify_on_failure,
-        prep_release_artifacts, publish_snap,
+        prep_release_artifacts, publish_snap, required_jobs_succeeded,
     },
     run_bundling::{
         build_static_bwrap, bundle_freebsd, bundle_linux, bundle_mac, bundle_windows,
@@ -56,12 +56,16 @@ pub fn release_nightly() -> Workflow {
 
     let publish_snap = [Arch::X86_64, Arch::AARCH64].map(|arch| {
         publish_snap(arch, &[&update_nightly_tag], |job| {
-            job.add_step(steps::checkout_repo())
-                .add_step(set_release_channel(
-                    Platform::Linux,
-                    ReleaseChannel::Nightly,
-                ))
-                .add_step(download_nightly_tarball(arch))
+            job.cond(Expression::new(format!(
+                "{DEFAULT_REPOSITORY_OWNER_GUARD} && ({})",
+                required_jobs_succeeded([&update_nightly_tag])
+            )))
+            .add_step(steps::checkout_repo())
+            .add_step(set_release_channel(
+                Platform::Linux,
+                ReleaseChannel::Nightly,
+            ))
+            .add_step(download_nightly_tarball(arch))
         })
     });
     let notify_on_failure = notify_on_failure(
