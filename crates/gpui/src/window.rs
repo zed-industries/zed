@@ -1048,6 +1048,11 @@ pub(crate) struct DeferredDraw {
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
+    /// Whether the window was refreshing where the element was deferred. A view
+    /// that is built again refreshes its cached descendants, whose recorded ranges
+    /// went stale on frames the view was reused; that must still hold for those
+    /// drawn deferred, after the view's own refreshing scope has ended.
+    refreshing: bool,
 }
 
 pub(crate) struct Frame {
@@ -4617,6 +4622,10 @@ impl Window {
                 if let Some(mut element) = element {
                     let content_mask =
                         self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
+                    let refreshing = mem::replace(
+                        &mut self.refreshing,
+                        self.next_frame.deferred_draws[deferred_draw_ix].refreshing,
+                    );
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
@@ -4628,6 +4637,7 @@ impl Window {
                             });
                         });
                     });
+                    self.refreshing = refreshing;
                     self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
                         accessed_entities;
                     self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
@@ -4673,6 +4683,7 @@ impl Window {
             let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
+                let refreshing = mem::replace(&mut self.refreshing, deferred_draw.refreshing);
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                     self.with_rendered_view(deferred_draw.current_view, |window| {
                         window.with_content_mask(content_mask, |window| {
@@ -4682,6 +4693,7 @@ impl Window {
                         })
                     })
                 });
+                self.refreshing = refreshing;
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone());
@@ -4759,6 +4771,8 @@ impl Window {
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
                     accessed_entities: deferred_draw.accessed_entities.clone(),
+                    // Only read for a freshly built element; a reused draw has none.
+                    refreshing: false,
                 }),
         );
     }
@@ -5247,6 +5261,7 @@ impl Window {
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
+            refreshing: self.refreshing,
         });
     }
 
