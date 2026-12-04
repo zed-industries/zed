@@ -38,7 +38,7 @@ use collections::{HashMap, HashSet};
 use futures::Future;
 use futures::future::LocalBoxFuture;
 use futures::lock::OwnedMutexGuard;
-use gpui::{App, AsyncApp, BackgroundExecutor, Entity, EntityId, SharedString};
+use gpui::{App, AsyncApp, BackgroundExecutor, Entity, EntityId, Priority, SharedString};
 use http_client::HttpClient;
 
 pub use language_core::{
@@ -1015,6 +1015,30 @@ impl Language {
             let grammar =
                 Arc::try_unwrap(grammar).map_err(|_| anyhow::anyhow!("cannot mutate grammar"))?;
             let grammar = grammar.with_queries(queries, &mut self.config)?;
+            self.grammar = Some(Arc::new(grammar));
+        }
+        Ok(self)
+    }
+
+    pub async fn with_queries_in_background(
+        mut self,
+        queries: LanguageQueries,
+        executor: &BackgroundExecutor,
+    ) -> Result<Self> {
+        if let Some(grammar) = self.grammar.take() {
+            let grammar =
+                Arc::try_unwrap(grammar).map_err(|_| anyhow::anyhow!("cannot mutate grammar"))?;
+            let language = grammar.parseable_language()?;
+            let mut pending = queries.pending();
+            executor
+                .scoped_priority(Priority::Low, |scope| {
+                    for query in &mut pending {
+                        let language = &language;
+                        scope.spawn(async move { query.compile(language) });
+                    }
+                })
+                .await;
+            let grammar = grammar.with_pending_queries(pending, &mut self.config)?;
             self.grammar = Some(Arc::new(grammar));
         }
         Ok(self)

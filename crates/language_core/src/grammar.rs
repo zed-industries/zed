@@ -1,6 +1,6 @@
 use crate::{
     CaptureId, HighlightId, HighlightMap, LanguageConfig, LanguageConfigOverride, LanguageName,
-    LanguageQueries, QueryFile, highlight_cache::TextHighlightCache,
+    LanguageQueries, PendingQuery, QueryFile, highlight_cache::TextHighlightCache,
     language_config::BracketPairConfig,
 };
 use anyhow::{Context as _, Result};
@@ -8,7 +8,7 @@ use collections::HashMap;
 use gpui_shared_string::SharedString;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use tree_sitter::{Query, QueryError};
+use tree_sitter::Query;
 
 pub static NEXT_GRAMMAR_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -389,32 +389,27 @@ impl Grammar {
     /// associated `LanguageConfig` (the override query clears
     /// `brackets.disabled_scopes_by_bracket_ix`).
     pub fn with_queries(
-        mut self,
+        self,
         queries: LanguageQueries,
         config: &mut LanguageConfig,
     ) -> Result<Self> {
-        let mut compiled = [
-            (QueryFile::Highlights, queries.highlights.as_deref(), None),
-            (QueryFile::Brackets, queries.brackets.as_deref(), None),
-            (QueryFile::Indents, queries.indents.as_deref(), None),
-            (QueryFile::Outline, queries.outline.as_deref(), None),
-            (QueryFile::Injections, queries.injections.as_deref(), None),
-            (QueryFile::Overrides, queries.overrides.as_deref(), None),
-            (QueryFile::Redactions, queries.redactions.as_deref(), None),
-            (QueryFile::Runnables, queries.runnables.as_deref(), None),
-            (
-                QueryFile::TextObjects,
-                queries.text_objects.as_deref(),
-                None,
-            ),
-            (QueryFile::Debugger, queries.debugger.as_deref(), None),
-        ];
-        compile_queries(&self.parseable_language()?, &mut compiled);
-        for (query_file, _, query) in compiled {
-            let Some(query) = query else {
-                continue;
-            };
+        self.with_pending_queries(queries.pending(), config)
+    }
+
+    pub fn with_pending_queries(
+        mut self,
+        queries: Vec<PendingQuery<'_>>,
+        config: &mut LanguageConfig,
+    ) -> Result<Self> {
+        let language = self.parseable_language()?;
+        for PendingQuery {
+            query_file,
+            source,
+            query,
+        } in queries
+        {
             self = query
+                .unwrap_or_else(|| Query::new(&language, source))
                 .map_err(anyhow::Error::from)
                 .and_then(|query| self.with_compiled_query(query_file, query, config))
                 .with_context(|| format!("Error loading {}", query_file.file_name()))?;
@@ -821,30 +816,5 @@ impl Grammar {
             });
         }
         Ok(self)
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn compile_queries(
-    language: &tree_sitter::Language,
-    queries: &mut [(QueryFile, Option<&str>, Option<Result<Query, QueryError>>)],
-) {
-    std::thread::scope(|scope| {
-        for (source, query) in queries
-            .iter_mut()
-            .filter_map(|(_, source, query)| Some(((*source)?, query)))
-        {
-            scope.spawn(move || *query = Some(Query::new(language, source)));
-        }
-    });
-}
-
-#[cfg(target_family = "wasm")]
-fn compile_queries(
-    language: &tree_sitter::Language,
-    queries: &mut [(QueryFile, Option<&str>, Option<Result<Query, QueryError>>)],
-) {
-    for (_, source, query) in queries {
-        *query = source.map(|source| Query::new(language, source));
     }
 }
