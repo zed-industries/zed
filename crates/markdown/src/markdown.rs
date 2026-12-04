@@ -2902,6 +2902,7 @@ impl Element for MarkdownElement {
                                 };
                                 let code = &mermaid_diagram.contents.contents;
                                 let code_start = mermaid_diagram.content_range.start;
+                                let mut code_view_rendered = false;
                                 let diagram = render_mermaid_diagram(
                                     mermaid_diagram,
                                     &mermaid_state,
@@ -2913,6 +2914,7 @@ impl Element for MarkdownElement {
                                     copy_button_visibility,
                                     self.on_mermaid_zoom.clone(),
                                     &mut || {
+                                        code_view_rendered = true;
                                         builder.render_detached_text(
                                             code,
                                             code_start..code_start + code.len(),
@@ -2922,10 +2924,17 @@ impl Element for MarkdownElement {
                                     window,
                                     cx,
                                 );
-                                builder.push_sourced_element(
-                                    mermaid_diagram.content_range.clone(),
-                                    diagram,
-                                );
+                                // The code view's lines already map the block's source, and an
+                                // anchor above them would take hit-tests meant for the code.
+                                if code_view_rendered {
+                                    builder.flush_text();
+                                    builder.append_child(diagram);
+                                } else {
+                                    builder.push_sourced_element(
+                                        mermaid_diagram.content_range.clone(),
+                                        diagram,
+                                    );
+                                }
                                 rendered_mermaid_block = true;
                                 continue;
                             }

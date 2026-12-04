@@ -1923,7 +1923,7 @@ mod tests {
             }
         }
         ensure_theme_initialized(cx);
-        let source = "```mermaid\ngraph TD; A[Needle] --> B[Done];\n```\n\nafter";
+        let source = "```mermaid\ngraph TD\nA --> B\nC --> D\n```\n\nafter";
         let (_, cx) = cx.add_window_view(|_, _| TestWindow);
         let markdown = cx.new(|cx| {
             Markdown::new_with_options(
@@ -1938,15 +1938,31 @@ mod tests {
             )
         });
         cx.run_until_parked();
-        let start = source.find("Needle").unwrap();
+        let row = source.find("A --> B").unwrap();
+        let row = row..row + "A --> B".len();
         let (rendered_text, _) = draw_markdown_element(markdown.clone(), cx);
         assert_eq!(rendered_text.text_for_range(0..source.len()), "after");
 
         markdown.update(cx, |markdown, _| markdown.toggle_mermaid_tab(0));
         let (rendered_text, _) = draw_markdown_element(markdown.clone(), cx);
-        assert_eq!(rendered_text.text_for_range(start..start + 6), "Needle");
+        assert_eq!(rendered_text.text_for_range(row.clone()), "A --> B");
         let whole = rendered_text.text_for_range(0..source.len());
-        assert!(whole.starts_with("graph TD;"), "{whole:?}");
+        assert!(whole.starts_with("graph TD\nA --> B"), "{whole:?}");
         assert!(whole.ends_with("after"), "{whole:?}");
+
+        let code_line = rendered_text
+            .lines
+            .iter()
+            .find(|line| line.layout.text().starts_with("graph TD"))
+            .unwrap();
+        let bounds = code_line.layout.bounds();
+        let row_y = bounds.top() + code_line.layout.line_height() * 1.5;
+        let source_index_at = |x| {
+            rendered_text
+                .source_index_for_position(point(x, row_y))
+                .unwrap_or_else(|source_index| source_index)
+        };
+        assert_eq!(source_index_at(bounds.left() - px(10.)), row.start);
+        assert_eq!(source_index_at(bounds.right() + px(10.)), row.end);
     }
 }
