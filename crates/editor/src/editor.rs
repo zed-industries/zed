@@ -1115,6 +1115,7 @@ pub struct Editor {
     next_inlay_id: usize,
     next_color_inlay_id: usize,
     _subscriptions: Vec<Subscription>,
+    _project_subscriptions: Vec<Subscription>,
     pixel_position_of_newest_cursor: Option<gpui::Point<Pixels>>,
     gutter_dimensions: GutterDimensions,
     style: Option<EditorStyle>,
@@ -2009,92 +2010,14 @@ impl Editor {
         });
     }
 
-    fn new_internal(
-        mode: EditorMode,
-        multi_buffer: Entity<MultiBuffer>,
-        project: Option<Entity<Project>>,
-        display_map: Option<Entity<DisplayMap>>,
+    fn subscribe_to_project(
+        project: Option<&Entity<Project>>,
+        full_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Self {
-        debug_assert!(
-            display_map.is_none() || mode.is_minimap(),
-            "Providing a display map for a new editor is only intended for the minimap and might have unintended side effects otherwise!"
-        );
-
-        let full_mode = mode.is_full();
-        let is_minimap = mode.is_minimap();
-        let diagnostics_max_severity = if full_mode {
-            EditorSettings::get_global(cx)
-                .diagnostics_max_severity
-                .unwrap_or(DiagnosticSeverity::Hint)
-        } else {
-            DiagnosticSeverity::Off
-        };
-        let style = window.text_style();
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let editor = cx.entity().downgrade();
-        let fold_placeholder = FoldPlaceholder {
-            constrain_width: false,
-            render: Arc::new(move |fold_id, fold_range, cx| {
-                let editor = editor.clone();
-                FoldPlaceholder::fold_element(fold_id, cx)
-                    .cursor_pointer()
-                    .child("⋯")
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _window, cx| {
-                        editor
-                            .update(cx, |editor, cx| {
-                                editor.unfold_ranges(
-                                    &[fold_range.start..fold_range.end],
-                                    true,
-                                    false,
-                                    cx,
-                                );
-                                cx.stop_propagation();
-                            })
-                            .ok();
-                    })
-                    .into_any()
-            }),
-            merge_adjacent: true,
-            ..FoldPlaceholder::default()
-        };
-        let display_map = display_map.unwrap_or_else(|| {
-            cx.new(|cx| {
-                DisplayMap::new(
-                    multi_buffer.clone(),
-                    style.font(),
-                    font_size,
-                    None,
-                    FILE_HEADER_HEIGHT,
-                    MULTI_BUFFER_EXCERPT_HEADER_HEIGHT,
-                    fold_placeholder,
-                    diagnostics_max_severity,
-                    cx,
-                )
-            })
-        });
-
-        let selections = SelectionsCollection::new();
-
-        let blink_manager = cx.new(|cx| {
-            let mut blink_manager = BlinkManager::new(
-                CURSOR_BLINK_INTERVAL,
-                |cx| EditorSettings::get_global(cx).cursor_blink,
-                cx,
-            );
-            if is_minimap {
-                blink_manager.disable(cx);
-            }
-            blink_manager
-        });
-
-        let soft_wrap_mode_override =
-            matches!(mode, EditorMode::SingleLine).then(|| language_settings::SoftWrap::None);
-
+    ) -> Vec<Subscription> {
         let mut project_subscriptions = Vec::new();
-        if full_mode && let Some(project) = project.as_ref() {
+        if full_mode && let Some(project) = project {
             project_subscriptions.push(cx.subscribe_in(
                 project,
                 window,
@@ -2288,6 +2211,8 @@ impl Editor {
                     cx.notify();
                 },
             ));
+            project_subscriptions
+                .push(cx.observe(&project.read(cx).breakpoint_store(), |_, _, cx| cx.notify()));
             let git_store = project.read(cx).git_store().clone();
             let project = project.clone();
             project_subscriptions.push(cx.subscribe(
@@ -2326,6 +2251,134 @@ impl Editor {
                 },
             ));
         }
+        project_subscriptions
+    }
+
+    fn bind_to_project(
+        &mut self,
+        project: &Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._project_subscriptions =
+            Self::subscribe_to_project(Some(project), self.mode.is_full(), window, cx);
+        if self.mode.is_full() {
+            self.bookmark_store = Some(project.read(cx).bookmark_store());
+            self.breakpoint_store = Some(project.read(cx).breakpoint_store());
+        }
+        self.completion_provider = Some(Rc::new(project.clone()));
+        self.semantics_provider = Some(Rc::new(project.downgrade()));
+        self.collaboration_hub = Some(Box::new(project.clone()));
+        self.code_action_providers = vec![Rc::new(project.clone())];
+        self.project = Some(project.clone());
+    }
+
+    fn adopt_restored_project(
+        &mut self,
+        project: &Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bind_to_project(project, window, cx);
+        self.registered_buffers.clear();
+
+        // The views keep their buffers, including their edits and undo history. Register
+        // them in the destination so Save As can notify its language servers.
+        let buffers = self.buffer.read(cx).all_buffers();
+        let buffer_store = project.read(cx).buffer_store().clone();
+        buffer_store.update(cx, |store, cx| {
+            for buffer in &buffers {
+                store.adopt_buffer(buffer.clone(), cx).log_err();
+            }
+        });
+        for buffer in buffers {
+            self.register_buffer(buffer.read(cx).remote_id(), cx);
+        }
+    }
+
+    fn new_internal(
+        mode: EditorMode,
+        multi_buffer: Entity<MultiBuffer>,
+        project: Option<Entity<Project>>,
+        display_map: Option<Entity<DisplayMap>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        debug_assert!(
+            display_map.is_none() || mode.is_minimap(),
+            "Providing a display map for a new editor is only intended for the minimap and might have unintended side effects otherwise!"
+        );
+
+        let full_mode = mode.is_full();
+        let is_minimap = mode.is_minimap();
+        let diagnostics_max_severity = if full_mode {
+            EditorSettings::get_global(cx)
+                .diagnostics_max_severity
+                .unwrap_or(DiagnosticSeverity::Hint)
+        } else {
+            DiagnosticSeverity::Off
+        };
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let editor = cx.entity().downgrade();
+        let fold_placeholder = FoldPlaceholder {
+            constrain_width: false,
+            render: Arc::new(move |fold_id, fold_range, cx| {
+                let editor = editor.clone();
+                FoldPlaceholder::fold_element(fold_id, cx)
+                    .cursor_pointer()
+                    .child("⋯")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _window, cx| {
+                        editor
+                            .update(cx, |editor, cx| {
+                                editor.unfold_ranges(
+                                    &[fold_range.start..fold_range.end],
+                                    true,
+                                    false,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            })
+                            .ok();
+                    })
+                    .into_any()
+            }),
+            merge_adjacent: true,
+            ..FoldPlaceholder::default()
+        };
+        let display_map = display_map.unwrap_or_else(|| {
+            cx.new(|cx| {
+                DisplayMap::new(
+                    multi_buffer.clone(),
+                    style.font(),
+                    font_size,
+                    None,
+                    FILE_HEADER_HEIGHT,
+                    MULTI_BUFFER_EXCERPT_HEADER_HEIGHT,
+                    fold_placeholder,
+                    diagnostics_max_severity,
+                    cx,
+                )
+            })
+        });
+
+        let selections = SelectionsCollection::new();
+
+        let blink_manager = cx.new(|cx| {
+            let mut blink_manager = BlinkManager::new(
+                CURSOR_BLINK_INTERVAL,
+                |cx| EditorSettings::get_global(cx).cursor_blink,
+                cx,
+            );
+            if is_minimap {
+                blink_manager.disable(cx);
+            }
+            blink_manager
+        });
+
+        let soft_wrap_mode_override =
+            matches!(mode, EditorMode::SingleLine).then(|| language_settings::SoftWrap::None);
 
         let buffer_snapshot = multi_buffer.read(cx).snapshot(cx);
 
@@ -2356,21 +2409,6 @@ impl Editor {
                 None
             };
 
-        let bookmark_store = match (&mode, project.as_ref()) {
-            (EditorMode::Full { .. }, Some(project)) => Some(project.read(cx).bookmark_store()),
-            _ => None,
-        };
-
-        let breakpoint_store = match (&mode, project.as_ref()) {
-            (EditorMode::Full { .. }, Some(project)) => Some(project.read(cx).breakpoint_store()),
-            _ => None,
-        };
-
-        let mut code_action_providers = Vec::new();
-        if let Some(project) = project.clone() {
-            code_action_providers.push(Rc::new(project) as Rc<_>);
-        }
-
         let mut editor = Self {
             focus_handle,
             show_cursor_when_unfocused: false,
@@ -2398,12 +2436,10 @@ impl Editor {
             soft_wrap_mode_override,
             diagnostics_max_severity,
             hard_wrap: None,
-            completion_provider: project.clone().map(|project| Rc::new(project) as _),
-            semantics_provider: project
-                .as_ref()
-                .map(|project| Rc::new(project.downgrade()) as _),
-            collaboration_hub: project.clone().map(|project| Box::new(project) as _),
-            project,
+            completion_provider: None,
+            semantics_provider: None,
+            collaboration_hub: None,
+            project: None,
             blink_manager: blink_manager.clone(),
             cursor_animations: CursorAnimationStates::default(),
             show_local_selections: true,
@@ -2454,7 +2490,7 @@ impl Editor {
             find_all_references_task_sources: Vec::new(),
             next_completion_id: 0,
             next_inlay_id: 0,
-            code_action_providers,
+            code_action_providers: Vec::new(),
             code_actions_for_selection: CodeActionsForSelection::None,
             runnables_for_selection_toggle: Task::ready(()),
             quick_selection_highlight_task: None,
@@ -2536,10 +2572,10 @@ impl Editor {
             blame_subscription: None,
             pending_blame_hover_observation: None,
 
-            bookmark_store,
+            bookmark_store: None,
             bookmarks_tab_state: None,
             bookmarks_tab_subscription: None,
-            breakpoint_store,
+            breakpoint_store: None,
             gutter_hover_button: (None, None),
             gutter_diff_review_indicator: (None, None),
             diff_review_drag_state: None,
@@ -2560,6 +2596,7 @@ impl Editor {
                     ]
                 })
                 .unwrap_or_default(),
+            _project_subscriptions: Vec::new(),
             runnables: RunnableData::new(),
             lsp_data_tasks: HashMap::default(),
             offscreen_lsp_data_tasks: HashMap::default(),
@@ -2611,7 +2648,8 @@ impl Editor {
             colorize_brackets_task: Task::ready(()),
         };
 
-        if let Some(project) = editor.project.clone() {
+        if let Some(project) = project {
+            editor.bind_to_project(&project, window, cx);
             editor.load_diff_task = Some(
                 editor
                     .update_uncommitted_diff_for_buffer(
@@ -2629,15 +2667,6 @@ impl Editor {
 
         editor.applicable_language_settings = editor.fetch_applicable_language_settings(cx);
         editor.accent_data = editor.fetch_accent_data(cx);
-
-        if let Some(breakpoints) = editor.breakpoint_store.as_ref() {
-            editor
-                ._subscriptions
-                .push(cx.observe(breakpoints, |_, _, cx| {
-                    cx.notify();
-                }));
-        }
-        editor._subscriptions.extend(project_subscriptions);
 
         editor._subscriptions.push(cx.subscribe_in(
             &cx.entity(),

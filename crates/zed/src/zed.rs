@@ -10384,6 +10384,10 @@ mod tests {
     #[gpui::test]
     async fn test_startup_restore_transfers_placeholder_buffer_edits(cx: &mut TestAppContext) {
         let app_state = save_session_with_a_project_tab(cx).await;
+        app_state.languages.add(rust_lang());
+        let _servers = app_state
+            .languages
+            .register_fake_lsp("Rust", language::FakeLspAdapter::default());
         cx.update(|cx| {
             SettingsStore::update_global(cx, |settings, cx| {
                 settings.update_user_settings(cx, |settings| {
@@ -10429,9 +10433,31 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        cx.simulate_new_path_selection(|_| Some(PathBuf::from(path!("/project/draft.txt"))));
+        cx.simulate_new_path_selection(|_| Some(PathBuf::from(path!("/project/draft.rs"))));
         save.await.unwrap();
+        cx.run_until_parked();
         assert_eq!(project_windows(cx), expected(false));
+        project_window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                let editor = multi_workspace.active_item_as::<Editor>(cx).unwrap();
+                let editor = editor.read(cx);
+                let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+                assert_eq!(editor.project(), Some(workspace.project()));
+                let project = workspace.project().read(cx);
+                let path = project
+                    .project_path_for_absolute_path(Path::new(path!("/project/draft.rs")), cx)
+                    .unwrap();
+                assert_eq!(project.get_open_buffer(&path, cx), Some(buffer.clone()));
+                assert!(
+                    project
+                        .lsp_store()
+                        .read(cx)
+                        .language_server_ids_for_opened_buffer(buffer.read(cx).remote_id())
+                        .is_some_and(|servers| !servers.is_empty())
+                );
+            })
+            .unwrap();
         restart_startup_test_session(&app_state, cx).await;
         crate::restore_or_create_workspace(app_state, &mut cx.to_async())
             .await

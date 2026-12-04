@@ -1120,6 +1120,15 @@ impl Item for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.workspace, Some((_, None)))
+            && workspace.database_id().is_some()
+            && let Some(project) = &self.project
+            && project != workspace.project()
+            && project.read(cx).is_local()
+            && workspace.project().read(cx).is_local()
+        {
+            self.adopt_restored_project(workspace.project(), window, cx);
+        }
         self.workspace = Some((workspace.weak_handle(), workspace.database_id()));
         if let Some(workspace_entity) = &workspace.weak_handle().upgrade() {
             cx.subscribe(
@@ -1486,9 +1495,8 @@ impl SerializableItem for Editor {
         let buffer = self.buffer().read(cx).as_singleton()?;
         let is_dirty = buffer.read(cx).is_dirty();
 
-        let abs_path = buffer
-            .read(cx)
-            .file()
+        let file = buffer.read(cx).file();
+        let abs_path = file
             .and_then(|file| {
                 // REVIEW: A transferred editor can still point to a worktree
                 // owned by the placeholder project. Resolve against its file first.
@@ -1505,13 +1513,17 @@ impl SerializableItem for Editor {
                 })
             })
             .filter(|path| {
-                if !is_dirty || project == workspace.project() {
+                let project = workspace.project().read(cx);
+                if !is_dirty
+                    || file.is_some_and(|file| {
+                        project.worktree_for_id(file.worktree_id(cx), cx).is_some()
+                    })
+                {
                     return true;
                 }
                 // REVIEW: A transferred dirty buffer and the destination's buffer can
                 // have the same path. Save the transferred copy as a draft if restoring
                 // it by path would replay both snapshots into one buffer.
-                let project = workspace.project().read(cx);
                 project
                     .project_path_for_absolute_path(path, cx)
                     .and_then(|path| project.get_open_buffer(&path, cx))

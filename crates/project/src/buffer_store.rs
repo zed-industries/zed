@@ -1031,12 +1031,27 @@ impl BufferStore {
         cx.emit(BufferStoreEvent::BufferChangedFilePath { buffer, old_file });
     }
 
+    pub fn adopt_buffer(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) -> Result<()> {
+        // Split tabs can bring the same buffer into the destination more than once.
+        if self.get(buffer.read(cx).remote_id()).as_ref() == Some(&buffer) {
+            return Ok(());
+        }
+        self.add_buffer(buffer, cx)
+    }
+
     fn add_buffer(&mut self, buffer_entity: Entity<Buffer>, cx: &mut Context<Self>) -> Result<()> {
         let buffer = buffer_entity.read(cx);
         let remote_id = buffer.remote_id();
-        let path = File::from_dyn(buffer.file()).map(|file| ProjectPath {
-            path: file.path.clone(),
-            worktree_id: file.worktree_id(cx),
+        // An adopted buffer can still refer to the source project's worktree.
+        let path = File::from_dyn(buffer.file()).and_then(|file| {
+            let worktree_id = file.worktree_id(cx);
+            self.worktree_store
+                .read(cx)
+                .worktree_for_id(worktree_id, cx)?;
+            Some(ProjectPath {
+                path: file.path.clone(),
+                worktree_id,
+            })
         });
         let is_remote = buffer.replica_id().is_remote();
         let open_buffer = OpenBuffer::Complete {
@@ -1196,6 +1211,10 @@ impl BufferStore {
         let remote_id = buffer.read(cx).remote_id();
         if let Some(entry_id) = file.entry_id {
             if let Some(local) = self.as_local_mut() {
+                local
+                    .worktree_store
+                    .read(cx)
+                    .worktree_for_id(file.worktree_id(cx), cx)?;
                 match local.local_buffer_ids_by_entry_id.get(&entry_id) {
                     Some(_) => {
                         return None;
