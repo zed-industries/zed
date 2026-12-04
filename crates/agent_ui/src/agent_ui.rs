@@ -95,12 +95,9 @@ pub use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, SwitchWorktree};
 
 /// Resolves a markdown image destination in agent-authored content.
 ///
-/// Paths follow the same conventions as the agent's own tools. Images in remote
-/// worktrees are loaded through the project's image store; everything else is
-/// read from the local filesystem, and a remote project never falls back to it.
-///
-/// Inline Prompt Editor passes no project, so only existing absolute paths
-/// resolve there; in practice it does not show images.
+/// Images in remote projects are resolved through the project and loaded via
+/// the project's image store, never falling back to the local filesystem.
+/// Local projects preserve raw filesystem path resolution.
 pub(crate) fn resolve_agent_image(
     dest_url: &str,
     project: Option<&Entity<Project>>,
@@ -117,68 +114,47 @@ pub(crate) fn resolve_agent_image(
     if let Some(project) = project {
         let project_ref = project.read(cx);
 
-        let project_path = project_ref.find_project_path(path, cx).or_else(|| {
-            // Paths with no worktree entry.
-            // When the project has a single root,
-            // and the path does not contain a worktree prefix,
-            // the path should still be resolved.
-            let mut worktrees = project_ref.visible_worktrees(cx);
-            let worktree = worktrees.next()?;
-            if worktrees.next().is_some() {
-                // Ambiguous in a multi-root project.
-                return None;
-            }
-            // Single worktree project resolves.
-            let relative_path = RelPath::new(path, project_ref.path_style(cx)).ok()?;
-            Some(ProjectPath {
-                worktree_id: worktree.read(cx).id(),
-                path: relative_path.into_arc(),
-            })
-        });
-
-        if let Some(project_path) = project_path {
-            // If the path is resolved
-            let worktree = project_ref.worktree_for_id(project_path.worktree_id, cx)?;
-            if worktree.read(cx).is_remote() {
-                return Some(project::image_store::project_image_source(
-                    project.downgrade(),
-                    project_path,
-                ));
-            }
-            let absolute_path = project_ref.absolute_path(&project_path, cx)?;
-            return absolute_path.exists().then(|| {
-                ImageSource::Resource(Resource::Path(Arc::from(absolute_path.as_path())))
-            });
-        }
-
-        // If the path is not resolved,
-        // meaning it's either ambiguous and not yet scanned,
-        // or it's not a valid relative path:
-        // an absolute path, or `../`
         if project_ref.is_remote() {
-            // For a remote project, the path can't be loaded.
-            return None;
-        }
-
-        // For a local project,
-        // For ambiguous path, try find if there's a corresponding
-        // file in each worktree.
-        if !path.is_absolute() {
-            for worktree in project_ref.visible_worktrees(cx) {
-                let candidate = worktree.read(cx).abs_path().join(path);
-                if candidate.exists() {
-                    return Some(ImageSource::Resource(Resource::Path(Arc::from(
-                        candidate.as_path(),
-                    ))));
+            // Remote file is resolved through a corresponding `Worktree`
+            let project_path = project_ref.find_project_path(path, cx).or_else(|| {
+                // Paths with no worktree entry.
+                // When the project has a single root,
+                // and the path does not contain a worktree prefix,
+                // the path should still be resolved.
+                let mut worktrees = project_ref.visible_worktrees(cx);
+                let worktree = worktrees.next()?;
+                if worktrees.next().is_some() {
+                    // Ambiguous in a multi-root project.
+                    return None;
                 }
-            }
+                // Single worktree project resolves.
+                let relative_path = RelPath::new(path, project_ref.path_style(cx)).ok()?;
+                Some(ProjectPath {
+                    worktree_id: worktree.read(cx).id(),
+                    path: relative_path.into_arc(),
+                })
+            })?;
+
+            return Some(project::image_store::project_image_source(
+                project.downgrade(),
+                project_path,
+            ));
         }
     }
 
-    // Otherwise, if it's an absolute path,
-    // resolve it but only when the project (if exists) is a local project
     if path.is_absolute() && path.exists() {
         return Some(ImageSource::Resource(Resource::Path(Arc::from(path))));
+    }
+
+    if let Some(project) = project {
+        for worktree in project.read(cx).visible_worktrees(cx) {
+            let absolute_path = worktree.read(cx).abs_path().join(path);
+            if absolute_path.exists() {
+                return Some(ImageSource::Resource(Resource::Path(Arc::from(
+                    absolute_path.as_path(),
+                ))));
+            }
+        }
     }
 
     None
@@ -1145,6 +1121,48 @@ mod tests {
                 Some(ImageSource::Resource(Resource::Uri(_))),
             ));
         });
+
+        // Local projects preserve raw filesystem path semantics across symlinks and `..`.
+        #[cfg(unix)]
+        {
+            let local_tree = TempTree::new(json!({
+                "project": {
+                    "image.svg": "project",
+                },
+                "outside": {
+                    "image.svg": "outside",
+                    "nested": {},
+                },
+            }));
+            let project_root = local_tree.path().join("project");
+            let outside_nested = local_tree.path().join("outside/nested");
+            let outside_image = local_tree.path().join("outside/image.svg");
+            std::os::unix::fs::symlink(&outside_nested, project_root.join("link")).unwrap();
+
+            let local_fs = fs::FakeFs::new(cx.executor());
+            local_fs
+                .insert_tree(&project_root, json!({ "image.svg": "project" }))
+                .await;
+            let local_project = Project::test(local_fs, [project_root.as_path()], cx).await;
+
+            cx.update(|cx| {
+                let abs_through_symlink = project_root.join("link/../image.svg");
+                let abs_str = abs_through_symlink.to_str().unwrap();
+
+                for candidate in [abs_str, "link/../image.svg"] {
+                    let Some(ImageSource::Resource(Resource::Path(resolved))) =
+                        resolve_agent_image(candidate, Some(&local_project), cx)
+                    else {
+                        panic!("expected local path for {candidate:?}");
+                    };
+                    assert_eq!(resolved.as_ref(), abs_through_symlink.as_path());
+                    assert_eq!(
+                        std::fs::canonicalize(&resolved).unwrap(),
+                        std::fs::canonicalize(&outside_image).unwrap(),
+                    );
+                }
+            });
+        }
     }
 
     #[gpui::test]
