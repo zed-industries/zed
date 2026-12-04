@@ -984,10 +984,10 @@ async fn open_workspaces(
 }
 
 async fn open_local_workspace(
-    workspace_paths: Vec<String>,
+    mut workspace_paths: Vec<String>,
     diff_paths: Vec<[String; 2]>,
     diff_all: bool,
-    mut open_options: workspace::OpenOptions,
+    open_options: workspace::OpenOptions,
     cwd: Option<PathBuf>,
     responses: &dyn CliResponseSink,
     app_state: &Arc<AppState>,
@@ -995,10 +995,22 @@ async fn open_local_workspace(
 ) -> bool {
     let user_provided_paths = !workspace_paths.is_empty();
 
-    // Diff-only requests use the CLI cwd to choose a workspace, while keeping
-    // it out of the paths opened as project roots or diff operands.
+    // The cwd chooses the workspace for diff-only requests, but remains separate
+    // from the diff operands passed to open_paths_with_positions.
     if !user_provided_paths && !diff_paths.is_empty() {
-        open_options.matching_paths = cwd.map(|cwd| vec![cwd]);
+        let add_to_active_window = open_options.workspace_matching
+            == workspace::WorkspaceMatching::MatchSubdirectory
+            && cx.update(|cx| {
+                let active_window = cx.active_window();
+                workspace::workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
+                    .any(|window| Some(window.into()) == active_window)
+            });
+        // Startup restoration keeps cwd separately for deduplication. At runtime,
+        // Add requests with a focused local window must continue through the normal
+        // focused-window path without adding cwd as a matching path.
+        if !add_to_active_window && let Some(cwd) = cwd {
+            workspace_paths.push(cwd.to_string_lossy().to_string());
+        }
     }
 
     let paths_with_position =
@@ -2195,6 +2207,172 @@ mod tests {
                 assert_eq!(roots, vec![PathBuf::from(path!("/root/project"))]);
             })
             .expect("window exists");
+    }
+
+    #[gpui::test]
+    async fn test_add_diff_with_cwd_opens_in_focused_window(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "a": { "before": "old", "after": "new" },
+                    "b": { "file.txt": "focused" }
+                }),
+            )
+            .await;
+
+        open_workspace_file(
+            path!("/a"),
+            workspace::OpenOptions::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        open_workspace_file(
+            path!("/b"),
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let windows = cx.windows();
+        let window_a = windows[0].downcast::<MultiWorkspace>().expect("/a window");
+        let window_b = windows[1].downcast::<MultiWorkspace>().expect("/b window");
+        window_b
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("focused window exists");
+
+        let errored = open_local_workspace(
+            Vec::new(),
+            vec![[path!("/a/before").into(), path!("/a/after").into()]],
+            false,
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::MatchSubdirectory,
+                ..Default::default()
+            },
+            Some(PathBuf::from(path!("/a"))),
+            &DiscardResponseSink,
+            &app_state,
+            &mut cx.to_async(),
+        )
+        .await;
+
+        assert!(!errored);
+        assert_eq!(cx.windows().len(), 2);
+        window_b
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<FileDiffView>(cx)
+                        .is_some()
+                );
+            })
+            .expect("focused window exists");
+        window_a
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<FileDiffView>(cx)
+                        .is_none()
+                );
+            })
+            .expect("/a window exists");
+    }
+
+    #[gpui::test]
+    async fn test_cli_add_diff_with_cwd_opens_in_focused_window(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "a": { "before": "old", "after": "new" },
+                    "b": { "file.txt": "focused" }
+                }),
+            )
+            .await;
+
+        open_workspace_file(
+            path!("/a"),
+            workspace::OpenOptions::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        open_workspace_file(
+            path!("/b"),
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let windows = cx.windows();
+        let window_a = windows[0].downcast::<MultiWorkspace>().expect("/a window");
+        let window_b = windows[1].downcast::<MultiWorkspace>().expect("/b window");
+        window_b
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("focused window exists");
+
+        let (requests_sender, requests) = mpsc::unbounded();
+        drop(requests_sender);
+        handle_cli_request(
+            CliRequest::Open {
+                paths: Vec::new(),
+                urls: Vec::new(),
+                diff_paths: vec![[path!("/a/before").into(), path!("/a/after").into()]],
+                diff_all: false,
+                wsl: None,
+                wait: false,
+                open_behavior: cli::OpenBehavior::Add,
+                env: None,
+                user_data_dir: None,
+                dev_container: false,
+                cwd: Some(PathBuf::from(path!("/a"))),
+            },
+            requests,
+            Box::new(DiscardResponseSink),
+            app_state,
+            &mut cx.to_async(),
+        )
+        .await;
+
+        window_b
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<FileDiffView>(cx)
+                        .is_some()
+                );
+            })
+            .expect("focused window exists");
+        window_a
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<FileDiffView>(cx)
+                        .is_none()
+                );
+            })
+            .expect("/a window exists");
     }
 
     async fn open_workspace_file(

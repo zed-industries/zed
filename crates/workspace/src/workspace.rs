@@ -10830,9 +10830,7 @@ pub async fn restore_multiworkspace(
             log::error!("Failed to restore active workspace: {err:#}");
 
             let mut fallback_handle = None;
-            for key in &state.project_groups {
-                let key: ProjectGroupKey = key.clone().into();
-                let paths = key.path_list().paths().to_vec();
+            for paths in local_fallback_project_group_paths(&state) {
                 match cx
                     .update(|cx| {
                         Workspace::new_local(
@@ -10870,6 +10868,16 @@ pub async fn restore_multiworkspace(
         .ok();
 
     Ok(window_handle)
+}
+
+fn local_fallback_project_group_paths(state: &MultiWorkspaceState) -> Vec<Vec<PathBuf>> {
+    state
+        .project_groups
+        .iter()
+        .map(|group| ProjectGroupKey::from(group.clone()))
+        .filter(|key| key.host().is_none())
+        .map(|key| key.path_list().paths().to_vec())
+        .collect()
 }
 
 pub fn open_saved_workspace(
@@ -13207,6 +13215,30 @@ mod tests {
     use settings::{SettingsStore, SplicingVec};
     use util::path;
     use util::rel_path::rel_path;
+
+    #[test]
+    fn test_local_restore_fallback_skips_remote_sidebar_groups() {
+        let local = SerializedProjectGroup::from_group(
+            &ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/local")])),
+            true,
+        );
+        let remote = SerializedProjectGroup::from_group(
+            &ProjectGroupKey::new(
+                Some(remote::RemoteConnectionOptions::Ssh(Default::default())),
+                PathList::new(&[PathBuf::from("/remote")]),
+            ),
+            true,
+        );
+        let state = MultiWorkspaceState {
+            project_groups: vec![local, remote],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            local_fallback_project_group_paths(&state),
+            vec![vec![PathBuf::from("/local")]]
+        );
+    }
 
     #[test]
     fn test_resize_edge_corners_and_tiling() {
