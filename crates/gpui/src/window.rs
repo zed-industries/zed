@@ -1444,6 +1444,99 @@ enum InputModality {
     Touch,
 }
 
+const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+
+struct CachedGlyph {
+    raster_bounds: Bounds<DevicePixels>,
+    tile: Option<AtlasTile>,
+    tile_frame: u64,
+}
+
+/// Foreground-only cache for glyph raster bounds and same-frame atlas tiles.
+///
+/// Raster bounds are immutable for a given `RenderGlyphParams` and persist across frames.
+/// Atlas tiles are only trusted within the frame they were looked up in, so atlas resets
+/// between frames (such as GPU device-lost recovery) always re-verify with the atlas.
+struct WindowGlyphCache {
+    entries: FxHashMap<RenderGlyphParams, CachedGlyph>,
+    current_frame: u64,
+}
+
+impl WindowGlyphCache {
+    fn new() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            current_frame: 1,
+        }
+    }
+
+    fn finish_frame(&mut self) {
+        self.current_frame = self.current_frame.wrapping_add(1);
+        if self.current_frame == 0 {
+            self.current_frame = 1;
+            for entry in self.entries.values_mut() {
+                entry.tile_frame = 0;
+            }
+        }
+    }
+
+    fn lookup_tile(
+        params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &Arc<dyn PlatformAtlas>,
+    ) -> Result<Option<AtlasTile>> {
+        if raster_bounds.is_zero() {
+            return Ok(None);
+        }
+        sprite_atlas
+            .get_or_insert_with(params.clone().into(), &mut || {
+                let (size, bytes) =
+                    text_system.rasterize_glyph_with_bounds(params, raster_bounds)?;
+                Ok(Some((size, Cow::Owned(bytes))))
+            })?
+            .context("missing atlas tile for glyph")
+            .map(Some)
+    }
+
+    fn resolve_glyph(
+        &mut self,
+        params: RenderGlyphParams,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &Arc<dyn PlatformAtlas>,
+    ) -> Result<(Bounds<DevicePixels>, Option<AtlasTile>)> {
+        let current_frame = self.current_frame;
+        if let Some(entry) = self.entries.get_mut(&params) {
+            if entry.tile_frame != current_frame {
+                entry.tile =
+                    Self::lookup_tile(&params, entry.raster_bounds, text_system, sprite_atlas)?;
+                entry.tile_frame = current_frame;
+            }
+            return Ok((entry.raster_bounds, entry.tile));
+        }
+
+        let raster_bounds = text_system.raster_bounds(&params)?;
+        let tile = Self::lookup_tile(&params, raster_bounds, text_system, sprite_atlas)?;
+
+        if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
+            self.entries
+                .retain(|_, entry| entry.tile_frame == current_frame);
+            if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(
+            params,
+            CachedGlyph {
+                raster_bounds,
+                tile,
+                tile_frame: current_frame,
+            },
+        );
+        Ok((raster_bounds, tile))
+    }
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1458,6 +1551,7 @@ pub struct Window {
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
+    glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -2669,6 +2763,7 @@ impl Window {
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
             text_system,
+            glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -4213,6 +4308,7 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
+        self.glyph_cache.finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -5635,15 +5731,10 @@ impl Window {
             dilation,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
-                .sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
+        let (raster_bounds, tile) =
+            self.glyph_cache
+                .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
+        if let Some(tile) = tile {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
@@ -5727,16 +5818,10 @@ impl Window {
             dilation: 0,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
-                .sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
-
+        let (raster_bounds, tile) =
+            self.glyph_cache
+                .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
+        if let Some(tile) = tile {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
@@ -9656,6 +9741,121 @@ mod tests {
             ),
             None,
         );
+    }
+
+    #[test]
+    fn glyph_cache_reuses_same_frame_tiles_and_rechecks_atlas_next_frame() {
+        use crate::{
+            AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, FontId, GlyphId, HeadlessAtlas,
+            IsZero as _, PlatformAtlas, RenderGlyphParams, Result, Size, TextSystem,
+            WindowTextSystem, text_system::font_resolution_tests::CountingTextSystem,
+        };
+        use std::{
+            borrow::Cow,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        struct CountingAtlas {
+            inner: HeadlessAtlas,
+            lookup_calls: AtomicUsize,
+        }
+
+        impl PlatformAtlas for CountingAtlas {
+            fn get_or_insert_with<'a>(
+                &self,
+                key: AtlasKey,
+                build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+            ) -> Result<Option<AtlasTile>> {
+                self.lookup_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_or_insert_with(key, build)
+            }
+
+            fn remove(&self, key: &AtlasKey) {
+                self.inner.remove(key);
+            }
+
+            fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+                self.inner.remove_where(predicate);
+            }
+
+            fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+                self.inner.texture_bytes(texture_id)
+            }
+        }
+
+        let platform = Arc::new(CountingTextSystem::new(1));
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+        let counting_atlas = Arc::new(CountingAtlas {
+            inner: HeadlessAtlas::default(),
+            lookup_calls: AtomicUsize::new(0),
+        });
+        let atlas: Arc<dyn PlatformAtlas> = counting_atlas.clone();
+        let mut cache = super::WindowGlyphCache::new();
+
+        let visible_glyph = RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(42),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let empty_glyph = RenderGlyphParams {
+            glyph_id: GlyphId(0),
+            ..visible_glyph
+        };
+
+        let (bounds, tile) = cache
+            .resolve_glyph(visible_glyph.clone(), &text_system, &atlas)
+            .unwrap();
+        assert!(tile.is_some());
+        for _ in 0..4 {
+            assert_eq!(
+                cache
+                    .resolve_glyph(visible_glyph.clone(), &text_system, &atlas)
+                    .unwrap(),
+                (bounds, tile)
+            );
+        }
+        assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 1);
+
+        for _ in 0..3 {
+            let (empty_bounds, empty_tile) = cache
+                .resolve_glyph(empty_glyph.clone(), &text_system, &atlas)
+                .unwrap();
+            assert!(empty_bounds.is_zero());
+            assert!(empty_tile.is_none());
+            cache.finish_frame();
+        }
+        assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 1);
+
+        atlas.remove(&visible_glyph.clone().into());
+        let (rechecked_bounds, rechecked_tile) = cache
+            .resolve_glyph(visible_glyph.clone(), &text_system, &atlas)
+            .unwrap();
+        assert_eq!(rechecked_bounds, bounds);
+        assert!(rechecked_tile.is_some());
+        assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 2);
+
+        cache.finish_frame();
+        for glyph_index in 1..=(super::MAX_GLYPH_CACHE_ENTRIES as u32 + 16) {
+            let params = RenderGlyphParams {
+                glyph_id: GlyphId(glyph_index),
+                ..visible_glyph
+            };
+            cache.resolve_glyph(params, &text_system, &atlas).unwrap();
+        }
+        assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
     }
 
     struct EmptyView;
