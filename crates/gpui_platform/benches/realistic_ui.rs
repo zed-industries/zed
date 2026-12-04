@@ -16,8 +16,8 @@
 //! moving the selection in the file tree, streaming a chat reply, and hovering.
 //! Set `GPUI_BENCH_SCENE_STATS=1` to print the scene's primitive counts.
 //!
-//! Text needs the platform's real text system: `bench-support` enables `font-kit`
-//! on macOS automatically; on Linux run with `--features bench-support,x11`.
+//! Text needs the platform's real text system: `--features bench-support` enables
+//! CoreText (`font-kit`) on macOS and `CosmicTextSystem` on Linux automatically.
 //! Setup asserts the frame is text-heavy, so a build without one fails instead of
 //! measuring an empty frame.
 //!
