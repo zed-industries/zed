@@ -5234,13 +5234,17 @@ fn builtin_client_command(
     command_name: &str,
     arguments: &[Value],
 ) -> Option<language::ClientCommand> {
+    is_builtin_client_command(command_name)
+        .then(|| language::ClientCommand::ShowLocations(arguments.to_vec()))
+}
+
+pub(crate) fn is_builtin_client_command(command_name: &str) -> bool {
     matches!(
         command_name,
         "editor.action.showReferences"
             | "editor.action.goToLocations"
             | "editor.action.peekLocations"
     )
-    .then(|| language::ClientCommand::ShowLocations(arguments.to_vec()))
 }
 
 impl LspStore {

@@ -3045,6 +3045,78 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_inlay_hint_click_handles_client_command(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |settings| {
+            settings.defaults.inlay_hints = Some(InlayHintSettingsContent {
+                enabled: Some(true),
+                edit_debounce_ms: Some(0),
+                scroll_debounce_ms: Some(0),
+                ..Default::default()
+            });
+        });
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                inlay_hint_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state("struct Target;\nfn main() { let valueˇ = Target; }\n");
+        let position = lsp::Position::new(1, 21);
+        let target = lsp::Location::new(
+            cx.buffer_lsp_url.clone(),
+            cx.lsp_range("struct «Target»;\nfn main() { let value = Target; }\n"),
+        );
+        cx.lsp
+            .set_request_handler::<lsp::request::InlayHintRequest, _, _>(move |_, _| {
+                let target = target.clone();
+                async move {
+                    Ok(Some(vec![lsp::InlayHint {
+                        position,
+                        label: lsp::InlayHintLabel::LabelParts(vec![lsp::InlayHintLabelPart {
+                            value: ": Target".into(),
+                            command: Some(lsp::Command {
+                                title: "Show references".into(),
+                                command: "editor.action.showReferences".into(),
+                                arguments: Some(vec![
+                                    serde_json::Value::Null,
+                                    serde_json::Value::Null,
+                                    serde_json::json!([target]),
+                                ]),
+                            }),
+                            ..Default::default()
+                        }]),
+                        kind: Some(lsp::InlayHintKind::TYPE),
+                        text_edits: None,
+                        tooltip: None,
+                        padding_left: Some(false),
+                        padding_right: Some(false),
+                        data: None,
+                    }]))
+                }
+            })
+            .next()
+            .await;
+        cx.run_until_parked();
+
+        let hint_offset =
+            cx.ranges("struct Target;\nfn main() { let value« »= Target; }\n")[0].start;
+        let midpoint = cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let start = MultiBufferOffset(hint_offset).to_display_point(&snapshot);
+            DisplayPoint::new(start.row(), start.column() + 4)
+        });
+        let hover_point = cx.pixel_position_for(midpoint);
+        cx.simulate_mouse_move(hover_point, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| assert!(editor.hovered_inlay_hint_command().is_some()));
+        cx.simulate_click(hover_point, Modifiers::none());
+        cx.run_until_parked();
+        cx.assert_editor_state("struct «Targetˇ»;\nfn main() { let value = Target; }\n");
+    }
+
+    #[gpui::test]
     async fn test_inlay_hover_links(cx: &mut gpui::TestAppContext) {
         init_test(cx, |settings| {
             settings.defaults.inlay_hints = Some(InlayHintSettingsContent {

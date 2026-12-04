@@ -269,17 +269,17 @@ impl Editor {
                     if let Some(client_command) = client_command {
                         editor.update_in(cx, |editor, window, cx| {
                             if let Some(workspace) = workspace.upgrade() {
-                                return code_lens::handle_client_command(
+                                code_lens::handle_client_command(
                                     client_command,
                                     &client_command_action,
                                     editor,
                                     &workspace,
                                     window,
                                     cx,
-                                );
+                                )?;
                             }
-                            false
-                        })?;
+                            anyhow::Ok(())
+                        })??;
                     }
 
                     Self::open_project_transaction(

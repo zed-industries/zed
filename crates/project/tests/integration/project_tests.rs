@@ -10123,6 +10123,7 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
 
     const CUSTOM_COMMAND: &str = "example.custom";
     const UNADVERTISED_COMMAND: &str = "example.unadvertised";
+    const CLIENT_ONLY_COMMAND: &str = "example.clientOnly";
     let hook_calls = Arc::new(Mutex::new(Vec::new()));
     let server_calls = Arc::new(Mutex::new(Vec::new()));
     let fs = FakeFs::new(cx.executor());
@@ -10142,10 +10143,22 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
         "TypeScript",
         FakeLspAdapter {
             is_extension: true,
+            client_commands: [CUSTOM_COMMAND.into(), CLIENT_ONLY_COMMAND.into()]
+                .into_iter()
+                .collect(),
             client_command_handler: Some(Box::new({
                 let hook_calls = hook_calls.clone();
                 move |name, arguments| {
-                    // This fake models a manifest that declares only CUSTOM_COMMAND.
+                    if name == CLIENT_ONLY_COMMAND {
+                        hook_calls.lock().push(name.to_owned());
+                        return Box::pin(async {
+                            Ok(Some(language::ClientCommand::ShowLocations(vec![
+                                json!(null),
+                                json!(null),
+                                json!([]),
+                            ])))
+                        });
+                    }
                     let fail = if name == CUSTOM_COMMAND {
                         hook_calls.lock().push(name.to_owned());
                         arguments == [json!("fail")]
@@ -10278,6 +10291,20 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
                     arguments,
                 })
             }));
+            actions.extend(
+                [
+                    CLIENT_ONLY_COMMAND,
+                    "editor.action.peekLocations",
+                    UNADVERTISED_COMMAND,
+                ]
+                .map(|command| {
+                    lsp::CodeActionOrCommand::Command(lsp::Command {
+                        title: command.into(),
+                        command: command.into(),
+                        arguments: None,
+                    })
+                }),
+            );
             Ok(Some(actions))
         })
         .next()
@@ -10294,6 +10321,20 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
             return;
         }
     };
+    assert!(hook_calls.lock().is_empty(), "discovery must not run hooks");
+    let discovered_commands = actions
+        .iter()
+        .filter_map(|action| action.lsp_action.command())
+        .map(|command| command.command.as_str())
+        .collect::<Vec<_>>();
+    for command in [
+        CLIENT_ONLY_COMMAND,
+        "editor.action.showReferences",
+        "editor.action.peekLocations",
+    ] {
+        assert!(discovered_commands.contains(&command), "missing {command}");
+    }
+    assert!(!discovered_commands.contains(&UNADVERTISED_COMMAND));
     let Some(action) = actions.first().cloned() else {
         assert!(false, "expected a command code action");
         return;
@@ -10509,6 +10550,18 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
         hook_calls.lock().as_slice(),
         [CUSTOM_COMMAND, CUSTOM_COMMAND]
     );
+    let action = actions
+        .into_iter()
+        .find(|action| action.lsp_action.title() == CLIENT_ONLY_COMMAND)
+        .expect("discover declared client-only action");
+    let (_, command) = project
+        .update(cx, |project, cx| {
+            project.apply_code_action_with_client_command(buffer.clone(), action, true, cx)
+        })
+        .await
+        .expect("apply client-only command");
+    assert_matches!(command, Some(language::ClientCommand::ShowLocations(_)));
+    assert_eq!(server_calls.lock().as_slice(), expected);
 }
 
 #[gpui::test]

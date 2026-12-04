@@ -497,19 +497,21 @@ impl LspAdapter for ExtensionLspAdapter {
         Ok(labels_from_extension(labels, language))
     }
 
+    fn handles_client_command(&self, command_name: &str) -> bool {
+        self.extension
+            .manifest()
+            .language_servers
+            .get(&self.language_server_id)
+            .is_some_and(|server| server.handles_client_command(command_name))
+    }
+
     async fn client_command(
         &self,
         command_name: &str,
         arguments: &[serde_json::Value],
         _path_style: PathStyle,
     ) -> Result<Option<ClientCommand>> {
-        if !self
-            .extension
-            .manifest()
-            .language_servers
-            .get(&self.language_server_id)
-            .is_some_and(|server| server.handles_client_command(command_name))
-        {
+        if !self.handles_client_command(command_name) {
             return Ok(None);
         }
 
@@ -814,8 +816,7 @@ mod tests {
     use extension::{
         BuildTaskTemplate, Command, Completion, ContextServerConfiguration, DebugAdapterBinary,
         DebugRequest, DebugScenario, DebugTaskDefinition, ExtensionManifest, KeyValueStoreDelegate,
-        ProjectDelegate, SlashCommand, SlashCommandArgumentCompletion, SlashCommandOutput,
-        StartDebuggingRequestArgumentsRequest, Symbol,
+        ProjectDelegate, StartDebuggingRequestArgumentsRequest, Symbol,
     };
     use gpui::EntityId;
     use serde_json::json;
@@ -868,8 +869,6 @@ mod tests {
         fn language_server_additional_workspace_configuration(LanguageServerName, LanguageServerName, Arc<dyn WorktreeDelegate>, EntityId) -> Option<String>;
         fn labels_for_completions(LanguageServerName, Vec<Completion>) -> Vec<Option<extension::CodeLabel>>;
         fn labels_for_symbols(LanguageServerName, Vec<Symbol>) -> Vec<Option<extension::CodeLabel>>;
-        fn complete_slash_command_argument(SlashCommand, Vec<String>) -> Vec<SlashCommandArgumentCompletion>;
-        fn run_slash_command(SlashCommand, Vec<String>, Option<Arc<dyn WorktreeDelegate>>) -> SlashCommandOutput;
         fn context_server_command(Arc<str>, Arc<dyn ProjectDelegate>) -> Command;
         fn context_server_configuration(Arc<str>, Arc<dyn ProjectDelegate>) -> Option<ContextServerConfiguration>;
         fn suggest_docs_packages(Arc<str>) -> Vec<String>;

@@ -750,6 +750,11 @@ pub trait LspAdapter: 'static + Send + Sync + DynLspInstaller {
         Ok(original)
     }
 
+    /// Whether this adapter declares the command for discovery without invoking its hook.
+    fn handles_client_command(&self, _command_name: &str) -> bool {
+        false
+    }
+
     async fn client_command(
         &self,
         _command_name: &str,
@@ -1023,6 +1028,7 @@ pub struct FakeLspAdapter {
 
     pub capabilities: lsp::ServerCapabilities,
     pub is_extension: bool,
+    pub client_commands: HashSet<String>,
     pub client_command_handler: Option<FakeClientCommandHandler>,
     pub initializer: Option<Box<dyn 'static + Send + Sync + Fn(&mut lsp::FakeLanguageServer)>>,
     pub label_for_completion: Option<
@@ -1690,6 +1696,7 @@ impl Default for FakeLspAdapter {
             name: "the-fake-language-server",
             capabilities: lsp::LanguageServer::full_capabilities(),
             is_extension: false,
+            client_commands: HashSet::default(),
             client_command_handler: None,
             initializer: None,
             disk_based_diagnostics_progress_token: None,
@@ -1758,6 +1765,10 @@ impl LspInstaller for FakeLspAdapter {
 impl LspAdapter for FakeLspAdapter {
     fn name(&self) -> LanguageServerName {
         LanguageServerName(self.name.into())
+    }
+
+    fn handles_client_command(&self, command_name: &str) -> bool {
+        self.client_commands.contains(command_name)
     }
 
     async fn client_command(

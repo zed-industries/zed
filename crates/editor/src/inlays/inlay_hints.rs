@@ -11,7 +11,7 @@ use futures::{
     channel::oneshot,
     future::{Shared, join_all},
 };
-use gpui::{App, Entity, Pixels, Task, TaskExt};
+use gpui::{App, Entity, Pixels, Task};
 use itertools::Itertools;
 use language::{
     BufferRow, BufferSnapshot,
@@ -983,6 +983,7 @@ impl Editor {
         snapshot: &EditorSnapshot,
         down: Option<DisplayPoint>,
         up: Option<DisplayPoint>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(state) = self.hovered_inlay_hint_command().filter(|state| {
@@ -993,16 +994,8 @@ impl Editor {
         let Some(buffer) = self.buffer().read(cx).buffer(state.buffer_id) else {
             return false;
         };
-        let Some(project) = self.project().cloned() else {
-            return false;
-        };
         let action = state.action.clone();
-        project
-            .update(cx, |project, cx| {
-                project.apply_code_action(buffer, action, true, cx)
-            })
-            .detach_and_log_err(cx);
-        true
+        self.apply_interactive_lsp_command(buffer, action, window, cx)
     }
 
     fn is_buffer_read_only(&self, buffer_id: BufferId, cx: &App) -> bool {

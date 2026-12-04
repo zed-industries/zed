@@ -1037,7 +1037,7 @@ impl Editor {
                             window,
                             cx,
                         )
-                    })?;
+                    })??;
                 }
 
                 if let Some(workspace) = workspace {

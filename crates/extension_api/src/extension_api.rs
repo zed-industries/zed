@@ -59,7 +59,11 @@ pub type Result<T, E = String> = core::result::Result<T, E>;
 
 /// A command handled by Zed instead of being forwarded to the language server.
 pub enum ClientCommand {
-    /// Show a list of locations from the LSP command arguments.
+    /// Show locations from the original LSP command arguments.
+    ///
+    /// The third argument (index 2) must be an array of LSP `Location` objects,
+    /// each with a `uri` and `range`. The first two arguments are ignored.
+    /// An empty array is valid and does not navigate.
     ShowLocations,
     /// Schedule a Zed task.
     ScheduleTask(TaskTemplate),
