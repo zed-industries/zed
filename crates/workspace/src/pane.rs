@@ -1239,14 +1239,14 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let item_already_exists = self
+        let exact_item_index = self
             .items
             .iter()
-            .any(|existing_item| existing_item.item_id() == item.item_id());
+            .position(|existing_item| existing_item.item_id() == item.item_id());
 
         let mut replaces_existing_item_in_pane = false;
 
-        if !item_already_exists {
+        if exact_item_index.is_none() {
             self.close_items_on_item_open(window, cx);
         }
 
@@ -1281,10 +1281,13 @@ impl Pane {
             )
         };
 
-        // Does the item already exist?
-        let existing_item_index = self.items.iter().position(|existing_item| {
-            existing_item.item_id() == item.item_id()
-                || (project_entry.is_some() && existing_item.singleton_entry(cx) == project_entry)
+        // A restored pane can contain several views of the same entry. A tab
+        // move must remove the exact view before reinserting it.
+        let existing_item_index = exact_item_index.or_else(|| {
+            let entry = project_entry?;
+            self.items
+                .iter()
+                .position(|existing_item| existing_item.singleton_entry(cx) == Some(entry))
         });
         if let Some(existing_item_index) = existing_item_index {
             // If the item already exists, move it to the desired destination and activate it
@@ -7418,6 +7421,36 @@ mod tests {
             assert_eq!(
                 pane.active_item().unwrap().item_id(),
                 placeholder.entity_id()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_moving_restored_view_preserves_other_view_of_same_entry(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let [restored_id, first_id, second_id] = pane.update_in(cx, |pane, window, cx| {
+            let project_item = crate::item::test::TestProjectItem::new_dirty(7, "draft.txt", cx);
+            let restored = cx.new(TestItem::new);
+            let first = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(std::slice::from_ref(&project_item))
+            });
+            let second = cx.new(|cx| TestItem::new(cx).with_project_items(&[project_item]));
+            [restored, first, second].map(|item| {
+                let id = item.entity_id();
+                pane.append_restored_item(Box::new(item), false, window, cx);
+                id
+            })
+        });
+
+        cx.update(|window, cx| move_item(&pane, &pane, second_id, 0, true, window, cx));
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(
+                pane.items().map(|item| item.item_id()).collect::<Vec<_>>(),
+                [second_id, restored_id, first_id]
             );
         });
     }
