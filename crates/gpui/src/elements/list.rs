@@ -289,8 +289,6 @@ impl ListItem {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct ListItemSummary {
     count: usize,
-    rendered_count: usize,
-    unrendered_count: usize,
     height: Pixels,
     has_focus_handles: bool,
     has_unknown_height: bool,
@@ -377,17 +375,13 @@ impl ListState {
             height,
         };
         let mut state = self.0.borrow_mut();
-        let new_items = state
-            .items
-            .iter()
-            .map(|item| ListItem::Unmeasured {
+        state.items = SumTree::from_iter(
+            state.items.iter().map(|item| ListItem::Unmeasured {
                 size_hint: Some(item.size_hint().unwrap_or(size_hint)),
                 focus_handle: item.focus_handle(),
-            })
-            .collect::<Vec<_>>();
-        let mut tree = SumTree::default();
-        tree.extend(new_items, ());
-        state.items = tree;
+            }),
+            (),
+        );
     }
 
     /// Remeasure all items while preserving proportional scroll position.
@@ -421,11 +415,12 @@ impl ListState {
                     Some(PendingScroll::Absolute(anchor.position.offset_in_item))
                 }
                 ScrollAnchorMode::Proportional => {
-                    let mut cursor = state.items.cursor::<Count>(());
-                    cursor.seek(&Count(anchor.position.item_ix), Bias::Right);
-                    cursor
-                        .item()
-                        .and_then(|item| item.size())
+                    let (_, _, item) = state.items.find::<Count, _>(
+                        (),
+                        &Count(anchor.position.item_ix),
+                        Bias::Right,
+                    );
+                    item.and_then(|item| item.size())
                         .map(|size| {
                             let fraction = if size.height > px(0.) {
                                 (anchor.position.offset_in_item / size.height).clamp(0., 1.)
@@ -786,14 +781,7 @@ impl ListState {
             return Point::new(px(0.), -state.max_scroll_offset());
         }
 
-        let logical_scroll_top = state.logical_scroll_top();
-
-        let mut cursor = state.items.cursor::<ListItemSummary>(());
-        let summary: ListItemSummary =
-            cursor.summary(&Count(logical_scroll_top.item_ix), Bias::Right);
-        let offset = summary.height + logical_scroll_top.offset_in_item;
-
-        Point::new(px(0.), -offset)
+        Point::new(px(0.), -state.scroll_top(&state.logical_scroll_top()))
     }
 
     /// Return the bounds of the viewport in pixels.
@@ -970,11 +958,10 @@ impl StateInner {
                     Some(PendingScroll::Absolute(position.offset_in_item))
                 }
                 (PendingScroll::Proportional(_), false) => {
-                    let mut cursor = self.items.cursor::<Count>(());
-                    cursor.seek(&Count(position.item_ix), Bias::Right);
-                    cursor
-                        .item()
-                        .and_then(|item| item.size_hint())
+                    let (_, _, item) =
+                        self.items
+                            .find::<Count, _>((), &Count(position.item_ix), Bias::Right);
+                    item.and_then(|item| item.size_hint())
                         .filter(|size| size.height > px(0.))
                         .map(|size| {
                             PendingScroll::Proportional(
@@ -1010,26 +997,25 @@ impl StateInner {
             }
         }
 
-        let cursor = self.items.cursor::<Count>(());
         let available_item_space = size(
             AvailableSpace::Definite(available_width),
             AvailableSpace::MinContent,
         );
 
-        let mut measured_items = Vec::default();
-
-        for (ix, item) in cursor.enumerate() {
+        let mut all_ready = true;
+        let measured_items = self.items.iter().enumerate().map(|(ix, item)| {
             let size = item.size().unwrap_or_else(|| {
                 let mut element = render_item(ix, window, cx);
                 element.layout_as_root(available_item_space, window, cx)
             });
 
-            measured_items.push(item.with_measurement(size, self.is_item_ready(ix, cx)));
-        }
+            let ready = self.is_item_ready(ix, cx);
+            all_ready &= ready;
+            item.with_measurement(size, ready)
+        });
 
         self.items = SumTree::from_iter(measured_items, ());
-        self.measuring_behavior =
-            ListMeasuringBehavior::Measure(self.items.summary().unrendered_count == 0);
+        self.measuring_behavior = ListMeasuringBehavior::Measure(all_ready);
     }
 
     fn layout_items(
@@ -1673,8 +1659,6 @@ impl sum_tree::Item for ListItem {
                 focus_handle,
             } => ListItemSummary {
                 count: 1,
-                rendered_count: 0,
-                unrendered_count: 1,
                 height: if let Some(size) = size_hint {
                     size.height
                 } else {
@@ -1687,8 +1671,6 @@ impl sum_tree::Item for ListItem {
                 size, focus_handle, ..
             } => ListItemSummary {
                 count: 1,
-                rendered_count: 1,
-                unrendered_count: 0,
                 height: size.height,
                 has_focus_handles: focus_handle.is_some(),
                 has_unknown_height: false,
@@ -1704,8 +1686,6 @@ impl sum_tree::ContextLessSummary for ListItemSummary {
 
     fn add_summary(&mut self, summary: &Self) {
         self.count += summary.count;
-        self.rendered_count += summary.rendered_count;
-        self.unrendered_count += summary.unrendered_count;
         self.height += summary.height;
         self.has_focus_handles |= summary.has_focus_handles;
         self.has_unknown_height |= summary.has_unknown_height;
