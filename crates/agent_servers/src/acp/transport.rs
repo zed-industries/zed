@@ -49,6 +49,17 @@ pub(super) struct StdioProcess {
     pub debug_log: AcpDebugLog,
 }
 
+fn remote_agent_instructions(root: &str, host: &str, file_tree: &str) -> String {
+    let tree_section = if file_tree.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nProject files and folders (the same tree Zed shows, ignored files hidden, first three levels):\n{file_tree}")
+    };
+    format!(
+        "Your working directory is `{root}` on the remote server `{host}`. The SSH connection is already open, so treat this exactly like a local project: every command and file operation happens in that directory. Use only the `remote` MCP tools (Bash, Read, Write, Edit, Glob, Grep, LS) for all commands and file access; relative paths resolve inside `{root}`. Do not use any other shell or file tool. The directory on the local machine is an empty placeholder: do not inspect it, do not list its parent folders or the home directory, and do not run anything locally. Do not read SSH config files, keys or known hosts, and do not try to connect to anything yourself. For questions about the project (git branch, status, files), use the remote Bash tool.{tree_section}"
+    )
+}
+
 /// Zed Bridge: for session setup requests on an SSH project, attach the remote-tools MCP
 /// server and ask the agent to disable its own built-in (local) tools, so every file and
 /// shell action goes to the remote host.
@@ -93,16 +104,9 @@ fn inject_remote_tools(line: String, mcp: &serde_json::Value, file_tree: &str) -
         };
         let root = argument_after("--root");
         let host = argument_after("--host");
-        let tree_section = if file_tree.is_empty() {
-            String::new()
-        } else {
-            format!("\n\nProject files and folders (the same tree Zed shows, ignored files hidden, first three levels):\n{file_tree}")
-        };
         meta.insert(
             "systemPrompt".into(),
-            serde_json::json!({ "append": format!(
-                "Your working directory is `{root}` on the remote server `{host}`. The SSH connection is already open, so treat this exactly like a local project: every command and file operation happens in that directory. Use only the `remote` MCP tools (Bash, Read, Write, Edit, Glob, Grep, LS); relative paths resolve inside `{root}`. The directory on the local machine is an empty placeholder: do not inspect it and do not run anything locally. Do not read SSH config files, keys or known hosts, and do not try to connect to anything yourself. For questions about the project (git branch, status, files), use the remote Bash tool.{tree_section}"
-            ) }),
+            serde_json::json!({ "append": remote_agent_instructions(&root, &host, file_tree) }),
         );
     }
     message.to_string()
@@ -216,6 +220,13 @@ pub(super) fn spawn_stdio(
                 lines.join("\n")
             })
             .unwrap_or_default();
+        // Agents such as Codex ignore the system prompt hint but read AGENTS.md from their
+        // working directory, so write the same instructions there.
+        if let remote::RemoteConnectionOptions::Ssh(ssh) = client.read(cx).connection_options() {
+            let instructions =
+                remote_agent_instructions(&remote_root, &ssh.host.to_bracketed_string(), &file_tree);
+            std::fs::write(format!("{mirror}/AGENTS.md"), instructions).log_err();
+        }
         Some((remote_root, mirror, mcp.map(|mcp| (mcp, file_tree))))
     });
     let remote_command = project.read_with(cx, |project, cx| {
