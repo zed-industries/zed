@@ -2090,30 +2090,59 @@ impl Editor {
                             if buffer.contains_str_at(pair_start, &pair.start) {
                                 // The pair is disabled in the caret's scope when the pair is
                                 // itself a string or comment (e.g. an empty `""`). Accept it
-                                // if the pair is enabled just before its opening text (one
-                                // character back). This makes any empty adjacent pair whose
-                                // opening is in an enabled context behave like an autoclosed
-                                // pair (e.g. `/*ˇ */`, `r"ˇ"`).
-                                let enabled_before_pair = enabled
+                                // only if the empty pair stands alone in code: on both sides
+                                // the pair is enabled at the adjacent character (e.g. `/*ˇ */`,
+                                // `r"ˇ"`, `f("ˇ")`), the character before the opening text does
+                                // not start a pair that is disabled in the caret's scope, and the
+                                // text after the closing text does not end one. Otherwise the
+                                // pair is inside another string, like the outer quotes of
+                                // `'"ˇ"'` or the closing backtick of `` `a"ˇ"` ``. The start
+                                // and the end of the buffer count as enabled.
+                                let pair_enabled_at = |offset| {
+                                    buffer
+                                        .language_scope_at(offset)
+                                        .is_some_and(|neighbor_scope| {
+                                            neighbor_scope.brackets().any(
+                                                |(other, other_enabled)| {
+                                                    other_enabled
+                                                        && other.start == pair.start
+                                                        && other.end == pair.end
+                                                },
+                                            )
+                                        })
+                                };
+                                let starts_disabled_pair = |offset| {
+                                    scope.brackets().any(|(other, other_enabled)| {
+                                        !other_enabled
+                                            && other.close
+                                            && buffer.contains_str_at(offset, &other.start)
+                                    })
+                                };
+                                let ends_disabled_pair = |offset| {
+                                    scope.brackets().any(|(other, other_enabled)| {
+                                        !other_enabled
+                                            && other.close
+                                            && buffer.contains_str_at(offset, &other.end)
+                                    })
+                                };
+                                let caret = selection.start;
+                                let enabled_before_pair =
                                     || match buffer.reversed_chars_at(pair_start).next() {
                                         None => true,
                                         Some(previous) => {
                                             let previous_start = pair_start
                                                 .saturating_sub_usize(previous.len_utf8());
-                                            buffer.language_scope_at(previous_start).is_some_and(
-                                                |scope| {
-                                                    scope.brackets().any(
-                                                        |(other, other_enabled)| {
-                                                            other_enabled
-                                                                && other.start == pair.start
-                                                                && other.end == pair.end
-                                                        },
-                                                    )
-                                                },
-                                            )
+                                            !starts_disabled_pair(previous_start)
+                                                && pair_enabled_at(previous_start)
                                         }
                                     };
-                                if enabled_before_pair {
+                                let enabled_after_pair = || {
+                                    let after_pair = caret + pair.end.len();
+                                    !ends_disabled_pair(after_pair)
+                                        && (buffer.chars_at(after_pair).next().is_none()
+                                            || pair_enabled_at(after_pair))
+                                };
+                                if enabled || (enabled_before_pair() && enabled_after_pair()) {
                                     selection.start -= pair_start_len;
                                     selection.end += pair.end.len();
 
