@@ -937,6 +937,7 @@ impl StackFrameList {
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.deploy_context_menu(event.position, window, cx);
+                    cx.stop_propagation();
                 }),
             )
             .child(
