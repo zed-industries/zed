@@ -17,6 +17,8 @@ use windows::{
     core::PCWSTR,
 };
 
+#[cfg(feature = "d3d11")]
+use crate::graphics::GraphicsSession;
 use crate::*;
 use gpui::*;
 
@@ -158,9 +160,11 @@ impl WindowsWindowInner {
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
-            WM_GPUI_CURSOR_STYLE_CHANGED
-            | WM_GPUI_FORCE_UPDATE_WINDOW
-            | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
+            WM_GPUI_CURSOR_STYLE_CHANGED | WM_GPUI_FORCE_UPDATE_WINDOW => {
+                self.handle_gpui_events(handle, msg, wparam, lparam)
+            }
+            #[cfg(feature = "d3d11")]
+            WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
         if let Some(n) = handled {
@@ -261,13 +265,8 @@ impl WindowsWindowInner {
         let new_logical_size = device_size.to_pixels(scale_factor);
 
         self.state.logical_size.set(new_logical_size);
-        if should_resize_renderer
-            && let Err(e) = self.state.renderer.borrow_mut().resize(device_size)
-        {
-            log::error!("Failed to resize renderer, invalidating devices: {}", e);
-            self.state
-                .invalidate_devices
-                .store(true, std::sync::atomic::Ordering::Release);
+        if should_resize_renderer {
+            self.state.renderer.borrow_mut().resize(device_size);
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -1341,23 +1340,21 @@ impl WindowsWindowInner {
         match message {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
+            #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
     }
 
+    #[cfg(feature = "d3d11")]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;
         }
-        let devices = lparam.0 as *const DirectXDevices;
-        let devices = unsafe { &*devices };
-        if let Err(err) = self
-            .state
-            .renderer
-            .borrow_mut()
-            .handle_device_lost(&devices)
-        {
+        let graphics = lparam.0 as *const GraphicsSession;
+        // The sender keeps the graphics handle alive for the synchronous message.
+        let graphics = unsafe { &*graphics };
+        if let Err(err) = graphics.recover_renderer(&mut self.state.renderer.borrow_mut()) {
             panic!("Device lost: {err}");
         }
         // Make sure the first `draw_window` after recovery (whether it comes
