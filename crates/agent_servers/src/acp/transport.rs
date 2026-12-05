@@ -79,9 +79,25 @@ fn inject_remote_tools(line: String, mcp: &serde_json::Value) -> String {
     let meta = params.entry("_meta").or_insert_with(|| serde_json::json!({}));
     if let Some(meta) = meta.as_object_mut() {
         meta.insert("disableBuiltInTools".into(), serde_json::json!(true));
+        let argument_after = |flag: &str| {
+            mcp.get("args")
+                .and_then(|args| args.as_array())
+                .and_then(|args| {
+                    args.iter()
+                        .position(|arg| arg.as_str() == Some(flag))
+                        .and_then(|index| args.get(index + 1))
+                })
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let root = argument_after("--root");
+        let host = argument_after("--host");
         meta.insert(
             "systemPrompt".into(),
-            serde_json::json!({ "append": "This project lives on a remote SSH server, not on the local machine. The current local directory is only an empty placeholder: ignore it, never report it as the project, and never run local commands. Do all work with the `remote` MCP tools (Bash, Read, Write, Edit, Glob, Grep, LS); they run on the server inside the project root. For questions about the project (git branch, files, status), use the remote Bash tool." }),
+            serde_json::json!({ "append": format!(
+                "Your working directory is `{root}` on the remote server `{host}`. The SSH connection is already open, so treat this exactly like a local project: every command and file operation happens in that directory. Use only the `remote` MCP tools (Bash, Read, Write, Edit, Glob, Grep, LS); relative paths resolve inside `{root}`. The directory on the local machine is an empty placeholder: do not inspect it and do not run anything locally. Do not read SSH config files, keys or known hosts, and do not try to connect to anything yourself. For questions about the project (git branch, status, files), use the remote Bash tool."
+            ) }),
         );
     }
     message.to_string()
