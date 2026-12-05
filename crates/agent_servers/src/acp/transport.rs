@@ -142,6 +142,18 @@ pub(super) fn spawn_stdio(
                     if let Some(port) = ssh.port {
                         args.extend(["--port".into(), port.to_string()]);
                     }
+                    // Reuse Zed's already authenticated SSH connection, so password and
+                    // passphrase logins work without prompting again.
+                    if let Some(socket) = client
+                        .read(cx)
+                        .remote_connection()
+                        .and_then(|connection| connection.control_socket_path())
+                    {
+                        args.extend([
+                            "--control-path".into(),
+                            socket.to_string_lossy().to_string(),
+                        ]);
+                    }
                     for arg in ssh.args.iter().flatten() {
                         args.extend(["--ssh-arg".into(), arg.clone()]);
                     }

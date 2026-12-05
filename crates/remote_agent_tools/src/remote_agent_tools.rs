@@ -34,6 +34,7 @@ struct Server {
     ssh_args: Vec<String>,
     root: String,
     mirror: Option<String>,
+    control_path: Option<String>,
 }
 
 struct Out {
@@ -50,6 +51,7 @@ fn run(args: &[String]) {
         ssh_args: Vec::new(),
         root: String::new(),
         mirror: None,
+        control_path: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -60,6 +62,7 @@ fn run(args: &[String]) {
             "--port" => s.port = v,
             "--root" => s.root = v.unwrap_or_default().trim_end_matches('/').to_string(),
             "--mirror" => s.mirror = v,
+            "--control-path" => s.control_path = v,
             "--ssh-arg" => s.ssh_args.extend(v),
             _ => {}
         }
@@ -139,14 +142,20 @@ impl Server {
     fn ssh(&self, script: &str) -> Command {
         let mut c = Command::new("ssh");
         let home = std::env::var("HOME").unwrap_or_default();
-        c.args([
-            "-o", "BatchMode=yes",
-            "-o", "ControlMaster=auto",
-            "-o", &format!("ControlPath={home}/.ssh/zbridge-%C"),
-            "-o", "ControlPersist=10m",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ConnectTimeout=15",
-        ]);
+        c.args(["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ConnectTimeout=15"]);
+        match &self.control_path {
+            // Zed's own authenticated connection: never start a new master or authenticate.
+            Some(socket) => {
+                c.args(["-o", "ControlMaster=no", "-o", &format!("ControlPath={socket}")]);
+            }
+            None => {
+                c.args([
+                    "-o", "ControlMaster=auto",
+                    "-o", &format!("ControlPath={home}/.ssh/zbridge-%C"),
+                    "-o", "ControlPersist=10m",
+                ]);
+            }
+        }
         if let Some(p) = &self.port {
             c.args(["-p", p]);
         }
