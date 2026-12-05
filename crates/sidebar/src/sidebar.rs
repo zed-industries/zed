@@ -9,7 +9,8 @@ use agent_ui::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, terminal_title_prefix,
 };
 use agent_ui::thread_metadata_store::{
-    ThreadMetadata, ThreadMetadataStore, WorktreePaths, worktree_info_from_thread_paths,
+    ThreadMetadata, ThreadMetadataStore, ThreadTitleChanged, WorktreePaths,
+    worktree_info_from_thread_paths,
 };
 use agent_ui::threads_archive_view::{
     ThreadsArchiveView, ThreadsArchiveViewEvent, format_history_entry_timestamp,
@@ -25,7 +26,8 @@ use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
 use chrono::{DateTime, Utc};
 use editor::Editor;
 use feature_flags::{
-    AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
+    AcpBetaFeatureFlag, AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag,
+    FeatureFlagAppExt as _,
 };
 use gpui::{
     Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
@@ -65,6 +67,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use util::ResultExt as _;
 use util::path_list::PathList;
 use util::paths::PathExt as _;
+use workspace::notifications::NotifyTaskExt as _;
 use workspace::{
     CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
     MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
@@ -564,13 +567,9 @@ fn find_workspace_for_thread(
                 return false;
             }
 
-            thread.matches_remote_connection(
-                workspace
-                    .read(cx)
-                    .project()
-                    .read(cx)
-                    .remote_connection_options(cx),
-            )
+            let project = workspace.read(cx).project().read(cx);
+            !project.is_via_collab()
+                && thread.matches_remote_connection(project.remote_connection_options(cx))
         })
         .cloned()
 }
@@ -941,7 +940,7 @@ pub struct Sidebar {
     rename_target: Option<RenameTarget>,
     /// Threads in the database-backed regeneration path need their own loading
     /// state because they do not have a live `agent::Thread` to report it.
-    regenerating_titles: HashSet<ThreadId>,
+    regenerating_titles: HashMap<ThreadId, Task<()>>,
     /// Starting a rename must seed the current title into the title editor,
     /// so this prevents that BufferEdited event from being interpreted as user input.
     suppress_next_rename_edit: bool,
@@ -1026,8 +1025,17 @@ impl Sidebar {
                     this.subscribe_to_workspace(workspace, window, cx);
                     this.schedule_update_entries(false, cx);
                 }
-                MultiWorkspaceEvent::WorkspaceRemoved(_)
-                | MultiWorkspaceEvent::ProjectGroupsChanged => {
+                MultiWorkspaceEvent::WorkspaceRemoved(workspace_id) => {
+                    if this
+                        .active_entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.workspace().entity_id() == *workspace_id)
+                    {
+                        this.active_entry = None;
+                    }
+                    this.schedule_update_entries(false, cx);
+                }
+                MultiWorkspaceEvent::ProjectGroupsChanged => {
                     this.schedule_update_entries(false, cx);
                 }
             },
@@ -1056,6 +1064,23 @@ impl Sidebar {
 
         cx.observe(&ThreadMetadataStore::global(cx), |this, _store, cx| {
             this.schedule_update_entries(false, cx);
+        })
+        .detach();
+        cx.subscribe(
+            &ThreadMetadataStore::global(cx),
+            |this, _, event: &ThreadTitleChanged, cx| {
+                if event.stored_title.is_none()
+                    && this.regenerating_titles.remove(&event.thread_id).is_some()
+                {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        cx.on_release(|this, _| {
+            for (_, generation) in this.regenerating_titles.drain() {
+                generation.detach();
+            }
         })
         .detach();
 
@@ -1102,7 +1127,7 @@ impl Sidebar {
             active_entry: None,
             hovered_thread_index: None,
             rename_target: None,
-            regenerating_titles: HashSet::new(),
+            regenerating_titles: HashMap::default(),
             suppress_next_rename_edit: false,
 
             thread_last_accessed: HashMap::new(),
@@ -2759,7 +2784,7 @@ impl Sidebar {
             .map(|mw| {
                 mw.read(cx)
                     .workspaces_for_project_group(key, cx)
-                    .cloned()
+                    .map(Entity::downgrade)
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -2807,7 +2832,10 @@ impl Sidebar {
         .menu(move |window, cx| {
             let this = this.clone();
             let key = key.clone();
-            let open_workspaces = open_workspaces.clone();
+            let open_workspaces = open_workspaces
+                .iter()
+                .filter_map(WeakEntity::upgrade)
+                .collect::<Vec<_>>();
             let active_workspace = this
                 .read_with(cx, |sidebar, cx| {
                     sidebar
@@ -3698,19 +3726,17 @@ impl Sidebar {
                 if !title_editor.read(cx).is_focused(window) {
                     return;
                 }
-                let new_title = title_editor.read(cx).text(cx);
                 let Some(target) = self.rename_target else {
                     return;
                 };
-                if matches!(target, RenameTarget::Thread(_)) && new_title.is_empty() {
-                    return;
-                }
-                let new_title = SharedString::from(new_title);
                 match target {
                     RenameTarget::Thread(thread_id) => {
-                        self.apply_thread_rename(thread_id, new_title, window, cx);
+                        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                            store.edit_title(thread_id, title_editor, cx);
+                        });
                     }
                     RenameTarget::Terminal(terminal_id) => {
+                        let new_title = title_editor.read(cx).text(cx).into();
                         self.apply_terminal_rename(terminal_id, new_title, cx);
                     }
                 }
@@ -3722,37 +3748,60 @@ impl Sidebar {
         }
     }
 
-    fn apply_thread_rename(
-        &mut self,
+    fn sync_thread_rename(
+        &self,
         thread_id: ThreadId,
         title: SharedString,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &mut App,
     ) {
-        let mut found = false;
-        if let Some(multi_workspace) = self.multi_workspace.upgrade() {
-            let workspaces: Vec<_> = multi_workspace.read(cx).workspaces().cloned().collect();
-            for workspace in workspaces {
-                if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
-                    if let Some(view) = agent_panel
-                        .read(cx)
-                        .conversation_view_for_id(&thread_id, cx)
-                        && let Some(thread_view) = view.read(cx).root_thread_view()
-                    {
-                        thread_view.update(cx, |thread_view, cx| {
-                            thread_view.rename(title.clone(), window, cx);
-                        });
-                        found = true;
-                    }
-                }
-            }
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let open_view = multi_workspace.read(cx).workspaces().find_map(|workspace| {
+            let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
+            panel
+                .read(cx)
+                .conversation_view_for_id(&thread_id, cx)?
+                .read(cx)
+                .root_thread_view()
+        });
+        if let Some(view) = open_view {
+            view.update(cx, |view, cx| view.sync_renamed_title(title, window, cx));
+            return;
         }
 
-        if !found {
-            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                store.set_title_override(thread_id, title, cx);
-            });
+        let store = ThreadMetadataStore::global(cx);
+        let Some(metadata) = store.read(cx).entry(thread_id) else {
+            return;
+        };
+        let Some(session_id) = metadata.session_id.clone() else {
+            return;
+        };
+        let agent = Agent::from(metadata.agent_id.clone());
+        if agent.is_native() || !cx.has_flag::<AcpBetaFeatureFlag>() {
+            return;
         }
+        let workspace =
+            find_workspace_for_thread(multi_workspace.read(cx), metadata, cx).or_else(|| {
+                self.find_open_workspace_for_thread(metadata, cx)
+                    .map(|(_, workspace)| workspace)
+            });
+        let Some(workspace) = workspace else { return };
+        let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+            return;
+        };
+        let connections = panel.read(cx).connection_store().clone();
+        let server = agent.server(<dyn fs::Fs>::global(cx), ThreadStore::global(cx));
+        let entry = connections.update(cx, |connections, cx| {
+            connections.request_connection(agent, server, cx)
+        });
+        let connection = entry.read(cx).wait_for_connection();
+        store
+            .update(cx, |store, cx| {
+                store.sync_session_title(thread_id, session_id, title, connection, cx)
+            })
+            .detach_and_notify_err(workspace.downgrade(), window, cx);
     }
 
     fn apply_terminal_rename(
@@ -3783,8 +3832,15 @@ impl Sidebar {
     }
 
     fn finish_entry_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.rename_target.take().is_none() {
+        let Some(target) = self.rename_target.take() else {
             return false;
+        };
+        if let RenameTarget::Thread(thread_id) = target
+            && let Some(title) = ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.finish_title_edit(thread_id, &self.rename_editor, cx)
+            })
+        {
+            self.sync_thread_rename(thread_id, title, window, cx);
         }
         self.focus_handle.focus(window, cx);
         self.update_entries(cx);
@@ -4073,7 +4129,7 @@ impl Sidebar {
             return;
         };
 
-        if !self.regenerating_titles.insert(thread_id) {
+        if self.regenerating_titles.contains_key(&thread_id) {
             return;
         }
 
@@ -4086,7 +4142,7 @@ impl Sidebar {
 
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
+        let generation = cx.spawn(async move |this, cx| {
             let result: anyhow::Result<SharedString> = async {
                 let Some(db_thread) = load_task.await? else {
                     anyhow::bail!("Thread not found in database");
@@ -4118,15 +4174,16 @@ impl Sidebar {
             }
             .await;
 
+            let title = result.log_err();
             this.update(cx, |this, cx| {
                 this.regenerating_titles.remove(&thread_id);
-                match &result {
-                    Ok(title) => {
+                match title {
+                    Some(title) => {
                         ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                            store.set_generated_title(thread_id, title.clone(), cx);
+                            store.set_generated_title(thread_id, title, cx);
                         });
                     }
-                    Err(_) => {
+                    None => {
                         if let Some(workspace) = this.active_workspace(cx) {
                             Self::show_thread_title_toast(
                                 workspace,
@@ -4139,10 +4196,8 @@ impl Sidebar {
                 cx.notify();
             })
             .ok();
-
-            result.map(|_| ())
-        })
-        .detach_and_log_err(cx);
+        });
+        self.regenerating_titles.insert(thread_id, generation);
     }
 
     fn is_thread_active_in_workspace(
@@ -6533,7 +6588,7 @@ impl Sidebar {
         let title_generating = thread.is_title_generating
             || self
                 .regenerating_titles
-                .contains(&thread.metadata.thread_id);
+                .contains_key(&thread.metadata.thread_id);
 
         let thread_item = ThreadItem::new(id, title.clone())
             .base_bg(sidebar_bg)
@@ -8193,6 +8248,21 @@ impl WorkspaceSidebar for Sidebar {
 
     fn cycle_thread(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.cycle_thread_impl(forward, window, cx);
+    }
+
+    fn import_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An open switcher may be previewing another workspace, and its
+        // focus-loss handler would switch back once the modal takes focus,
+        // hiding the modal. Dismiss it first so it restores the original
+        // workspace and focus, then open the modal there.
+        if let Some(thread_switcher) = self.thread_switcher.clone() {
+            thread_switcher.update(cx, |thread_switcher, cx| thread_switcher.dismiss(cx));
+            cx.defer_in(window, |this, window, cx| {
+                this.show_thread_import_modal("action", window, cx);
+            });
+            return;
+        }
+        self.show_thread_import_modal("action", window, cx);
     }
 
     fn serialized_state(&self, _cx: &App) -> Option<String> {

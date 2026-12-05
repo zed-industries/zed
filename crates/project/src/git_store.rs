@@ -22,6 +22,7 @@ use buffer_diff::{
 use client::ProjectId;
 use collections::HashMap;
 pub use conflict_set::{ConflictRegion, ConflictSet, ConflictSetSnapshot, ConflictSetUpdate};
+use encoding_rs::{ISO_2022_JP, UTF_8, UTF_16BE, UTF_16LE};
 use file_content::{decode_text, encode_text};
 use fs::{Fs, RemoveOptions};
 use futures::{
@@ -40,9 +41,9 @@ use git::{
     repository::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
-        GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus,
-        Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
+        PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
+        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -51,15 +52,15 @@ use git::{
     },
 };
 use gpui::{
-    App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, SharedString,
-    Subscription, Task, TaskExt, WeakEntity,
+    App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, Global,
+    SharedString, Subscription, Task, TaskExt, WeakEntity,
 };
 use language::{
     Anchor, Buffer, BufferEvent, Capability, Language, LanguageRegistry,
     proto::{deserialize_version, serialize_version},
 };
 use parking_lot::Mutex;
-use paths::{config_dir, home_dir};
+use paths::home_dir;
 use pending_op::{PendingOp, PendingOpId, PendingOps, PendingOpsSummary};
 use postage::stream::Stream as _;
 use rpc::{
@@ -74,7 +75,7 @@ use std::{
     cell::RefCell,
     cmp::Ordering,
     collections::{BTreeSet, HashSet, VecDeque, hash_map::Entry},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     future::Future,
     mem,
     ops::Range,
@@ -614,20 +615,9 @@ impl language::File for IndexTextFile {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum GitAccess {
-    /// Either:
-    /// - the user owns `.git`
-    /// - the user doesn't own `.git`, but has both of:
-    ///   - OS-level read permissions
-    ///   - the directory is marked as safe (git config safe.directory)
-    Yes,
+struct GlobalGitConfigWritten;
 
-    /// The user is not the owner of `.git`, and one of the following is true:
-    /// - the directory is not marked as safe (git config safe.directory)
-    /// - the user does not have OS-level read permissions to `.git`
-    No,
-}
+impl Global for GlobalGitConfigWritten {}
 
 enum GitStoreState {
     Local {
@@ -1077,7 +1067,7 @@ impl GitStore {
             Box::new([])
         } else {
             [
-                config_dir().join("git/config"),
+                git_xdg_config_path(std::env::var_os("XDG_CONFIG_HOME")),
                 home_dir().join(".gitconfig"),
             ]
             .into_iter()
@@ -1190,6 +1180,11 @@ impl GitStore {
             this.set_diff_base(setting, cx);
             this.activate_parked_repositories_where_parking_disabled(cx);
         }));
+        _subscriptions.push(
+            cx.observe_global::<GlobalGitConfigWritten>(|git_store, cx| {
+                git_store.rescan_repositories(cx)
+            }),
+        );
 
         let diff_base_setting = ProjectSettings::get_global(cx).git.diff_base;
         GitStore {
@@ -1279,6 +1274,25 @@ impl GitStore {
 
     pub fn is_local(&self) -> bool {
         matches!(self.state, GitStoreState::Local { .. })
+    }
+
+    pub fn rescan_after_global_config_write(cx: &mut App) {
+        cx.set_global(GlobalGitConfigWritten);
+    }
+
+    fn rescan_repositories(&mut self, cx: &mut Context<Self>) {
+        let GitStoreState::Local { downstream, .. } = &self.state else {
+            return;
+        };
+        let updates_tx = downstream
+            .as_ref()
+            .map(|downstream| downstream.updates_tx.clone());
+        for repository in self.repositories.values() {
+            repository.update(cx, |repository, cx| {
+                repository.schedule_scan(updates_tx.clone(), cx);
+            });
+        }
+        cx.emit(GitStoreEvent::GlobalConfigurationUpdated);
     }
 
     fn set_active_repo_id(&mut self, repo_id: RepositoryId, cx: &mut Context<Self>) {
@@ -2331,9 +2345,19 @@ impl GitStore {
         let line_ending = buffer.line_ending();
         let version = version.unwrap_or(buffer.version());
         let buffer_id = buffer.remote_id();
+        let head_blame = blame_at_head(
+            repo.read(cx),
+            repo_path.clone(),
+            buffer,
+            content.clone(),
+            cx,
+        );
 
         let repo = repo.downgrade();
         cx.spawn(async move |_, cx| {
+            if let Some(blame) = head_blame.await? {
+                return Ok(Some(blame));
+            }
             let repository_state = repo
                 .update(cx, |repo, _| repo.repository_state.clone())?
                 .await
@@ -2356,6 +2380,27 @@ impl GitStore {
                 }
             }
         })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn blame_buffer_at_head(
+        &self,
+        buffer: &Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Blame>>> {
+        let buffer = buffer.read(cx);
+        let Some((repo, repo_path)) =
+            self.repository_and_path_for_buffer_id(buffer.remote_id(), cx)
+        else {
+            return Task::ready(Err(anyhow!("failed to find a git repository for buffer")));
+        };
+        blame_at_head(
+            repo.read(cx),
+            repo_path,
+            buffer,
+            buffer.as_rope().clone(),
+            cx,
+        )
     }
 
     pub fn get_permalink_to_line(
@@ -4712,7 +4757,8 @@ impl GitStore {
             .update(&mut cx, |repository, cx| {
                 repository.open_commit_buffer(None, this.read(cx).buffer_store.clone(), cx)
             })
-            .await?;
+            .await?
+            .context("opening the commit message buffer was canceled")?;
 
         let buffer_id = buffer.read_with(&cx, |buffer, _| buffer.remote_id());
         this.update(&mut cx, |this, cx| {
@@ -4894,7 +4940,7 @@ impl GitStore {
                 Some(repository.update(cx, |repo, _| repo.load_commit_template_text()))
             })
             .context("missing repository")?;
-        let template = rx.await??;
+        let template = rx.await.unwrap_or(Ok(None))?;
         Ok(proto::LoadCommitTemplateResponse {
             template: template.map(|t| t.template),
         })
@@ -6412,12 +6458,6 @@ impl RepositorySnapshot {
             .cloned()
     }
 
-    pub fn diff_stat_for_path(&self, path: &RepoPath) -> Option<DiffStat> {
-        self.statuses_by_path
-            .get(&PathKey(path.as_ref().clone()), ())
-            .and_then(|entry| entry.diff_stat)
-    }
-
     pub fn abs_path_to_repo_path(&self, abs_path: &Path) -> Option<RepoPath> {
         Self::abs_path_to_repo_path_inner(&self.work_directory_abs_path, abs_path, self.path_style)
     }
@@ -6649,7 +6689,7 @@ impl Repository {
                     cx,
                 )
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|err| format!("{err:#}"))
             })
             .shared();
         self.job_sender.close_channel();
@@ -7122,10 +7162,6 @@ impl Repository {
         self.snapshot.status()
     }
 
-    pub fn diff_stat_for_path(&self, path: &RepoPath) -> Option<DiffStat> {
-        self.snapshot.diff_stat_for_path(path)
-    }
-
     pub fn cached_stash(&self) -> GitStash {
         self.snapshot.stash_entries.clone()
     }
@@ -7158,10 +7194,10 @@ impl Repository {
         languages: Option<Arc<LanguageRegistry>>,
         buffer_store: Entity<BufferStore>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<Entity<Buffer>>> {
+    ) -> Task<Result<Option<Entity<Buffer>>>> {
         let id = self.id;
         if let Some(buffer) = self.commit_message_buffer.clone() {
-            return Task::ready(Ok(buffer));
+            return Task::ready(Ok(Some(buffer)));
         }
         let this = cx.weak_entity();
 
@@ -7207,7 +7243,7 @@ impl Repository {
             },
         );
 
-        cx.spawn(|_, _: &mut AsyncApp| async move { rx.await? })
+        cx.background_spawn(async move { rx.await.map_or(Ok(None), |buffer| buffer.map(Some)) })
     }
 
     fn open_local_commit_buffer(
@@ -10847,18 +10883,16 @@ impl Repository {
         ids
     }
 
-    pub fn access(&mut self, _cx: &App) -> oneshot::Receiver<GitAccess> {
-        self.send_job("access", None, move |git_repo, _cx| async move {
-            match git_repo {
+    pub fn access(&self, cx: &App) -> Task<Result<GitAccess>> {
+        let repository_state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            match repository_state.await.map_err(|error| anyhow!(error))? {
                 // TODO: Correctly handle remote repositories, where the user
                 // that's running the Zed remote may not own the `.git/`
                 // directory. For now we just return `GitAccess::Yes` so that
                 // remoting continues working as expected.
-                RepositoryState::Remote(..) => GitAccess::Yes,
-                RepositoryState::Local(state) => match state.backend.check_access().await {
-                    Ok(_) => GitAccess::Yes,
-                    Err(_) => GitAccess::No,
-                },
+                RepositoryState::Remote(..) => Ok(GitAccess::Yes),
+                RepositoryState::Local(state) => state.backend.check_access().await,
             }
         })
     }
@@ -11841,6 +11875,15 @@ async fn append_pattern_to_ignore_file(
     .await
 }
 
+fn git_xdg_config_path(xdg_config_home: Option<OsString>) -> PathBuf {
+    xdg_config_home
+        .filter(|config_home| !config_home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"))
+        .join("git")
+        .join("config")
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl Repository {
     pub fn set_branch_list_for_test(&mut self, branches: Vec<Branch>, cx: &mut Context<Self>) {
@@ -11856,6 +11899,130 @@ impl Repository {
                 CommitDataState::Loading(_) => None,
             })
             .collect()
+    }
+}
+
+fn blame_at_head(
+    repo: &Repository,
+    repo_path: RepoPath,
+    buffer: &Buffer,
+    content: Rope,
+    cx: &App,
+) -> Task<Result<Option<Blame>>> {
+    if buffer.encoding() == UTF_8 && !buffer.has_bom() {
+        return Task::ready(Ok(None));
+    }
+    let is_untracked = repo
+        .status_for_path(&repo_path)
+        .is_some_and(|entry| entry.status.is_untracked());
+    let Some(head_sha) = repo
+        .head_commit
+        .as_ref()
+        .map(|commit| commit.sha.clone())
+        .filter(|_| !is_untracked)
+    else {
+        return Task::ready(Ok(None));
+    };
+    let repository_state = repo.repository_state.clone();
+
+    cx.background_spawn(async move {
+        let revision: Oid = head_sha.parse()?;
+        let RepositoryState::Local(LocalRepositoryState { backend, .. }) =
+            repository_state.await.map_err(|err| anyhow!(err))?
+        else {
+            return Ok(None);
+        };
+        let Some(mut head) = backend
+            .load_textconv_revision(format!("{revision}:{}", repo_path.as_unix_str()))
+            .await
+            .ok()
+            .and_then(|content| decode_text(content).ok())
+        else {
+            return Ok(None);
+        };
+        if [ISO_2022_JP, UTF_16LE, UTF_16BE].contains(&head.encoding) {
+            return Ok(None);
+        }
+        if backend
+            .has_filter_or_ident_attribute(repo_path.clone())
+            .await
+            .log_err()
+            .unwrap_or(true)
+        {
+            return Ok(None);
+        }
+        if head.text.is_empty() {
+            return Ok(Some(Blame::default()));
+        }
+        text::LineEnding::normalize(&mut head.text);
+        let is_unchanged = content.chunks().equals_str(&head.text);
+
+        let Some(blame) = backend
+            .blame_at_revision(repo_path.clone(), revision)
+            .await
+            .with_context(|| format!("Failed to blame {:?}", repo_path.as_ref()))
+            .log_err()
+        else {
+            return Ok(None);
+        };
+        let buffer_text = (!is_unchanged).then(|| content.to_string());
+        let entries =
+            map_head_blame_through_diff(blame.entries, &head.text, buffer_text.as_deref());
+        Ok(entries.map(|entries| Blame { entries, ..blame }))
+    })
+}
+
+fn map_head_blame_through_diff(
+    head_entries: Vec<git::blame::BlameEntry>,
+    head_text: &str,
+    buffer_text: Option<&str>,
+) -> Option<Vec<git::blame::BlameEntry>> {
+    let head_row_count = head_text.split_inclusive('\n').count() as u32;
+    if head_entries.iter().map(|entry| entry.range.end).max() != Some(head_row_count) {
+        return None;
+    }
+    let Some(buffer_text) = buffer_text else {
+        return Some(head_entries);
+    };
+
+    let mut mapped = Vec::new();
+    let mut entry_ix = 0;
+    let mut head_row = 0;
+    let mut buffer_row = 0;
+    let mut keep_rows = |head_rows: Range<u32>, buffer_start: u32| {
+        while let Some(entry) = head_entries.get(entry_ix) {
+            let start = entry.range.start.max(head_rows.start);
+            let end = entry.range.end.min(head_rows.end);
+            if start < end {
+                mapped.push(git::blame::BlameEntry {
+                    range: start - head_rows.start + buffer_start
+                        ..end - head_rows.start + buffer_start,
+                    ..blame_entry_for_rows(entry, start..end)
+                });
+            }
+            if entry.range.end > head_rows.end {
+                break;
+            }
+            entry_ix += 1;
+        }
+    };
+    for (head_rows, buffer_rows) in buffer_diff::changed_row_ranges(head_text, buffer_text) {
+        keep_rows(head_row..head_rows.start, buffer_row);
+        head_row = head_rows.end;
+        buffer_row = buffer_rows.end;
+    }
+    keep_rows(head_row..head_row_count, buffer_row);
+    Some(mapped)
+}
+
+fn blame_entry_for_rows(
+    entry: &git::blame::BlameEntry,
+    rows: Range<u32>,
+) -> git::blame::BlameEntry {
+    git::blame::BlameEntry {
+        original_line_number: entry.original_line_number + (rows.start - entry.range.start),
+        range: rows,
+        ..entry.clone()
     }
 }
 
@@ -11877,6 +12044,119 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
+    }
+
+    fn head_blame(ranges: &[(u8, std::ops::Range<u32>)]) -> Vec<git::blame::BlameEntry> {
+        ranges
+            .iter()
+            .map(|(commit, range)| git::blame::BlameEntry {
+                sha: Oid::from_bytes(&[*commit; 20]).unwrap(),
+                range: range.clone(),
+                original_line_number: range.start + 1,
+                author: None,
+                author_mail: None,
+                author_time: None,
+                author_tz: None,
+                committer_name: None,
+                committer_email: None,
+                committer_time: None,
+                committer_tz: None,
+                summary: None,
+                previous: None,
+                filename: String::new(),
+                boundary: false,
+            })
+            .collect()
+    }
+
+    fn map_blame(
+        head_text: &str,
+        buffer_text: Option<&str>,
+        blame: &[(u8, std::ops::Range<u32>)],
+    ) -> Option<Vec<(u8, std::ops::Range<u32>)>> {
+        map_head_blame_through_diff(head_blame(blame), head_text, buffer_text).map(commit_rows)
+    }
+
+    fn commit_rows(entries: Vec<git::blame::BlameEntry>) -> Vec<(u8, std::ops::Range<u32>)> {
+        entries
+            .into_iter()
+            .map(|entry| (entry.sha.as_bytes()[0], entry.range))
+            .collect()
+    }
+
+    #[test]
+    fn test_map_head_blame_through_diff() {
+        let head = "a\nb\nc\nd\n";
+        let blame = [(1, 0..2), (2, 2..3), (3, 3..4)];
+
+        assert_eq!(
+            map_blame(head, None, &blame),
+            Some(vec![(1, 0..2), (2, 2..3), (3, 3..4)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nB\nc\nd\n"), &blame),
+            Some(vec![(1, 0..1), (2, 2..3), (3, 3..4)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nb\nx\ny\nc\nd\n"), &blame),
+            Some(vec![(1, 0..2), (2, 4..5), (3, 5..6)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nd\n"), &blame),
+            Some(vec![(1, 0..1), (3, 1..2)])
+        );
+        assert_eq!(
+            map_blame(head, Some("A\nb\nc\nd\n"), &blame),
+            Some(vec![(1, 1..2), (2, 2..3), (3, 3..4)])
+        );
+        assert_eq!(
+            map_blame(head, Some("x\na\nb\nc\nd\n"), &blame),
+            Some(vec![(1, 1..3), (2, 3..4), (3, 4..5)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nb\nc\nD\n"), &blame),
+            Some(vec![(1, 0..2), (2, 2..3)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nb\nc\n"), &blame),
+            Some(vec![(1, 0..2), (2, 2..3)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nb\nc\nd\ne\n"), &blame),
+            Some(vec![(1, 0..2), (2, 2..3), (3, 3..4)])
+        );
+        assert_eq!(
+            map_blame(head, Some("a\nb\nc\nd"), &blame),
+            Some(vec![(1, 0..2), (2, 2..3)])
+        );
+        assert_eq!(
+            map_blame("a\nb\nc\nd", Some(head), &blame),
+            Some(vec![(1, 0..2), (2, 2..3)])
+        );
+        assert_eq!(
+            map_blame("a\nb\nc\nd", None, &blame),
+            Some(vec![(1, 0..2), (2, 2..3), (3, 3..4)])
+        );
+        assert_eq!(
+            map_blame("a\nb\nc\nd", Some("a\nb\nc\nd\ne"), &blame),
+            Some(vec![(1, 0..2), (2, 2..3)])
+        );
+        assert_eq!(map_blame(head, Some("\n"), &blame), Some(vec![]));
+        assert_eq!(map_blame(head, Some(""), &blame), Some(vec![]));
+        assert_eq!(
+            map_head_blame_through_diff(head_blame(&[(1, 0..4)]), head, Some("b\nX\nd\n"))
+                .unwrap()
+                .into_iter()
+                .map(|entry| (entry.range, entry.original_line_number))
+                .collect::<Vec<_>>(),
+            [(0..1, 2), (2..3, 4)]
+        );
+
+        for buffer_text in [None, Some("a\nB\nc\nd\n")] {
+            assert_eq!(map_blame(head, buffer_text, &[(1, 0..5)]), None);
+            assert_eq!(map_blame(head, buffer_text, &[(1, 0..3)]), None);
+            assert_eq!(map_blame(head, buffer_text, &[]), None);
+        }
     }
 
     #[gpui::test]
@@ -13845,6 +14125,105 @@ mod tests {
         ]));
 
         assert_eq!(coalesced, repo_paths(&["src", "tests/test.rs"]));
+    }
+
+    #[gpui::test]
+    async fn test_rescan_after_global_config_write(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({
+                ".git": {},
+                "a.txt": "a",
+            }),
+        )
+        .await;
+        let projects = [
+            Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await,
+            Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await,
+        ];
+        cx.run_until_parked();
+        let repositories = projects.each_ref().map(|project| {
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap())
+        });
+        let statuses = |cx: &mut TestAppContext| {
+            repositories.each_ref().map(|repository| {
+                repository.read_with(cx, |repository, _| {
+                    repository
+                        .status()
+                        .map(|entry| entry.status)
+                        .collect::<Vec<_>>()
+                })
+            })
+        };
+        assert_eq!(
+            statuses(cx),
+            [[FileStatus::Untracked], [FileStatus::Untracked]]
+        );
+
+        fs.with_git_state(Path::new(util::path!("/project/.git")), false, |state| {
+            state
+                .head_contents
+                .insert(repo_path("a.txt"), b"a".to_vec());
+            state
+                .index_contents
+                .insert(repo_path("a.txt"), b"a".to_vec());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            statuses(cx),
+            [[FileStatus::Untracked], [FileStatus::Untracked]]
+        );
+
+        cx.update(GitStore::rescan_after_global_config_write);
+        cx.run_until_parked();
+        assert_eq!(statuses(cx), [Vec::new(), Vec::new()]);
+    }
+
+    #[gpui::test]
+    async fn test_open_commit_buffer_when_repository_fails_to_open(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({
+                ".git": "gitdir: ./missing\n",
+                "a.txt": "a",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let buffer_store = project.read_with(cx, |project, _| project.buffer_store().clone());
+        let buffer = repository
+            .update(cx, |repository, cx| {
+                repository.open_commit_buffer(None, buffer_store, cx)
+            })
+            .await
+            .unwrap();
+        assert_eq!(buffer, None);
+    }
+
+    #[test]
+    fn test_git_xdg_config_path() {
+        let default_path = home_dir().join(".config").join("git").join("config");
+        assert_eq!(
+            [
+                Some(OsString::from(util::path!("/xdg"))),
+                Some(OsString::new()),
+                None,
+            ]
+            .map(git_xdg_config_path),
+            [
+                Path::new(util::path!("/xdg")).join("git").join("config"),
+                default_path.clone(),
+                default_path,
+            ],
+        );
     }
 
     #[test]

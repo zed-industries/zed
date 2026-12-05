@@ -1069,6 +1069,29 @@ impl AgentThreadEntry {
         }
     }
 
+    fn images(&self) -> Vec<&Arc<gpui::Image>> {
+        match self {
+            Self::UserMessage(message) => message.content.images().collect(),
+            Self::AssistantMessage(message) => message
+                .chunks
+                .iter()
+                .flat_map(|chunk| {
+                    let (AssistantMessageChunk::Message { block, .. }
+                    | AssistantMessageChunk::Thought { block, .. }) = chunk;
+                    block.images()
+                })
+                .collect(),
+            Self::SessionMessage(message) => message.content.images().collect(),
+            Self::ToolCall(call) => call
+                .content()
+                .iter()
+                .filter_map(|content| Some(content.image()?.0))
+                .collect(),
+            Self::ContextCompaction(compaction) => compaction.summary.images().collect(),
+            Self::Elicitation(_) => Vec::new(),
+        }
+    }
+
     pub fn to_markdown(&self, cx: &App) -> String {
         match self {
             Self::UserMessage(message) => message.to_markdown(cx),
@@ -2280,6 +2303,10 @@ impl MessageContent {
 
     pub fn markdowns(&self) -> impl Iterator<Item = &Entity<Markdown>> {
         self.blocks().filter_map(|block| block.markdown())
+    }
+
+    fn images(&self) -> impl Iterator<Item = &Arc<gpui::Image>> {
+        self.blocks().filter_map(|block| Some(block.image()?.0))
     }
 
     pub fn visible_content(&self, cx: &App) -> bool {
@@ -3895,6 +3922,11 @@ pub struct AcpThread {
     /// reveal text gradually without changing the authoritative message.
     streaming_text_buffer: Option<StreamingTextBuffer>,
     idle_sleep_prevention: IdleSleepPrevention,
+    /// One GPUI asset claim per image ID that has entered `entries`. Replaced images keep
+    /// their claim until truncation or release.
+    image_claims: HashMap<u64, Arc<gpui::Image>>,
+    /// Number of leading entries whose images `NewEntry` has claimed.
+    claimed_entry_count: usize,
 }
 
 enum IdleSleepPrevention {
@@ -4162,14 +4194,20 @@ impl AcpThread {
                     }
                     this.update_idle_sleep_prevention(cx);
                 }
+                AcpThreadEvent::NewEntry => {
+                    // One update can push several entries before this handler runs.
+                    for ix in this.claimed_entry_count..this.entries.len() {
+                        this.claim_images(ix, cx);
+                    }
+                    this.claimed_entry_count = this.entries.len();
+                }
+                AcpThreadEvent::EntryUpdated(ix) => this.claim_images(*ix, cx),
                 AcpThreadEvent::PromptUpdated
                 | AcpThreadEvent::ActivityConfirmedIdle
                 | AcpThreadEvent::SubmissionUpdated(_)
-                | AcpThreadEvent::NewEntry
                 | AcpThreadEvent::TitleUpdated
                 | AcpThreadEvent::NoticesUpdated
                 | AcpThreadEvent::TokenUsageUpdated(_)
-                | AcpThreadEvent::EntryUpdated(_)
                 | AcpThreadEvent::Retry(_)
                 | AcpThreadEvent::SubagentSpawned(_)
                 | AcpThreadEvent::SubagentAssociationUpdated
@@ -4184,6 +4222,12 @@ impl AcpThread {
                 | AcpThreadEvent::ConfigOptionsUpdated(_)
                 | AcpThreadEvent::WorkingDirectoriesUpdated => {}
             });
+        cx.on_release(|this, cx| {
+            for (_, image) in this.image_claims.drain() {
+                image.release_asset(cx);
+            }
+        })
+        .detach();
 
         let receipt_submissions = connection.receipt_submissions(&session_id, cx);
         Self {
@@ -4242,6 +4286,8 @@ impl AcpThread {
             ui_scroll_position: None,
             streaming_text_buffer: None,
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
+            image_claims: HashMap::default(),
+            claimed_entry_count: 0,
         }
     }
 
@@ -6150,6 +6196,18 @@ impl AcpThread {
         })
     }
 
+    fn claim_images(&mut self, ix: usize, cx: &mut App) {
+        let Some(entry) = self.entries.get(ix) else {
+            return;
+        };
+        for image in entry.images() {
+            self.image_claims.entry(image.id()).or_insert_with(|| {
+                image.claim_asset(cx);
+                image.clone()
+            });
+        }
+    }
+
     fn push_entry(&mut self, entry: AgentThreadEntry, cx: &mut Context<Self>) {
         self.flush_streaming_text(cx);
         self.entries.push(entry);
@@ -6167,6 +6225,16 @@ impl AcpThread {
             })
             .collect::<Vec<_>>();
         self.entries.truncate(index);
+        self.claimed_entry_count = self.claimed_entry_count.min(index);
+        let images = self
+            .entries
+            .iter()
+            .flat_map(AgentThreadEntry::images)
+            .map(|image| image.id())
+            .collect::<HashSet<_>>();
+        for (_, image) in self.image_claims.extract_if(|id, _| !images.contains(id)) {
+            image.release_asset(cx);
+        }
         for id in removed_requests {
             self.resolve_permission_request(id, RequestPermissionOutcome::Cancelled, cx);
         }
@@ -6329,17 +6397,29 @@ impl AcpThread {
         }
     }
 
-    pub fn can_set_title(&mut self, cx: &mut Context<Self>) -> bool {
-        self.connection.set_title(self.session_id(), cx).is_some()
-    }
-
     pub fn set_title(&mut self, title: SharedString, cx: &mut Context<Self>) -> Task<Result<()>> {
         let had_provisional = self.provisional_title.take().is_some();
         if self.session_info.title.as_ref() != Some(&title) {
             self.session_info.title = Some(title.clone());
             cx.emit(AcpThreadEvent::TitleUpdated);
-            if let Some(set_title) = self.connection.set_title(self.session_id(), cx) {
-                return set_title.run(title, cx);
+            if let Some(request) = self
+                .connection
+                .set_title(self.session_id(), title.clone(), cx)
+            {
+                return cx.spawn(async move |thread, cx| {
+                    let stored = request.await?;
+                    if stored != title {
+                        thread.update(cx, |thread, cx| {
+                            if thread.session_info.title.as_ref() == Some(&title) {
+                                thread.update_session_info(
+                                    acp_v2::SessionInfoUpdate::new().title(stored.to_string()),
+                                    cx,
+                                );
+                            }
+                        })?;
+                    }
+                    Ok(())
+                });
             }
         } else if had_provisional {
             cx.emit(AcpThreadEvent::TitleUpdated);
@@ -8873,7 +8953,7 @@ mod tests {
     use futures::stream::StreamExt as _;
     use futures::{channel::mpsc, future::LocalBoxFuture, select};
     use gpui::UpdateGlobal as _;
-    use gpui::{App, AsyncApp, TaskExt as _, TestAppContext, WeakEntity};
+    use gpui::{App, AsyncApp, TaskExt as _, TestAppContext, VisualTestContext, WeakEntity};
     use indoc::indoc;
     use project::{AgentId, FakeFs};
     use rand::{distr, prelude::*};
@@ -10135,6 +10215,60 @@ mod tests {
                 "Unknown content type is not supported."
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_threads_release_image_claims(cx: &mut TestAppContext) {
+        init_test(cx);
+        let first = new_test_thread(cx).await;
+        let second = new_test_thread(cx).await;
+        let cx = cx.add_empty_window();
+        let set_message = |thread: &Entity<AcpThread>,
+                           content: Option<Vec<acp_v2::ContentBlock>>,
+                           cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                let message = acp_v2::AgentMessage::new("answer").content(content);
+                thread.upsert_assistant_message(message, cx).unwrap();
+                only_keyed_message(thread).1.images().next().cloned()
+            })
+        };
+        let image = set_message(&first, Some(vec![message_test_image()]), cx).expect("image");
+        let is_cached = |cx: &mut VisualTestContext| cx.read(|cx| image.is_asset_cached(cx));
+        cx.update(|window, cx| image.clone().get_render_image(window, cx));
+
+        set_message(&second, Some(vec!["text".into()]), cx);
+        set_message(&second, Some(vec![message_test_image()]), cx);
+        first.update(cx, |thread, cx| thread.truncate_entries(0, cx));
+        assert!(is_cached(cx), "the second thread still has the image");
+
+        set_message(&second, None, cx);
+        drop(second);
+        cx.update(|_, _| {});
+        assert!(!is_cached(cx), "released with the second thread");
+
+        set_message(&first, Some(vec![message_test_image()]), cx);
+        cx.update(|window, cx| image.clone().get_render_image(window, cx));
+        first.update(cx, |thread, cx| thread.truncate_entries(0, cx));
+        assert!(!is_cached(cx), "truncation releases the image");
+    }
+
+    #[gpui::test]
+    async fn test_claims_images_of_entries_pushed_in_one_update(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let cx = cx.add_empty_window();
+        let image = thread.update(cx, |thread, cx| {
+            thread.push_user_content_block(None, message_test_image(), cx);
+            thread.push_assistant_content_block("reply".into(), false, cx);
+            thread.entries[0].images()[0].clone()
+        });
+        cx.update(|window, cx| image.clone().get_render_image(window, cx));
+        thread.update(cx, |thread, cx| thread.truncate_entries(1, cx));
+        assert!(cx.read(|cx| image.is_asset_cached(cx)));
+
+        drop(thread);
+        cx.update(|_, _| {});
+        assert!(!cx.read(|cx| image.is_asset_cached(cx)));
     }
 
     #[gpui::test]
@@ -22118,26 +22252,15 @@ mod tests {
         fn set_title(
             &self,
             _session_id: &acp_v2::SessionId,
-            _cx: &App,
-        ) -> Option<Rc<dyn AgentSessionSetTitle>> {
-            Some(Rc::new(FakeAgentSessionSetTitle {
-                calls: self.set_title_calls.clone(),
-            }))
+            title: SharedString,
+            _cx: &mut App,
+        ) -> Option<Task<Result<SharedString>>> {
+            self.set_title_calls.borrow_mut().push(title.clone());
+            Some(Task::ready(Ok(title)))
         }
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
-        }
-    }
-
-    struct FakeAgentSessionSetTitle {
-        calls: Rc<RefCell<Vec<SharedString>>>,
-    }
-
-    impl AgentSessionSetTitle for FakeAgentSessionSetTitle {
-        fn run(&self, title: SharedString, _cx: &mut App) -> Task<Result<()>> {
-            self.calls.borrow_mut().push(title);
-            Task::ready(Ok(()))
         }
     }
 

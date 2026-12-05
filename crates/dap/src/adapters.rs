@@ -10,7 +10,7 @@ pub use github_releases::latest_github_release;
 use gpui::{AsyncApp, SharedString};
 pub use http_client::HttpClient;
 use language::{LanguageName, LanguageToolchainStore};
-use node_runtime::NodeRuntime;
+use managed_resources::ManagedResourceStore;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::WorktreeId;
@@ -32,7 +32,10 @@ pub trait DapDelegate: Send + Sync + 'static {
     fn worktree_id(&self) -> WorktreeId;
     fn worktree_root_path(&self) -> &Path;
     fn http_client(&self) -> Arc<dyn HttpClient>;
-    fn node_runtime(&self) -> NodeRuntime;
+    fn managed_resources(&self) -> gpui::Entity<ManagedResourceStore>;
+    fn resource_permission_source(&self) -> Option<gpui::EntityId> {
+        None
+    }
     fn toolchain_store(&self) -> Arc<dyn LanguageToolchainStore>;
     fn fs(&self) -> Arc<dyn Fs>;
     fn output_to_console(&self, msg: String);
@@ -393,6 +396,10 @@ pub trait DebugAdapter: 'static + Send + Sync {
     fn prefer_thread_name(&self) -> bool {
         false
     }
+
+    fn keep_session_on_last_child_exit(&self, _config: &serde_json::Value) -> bool {
+        false
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -416,6 +423,10 @@ impl DebugAdapter for FakeAdapter {
 
     fn dap_schema(&self) -> serde_json::Value {
         serde_json::Value::Null
+    }
+
+    fn keep_session_on_last_child_exit(&self, config: &serde_json::Value) -> bool {
+        config.get("keepSessionOnLastChildExit") == Some(&serde_json::Value::Bool(true))
     }
 
     async fn request_kind(

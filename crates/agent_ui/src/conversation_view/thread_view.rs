@@ -51,7 +51,7 @@ use ui::{
 };
 use url::Url;
 use util::markdown::source_position_from_fragment;
-use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME};
+use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME, notifications::NotifyTaskExt as _};
 
 use super::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
@@ -746,6 +746,7 @@ pub struct ThreadView {
     pub entry_view_state: Entity<EntryViewState>,
     pub title_editor: Entity<Editor>,
     title_editor_sync_version: Option<(gpui::EntityId, clock::Global)>,
+    title_edited: bool,
     pub config_options_view: Option<Entity<ConfigOptionsView>>,
     pub mode_selector: Option<Entity<ModeSelector>>,
     pub model_selector: Option<Entity<ModelSelectorPopover>>,
@@ -1167,6 +1168,41 @@ impl ThreadView {
             (editor, version)
         };
 
+        if parent_session_id.is_none()
+            && let Some(store) = ThreadMetadataStore::try_global(cx)
+        {
+            subscriptions.push(cx.subscribe_in(
+                &store,
+                window,
+                |this,
+                 store,
+                 event: &crate::thread_metadata_store::ThreadTitleChanged,
+                 window,
+                 cx| {
+                    if event.thread_id != this.root_thread_id {
+                        return;
+                    }
+                    let Some(metadata) = store.read(cx).entry(event.thread_id) else {
+                        return;
+                    };
+                    let display_title = metadata.display_title();
+                    if let Some(title) = &event.stored_title {
+                        if metadata.title.as_ref() == Some(title) {
+                            this.thread.update(cx, |thread, cx| {
+                                thread.update_session_info(
+                                    acp_v2::SessionInfoUpdate::new().title(title.to_string()),
+                                    cx,
+                                );
+                            });
+                        }
+                    } else if let Some(thread) = this.as_native_thread(cx) {
+                        thread.update(cx, |thread, cx| thread.cancel_title_generation(cx));
+                    }
+                    this.sync_title_editor(display_title, window, cx);
+                },
+            ));
+        }
+
         subscriptions.push(cx.subscribe_in(
             &entry_view_state,
             window,
@@ -1296,6 +1332,7 @@ impl ThreadView {
             entry_view_state,
             title_editor,
             title_editor_sync_version,
+            title_edited: false,
             config_options_view,
             mode_selector,
             model_selector,
@@ -3353,7 +3390,13 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.title_editor.read(cx).text(cx) == title {
+        if self.title_editor.read(cx).text(cx) == title
+            || ThreadMetadataStore::try_global(cx).is_some_and(|store| {
+                store
+                    .read(cx)
+                    .is_editing_title(self.root_thread_id, &self.title_editor)
+            })
+        {
             return;
         }
         self.title_editor_sync_version = self.title_editor.update(cx, |editor, cx| {
@@ -3371,7 +3414,7 @@ impl ThreadView {
     ) {
         match event {
             EditorEvent::BufferEdited => {
-                if !title_editor.read(cx).is_focused(window) {
+                if self.is_subagent() || !title_editor.read(cx).is_focused(window) {
                     return;
                 }
 
@@ -3380,44 +3423,66 @@ impl ThreadView {
                 if version.is_some() && version == self.title_editor_sync_version {
                     return;
                 }
-                let new_title = title_editor.read(cx).text(cx);
-                if new_title.is_empty() {
-                    return;
+                self.title_edited = true;
+                if let Some(store) = ThreadMetadataStore::try_global(cx) {
+                    store.update(cx, |store, cx| {
+                        store.edit_title(self.root_thread_id, title_editor, cx);
+                    });
                 }
-                self.apply_renamed_title(SharedString::from(new_title), cx);
             }
             EditorEvent::Blurred => {
+                let store = ThreadMetadataStore::try_global(cx)
+                    .filter(|store| store.read(cx).entry(self.root_thread_id).is_some());
+                if std::mem::take(&mut self.title_edited) {
+                    let title = if let Some(store) = &store {
+                        store.update(cx, |store, cx| {
+                            store.finish_title_edit(self.root_thread_id, title_editor, cx)
+                        })
+                    } else {
+                        let title = title_editor.read(cx).text(cx);
+                        (!title.is_empty()).then(|| title.into())
+                    };
+                    if let Some(title) = title {
+                        self.sync_renamed_title(title, window, cx);
+                    }
+                }
                 if title_editor.read(cx).text(cx).is_empty() {
-                    self.sync_title_editor(DEFAULT_THREAD_TITLE.into(), window, cx);
+                    let title = store
+                        .and_then(|store| store.read(cx).entry(self.root_thread_id)?.title())
+                        .or_else(|| self.thread.read(cx).title())
+                        .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
+                    self.sync_title_editor(title, window, cx);
                 }
             }
             _ => {}
         }
     }
 
-    /// Renames the thread, mirroring the editor text and persisting the new
-    /// title. Used by callers outside of the title editor (e.g. the sidebar's
-    /// inline rename) so that they go through the same persistence path as
-    /// the in-thread title editor.
-    pub fn rename(&mut self, title: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_title_editor(title.clone(), window, cx);
-        self.apply_renamed_title(title, cx);
-    }
-
-    fn apply_renamed_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
-        if let Some(store) = ThreadMetadataStore::try_global(cx)
-            && !self.is_subagent()
-        {
-            let thread_id = self.root_thread_id;
-            store.update(cx, |store, cx| {
-                store.set_title_override(thread_id, title.clone(), cx);
-            });
+    pub fn sync_renamed_title(&self, title: SharedString, window: &mut Window, cx: &mut App) {
+        if self.is_subagent() {
+            return;
         }
-        self.thread.update(cx, |thread, cx| {
-            if thread.can_set_title(cx) {
-                thread.set_title(title, cx).detach_and_log_err(cx);
-            }
-        });
+        let connection = self.thread.read(cx).connection().clone();
+        if self.as_native_thread(cx).is_none()
+            && let Some(store) = ThreadMetadataStore::try_global(cx)
+            && store.read(cx).entry(self.root_thread_id).is_some()
+        {
+            store
+                .update(cx, |store, cx| {
+                    store.sync_session_title(
+                        self.root_thread_id,
+                        self.session_id.clone(),
+                        title,
+                        std::future::ready(Ok(AgentConnectedState { connection })),
+                        cx,
+                    )
+                })
+                .detach_and_notify_err(self.workspace.clone(), window, cx);
+        } else {
+            self.thread
+                .update(cx, |thread, cx| thread.set_title(title, cx))
+                .detach_and_notify_err(self.workspace.clone(), window, cx);
+        }
     }
 
     pub fn cancel_editing(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -9696,6 +9761,37 @@ impl ThreadView {
         })
         .command_slot(command_element);
 
+        let terminal_content = terminal_view.filter(|_| is_expanded).map(|terminal_view| {
+            let element = if terminal_view
+                .read(cx)
+                .content_mode(window, cx)
+                .is_scrollable()
+            {
+                div()
+                    .h(rems(18. + TERMINAL_CONTENT_TOP_PADDING))
+                    .child(terminal_view)
+                    .into_any_element()
+            } else {
+                terminal_view.into_any_element()
+            };
+
+            div()
+                .border_t_1()
+                .when(tool_failed || command_failed, |card| card.border_dashed())
+                .border_color(border_color)
+                .rounded_b_md()
+                .text_ui_sm(cx)
+                .h_full()
+                .child(
+                    div()
+                        .on_action(cx.listener(|_this, _: &NewTerminal, window, cx| {
+                            window.dispatch_action(NewThread.boxed_clone(), cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(element),
+                )
+        });
+
         v_flex()
             .when(layout == ToolCallLayout::Standalone, |this| {
                 this.my_1p5()
@@ -9706,39 +9802,23 @@ impl ThreadView {
                     .rounded_md()
             })
             .overflow_hidden()
-            .child(header)
-            .when(is_expanded && terminal_view.is_some(), |this| {
-                this.child(
-                    div()
-                        .border_t_1()
-                        .when(tool_failed || command_failed, |card| card.border_dashed())
-                        .border_color(border_color)
-                        .rounded_b_md()
-                        .text_ui_sm(cx)
-                        .h_full()
-                        .children(terminal_view.map(|terminal_view| {
-                            let element = if terminal_view
-                                .read(cx)
-                                .content_mode(window, cx)
-                                .is_scrollable()
-                            {
-                                div()
-                                    .h(rems(18. + TERMINAL_CONTENT_TOP_PADDING))
-                                    .child(terminal_view)
-                                    .into_any_element()
-                            } else {
-                                terminal_view.into_any_element()
-                            };
-
-                            div()
-                                .on_action(cx.listener(|_this, _: &NewTerminal, window, cx| {
-                                    window.dispatch_action(NewThread.boxed_clone(), cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(element)
-                                .into_any_element()
-                        })),
-                )
+            .map(|this| {
+                // In the floating row, the header (which shows the full
+                // command) scrolls together with the output, so neither can
+                // push the permission buttons out of view.
+                if layout == ToolCallLayout::Floating {
+                    this.child(
+                        div()
+                            .id(("floating-tool-call-body", terminal.entity_id()))
+                            .debug_selector(|| "floating-terminal-tool-call-body".to_string())
+                            .max_h_40()
+                            .overflow_y_scroll()
+                            .child(header)
+                            .children(terminal_content),
+                    )
+                } else {
+                    this.child(header).children(terminal_content)
+                }
             })
             .when_some(permission_request, |this, request| {
                 let is_first = self.is_first_tool_call(active_session_id, &tool_call.id, cx);
@@ -13066,17 +13146,45 @@ impl ThreadView {
     fn render_zed_payment_required_error(&self, cx: &mut Context<Self>) -> Callout {
         const ERROR_MESSAGE: &str =
             "You reached your free usage limit. Upgrade to Zed Pro for more prompts.";
+        const DELTA_PLAN_ERROR_MESSAGE: &str =
+            "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.";
+
+        let is_on_delta_plan = matches!(
+            self.thread
+                .read(cx)
+                .project()
+                .read(cx)
+                .user_store()
+                .read(cx)
+                .plan(),
+            Some(cloud_api_types::Plan::DeltaTrial | cloud_api_types::Plan::DeltaPayAsYouGo)
+        );
+        let (message, action) = if is_on_delta_plan {
+            (
+                DELTA_PLAN_ERROR_MESSAGE,
+                Button::new("manage_subscription", "Manage Subscription")
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_thread_error(cx);
+                        cx.open_url(&zed_urls::account_url(cx));
+                    }))
+                    .into_any_element(),
+            )
+        } else {
+            (ERROR_MESSAGE, self.upgrade_button(cx).into_any_element())
+        };
 
         Callout::new()
             .severity(Severity::Error)
             .icon(IconName::XCircle)
             .title("Free Usage Exceeded")
-            .description(ERROR_MESSAGE)
+            .description(message)
             .actions_slot(
                 h_flex()
                     .gap_0p5()
-                    .child(self.upgrade_button(cx))
-                    .child(self.create_copy_button(ERROR_MESSAGE)),
+                    .child(action)
+                    .child(self.create_copy_button(message)),
             )
             .dismiss_action(self.dismiss_error_button(cx))
     }

@@ -96,6 +96,7 @@ members = [
     "crates/google_ai",
     "crates/gpui",
     "crates/gpui_apple",
+    "crates/gpui_d3d11",
     "crates/gpui_ios",
     "crates/gpui_linux",
     "crates/gpui_macos",
@@ -142,6 +143,7 @@ members = [
     "crates/lsp",
     "crates/lsp_command_selector",
     "crates/lsp_locations",
+    "crates/managed_resources",
     "crates/markdown",
     "crates/markdown_preview",
     "crates/menu",
@@ -375,6 +377,7 @@ go_to_line = { path = "crates/go_to_line" }
 google_ai = { path = "crates/google_ai" }
 gpui = { path = "crates/gpui", default-features = false }
 gpui_apple = { path = "crates/gpui_apple" }
+gpui_d3d11 = { path = "crates/gpui_d3d11" }
 gpui_ios = { path = "crates/gpui_ios" }
 gpui_linux = { path = "crates/gpui_linux", default-features = false }
 gpui_macos = { path = "crates/gpui_macos", default-features = false }
@@ -385,7 +388,7 @@ gpui_tokio = { path = "crates/gpui_tokio" }
 gpui_util = { path = "crates/gpui_util" }
 gpui_web = { path = "crates/gpui_web", default-features = false }
 gpui_wgpu = { path = "crates/gpui_wgpu" }
-gpui_windows = { path = "crates/gpui_windows", default-features = false }
+gpui_windows = { path = "crates/gpui_windows" }
 grammars = { path = "crates/grammars" }
 hang_telemetry = { path = "crates/hang_telemetry" }
 html_to_markdown = { path = "crates/html_to_markdown" }
@@ -421,6 +424,7 @@ lmstudio = { path = "crates/lmstudio" }
 lsp = { path = "crates/lsp" }
 lsp_command_selector = { path = "crates/lsp_command_selector" }
 lsp_locations = { path = "crates/lsp_locations" }
+managed_resources = { path = "crates/managed_resources" }
 markdown = { path = "crates/markdown" }
 markdown_preview = { path = "crates/markdown_preview" }
 menu = { path = "crates/menu" }
@@ -561,11 +565,9 @@ async-fs = "2.1"
 async-io = "2.6.0"
 async-lock = { version = "3.4", default-features = false }
 async-pipe = { git = "https://github.com/zed-industries/async-pipe-rs", rev = "82d00a04211cf4e1236029aa03e6b6ce2a74c553" }
-# `unstable` is required to compile async-tar's Windows symlink support.
 async-process = "2.5.0"
 async-recursion = "1.0.0"
-async-std = { version = "1.12", features = ["unstable"] }
-async-tar = { git = "https://github.com/zed-industries/async-tar", rev = "bd3ad6f89df9a9da7a8535958756d6bf465936a0" }
+async-tar = "0.7"
 async-task = "4.7"
 async-trait = "0.1"
 async-tungstenite = "0.33"
@@ -691,6 +693,7 @@ indoc = "2"
 inventory = "0.3.19"
 is_executable = "1.0"
 itertools = "0.14.0"
+jiff = "0.2"
 js-sys = "0.3"
 jsonschema = { version = "0.51", default-features = false }
 jsonwebtoken = { version = "10.0", default-features = false }
@@ -890,7 +893,7 @@ resvg = { version = "0.49", default-features = false, features = [
     "memmap-fonts",
     "raster-images",
 ] }
-rsa = { version = "0.9", default-features = false, features = ["std", "u64_digit"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "getrandom", "pkcs1v15", "std"] }
 jupyter-zmq-client = { version = "3.0.0", default-features = false, features = [
     "async-dispatcher-runtime", "aws-lc-rs"
 ] }
@@ -934,7 +937,7 @@ swash = "0.2.6"
 syn = { version = "2.0", default-features = false, features = ["proc-macro"] }
 sys-locale = "0.3.1"
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
-taffy = { version = "=0.15.0", default-features = false }
+taffy = { version = "=0.16.1", default-features = false }
 tempfile = "3.20.0"
 tendril = "0.5"
 thiserror = "2.0.12"
@@ -1014,8 +1017,9 @@ web-sys = "0.3"
 web-time = "1.1.0"
 webpki-roots = "1.0.10"
 webrtc-sys = "0.3.23"
-# 30.0.1 lacks the Vulkan surface-drop fix (wgpu#10230) and WebGL resize fix (wgpu#10348).
-wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "cddb2f5d80dc0009b2ef6767635140cacf90a007", default-features = false }
+# 30.0.2 includes WebGPU transparency (wgpu#10507), but not the Vulkan surface-drop
+# fix (wgpu#10230). Keep that fix and the WebGL resize fix (wgpu#10348) when updating.
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "40f4aac8ab1a6c7830f869a4eefd643322a897d5", default-features = false }
 which = "8"
 windows-core = "0.62"
 windows-registry = "0.6.0"
