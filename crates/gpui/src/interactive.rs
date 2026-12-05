@@ -134,6 +134,19 @@ pub struct TouchEvent {
     pub predicted_position: Option<Point<Pixels>>,
     /// Normalized touch force in `0.0..=1.0`, if the hardware reports it.
     pub force: Option<f32>,
+    /// When the hardware sampled this contact, if the platform reports it;
+    /// `None` means the moment the event is dispatched.
+    ///
+    /// Release velocity is estimated from these times. A platform that
+    /// drains its input queue between frames hands over the samples that
+    /// queued during a slow frame all at once: stamped on arrival, samples
+    /// taken a frame apart look simultaneous, and a release flings much
+    /// faster than the finger moved.
+    ///
+    /// A platform whose clock is not `Instant::now()` converts by age: the
+    /// sample's age on the platform clock, taken off `Instant::now()`. A
+    /// timestamp later than dispatch time is treated as dispatch time.
+    pub timestamp: Option<scheduler::Instant>,
 }
 
 impl Sealed for TouchEvent {}
