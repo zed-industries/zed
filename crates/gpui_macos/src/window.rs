@@ -3344,6 +3344,14 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
         .occlusionState()
         .contains(NSWindowOcclusionState::Visible)
     {
+        if let FrameSource::View(frames) = &lock.frame_source {
+            let frames = frames.clone();
+            let native_view = lock.native_view.cast::<NSView>();
+            // AppKit may call back into the view while creating the link.
+            drop(lock);
+            rebuild_view_display_link(&frames, native_view);
+            lock = window_state.lock();
+        }
         lock.move_traffic_light();
         lock.start_display_link();
     } else {
@@ -3353,6 +3361,27 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
     // The only visibility source: AppKit posts this for covering, minimizing,
     // hiding, Space switches, and display sleep alike.
     report_visibility(&window_state);
+}
+
+/// Replaces the view's `CADisplayLink` when its window becomes visible.
+///
+/// Works around a macOS bug: when a display wakes or reconnects and keeps its
+/// `CGDirectDisplayID`, AppKit's view display link can stay bound to the display
+/// object macOS discarded, so it reports itself unpaused but never fires again.
+/// AppKit only rebinds the link when the window's display ID changes, which is
+/// why moving the window to another display revived it. macOS occludes windows
+/// while their display sleeps or reconnects and marks them visible once it is
+/// ready, so a link created then binds to the live display.
+fn rebuild_view_display_link(frames: &DisplayLinkFrames, native_view: NonNull<NSView>) {
+    frames.rebuild(|target, selector| {
+        // The window is visible, so its `GPUIView` is alive, and `DisplayLink`
+        // supplies a target implementing `selector`.
+        unsafe {
+            native_view
+                .as_ref()
+                .displayLinkWithTarget_selector(target, selector)
+        }
+    });
 }
 
 extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {

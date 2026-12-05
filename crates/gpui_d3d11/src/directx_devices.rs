@@ -32,7 +32,7 @@ pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T
         })
         .find_or_last(Result::is_ok)
         .unwrap()
-        .context("DirectXRenderer failed to recover from lost device after multiple attempts")
+        .context("Failed to recover from lost DirectX device after multiple attempts")
 }
 
 #[derive(Clone)]

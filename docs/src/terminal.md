@@ -239,6 +239,24 @@ Search terminal content with `Cmd+F` (macOS) or `Ctrl+Shift+F` (Linux/Windows). 
 
 Toggle vi-style navigation in the terminal with `Ctrl+Shift+Space`. This allows you to navigate and select text using vi keybindings.
 
+## Open Output in Editor
+
+Two terminal context menu entries move text into a new editor buffer, where your normal keybindings and vi mode work:
+
+- **Open Output in Editor** copies the whole terminal buffer, including scrollback.
+- **Open Selection in Editor** copies just the selected text. It only appears when something is selected.
+
+Neither action has a default keybinding. To add one:
+
+```json [keymap]
+{
+  "context": "Terminal",
+  "bindings": {
+    "ctrl-shift-o": "terminal::OpenOutputInEditor"
+  }
+}
+```
+
 ## Clear Terminal
 
 Clear the terminal screen:
