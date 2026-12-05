@@ -2088,16 +2088,11 @@ impl Editor {
                             let pair_start_len = pair.start.len();
                             let pair_start = selection.start.saturating_sub_usize(pair_start_len);
                             if buffer.contains_str_at(pair_start, &pair.start) {
-                                // The pair is disabled in the caret's scope when the pair is
-                                // itself a string or comment (e.g. an empty `""`). Accept it
-                                // only if the empty pair stands alone in code: on both sides
-                                // the pair is enabled at the adjacent character (e.g. `/*ˇ */`,
-                                // `r"ˇ"`, `f("ˇ")`), the character before the opening text does
-                                // not start a pair that is disabled in the caret's scope, and the
-                                // text after the closing text does not end one. Otherwise the
-                                // pair is inside another string, like the outer quotes of
-                                // `'"ˇ"'` or the closing backtick of `` `a"ˇ"` ``. The start
-                                // and the end of the buffer count as enabled.
+                                // Inside an empty pair like `""` the caret's scope is the string
+                                // itself, so the pair reads as disabled. Treat it as enabled when
+                                // the pair stands alone in code, but not when it sits inside
+                                // another string (`'"ˇ"'`, `` `a"ˇ"` ``), where deleting both
+                                // characters would break the outer string.
                                 let pair_enabled_at = |offset| {
                                     buffer
                                         .language_scope_at(offset)
