@@ -62,15 +62,15 @@ use crate::alacritty::current_child_signal_mask;
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
     AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, OutputParser, PtySender, RegexSearches,
-    append_text_to_term, apply_config, clear_saved_screen, content_text, cursor_blinking,
-    cursor_line, display_offset, display_only_term_config, find_from_terminal_point,
-    full_content_range, history_size, last_non_empty_lines, make_content, new_term, open_pty,
-    palette_color, pty_options, pty_term_config, renderable_cells, resize, screen_lines,
-    scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
-    set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
-    toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
-    update_selection_to_vi_cursor, update_vi_cursor_for_scroll, used_lines, vi_goto_point,
-    vi_motion,
+    append_text_to_term, apply_config, cells_from_line, clear_saved_screen, content_text,
+    cursor_blinking, cursor_line, display_offset, display_only_term_config,
+    find_from_terminal_point, full_content_range, history_size, last_non_empty_lines, make_content,
+    new_term, open_pty, palette_color, pty_options, pty_term_config, renderable_cells, resize,
+    screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
+    set_default_cursor_style, set_selection as set_term_selection, shrink_to_used,
+    spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode, total_lines,
+    update_selection as update_term_selection, update_selection_to_vi_cursor,
+    update_vi_cursor_for_scroll, used_lines, vi_goto_point, vi_motion,
 };
 use crate::mappings::colors::to_vte_rgb;
 use crate::mappings::keys::to_esc_str;
@@ -2508,6 +2508,18 @@ impl Terminal {
     pub fn with_renderable_cells<R>(&self, f: impl for<'a> FnOnce(RenderableCells<'a>) -> R) -> R {
         let term = self.term.lock_unfair();
         f(renderable_cells(&term))
+    }
+
+    /// Iterates the cells from `line` to the end of the terminal, regardless of the scroll
+    /// position. Line 0 is the oldest line in the scrollback history, while the cells keep their
+    /// usual points, which are negative in the history.
+    pub fn with_cells_from_line<R>(
+        &self,
+        line: usize,
+        f: impl for<'a> FnOnce(RenderableCells<'a>) -> R,
+    ) -> R {
+        let term = self.term.lock_unfair();
+        f(cells_from_line(&term, line))
     }
 
     pub fn get_content(&self) -> String {
@@ -5053,6 +5065,48 @@ mod tests {
             );
         });
         assert_eq!(terminal.entity_id(), entity_id);
+    }
+
+    #[gpui::test]
+    async fn test_cells_from_line_start_in_scrollback(cx: &mut TestAppContext) {
+        let columns = 10;
+        let bounds = TerminalBounds::new(
+            px(20.),
+            px(10.),
+            bounds(point(px(0.), px(0.)), size(px(100.), px(40.))),
+        );
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                bounds,
+            )
+            .subscribe(cx)
+        });
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"first\nsecond\nthird\nfourth", cx);
+        });
+
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(bounds.num_lines(), 2);
+            let lines_from = |line| {
+                terminal.with_cells_from_line(line, |cells| {
+                    cells
+                        .map(|cell| cell.character())
+                        .collect::<Vec<_>>()
+                        .chunks(columns)
+                        .map(|line| line.iter().collect::<String>().trim_end().to_string())
+                        .collect::<Vec<_>>()
+                })
+            };
+            assert_eq!(lines_from(0), ["first", "second", "third", "fourth"]);
+            assert_eq!(lines_from(2), ["third", "fourth"]);
+            assert!(lines_from(4).is_empty());
+        });
     }
 
     #[gpui::test]
