@@ -1457,6 +1457,8 @@ pub struct Window {
     sprite_atlas: Arc<dyn PlatformAtlas>,
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
+    glyph_tiles: FxHashMap<RenderGlyphParams, Option<(Point<DevicePixels>, AtlasTile)>>,
+    glyph_tiles_generation: usize,
     text_system: Rc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -2668,6 +2670,8 @@ impl Window {
             sprite_atlas,
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
+            glyph_tiles: FxHashMap::default(),
+            glyph_tiles_generation: 0,
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -4167,6 +4171,11 @@ impl Window {
                 });
                 self.last_atlas_scale_factor = scale_factor;
             }
+            let glyph_generation = self.sprite_atlas.glyph_generation();
+            if glyph_generation != self.glyph_tiles_generation {
+                self.glyph_tiles.clear();
+                self.glyph_tiles_generation = glyph_generation;
+            }
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
             {
@@ -5635,17 +5644,9 @@ impl Window {
             dilation,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
-                .sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
+        if let Some((raster_origin, tile)) = self.glyph_tile(params)? {
             let bounds = Bounds {
-                origin: integer_origin + raster_bounds.origin.map(Into::into),
+                origin: integer_origin + raster_origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.snapped_content_mask();
@@ -5673,6 +5674,32 @@ impl Window {
             }
         }
         Ok(())
+    }
+
+    /// Returns the glyph's raster origin and atlas tile, or `None` when it has nothing to draw.
+    fn glyph_tile(
+        &mut self,
+        params: RenderGlyphParams,
+    ) -> Result<Option<(Point<DevicePixels>, AtlasTile)>> {
+        // Glyphs repeat, and looking one up takes the text system's and the atlas's locks.
+        if let Some(glyph_tile) = self.glyph_tiles.get(&params) {
+            return Ok(*glyph_tile);
+        }
+        let raster_bounds = self.text_system().raster_bounds(&params)?;
+        let glyph_tile = if raster_bounds.is_zero() {
+            None
+        } else {
+            let tile = self
+                .sprite_atlas
+                .get_or_insert_with(params.clone().into(), &mut || {
+                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
+                    Ok(Some((size, Cow::Owned(bytes))))
+                })?
+                .expect("Callback above only errors or returns Some");
+            Some((raster_bounds.origin, tile))
+        };
+        self.glyph_tiles.insert(params, glyph_tile);
+        Ok(glyph_tile)
     }
 
     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
@@ -5727,18 +5754,9 @@ impl Window {
             dilation: 0,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
-                .sprite_atlas
-                .get_or_insert_with(params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
-
+        if let Some((raster_origin, tile)) = self.glyph_tile(params)? {
             let bounds = Bounds {
-                origin: integer_origin + raster_bounds.origin.map(Into::into),
+                origin: integer_origin + raster_origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.snapped_content_mask();
@@ -11850,7 +11868,7 @@ mod tests {
         });
 
         let initial_scale = cx.update(|window, _| window.scale_factor());
-        let stale_glyph = AtlasKey::Glyph(RenderGlyphParams {
+        let stale_glyph_params = RenderGlyphParams {
             font_id: FontId(0),
             glyph_id: GlyphId(1),
             font_size: px(14.),
@@ -11859,14 +11877,15 @@ mod tests {
             is_emoji: false,
             subpixel_rendering: false,
             dilation: 0,
-        });
+        };
+        let stale_glyph = AtlasKey::Glyph(stale_glyph_params.clone());
         let stale_svg = AtlasKey::Svg(RenderSvgParams {
             path: SharedString::from("icons/test.svg"),
             size: size(DevicePixels(32), DevicePixels(32)),
         });
 
         cx.update(|window, cx| {
-            window
+            let glyph_tile = window
                 .sprite_atlas
                 .get_or_insert_with(stale_glyph.clone(), &mut || {
                     Ok(Some((
@@ -11874,7 +11893,11 @@ mod tests {
                         Cow::Owned(vec![255; 64]),
                     )))
                 })
-                .unwrap();
+                .unwrap()
+                .map(|tile| (Point::default(), tile));
+            window
+                .glyph_tiles
+                .insert(stale_glyph_params.clone(), glyph_tile);
             window
                 .sprite_atlas
                 .get_or_insert_with(stale_svg.clone(), &mut || {
@@ -11888,6 +11911,7 @@ mod tests {
         });
 
         assert!(cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
+        assert!(cx.update(|window, _| window.glyph_tiles.contains_key(&stale_glyph_params)));
         assert!(cx.update(|window, _| window.has_atlas_key(&stale_svg)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
@@ -11897,6 +11921,7 @@ mod tests {
         });
 
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
+        assert!(!cx.update(|window, _| window.glyph_tiles.contains_key(&stale_glyph_params)));
         assert!(!cx.update(|window, _| window.has_atlas_key(&stale_svg)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
     }
@@ -11991,6 +12016,10 @@ mod tests {
 
         fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
             self.keys.lock().retain(|key, _| !predicate(key));
+        }
+
+        fn glyph_generation(&self) -> usize {
+            0
         }
 
         fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
