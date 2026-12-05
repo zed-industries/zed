@@ -4873,6 +4873,7 @@ impl Workspace {
             dock.update(cx, |dock, cx| {
                 dock.set_open(false, window, cx);
             });
+            window.focus(&self.active_pane.focus_handle(cx), cx);
             return true;
         }
         false
@@ -17409,6 +17410,32 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    async fn test_close_active_dock_returns_focus_to_active_item(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |root, _| root.workspace().clone());
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            item.focus_handle(cx).focus(window, cx);
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(panel.focus_handle(cx).is_focused(window)));
+
+        cx.dispatch_action(CloseActiveDock);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!workspace.read(cx).bottom_dock.read(cx).is_open());
+            assert!(item.focus_handle(cx).is_focused(window));
+        });
     }
 
     #[gpui::test]
