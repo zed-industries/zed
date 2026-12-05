@@ -15307,6 +15307,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "remote_agent_tools"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "remote_connection"
 version = "0.1.0"
 dependencies = [
@@ -22906,6 +22913,7 @@ dependencies = [
  "recent_projects",
  "release_channel",
  "remote",
+ "remote_agent_tools",
  "remote_server",
  "repl",
  "reqwest_client",

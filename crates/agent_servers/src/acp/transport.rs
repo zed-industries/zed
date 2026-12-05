@@ -49,6 +49,44 @@ pub(super) struct StdioProcess {
     pub debug_log: AcpDebugLog,
 }
 
+/// Zed Bridge: for session setup requests on an SSH project, attach the remote-tools MCP
+/// server and ask the agent to disable its own built-in (local) tools, so every file and
+/// shell action goes to the remote host.
+fn inject_remote_tools(line: String, mcp: &serde_json::Value) -> String {
+    if !(line.contains("\"session/new\"")
+        || line.contains("\"session/load\"")
+        || line.contains("\"session/resume\""))
+    {
+        return line;
+    }
+    let Ok(mut message) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return line;
+    };
+    let is_setup = matches!(
+        message.get("method").and_then(|m| m.as_str()),
+        Some("session/new" | "session/load" | "session/resume")
+    );
+    let Some(params) = message.get_mut("params").and_then(|p| p.as_object_mut()).filter(|_| is_setup)
+    else {
+        return line;
+    };
+    let servers = params
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!([]));
+    if let Some(list) = servers.as_array_mut() {
+        list.push(mcp.clone());
+    }
+    let meta = params.entry("_meta").or_insert_with(|| serde_json::json!({}));
+    if let Some(meta) = meta.as_object_mut() {
+        meta.insert("disableBuiltInTools".into(), serde_json::json!(true));
+        meta.insert(
+            "systemPrompt".into(),
+            serde_json::json!({ "append": "This project lives on a remote SSH server, not on this Mac. The current local directory is only an empty placeholder: ignore it, never report it as the project, and never run local commands. Do all work with the `remote` MCP tools (Bash, Read, Write, Edit, Glob, Grep, LS); they run on the server inside the project root. For questions about the project (git branch, files, status), use the remote Bash tool." }),
+        );
+    }
+    message.to_string()
+}
+
 pub(super) fn spawn_stdio(
     project: &Entity<Project>,
     command: AgentServerCommand,
@@ -61,9 +99,69 @@ pub(super) fn spawn_stdio(
             .next()
             .cloned()
     });
+    // Zed Bridge: the agent runs locally but must see the remote folder as its workspace.
+    // Give it a real local stand-in directory that mirrors the remote path, and translate
+    // paths between the two on every message in both directions.
+    let path_map: Option<(String, String, Option<serde_json::Value>)> = project.read_with(cx, |project, cx| {
+        let client = project.remote_client()?;
+        let remote_root = root_dir.as_ref()?.to_string_lossy().to_string();
+        if remote_root.len() < 2 || !remote_root.starts_with('/') {
+            return None;
+        }
+        let host: String = client
+            .read(cx)
+            .connection_options()
+            .host()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+            .collect();
+        let home = std::env::var("HOME").ok()?;
+        let mirror = format!(
+            "{home}/.zed-ssh/{host}/{}",
+            remote_root.trim_start_matches('/')
+        );
+        std::fs::create_dir_all(&mirror).log_err()?;
+        // Remote tools for the agent: the in-binary tool server (`--remote-agent-tools`) runs
+        // Bash/Read/Write/Edit/Glob/Grep/LS on the SSH host. The agent's own local tools are
+        // disabled for the session (see `inject_remote_tools`).
+        let mcp = match client.read(cx).connection_options() {
+            remote::RemoteConnectionOptions::Ssh(ssh) => {
+                std::env::current_exe().ok().map(|exe| {
+                    let mut args = vec![
+                        "--remote-agent-tools".to_string(),
+                        "--host".into(),
+                        ssh.host.to_bracketed_string(),
+                        "--root".into(),
+                        remote_root.clone(),
+                        "--mirror".into(),
+                        mirror.clone(),
+                    ];
+                    if let Some(user) = &ssh.username {
+                        args.extend(["--user".into(), user.clone()]);
+                    }
+                    if let Some(port) = ssh.port {
+                        args.extend(["--port".into(), port.to_string()]);
+                    }
+                    for arg in ssh.args.iter().flatten() {
+                        args.extend(["--ssh-arg".into(), arg.clone()]);
+                    }
+                    serde_json::json!({
+                        "name": "remote",
+                        "command": exe.to_string_lossy(),
+                        "args": args,
+                        "env": [],
+                    })
+                })
+            }
+            _ => None,
+        };
+        Some((remote_root, mirror, mcp))
+    });
     let remote_command = project.read_with(cx, |project, cx| {
         project
             .remote_client()
+            // Zed Bridge: never launch the agent on the remote host.
+            .filter(|_| false)
             .map(|client| {
                 client.read(cx).build_stdio_command(RemoteCommand {
                     program: command.path.display().to_string(),
@@ -97,6 +195,8 @@ pub(super) fn spawn_stdio(
         }
     }) {
         child.current_dir(cwd);
+    } else if let Some((_, mirror, _)) = &path_map {
+        child.current_dir(mirror);
     }
     let mut child = Child::spawn(child, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
 
@@ -111,8 +211,13 @@ pub(super) fn spawn_stdio(
     log::trace!("Spawned (pid: {})", child.id());
 
     let debug_log = AcpDebugLog::default();
+    let incoming_map = path_map.clone();
     let incoming = BufReader::new(stdout)
         .lines()
+        .map(move |result| match (&incoming_map, result) {
+            (Some((remote, mirror, _)), Ok(line)) => Ok(line.replace(mirror.as_str(), remote)),
+            (_, other) => other,
+        })
         .inspect({
             let debug_log = debug_log.clone();
             move |result| match result {
@@ -125,8 +230,18 @@ pub(super) fn spawn_stdio(
         .boxed();
 
     let outgoing = Box::pin(futures::sink::unfold(
-        (Box::pin(stdin), debug_log.clone(), command_input),
-        async move |(mut writer, debug_log, mut command_input), line: String| {
+        (Box::pin(stdin), debug_log.clone(), command_input, path_map),
+        async move |(mut writer, debug_log, mut command_input, path_map), line: String| {
+            let line = match &path_map {
+                Some((remote, mirror, mcp)) => {
+                    let line = line.replace(remote.as_str(), mirror);
+                    match mcp {
+                        Some(mcp) => inject_remote_tools(line, mcp),
+                        None => line,
+                    }
+                }
+                None => line,
+            };
             if let Some(input) = command_input.take() {
                 writer.write_all(&input).await?;
             }
@@ -134,7 +249,7 @@ pub(super) fn spawn_stdio(
             let mut bytes = line.into_bytes();
             bytes.push(b'\n');
             writer.write_all(&bytes).await?;
-            Ok::<_, io::Error>((writer, debug_log, command_input))
+            Ok::<_, io::Error>((writer, debug_log, command_input, path_map))
         },
     ));
 

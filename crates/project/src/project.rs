@@ -1670,11 +1670,25 @@ impl Project {
             cx.subscribe(&settings_observer, Self::on_settings_observer_event)
                 .detach();
 
-            let agent_server_store = cx.new(|_| {
-                AgentServerStore::remote(
-                    REMOTE_SERVER_PROJECT_ID,
-                    remote.clone(),
-                    worktree_store.clone(),
+            // Zed Bridge: run external agents (Claude/Codex/...) on THIS machine, even for a
+            // remote project. File and terminal requests from the agent still go through the
+            // project, so they are served by the remote server. Nothing AI-related runs remotely.
+            let agent_environment = cx.new(|cx| {
+                ProjectEnvironment::new(
+                    Some(std::env::vars().collect()),
+                    worktree_store.downgrade(),
+                    None,
+                    false,
+                    cx,
+                )
+            });
+            let agent_server_store = cx.new(|cx| {
+                AgentServerStore::local(
+                    node.clone(),
+                    fs.clone(),
+                    agent_environment,
+                    client.http_client(),
+                    cx,
                 )
             });
 

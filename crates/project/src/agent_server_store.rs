@@ -816,10 +816,8 @@ impl AgentServerStore {
                 worktree_store,
             } = &this.state
             else {
-                debug_panic!(
-                    "handle_external_agents_updated should not be called for a non-remote project"
-                );
-                bail!("unexpected ExternalAgentsUpdated message")
+                // Zed Bridge: agents are launched locally, so the server's agent list is ignored.
+                return Ok(());
             };
 
             let mut previous_entries = std::mem::take(&mut this.external_agents);
