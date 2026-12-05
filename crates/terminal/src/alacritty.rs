@@ -265,6 +265,13 @@ pub(super) fn renderable_cells(term: &AlacrittyTerm) -> RenderableCells<'_> {
     RenderableCells::new(term.renderable_content().display_iter)
 }
 
+pub(super) fn cells_from_line(term: &AlacrittyTerm, line: usize) -> RenderableCells<'_> {
+    let grid = term.grid();
+    // The iterator yields the cells after its starting point, so start at the end of the previous line.
+    let start = AlacPoint::new(grid.topmost_line() + line - 1, grid.last_column());
+    RenderableCells::new(grid.iter_from(start))
+}
+
 /// Feeds output that doesn't come through the PTY event loop into a terminal.
 pub(super) struct OutputParser(Processor<StdSyncHandler>);
 
