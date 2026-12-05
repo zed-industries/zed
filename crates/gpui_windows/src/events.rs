@@ -19,6 +19,7 @@ use windows::{
 
 use crate::*;
 use gpui::*;
+use gpui_d3d11::D3D11Session;
 
 pub(crate) const WM_GPUI_CURSOR_STYLE_CHANGED: u32 = WM_USER + 1;
 pub(crate) const WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD: u32 = WM_GPUI_CURSOR_STYLE_CHANGED + 1;
@@ -261,13 +262,8 @@ impl WindowsWindowInner {
         let new_logical_size = device_size.to_pixels(scale_factor);
 
         self.state.logical_size.set(new_logical_size);
-        if should_resize_renderer
-            && let Err(e) = self.state.renderer.borrow_mut().resize(device_size)
-        {
-            log::error!("Failed to resize renderer, invalidating devices: {}", e);
-            self.state
-                .invalidate_devices
-                .store(true, std::sync::atomic::Ordering::Release);
+        if should_resize_renderer {
+            self.state.renderer.borrow_mut().resize(device_size);
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -1350,14 +1346,10 @@ impl WindowsWindowInner {
         if lparam.0 == 0 {
             return None;
         }
-        let devices = lparam.0 as *const DirectXDevices;
-        let devices = unsafe { &*devices };
-        if let Err(err) = self
-            .state
-            .renderer
-            .borrow_mut()
-            .handle_device_lost(&devices)
-        {
+        let graphics = lparam.0 as *const D3D11Session;
+        // The sender keeps the graphics handle alive for the synchronous message.
+        let graphics = unsafe { &*graphics };
+        if let Err(err) = graphics.recover_renderer(&mut self.state.renderer.borrow_mut()) {
             panic!("Device lost: {err}");
         }
         // Make sure the first `draw_window` after recovery (whether it comes

@@ -94,7 +94,7 @@ impl Release {
                     first_publish: krate.first_publish,
                     prepare_ref: index == 0,
                     runner: match krate.original_name.as_str() {
-                        "windows-capture" | "gpui_windows" => "windows-2022",
+                        "windows-capture" | "gpui_d3d11" | "gpui_windows" => "windows-2022",
                         "gpui_apple" | "gpui_macos" => "namespace-profile-mac-large-xcode26",
                         _ => "namespace-profile-16x32-ubuntu-2204",
                     },
