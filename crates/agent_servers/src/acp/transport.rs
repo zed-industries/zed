@@ -52,7 +52,7 @@ pub(super) struct StdioProcess {
 /// Zed Bridge: for session setup requests on an SSH project, attach the remote-tools MCP
 /// server and ask the agent to disable its own built-in (local) tools, so every file and
 /// shell action goes to the remote host.
-fn inject_remote_tools(line: String, mcp: &serde_json::Value) -> String {
+fn inject_remote_tools(line: String, mcp: &serde_json::Value, file_tree: &str) -> String {
     if !(line.contains("\"session/new\"")
         || line.contains("\"session/load\"")
         || line.contains("\"session/resume\""))
@@ -93,10 +93,15 @@ fn inject_remote_tools(line: String, mcp: &serde_json::Value) -> String {
         };
         let root = argument_after("--root");
         let host = argument_after("--host");
+        let tree_section = if file_tree.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nProject files and folders (the same tree Zed shows, ignored files hidden, first three levels):\n{file_tree}")
+        };
         meta.insert(
             "systemPrompt".into(),
             serde_json::json!({ "append": format!(
-                "Your working directory is `{root}` on the remote server `{host}`. The SSH connection is already open, so treat this exactly like a local project: every command and file operation happens in that directory. Use only the `remote` MCP tools (Bash, Read, Write, Edit, Glob, Grep, LS); relative paths resolve inside `{root}`. The directory on the local machine is an empty placeholder: do not inspect it and do not run anything locally. Do not read SSH config files, keys or known hosts, and do not try to connect to anything yourself. For questions about the project (git branch, status, files), use the remote Bash tool."
+                "Your working directory is `{root}` on the remote server `{host}`. The SSH connection is already open, so treat this exactly like a local project: every command and file operation happens in that directory. Use only the `remote` MCP tools (Bash, Read, Write, Edit, Glob, Grep, LS); relative paths resolve inside `{root}`. The directory on the local machine is an empty placeholder: do not inspect it and do not run anything locally. Do not read SSH config files, keys or known hosts, and do not try to connect to anything yourself. For questions about the project (git branch, status, files), use the remote Bash tool.{tree_section}"
             ) }),
         );
     }
@@ -118,7 +123,7 @@ pub(super) fn spawn_stdio(
     // Zed Bridge: the agent runs locally but must see the remote folder as its workspace.
     // Give it a real local stand-in directory that mirrors the remote path, and translate
     // paths between the two on every message in both directions.
-    let path_map: Option<(String, String, Option<serde_json::Value>)> = project.read_with(cx, |project, cx| {
+    let path_map: Option<(String, String, Option<(serde_json::Value, String)>)> = project.read_with(cx, |project, cx| {
         let client = project.remote_client()?;
         let remote_root = root_dir.as_ref()?.to_string_lossy().to_string();
         if remote_root.len() < 2 || !remote_root.starts_with('/') {
@@ -183,7 +188,35 @@ pub(super) fn spawn_stdio(
             }
             _ => None,
         };
-        Some((remote_root, mirror, mcp))
+        // The same file tree Zed shows in its project panel, so the agent starts with the
+        // layout of the project instead of having to discover it.
+        let file_tree = project
+            .visible_worktrees(cx)
+            .next()
+            .map(|worktree| {
+                const MAX_DEPTH: usize = 3;
+                const MAX_ENTRIES: usize = 300;
+                let snapshot = worktree.read(cx).snapshot();
+                let mut lines = Vec::new();
+                let mut truncated = false;
+                for entry in snapshot.entries(false, 0) {
+                    if entry.path.is_empty() || entry.path.components().count() > MAX_DEPTH {
+                        continue;
+                    }
+                    if lines.len() >= MAX_ENTRIES {
+                        truncated = true;
+                        break;
+                    }
+                    let suffix = if entry.is_dir() { "/" } else { "" };
+                    lines.push(format!("{}{suffix}", entry.path.as_unix_str()));
+                }
+                if truncated {
+                    lines.push("... (more entries; use LS, Glob or Grep to explore)".to_string());
+                }
+                lines.join("\n")
+            })
+            .unwrap_or_default();
+        Some((remote_root, mirror, mcp.map(|mcp| (mcp, file_tree))))
     });
     let remote_command = project.read_with(cx, |project, cx| {
         project
@@ -264,7 +297,7 @@ pub(super) fn spawn_stdio(
                 Some((remote, mirror, mcp)) => {
                     let line = line.replace(remote.as_str(), mirror);
                     match mcp {
-                        Some(mcp) => inject_remote_tools(line, mcp),
+                        Some((mcp, file_tree)) => inject_remote_tools(line, mcp, file_tree),
                         None => line,
                     }
                 }
