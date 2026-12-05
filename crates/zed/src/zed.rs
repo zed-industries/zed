@@ -6391,6 +6391,7 @@ mod tests {
                 "settings_profile_selector",
                 "skill_creator",
                 "snippets",
+                "stack_frame_list",
                 "stash_picker",
                 "svg",
                 "syntax_tree_view",
