@@ -2,10 +2,11 @@ use crate::tasks::workflows::{
     nix_build::build_nix,
     release::{
         ReleaseBundleJobs, create_sentry_release, download_workflow_artifacts, notify_on_failure,
-        prep_release_artifacts, publish_snap,
+        prep_release_artifacts, publish_snap, required_jobs_succeeded,
     },
     run_bundling::{
-        build_static_bwrap, bundle_linux, bundle_mac, bundle_windows, set_release_channel,
+        build_static_bwrap, bundle_freebsd, bundle_linux, bundle_mac, bundle_windows,
+        set_release_channel,
     },
     run_tests::run_platform_tests_no_filter,
     runners::{Arch, Platform, ReleaseChannel},
@@ -33,6 +34,7 @@ pub fn release_nightly() -> Workflow {
     const NIGHTLY: Option<ReleaseChannel> = Some(ReleaseChannel::Nightly);
 
     let bundle = ReleaseBundleJobs {
+        freebsd_x86_64: bundle_freebsd(NIGHTLY, &[&tests]),
         linux_aarch64: bundle_linux(Arch::AARCH64, NIGHTLY, true, &[&tests]),
         linux_x86_64: bundle_linux(Arch::X86_64, NIGHTLY, true, &[&tests]),
         bwrap_linux_aarch64: build_static_bwrap(Arch::AARCH64, &[&tests]),
@@ -54,12 +56,16 @@ pub fn release_nightly() -> Workflow {
 
     let publish_snap = [Arch::X86_64, Arch::AARCH64].map(|arch| {
         publish_snap(arch, &[&update_nightly_tag], |job| {
-            job.add_step(steps::checkout_repo())
-                .add_step(set_release_channel(
-                    Platform::Linux,
-                    ReleaseChannel::Nightly,
-                ))
-                .add_step(download_nightly_tarball(arch))
+            job.cond(Expression::new(format!(
+                "{DEFAULT_REPOSITORY_OWNER_GUARD} && ({})",
+                required_jobs_succeeded([&update_nightly_tag])
+            )))
+            .add_step(steps::checkout_repo())
+            .add_step(set_release_channel(
+                Platform::Linux,
+                ReleaseChannel::Nightly,
+            ))
+            .add_step(download_nightly_tarball(arch))
         })
     });
     let notify_on_failure = notify_on_failure(
@@ -148,6 +154,10 @@ fn update_nightly_tag_job(bundle: &ReleaseBundleJobs) -> NamedJob {
     NamedJob {
         name: "update_nightly_tag".to_owned(),
         job: steps::release_job(&bundle.jobs())
+            .cond(Expression::new(format!(
+                "{DEFAULT_REPOSITORY_OWNER_GUARD} && ({})",
+                bundle.required_jobs_succeeded(&[])
+            )))
             .runs_on(runners::LINUX_MEDIUM)
             .add_step(authenticate)
             .add_step(steps::checkout_repo().with_fetch_tags())

@@ -1,0 +1,169 @@
+#!/bin/sh
+set -eu
+
+freebsd_release=14.3-RELEASE
+freebsd_base_sha256=e38b5cf756d60086a6c2f736eff19cc7685f7e2313e31d14342fc8df57200a92
+
+usage() {
+    echo "Usage: $0 [--release] [-- <cargo arguments>]"
+}
+
+profile=debug
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --release)
+        profile=release
+        ;;
+    --)
+        shift
+        break
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+    esac
+    shift
+done
+
+cd "$(dirname "$0")/.."
+mkdir -p target
+if [ "$(uname -s)" = FreeBSD ]; then
+    if [ "$(uname -m)" != amd64 ]; then
+        echo "Error: FreeBSD remote servers are only supported on amd64" >&2
+        exit 1
+    fi
+    build_command=build
+else
+    build_command=zigbuild
+    sysroot="${FREEBSD_SYSROOT:-$PWD/target/freebsd-sysroot}"
+    # Bump the recipe version when changing the extracted paths or their layout.
+    sysroot_cache_key="$freebsd_base_sha256:1"
+    if [ ! -f "$sysroot/.complete" ] || [ "$(cat "$sysroot/.complete")" != "$sysroot_cache_key" ]; then
+        download="$PWD/target/freebsd-download"
+        mkdir -p "$download" "$sysroot"
+        base_url="https://archive.freebsd.org/old-releases/amd64/$freebsd_release"
+        curl --fail --location --retry 3 "$base_url/base.txz" -o "$download/base.txz"
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c - <<EOF_CHECKSUM
+$freebsd_base_sha256  $download/base.txz
+EOF_CHECKSUM
+        else
+            shasum -a 256 -c - <<EOF_CHECKSUM
+$freebsd_base_sha256  $download/base.txz
+EOF_CHECKSUM
+        fi
+        # Keep the cache mount itself in place when replacing a stale extraction.
+        rm -rf "${sysroot:?}/usr" "${sysroot:?}/lib" "${sysroot:?}/libexec" "${sysroot:?}/.complete"
+        tar -xJf "$download/base.txz" -C "$sysroot" ./usr/include ./usr/lib ./lib ./libexec
+        rm "$download/base.txz"
+        echo "$sysroot_cache_key" > "$sysroot/.complete"
+    fi
+    sysroot=$(cd "$sysroot" && pwd)
+
+    # Zig applies --sysroot to every absolute -L path, including Cargo build outputs.
+    # Use an overlay for FreeBSD's absolute-path libc linker script instead.
+    link_directory="$PWD/target/freebsd-link"
+    rm -rf "$link_directory"
+    mkdir -p "$link_directory"
+    for library in "$sysroot/usr/lib/"*; do
+        name=$(basename "$library")
+        if [ "$name" != libc.so ]; then
+            ln -sfn "$library" "$link_directory/$name"
+        fi
+    done
+    # cargo-zigbuild 0.22.1 drops these FreeBSD libraries from Rust's linker arguments.
+    cat > "$link_directory/libc.so" <<EOF_LINKER
+GROUP ( "$sysroot/lib/libc.so.7" "$sysroot/usr/lib/libc_nonshared.a"
+    AS_NEEDED ( "$sysroot/usr/lib/libkvm.so" "$sysroot/usr/lib/libprocstat.so"
+        "$sysroot/usr/lib/libmemstat.so" "$sysroot/usr/lib/libdevstat.so" ) )
+EOF_LINKER
+
+    # Zig does not ship the FreeBSD headers and startup objects needed by native dependencies.
+    export ZIG_LIBC="$PWD/target/freebsd-libc.txt"
+    darwin_sdk_dir=
+    if [ "$(uname -s)" = Darwin ]; then
+        darwin_sdk_dir=$(xcrun --sdk macosx --show-sdk-path)
+    fi
+    cat > "$ZIG_LIBC" <<EOF_LIBC
+include_dir=$sysroot/usr/include
+sys_include_dir=$sysroot/usr/include
+crt_dir=$link_directory
+msvc_lib_dir=
+kernel32_lib_dir=
+gcc_dir=
+darwin_sdk_dir=$darwin_sdk_dir
+EOF_LIBC
+    export CC_SHELL_ESCAPED_FLAGS=1
+    export CFLAGS_x86_64_unknown_freebsd="--sysroot=\"$sysroot\" -isystem \"$sysroot/usr/include\""
+    export CXXFLAGS_x86_64_unknown_freebsd="$CFLAGS_x86_64_unknown_freebsd"
+    rustflags_separator=$(printf '\037')
+    if [ "${CARGO_ENCODED_RUSTFLAGS+x}" != x ]; then
+        CARGO_ENCODED_RUSTFLAGS=$(
+            set -f
+            separator=
+            # Match Cargo's whitespace splitting without expanding shell globs.
+            # shellcheck disable=SC2086
+            for flag in ${RUSTFLAGS:-}; do
+                printf '%s%s' "$separator" "$flag"
+                separator="$rustflags_separator"
+            done
+        )
+    fi
+    for flag in --cfg tokio_unstable -C symbol-mangling-version=v0 \
+        -L "native=$sysroot/usr/lib" -L "native=$sysroot/lib"; do
+        CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$rustflags_separator}$flag"
+    done
+    export CARGO_ENCODED_RUSTFLAGS
+    export PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_freebsd="$sysroot"
+    export PKG_CONFIG_LIBDIR_x86_64_unknown_freebsd="$sysroot/usr/libdata/pkgconfig"
+fi
+
+if [ "$profile" = release ]; then
+    set -- --release --config .cargo/bundle-config.toml "$@"
+fi
+cargo "$build_command" --locked "$@" --package remote_server --bin remote-server --target x86_64-unknown-freebsd
+if [ "$profile" = release ]; then
+    target_directory=
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+        --target-dir)
+            shift
+            target_directory="$1"
+            ;;
+        --target-dir=*)
+            target_directory="${1#--target-dir=}"
+            ;;
+        esac
+        shift
+    done
+    if [ -z "$target_directory" ]; then
+        metadata=$(cargo metadata --locked --no-deps --format-version 1)
+        target_directory=$(jq -er '.target_directory' <<EOF_METADATA
+$metadata
+EOF_METADATA
+        )
+    fi
+    binary="$target_directory/x86_64-unknown-freebsd/release/remote-server"
+    dynamic_section=$(readelf --dynamic "$binary")
+    if grep -Eq 'NEEDED.*\[lib(ssl|crypto)\.so' <<EOF_DYNAMIC
+$dynamic_section
+EOF_DYNAMIC
+    then
+        echo "Error: remote_server still depends on libssl or libcrypto" >&2
+        exit 1
+    fi
+    echo "Stripping release artifact..."
+    if [ "$build_command" = build ]; then
+        objcopy --strip-debug --discard-all "$binary" "$binary.stripped"
+    else
+        zig objcopy --strip-debug "$binary" "$binary.stripped"
+    fi
+    echo "Compressing release artifact..."
+    gzip -c --best "$binary.stripped" > "$target_directory/zed-remote-server-freebsd-x86_64.gz"
+    rm "$binary.stripped"
+fi
