@@ -1,7 +1,9 @@
 //! Zed Bridge: a stdio MCP server that runs inside the Zed executable itself
 //! (`zed --remote-agent-tools --host H --root R ...`). A local agent (with its own local
 //! tools disabled) uses these tools to read, edit and run commands on an SSH host.
-//! All paths are confined to the project root, resolved on the remote (symlink-safe).
+//! File tools (Read, Write, Edit, Glob, Grep, LS) are confined to the project root, resolved on
+//! the remote (symlink-safe). Bash is not a sandbox: only its starting directory is checked, and
+//! the command runs with the full permissions of the SSH user, like a terminal.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -59,7 +61,12 @@ fn run(args: &[String]) {
             _ => {}
         }
     }
-    if s.host.is_empty() || !s.root.starts_with('/') {
+    let starts_with_dash = |value: &str| value.starts_with('-');
+    if s.host.is_empty()
+        || starts_with_dash(&s.host)
+        || s.user.as_deref().is_some_and(starts_with_dash)
+        || !s.root.starts_with('/')
+    {
         eprintln!("usage: --remote-agent-tools --host H --root /abs/path [--user U] [--port P] [--mirror M]");
         return;
     }
@@ -108,7 +115,7 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
 
 fn tools() -> Vec<Value> {
     vec![
-        tool("Bash", "Run a shell command on the remote server in the project directory. Returns combined stdout/stderr and exit code.",
+        tool("Bash", "Run a shell command on the remote server, starting in the project directory. It runs with the full permissions of the SSH user and is not restricted to the project. Returns combined stdout/stderr and exit code.",
             json!({"command": {"type": "string"}, "timeout": {"type": "number", "description": "seconds, default 120"}, "cwd": {"type": "string", "description": "optional directory inside the project"}}), &["command"]),
         tool("Read", "Read a text file on the remote server. Returns numbered lines.",
             json!({"file_path": {"type": "string"}, "offset": {"type": "number", "description": "1-based start line"}, "limit": {"type": "number"}}), &["file_path"]),
@@ -141,6 +148,7 @@ impl Server {
             c.args(["-p", p]);
         }
         c.args(&self.ssh_args);
+        c.arg("--");
         c.arg(match &self.user {
             Some(u) => format!("{u}@{}", self.host),
             None => self.host.clone(),
@@ -194,6 +202,10 @@ impl Server {
     }
 
     fn read(&self, path: &str) -> Result<String, String> {
+        Ok(String::from_utf8_lossy(&self.read_bytes(path)?).to_string())
+    }
+
+    fn read_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
         let script = format!(
             "{}[ -f \"$p\" ] || {{ echo 'not a file' >&2; exit 98; }}; head -c 5000001 -- \"$p\"",
             self.guard(path)
@@ -205,7 +217,7 @@ impl Server {
         if o.stdout.len() > 5_000_000 {
             return Err("file larger than 5 MB".into());
         }
-        Ok(String::from_utf8_lossy(&o.stdout).to_string())
+        Ok(o.stdout)
     }
 
     /// Atomic write; the previous version is backed up under ~/.zed-bridge-backups on the host.
@@ -261,7 +273,8 @@ impl Server {
             }
             "Edit" => {
                 let p = self.path(&s("file_path"));
-                let text = self.read(&p)?;
+                let text = String::from_utf8(self.read_bytes(&p)?)
+                    .map_err(|_| "file is not valid UTF-8; refusing to edit it".to_string())?;
                 let (old, new) = (s("old_string"), s("new_string"));
                 let n = text.matches(&old).count();
                 if old.is_empty() || n == 0 {
