@@ -3480,12 +3480,46 @@ impl CollabPanel {
             }
         });
 
-        let panel_bg = cx.theme().colors().panel_background;
-        let hover_bg = panel_bg.blend(cx.theme().colors().ghost_element_hover);
+        let controls = is_hovered.then(|| {
+            h_flex()
+                .gap_px()
+                .child({
+                    let focus_handle = self.focus_handle.clone();
+                    IconButton::new("channel_favorite", favorite_icon)
+                        .icon_size(IconSize::Small)
+                        .icon_color(favorite_color)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.toggle_favorite_channel(channel_id, cx)
+                        }))
+                        .tooltip(move |_window, cx| {
+                            Tooltip::for_action_in(
+                                favorite_tooltip,
+                                &ToggleSelectedChannelFavorite,
+                                &focus_handle,
+                                cx,
+                            )
+                        })
+                })
+                .child({
+                    let focus_handle = self.focus_handle.clone();
+                    IconButton::new("channel_notes", IconName::Reader)
+                        .icon_size(IconSize::Small)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_channel_notes(channel_id, window, cx)
+                        }))
+                        .tooltip(move |_window, cx| {
+                            Tooltip::for_action_in(
+                                "Open Channel Notes",
+                                &OpenSelectedChannelNotes,
+                                &focus_handle,
+                                cx,
+                            )
+                        })
+                })
+        });
 
         h_flex()
             .id(ix)
-            .group("")
             .h(height)
             .w_full()
             .overflow_hidden()
@@ -3525,6 +3559,7 @@ impl CollabPanel {
             )
             .child(
                 ListItem::new(ix)
+                    .end_slot::<Div>(controls)
                     .height(height)
                     .indent_level(depth)
                     .indent_step_size(px(20.))
@@ -3559,12 +3594,16 @@ impl CollabPanel {
                             .child(
                                 h_flex()
                                     .id(channel_id.0 as usize)
+                                    .min_w_0()
                                     .child(match string_match {
-                                        None => Label::new(channel.name.clone()).into_any_element(),
+                                        None => Label::new(channel.name.clone())
+                                            .truncate()
+                                            .into_any_element(),
                                         Some(string_match) => HighlightedLabel::new(
                                             channel.name.clone(),
                                             string_match.positions.clone(),
                                         )
+                                        .truncate()
                                         .into_any_element(),
                                     })
                                     .children(face_pile.map(|face_pile| face_pile.p_1())),
@@ -3580,54 +3619,6 @@ impl CollabPanel {
                                 }
                             }),
                     ),
-            )
-            .child(
-                h_flex()
-                    .id("channel-controls")
-                    .visible_on_hover("")
-                    .h_full()
-                    .absolute()
-                    .right_0()
-                    .pl_1()
-                    .pr_2()
-                    .gap_px()
-                    .bg(hover_bg)
-                    .rounded_l_md()
-                    .child({
-                        let focus_handle = self.focus_handle.clone();
-                        IconButton::new("channel_favorite", favorite_icon)
-                            .layer(ui::ElevationIndex::ModalSurface)
-                            .icon_size(IconSize::Small)
-                            .icon_color(favorite_color)
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.toggle_favorite_channel(channel_id, cx)
-                            }))
-                            .tooltip(move |_window, cx| {
-                                Tooltip::for_action_in(
-                                    favorite_tooltip,
-                                    &ToggleSelectedChannelFavorite,
-                                    &focus_handle,
-                                    cx,
-                                )
-                            })
-                    })
-                    .child({
-                        let focus_handle = self.focus_handle.clone();
-                        IconButton::new("channel_notes", IconName::Reader)
-                            .layer(ui::ElevationIndex::ModalSurface)
-                            .icon_size(IconSize::Small)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_channel_notes(channel_id, window, cx)
-                            }))
-                            .tooltip(move |_window, cx| {
-                                Tooltip::for_action_in(
-                                    "Open Channel Notes",
-                                    &OpenSelectedChannelNotes,
-                                    &focus_handle,
-                                    cx,
-                                )
-                            })
-                    }),
             )
     }
 
