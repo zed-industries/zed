@@ -46,6 +46,7 @@
   (#match? @_end_comment_content "```")
   .
   (line_comment)*
+  .
   (attribute_item)*
   .
   [
@@ -60,6 +61,7 @@
       name: (_) @_doc_test_name
       body: _)
     ((attribute_item)?
+      .
       (macro_definition
         name: (_) @_doc_test_name))
     (mod_item
