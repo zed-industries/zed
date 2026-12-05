@@ -220,12 +220,24 @@ pub(super) fn spawn_stdio(
                 lines.join("\n")
             })
             .unwrap_or_default();
-        // Agents such as Codex ignore the system prompt hint but read AGENTS.md from their
-        // working directory, so write the same instructions there.
+        // Agents such as Codex ignore the system prompt hint but read instruction files from
+        // their working directory, so write the same instructions there.
         if let remote::RemoteConnectionOptions::Ssh(ssh) = client.read(cx).connection_options() {
             let instructions =
                 remote_agent_instructions(&remote_root, &ssh.host.to_bracketed_string(), &file_tree);
-            std::fs::write(format!("{mirror}/AGENTS.md"), instructions).log_err();
+            // Each agent family looks for its own instruction file in the working directory.
+            for file_name in [
+                "AGENTS.md",
+                "CLAUDE.md",
+                "GEMINI.md",
+                ".github/copilot-instructions.md",
+            ] {
+                let path = std::path::Path::new(&mirror).join(file_name);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).log_err();
+                }
+                std::fs::write(path, &instructions).log_err();
+            }
         }
         Some((remote_root, mirror, mcp.map(|mcp| (mcp, file_tree))))
     });
