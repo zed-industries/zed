@@ -2632,10 +2632,9 @@ fn terminal_view_selection(terminal_view: &Entity<TerminalView>, cx: &App) -> Op
         .read(cx)
         .terminal()
         .read(cx)
-        .last_content
-        .selection_text
-        .clone()
+        .selection_text()
         .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 fn editor_selection_ranges(
