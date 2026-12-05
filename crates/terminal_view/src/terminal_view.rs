@@ -5,7 +5,7 @@ mod terminal_path_like_target;
 pub mod terminal_scrollbar;
 
 use editor::{
-    Editor, EditorSettings, MultiBuffer, actions::SelectAll, blink_manager::BlinkManager,
+    Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
     ui_scrollbar_settings_from_raw,
 };
 use gpui::{
@@ -920,7 +920,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let content = self.terminal.read(cx).get_content();
-        self.open_text_in_editor(content, "Terminal Output", window, cx);
+        self.open_text_in_editor(content, window, cx);
     }
 
     fn open_selection_in_editor(
@@ -932,13 +932,12 @@ impl TerminalView {
         let Some(content) = self.terminal.read(cx).last_content.selection_text.clone() else {
             return;
         };
-        self.open_text_in_editor(content, "Terminal Selection", window, cx);
+        self.open_text_in_editor(content, window, cx);
     }
 
     fn open_text_in_editor(
         &mut self,
         content: String,
-        title: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -959,12 +958,9 @@ impl TerminalView {
                 });
 
                 workspace.update_in(cx, |workspace, window, cx| {
-                    let multibuffer = cx.new(|cx| {
-                        MultiBuffer::singleton(buffer.clone(), cx).with_title(title.to_string())
-                    });
                     workspace.add_item_to_active_pane(
                         Box::new(cx.new(|cx| {
-                            Editor::for_multibuffer(multibuffer, Some(project.clone()), window, cx)
+                            Editor::for_buffer(buffer, Some(project.clone()), window, cx)
                         })),
                         None,
                         true,
