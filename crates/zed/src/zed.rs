@@ -9368,6 +9368,7 @@ mod tests {
         let request = OpenRequest {
             kind: Some(OpenRequestKind::GitCommit {
                 sha: "0123456789abcdef".to_owned(),
+                reveal_file: None,
             }),
             open_paths: vec![path!("/new").to_owned()],
             ..OpenRequest::default()
