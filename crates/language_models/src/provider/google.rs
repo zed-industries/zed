@@ -65,8 +65,17 @@ const GEMINI_API_KEY_VAR_NAME: &str = "GEMINI_API_KEY";
 const GOOGLE_AI_API_KEY_VAR_NAME: &str = "GOOGLE_AI_API_KEY";
 
 static API_KEY_ENV_VAR: LazyLock<EnvVar> = LazyLock::new(|| {
-    // Try GEMINI_API_KEY first as primary, fallback to GOOGLE_AI_API_KEY
-    EnvVar::new(GEMINI_API_KEY_VAR_NAME.into()).or(EnvVar::new(GOOGLE_AI_API_KEY_VAR_NAME.into()))
+    let gemini_key = EnvVar::new(GEMINI_API_KEY_VAR_NAME.into());
+    if gemini_key.value.is_some() {
+        return gemini_key;
+    }
+
+    let legacy_key = EnvVar::new(GOOGLE_AI_API_KEY_VAR_NAME.into());
+    if legacy_key.value.is_some() {
+        legacy_key
+    } else {
+        gemini_key
+    }
 });
 
 impl State {
@@ -313,7 +322,7 @@ impl LanguageModelProvider for GoogleLanguageModelProvider {
     }
 
     fn icon(&self) -> IconOrSvg {
-        IconOrSvg::Icon(IconName::AiGoogle)
+        IconOrSvg::Icon(IconName::AiGemini)
     }
 
     fn default_model(&self, cx: &App) -> Option<LanguageModel> {
