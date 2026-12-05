@@ -144,6 +144,25 @@ fn is_mount_point(path: &str) -> bool {
 static MOUNT_PROCESSES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::process::Child>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Ask the mount server for `mountpoint` to unmount and exit (it handles SIGTERM by unmounting).
+fn stop_remote_mount(mountpoint: &str) {
+    let child = MOUNT_PROCESSES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(mountpoint);
+    if let Some(mut child) = child {
+        std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status()
+            .log_err();
+        // Reap the process once it has unmounted, without blocking the UI.
+        std::thread::spawn(move || {
+            child.wait().log_err();
+        });
+    }
+}
+
 /// Start (once per project folder) the built-in server that mounts the remote folder over the
 /// local placeholder directory. It unmounts itself when Zed exits.
 fn ensure_remote_mount(mountpoint: &str, arguments: &[String]) {
@@ -360,6 +379,15 @@ pub(super) fn spawn_stdio(
         }
         Some((remote_root, mirror, mcp))
     });
+    // Unmount the remote folder when the project is closed.
+    if let Some((_, mirror, _)) = &path_map {
+        let mirror = mirror.clone();
+        cx.update(|app| {
+            project.update(app, |_, cx| {
+                cx.on_release(move |_, _| stop_remote_mount(&mirror)).detach();
+            });
+        });
+    }
     let remote_command = project.read_with(cx, |project, cx| {
         project
             .remote_client()
