@@ -4126,23 +4126,14 @@ impl ThreadView {
         let has_plan = plan.is_some();
         let queue_is_empty = !self.has_queued_messages();
 
-        let awaiting_permission = self
-            .render_main_agent_awaiting_permission(window, cx)
-            .or_else(|| self.render_subagents_awaiting_permission(cx));
-        let generic_permissions = self.render_generic_permissions(cx);
-        let awaiting_permission = match (generic_permissions, awaiting_permission) {
-            (Some(generic), Some(legacy)) => Some(
-                v_flex()
-                    .child(generic)
-                    .child(Divider::horizontal().color(DividerColor::Border))
-                    .child(legacy)
-                    .into_any(),
-            ),
-            (generic, legacy) => generic.or(legacy),
-        };
-        let has_awaiting_permission = awaiting_permission.is_some();
+        let pending_requests = [
+            self.render_generic_permissions(cx),
+            self.render_main_agent_awaiting_permission(window, cx),
+            self.render_subagents_awaiting_input(cx),
+        ];
+        let has_pending_requests = pending_requests.iter().any(Option::is_some);
 
-        if changed_buffers.is_empty() && !has_plan && queue_is_empty && !has_awaiting_permission {
+        if changed_buffers.is_empty() && !has_plan && queue_is_empty && !has_pending_requests {
             return None;
         }
 
@@ -4185,9 +4176,16 @@ impl ThreadView {
                                 .blur_radius(px(2.)),
                         ])
                     })
-                    .when_some(awaiting_permission, |this, element| this.child(element))
+                    .children(Itertools::intersperse_with(
+                        pending_requests.into_iter().flatten(),
+                        || {
+                            Divider::horizontal()
+                                .color(DividerColor::Border)
+                                .into_any_element()
+                        },
+                    ))
                     .when(
-                        has_awaiting_permission
+                        has_pending_requests
                             && (has_plan || !changed_buffers.is_empty() || !queue_is_empty),
                         |this| this.child(Divider::horizontal().color(DividerColor::Border)),
                     )
@@ -4464,15 +4462,33 @@ impl ThreadView {
             )
     }
 
-    fn collect_subagent_items_for_sessions(
-        entries: &[AgentThreadEntry],
-        awaiting_session_ids: &[acp_v2::SessionId],
+    fn collect_subagent_items_for_sessions<'a>(
+        thread: &AcpThread,
+        awaiting_session_ids: impl Iterator<Item = &'a acp_v2::SessionId>,
         cx: &App,
-    ) -> Vec<(SharedString, usize)> {
-        let tool_calls_by_session: HashMap<_, _> = entries
+    ) -> Vec<(&'a acp_v2::SessionId, SharedString, usize)> {
+        let awaiting_session_ids: Vec<_> = awaiting_session_ids.collect();
+        let cards_by_session: HashMap<_, _> = thread
+            .entries()
             .iter()
             .enumerate()
             .filter_map(|(entry_ix, entry)| {
+                if let AgentThreadEntry::SessionMessage(message) = entry {
+                    let SessionMessageSide::Outgoing {
+                        recipient: Some(recipient),
+                    } = message.side(thread.session_id())
+                    else {
+                        return None;
+                    };
+                    if !awaiting_session_ids.contains(&recipient) {
+                        return None;
+                    }
+                    let card = acp_subagent_card(thread, entry_ix, message, cx)?;
+                    return Some((
+                        recipient.clone(),
+                        (subagent_label(card.subagent.read(cx)), entry_ix),
+                    ));
+                }
                 let AgentThreadEntry::ToolCall(tool_call) = entry else {
                     return None;
                 };
@@ -4488,8 +4504,11 @@ impl ThreadView {
             .collect();
 
         awaiting_session_ids
-            .iter()
-            .filter_map(|session_id| tool_calls_by_session.get(session_id).cloned())
+            .into_iter()
+            .filter_map(|session_id| {
+                let (label, entry_ix) = cards_by_session.get(session_id)?;
+                Some((session_id, label.clone(), *entry_ix))
+            })
             .collect()
     }
 
@@ -4724,27 +4743,52 @@ impl ThreadView {
             .into_any()
     }
 
-    fn render_subagents_awaiting_permission(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let awaiting = self.conversation.read(cx).subagents_awaiting_permission(cx);
-
-        if awaiting.is_empty() {
+    fn render_subagents_awaiting_input(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let conversation = self.conversation.read(cx);
+        let awaiting_questions: Vec<_> = conversation
+            .elicitation_requests
+            .keys()
+            .filter(|session_id| {
+                conversation.thread(session_id).is_some_and(|thread| {
+                    let thread = thread.read(cx);
+                    thread.parent_session_id() == Some(&self.session_id)
+                        && conversation
+                            .pending_session_elicitations(thread)
+                            .next()
+                            .is_some()
+                })
+            })
+            .collect();
+        let awaiting_permissions = conversation.subagents_awaiting_permission(cx);
+        if awaiting_questions.is_empty() && awaiting_permissions.is_empty() {
             return None;
         }
 
-        let awaiting_session_ids: Vec<_> = awaiting
-            .iter()
-            .map(|(session_id, _)| session_id.clone())
-            .collect();
-
         let thread = self.thread.read(cx);
-        let entries = thread.entries();
-        let subagent_items =
-            Self::collect_subagent_items_for_sessions(entries, &awaiting_session_ids, cx);
+        let subagent_items = Self::collect_subagent_items_for_sessions(
+            thread,
+            awaiting_questions
+                .iter()
+                .copied()
+                .chain(
+                    awaiting_permissions
+                        .iter()
+                        .map(|(session_id, _)| session_id),
+                )
+                .unique(),
+            cx,
+        );
 
         if subagent_items.is_empty() {
             return None;
         }
 
+        let has_questions = subagent_items
+            .iter()
+            .any(|(session_id, _, _)| awaiting_questions.contains(session_id));
+        let has_permissions = subagent_items
+            .iter()
+            .any(|(session_id, _, _)| awaiting_permissions.iter().any(|(id, _)| id == *session_id));
         let item_count = subagent_items.len();
 
         Some(
@@ -4758,21 +4802,26 @@ impl ThreadView {
                         .border_b_1()
                         .border_color(cx.theme().colors().border)
                         .child(
-                            Label::new("Subagents Awaiting Permission:")
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                            Label::new(match (has_questions, has_permissions) {
+                                (true, true) => "Subagents Awaiting Input or Permission:",
+                                (true, false) => "Subagents Awaiting Input:",
+                                _ => "Subagents Awaiting Permission:",
+                            })
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
                         )
                         .child(Label::new(item_count.to_string()).size(LabelSize::Small)),
                 )
                 .child(
                     v_flex().children(subagent_items.into_iter().enumerate().map(
-                        |(ix, (label, entry_ix))| {
+                        |(ix, (_, label, entry_ix))| {
                             let is_last = ix == item_count - 1;
                             let group = format!("group-{}", entry_ix);
 
                             h_flex()
                                 .cursor_pointer()
                                 .id(format!("subagent-permission-{}", entry_ix))
+                                .debug_selector(|| format!("subagent-awaiting-input-{entry_ix}"))
                                 .group(&group)
                                 .p_1()
                                 .pl_2()
@@ -4917,7 +4966,13 @@ impl ThreadView {
                     })),
             );
 
-        Some(v_flex().child(header).child(card).into_any())
+        Some(
+            v_flex()
+                .debug_selector(|| "main-agent-awaiting-permission".into())
+                .child(header)
+                .child(card)
+                .into_any(),
+        )
     }
 
     fn render_message_queue_summary(
@@ -7993,7 +8048,8 @@ impl ThreadView {
                 if let Some((_, elicitation)) = thread.elicitation(elicitation_id)
                     && should_render_elicitation(elicitation)
                 {
-                    let elicitation = self.render_elicitation(entry_ix, elicitation, window, cx);
+                    let elicitation =
+                        self.render_elicitation(entry_ix, elicitation, cx.entity().downgrade(), cx);
 
                     if let Some(handle) = self
                         .entry_view_state
@@ -8181,22 +8237,20 @@ impl ThreadView {
         &self,
         entry_ix: usize,
         elicitation: &Elicitation,
-        _window: &Window,
-        cx: &Context<Self>,
+        view: WeakEntity<Self>,
+        cx: &App,
     ) -> Div {
         ElicitationCard::new(
             entry_ix,
             elicitation,
             self.agent_display_name.clone(),
             self.elicitation_form_states.get(&elicitation.id),
-            self.elicitation_card_handlers(cx),
+            Self::elicitation_card_handlers(view),
         )
         .render(cx)
     }
 
-    fn elicitation_card_handlers(&self, cx: &Context<Self>) -> ElicitationCardHandlers {
-        let view = cx.entity().downgrade();
-
+    fn elicitation_card_handlers(view: WeakEntity<Self>) -> ElicitationCardHandlers {
         ElicitationCardHandlers::new(
             {
                 let view = view.clone();
@@ -12513,13 +12567,26 @@ impl ThreadView {
             .map(|log| log.read(cx).changed_buffers(cx).collect::<Vec<_>>())
             .unwrap_or_default();
 
-        let is_pending_tool_call = thread_view
+        let conversation = self.conversation.read(cx);
+        let pending_tool_call = thread.as_ref().and_then(|thread| {
+            let thread = thread.read(cx);
+            let (_, tool_call_id, _) = conversation.pending_tool_call(thread.session_id(), cx)?;
+            thread.tool_call(&tool_call_id)
+        });
+        let pending_elicitations: Vec<_> = thread
             .as_ref()
-            .and_then(|tv| {
-                let sid = tv.read(cx).thread.read(cx).session_id();
-                self.conversation.read(cx).pending_tool_call(sid, cx)
+            .into_iter()
+            .flat_map(|thread| {
+                let thread = thread.read(cx);
+                let range = state.preview_range(thread.entries().len(), usize::MAX);
+                conversation
+                    .pending_session_elicitations(thread)
+                    .filter(move |(entry_index, _)| range.contains(entry_index))
             })
-            .is_some();
+            .collect();
+        let is_waiting_for_input = !pending_elicitations.is_empty();
+        let has_inline_request = is_waiting_for_input
+            || (state.status == SubagentStatus::Running && pending_tool_call.is_some());
 
         let is_expanded = self.is_subagent_card_expanded(card_id, cx);
         let files_changed = changed_buffers.len();
@@ -12713,7 +12780,21 @@ impl ThreadView {
                                         )
                                     }),
                             )
-                            .when(!has_no_title_or_canceled && !is_pending_tool_call, |this| {
+                            .when(is_waiting_for_input, |this| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .debug_selector(|| {
+                                            format!("subagent-waiting-for-input-{entry_ix}")
+                                        })
+                                        .child(
+                                            Label::new("Waiting for input")
+                                                .size(LabelSize::Small)
+                                                .color(Color::Info),
+                                        ),
+                                )
+                            })
+                            .when(!has_no_title_or_canceled && !has_inline_request, |this| {
                                 this.tooltip(move |_, cx| {
                                     Tooltip::with_meta(
                                         title.to_string(),
@@ -12723,7 +12804,7 @@ impl ThreadView {
                                     )
                                 })
                             })
-                            .when(has_expandable_content && !is_pending_tool_call, |this| {
+                            .when(has_expandable_content && !has_inline_request, |this| {
                                 this.cursor_pointer()
                                     .hover(|s| s.bg(cx.theme().colors().element_hover))
                                     .child(
@@ -12793,11 +12874,6 @@ impl ThreadView {
             .when_some(thread_view, |this, thread_view| {
                 let thread = &thread_view.read(cx).thread;
                 let tv_session_id = thread.read(cx).session_id();
-                let pending_tool_call = self
-                    .conversation
-                    .read(cx)
-                    .pending_tool_call(tv_session_id, cx);
-
                 let nav_session_id = tv_session_id.clone();
                 let fullscreen_entry = state.fullscreen_entry();
                 let subagent_view = thread_view.clone();
@@ -12831,24 +12907,34 @@ impl ThreadView {
                         }
                     }));
 
-                if is_running && let Some((_, subagent_tool_call_id, _)) = pending_tool_call {
-                    if let Some((entry_ix, tool_call)) =
-                        thread.read(cx).tool_call(&subagent_tool_call_id)
-                    {
-                        this.child(Divider::horizontal().color(DividerColor::Border))
-                            .child(thread_view.read(cx).render_any_tool_call(
-                                active_session_id,
-                                entry_ix,
-                                tool_call,
-                                focus_handle,
-                                ToolCallLayout::Embedded,
-                                window,
-                                cx,
-                            ))
-                            .child(fullscreen_toggle)
-                    } else {
-                        this
-                    }
+                if has_inline_request {
+                    let subagent = thread_view.read(cx);
+                    this.child(Divider::horizontal().color(DividerColor::Border))
+                        .when_some(
+                            pending_tool_call.filter(|_| is_running),
+                            |this, (entry_ix, tool_call)| {
+                                this.child(subagent.render_any_tool_call(
+                                    active_session_id,
+                                    entry_ix,
+                                    tool_call,
+                                    focus_handle,
+                                    ToolCallLayout::Embedded,
+                                    window,
+                                    cx,
+                                ))
+                            },
+                        )
+                        .children(pending_elicitations.into_iter().map(
+                            |(entry_ix, elicitation)| {
+                                subagent.render_elicitation(
+                                    entry_ix,
+                                    elicitation,
+                                    thread_view.downgrade(),
+                                    cx,
+                                )
+                            },
+                        ))
+                        .child(fullscreen_toggle)
                 } else {
                     this.when(is_expanded, |this| {
                         this.when(has_entries || description.is_none(), |this| {
