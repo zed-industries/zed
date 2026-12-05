@@ -2227,10 +2227,17 @@ mod tests {
             /// ```
             /// two();
             /// ```
+            /* block comment */
             #[inline]
+            // line comment
+            #[must_use]
             pub fn two() {}
 
-            macro_rules! unrelated { () => {}; }
+            /// ```
+            /// three!();
+            /// ```
+            // line comment
+            macro_rules! three { () => {}; }
         "#};
         let language = language("rust", tree_sitter_rust::LANGUAGE.into());
         let buffer = cx.new(|cx| Buffer::local(source, cx).with_language(language, cx));
@@ -2246,7 +2253,10 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         });
-        assert_eq!(doc_tests, [(0, "one".to_string()), (7, "two".to_string())]);
+        assert_eq!(
+            doc_tests,
+            [(0, "one"), (7, "two"), (16, "three")].map(|(row, name)| (row, name.to_string()))
+        );
     }
 
     #[test]
