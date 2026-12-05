@@ -1884,3 +1884,192 @@ async fn test_nearest_retained_workspace_skips_disconnected_workspace(cx: &mut T
         );
     });
 }
+
+fn enable_autosave_after_delay(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|settings, cx| {
+            settings.update_user_settings(cx, |settings| {
+                settings.workspace.autosave = Some(settings::AutosaveSetting::AfterDelay {
+                    milliseconds: 500.into(),
+                });
+            })
+        });
+    });
+}
+
+fn add_edited_item(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<TestItem> {
+    let item = cx.new(|cx| {
+        let project_item = crate::item::test::TestProjectItem::new(1, "file.txt", cx);
+        TestItem::new(cx).with_project_items(&[project_item])
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx)
+    });
+    item.update(cx, |item, cx| {
+        item.is_dirty = true;
+        cx.emit(crate::item::ItemEvent::Edit);
+    });
+    item
+}
+
+#[gpui::test]
+async fn test_replacing_workspace_saves_edit_made_while_new_one_loads(cx: &mut TestAppContext) {
+    init_test(cx);
+    enable_autosave_after_delay(cx);
+    let app_state = cx.update(AppState::test);
+    let fs = app_state.fs.as_fake();
+    let initial_folder = PathBuf::from(path!("/projects/initial"));
+    fs.insert_tree(&initial_folder, json!({ "file.txt": "" }))
+        .await;
+    // Lands the edit after a different number of steps of the open each time,
+    // both when replacing an empty window in multi-workspace mode and when
+    // replacing a folder in single-project mode.
+    for single_project in [false, true] {
+        cx.update(|cx| {
+            DisableAiSettings::override_global(
+                DisableAiSettings {
+                    disable_ai: single_project,
+                },
+                cx,
+            );
+        });
+        for steps in 0..50 {
+            let folder =
+                PathBuf::from(path!("/projects")).join(format!("project_{single_project}_{steps}"));
+            fs.insert_tree(&folder, json!({ "file.txt": "" })).await;
+            let roots = if single_project {
+                vec![initial_folder.as_path()]
+            } else {
+                Vec::new()
+            };
+            let project = Project::test(app_state.fs.clone(), roots, cx).await;
+            let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+            cx.run_until_parked();
+            let old_workspace = window
+                .read_with(cx, |mw, _| mw.workspace().clone())
+                .expect("reading the window");
+            let old_id = old_workspace.entity_id();
+            let removed_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let _subscription = cx.update(|cx| {
+                let mw = window.entity(cx).expect("multi-workspace entity");
+                let removed_count = removed_count.clone();
+                cx.subscribe(&mw, move |_, event, _| {
+                    if matches!(event, MultiWorkspaceEvent::WorkspaceRemoved(id) if *id == old_id) {
+                        removed_count.set(removed_count.get() + 1);
+                    }
+                })
+            });
+            let open = window
+                .update(cx, |mw, window, cx| {
+                    mw.open_project(vec![folder.clone()], OpenMode::Activate, window, cx)
+                })
+                .expect("opening a project");
+            for _ in 0..steps {
+                if !cx.executor().tick() {
+                    break;
+                }
+            }
+            let edited_before_replacing = window
+                .read_with(cx, |mw, _| mw.workspaces().any(|w| *w == old_workspace))
+                .expect("reading the window");
+            let mut window_cx = VisualTestContext::from_window(window.into(), cx);
+            let item = add_edited_item(&old_workspace, &mut window_cx);
+            cx.run_until_parked();
+            let new_workspace = open.await.expect("opening a project");
+            window
+                .read_with(cx, |mw, _| {
+                    assert_eq!(mw.workspace(), &new_workspace);
+                    assert!(mw.workspaces().all(|w| *w != old_workspace));
+                })
+                .expect("reading the window");
+            assert_eq!(
+                removed_count.get(),
+                1,
+                "old workspace must be detached once (single_project={single_project}, steps={steps})"
+            );
+            if edited_before_replacing {
+                let save_count = item.read_with(cx, |item, _| item.save_count);
+                assert_eq!(
+                    save_count, 1,
+                    "edit {steps} steps into the open (single_project={single_project})"
+                );
+            }
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            });
+            cx.run_until_parked();
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_cancelled_replacement_saves_edits_of_opened_workspace(cx: &mut TestAppContext) {
+    init_test(cx);
+    enable_autosave_after_delay(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project_b"), json!({ "file.txt": "" }))
+        .await;
+    let project_a = Project::test(fs.clone(), [], cx).await;
+    let project_b = Project::test(fs.clone(), [path!("/project_b").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    cx.run_until_parked();
+    let old_workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .expect("reading the window");
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+
+    // Opens a workspace in place of the old one, pausing before finishing.
+    let (opened_tx, opened_rx) = futures::channel::oneshot::channel();
+    let (continue_tx, continue_rx) = futures::channel::oneshot::channel::<()>();
+    let replace = window
+        .update(cx, |_, window, cx| {
+            let old_workspace = old_workspace.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let (attempt, existing_workspaces) =
+                    MultiWorkspace::start_replacing_workspace(&this, &old_workspace, cx)
+                        .await?
+                        .expect("preparing the old workspace");
+                let new_workspace = this.update_in(cx, |this, window, cx| {
+                    this.test_add_workspace(project_b, window, cx)
+                })?;
+                opened_tx.send(new_workspace.clone()).ok();
+                continue_rx.await.ok();
+                let new_workspace = Ok(new_workspace);
+                MultiWorkspace::finish_replacing_workspace(
+                    &this,
+                    old_workspace,
+                    new_workspace,
+                    attempt,
+                    existing_workspaces,
+                    cx,
+                )
+                .await
+            })
+        })
+        .expect("replacing the workspace");
+    cx.run_until_parked();
+    let new_workspace = opened_rx.await.expect("opening the new workspace");
+
+    // Meanwhile the old workspace got an edit that asks before closing, and
+    // the new one got an edit of its own.
+    let untitled = cx.new(|cx| TestItem::new(cx).with_dirty(true));
+    old_workspace.update_in(cx, |workspace, window, cx| {
+        workspace.add_item_to_active_pane(Box::new(untitled), None, true, window, cx)
+    });
+    let new_item = add_edited_item(&new_workspace, cx);
+    continue_tx.send(()).ok();
+    cx.run_until_parked();
+
+    // Keeping the old workspace closes the new one, which saves its edit.
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    let kept = replace.await.expect("replacing the workspace");
+    assert_eq!(kept, old_workspace);
+    new_item.read_with(cx, |item, _| assert_eq!(item.save_count, 1));
+    window
+        .read_with(cx, |mw, _| assert_eq!(mw.workspace(), &old_workspace))
+        .expect("reading the window");
+}

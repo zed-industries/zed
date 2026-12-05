@@ -359,6 +359,9 @@ pub struct MultiWorkspace {
     _serialize_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     previous_focus_handle: Option<FocusHandle>,
+    /// Workspaces that an open is replacing or replacing with, which
+    /// activating another workspace must not detach until it is done.
+    replacing_workspaces: collections::HashMap<EntityId, usize>,
 }
 
 impl EventEmitter<MultiWorkspaceEvent> for MultiWorkspace {}
@@ -421,6 +424,7 @@ impl MultiWorkspace {
             _serialize_task: None,
             _subscriptions: vec![release_subscription, settings_subscription],
             previous_focus_handle: None,
+            replacing_workspaces: collections::HashMap::default(),
         }
     }
 
@@ -619,8 +623,6 @@ impl MultiWorkspace {
                 return anyhow::Ok(());
             }
 
-            crate::flush_windows_serialization(&[window_handle], cx).await;
-
             window_handle
                 .update(cx, |_, window, _cx| {
                     window.remove_window();
@@ -705,6 +707,24 @@ impl MultiWorkspace {
         self.held
             .iter()
             .position(|held| held.workspace == *workspace)
+    }
+
+    fn protect_replacing_workspace(&mut self, workspace: &Entity<Workspace>) {
+        *self
+            .replacing_workspaces
+            .entry(workspace.entity_id())
+            .or_default() += 1;
+    }
+
+    fn unprotect_replacing_workspace(&mut self, workspace: &Entity<Workspace>) {
+        if let collections::hash_map::Entry::Occupied(mut entry) =
+            self.replacing_workspaces.entry(workspace.entity_id())
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
     }
 
     pub fn is_workspace_retained(&self, workspace: &Entity<Workspace>) -> bool {
@@ -1479,7 +1499,12 @@ impl MultiWorkspace {
             .map_or(0, |max| max + 1);
         self.held[displayed].activated_at = Some(stamp);
 
-        if !should_retain_workspaces && !old_active_was_retained {
+        if !should_retain_workspaces
+            && !old_active_was_retained
+            && !self
+                .replacing_workspaces
+                .contains_key(&old_active_workspace.entity_id())
+        {
             self.detach_workspace(&old_active_workspace, cx);
         }
 
@@ -1545,21 +1570,23 @@ impl MultiWorkspace {
             self.held.remove(index);
         }
         cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(workspace.entity_id()));
-        workspace.update(cx, |workspace, _cx| {
+        let clear_binding = workspace.update(cx, |workspace, cx| {
             workspace.session_id.take();
             workspace._schedule_serialize_workspace.take();
             workspace._serialize_workspace_task.take();
-        });
-
-        if let Some(workspace_id) = workspace.read(cx).database_id() {
-            let db = crate::persistence::WorkspaceDb::global(cx);
-            self.pending_removal_tasks.retain(|task| !task.is_ready());
-            self.pending_removal_tasks
-                .push(cx.background_spawn(async move {
+            workspace.database_id().map(|workspace_id| {
+                let db = crate::persistence::WorkspaceDb::global(cx);
+                workspace.spawn_db_write(cx, async move {
                     db.set_session_binding(workspace_id, None, None)
                         .await
                         .log_err();
-                }));
+                })
+            })
+        });
+
+        if let Some(clear_binding) = clear_binding {
+            self.pending_removal_tasks.retain(|task| !task.is_ready());
+            self.pending_removal_tasks.push(clear_binding);
         }
     }
 
@@ -1807,12 +1834,14 @@ impl MultiWorkspace {
                     workspace.update(cx, |workspace, _cx| {
                         workspace.set_database_id(workspace_id);
                     });
-                    this.serialize(cx);
                     let db = db.clone();
-                    cx.background_spawn(async move {
-                        db.set_session_binding(workspace_id, session_id, Some(window_id))
-                            .await
-                            .log_err();
+                    this.serialize(cx);
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.spawn_db_write(cx, async move {
+                            db.set_session_binding(workspace_id, session_id, Some(window_id))
+                                .await
+                                .log_err();
+                        })
                     })
                 })
                 .unwrap();
@@ -1848,10 +1877,12 @@ impl MultiWorkspace {
             if let Some(db_id) = workspace.read(cx).database_id() {
                 let db = crate::persistence::WorkspaceDb::global(cx);
                 let session_id = session_id.clone();
-                tasks.push(cx.background_spawn(async move {
-                    db.set_session_binding(db_id, session_id, Some(window_id_u64))
-                        .await
-                        .log_err();
+                tasks.push(workspace.update(cx, |ws, cx| {
+                    ws.spawn_db_write(cx, async move {
+                        db.set_session_binding(db_id, session_id, Some(window_id_u64))
+                            .await
+                            .log_err();
+                    })
                 }));
             }
         }
@@ -1934,16 +1965,16 @@ impl MultiWorkspace {
         cx.spawn_in(window, async move |this, cx| {
             // Consent phase: run the standard close lifecycle for every
             // workspace being removed. Prompts only; no state changes.
-            for workspace in &workspaces {
-                let should_continue = workspace
-                    .update_in(cx, |workspace, window, cx| {
-                        workspace.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
-                    })?
-                    .await?;
-
-                if !should_continue {
-                    return Ok(false);
-                }
+            let window_handle = cx.window_handle();
+            if !crate::prepare_workspaces_to_close(
+                &workspaces,
+                CloseIntent::ReplaceWindow,
+                window_handle,
+                cx,
+            )
+            .await?
+            {
+                return Ok(false);
             }
 
             // Edit phase: one synchronous update. Delete the rows, then pick
@@ -2064,6 +2095,164 @@ impl MultiWorkspace {
         })
     }
 
+    /// Prepares `old_workspace` to be replaced by a workspace about to be
+    /// opened, and keeps activating that one from detaching it until
+    /// [`Self::finish_replacing_workspace`]. `None` if the user cancelled.
+    pub(crate) async fn start_replacing_workspace(
+        this: &WeakEntity<Self>,
+        old_workspace: &Entity<Workspace>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Result<Option<(crate::CloseAttempt, Vec<EntityId>)>> {
+        let mut attempt = crate::CloseAttempt::new(CloseIntent::ReplaceWindow);
+        let window_handle = cx.window_handle();
+        let prepared = attempt
+            .prepare(std::slice::from_ref(old_workspace), window_handle, cx)
+            .await;
+        if !matches!(prepared, Ok(true)) {
+            cx.update(|_, cx| attempt.cancel(|_| false, cx))?;
+            return prepared.map(|_| None);
+        }
+        let existing_workspaces = this.update(cx, |this, _| {
+            let existing = this
+                .workspaces()
+                .map(|workspace| workspace.entity_id())
+                .collect::<Vec<_>>();
+            this.protect_replacing_workspace(old_workspace);
+            existing
+        })?;
+        Ok(Some((attempt, existing_workspaces)))
+    }
+
+    /// Replaces `old_workspace` with `new_workspace` once the open finished,
+    /// after handling the edits `old_workspace` got while it was loading, with
+    /// no await between the last check and the detach.
+    pub(crate) async fn finish_replacing_workspace(
+        this: &WeakEntity<Self>,
+        old_workspace: Entity<Workspace>,
+        new_workspace: Result<Entity<Workspace>>,
+        mut attempt: crate::CloseAttempt,
+        existing_workspaces: Vec<EntityId>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Result<Entity<Workspace>> {
+        let replacing = this.update(cx, |this, _| {
+            this.unprotect_replacing_workspace(&old_workspace);
+            match &new_workspace {
+                Ok(new_workspace) => {
+                    let replacing =
+                        *new_workspace != old_workspace && this.workspace() == new_workspace;
+                    if replacing {
+                        this.protect_replacing_workspace(&old_workspace);
+                        this.protect_replacing_workspace(new_workspace);
+                    }
+                    replacing
+                }
+                Err(_) => false,
+            }
+        })?;
+        let new_workspace = match new_workspace {
+            Ok(new_workspace) if replacing => new_workspace,
+            new_workspace => {
+                // The old workspace stays.
+                cx.update(|_, cx| attempt.cancel(|_| false, cx))?;
+                return new_workspace;
+            }
+        };
+
+        let window_handle = cx.window_handle();
+        loop {
+            let replaced = this.update_in(cx, |this, window, cx| {
+                if attempt.has_unhandled_edits(&old_workspace, cx) {
+                    return false;
+                }
+                this.unprotect_replacing_workspace(&old_workspace);
+                this.unprotect_replacing_workspace(&new_workspace);
+                if this.workspace() != &new_workspace {
+                    this.activate(new_workspace.clone(), None, window, cx);
+                }
+                if this
+                    .workspaces()
+                    .any(|workspace| *workspace == old_workspace)
+                {
+                    this.detach_workspace(&old_workspace, cx);
+                }
+                true
+            })?;
+            if replaced {
+                return Ok(new_workspace);
+            }
+            let prepared = attempt
+                .prepare(std::slice::from_ref(&old_workspace), window_handle, cx)
+                .await;
+            if !matches!(prepared, Ok(true)) {
+                // Both stay protected, so activating the old workspace does not
+                // detach the new one, which may have edits of its own by now.
+                this.update_in(cx, |this, window, cx| {
+                    this.activate(old_workspace.clone(), None, window, cx);
+                    attempt.cancel(|_| false, cx);
+                })?;
+                if existing_workspaces.contains(&new_workspace.entity_id()) {
+                    this.update(cx, |this, _| {
+                        this.unprotect_replacing_workspace(&old_workspace);
+                        this.unprotect_replacing_workspace(&new_workspace);
+                    })?;
+                } else {
+                    Self::close_opened_workspace(this, &old_workspace, &new_workspace, cx).await?;
+                }
+                return prepared.map(|_| old_workspace);
+            }
+        }
+    }
+
+    /// Closes a workspace an open created, after the replacement it was for
+    /// was cancelled, handling its edits like any close. If that is cancelled
+    /// too, it stays.
+    async fn close_opened_workspace(
+        this: &WeakEntity<Self>,
+        old_workspace: &Entity<Workspace>,
+        new_workspace: &Entity<Workspace>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Result<()> {
+        let window_handle = cx.window_handle();
+        let mut attempt = crate::CloseAttempt::new(CloseIntent::ReplaceWindow);
+        loop {
+            let prepared = attempt
+                .prepare(std::slice::from_ref(new_workspace), window_handle, cx)
+                .await;
+            if !matches!(prepared, Ok(true)) {
+                this.update_in(cx, |this, window, cx| {
+                    this.unprotect_replacing_workspace(old_workspace);
+                    this.unprotect_replacing_workspace(new_workspace);
+                    this.add(new_workspace.clone(), window, cx);
+                    if this.workspace() != old_workspace {
+                        this.activate(old_workspace.clone(), None, window, cx);
+                    }
+                    attempt.cancel(|_| false, cx);
+                })?;
+                return prepared.map(|_| ());
+            }
+            let closed = this.update_in(cx, |this, window, cx| {
+                if attempt.has_unhandled_edits(new_workspace, cx) {
+                    return false;
+                }
+                this.unprotect_replacing_workspace(old_workspace);
+                this.unprotect_replacing_workspace(new_workspace);
+                if this.workspace() != old_workspace {
+                    this.activate(old_workspace.clone(), None, window, cx);
+                }
+                if this
+                    .workspaces()
+                    .any(|workspace| workspace == new_workspace)
+                {
+                    this.detach_workspace(new_workspace, cx);
+                }
+                true
+            })?;
+            if closed {
+                return Ok(());
+            }
+        }
+    }
+
     pub fn open_project(
         &mut self,
         paths: Vec<PathBuf>,
@@ -2087,18 +2276,27 @@ impl MultiWorkspace {
             };
 
             cx.spawn_in(window, async move |this, cx| {
-                if let Some(empty_workspace) = empty_workspace.as_ref() {
-                    let should_continue = empty_workspace
-                        .update_in(cx, |workspace, window, cx| {
-                            workspace.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
-                        })?
-                        .await?;
-                    if !should_continue {
-                        return Ok(empty_workspace.clone());
-                    }
-                }
+                let Some(empty_workspace) = empty_workspace else {
+                    let create_task = this.update_in(cx, |this, window, cx| {
+                        this.find_or_create_local_workspace(
+                            PathList::new(&paths),
+                            None,
+                            None,
+                            OpenMode::Activate,
+                            None,
+                            window,
+                            cx,
+                        )
+                    })?;
+                    return create_task.await;
+                };
 
-                let create_task = this.update_in(cx, |this, window, cx| {
+                let Some((attempt, existing_workspaces)) =
+                    Self::start_replacing_workspace(&this, &empty_workspace, cx).await?
+                else {
+                    return Ok(empty_workspace);
+                };
+                let new_workspace = match this.update_in(cx, |this, window, cx| {
                     this.find_or_create_local_workspace(
                         PathList::new(&paths),
                         None,
@@ -2108,20 +2306,19 @@ impl MultiWorkspace {
                         window,
                         cx,
                     )
-                })?;
-                let new_workspace = create_task.await?;
-
-                if let Some(empty_workspace) = empty_workspace
-                    && empty_workspace != new_workspace
-                {
-                    this.update(cx, |this, cx| {
-                        if this.is_workspace_retained(&empty_workspace) {
-                            this.detach_workspace(&empty_workspace, cx);
-                        }
-                    })?;
-                }
-
-                Ok(new_workspace)
+                }) {
+                    Ok(create_task) => create_task.await,
+                    Err(error) => Err(error),
+                };
+                Self::finish_replacing_workspace(
+                    &this,
+                    empty_workspace,
+                    new_workspace,
+                    attempt,
+                    existing_workspaces,
+                    cx,
+                )
+                .await
             })
         } else {
             let workspace = self.workspace().clone();
@@ -2129,7 +2326,7 @@ impl MultiWorkspace {
             let reuse_workspace = open_mode != OpenMode::NewWindow
                 && project.is_local()
                 && project.visibility_for_paths(&paths, true, cx).is_some();
-            cx.spawn_in(window, async move |_, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 if reuse_workspace {
                     let results = workspace
                         .update_in(cx, |workspace, window, cx| {
@@ -2154,29 +2351,34 @@ impl MultiWorkspace {
                     });
                     return Ok(workspace);
                 }
-                let should_continue = workspace
-                    .update_in(cx, |workspace, window, cx| {
-                        workspace.prepare_to_close(crate::CloseIntent::ReplaceWindow, window, cx)
-                    })?
-                    .await?;
-                if should_continue {
-                    workspace
-                        .update_in(cx, |workspace, window, cx| {
-                            Workspace::new_local(
-                                paths,
-                                workspace.app_state().clone(),
-                                window.window_handle().downcast(),
-                                None,
-                                None,
-                                open_mode,
-                                cx,
-                            )
-                        })?
-                        .await
-                        .map(|result| result.workspace)
-                } else {
-                    Ok(workspace)
-                }
+                let Some((attempt, existing_workspaces)) =
+                    Self::start_replacing_workspace(&this, &workspace, cx).await?
+                else {
+                    return Ok(workspace);
+                };
+                let new_workspace = match workspace.update_in(cx, |workspace, window, cx| {
+                    Workspace::new_local(
+                        paths,
+                        workspace.app_state().clone(),
+                        window.window_handle().downcast(),
+                        None,
+                        None,
+                        open_mode,
+                        cx,
+                    )
+                }) {
+                    Ok(task) => task.await.map(|result| result.workspace),
+                    Err(error) => Err(error),
+                };
+                Self::finish_replacing_workspace(
+                    &this,
+                    workspace,
+                    new_workspace,
+                    attempt,
+                    existing_workspaces,
+                    cx,
+                )
+                .await
             })
         }
     }
