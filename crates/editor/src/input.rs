@@ -2079,23 +2079,63 @@ impl Editor {
                 }
 
                 if let Some(scope) = buffer.language_scope_at(selection.start) {
+                    let mut fallback_range = None;
+
                     for (pair, enabled) in scope.brackets() {
-                        if !enabled || !pair.close {
+                        if !pair.close {
                             continue;
                         }
 
-                        if buffer.contains_str_at(selection.start, &pair.end) {
-                            let pair_start_len = pair.start.len();
-                            if buffer.contains_str_at(
-                                selection.start.saturating_sub_usize(pair_start_len),
-                                &pair.start,
-                            ) {
-                                selection.start -= pair_start_len;
-                                selection.end += pair.end.len();
-
-                                return selection;
-                            }
+                        // Restrict the `pair_start` fallback to symmetric pairs so asymmetric
+                        // prefix pairs (e.g. Python's `f"`) do not match trailing letters of
+                        // adjacent identifiers or keywords like `if""`.
+                        if !enabled && (fallback_range.is_some() || pair.start != pair.end) {
+                            continue;
                         }
+
+                        let pair_start_len = pair.start.len();
+                        if selection.start.0 < pair_start_len {
+                            continue;
+                        }
+
+                        let pair_start = selection.start - pair_start_len;
+                        if !buffer.contains_str_at(selection.start, &pair.end)
+                            || !buffer.contains_str_at(pair_start, &pair.start)
+                        {
+                            continue;
+                        }
+
+                        if enabled {
+                            selection.start = pair_start;
+                            selection.end += pair.end.len();
+
+                            return selection;
+                        }
+
+                        let enabled_at_start = buffer
+                            .language_scope_at(pair_start)
+                            .and_then(|start_scope| {
+                                start_scope
+                                    .brackets()
+                                    .find(|(candidate, _)| {
+                                        candidate.close
+                                            && candidate.start == pair.start
+                                            && candidate.end == pair.end
+                                    })
+                                    .map(|(_, start_enabled)| start_enabled)
+                            })
+                            .unwrap_or(false);
+
+                        if enabled_at_start {
+                            fallback_range = Some((pair_start, pair.end.len()));
+                        }
+                    }
+
+                    if let Some((start, end_len)) = fallback_range {
+                        selection.start = start;
+                        selection.end += end_len;
+
+                        return selection;
                     }
                 }
 
