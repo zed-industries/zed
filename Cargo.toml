@@ -891,7 +891,7 @@ resvg = { version = "0.49", default-features = false, features = [
     "memmap-fonts",
     "raster-images",
 ] }
-rsa = { version = "0.9", default-features = false, features = ["std", "u64_digit"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "getrandom", "pkcs1v15", "std"] }
 jupyter-zmq-client = { version = "3.0.0", default-features = false, features = [
     "async-dispatcher-runtime", "aws-lc-rs"
 ] }
