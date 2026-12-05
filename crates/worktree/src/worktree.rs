@@ -105,6 +105,13 @@ pub enum Worktree {
     Remote(RemoteWorktree),
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PathVisibilityMatching {
+    MatchExact,
+    MatchSubpaths,
+    MatchSubdirectory,
+}
+
 /// An entry, created in the worktree.
 #[derive(Debug)]
 pub enum CreatedEntry {
@@ -153,6 +160,8 @@ pub struct LocalWorktree {
     settings: WorktreeSettings,
     share_private_files: bool,
     scanning_enabled: bool,
+    initialize_visibility_metadata: bool,
+    targeted_visibility_scans: bool,
     force_defer_watch: bool,
 }
 
@@ -164,6 +173,7 @@ pub struct PathPrefixScanRequest {
 struct ScanRequest {
     relative_paths: Vec<Arc<RelPath>>,
     done: SmallVec<[barrier::Sender; 1]>,
+    targeted: bool,
 }
 
 pub struct RemoteWorktree {
@@ -498,12 +508,92 @@ pub enum Event {
 impl EventEmitter<Event> for Worktree {}
 
 impl Worktree {
+    pub fn path_visibility(
+        &self,
+        path: &Path,
+        path_style: PathStyle,
+        matching: PathVisibilityMatching,
+    ) -> Option<bool> {
+        let path = SanitizedPath::new(path).as_path();
+        let relative_path = path_style
+            .strip_prefix(path, self.abs_path().as_ref())
+            .ok()?;
+        let relative_path = RelPath::new(relative_path, path_style).ok()?;
+        let is_subpath = !relative_path.is_empty();
+        if is_subpath && self.is_path_ignored(&relative_path) {
+            return None;
+        }
+
+        let visible = self.is_visible();
+        match matching {
+            PathVisibilityMatching::MatchSubpaths => is_subpath.then_some(visible),
+            PathVisibilityMatching::MatchExact | PathVisibilityMatching::MatchSubdirectory => {
+                let is_dir = self
+                    .entry_for_path(&relative_path)
+                    .is_some_and(|entry| entry.is_dir());
+                let contains =
+                    matching == PathVisibilityMatching::MatchSubdirectory || !is_dir || !is_subpath;
+                contains.then_some(visible)
+            }
+        }
+    }
+
     pub async fn local(
         path: impl Into<Arc<Path>>,
         visible: bool,
         fs: Arc<dyn Fs>,
         next_entry_id: Arc<AtomicUsize>,
         scanning_enabled: bool,
+        worktree_id: WorktreeId,
+        cx: &mut AsyncApp,
+    ) -> Result<Entity<Self>> {
+        Self::local_with_visibility_metadata(
+            path,
+            visible,
+            fs,
+            next_entry_id,
+            scanning_enabled,
+            scanning_enabled,
+            false,
+            worktree_id,
+            cx,
+        )
+        .await
+    }
+
+    /// Creates a local worktree for a targeted visibility query. It loads the
+    /// same Git and ignore metadata as a normal scanner, but only scans the
+    /// requested paths and their ancestors and does not start filesystem watches.
+    pub async fn local_for_visibility_query(
+        path: impl Into<Arc<Path>>,
+        visible: bool,
+        fs: Arc<dyn Fs>,
+        next_entry_id: Arc<AtomicUsize>,
+        worktree_id: WorktreeId,
+        cx: &mut AsyncApp,
+    ) -> Result<Entity<Self>> {
+        Self::local_with_visibility_metadata(
+            path,
+            visible,
+            fs,
+            next_entry_id,
+            false,
+            true,
+            true,
+            worktree_id,
+            cx,
+        )
+        .await
+    }
+
+    async fn local_with_visibility_metadata(
+        path: impl Into<Arc<Path>>,
+        visible: bool,
+        fs: Arc<dyn Fs>,
+        next_entry_id: Arc<AtomicUsize>,
+        scanning_enabled: bool,
+        initialize_visibility_metadata: bool,
+        targeted_visibility_scans: bool,
         worktree_id: WorktreeId,
         cx: &mut AsyncApp,
     ) -> Result<Entity<Self>> {
@@ -623,6 +713,8 @@ impl Worktree {
                 visible,
                 settings,
                 scanning_enabled,
+                initialize_visibility_metadata,
+                targeted_visibility_scans,
                 force_defer_watch: false,
             };
             worktree.start_background_scanner(scan_requests_rx, path_prefixes_to_scan_rx, cx);
@@ -1376,6 +1468,7 @@ impl LocalWorktree {
         let next_entry_id = self.next_entry_id.clone();
         let fs = self.fs.clone();
         let scanning_enabled = self.scanning_enabled;
+        let initialize_visibility_metadata = self.initialize_visibility_metadata;
         let force_defer_watch = self.force_defer_watch;
         let track_git_repositories = self.visible;
         let settings = self.settings.clone();
@@ -1420,6 +1513,7 @@ impl LocalWorktree {
                     settings,
                     watcher,
                     track_git_repositories,
+                    initialize_visibility_metadata,
                     is_single_file,
                     defer_watch,
                 };
@@ -2155,6 +2249,7 @@ impl LocalWorktree {
             .try_send(ScanRequest {
                 relative_paths: paths,
                 done: smallvec![tx],
+                targeted: self.targeted_visibility_scans,
             })
             .ok();
         rx
@@ -3327,6 +3422,7 @@ impl BackgroundScannerState {
         entry: &Entry,
         scan_job_tx: &Sender<ScanJob>,
         fs: &dyn Fs,
+        targeted_paths: Option<Arc<[Arc<RelPath>]>>,
     ) {
         let path = entry.path.clone();
         let ignore_stack = self
@@ -3345,6 +3441,7 @@ impl BackgroundScannerState {
                     scan_queue: scan_job_tx.clone(),
                     ancestor_inodes,
                     is_external: entry.is_external,
+                    targeted_paths,
                 })
                 .unwrap();
         }
@@ -4505,6 +4602,7 @@ struct BackgroundScanner {
     settings: WorktreeSettings,
     share_private_files: bool,
     track_git_repositories: bool,
+    initialize_visibility_metadata: bool,
     /// Whether this is a single-file worktree (root is a file, not a directory).
     /// Used to determine if we should give up after repeated canonicalization failures.
     is_single_file: bool,
@@ -4522,16 +4620,18 @@ impl BackgroundScanner {
     async fn run(&mut self, mut fs_events_rx: Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>) {
         let root_abs_path;
         let scanning_enabled;
+        let initialize_visibility_metadata;
         {
             let state = self.state.lock().await;
             root_abs_path = state.snapshot.abs_path.clone();
             scanning_enabled = state.scanning_enabled;
+            initialize_visibility_metadata = self.initialize_visibility_metadata;
         }
 
         // If the worktree root does not contain a git repository, then find
         // the git repository in an ancestor directory. Find any gitignore files
         // in ancestor directories.
-        let repo = if scanning_enabled && self.track_git_repositories {
+        let repo = if initialize_visibility_metadata && self.track_git_repositories {
             let (ignores, exclude, repo) =
                 discover_ancestor_git_repo(self.fs.clone(), &root_abs_path).await;
             let mut state = self.state.lock().await;
@@ -4558,7 +4658,7 @@ impl BackgroundScanner {
         };
 
         let containing_git_repository = if let Some((ancestor_dot_git, work_directory)) = repo
-            && scanning_enabled
+            && initialize_visibility_metadata
             && self.track_git_repositories
         {
             maybe!(async {
@@ -4585,7 +4685,7 @@ impl BackgroundScanner {
         let global_gitignore_file = paths::global_gitignore_path();
         let mut global_gitignore_events = if let Some(global_gitignore_path) =
             &global_gitignore_file
-            && scanning_enabled
+            && initialize_visibility_metadata
             && self.track_git_repositories
         {
             let is_file = self.fs.is_file(&global_gitignore_path).await;
@@ -4597,7 +4697,7 @@ impl BackgroundScanner {
             } else {
                 None
             };
-            if is_file {
+            if is_file && scanning_enabled {
                 self.fs
                     .watch(global_gitignore_path, FS_WATCH_LATENCY)
                     .await
@@ -4634,6 +4734,7 @@ impl BackgroundScanner {
                             &root_entry,
                             &scan_job_tx,
                             self.fs.as_ref(),
+                            None,
                         )
                         .await;
                 }
@@ -4803,6 +4904,9 @@ impl BackgroundScanner {
 
     async fn process_scan_request(&self, mut request: ScanRequest, scanning: bool) -> bool {
         log::debug!("rescanning paths {:?}", request.relative_paths);
+        let targeted_paths = request
+            .targeted
+            .then(|| Arc::<[Arc<RelPath>]>::from(request.relative_paths.clone()));
 
         {
             let state = self.state.lock().await;
@@ -4826,7 +4930,8 @@ impl BackgroundScanner {
         }
         request.relative_paths.sort_unstable();
         request.relative_paths.dedup();
-        self.forcibly_load_paths(&request.relative_paths).await;
+        self.forcibly_load_paths_with_targets(&request.relative_paths, targeted_paths)
+            .await;
 
         let root_path = self.state.lock().await.snapshot.abs_path.clone();
         let root_canonical_path = self.fs.canonicalize(root_path.as_path()).await;
@@ -5386,6 +5491,14 @@ impl BackgroundScanner {
     }
 
     async fn forcibly_load_paths(&self, paths: &[Arc<RelPath>]) -> bool {
+        self.forcibly_load_paths_with_targets(paths, None).await
+    }
+
+    async fn forcibly_load_paths_with_targets(
+        &self,
+        paths: &[Arc<RelPath>],
+        targeted_paths: Option<Arc<[Arc<RelPath>]>>,
+    ) -> bool {
         let (scan_job_tx, scan_job_rx) = async_channel::unbounded();
         {
             let mut state = self.state.lock().await;
@@ -5410,6 +5523,7 @@ impl BackgroundScanner {
                                 entry,
                                 &scan_job_tx,
                                 self.fs.as_ref(),
+                                targeted_paths.clone(),
                             )
                             .await;
                         state.paths_to_scan.insert(path.clone());
@@ -5753,8 +5867,18 @@ impl BackgroundScanner {
                 child_entry.is_always_included =
                     self.settings.is_path_always_included(&child_path, true);
 
+                let required_for_target = job.targeted_paths.as_ref().is_none_or(|paths| {
+                    paths.iter().any(|path| {
+                        path.starts_with(child_path.as_ref())
+                            && path.as_ref() != child_path.as_ref()
+                    })
+                });
+
                 // Avoid recursing until crash in the case of a recursive symlink
-                if job.ancestor_inodes.contains(&child_entry.inode) {
+                if !required_for_target {
+                    child_entry.kind = EntryKind::UnloadedDir;
+                    new_jobs.push(None);
+                } else if job.ancestor_inodes.contains(&child_entry.inode) {
                     new_jobs.push(None);
                 } else {
                     let mut ancestor_inodes = job.ancestor_inodes.clone();
@@ -5771,6 +5895,7 @@ impl BackgroundScanner {
                         },
                         ancestor_inodes,
                         scan_queue: job.scan_queue.clone(),
+                        targeted_paths: job.targeted_paths.clone(),
                     }));
                 }
             } else {
@@ -5946,6 +6071,7 @@ impl BackgroundScanner {
                                     &fs_entry,
                                     scan_queue_tx,
                                     self.fs.as_ref(),
+                                    None,
                                 )
                                 .await;
                         } else {
@@ -6270,6 +6396,7 @@ impl BackgroundScanner {
                                 &entry,
                                 &job.scan_queue,
                                 self.fs.as_ref(),
+                                None,
                             )
                             .await;
                     }
@@ -6796,6 +6923,7 @@ struct ScanJob {
     scan_queue: Sender<ScanJob>,
     ancestor_inodes: TreeSet<u64>,
     is_external: bool,
+    targeted_paths: Option<Arc<[Arc<RelPath>]>>,
 }
 
 struct UpdateIgnoreStatusJob {
@@ -8073,6 +8201,7 @@ mod tests {
                     settings: tree.settings.clone(),
                     share_private_files: tree.share_private_files,
                     track_git_repositories: true,
+                    initialize_visibility_metadata: true,
                     is_single_file: false,
                     defer_watch: false,
                 }
@@ -8091,6 +8220,7 @@ mod tests {
                     ScanRequest {
                         relative_paths: vec![rel_path(".gitignore").into_arc()],
                         done: SmallVec::new(),
+                        targeted: false,
                     },
                     true,
                 )
@@ -8137,6 +8267,7 @@ mod tests {
                         .map(|path| rel_path(path).into_arc())
                         .to_vec(),
                         done: SmallVec::new(),
+                        targeted: false,
                     },
                     true,
                 )

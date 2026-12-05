@@ -1609,6 +1609,7 @@ struct FakeFsState {
     events_paused: bool,
     buffered_events: Vec<PathEvent>,
     metadata_call_count: usize,
+    metadata_errors: std::collections::HashMap<PathBuf, String>,
     read_dir_call_count: usize,
     read_dir_hooks: BTreeMap<PathBuf, BoxFuture<'static, ()>>,
     path_write_counts: std::collections::HashMap<PathBuf, usize>,
@@ -2114,6 +2115,7 @@ impl FakeFs {
             events_paused: false,
             read_dir_call_count: 0,
             metadata_call_count: 0,
+            metadata_errors: Default::default(),
             read_dir_hooks: Default::default(),
             path_write_counts: Default::default(),
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
@@ -3043,6 +3045,16 @@ impl FakeFs {
         self.state.lock().metadata_call_count
     }
 
+    pub fn set_metadata_error(&self, path: impl AsRef<Path>, message: Option<String>) {
+        let path = normalize_path(path.as_ref());
+        let mut state = self.state.lock();
+        if let Some(message) = message {
+            state.metadata_errors.insert(path, message);
+        } else {
+            state.metadata_errors.remove(&path);
+        }
+    }
+
     /// How many write operations have been issued for a specific path.
     pub fn write_count_for_path(&self, path: impl AsRef<Path>) -> usize {
         let path = path.as_ref().to_path_buf();
@@ -3639,6 +3651,9 @@ impl Fs for FakeFs {
         let path = normalize_path(path);
         let mut state = self.state.lock();
         state.metadata_call_count += 1;
+        if let Some(error) = state.metadata_errors.get(&path) {
+            anyhow::bail!("{error}");
+        }
         if let Some((mut entry, _)) = state.try_entry(&path, false) {
             let is_symlink = entry.is_symlink();
             if is_symlink {

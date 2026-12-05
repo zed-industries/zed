@@ -55,6 +55,18 @@ impl Session {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_with_old_session_and_window_ids(
+        old_session_id: String,
+        old_window_ids: Vec<WindowId>,
+    ) -> Self {
+        Self {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            old_session_id: Some(old_session_id),
+            old_window_ids: Some(old_window_ids),
+        }
+    }
+
     pub fn id(&self) -> &str {
         &self.session_id
     }

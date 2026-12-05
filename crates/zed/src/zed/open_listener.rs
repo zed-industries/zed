@@ -31,7 +31,10 @@ use util::debug_panic;
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
 use workspace::PathList;
 use workspace::item::ItemHandle;
-use workspace::{AppState, MultiWorkspace, OpenOptions, OpenResult, SerializedWorkspaceLocation};
+use workspace::{
+    AppState, MultiWorkspace, OpenOptions, OpenResult, SerializedWorkspaceLocation,
+    WorkspaceOpenTarget,
+};
 
 #[derive(Default, Debug)]
 pub struct OpenRequest {
@@ -487,8 +490,8 @@ pub async fn open_paths_with_positions(
 
     let OpenResult {
         window: multi_workspace,
+        workspace,
         opened_items: mut items,
-        ..
     } = cx
         .update(|cx| workspace::open_paths(&paths, app_state.clone(), open_options, cx))
         .await?;
@@ -505,8 +508,8 @@ pub async fn open_paths_with_positions(
                 new_parsed.path.to_string_lossy().into_owned(),
             ]);
         }
-        if let Ok(diff_view) = multi_workspace.update(cx, |multi_workspace, window, cx| {
-            multi_workspace.workspace().update(cx, |workspace, cx| {
+        if let Ok(diff_view) = multi_workspace.update(cx, |_multi_workspace, window, cx| {
+            workspace.update(cx, |workspace, cx| {
                 MultiDiffView::open(diff_pairs, workspace, window, cx)
             })
         }) {
@@ -515,9 +518,7 @@ pub async fn open_paths_with_positions(
             }
         }
     } else {
-        let workspace_weak = multi_workspace.read_with(cx, |multi_workspace, _cx| {
-            multi_workspace.workspace().downgrade()
-        })?;
+        let workspace_weak = workspace.downgrade();
         let canonicalize = async |parsed: &PathWithPosition| {
             app_state
                 .fs
@@ -595,9 +596,20 @@ pub async fn handle_cli_connection(
 
 pub async fn handle_cli_request(
     request: CliRequest,
+    requests: mpsc::UnboundedReceiver<CliRequest>,
+    responses: Box<dyn CliResponseSink>,
+    app_state: Arc<AppState>,
+    cx: &mut AsyncApp,
+) {
+    handle_cli_request_with_target(request, requests, responses, app_state, None, cx).await
+}
+
+pub(crate) async fn handle_cli_request_with_target(
+    request: CliRequest,
     mut requests: mpsc::UnboundedReceiver<CliRequest>,
     responses: Box<dyn CliResponseSink>,
     app_state: Arc<AppState>,
+    explicit_target: Option<WorkspaceOpenTarget>,
     cx: &mut AsyncApp,
 ) {
     match request {
@@ -689,6 +701,7 @@ pub async fn handle_cli_request(
                 app_state.clone(),
                 env,
                 cwd,
+                explicit_target,
                 cx,
             )
             .await;
@@ -877,6 +890,7 @@ async fn open_workspaces(
     app_state: Arc<AppState>,
     env: Option<collections::HashMap<String, String>>,
     cwd: Option<PathBuf>,
+    explicit_target: Option<WorkspaceOpenTarget>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
     if paths.is_empty()
@@ -927,6 +941,7 @@ async fn open_workspaces(
             wait,
             env: env.clone(),
             open_in_dev_container: dev_container,
+            explicit_target: explicit_target.clone(),
             ..base_open_options
         };
 
@@ -1170,7 +1185,7 @@ mod tests {
     use cli::CliResponse;
     use editor::Editor;
     use futures::poll;
-    use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
+    use gpui::{AppContext as _, Entity, TestAppContext, UpdateGlobal as _};
     use language::LineEnding;
     use remote::SshConnectionOptions;
     use rope::Rope;
@@ -2287,6 +2302,209 @@ mod tests {
                 );
             })
             .expect("/a window exists");
+    }
+
+    #[gpui::test]
+    async fn test_diff_open_uses_returned_workspace_after_active_workspace_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.worktree.file_scan_depth = Some(1);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "target": {
+                        "old.txt": "old",
+                        "new.txt": "new",
+                        "regular-slow": { "open.txt": "regular" },
+                        "all-slow": { "open.txt": "all" },
+                    },
+                    "other": { "other.txt": "other" },
+                }),
+            )
+            .await;
+        open_workspace_file(
+            path!("/target"),
+            OpenOptions::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        let other_result = cx
+            .update(|cx| {
+                workspace::open_paths(
+                    &[PathBuf::from(path!("/other"))],
+                    app_state.clone(),
+                    OpenOptions {
+                        requesting_window: Some(window),
+                        open_mode: workspace::OpenMode::Add,
+                        workspace_matching: workspace::WorkspaceMatching::None,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("the second workspace should join the existing window");
+        assert_eq!(other_result.window, window);
+        let target_workspace = window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace
+                    .workspaces()
+                    .find(|workspace| {
+                        workspace
+                            .read(cx)
+                            .root_paths(cx)
+                            .iter()
+                            .any(|root| root.as_ref() == Path::new(path!("/target")))
+                    })
+                    .cloned()
+                    .expect("target workspace should be in the window")
+            })
+            .expect("the multi-workspace window should still exist");
+        let other_workspace = other_result.workspace;
+        assert_ne!(target_workspace, other_workspace);
+
+        async fn open_with_active_change(
+            path: &str,
+            diff_all: bool,
+            window: WindowHandle<MultiWorkspace>,
+            target_workspace: Entity<Workspace>,
+            other_workspace: Entity<Workspace>,
+            app_state: Arc<AppState>,
+            cx: &mut TestAppContext,
+        ) {
+            let read_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let read_started_in_hook = read_started.clone();
+            let (release_sender, release_receiver) = futures::channel::oneshot::channel();
+            let release_receiver = Arc::new(parking_lot::Mutex::new(Some(release_receiver)));
+            app_state.fs.as_fake().before_read_dir(
+                path,
+                async move {
+                    read_started_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let release_receiver = release_receiver
+                        .lock()
+                        .take()
+                        .expect("the targeted read should start once");
+                    release_receiver
+                        .await
+                        .expect("the test should release the targeted read");
+                }
+                .boxed(),
+            );
+
+            let path_positions = vec![PathWithPosition::from_path(
+                PathBuf::from(path).join("open.txt"),
+            )];
+            let diff_paths = vec![[
+                path!("/target/old.txt").to_owned(),
+                path!("/target/new.txt").to_owned(),
+            ]];
+            let explicit_target = WorkspaceOpenTarget {
+                window,
+                workspace: target_workspace.clone(),
+                visible: workspace::OpenVisible::All,
+            };
+            let open_task = cx.update(|cx| {
+                cx.spawn(async move |mut cx| {
+                    open_paths_with_positions(
+                        &path_positions,
+                        &diff_paths,
+                        diff_all,
+                        app_state,
+                        OpenOptions {
+                            explicit_target: Some(explicit_target),
+                            ..Default::default()
+                        },
+                        &mut cx,
+                    )
+                    .await
+                })
+            });
+
+            let mut steps = 0;
+            while !read_started.load(std::sync::atomic::Ordering::SeqCst) {
+                steps += 1;
+                assert!(
+                    steps < 100_000,
+                    "the targeted open did not reach its barrier"
+                );
+                if !cx.executor().tick() {
+                    cx.executor().advance_clock(Duration::from_millis(1));
+                }
+            }
+            let other_item_count =
+                other_workspace.read_with(cx, |workspace, cx| workspace.items(cx).count());
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.activate(other_workspace.clone(), None, window, cx);
+                })
+                .expect("the other workspace should still belong to this window");
+            release_sender
+                .send(())
+                .expect("the test should release the targeted open");
+            let (opened_window, results) = open_task.await.expect("diff operands should open");
+            assert_eq!(opened_window, window);
+            assert!(
+                results
+                    .iter()
+                    .all(|result| result.as_ref().map_or(true, |result| result.is_ok()))
+            );
+
+            target_workspace.read_with(cx, |workspace, cx| {
+                if diff_all {
+                    assert!(
+                        workspace
+                            .items_of_type::<MultiDiffView>(cx)
+                            .next()
+                            .is_some()
+                    );
+                } else {
+                    assert!(workspace.items_of_type::<FileDiffView>(cx).next().is_some());
+                }
+            });
+            other_workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(workspace.items(cx).count(), other_item_count);
+                assert!(workspace.items_of_type::<FileDiffView>(cx).next().is_none());
+                assert!(
+                    workspace
+                        .items_of_type::<MultiDiffView>(cx)
+                        .next()
+                        .is_none()
+                );
+            });
+        }
+
+        open_with_active_change(
+            path!("/target/regular-slow"),
+            false,
+            window,
+            target_workspace.clone(),
+            other_workspace.clone(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        open_with_active_change(
+            path!("/target/all-slow"),
+            true,
+            window,
+            target_workspace,
+            other_workspace,
+            app_state,
+            cx,
+        )
+        .await;
     }
 
     #[gpui::test]

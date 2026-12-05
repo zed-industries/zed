@@ -130,7 +130,7 @@ use std::{
     path::{Path, PathBuf},
     pin::pin,
     str::{self, FromStr},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
 
@@ -146,9 +146,9 @@ use util::{
 };
 use worktree::{CreatedEntry, Snapshot, Traversal};
 pub use worktree::{
-    Entry, EntryKind, FS_WATCH_LATENCY, File, LocalWorktree, PathChange, ProjectEntryId,
-    UpdatedEntriesSet, UpdatedGitRepositoriesSet, Worktree, WorktreeId, WorktreeSettings,
-    discover_root_repo_common_dir,
+    Entry, EntryKind, FS_WATCH_LATENCY, File, LocalWorktree, PathChange, PathVisibilityMatching,
+    ProjectEntryId, UpdatedEntriesSet, UpdatedGitRepositoriesSet, Worktree, WorktreeId,
+    WorktreeSettings, discover_root_repo_common_dir,
 };
 use worktree_store::{WorktreeStore, WorktreeStoreEvent};
 
@@ -2651,34 +2651,96 @@ impl Project {
             .max()
     }
 
+    pub async fn visibility_for_paths_without_project(
+        roots: &[PathBuf],
+        paths: &[PathBuf],
+        matching: PathVisibilityMatching,
+        fs: Arc<dyn Fs>,
+        cx: &mut AsyncApp,
+    ) -> Result<Option<bool>> {
+        let entry_ids = Arc::new(AtomicUsize::new(0));
+        let mut worktrees = Vec::with_capacity(roots.len());
+        for (index, root) in roots.iter().enumerate() {
+            let worktree = Worktree::local_for_visibility_query(
+                Arc::<Path>::from(root.as_path()),
+                true,
+                fs.clone(),
+                entry_ids.clone(),
+                WorktreeId::from_proto(index as u64),
+                cx,
+            )
+            .await?;
+            worktrees.push(worktree);
+        }
+
+        let mut pending_refreshes = Vec::new();
+        for worktree in &worktrees {
+            let paths = cx.update(|cx| {
+                let worktree = worktree.read(cx);
+                let path_style = worktree.path_style();
+                let root = worktree.abs_path();
+                paths
+                    .iter()
+                    .filter_map(|path| {
+                        let path = SanitizedPath::new(path).as_path();
+                        let relative_path = path_style.strip_prefix(path, root.as_ref()).ok()?;
+                        RelPath::new(relative_path, path_style).ok().map(Arc::from)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if !paths.is_empty() {
+                pending_refreshes.push(
+                    cx.update(|cx| {
+                        worktree.update(cx, |worktree, _| {
+                            worktree
+                                .as_local()
+                                .map(|worktree| worktree.refresh_entries_for_paths(paths))
+                        })
+                    })
+                    .context("visibility matcher worktree was not local")?,
+                );
+            }
+        }
+        for mut refresh in pending_refreshes {
+            refresh.next().await;
+        }
+
+        let path_style = PathStyle::local();
+        Ok(paths
+            .iter()
+            .filter_map(|path| {
+                worktrees
+                    .iter()
+                    .filter_map(|worktree| {
+                        cx.update(|cx| {
+                            worktree
+                                .read(cx)
+                                .path_visibility(path, path_style, matching)
+                        })
+                    })
+                    .max()
+            })
+            .max())
+    }
+
     pub fn visibility_for_path(
         &self,
         path: &Path,
         exclude_sub_dirs: bool,
         cx: &App,
     ) -> Option<bool> {
-        let path = SanitizedPath::new(path).as_path();
         let path_style = self.path_style(cx);
         self.worktrees(cx)
             .filter_map(|worktree| {
-                let worktree = worktree.read(cx);
-                let abs_path = worktree.abs_path();
-                let relative_path = path_style.strip_prefix(path, abs_path.as_ref()).ok()?;
-                let relative_path = RelPath::new(relative_path, path_style).ok()?;
-                // Don't exclude the worktree root itself, only actual subdirectories
-                let is_subpath = !relative_path.is_empty();
-                // Gitignored subtrees aren't scanned, so their contents don't
-                // meaningfully belong to this project (e.g. nested checkouts
-                // in an ignored directory). Treat such paths as not contained
-                // so opening them behaves like opening an unrelated path.
-                if is_subpath && worktree.is_path_ignored(&relative_path) {
-                    return None;
-                }
-                let is_dir = worktree
-                    .entry_for_path(&relative_path)
-                    .is_some_and(|e| e.is_dir());
-                let contains = !exclude_sub_dirs || !is_dir || !is_subpath;
-                contains.then(|| worktree.is_visible())
+                worktree.read(cx).path_visibility(
+                    path,
+                    path_style,
+                    if exclude_sub_dirs {
+                        PathVisibilityMatching::MatchExact
+                    } else {
+                        PathVisibilityMatching::MatchSubdirectory
+                    },
+                )
             })
             .max()
     }
@@ -2691,17 +2753,14 @@ impl Project {
     }
 
     fn visibility_for_subpath(&self, path: &Path, cx: &App) -> Option<bool> {
-        let path = SanitizedPath::new(path).as_path();
         let path_style = self.path_style(cx);
         self.worktrees(cx)
             .filter_map(|worktree| {
-                let worktree = worktree.read(cx);
-                let abs_path = worktree.abs_path();
-                let relative_path = path_style.strip_prefix(path, abs_path.as_ref()).ok()?;
-                let relative_path = RelPath::new(relative_path, path_style).ok()?;
-                let is_subpath =
-                    !relative_path.is_empty() && !worktree.is_path_ignored(&relative_path);
-                is_subpath.then(|| worktree.is_visible())
+                worktree.read(cx).path_visibility(
+                    path,
+                    path_style,
+                    PathVisibilityMatching::MatchSubpaths,
+                )
             })
             .max()
     }
@@ -7514,9 +7573,92 @@ fn provide_inline_values(
 
 #[cfg(test)]
 mod tests {
+    use gpui::TestAppContext;
     use std::hash::{BuildHasher, RandomState};
 
     use super::*;
+
+    #[gpui::test]
+    async fn test_targeted_visibility_matcher_matches_project_visibility(cx: &mut TestAppContext) {
+        use util::path;
+
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fake_fs = fs::FakeFs::new(cx.executor());
+        fake_fs
+            .insert_tree(
+                path!("/"),
+                serde_json::json!({
+                    "project": {
+                        ".gitignore": "ignored.txt\n",
+                        "visible.txt": "visible",
+                        "ignored.txt": "ignored",
+                        ".hidden": "hidden",
+                        "nested": {
+                            ".gitignore": "ignored.txt\n",
+                            "visible.txt": "visible",
+                            "ignored.txt": "ignored"
+                        }
+                    }
+                }),
+            )
+            .await;
+        let fs: Arc<dyn Fs> = fake_fs;
+        let root = PathBuf::from(path!("/project"));
+        let project = Project::test(fs.clone(), [root.as_path()], cx).await;
+        let paths = [
+            PathBuf::from(path!("/project/visible.txt")),
+            PathBuf::from(path!("/project/ignored.txt")),
+            PathBuf::from(path!("/project/.hidden")),
+            PathBuf::from(path!("/project/missing.txt")),
+            PathBuf::from(path!("/project/nested")),
+            PathBuf::from(path!("/project/nested/visible.txt")),
+            PathBuf::from(path!("/project/nested/ignored.txt")),
+        ];
+
+        for matching in [
+            PathVisibilityMatching::MatchExact,
+            PathVisibilityMatching::MatchSubdirectory,
+            PathVisibilityMatching::MatchSubpaths,
+        ] {
+            for path in &paths {
+                let expected = cx.update(|cx| {
+                    project.read_with(cx, |project, cx| match matching {
+                        PathVisibilityMatching::MatchExact => {
+                            project.visibility_for_paths(std::slice::from_ref(path), true, cx)
+                        }
+                        PathVisibilityMatching::MatchSubdirectory => {
+                            project.visibility_for_paths(std::slice::from_ref(path), false, cx)
+                        }
+                        PathVisibilityMatching::MatchSubpaths => {
+                            project.visibility_for_subpaths(std::slice::from_ref(path), cx)
+                        }
+                    })
+                });
+                let query_fs = fs.clone();
+                let query_root = root.clone();
+                let query_path = path.clone();
+                let actual = cx
+                    .update(|cx| {
+                        cx.spawn(async move |cx| {
+                            Project::visibility_for_paths_without_project(
+                                &[query_root],
+                                &[query_path],
+                                matching,
+                                query_fs,
+                                cx,
+                            )
+                            .await
+                        })
+                    })
+                    .await
+                    .expect("targeted visibility query should complete");
+                assert_eq!(actual, expected, "visibility mismatch for {path:?}");
+            }
+        }
+    }
 
     #[test]
     fn document_color_hash_agrees_with_equality_on_signed_zero() {

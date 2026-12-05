@@ -2090,11 +2090,16 @@ impl WorkspaceDb {
         }
     }
 
-    async fn all_paths_exist_with_a_directory(paths: &[PathBuf], fs: &dyn Fs) -> bool {
+    async fn all_paths_exist_with_a_directory(paths: &[PathBuf], fs: &dyn Fs) -> Result<bool> {
         let mut any_dir = false;
+        let mut any_missing = false;
         for path in paths {
-            match fs.metadata(path).await.ok().flatten() {
-                None => return false,
+            match fs
+                .metadata(path)
+                .await
+                .with_context(|| format!("failed to read workspace path metadata for {path:?}"))?
+            {
+                None => any_missing = true,
                 Some(meta) => {
                     if meta.is_dir {
                         any_dir = true;
@@ -2102,7 +2107,7 @@ impl WorkspaceDb {
                 }
             }
         }
-        any_dir
+        Ok(!any_missing && any_dir)
     }
 
     // Returns the raw recent workspace history. Scratch workspaces (no paths) are filtered
@@ -2141,7 +2146,11 @@ impl WorkspaceDb {
                 continue;
             }
 
-            if Self::all_paths_exist_with_a_directory(paths.paths(), fs).await {
+            if Self::all_paths_exist_with_a_directory(paths.paths(), fs)
+                .await
+                .log_err()
+                .unwrap_or(false)
+            {
                 let identity_paths =
                     local_workspace_identity(fs, &paths, identity_paths_hint).await;
                 result.push(RecentWorkspace {
@@ -2259,10 +2268,16 @@ impl WorkspaceDb {
                 continue;
             }
 
-            if !Self::all_paths_exist_with_a_directory(paths.paths(), fs).await
-                && now - timestamp >= chrono::Duration::days(7)
-            {
-                workspaces_to_delete.push(id);
+            match Self::all_paths_exist_with_a_directory(paths.paths(), fs).await {
+                Ok(false) if now - timestamp >= chrono::Duration::days(7) => {
+                    workspaces_to_delete.push(id);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::error!(
+                        "Failed to check workspace paths during garbage collection: {error:#}"
+                    );
+                }
             }
         }
 
@@ -2308,7 +2323,8 @@ impl WorkspaceDb {
                 continue;
             }
 
-            if paths.is_empty() || Self::all_paths_exist_with_a_directory(paths.paths(), fs).await {
+            if paths.is_empty() || Self::all_paths_exist_with_a_directory(paths.paths(), fs).await?
+            {
                 workspaces.push(SessionWorkspace {
                     workspace_id,
                     location: SerializedWorkspaceLocation::Local,
@@ -4916,6 +4932,66 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_gc_preserves_workspace_when_path_metadata_fails(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        let db =
+            WorkspaceDb::open_test_db("test_gc_preserves_workspace_when_path_metadata_fails").await;
+        db.save_workspace(workspace_with(
+            1,
+            &[Path::new("/project")],
+            empty_pane_group(),
+            Some("stale"),
+        ))
+        .await;
+        db.set_timestamp_for_tests(WorkspaceId(1), "2000-01-01 00:00:00".to_owned())
+            .await
+            .unwrap();
+        fs.set_metadata_error("/project", Some("temporary metadata failure".to_owned()));
+
+        db.garbage_collect_workspaces(fs.as_ref(), "current", None)
+            .await
+            .unwrap();
+
+        assert!(
+            db.workspace_for_id(WorkspaceId(1)).is_some(),
+            "a metadata error must not make a valid stale workspace eligible for deletion"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_gc_preserves_workspace_when_later_path_metadata_fails_after_missing_path(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/present", serde_json::json!({})).await;
+        let db = WorkspaceDb::open_test_db(
+            "test_gc_preserves_workspace_when_later_path_metadata_fails_after_missing_path",
+        )
+        .await;
+        db.save_workspace(workspace_with(
+            1,
+            &[Path::new("/missing"), Path::new("/present")],
+            empty_pane_group(),
+            Some("stale"),
+        ))
+        .await;
+        db.set_timestamp_for_tests(WorkspaceId(1), "2000-01-01 00:00:00".to_owned())
+            .await
+            .unwrap();
+        fs.set_metadata_error("/present", Some("temporary metadata failure".to_owned()));
+
+        db.garbage_collect_workspaces(fs.as_ref(), "current", None)
+            .await
+            .unwrap();
+
+        assert!(
+            db.workspace_for_id(WorkspaceId(1)).is_some(),
+            "a later metadata error must override an earlier confirmed missing path"
+        );
+    }
+
+    #[gpui::test]
     async fn test_gc_preserves_current_and_last_sessions(cx: &mut gpui::TestAppContext) {
         let fs = fs::FakeFs::new(cx.executor());
         let db = WorkspaceDb::open_test_db("test_gc_preserves_current_and_last_sessions").await;
@@ -4997,6 +5073,83 @@ mod tests {
             sessions.is_empty(),
             "workspaces whose paths no longer exist on disk must not restore"
         );
+    }
+
+    #[gpui::test]
+    async fn test_last_session_retains_workspace_with_existing_directory_paths(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        let db = WorkspaceDb::open_test_db(
+            "test_last_session_retains_workspace_with_existing_directory_paths",
+        )
+        .await;
+        db.save_workspace(workspace_with(
+            1,
+            &[Path::new("/project")],
+            empty_pane_group(),
+            Some("s"),
+        ))
+        .await;
+
+        let locations = db
+            .last_session_workspace_locations("s", None, fs.as_ref())
+            .await
+            .unwrap();
+
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].workspace_id, WorkspaceId(1));
+    }
+
+    #[gpui::test]
+    async fn test_last_session_metadata_error_is_propagated(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        let db = WorkspaceDb::open_test_db("test_last_session_metadata_error_is_propagated").await;
+        db.save_workspace(workspace_with(
+            1,
+            &[Path::new("/project")],
+            empty_pane_group(),
+            Some("s"),
+        ))
+        .await;
+        fs.set_metadata_error("/project", Some("temporary metadata failure".to_owned()));
+
+        let error = db
+            .last_session_workspace_locations("s", None, fs.as_ref())
+            .await
+            .expect_err("metadata errors must not be treated as missing paths");
+
+        assert!(error.to_string().contains("/project"));
+    }
+
+    #[gpui::test]
+    async fn test_last_session_propagates_metadata_error_for_any_saved_path(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/first", serde_json::json!({})).await;
+        fs.insert_tree("/second", serde_json::json!({})).await;
+        let db = WorkspaceDb::open_test_db(
+            "test_last_session_propagates_metadata_error_for_any_saved_path",
+        )
+        .await;
+        db.save_workspace(workspace_with(
+            1,
+            &[Path::new("/first"), Path::new("/second")],
+            empty_pane_group(),
+            Some("s"),
+        ))
+        .await;
+        fs.set_metadata_error("/second", Some("temporary metadata failure".to_owned()));
+
+        let error = db
+            .last_session_workspace_locations("s", None, fs.as_ref())
+            .await
+            .expect_err("one indeterminate saved path must fail the placement query");
+
+        assert!(error.to_string().contains("/second"));
     }
 
     #[gpui::test]

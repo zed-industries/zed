@@ -10920,12 +10920,10 @@ impl WorkspaceHandle for Entity<Workspace> {
 pub async fn last_opened_workspace_location(
     db: &WorkspaceDb,
     fs: &dyn fs::Fs,
-) -> Option<(WorkspaceId, SerializedWorkspaceLocation, PathList)> {
-    db.last_workspace(fs)
-        .await
-        .log_err()
-        .flatten()
-        .map(|workspace| (workspace.workspace_id, workspace.location, workspace.paths))
+) -> anyhow::Result<Option<(WorkspaceId, SerializedWorkspaceLocation, PathList)>> {
+    db.last_workspace(fs).await.map(|workspace| {
+        workspace.map(|workspace| (workspace.workspace_id, workspace.location, workspace.paths))
+    })
 }
 
 pub async fn last_session_workspace_locations(
@@ -10933,10 +10931,9 @@ pub async fn last_session_workspace_locations(
     last_session_id: &str,
     last_session_window_stack: Option<Vec<WindowId>>,
     fs: &dyn fs::Fs,
-) -> Option<Vec<SessionWorkspace>> {
+) -> anyhow::Result<Vec<SessionWorkspace>> {
     db.last_session_workspace_locations(last_session_id, last_session_window_stack, fs)
         .await
-        .log_err()
 }
 
 pub async fn restore_multiworkspace(
@@ -11533,6 +11530,7 @@ pub fn activate_any_workspace_window(cx: &mut AsyncApp) -> Option<WindowHandle<M
     })
 }
 
+#[derive(Clone)]
 pub struct WorkspaceOpenTarget {
     pub window: WindowHandle<MultiWorkspace>,
     pub workspace: Entity<Workspace>,
@@ -11822,6 +11820,7 @@ pub struct OpenOptions {
     pub add_dirs_to_sidebar: bool,
     pub wait: bool,
     pub requesting_window: Option<WindowHandle<MultiWorkspace>>,
+    pub explicit_target: Option<WorkspaceOpenTarget>,
     pub open_mode: OpenMode,
     pub env: Option<HashMap<String, String>>,
     pub open_in_dev_container: bool,
@@ -11837,6 +11836,7 @@ impl Default for OpenOptions {
             add_dirs_to_sidebar: true,
             wait: false,
             requesting_window: None,
+            explicit_target: None,
             open_mode: OpenMode::default(),
             env: None,
             open_in_dev_container: false,
@@ -11862,13 +11862,20 @@ pub async fn should_fallback_to_existing_workspace(
         return false;
     }
 
-    let metadata = paths.iter().map(|path| fs.metadata(path.as_ref()));
-    futures::future::join_all(metadata)
+    futures::future::join_all(paths.iter().map(|path| fs.metadata(path.as_ref())))
         .await
         .into_iter()
         // Missing paths fall through as file requests in the opener's fallback behavior.
-        .filter_map(|result| result.ok().flatten())
-        .all(|metadata| !metadata.is_dir)
+        .all(|result| match result {
+            Ok(Some(metadata)) => !metadata.is_dir,
+            Ok(None) => true,
+            Err(error) => {
+                log::error!(
+                    "Failed to read metadata while selecting an existing workspace: {error:#}"
+                );
+                false
+            }
+        })
 }
 
 /// The result of opening a workspace via [`open_paths`], [`Workspace::new_local`],
@@ -11995,14 +12002,33 @@ pub fn open_paths(
 
     cx.spawn(async move |cx| {
         let matching_paths = open_options.matching_paths.as_deref().unwrap_or(&abs_paths);
-        let mut reuse_target =
-            find_existing_workspace(matching_paths, &open_options, &ProjectHost::Local, cx);
+        let mut reuse_target = match open_options.explicit_target.as_ref() {
+            Some(target) => {
+                let is_member = cx.update(|cx| {
+                    target.window.read(cx).is_ok_and(|multi_workspace| {
+                        multi_workspace
+                            .workspaces()
+                            .any(|workspace| workspace.entity_id() == target.workspace.entity_id())
+                    })
+                });
+                if !is_member {
+                    anyhow::bail!("the requested startup workspace is no longer available");
+                }
+                Some(WorkspaceOpenTarget {
+                    window: target.window,
+                    workspace: target.workspace.clone(),
+                    visible: target.visible.clone(),
+                })
+            }
+            None => find_existing_workspace(matching_paths, &open_options, &ProjectHost::Local, cx),
+        };
 
         let mut creation_window = open_options.requesting_window;
 
         // Fallback: if no workspace contains the paths and all paths are files,
         // prefer an existing local workspace window (active window first).
-        if reuse_target.is_none()
+        if open_options.explicit_target.is_none()
+            && reuse_target.is_none()
             && should_fallback_to_existing_workspace(
                 app_state.fs.as_ref(),
                 matching_paths,
@@ -12022,7 +12048,8 @@ pub fn open_paths(
         // Skip when requesting_window is already set: the caller (e.g.
         // open_workspace_for_paths reusing an empty window) already chose the
         // target window, so we must not open the sidebar as a side-effect.
-        if open_options.should_reuse_existing_window()
+        if open_options.explicit_target.is_none()
+            && open_options.should_reuse_existing_window()
             && reuse_target.is_none()
             && creation_window.is_none()
         {
@@ -13342,6 +13369,58 @@ mod tests {
     use settings::{SettingsStore, SplicingVec};
     use util::path;
     use util::rel_path::rel_path;
+
+    #[gpui::test]
+    async fn existing_workspace_fallback_requires_complete_metadata(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({"file.txt": "contents", "directory": {}}),
+        )
+        .await;
+        let options = OpenOptions::default();
+
+        assert!(
+            should_fallback_to_existing_workspace(
+                fs.as_ref(),
+                &[PathBuf::from(path!("/project/file.txt"))],
+                &options,
+            )
+            .await
+        );
+        assert!(
+            should_fallback_to_existing_workspace(
+                fs.as_ref(),
+                &[PathBuf::from(path!("/project/missing.txt"))],
+                &options,
+            )
+            .await
+        );
+        assert!(
+            !should_fallback_to_existing_workspace(
+                fs.as_ref(),
+                &[PathBuf::from(path!("/project/directory"))],
+                &options,
+            )
+            .await
+        );
+
+        fs.set_metadata_error(
+            path!("/project/file.txt"),
+            Some("metadata unavailable".into()),
+        );
+        assert!(
+            !should_fallback_to_existing_workspace(
+                fs.as_ref(),
+                &[PathBuf::from(path!("/project/file.txt"))],
+                &options,
+            )
+            .await
+        );
+        assert!(
+            should_fallback_to_existing_workspace(fs.as_ref(), &[] as &[PathBuf], &options,).await
+        );
+    }
 
     #[gpui::test]
     async fn managed_resource_approvals_respect_user_settings(cx: &mut TestAppContext) {

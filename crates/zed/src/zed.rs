@@ -8789,6 +8789,14 @@ mod tests {
     }
 
     async fn restart_startup_test_session(app_state: &Arc<AppState>, cx: &mut TestAppContext) {
+        restart_startup_test_session_with_window_order(app_state, None, cx).await;
+    }
+
+    async fn restart_startup_test_session_with_window_order(
+        app_state: &Arc<AppState>,
+        old_window_order: Option<Vec<gpui::WindowId>>,
+        cx: &mut TestAppContext,
+    ) {
         use session::Session;
 
         let session_id = cx.read(|cx| app_state.session.read(cx).id().to_owned());
@@ -8804,7 +8812,13 @@ mod tests {
         assert_eq!(cx.read(|cx| cx.active_window()), None);
         cx.update(|cx| {
             app_state.session.update(cx, |session, _| {
-                session.replace_session_for_test(Session::test_with_old_session(session_id));
+                let new_session = match old_window_order {
+                    Some(window_order) => {
+                        Session::test_with_old_session_and_window_ids(session_id, window_order)
+                    }
+                    None => Session::test_with_old_session(session_id),
+                };
+                session.replace_session_for_test(new_session);
             });
         });
     }
@@ -9295,6 +9309,115 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_last_workspace_existing_window_fallback_does_not_wait_for_unrelated_scan(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "saved": {
+                        "note.txt": "saved",
+                        "slow": { "child.txt": "slow subtree" }
+                    },
+                    "outside.txt": "outside"
+                }),
+            )
+            .await;
+        let saved_window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/saved"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(saved_window, "draft-survives-unrelated-scan", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let read_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read_completed_in_hook = read_completed.clone();
+        let (read_started_sender, mut read_started_receiver) = futures::channel::oneshot::channel();
+        let (release_read_sender, release_read_receiver) = futures::channel::oneshot::channel();
+        app_state.fs.as_fake().before_read_dir(
+            path!("/saved/slow"),
+            async move {
+                read_started_sender
+                    .send(())
+                    .expect("read-start receiver should remain alive");
+                release_read_receiver
+                    .await
+                    .expect("the test should release the pending read");
+                read_completed_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            .boxed(),
+        );
+
+        let (request, _cli) =
+            cli_request(&[path!("/outside.txt")], cli::OpenBehavior::ExistingWindow);
+        let startup_task = cx.update(|cx| {
+            crate::open_startup_request(request, app_state.clone(), futures::future::pending(), cx)
+        });
+        let mut read_started = false;
+        let mut steps = 0;
+        while !read_started
+            || !startup_task.is_ready()
+            || !startup_windows(cx)
+                .iter()
+                .any(|(_, items)| items.iter().any(|(text, _)| text == "outside"))
+        {
+            steps += 1;
+            assert!(
+                steps < 100_000,
+                "startup did not complete while read_dir was held"
+            );
+            if !cx.executor().tick() {
+                cx.executor().advance_clock(Duration::from_millis(1));
+            }
+            if !read_started {
+                read_started = read_started_receiver
+                    .try_recv()
+                    .expect("the read-start signal should not be canceled")
+                    .is_some();
+            }
+        }
+
+        assert!(
+            !read_completed.load(std::sync::atomic::Ordering::SeqCst),
+            "the held /saved/slow read_dir should still be pending"
+        );
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/saved"))],
+                vec![
+                    ("draft-survives-unrelated-scan".to_owned(), true),
+                    ("outside".to_owned(), false)
+                ]
+            )]
+        );
+
+        release_read_sender
+            .send(())
+            .expect("the pending read should still be waiting for release");
+        while !read_completed.load(std::sync::atomic::Ordering::SeqCst) {
+            steps += 1;
+            assert!(steps < 200_000, "the released read_dir did not complete");
+            if !cx.executor().tick() {
+                cx.executor().advance_clock(Duration::from_millis(1));
+            }
+        }
+        assert!(read_completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[gpui::test]
     async fn test_last_workspace_startup_missing_file_preserves_saved_workspace(
         cx: &mut TestAppContext,
     ) {
@@ -9702,7 +9825,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_last_session_always_new_diff_only_preserves_saved_workspace_and_opens_new_window(
+    async fn test_last_session_always_new_diff_only_routes_to_saved_workspace(
         cx: &mut TestAppContext,
     ) {
         let app_state = init_startup_test(cx).await;
@@ -9743,22 +9866,919 @@ mod tests {
         open_on_startup(request, &app_state, cx).await;
 
         let windows = startup_windows(cx);
-        assert_eq!(windows.len(), 2);
+        assert_eq!(windows.len(), 1);
         assert!(
             windows
                 .iter()
                 .all(|(roots, _)| { roots == &[PathBuf::from(path!("/project"))] })
         );
-        assert!(
-            windows
+        assert_eq!(
+            windows[0]
+                .1
                 .iter()
-                .flat_map(|(_, items)| items)
-                .any(|(text, dirty)| text == "draft" && *dirty)
+                .filter(|(text, dirty)| text == "draft" && *dirty)
+                .count(),
+            1
+        );
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(
+                    workspace
+                        .items_of_type::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    workspace
+                        .active_item(cx)
+                        .map(|item| item.tab_content_text(0, cx).to_string()),
+                    Some("old.txt ↔ new.txt".to_owned())
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_session_always_new_diff_only_without_exact_target_fails_safely(
+        cx: &mut TestAppContext,
+    ) {
+        struct RecordingResponses(Arc<parking_lot::Mutex<Vec<cli::CliResponse>>>);
+
+        impl cli::CliResponseSink for RecordingResponses {
+            fn send(&self, response: cli::CliResponse) -> anyhow::Result<()> {
+                self.0.lock().push(response);
+                Ok(())
+            }
+        }
+
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": { "before.txt": "before", "after.txt": "after" },
+                    "other": { "note.txt": "other" },
+                }),
+            )
+            .await;
+        let project_window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(project_window, "project draft", cx).await;
+        let other_window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/other"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(other_window, "other draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let saved_placements = cx
+            .update(|cx| {
+                let app_state = app_state.clone();
+                cx.spawn(async move |cx| {
+                    crate::restorable_workspace_locations(cx, &app_state).await
+                })
+            })
+            .await
+            .expect("the session workspace query should succeed")
+            .expect("the saved session should have restorable placements");
+        assert_eq!(
+            saved_placements
+                .iter()
+                .map(|workspace| workspace.paths.paths().to_vec())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![PathBuf::from(path!("/project"))],
+                vec![PathBuf::from(path!("/other"))],
+            ]
+        );
+
+        let (cli_requests, cli_receiver) = mpsc::unbounded();
+        cli_requests
+            .unbounded_send(cli::CliRequest::Open {
+                paths: Vec::new(),
+                urls: Vec::new(),
+                diff_paths: vec![[
+                    path!("/project/before.txt").to_owned(),
+                    path!("/project/after.txt").to_owned(),
+                ]],
+                diff_all: false,
+                wsl: None,
+                wait: false,
+                open_behavior: cli::OpenBehavior::AlwaysNew,
+                env: None,
+                user_data_dir: None,
+                dev_container: false,
+                cwd: Some(PathBuf::from(path!("/missing"))),
+            })
+            .expect("the startup CLI request should be queued");
+        let responses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let request = OpenRequest {
+            kind: Some(OpenRequestKind::CliConnection((
+                cli_receiver,
+                Box::new(RecordingResponses(responses.clone())),
+            ))),
+            ..OpenRequest::default()
+        };
+        open_on_startup(request, &app_state, cx).await;
+
+        assert!(
+            responses
+                .lock()
+                .iter()
+                .any(|response| matches!(response, cli::CliResponse::Exit { status: 1 }))
+        );
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 2);
+        assert!(windows.iter().any(|(roots, items)| {
+            roots == &[PathBuf::from(path!("/project"))]
+                && items
+                    .iter()
+                    .any(|(text, dirty)| text == "project draft" && *dirty)
+        }));
+        assert!(windows.iter().any(|(roots, items)| {
+            roots == &[PathBuf::from(path!("/other"))]
+                && items
+                    .iter()
+                    .any(|(text, dirty)| text == "other draft" && *dirty)
+        }));
+        assert!(cx.windows().into_iter().all(|window| {
+            window
+                .downcast::<MultiWorkspace>()
+                .unwrap()
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .items_of_type::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                        .next()
+                        .is_none()
+                })
+                .unwrap()
+        }));
+    }
+
+    #[gpui::test]
+    async fn test_last_session_diff_target_timeout_continues_the_same_restore(
+        cx: &mut TestAppContext,
+    ) {
+        struct RecordingResponses(Arc<parking_lot::Mutex<Vec<cli::CliResponse>>>);
+
+        impl cli::CliResponseSink for RecordingResponses {
+            fn send(&self, response: cli::CliResponse) -> anyhow::Result<()> {
+                self.0.lock().push(response);
+                Ok(())
+            }
+        }
+
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": {
+                        "old.txt": "old",
+                        "new.txt": "new",
+                        "slow": { "child.txt": "slow subtree" },
+                    },
+                }),
+            )
+            .await;
+        let project_window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(project_window, "candidate draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let candidate_opened = Rc::new(Cell::new(false));
+        let candidate_opened_at_deadline = Rc::new(Cell::new(false));
+        let _workspace_observer = cx.update(|cx| {
+            let candidate_opened = candidate_opened.clone();
+            cx.observe_new::<MultiWorkspace>(move |multi_workspace, _, cx| {
+                if multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .root_paths(cx)
+                    .iter()
+                    .any(|root| root.as_ref() == Path::new(path!("/project")))
+                {
+                    candidate_opened.set(true);
+                }
+            })
+        });
+        let (read_started_sender, read_started_receiver) = futures::channel::oneshot::channel();
+        let (release_read_sender, release_read_receiver) = futures::channel::oneshot::channel();
+        let read_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read_completed_in_hook = read_completed.clone();
+        app_state.fs.as_fake().before_read_dir(
+            path!("/project/slow"),
+            async move {
+                read_started_sender
+                    .send(())
+                    .expect("the timeout waiter should still be alive");
+                release_read_receiver
+                    .await
+                    .expect("the test should release the candidate scan");
+                read_completed_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            .boxed(),
+        );
+
+        let (cli_requests, cli_receiver) = mpsc::unbounded();
+        cli_requests
+            .unbounded_send(cli::CliRequest::Open {
+                paths: Vec::new(),
+                urls: Vec::new(),
+                diff_paths: vec![[
+                    path!("/project/old.txt").to_owned(),
+                    path!("/project/new.txt").to_owned(),
+                ]],
+                diff_all: false,
+                wsl: None,
+                wait: false,
+                open_behavior: cli::OpenBehavior::AlwaysNew,
+                env: None,
+                user_data_dir: None,
+                dev_container: false,
+                cwd: Some(PathBuf::from(path!("/project"))),
+            })
+            .expect("the startup CLI request should be queued");
+        let responses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let request = OpenRequest {
+            kind: Some(OpenRequestKind::CliConnection((
+                cli_receiver,
+                Box::new(RecordingResponses(responses.clone())),
+            ))),
+            ..OpenRequest::default()
+        };
+        let startup_task = cx.update(|cx| {
+            let candidate_opened = candidate_opened.clone();
+            let candidate_opened_at_deadline = candidate_opened_at_deadline.clone();
+            crate::open_startup_request(
+                request,
+                app_state.clone(),
+                async move {
+                    read_started_receiver
+                        .await
+                        .expect("the exact candidate should start restoring");
+                    candidate_opened_at_deadline.set(candidate_opened.get());
+                },
+                cx,
+            )
+        });
+
+        let mut steps = 0;
+        while !responses
+            .lock()
+            .iter()
+            .any(|response| matches!(response, cli::CliResponse::Exit { .. }))
+        {
+            steps += 1;
+            assert!(steps < 100_000, "the startup CLI request did not finish");
+            if !cx.executor().tick() {
+                cx.executor().advance_clock(Duration::from_millis(1));
+            }
+        }
+        assert!(candidate_opened_at_deadline.get());
+        assert!(matches!(
+            responses.lock().iter().find_map(|response| match response {
+                cli::CliResponse::Exit { status } => Some(*status),
+                _ => None,
+            }),
+            Some(1)
+        ));
+        assert!(
+            cx.windows().into_iter().all(|window| window
+                .downcast::<MultiWorkspace>()
+                .unwrap()
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .items_of_type::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                        .next()
+                        .is_none()
+                })
+                .unwrap()),
+            "the timed-out target must not receive the diff after the request fails"
+        );
+
+        release_read_sender
+            .send(())
+            .expect("the candidate scan should still be waiting");
+        steps = 0;
+        while !startup_task.is_ready() {
+            steps += 1;
+            assert!(steps < 200_000, "the candidate restore did not finish");
+            if !cx.executor().tick() {
+                cx.executor().advance_clock(Duration::from_millis(1));
+            }
+        }
+        startup_task.await;
+        assert!(read_completed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/project"))],
+                vec![("candidate draft".to_owned(), true)],
+            )]
         );
     }
 
     #[gpui::test]
-    async fn test_last_session_diff_only_startup_deadline_covers_saved_workspace_lookup(
+    async fn test_last_session_request_preparation_timeout_restores_after_candidate_failure(
+        cx: &mut TestAppContext,
+    ) {
+        struct RecordingResponses(Arc<parking_lot::Mutex<Vec<cli::CliResponse>>>);
+
+        impl cli::CliResponseSink for RecordingResponses {
+            fn send(&self, response: cli::CliResponse) -> anyhow::Result<()> {
+                self.0.lock().push(response);
+                Ok(())
+            }
+        }
+
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "before": { "note.txt": "before" },
+                    "project": { "old.txt": "old", "new.txt": "new" },
+                    "after": { "note.txt": "after" },
+                }),
+            )
+            .await;
+        let before_window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/before"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(before_window, "before draft", cx).await;
+        let candidate_window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(candidate_window, "candidate draft", cx).await;
+        let after_window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/after"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(after_window, "after draft", cx).await;
+        let old_window_order = [path!("/after"), path!("/project"), path!("/before")]
+            .into_iter()
+            .map(|root| {
+                cx.windows()
+                    .into_iter()
+                    .find(|window| {
+                        window
+                            .downcast::<MultiWorkspace>()
+                            .expect("startup test windows should be workspaces")
+                            .read_with(cx, |multi_workspace, cx| {
+                                multi_workspace
+                                    .workspace()
+                                    .read(cx)
+                                    .root_paths(cx)
+                                    .iter()
+                                    .any(|workspace_root| {
+                                        workspace_root.as_ref() == Path::new(root)
+                                    })
+                            })
+                            .expect("the saved workspace should remain open")
+                    })
+                    .expect("each requested window should be open before restart")
+                    .window_id()
+            })
+            .collect();
+        restart_startup_test_session_with_window_order(&app_state, Some(old_window_order), cx)
+            .await;
+
+        let restore_order = cx
+            .update(|cx| {
+                let app_state = app_state.clone();
+                cx.spawn(async move |cx| {
+                    crate::restorable_workspace_locations(cx, &app_state).await
+                })
+            })
+            .await
+            .expect("the session workspace query should succeed")
+            .expect("the saved session should have restorable workspaces");
+        assert_eq!(
+            restore_order
+                .iter()
+                .map(|workspace| workspace.paths.paths().to_vec())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![PathBuf::from(path!("/before"))],
+                vec![PathBuf::from(path!("/project"))],
+                vec![PathBuf::from(path!("/after"))],
+            ]
+        );
+        let candidate_workspace_id = restore_order[1].workspace_id;
+        let _fail_candidate = crate::fail_workspace_restore_for_test(candidate_workspace_id);
+
+        let preparation_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release_preparation_sender, release_preparation_receiver) =
+            futures::channel::oneshot::channel();
+        let release_preparation_receiver =
+            Arc::new(parking_lot::Mutex::new(Some(release_preparation_receiver)));
+        let _preparation_hook = crate::set_requested_project_new_hook({
+            let release_preparation_receiver = release_preparation_receiver.clone();
+            let preparation_started = preparation_started.clone();
+            move || {
+                let release_preparation_receiver = release_preparation_receiver
+                    .lock()
+                    .take()
+                    .expect("request preparation hook should run once");
+                let preparation_started = preparation_started.clone();
+                Box::pin(async move {
+                    preparation_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    release_preparation_receiver
+                        .await
+                        .expect("the test should release request preparation");
+                })
+            }
+        });
+
+        let (cli_requests, cli_receiver) = mpsc::unbounded();
+        cli_requests
+            .unbounded_send(cli::CliRequest::Open {
+                paths: Vec::new(),
+                urls: Vec::new(),
+                diff_paths: vec![[
+                    path!("/project/old.txt").to_owned(),
+                    path!("/project/new.txt").to_owned(),
+                ]],
+                diff_all: false,
+                wsl: None,
+                wait: false,
+                open_behavior: cli::OpenBehavior::AlwaysNew,
+                env: None,
+                user_data_dir: None,
+                dev_container: false,
+                cwd: Some(PathBuf::from(path!("/project"))),
+            })
+            .expect("the startup CLI request should be queued");
+        let responses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let request = OpenRequest {
+            kind: Some(OpenRequestKind::CliConnection((
+                cli_receiver,
+                Box::new(RecordingResponses(responses.clone())),
+            ))),
+            ..OpenRequest::default()
+        };
+        let (deadline_sender, deadline_receiver) = futures::channel::oneshot::channel();
+        let startup_task = cx.update(|cx| {
+            crate::open_startup_request(
+                request,
+                app_state.clone(),
+                async move {
+                    deadline_receiver.await.ok();
+                },
+                cx,
+            )
+        });
+
+        let mut steps = 0;
+        while !preparation_started.load(std::sync::atomic::Ordering::SeqCst) {
+            steps += 1;
+            assert!(steps < 100_000, "request preparation did not start");
+            if !cx.executor().tick() {
+                cx.executor().advance_clock(Duration::from_millis(1));
+            }
+        }
+        deadline_sender
+            .send(())
+            .expect("the foreground deadline should still be pending");
+
+        steps = 0;
+        while !responses
+            .lock()
+            .iter()
+            .any(|response| matches!(response, cli::CliResponse::Exit { .. }))
+        {
+            steps += 1;
+            assert!(steps < 100_000, "the timed-out request did not fail");
+            if !cx.executor().tick() {
+                cx.executor().advance_clock(Duration::from_millis(1));
+            }
+        }
+        assert!(matches!(
+            responses.lock().iter().find_map(|response| match response {
+                cli::CliResponse::Exit { status } => Some(*status),
+                _ => None,
+            }),
+            Some(1)
+        ));
+        assert!(
+            cx.windows().is_empty(),
+            "no replacement diff window may open"
+        );
+
+        release_preparation_sender
+            .send(())
+            .expect("the test should release request preparation");
+        steps = 0;
+        while !startup_task.is_ready() {
+            steps += 1;
+            assert!(steps < 200_000, "the restoration owner did not finish");
+            if !cx.executor().tick() {
+                cx.executor().advance_clock(Duration::from_millis(1));
+            }
+        }
+        startup_task.await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 2, "the failed candidate must not duplicate");
+        for (root, draft) in [
+            (path!("/before"), "before draft"),
+            (path!("/after"), "after draft"),
+        ] {
+            let matching_windows = windows
+                .iter()
+                .filter(|(roots, _)| roots == &[PathBuf::from(root)])
+                .collect::<Vec<_>>();
+            assert_eq!(matching_windows.len(), 1, "{root} restores exactly once");
+            assert!(
+                matching_windows[0]
+                    .1
+                    .iter()
+                    .any(|(text, dirty)| text == draft && *dirty)
+            );
+        }
+        assert!(
+            windows
+                .iter()
+                .all(|(_, items)| items.iter().all(|(text, _)| text != "candidate draft"))
+        );
+        assert!(cx.windows().into_iter().all(|window| {
+            window
+                .downcast::<MultiWorkspace>()
+                .unwrap()
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace.workspaces().all(|workspace| {
+                        workspace
+                            .read(cx)
+                            .items_of_type::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                            .next()
+                            .is_none()
+                    })
+                })
+                .unwrap()
+        }));
+    }
+
+    #[gpui::test]
+    async fn test_last_session_diff_target_survives_unrelated_restore_timeout(
+        cx: &mut TestAppContext,
+    ) {
+        struct RecordingResponses(Arc<parking_lot::Mutex<Vec<cli::CliResponse>>>);
+
+        impl cli::CliResponseSink for RecordingResponses {
+            fn send(&self, response: cli::CliResponse) -> anyhow::Result<()> {
+                self.0.lock().push(response);
+                Ok(())
+            }
+        }
+
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": { "old.txt": "old", "new.txt": "new" },
+                    "unrelated": {
+                        "slow": { "child.txt": "slow subtree" },
+                    },
+                    "unrelated-second": { "note.txt": "second unrelated workspace" },
+                    "later": { "note.txt": "later workspace" },
+                }),
+            )
+            .await;
+        let unrelated_window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/unrelated"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(unrelated_window, "unrelated draft", cx).await;
+        let second_unrelated_window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/unrelated-second"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(second_unrelated_window, "second unrelated draft", cx).await;
+        let project_window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(project_window, "candidate draft", cx).await;
+        let later_window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/later"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(later_window, "later draft", cx).await;
+        let old_window_order = [
+            path!("/later"),
+            path!("/project"),
+            path!("/unrelated-second"),
+            path!("/unrelated"),
+        ]
+        .into_iter()
+        .map(|root| {
+            cx.windows()
+                .into_iter()
+                .find(|window| {
+                    window
+                        .downcast::<MultiWorkspace>()
+                        .expect("startup test windows should be workspaces")
+                        .read_with(cx, |multi_workspace, cx| {
+                            multi_workspace
+                                .workspace()
+                                .read(cx)
+                                .root_paths(cx)
+                                .iter()
+                                .any(|workspace_root| workspace_root.as_ref() == Path::new(root))
+                        })
+                        .expect("the saved workspace should remain open")
+                })
+                .expect("each requested window should be open before restart")
+                .window_id()
+        })
+        .collect();
+        restart_startup_test_session_with_window_order(&app_state, Some(old_window_order), cx)
+            .await;
+        let restore_order = cx
+            .update(|cx| {
+                let app_state = app_state.clone();
+                cx.spawn(async move |cx| {
+                    crate::restorable_workspace_locations(cx, &app_state).await
+                })
+            })
+            .await
+            .expect("the session workspace query should succeed")
+            .expect("the saved session should have restorable workspaces");
+        assert_eq!(
+            restore_order
+                .iter()
+                .map(|workspace| workspace.paths.paths().to_vec())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![PathBuf::from(path!("/unrelated"))],
+                vec![PathBuf::from(path!("/unrelated-second"))],
+                vec![PathBuf::from(path!("/project"))],
+                vec![PathBuf::from(path!("/later"))],
+            ]
+        );
+
+        let candidate_opened = Rc::new(Cell::new(false));
+        let candidate_opened_when_deadline_elapsed = Rc::new(Cell::new(false));
+        let restored_roots = Rc::new(parking_lot::Mutex::new(Vec::new()));
+        let _workspace_observer = cx.update(|cx| {
+            let candidate_opened = candidate_opened.clone();
+            let restored_roots = restored_roots.clone();
+            cx.observe_new::<MultiWorkspace>(move |multi_workspace, _, cx| {
+                let roots = multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .root_paths(cx)
+                    .iter()
+                    .map(|root| root.to_path_buf())
+                    .collect::<Vec<_>>();
+                if roots.len() == 1 {
+                    restored_roots.lock().push(roots[0].clone());
+                }
+                if roots
+                    .iter()
+                    .any(|root| root == Path::new(path!("/project")))
+                {
+                    candidate_opened.set(true);
+                }
+            })
+        });
+        let (read_started_sender, read_started_receiver) = futures::channel::oneshot::channel();
+        let (release_read_sender, release_read_receiver) = futures::channel::oneshot::channel();
+        let read_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read_completed_in_hook = read_completed.clone();
+        app_state.fs.as_fake().before_read_dir(
+            path!("/unrelated/slow"),
+            async move {
+                read_started_sender
+                    .send(())
+                    .expect("the timeout waiter should still be alive");
+                release_read_receiver
+                    .await
+                    .expect("the test should release the unrelated scan");
+                read_completed_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            .boxed(),
+        );
+
+        let (cli_requests, cli_receiver) = mpsc::unbounded();
+        cli_requests
+            .unbounded_send(cli::CliRequest::Open {
+                paths: Vec::new(),
+                urls: Vec::new(),
+                diff_paths: vec![[
+                    path!("/project/old.txt").to_owned(),
+                    path!("/project/new.txt").to_owned(),
+                ]],
+                diff_all: false,
+                wsl: None,
+                wait: false,
+                open_behavior: cli::OpenBehavior::AlwaysNew,
+                env: None,
+                user_data_dir: None,
+                dev_container: false,
+                cwd: Some(PathBuf::from(path!("/project"))),
+            })
+            .expect("the startup CLI request should be queued");
+        let responses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let request = OpenRequest {
+            kind: Some(OpenRequestKind::CliConnection((
+                cli_receiver,
+                Box::new(RecordingResponses(responses.clone())),
+            ))),
+            ..OpenRequest::default()
+        };
+        let startup_task = cx.update(|cx| {
+            let candidate_opened = candidate_opened.clone();
+            let candidate_opened_when_deadline_elapsed =
+                candidate_opened_when_deadline_elapsed.clone();
+            crate::open_startup_request(
+                request,
+                app_state.clone(),
+                async move {
+                    read_started_receiver
+                        .await
+                        .expect("the unrelated workspace should start restoring first");
+                    candidate_opened_when_deadline_elapsed.set(candidate_opened.get());
+                },
+                cx,
+            )
+        });
+        let mut steps = 0;
+        while !responses
+            .lock()
+            .iter()
+            .any(|response| matches!(response, cli::CliResponse::Exit { .. }))
+        {
+            steps += 1;
+            assert!(steps < 100_000, "the startup CLI request did not finish");
+            if !cx.executor().tick() {
+                cx.executor().advance_clock(Duration::from_millis(1));
+            }
+        }
+
+        assert!(
+            !candidate_opened_when_deadline_elapsed.get(),
+            "the unrelated workspace must hit the deadline before the exact candidate"
+        );
+        let exit_status = responses.lock().iter().find_map(|response| match response {
+            cli::CliResponse::Exit { status } => Some(*status),
+            _ => None,
+        });
+        assert!(matches!(exit_status, Some(0 | 1)));
+        assert_eq!(exit_status, Some(1));
+        assert!(
+            !startup_windows(cx)
+                .iter()
+                .any(|(_, items)| items.iter().any(|(text, _)| text == "candidate draft")),
+            "the candidate must not start restoring after the foreground deadline"
+        );
+        assert!(
+            cx.windows().into_iter().all(|window| {
+                window
+                    .downcast::<MultiWorkspace>()
+                    .expect("startup test windows should be workspaces")
+                    .read_with(cx, |multi_workspace, cx| {
+                        multi_workspace.workspaces().all(|workspace| {
+                            workspace
+                                .read(cx)
+                                .items_of_type::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                                .next()
+                                .is_none()
+                        })
+                    })
+                    .expect("restored test windows should remain open")
+            }),
+            "the failed request must not create an untargeted diff window"
+        );
+
+        release_read_sender
+            .send(())
+            .expect("the unrelated scan should still be waiting");
+        steps = 0;
+        while !startup_task.is_ready() {
+            steps += 1;
+            assert!(
+                steps < 200_000,
+                "the owned session restoration continuation did not finish"
+            );
+            if !cx.executor().tick() {
+                cx.executor().advance_clock(Duration::from_millis(1));
+            }
+        }
+        startup_task.await;
+        assert!(read_completed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            *restored_roots.lock(),
+            [
+                path!("/unrelated"),
+                path!("/unrelated-second"),
+                path!("/project"),
+                path!("/later"),
+            ]
+            .map(PathBuf::from),
+            "saved workspaces should resume in their serialized order"
+        );
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 4, "all four saved windows must be restored");
+        for (root, draft) in [
+            (path!("/unrelated"), "unrelated draft"),
+            (path!("/unrelated-second"), "second unrelated draft"),
+            (path!("/project"), "candidate draft"),
+            (path!("/later"), "later draft"),
+        ] {
+            let matching_windows = windows
+                .iter()
+                .filter(|(roots, _)| roots == &[PathBuf::from(root)])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                matching_windows.len(),
+                1,
+                "{root} must restore exactly once"
+            );
+            assert!(
+                matching_windows[0]
+                    .1
+                    .iter()
+                    .any(|(text, dirty)| text == draft && *dirty)
+            );
+        }
+
+        let diff_roots = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| {
+                window
+                    .downcast::<MultiWorkspace>()
+                    .unwrap()
+                    .read_with(cx, |multi_workspace, cx| {
+                        multi_workspace
+                            .workspace()
+                            .read(cx)
+                            .items_of_type::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                            .next()
+                            .map(|_| {
+                                multi_workspace
+                                    .workspace()
+                                    .read(cx)
+                                    .root_paths(cx)
+                                    .iter()
+                                    .map(|root| root.to_path_buf())
+                                    .collect::<Vec<_>>()
+                            })
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            diff_roots.is_empty(),
+            "a failed request must not open a diff"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_session_diff_only_uses_exact_target_without_global_workspace_lookup(
         cx: &mut TestAppContext,
     ) {
         let app_state = init_startup_test(cx).await;
@@ -9827,7 +10847,7 @@ mod tests {
         .await;
         cx.run_until_parked();
 
-        assert_eq!(lookup_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(lookup_count.load(std::sync::atomic::Ordering::SeqCst), 0);
         let windows = startup_windows(cx);
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
@@ -9846,7 +10866,7 @@ mod tests {
                     })
                     .is_ok_and(|contains_diff| contains_diff)
             })
-            .expect("the diff should open in a new workspace");
+            .expect("the diff should open in the restored workspace");
         window
             .read_with(cx, |multi_workspace, cx| {
                 assert_eq!(
@@ -9926,7 +10946,7 @@ mod tests {
         open_on_startup(request, &app_state, cx).await;
 
         let windows = startup_windows(cx);
-        assert_eq!(windows.len(), 3);
+        assert_eq!(windows.len(), 2);
         assert!(windows.iter().any(|(roots, items)| {
             roots == &[PathBuf::from(path!("/project"))]
                 && items
@@ -9956,7 +10976,7 @@ mod tests {
                     })
                     .is_ok_and(|matches| matches)
             })
-            .expect("the diff should open in a new workspace");
+            .expect("the diff should open in the exact project workspace");
         diff_window
             .read_with(cx, |multi_workspace, cx| {
                 assert_eq!(
@@ -9968,6 +10988,13 @@ mod tests {
                         .map(|path| path.to_path_buf())
                         .collect::<Vec<_>>(),
                     vec![PathBuf::from(path!("/project"))]
+                );
+                let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(
+                    workspace
+                        .active_item(cx)
+                        .map(|item| item.tab_content_text(0, cx).to_string()),
+                    Some("old.txt ↔ new.txt".to_owned())
                 );
             })
             .unwrap();
@@ -10047,7 +11074,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_always_new_diff_only_saved_workspace_preservation_eligibility(cx: &mut TestAppContext) {
+    fn test_always_new_diff_only_saved_workspace_routing_eligibility(cx: &mut TestAppContext) {
         let _app_state = init_test(cx);
         let preservation_enabled =
             |open_behavior, env, dev_container, cwd, paths, diff_paths, urls, wait| {
@@ -10066,7 +11093,7 @@ mod tests {
                 };
                 cx.update(|cx| {
                     crate::RequestedPaths::of_cli_request(&request, cx)
-                        .is_some_and(|requested| requested.preserves_saved_diff_workspace)
+                        .is_some_and(|requested| requested.routes_diff_to_restored_workspace)
                 })
             };
         let paths = Vec::new();
@@ -10200,6 +11227,16 @@ mod tests {
                 json!({ "project": { "old.txt": "old", "new.txt": "new" } }),
             )
             .await;
+        let saved_placements = cx
+            .update(|cx| {
+                let app_state = app_state.clone();
+                cx.spawn(async move |cx| {
+                    crate::restorable_workspace_locations(cx, &app_state).await
+                })
+            })
+            .await
+            .expect("the session workspace query should succeed");
+        assert!(saved_placements.is_none_or(|placements| placements.is_empty()));
         let (request, _cli) = cli_connection(cli::CliRequest::Open {
             paths: Vec::new(),
             urls: Vec::new(),
@@ -10243,6 +11280,16 @@ mod tests {
                         .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx)),
                     Some(PathBuf::from(path!("/project/new.txt")))
                 );
+                let project = workspace.project().read(cx);
+                for path in [path!("/project/old.txt"), path!("/project/new.txt")] {
+                    let project_path = project
+                        .find_project_path(path, cx)
+                        .expect("both diff operands should resolve in the cwd workspace");
+                    assert!(
+                        project.has_open_buffer(project_path, cx),
+                        "both diff operands should be open in the cwd workspace"
+                    );
+                }
             })
             .unwrap();
     }
@@ -10739,6 +11786,166 @@ mod tests {
                 cx.executor().advance_clock(Duration::from_millis(1));
             }
         }
+    }
+
+    #[gpui::test]
+    async fn test_last_session_diff_only_fails_when_saved_workspace_read_fails(
+        cx: &mut TestAppContext,
+    ) {
+        struct RecordingResponses(Arc<parking_lot::Mutex<Vec<cli::CliResponse>>>);
+
+        impl cli::CliResponseSink for RecordingResponses {
+            fn send(&self, response: cli::CliResponse) -> anyhow::Result<()> {
+                self.0.lock().push(response);
+                Ok(())
+            }
+        }
+
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({"project": {"old.txt": "old", "new.txt": "new"}}),
+            )
+            .await;
+        let _fail_read = crate::fail_restorable_workspaces_for_test();
+        let (cli_requests, cli_receiver) = mpsc::unbounded();
+        cli_requests
+            .unbounded_send(cli::CliRequest::Open {
+                paths: Vec::new(),
+                urls: Vec::new(),
+                diff_paths: vec![[
+                    path!("/project/old.txt").to_owned(),
+                    path!("/project/new.txt").to_owned(),
+                ]],
+                diff_all: false,
+                wsl: None,
+                wait: false,
+                open_behavior: cli::OpenBehavior::AlwaysNew,
+                env: None,
+                user_data_dir: None,
+                dev_container: false,
+                cwd: Some(PathBuf::from(path!("/project"))),
+            })
+            .expect("the startup CLI request should be queued");
+        let responses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let request = OpenRequest {
+            kind: Some(OpenRequestKind::CliConnection((
+                cli_receiver,
+                Box::new(RecordingResponses(responses.clone())),
+            ))),
+            ..OpenRequest::default()
+        };
+
+        let startup_task = cx.update(|cx| {
+            crate::open_startup_request(request, app_state, futures::future::pending(), cx)
+        });
+        startup_task.await;
+
+        assert!(matches!(
+            responses.lock().iter().find_map(|response| match response {
+                cli::CliResponse::Exit { status } => Some(*status),
+                _ => None,
+            }),
+            Some(1)
+        ));
+        assert!(
+            cx.windows().is_empty(),
+            "an unreadable saved-workspace list must not create a replacement workspace"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_session_diff_only_fails_when_saved_root_metadata_fails(
+        cx: &mut TestAppContext,
+    ) {
+        struct RecordingResponses(Arc<parking_lot::Mutex<Vec<cli::CliResponse>>>);
+
+        impl cli::CliResponseSink for RecordingResponses {
+            fn send(&self, response: cli::CliResponse) -> anyhow::Result<()> {
+                self.0.lock().push(response);
+                Ok(())
+            }
+        }
+
+        let app_state = init_startup_test(cx).await;
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            path!("/"),
+            json!({ "project": { "old.txt": "old", "new.txt": "new" } }),
+        )
+        .await;
+        let window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(window, "saved draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        fs.set_metadata_error(
+            path!("/project"),
+            Some("temporary metadata failure".to_owned()),
+        );
+        let (cli_requests, cli_receiver) = mpsc::unbounded();
+        cli_requests
+            .unbounded_send(cli::CliRequest::Open {
+                paths: Vec::new(),
+                urls: Vec::new(),
+                diff_paths: vec![[
+                    path!("/project/old.txt").to_owned(),
+                    path!("/project/new.txt").to_owned(),
+                ]],
+                diff_all: false,
+                wsl: None,
+                wait: false,
+                open_behavior: cli::OpenBehavior::AlwaysNew,
+                env: None,
+                user_data_dir: None,
+                dev_container: false,
+                cwd: Some(PathBuf::from(path!("/project"))),
+            })
+            .expect("the startup CLI request should be queued");
+        let responses = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let request = OpenRequest {
+            kind: Some(OpenRequestKind::CliConnection((
+                cli_receiver,
+                Box::new(RecordingResponses(responses.clone())),
+            ))),
+            ..OpenRequest::default()
+        };
+
+        let startup_task = cx.update(|cx| {
+            crate::open_startup_request(request, app_state.clone(), futures::future::pending(), cx)
+        });
+        startup_task.await;
+
+        assert!(matches!(
+            responses.lock().iter().find_map(|response| match response {
+                cli::CliResponse::Exit { status } => Some(*status),
+                _ => None,
+            }),
+            Some(1)
+        ));
+        assert!(
+            cx.windows().is_empty(),
+            "an indeterminate saved root must not create a replacement or diff window"
+        );
+
+        fs.set_metadata_error(path!("/project"), None);
+        let mut async_cx = cx.to_async();
+        crate::restore_or_create_workspace(app_state.clone(), &mut async_cx)
+            .await
+            .expect("saved workspace data should remain restorable");
+        assert_eq!(
+            startup_windows(cx),
+            vec![project_window_with(&[("saved draft", true)])],
+            "the saved workspace and dirty draft must remain recoverable after the failed request"
+        );
     }
 
     #[gpui::test]
@@ -11758,6 +12965,7 @@ mod tests {
         let saved = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
             .await
             .unwrap()
+            .expect("the session should have a saved workspace")
             .remove(0)
             .active_workspace;
         let opening =
@@ -12076,7 +13284,8 @@ mod tests {
         cx.run_until_parked();
         let saved = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the session should have saved workspaces");
         assert_eq!(saved.len(), 2);
 
         let (request, _cli) =
@@ -12168,6 +13377,7 @@ mod tests {
         let front_window_roots = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
             .await
             .unwrap()
+            .expect("the session should have saved workspaces")
             .last()
             .unwrap()
             .active_workspace
