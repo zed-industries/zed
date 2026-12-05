@@ -4826,6 +4826,22 @@ fn lsp_pull_cancelled_with_retrigger(error: &anyhow::Error) -> bool {
         .is_some_and(|response_error| response_error.should_retrigger())
 }
 
+fn document_diagnostics_pull_failure(error: anyhow::Error) -> Result<()> {
+    if should_log_lsp_response_error(&error)
+        && should_log_lsp_request_failure(&format!("{error:#}"))
+    {
+        Err(error).context("pulling diagnostics")
+    } else {
+        Ok(())
+    }
+}
+
+struct DocumentDiagnosticsPull {
+    server_id: LanguageServerId,
+    registration_id: Option<SharedString>,
+    identifier: Option<SharedString>,
+}
+
 impl LspStore {
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_request_handler(Self::handle_lsp_query);
@@ -8734,127 +8750,6 @@ impl LspStore {
         }
     }
 
-    pub fn pull_diagnostics(
-        &mut self,
-        buffer: Entity<Buffer>,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<Option<Vec<LspPullDiagnostics>>>> {
-        let buffer_id = buffer.read(cx).remote_id();
-
-        if let Some((client, upstream_project_id)) = self.upstream_client() {
-            // We don't really care which caps are passed into the request, as they're ignored by RPC anyways.
-            let request = GetDocumentDiagnostics {
-                previous_result_id: None,
-                identifier: None,
-                registration_id: None,
-            };
-            if !self.is_capable_for_proto_request(&buffer, &request, cx) {
-                return Task::ready(Ok(None));
-            }
-            let request_timeout = ProjectSettings::get_global(cx)
-                .global_lsp_settings
-                .get_request_timeout();
-            let request_task = client.request_lsp(
-                upstream_project_id,
-                None,
-                request_timeout,
-                cx.background_executor().clone(),
-                request.to_proto(upstream_project_id, buffer.read(cx)),
-            );
-            cx.background_spawn(async move {
-                // Proto requests cause the diagnostics to be pulled from language server(s) on the local side
-                // and then, buffer state updated with the diagnostics received, which will be later propagated to the client.
-                // Do not attempt to further process the dummy responses here.
-                let _response = request_task.await?;
-                Ok(None)
-            })
-        } else {
-            let servers = buffer.update(cx, |buffer, cx| {
-                self.running_language_servers_for_local_buffer(buffer, cx)
-                    .map(|(adapter, server)| (adapter.clone(), server.clone()))
-                    .collect::<Vec<_>>()
-            });
-
-            let pull_diagnostics = servers
-                .into_iter()
-                .flat_map(|(adapter, server)| {
-                    let result = maybe!({
-                        let local = self.as_local()?;
-                        let server_id = server.server_id();
-                        let mut providers_with_identifiers = Vec::new();
-                        if let Some(provider) = local
-                            .initial_server_capabilities
-                            .get(&server_id)
-                            .and_then(|capabilities| capabilities.diagnostic_provider.clone())
-                        {
-                            providers_with_identifiers.push((None, provider));
-                        }
-                        if let Some(diagnostic_registrations) = local
-                            .language_server_dynamic_registrations
-                            .get(&server_id)
-                            .and_then(|registrations| {
-                                registrations.text_documents.get("textDocument/diagnostic")
-                            })
-                        {
-                            for (registration_id, registration) in diagnostic_registrations {
-                                if !dynamic_text_document_registration_allows_buffer(
-                                    registration,
-                                    buffer.read(cx),
-                                    &adapter,
-                                    cx,
-                                ) {
-                                    continue;
-                                }
-                                let Some(provider) =
-                                    registration.server_capabilities.diagnostic_provider.clone()
-                                else {
-                                    continue;
-                                };
-                                providers_with_identifiers
-                                    .push((Some(registration_id.clone()), provider));
-                            }
-                        }
-                        Some(
-                            providers_with_identifiers
-                                .into_iter()
-                                .map(|(registration_id, dynamic_caps)| {
-                                    let identifier = buffer_diagnostic_identifier(&dynamic_caps);
-                                    let registration_id = registration_id.map(SharedString::from);
-                                    let result_id = self.result_id_for_buffer_pull(
-                                        server_id,
-                                        buffer_id,
-                                        &registration_id,
-                                        cx,
-                                    );
-                                    self.request_lsp(
-                                        buffer.clone(),
-                                        LanguageServerToQuery::Other(server_id),
-                                        GetDocumentDiagnostics {
-                                            previous_result_id: result_id,
-                                            registration_id,
-                                            identifier,
-                                        },
-                                        cx,
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    });
-
-                    result.unwrap_or_default()
-                })
-                .collect::<Vec<_>>();
-
-            cx.background_spawn(async move {
-                let mut responses = Vec::new();
-                for diagnostics in join_all(pull_diagnostics).await {
-                    responses.extend(diagnostics?);
-                }
-                Ok(Some(responses))
-            })
-        }
-    }
-
     pub fn applicable_inlay_chunks(
         &mut self,
         buffer: &Entity<Buffer>,
@@ -9194,13 +9089,150 @@ impl LspStore {
         buffer: Entity<Buffer>,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<()>> {
-        let mut diagnostics_task = self.pull_diagnostics(buffer.clone(), cx);
+        if let Some((client, upstream_project_id)) = self.upstream_client() {
+            // We don't really care which caps are passed into the request, as they're ignored by RPC anyways.
+            let request = GetDocumentDiagnostics {
+                previous_result_id: None,
+                identifier: None,
+                registration_id: None,
+            };
+            if !self.is_capable_for_proto_request(&buffer, &request, cx) {
+                return Task::ready(Ok(()));
+            }
+            let request_timeout = ProjectSettings::get_global(cx)
+                .global_lsp_settings
+                .get_request_timeout();
+            let request_task = client.request_lsp(
+                upstream_project_id,
+                None,
+                request_timeout,
+                cx.background_executor().clone(),
+                request.to_proto(upstream_project_id, buffer.read(cx)),
+            );
+            return cx.background_spawn(async move {
+                // Proto requests cause the diagnostics to be pulled from language server(s) on the local side
+                // and then, buffer state updated with the diagnostics received, which will be later propagated to the client.
+                // Do not attempt to further process the dummy responses here.
+                match request_task.await {
+                    Ok(_) => Ok(()),
+                    Err(error) => document_diagnostics_pull_failure(error),
+                }
+            });
+        }
+
+        let pulls = self
+            .document_diagnostics_pulls(&buffer, cx)
+            .into_iter()
+            .map(|pull| self.pull_and_apply_document_diagnostics(buffer.clone(), pull, cx))
+            .collect::<Vec<_>>();
+        cx.background_spawn(
+            async move { join_all(pulls).await.into_iter().collect::<Result<()>>() },
+        )
+    }
+
+    fn document_diagnostics_pulls(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) -> Vec<DocumentDiagnosticsPull> {
+        let servers = buffer.update(cx, |buffer, cx| {
+            self.running_language_servers_for_local_buffer(buffer, cx)
+                .map(|(adapter, server)| (adapter.clone(), server.clone()))
+                .collect::<Vec<_>>()
+        });
+
+        servers
+            .into_iter()
+            .flat_map(|(adapter, server)| {
+                let result = maybe!({
+                    let local = self.as_local()?;
+                    let server_id = server.server_id();
+                    let mut providers_with_identifiers = Vec::new();
+                    if let Some(provider) = local
+                        .initial_server_capabilities
+                        .get(&server_id)
+                        .and_then(|capabilities| capabilities.diagnostic_provider.clone())
+                    {
+                        providers_with_identifiers.push((None, provider));
+                    }
+                    if let Some(diagnostic_registrations) = local
+                        .language_server_dynamic_registrations
+                        .get(&server_id)
+                        .and_then(|registrations| {
+                            registrations.text_documents.get("textDocument/diagnostic")
+                        })
+                    {
+                        for (registration_id, registration) in diagnostic_registrations {
+                            if !dynamic_text_document_registration_allows_buffer(
+                                registration,
+                                buffer.read(cx),
+                                &adapter,
+                                cx,
+                            ) {
+                                continue;
+                            }
+                            let Some(provider) =
+                                registration.server_capabilities.diagnostic_provider.clone()
+                            else {
+                                continue;
+                            };
+                            providers_with_identifiers
+                                .push((Some(registration_id.clone()), provider));
+                        }
+                    }
+                    Some(
+                        providers_with_identifiers
+                            .into_iter()
+                            .map(|(registration_id, dynamic_caps)| DocumentDiagnosticsPull {
+                                server_id,
+                                registration_id: registration_id.map(SharedString::from),
+                                identifier: buffer_diagnostic_identifier(&dynamic_caps),
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                });
+
+                result.unwrap_or_default()
+            })
+            .collect()
+    }
+
+    fn request_document_diagnostics(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        pull: &DocumentDiagnosticsPull,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<LspPullDiagnostics>>> {
+        let previous_result_id = self.result_id_for_buffer_pull(
+            pull.server_id,
+            buffer.read(cx).remote_id(),
+            &pull.registration_id,
+            cx,
+        );
+        self.request_lsp(
+            buffer.clone(),
+            LanguageServerToQuery::Other(pull.server_id),
+            GetDocumentDiagnostics {
+                previous_result_id,
+                registration_id: pull.registration_id.clone(),
+                identifier: pull.identifier.clone(),
+            },
+            cx,
+        )
+    }
+
+    fn pull_and_apply_document_diagnostics(
+        &mut self,
+        buffer: Entity<Buffer>,
+        pull: DocumentDiagnosticsPull,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let mut request = self.request_document_diagnostics(&buffer, &pull, cx);
         cx.spawn(async move |lsp_store, cx| {
             let mut retriggers_left = DOCUMENT_DIAGNOSTICS_RETRIGGER_LIMIT;
             let diagnostics = loop {
-                match diagnostics_task.await {
-                    Ok(Some(diagnostics)) => break diagnostics,
-                    Ok(None) => return Ok(()),
+                match request.await {
+                    Ok(diagnostics) => break diagnostics,
                     Err(error)
                         if retriggers_left > 0 && lsp_pull_cancelled_with_retrigger(&error) =>
                     {
@@ -9208,108 +9240,106 @@ impl LspStore {
                         cx.background_executor()
                             .timer(DOCUMENT_DIAGNOSTICS_RETRIGGER_DELAY)
                             .await;
-                        diagnostics_task = lsp_store.update(cx, |lsp_store, cx| {
-                            lsp_store.pull_diagnostics(buffer.clone(), cx)
+                        request = lsp_store.update(cx, |lsp_store, cx| {
+                            lsp_store.request_document_diagnostics(&buffer, &pull, cx)
                         })?;
                     }
-                    Err(error)
-                        if should_log_lsp_response_error(&error)
-                            && should_log_lsp_request_failure(&format!("{error:#}")) =>
-                    {
-                        return Err(error).context("pulling diagnostics");
-                    }
-                    Err(_) => return Ok(()),
+                    Err(error) => return document_diagnostics_pull_failure(error),
                 }
             };
             lsp_store.update(cx, |lsp_store, cx| {
-                if lsp_store.as_local().is_none() {
-                    return;
-                }
-
-                let mut unchanged_buffers = HashMap::default();
-                let server_diagnostics_updates = diagnostics
-                    .into_iter()
-                    .filter_map(|diagnostics_set| match diagnostics_set {
-                        LspPullDiagnostics::Response {
-                            server_id,
-                            uri,
-                            diagnostics,
-                            registration_id,
-                        } => Some((server_id, uri, diagnostics, registration_id)),
-                        LspPullDiagnostics::Default => None,
-                    })
-                    .filter(|(server_id, _, _, registration_id)| {
-                        lsp_store.diagnostic_registration_exists(*server_id, registration_id)
-                    })
-                    .fold(
-                        HashMap::default(),
-                        |mut acc, (server_id, uri, diagnostics, new_registration_id)| {
-                            let (result_id, diagnostics) = match diagnostics {
-                                PulledDiagnostics::Unchanged { result_id } => {
-                                    unchanged_buffers
-                                        .entry(new_registration_id.clone())
-                                        .or_insert_with(HashSet::default)
-                                        .insert(uri.clone());
-                                    (Some(result_id), Vec::new())
-                                }
-                                PulledDiagnostics::Changed {
-                                    result_id,
-                                    diagnostics,
-                                } => (result_id, diagnostics),
-                            };
-                            let disk_based_sources = Cow::Owned(
-                                lsp_store
-                                    .language_server_adapter_for_id(server_id)
-                                    .as_ref()
-                                    .map(|adapter| adapter.disk_based_diagnostic_sources.as_slice())
-                                    .unwrap_or(&[])
-                                    .to_vec(),
-                            );
-                            acc.entry(server_id)
-                                .or_insert_with(HashMap::default)
-                                .entry(new_registration_id.clone())
-                                .or_insert_with(Vec::new)
-                                .push(DocumentDiagnosticsUpdate {
-                                    server_id,
-                                    diagnostics: lsp::PublishDiagnosticsParams {
-                                        uri,
-                                        diagnostics,
-                                        version: None,
-                                    },
-                                    result_id: result_id.map(SharedString::new),
-                                    disk_based_sources,
-                                    registration_id: new_registration_id,
-                                });
-                            acc
-                        },
-                    );
-
-                for diagnostic_updates in server_diagnostics_updates.into_values() {
-                    for (registration_id, diagnostic_updates) in diagnostic_updates {
-                        lsp_store
-                            .merge_lsp_diagnostics(
-                                DiagnosticSourceKind::Pulled,
-                                diagnostic_updates,
-                                |document_uri, old_diagnostic, _| match old_diagnostic.source_kind {
-                                    DiagnosticSourceKind::Pulled => {
-                                        old_diagnostic.registration_id != registration_id
-                                            || unchanged_buffers
-                                                .get(&old_diagnostic.registration_id)
-                                                .is_some_and(|unchanged_buffers| {
-                                                    unchanged_buffers.contains(&document_uri)
-                                                })
-                                    }
-                                    DiagnosticSourceKind::Other | DiagnosticSourceKind::Pushed => {
-                                        true
-                                    }
-                                },
-                                cx,
-                            )
-                            .log_err();
-                    }
-                }
+                lsp_store.apply_pulled_document_diagnostics(diagnostics, cx)
             })
         })
+    }
+
+    fn apply_pulled_document_diagnostics(
+        &mut self,
+        diagnostics: Vec<LspPullDiagnostics>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.as_local().is_none() {
+            return;
+        }
+
+        let mut unchanged_buffers = HashMap::default();
+        let server_diagnostics_updates = diagnostics
+            .into_iter()
+            .filter_map(|diagnostics_set| match diagnostics_set {
+                LspPullDiagnostics::Response {
+                    server_id,
+                    uri,
+                    diagnostics,
+                    registration_id,
+                } => Some((server_id, uri, diagnostics, registration_id)),
+                LspPullDiagnostics::Default => None,
+            })
+            .filter(|(server_id, _, _, registration_id)| {
+                self.diagnostic_registration_exists(*server_id, registration_id)
+            })
+            .fold(
+                HashMap::default(),
+                |mut acc, (server_id, uri, diagnostics, new_registration_id)| {
+                    let (result_id, diagnostics) = match diagnostics {
+                        PulledDiagnostics::Unchanged { result_id } => {
+                            unchanged_buffers
+                                .entry(new_registration_id.clone())
+                                .or_insert_with(HashSet::default)
+                                .insert(uri.clone());
+                            (Some(result_id), Vec::new())
+                        }
+                        PulledDiagnostics::Changed {
+                            result_id,
+                            diagnostics,
+                        } => (result_id, diagnostics),
+                    };
+                    let disk_based_sources = Cow::Owned(
+                        self.language_server_adapter_for_id(server_id)
+                            .as_ref()
+                            .map(|adapter| adapter.disk_based_diagnostic_sources.as_slice())
+                            .unwrap_or(&[])
+                            .to_vec(),
+                    );
+                    acc.entry(server_id)
+                        .or_insert_with(HashMap::default)
+                        .entry(new_registration_id.clone())
+                        .or_insert_with(Vec::new)
+                        .push(DocumentDiagnosticsUpdate {
+                            server_id,
+                            diagnostics: lsp::PublishDiagnosticsParams {
+                                uri,
+                                diagnostics,
+                                version: None,
+                            },
+                            result_id: result_id.map(SharedString::new),
+                            disk_based_sources,
+                            registration_id: new_registration_id,
+                        });
+                    acc
+                },
+            );
+
+        for diagnostic_updates in server_diagnostics_updates.into_values() {
+            for (registration_id, diagnostic_updates) in diagnostic_updates {
+                self.merge_lsp_diagnostics(
+                    DiagnosticSourceKind::Pulled,
+                    diagnostic_updates,
+                    |document_uri, old_diagnostic, _| match old_diagnostic.source_kind {
+                        DiagnosticSourceKind::Pulled => {
+                            old_diagnostic.registration_id != registration_id
+                                || unchanged_buffers
+                                    .get(&old_diagnostic.registration_id)
+                                    .is_some_and(|unchanged_buffers| {
+                                        unchanged_buffers.contains(&document_uri)
+                                    })
+                        }
+                        DiagnosticSourceKind::Other | DiagnosticSourceKind::Pushed => true,
+                    },
+                    cx,
+                )
+                .log_err();
+            }
+        }
     }
 
     pub fn signature_help<T: ToPointUtf16>(

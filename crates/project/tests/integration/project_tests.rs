@@ -6939,6 +6939,102 @@ async fn test_document_diagnostics_server_cancellation_retriggers(cx: &mut gpui:
 }
 
 #[gpui::test]
+async fn test_document_diagnostics_kept_when_another_server_pull_fails(
+    cx: &mut gpui::TestAppContext,
+) {
+    let servers = two_document_pull_servers(
+        cx,
+        |_| Some(Ok(full_document_report(None, &["first server error"]))),
+        |_| {
+            Some(Err(anyhow::Error::new(lsp::ResponseError::new(
+                lsp::ResponseErrorCode::ContentModified,
+                "content modified",
+            ))))
+        },
+    )
+    .await;
+
+    let pull_task = servers.pull(cx);
+    cx.executor().run_until_parked();
+    pull_task.await.unwrap();
+
+    assert_eq!(
+        buffer_diagnostic_messages(&servers.buffer, cx),
+        vec!["first server error"]
+    );
+}
+
+#[gpui::test]
+async fn test_document_diagnostics_applied_while_another_server_pull_is_pending(
+    cx: &mut gpui::TestAppContext,
+) {
+    let servers = two_document_pull_servers(
+        cx,
+        |_| Some(Ok(full_document_report(None, &["first server error"]))),
+        |_| None,
+    )
+    .await;
+
+    let _pull_task = servers.pull(cx);
+    cx.executor().run_until_parked();
+
+    assert_eq!(
+        buffer_diagnostic_messages(&servers.buffer, cx),
+        vec!["first server error"]
+    );
+}
+
+#[gpui::test]
+async fn test_unchanged_document_diagnostics_do_not_keep_other_servers_stale_diagnostics(
+    cx: &mut gpui::TestAppContext,
+) {
+    let servers = two_document_pull_servers(
+        cx,
+        |request| {
+            Some(Ok(if request == 1 {
+                full_document_report(Some("first-result"), &["first server error"])
+            } else {
+                lsp::DocumentDiagnosticReportResult::Report(
+                    lsp::DocumentDiagnosticReport::Unchanged(
+                        lsp::RelatedUnchangedDocumentDiagnosticReport {
+                            related_documents: None,
+                            unchanged_document_diagnostic_report:
+                                lsp::UnchangedDocumentDiagnosticReport {
+                                    result_id: "first-result".to_string(),
+                                },
+                        },
+                    ),
+                )
+            }))
+        },
+        |request| {
+            Some(Ok(if request == 1 {
+                full_document_report(None, &["stale second server error"])
+            } else {
+                full_document_report(None, &[])
+            }))
+        },
+    )
+    .await;
+
+    let pull_task = servers.pull(cx);
+    cx.executor().run_until_parked();
+    pull_task.await.unwrap();
+    assert_eq!(
+        buffer_diagnostic_messages(&servers.buffer, cx),
+        vec!["first server error", "stale second server error"]
+    );
+
+    let pull_task = servers.pull(cx);
+    cx.executor().run_until_parked();
+    pull_task.await.unwrap();
+    assert_eq!(
+        buffer_diagnostic_messages(&servers.buffer, cx),
+        vec!["first server error"]
+    );
+}
+
+#[gpui::test]
 async fn test_workspace_diagnostics_refresh_is_answered_before_pulling(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -22890,6 +22986,141 @@ async fn diagnostics_pull_project(
         },
     );
     (project, fake_servers)
+}
+
+struct DocumentPullServers {
+    project: Entity<Project>,
+    buffer: Entity<Buffer>,
+    _buffer_handle: project::lsp_store::OpenLspBufferHandle,
+    _servers: Vec<lsp::FakeLanguageServer>,
+}
+
+impl DocumentPullServers {
+    fn pull(&self, cx: &mut gpui::TestAppContext) -> Task<Result<()>> {
+        let lsp_store = self.project.read_with(cx, |project, _| project.lsp_store());
+        lsp_store.update(cx, |lsp_store, cx| {
+            lsp_store.pull_diagnostics_for_buffer(self.buffer.clone(), cx)
+        })
+    }
+}
+
+async fn two_document_pull_servers(
+    cx: &mut gpui::TestAppContext,
+    first_server: impl Fn(usize) -> Option<Result<lsp::DocumentDiagnosticReportResult>>
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+    second_server: impl Fn(usize) -> Option<Result<lsp::DocumentDiagnosticReportResult>>
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+) -> DocumentPullServers {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.rs": "one two three" }))
+        .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut first_servers = language_registry.register_fake_lsp(
+        "Rust",
+        document_pull_adapter("first-pull-server", first_server),
+    );
+    let mut second_servers = language_registry.register_fake_lsp(
+        "Rust",
+        document_pull_adapter("second-pull-server", second_server),
+    );
+
+    let (buffer, buffer_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let servers = vec![
+        first_servers.next().await.unwrap(),
+        second_servers.next().await.unwrap(),
+    ];
+    cx.executor().run_until_parked();
+
+    DocumentPullServers {
+        project,
+        buffer,
+        _buffer_handle: buffer_handle,
+        _servers: servers,
+    }
+}
+
+fn document_pull_adapter(
+    name: &'static str,
+    respond: impl Fn(usize) -> Option<Result<lsp::DocumentDiagnosticReportResult>>
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+) -> FakeLspAdapter {
+    FakeLspAdapter {
+        name,
+        capabilities: lsp::ServerCapabilities {
+            diagnostic_provider: Some(lsp::DiagnosticServerCapabilities::Options(
+                lsp::DiagnosticOptions::default(),
+            )),
+            ..lsp::ServerCapabilities::default()
+        },
+        initializer: Some(Box::new(move |fake_server| {
+            let respond = respond.clone();
+            let requests = Arc::new(atomic::AtomicUsize::new(0));
+            fake_server.set_request_handler::<lsp::request::DocumentDiagnosticRequest, _, _>(
+                move |_, _| {
+                    let response = respond(requests.fetch_add(1, atomic::Ordering::SeqCst) + 1);
+                    async move {
+                        match response {
+                            Some(response) => response,
+                            None => future::pending().await,
+                        }
+                    }
+                },
+            );
+        })),
+        ..FakeLspAdapter::default()
+    }
+}
+
+fn full_document_report(
+    result_id: Option<&str>,
+    messages: &[&str],
+) -> lsp::DocumentDiagnosticReportResult {
+    lsp::DocumentDiagnosticReportResult::Report(lsp::DocumentDiagnosticReport::Full(
+        lsp::RelatedFullDocumentDiagnosticReport {
+            related_documents: None,
+            full_document_diagnostic_report: lsp::FullDocumentDiagnosticReport {
+                result_id: result_id.map(ToString::to_string),
+                items: messages
+                    .iter()
+                    .map(|message| lsp::Diagnostic {
+                        range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 3)),
+                        severity: Some(lsp::DiagnosticSeverity::ERROR),
+                        message: lsp::DiagnosticMessage::from(*message),
+                        ..lsp::Diagnostic::default()
+                    })
+                    .collect(),
+            },
+        },
+    ))
+}
+
+fn buffer_diagnostic_messages(buffer: &Entity<Buffer>, cx: &gpui::TestAppContext) -> Vec<String> {
+    buffer.read_with(cx, |buffer, _| {
+        let snapshot = buffer.snapshot();
+        snapshot
+            .diagnostics_in_range::<_, usize>(0..snapshot.len(), false)
+            .map(|entry| entry.diagnostic.message.as_str().to_string())
+            .sorted()
+            .collect()
+    })
 }
 
 pub fn init_test(cx: &mut gpui::TestAppContext) {
