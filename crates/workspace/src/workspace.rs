@@ -10967,9 +10967,7 @@ pub async fn restore_multiworkspace(
             log::error!("Failed to restore active workspace: {err:#}");
 
             let mut fallback_handle = None;
-            for key in &state.project_groups {
-                let key: ProjectGroupKey = key.clone().into();
-                let paths = key.path_list().paths().to_vec();
+            for paths in local_fallback_project_group_paths(&state) {
                 match cx
                     .update(|cx| {
                         Workspace::new_local(
@@ -11007,6 +11005,16 @@ pub async fn restore_multiworkspace(
         .ok();
 
     Ok(window_handle)
+}
+
+fn local_fallback_project_group_paths(state: &MultiWorkspaceState) -> Vec<Vec<PathBuf>> {
+    state
+        .project_groups
+        .iter()
+        .map(|group| ProjectGroupKey::from(group.clone()))
+        .filter(|key| key.host().is_none())
+        .map(|key| key.path_list().paths().to_vec())
+        .collect()
 }
 
 pub fn open_saved_workspace(
@@ -11708,18 +11716,12 @@ pub fn find_existing_workspace(
                         }
 
                         let paths = paths_for_candidate(abs_paths, host, project.path_style(cx));
-                        let visibility = match open_options.workspace_matching {
-                            WorkspaceMatching::None => None,
-                            WorkspaceMatching::MatchExact => {
-                                project.visibility_for_paths(&paths, true, cx)
-                            }
-                            WorkspaceMatching::MatchSubpaths => {
-                                project.visibility_for_subpaths(&paths, cx)
-                            }
-                            WorkspaceMatching::MatchSubdirectory => {
-                                project.visibility_for_paths(&paths, false, cx)
-                            }
-                        };
+                        let visibility = workspace_path_visibility(
+                            project,
+                            &paths,
+                            &open_options.workspace_matching,
+                            cx,
+                        );
 
                         let match_priority = visibility
                             .map(|visible| (visible, Some(window.into()) == active_window));
@@ -11776,6 +11778,20 @@ pub fn find_existing_workspace(
     })
 }
 
+pub fn workspace_path_visibility(
+    project: &Project,
+    paths: &[impl AsRef<Path>],
+    matching: &WorkspaceMatching,
+    cx: &App,
+) -> Option<bool> {
+    match matching {
+        WorkspaceMatching::None => None,
+        WorkspaceMatching::MatchExact => project.visibility_for_paths(paths, true, cx),
+        WorkspaceMatching::MatchSubpaths => project.visibility_for_subpaths(paths, cx),
+        WorkspaceMatching::MatchSubdirectory => project.visibility_for_paths(paths, false, cx),
+    }
+}
+
 /// Controls whether to reuse an existing workspace whose worktrees contain the
 /// given paths, and how broadly to match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -11799,6 +11815,7 @@ pub struct OpenOptions {
     pub visible: Option<OpenVisible>,
     pub focus: Option<bool>,
     pub workspace_matching: WorkspaceMatching,
+    pub matching_paths: Option<Vec<PathBuf>>,
     /// Whether to add unmatched directories to the existing window's sidebar
     /// rather than opening a new window. Defaults to true, matching the default
     /// `cli_default_open_behavior` setting.
@@ -11816,6 +11833,7 @@ impl Default for OpenOptions {
             visible: None,
             focus: None,
             workspace_matching: WorkspaceMatching::default(),
+            matching_paths: None,
             add_dirs_to_sidebar: true,
             wait: false,
             requesting_window: None,
@@ -11833,6 +11851,24 @@ impl OpenOptions {
             WorkspaceMatching::None | WorkspaceMatching::MatchSubpaths
         ) && self.open_mode != OpenMode::NewWindow
     }
+}
+
+pub async fn should_fallback_to_existing_workspace(
+    fs: &dyn Fs,
+    paths: &[impl AsRef<Path>],
+    open_options: &OpenOptions,
+) -> bool {
+    if !open_options.should_reuse_existing_window() {
+        return false;
+    }
+
+    let metadata = paths.iter().map(|path| fs.metadata(path.as_ref()));
+    futures::future::join_all(metadata)
+        .await
+        .into_iter()
+        // Missing paths fall through as file requests in the opener's fallback behavior.
+        .filter_map(|result| result.ok().flatten())
+        .all(|metadata| !metadata.is_dir)
 }
 
 /// The result of opening a workspace via [`open_paths`], [`Workspace::new_local`],
@@ -11958,27 +11994,25 @@ pub fn open_paths(
     let abs_paths = abs_paths.to_vec();
 
     cx.spawn(async move |cx| {
+        let matching_paths = open_options.matching_paths.as_deref().unwrap_or(&abs_paths);
         let mut reuse_target =
-            find_existing_workspace(&abs_paths, &open_options, &ProjectHost::Local, cx);
+            find_existing_workspace(matching_paths, &open_options, &ProjectHost::Local, cx);
 
         let mut creation_window = open_options.requesting_window;
 
         // Fallback: if no workspace contains the paths and all paths are files,
         // prefer an existing local workspace window (active window first).
-        if open_options.should_reuse_existing_window() && reuse_target.is_none() {
-            let all_paths = abs_paths.iter().map(|path| app_state.fs.metadata(path));
-            let all_metadatas = futures::future::join_all(all_paths)
-                .await
-                .into_iter()
-                .filter_map(|result| result.ok().flatten());
-
-            if all_metadatas.into_iter().all(|file| !file.is_dir) {
-                reuse_target = cx
-                    .update(|cx| {
-                        preferred_workspace_target(&ProjectHost::Local, OpenVisible::None, cx)
-                    })
-                    .or(reuse_target);
-            }
+        if reuse_target.is_none()
+            && should_fallback_to_existing_workspace(
+                app_state.fs.as_ref(),
+                matching_paths,
+                &open_options,
+            )
+            .await
+        {
+            reuse_target = cx
+                .update(|cx| preferred_workspace_target(&ProjectHost::Local, OpenVisible::None, cx))
+                .or(reuse_target);
         }
 
         // Fallback for directories: when no flag is specified and no existing
@@ -13834,6 +13868,30 @@ mod tests {
         assert!(
             weak.upgrade().is_none(),
             "settings subscriptions must not retain the store"
+        );
+    }
+
+    #[test]
+    fn test_local_restore_fallback_skips_remote_sidebar_groups() {
+        let local = SerializedProjectGroup::from_group(
+            &ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/local")])),
+            true,
+        );
+        let remote = SerializedProjectGroup::from_group(
+            &ProjectGroupKey::new(
+                Some(remote::RemoteConnectionOptions::Ssh(Default::default())),
+                PathList::new(&[PathBuf::from("/remote")]),
+            ),
+            true,
+        );
+        let state = MultiWorkspaceState {
+            project_groups: vec![local, remote],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            local_fallback_project_group_paths(&state),
+            vec![vec![PathBuf::from("/local")]]
         );
     }
 

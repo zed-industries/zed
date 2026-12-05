@@ -646,8 +646,15 @@ pub async fn handle_cli_request(
             }
 
             if open_behavior == cli::OpenBehavior::Default {
+                let behavior_paths = if paths.is_empty() && !diff_paths.is_empty() {
+                    cwd.iter()
+                        .map(|cwd| cwd.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                } else {
+                    paths.clone()
+                };
                 match resolve_open_behavior(
-                    &paths,
+                    &behavior_paths,
                     &app_state,
                     responses.as_ref(),
                     &mut requests,
@@ -988,17 +995,9 @@ async fn open_local_workspace(
 ) -> bool {
     let user_provided_paths = !workspace_paths.is_empty();
 
-    // When only diff paths are provided (no regular paths), add the CLI's
-    // working directory so the workspace opens with the right context.
-    // Note: must use the CLI process's cwd (forwarded via `cli_cwd`), not
-    // `std::env::current_dir()`, since the Zed app process's cwd is typically
-    // `/` on macOS bundles or the launch dir of an already-running instance.
-    if !user_provided_paths
-        && !diff_paths.is_empty()
-        && let Some(cwd) = cwd
-    {
-        // Avoid adding cwd as a root to the focused window with `--add`.
-        // Without a focused local window, retain cwd for workspace matching.
+    // The cwd chooses the workspace for diff-only requests, but remains separate
+    // from the diff operands passed to open_paths_with_positions.
+    if !user_provided_paths && !diff_paths.is_empty() {
         let add_to_active_window = open_options.workspace_matching
             == workspace::WorkspaceMatching::MatchSubdirectory
             && cx.update(|cx| {
@@ -1006,7 +1005,10 @@ async fn open_local_workspace(
                 workspace::workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
                     .any(|window| Some(window.into()) == active_window)
             });
-        if !add_to_active_window {
+        // Startup restoration keeps cwd separately for deduplication. At runtime,
+        // Add requests with a focused local window must continue through the normal
+        // focused-window path without adding cwd as a matching path.
+        if !add_to_active_window && let Some(cwd) = cwd {
             workspace_paths.push(cwd.to_string_lossy().to_string());
         }
     }
@@ -2205,6 +2207,172 @@ mod tests {
                 assert_eq!(roots, vec![PathBuf::from(path!("/root/project"))]);
             })
             .expect("window exists");
+    }
+
+    #[gpui::test]
+    async fn test_add_diff_with_cwd_opens_in_focused_window(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "a": { "before": "old", "after": "new" },
+                    "b": { "file.txt": "focused" }
+                }),
+            )
+            .await;
+
+        open_workspace_file(
+            path!("/a"),
+            workspace::OpenOptions::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        open_workspace_file(
+            path!("/b"),
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let windows = cx.windows();
+        let window_a = windows[0].downcast::<MultiWorkspace>().expect("/a window");
+        let window_b = windows[1].downcast::<MultiWorkspace>().expect("/b window");
+        window_b
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("focused window exists");
+
+        let errored = open_local_workspace(
+            Vec::new(),
+            vec![[path!("/a/before").into(), path!("/a/after").into()]],
+            false,
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::MatchSubdirectory,
+                ..Default::default()
+            },
+            Some(PathBuf::from(path!("/a"))),
+            &DiscardResponseSink,
+            &app_state,
+            &mut cx.to_async(),
+        )
+        .await;
+
+        assert!(!errored);
+        assert_eq!(cx.windows().len(), 2);
+        window_b
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<FileDiffView>(cx)
+                        .is_some()
+                );
+            })
+            .expect("focused window exists");
+        window_a
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<FileDiffView>(cx)
+                        .is_none()
+                );
+            })
+            .expect("/a window exists");
+    }
+
+    #[gpui::test]
+    async fn test_cli_add_diff_with_cwd_opens_in_focused_window(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "a": { "before": "old", "after": "new" },
+                    "b": { "file.txt": "focused" }
+                }),
+            )
+            .await;
+
+        open_workspace_file(
+            path!("/a"),
+            workspace::OpenOptions::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        open_workspace_file(
+            path!("/b"),
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let windows = cx.windows();
+        let window_a = windows[0].downcast::<MultiWorkspace>().expect("/a window");
+        let window_b = windows[1].downcast::<MultiWorkspace>().expect("/b window");
+        window_b
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("focused window exists");
+
+        let (requests_sender, requests) = mpsc::unbounded();
+        drop(requests_sender);
+        handle_cli_request(
+            CliRequest::Open {
+                paths: Vec::new(),
+                urls: Vec::new(),
+                diff_paths: vec![[path!("/a/before").into(), path!("/a/after").into()]],
+                diff_all: false,
+                wsl: None,
+                wait: false,
+                open_behavior: cli::OpenBehavior::Add,
+                env: None,
+                user_data_dir: None,
+                dev_container: false,
+                cwd: Some(PathBuf::from(path!("/a"))),
+            },
+            requests,
+            Box::new(DiscardResponseSink),
+            app_state,
+            &mut cx.to_async(),
+        )
+        .await;
+
+        window_b
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<FileDiffView>(cx)
+                        .is_some()
+                );
+            })
+            .expect("focused window exists");
+        window_a
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<FileDiffView>(cx)
+                        .is_none()
+                );
+            })
+            .expect("/a window exists");
     }
 
     async fn open_workspace_file(

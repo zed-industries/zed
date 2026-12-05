@@ -2923,7 +2923,7 @@ mod tests {
     use serde_json::json;
     use settings::{SaturatingBool, SettingsStore, SplicingVec, watch_config_file};
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         path::{Path, PathBuf},
         rc::Rc,
         sync::Arc,
@@ -9208,6 +9208,1331 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_last_workspace_startup_file_request_preserves_untitled_buffer(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "requested.txt": "requested file" } }),
+            )
+            .await;
+        let window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(window, "UNSAVED", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_request(
+            &[path!("/folder/requested.txt")],
+            cli::OpenBehavior::Default,
+        );
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/folder"))],
+                vec![
+                    ("UNSAVED".to_owned(), true),
+                    ("requested file".to_owned(), false)
+                ],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_unrelated_file_preserves_saved_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "note.txt": "saved" }, "outside.txt": "outside" }),
+            )
+            .await;
+        let window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) =
+            cli_request(&[path!("/outside.txt")], cli::OpenBehavior::ExistingWindow);
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/folder"))],
+                vec![("draft".to_owned(), true), ("outside".to_owned(), false)],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_missing_file_preserves_saved_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "note.txt": "saved" }, "outside": {} }),
+            )
+            .await;
+        let window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_request(
+            &[path!("/outside/new.txt")],
+            cli::OpenBehavior::ExistingWindow,
+        );
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/folder"))],
+                vec![("".to_owned(), false), ("draft".to_owned(), true)],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_url_uses_configured_new_window_behavior(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                    settings.workspace.cli_default_open_behavior =
+                        Some(settings::CliDefaultOpenBehavior::NewWindow);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "note.txt": "saved" }, "outside.txt": "outside" }),
+            )
+            .await;
+        let window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let outside_url = url::Url::from_file_path(Path::new(path!("/outside.txt"))).unwrap();
+        let (request, _cli) = cli_connection(cli_open_request(
+            &[],
+            &[outside_url.to_string()],
+            cli::OpenBehavior::Default,
+            None,
+        ));
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/outside.txt"))],
+                vec![("outside".to_owned(), false)],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_matching_file_uses_configured_new_window_behavior(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                    settings.workspace.cli_default_open_behavior =
+                        Some(settings::CliDefaultOpenBehavior::NewWindow);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "requested.txt": "requested" } }),
+            )
+            .await;
+        let window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_request(
+            &[path!("/folder/requested.txt")],
+            cli::OpenBehavior::Default,
+        );
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/folder"))],
+                vec![("draft".to_owned(), true), ("requested".to_owned(), false),],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_directory_does_not_match_exact_saved_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "subdirectory": { "note.txt": "requested" } } }),
+            )
+            .await;
+        open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+            .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_request(
+            &[path!("/folder/subdirectory")],
+            cli::OpenBehavior::ExistingWindow,
+        );
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/folder/subdirectory"))],
+                Vec::new(),
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_unrelated_directory_does_not_match_subdirectory_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "folder": { "saved.txt": "saved" },
+                    "outside": { "requested.txt": "requested" },
+                }),
+            )
+            .await;
+        open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+            .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_request(&[path!("/outside")], cli::OpenBehavior::Add);
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(vec![PathBuf::from(path!("/outside"))], Vec::new())]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_diff_only_skips_unrelated_saved_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "note.txt": "saved" }, "old.txt": "old", "new.txt": "new" }),
+            )
+            .await;
+        open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+            .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[path!("/old.txt").to_owned(), path!("/new.txt").to_owned()]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::Default,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: None,
+        });
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(startup_windows(cx).len(), 1);
+        assert!(startup_windows(cx)[0].0.is_empty());
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(
+                    workspace
+                        .items_of_type::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                        .count(),
+                    1,
+                    "the diff request should open one file diff view"
+                );
+                let diff_view = workspace
+                    .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                    .expect("the requested diff view should be active");
+                let diff_view = diff_view.read(cx);
+                assert_eq!(
+                    workspace
+                        .active_item(cx)
+                        .map(|item| item.tab_content_text(0, cx).to_string()),
+                    Some("old.txt ↔ new.txt".to_owned())
+                );
+                assert_eq!(
+                    diff_view
+                        .active_project_path(cx)
+                        .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx)),
+                    Some(PathBuf::from(path!("/new.txt")))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_session_diff_only_restores_the_cwd_workspace_once(cx: &mut TestAppContext) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": { "old.txt": "old", "new.txt": "new" },
+                }),
+            )
+            .await;
+        let window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[
+                path!("/project/old.txt").to_owned(),
+                path!("/project/new.txt").to_owned(),
+            ]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::Default,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: Some(PathBuf::from(path!("/project"))),
+        });
+        open_on_startup(request, &app_state, cx).await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
+        assert_eq!(
+            windows[0]
+                .1
+                .iter()
+                .filter(|(text, dirty)| text == "draft" && *dirty)
+                .count(),
+            1
+        );
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(
+                    workspace
+                        .items_of_type::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                        .count(),
+                    1,
+                    "the diff request should open one file diff view"
+                );
+                let diff_view = workspace
+                    .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                    .expect("the requested diff view should be active");
+                let diff_view = diff_view.read(cx);
+                assert_eq!(
+                    workspace
+                        .active_item(cx)
+                        .map(|item| item.tab_content_text(0, cx).to_string()),
+                    Some("old.txt ↔ new.txt".to_owned())
+                );
+                assert_eq!(
+                    diff_view
+                        .active_project_path(cx)
+                        .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx)),
+                    Some(PathBuf::from(path!("/project/new.txt")))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_session_diff_only_with_existing_window_opens_cwd_as_its_own_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = save_project_and_other_session(cx).await;
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[
+                path!("/project/file.txt").to_owned(),
+                path!("/project/new.txt").to_owned(),
+            ]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::ExistingWindow,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: Some(PathBuf::from(path!("/project"))),
+        });
+        open_on_startup(request, &app_state, cx).await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 2);
+        assert!(
+            windows
+                .iter()
+                .any(|(roots, _)| roots == &[PathBuf::from(path!("/other"))])
+        );
+        assert!(
+            windows
+                .iter()
+                .any(|(roots, _)| roots == &[PathBuf::from(path!("/project"))])
+        );
+        assert!(windows.iter().all(|(roots, _)| !roots.is_empty()));
+    }
+
+    #[gpui::test]
+    async fn test_last_session_always_new_diff_only_preserves_saved_workspace_and_opens_new_window(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "project": { "old.txt": "old", "new.txt": "new" } }),
+            )
+            .await;
+        let window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[
+                path!("/project/old.txt").to_owned(),
+                path!("/project/new.txt").to_owned(),
+            ]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::AlwaysNew,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: Some(PathBuf::from(path!("/project"))),
+        });
+        open_on_startup(request, &app_state, cx).await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 2);
+        assert!(
+            windows
+                .iter()
+                .all(|(roots, _)| { roots == &[PathBuf::from(path!("/project"))] })
+        );
+        assert!(
+            windows
+                .iter()
+                .flat_map(|(_, items)| items)
+                .any(|(text, dirty)| text == "draft" && *dirty)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_session_diff_only_startup_deadline_covers_saved_workspace_lookup(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": { "old.txt": "old", "new.txt": "new" },
+                }),
+            )
+            .await;
+        open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[
+                path!("/project/old.txt").to_owned(),
+                path!("/project/new.txt").to_owned(),
+            ]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::AlwaysNew,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: Some(PathBuf::from(path!("/project"))),
+        });
+        let lookup_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (deadline_tx, deadline_rx) = futures::channel::oneshot::channel();
+        let deadline_tx = Arc::new(parking_lot::Mutex::new(Some(deadline_tx)));
+        let _opens_hook = crate::set_requested_project_opens_hook({
+            let lookup_count = lookup_count.clone();
+            move || {
+                let lookup_count = lookup_count.clone();
+                let deadline_tx = deadline_tx.clone();
+                Box::pin(async move {
+                    if lookup_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                        if let Some(deadline_tx) = deadline_tx.lock().take() {
+                            deadline_tx.send(()).ok();
+                        }
+                        futures::future::pending::<()>().await;
+                    }
+                })
+            }
+        });
+        cx.update(|cx| {
+            crate::open_startup_request(
+                request,
+                app_state.clone(),
+                async move {
+                    deadline_rx.await.ok();
+                },
+                cx,
+            )
+        })
+        .await;
+        cx.run_until_parked();
+
+        assert_eq!(lookup_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
+        let window = cx
+            .windows()
+            .into_iter()
+            .map(|window| window.downcast::<MultiWorkspace>().unwrap())
+            .find(|window| {
+                window
+                    .read_with(cx, |multi_workspace, cx| {
+                        multi_workspace
+                            .workspace()
+                            .read(cx)
+                            .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                            .is_some()
+                    })
+                    .is_ok_and(|contains_diff| contains_diff)
+            })
+            .expect("the diff should open in a new workspace");
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .root_paths(cx)
+                        .iter()
+                        .map(|path| path.to_path_buf())
+                        .collect::<Vec<_>>(),
+                    vec![PathBuf::from(path!("/project"))]
+                );
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                        .is_some()
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_session_always_new_diff_only_uses_project_only_workspace_with_overlapping_roots(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": { "old.txt": "old", "new.txt": "new", "note.txt": "project" },
+                    "other": { "note.txt": "other" },
+                }),
+            )
+            .await;
+        let project_window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(project_window, "project draft", cx).await;
+        let multi_root_window = open_test_workspace_paths(
+            vec![
+                PathBuf::from(path!("/project")),
+                PathBuf::from(path!("/other")),
+            ],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(multi_root_window, "multi-root draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[
+                path!("/project/old.txt").to_owned(),
+                path!("/project/new.txt").to_owned(),
+            ]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::AlwaysNew,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: Some(PathBuf::from(path!("/project"))),
+        });
+        open_on_startup(request, &app_state, cx).await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 3);
+        assert!(windows.iter().any(|(roots, items)| {
+            roots == &[PathBuf::from(path!("/project"))]
+                && items
+                    .iter()
+                    .any(|(text, dirty)| text == "project draft" && *dirty)
+        }));
+        assert!(windows.iter().any(|(roots, items)| {
+            roots.len() == 2
+                && roots.contains(&PathBuf::from(path!("/other")))
+                && roots.contains(&PathBuf::from(path!("/project")))
+                && items
+                    .iter()
+                    .any(|(text, dirty)| text == "multi-root draft" && *dirty)
+        }));
+        let diff_window = cx
+            .windows()
+            .into_iter()
+            .map(|window| window.downcast::<MultiWorkspace>().unwrap())
+            .find(|window| {
+                window
+                    .read_with(cx, |multi_workspace, cx| {
+                        multi_workspace
+                            .workspace()
+                            .read(cx)
+                            .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                            .is_some()
+                    })
+                    .is_ok_and(|matches| matches)
+            })
+            .expect("the diff should open in a new workspace");
+        diff_window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .root_paths(cx)
+                        .iter()
+                        .map(|path| path.to_path_buf())
+                        .collect::<Vec<_>>(),
+                    vec![PathBuf::from(path!("/project"))]
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_always_new_diff_only_opens_single_requested_window(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "project": { "old.txt": "old", "new.txt": "new" } }),
+            )
+            .await;
+        open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let restored_windows = Rc::new(Cell::new(0));
+        let _window_subscription = cx.update(|cx| {
+            let restored_windows = restored_windows.clone();
+            cx.observe_new::<MultiWorkspace>(move |_, _, _| {
+                restored_windows.set(restored_windows.get() + 1);
+            })
+        });
+
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[
+                path!("/project/old.txt").to_owned(),
+                path!("/project/new.txt").to_owned(),
+            ]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::AlwaysNew,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: Some(PathBuf::from(path!("/project"))),
+        });
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(restored_windows.get(), 1);
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                        .is_some()
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_always_new_diff_only_saved_workspace_preservation_eligibility(cx: &mut TestAppContext) {
+        let _app_state = init_test(cx);
+        let preservation_enabled =
+            |open_behavior, env, dev_container, cwd, paths, diff_paths, urls, wait| {
+                let request = cli::CliRequest::Open {
+                    paths,
+                    urls,
+                    diff_paths,
+                    diff_all: false,
+                    wsl: None,
+                    wait,
+                    open_behavior,
+                    env,
+                    user_data_dir: None,
+                    dev_container,
+                    cwd,
+                };
+                cx.update(|cx| {
+                    crate::RequestedPaths::of_cli_request(&request, cx)
+                        .is_some_and(|requested| requested.preserves_saved_diff_workspace)
+                })
+            };
+        let paths = Vec::new();
+        let urls = Vec::new();
+        let diff_paths = vec![[
+            path!("/project/old.txt").to_owned(),
+            path!("/project/new.txt").to_owned(),
+        ]];
+        let cwd = Some(PathBuf::from(path!("/project")));
+        let behavior = cli::OpenBehavior::AlwaysNew;
+
+        assert!(preservation_enabled(
+            behavior,
+            None,
+            false,
+            cwd.clone(),
+            paths.clone(),
+            diff_paths.clone(),
+            urls.clone(),
+            false,
+        ));
+        assert!(!preservation_enabled(
+            behavior,
+            Some(terminal_environment()),
+            false,
+            cwd.clone(),
+            paths.clone(),
+            diff_paths.clone(),
+            urls.clone(),
+            false,
+        ));
+        assert!(!preservation_enabled(
+            behavior,
+            None,
+            true,
+            cwd.clone(),
+            paths.clone(),
+            diff_paths.clone(),
+            urls.clone(),
+            false,
+        ));
+        assert!(!preservation_enabled(
+            behavior,
+            Some(terminal_environment()),
+            true,
+            cwd.clone(),
+            paths.clone(),
+            diff_paths.clone(),
+            urls.clone(),
+            false,
+        ));
+        assert!(!preservation_enabled(
+            behavior,
+            None,
+            false,
+            None,
+            paths.clone(),
+            diff_paths.clone(),
+            urls.clone(),
+            false,
+        ));
+        assert!(!preservation_enabled(
+            behavior,
+            None,
+            false,
+            cwd.clone(),
+            vec![path!("/project").to_owned()],
+            diff_paths.clone(),
+            urls.clone(),
+            false,
+        ));
+        assert!(!preservation_enabled(
+            behavior,
+            None,
+            false,
+            cwd.clone(),
+            paths.clone(),
+            Vec::new(),
+            urls.clone(),
+            false,
+        ));
+        assert!(!preservation_enabled(
+            behavior,
+            None,
+            false,
+            cwd.clone(),
+            paths.clone(),
+            diff_paths.clone(),
+            vec!["zed://project".to_owned()],
+            false,
+        ));
+        assert!(!preservation_enabled(
+            behavior,
+            None,
+            false,
+            cwd.clone(),
+            paths.clone(),
+            diff_paths.clone(),
+            urls.clone(),
+            true,
+        ));
+        for open_behavior in [
+            cli::OpenBehavior::Default,
+            cli::OpenBehavior::PreferNewWindow,
+            cli::OpenBehavior::Add,
+            cli::OpenBehavior::ExistingWindow,
+            cli::OpenBehavior::Classic,
+            cli::OpenBehavior::Reuse,
+        ] {
+            assert!(!preservation_enabled(
+                open_behavior,
+                None,
+                false,
+                cwd.clone(),
+                paths.clone(),
+                diff_paths.clone(),
+                urls.clone(),
+                false,
+            ));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_cold_start_diff_only_request_uses_cwd_as_workspace_root(cx: &mut TestAppContext) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "project": { "old.txt": "old", "new.txt": "new" } }),
+            )
+            .await;
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[
+                path!("/project/old.txt").to_owned(),
+                path!("/project/new.txt").to_owned(),
+            ]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::AlwaysNew,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: Some(PathBuf::from(path!("/project"))),
+        });
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(startup_windows(cx).len(), 1);
+        assert_eq!(
+            startup_windows(cx)[0].0,
+            vec![PathBuf::from(path!("/project"))]
+        );
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(
+                    workspace
+                        .active_item(cx)
+                        .map(|item| item.tab_content_text(0, cx).to_string()),
+                    Some("old.txt ↔ new.txt".to_owned())
+                );
+                let diff_view = workspace
+                    .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                    .expect("the requested diff view should be active");
+                let diff_view = diff_view.read(cx);
+                assert_eq!(
+                    diff_view
+                        .active_project_path(cx)
+                        .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx)),
+                    Some(PathBuf::from(path!("/project/new.txt")))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_ignored_file_does_not_restore_parent_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                    settings.workspace.cli_default_open_behavior =
+                        Some(settings::CliDefaultOpenBehavior::NewWindow);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": {
+                        ".git": {},
+                        ".gitignore": "ignored/\n",
+                        "ignored": { "file.txt": "requested" },
+                        "tracked.txt": "tracked",
+                    },
+                }),
+            )
+            .await;
+        let window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(window, "saved draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let file_url =
+            url::Url::from_file_path(Path::new(path!("/project/ignored/file.txt"))).unwrap();
+        let (request, _cli) = cli_connection(cli_open_request(
+            &[],
+            &[file_url.to_string()],
+            cli::OpenBehavior::Default,
+            None,
+        ));
+        open_on_startup(request, &app_state, cx).await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 1);
+        assert_ne!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
+        assert!(
+            !windows[0]
+                .1
+                .iter()
+                .any(|(text, dirty)| text == "saved draft" && *dirty)
+        );
+        assert_eq!(cx.windows().len(), 1);
+        let requested_path = PathBuf::from(path!("/project/ignored/file.txt"));
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                let editor = workspace
+                    .active_item_as::<Editor>(cx)
+                    .expect("the ignored requested file should be active");
+                assert_eq!(
+                    editor
+                        .read(cx)
+                        .active_project_path(cx)
+                        .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx)),
+                    Some(requested_path)
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_tracked_file_reuses_parent_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                    settings.workspace.cli_default_open_behavior =
+                        Some(settings::CliDefaultOpenBehavior::NewWindow);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": {
+                        ".git": {},
+                        ".gitignore": "ignored/\n",
+                        "ignored": { "file.txt": "ignored" },
+                        "tracked.txt": "tracked",
+                    },
+                }),
+            )
+            .await;
+        let window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(window, "saved draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let file_url = url::Url::from_file_path(Path::new(path!("/project/tracked.txt"))).unwrap();
+        let (request, _cli) = cli_connection(cli_open_request(
+            &[],
+            &[file_url.to_string()],
+            cli::OpenBehavior::Default,
+            None,
+        ));
+        open_on_startup(request, &app_state, cx).await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
+        assert_eq!(
+            windows[0]
+                .1
+                .iter()
+                .filter(|(text, dirty)| text == "saved draft" && *dirty)
+                .count(),
+            1
+        );
+        let requested_path = PathBuf::from(path!("/project/tracked.txt"));
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                let editor = workspace
+                    .active_item_as::<Editor>(cx)
+                    .expect("the tracked requested file should be active");
+                assert_eq!(
+                    editor
+                        .read(cx)
+                        .active_project_path(cx)
+                        .and_then(|path| workspace.project().read(cx).absolute_path(&path, cx)),
+                    Some(requested_path)
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_no_argument_startup_restores_saved_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/"), json!({ "folder": { "note.txt": "saved" } }))
+            .await;
+        open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+            .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let mut async_cx = cx.to_async();
+        crate::restore_or_create_workspace(app_state, &mut async_cx)
+            .await
+            .unwrap();
+
+        assert_eq!(startup_windows(cx).len(), 1);
+        assert_eq!(
+            startup_windows(cx)[0].0,
+            vec![PathBuf::from(path!("/folder"))]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_non_last_workspace_startup_restoration_behavior_is_unchanged(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::EmptyTab);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "note.txt": "saved" }, "outside.txt": "outside" }),
+            )
+            .await;
+        open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+            .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) =
+            cli_request(&[path!("/outside.txt")], cli::OpenBehavior::ExistingWindow);
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/outside.txt"))],
+                vec![("outside".to_owned(), false)],
+            )]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_startup_terminal_file_request_opens_only_requested_window(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "folder": { "requested.txt": "requested" } }),
+            )
+            .await;
+        let window =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/folder"))], app_state.clone(), cx)
+                .await
+                .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = terminal_cli_request(
+            &[path!("/folder/requested.txt")],
+            cli::OpenBehavior::Default,
+        );
+        let created_windows = Rc::new(Cell::new(0));
+        let _window_subscription = cx.update(|cx| {
+            let created_windows = created_windows.clone();
+            cx.observe_new::<MultiWorkspace>(move |_, _, _| {
+                created_windows.set(created_windows.get() + 1);
+            })
+        });
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(created_windows.get(), 1);
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/folder/requested.txt"))],
+                vec![("requested".to_owned(), false)],
+            )]
+        );
+        assert_eq!(
+            cli_environment_of(path!("/folder/requested.txt"), cx),
+            Some("cli".to_owned())
+        );
+    }
+
+    #[gpui::test]
     async fn test_startup_file_request_without_a_saved_session_opens_only_the_file(
         cx: &mut TestAppContext,
     ) {
@@ -9569,6 +10894,173 @@ mod tests {
             startup_windows(cx),
             vec![edited_notes, project_window_with(&[])]
         );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_file_request_reopens_its_own_saved_window_with_unsaved_edits(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "project": { "file.txt": "project file", "notes.txt": "notes" } }),
+            )
+            .await;
+        let notes_window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project/notes.txt"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        notes_window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace
+                    .active_item_as::<Editor>(cx)
+                    .unwrap()
+                    .update(cx, |editor, cx| editor.insert("unsaved ", window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let edited_notes = startup_windows(cx)
+            .into_iter()
+            .find(|(roots, _)| roots == &[PathBuf::from(path!("/project/notes.txt"))])
+            .unwrap();
+        assert!(
+            edited_notes
+                .1
+                .iter()
+                .any(|(text, dirty)| { text.contains("unsaved ") && *dirty })
+        );
+        open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) =
+            cli_request(&[path!("/project/notes.txt")], cli::OpenBehavior::Default);
+        open_on_startup(request, &app_state, cx).await;
+
+        assert_eq!(startup_windows(cx), vec![edited_notes]);
+        assert_eq!(
+            active_window_roots(cx),
+            vec![PathBuf::from(path!("/project/notes.txt"))]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_last_workspace_restore_wait_expiration_does_not_leave_duplicate_windows(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastWorkspace);
+                });
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({ "saved": { "note.txt": "saved" }, "outside.txt": "outside" }),
+            )
+            .await;
+        open_test_workspace_paths(vec![PathBuf::from(path!("/saved"))], app_state.clone(), cx)
+            .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) =
+            cli_request(&[path!("/outside.txt")], cli::OpenBehavior::ExistingWindow);
+        let (restore_timeout, restore_timeout_receiver) = futures::channel::oneshot::channel();
+        let restore_timeout = Rc::new(RefCell::new(Some(restore_timeout)));
+        let saved_window_observed = Rc::new(Cell::new(false));
+        let _project_subscription = cx.update(|cx| {
+            let restore_timeout = restore_timeout.clone();
+            let saved_window_observed = saved_window_observed.clone();
+            cx.observe_new::<MultiWorkspace>(move |multi_workspace, _, cx| {
+                let is_saved_window = multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .root_paths(cx)
+                    .iter()
+                    .any(|root| root.as_ref() == Path::new(path!("/saved")));
+                if is_saved_window {
+                    saved_window_observed.set(true);
+                    if let Some(restore_timeout) = restore_timeout.borrow_mut().take() {
+                        restore_timeout.send(()).ok();
+                    }
+                }
+            })
+        });
+        cx.update(|cx| {
+            crate::open_startup_request(
+                request,
+                app_state.clone(),
+                async move {
+                    let _ = restore_timeout_receiver.await;
+                },
+                cx,
+            )
+        })
+        .await;
+        cx.run_until_parked();
+
+        assert!(saved_window_observed.get());
+        assert_eq!(
+            startup_windows(cx),
+            vec![(
+                vec![PathBuf::from(path!("/outside.txt"))],
+                vec![("outside".to_owned(), false)],
+            )]
+        );
+    }
+
+    #[test]
+    fn test_remote_active_workspace_with_local_sidebar_is_not_restored_as_local() {
+        use workspace::{
+            MultiWorkspaceState, ProjectGroupKey, SerializedMultiWorkspace, SerializedProjectGroup,
+            SerializedWorkspaceLocation, SessionWorkspace, WorkspaceId,
+        };
+
+        let remote_location = SerializedWorkspaceLocation::Remote(
+            remote::RemoteConnectionOptions::Ssh(Default::default()),
+        );
+        let local_sidebar_group = SerializedProjectGroup::from_group(
+            &ProjectGroupKey::new(None, workspace::PathList::new(&[path!("/local-sidebar")])),
+            true,
+        );
+        let saved_window = SerializedMultiWorkspace {
+            active_workspace: SessionWorkspace {
+                workspace_id: WorkspaceId::from_i64(1),
+                location: remote_location,
+                paths: workspace::PathList::new(&[path!("/remote-project")]),
+                window_id: None,
+            },
+            state: MultiWorkspaceState {
+                project_groups: vec![local_sidebar_group],
+                ..Default::default()
+            },
+        };
+
+        assert!(!crate::has_local_active_workspace(&saved_window));
     }
 
     #[gpui::test]

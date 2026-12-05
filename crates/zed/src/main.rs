@@ -999,6 +999,29 @@ fn main() {
 
 const STARTUP_RESTORE_WAIT: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+thread_local! {
+    static REQUESTED_PROJECT_OPENS_HOOK: RefCell<Option<Rc<dyn Fn() -> futures::future::BoxFuture<'static, ()>>>> = RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) struct RequestedProjectOpensHookGuard;
+
+#[cfg(test)]
+impl Drop for RequestedProjectOpensHookGuard {
+    fn drop(&mut self) {
+        REQUESTED_PROJECT_OPENS_HOOK.with(|current| current.borrow_mut().take());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_requested_project_opens_hook(
+    hook: impl Fn() -> futures::future::BoxFuture<'static, ()> + 'static,
+) -> RequestedProjectOpensHookGuard {
+    REQUESTED_PROJECT_OPENS_HOOK.with(|current| *current.borrow_mut() = Some(Rc::new(hook)));
+    RequestedProjectOpensHookGuard
+}
+
 pub(crate) fn open_startup_request(
     request: OpenRequest,
     app_state: Arc<AppState>,
@@ -1006,7 +1029,7 @@ pub(crate) fn open_startup_request(
     cx: &mut App,
 ) -> Task<()> {
     let is_cli_connection = matches!(request.kind, Some(OpenRequestKind::CliConnection(_)));
-    if !is_cli_connection && RequestedPaths::of_request(&request).is_none() {
+    if !is_cli_connection && RequestedPaths::of_request(&request, cx).is_none() {
         handle_open_request(request, app_state, cx);
         return Task::ready(());
     }
@@ -1039,8 +1062,7 @@ pub(crate) fn open_startup_request(
             request.open(app_state, cx);
             return;
         };
-        let joins_restored_windows = requested.joins_restored_windows;
-        let restored_in_time =
+        let (restored_in_time, joins_restored_windows) =
             restore_local_windows(&app_state, requested, &mut restore_wait, cx).await;
         if !joins_restored_windows || !restored_in_time {
             request.open_in_new_window();
@@ -1094,7 +1116,7 @@ impl StartupRequest {
     fn requested_paths(&self, cx: &App) -> Option<RequestedPaths> {
         match self {
             Self::Cli { request, .. } => RequestedPaths::of_cli_request(request, cx),
-            Self::Other(request) => RequestedPaths::of_request(request),
+            Self::Other(request) => RequestedPaths::of_request(request, cx),
         }
     }
 
@@ -1127,11 +1149,15 @@ impl StartupRequest {
 
 struct RequestedPaths {
     paths: Vec<String>,
+    matching_paths: Vec<String>,
+    is_explicit: bool,
     reuses_windows: bool,
+    preserves_saved_diff_workspace: bool,
+    workspace_matching: workspace::WorkspaceMatching,
 }
 
 impl RequestedPaths {
-    fn of_request(request: &OpenRequest) -> Option<Self> {
+    fn of_request(request: &OpenRequest, cx: &App) -> Option<Self> {
         let opens_local_paths = request.kind.is_none()
             && request.remote_connection.is_none()
             && request.open_channel_notes.is_empty()
@@ -1139,13 +1165,26 @@ impl RequestedPaths {
             && (!request.open_paths.is_empty() || !request.diff_paths.is_empty());
         opens_local_paths.then(|| Self {
             paths: request.open_paths.clone(),
+            matching_paths: request.open_paths.clone(),
+            is_explicit: true,
             reuses_windows: !request.open_paths.is_empty()
                 && request.diff_paths.is_empty()
                 && !request.dev_container
                 && matches!(
                     request.open_behavior,
-                    None | Some(cli::OpenBehavior::Default | cli::OpenBehavior::ExistingWindow)
+                    None | Some(
+                        cli::OpenBehavior::Default
+                            | cli::OpenBehavior::ExistingWindow
+                            | cli::OpenBehavior::Add
+                    )
                 ),
+            preserves_saved_diff_workspace: false,
+            workspace_matching: crate::zed::open_options_for_request(
+                request.open_behavior,
+                &SerializedWorkspaceLocation::Local,
+                cx,
+            )
+            .workspace_matching,
         })
     }
 
@@ -1182,7 +1221,7 @@ impl RequestedPaths {
                 cx,
             )
             .ok()?;
-            return Self::of_request(&request);
+            return Self::of_request(&request, cx);
         }
         if paths.is_empty()
             && diff_paths.is_empty()
@@ -1190,55 +1229,143 @@ impl RequestedPaths {
         {
             return None;
         }
-        let mut requested = paths.clone();
-        if paths.is_empty()
-            && !diff_paths.is_empty()
-            && let Some(cwd) = cwd
-        {
-            requested.push(cwd.to_string_lossy().into_owned());
-        }
         Some(Self {
-            paths: requested,
+            paths: paths.clone(),
+            matching_paths: if paths.is_empty() && !diff_paths.is_empty() {
+                cwd.as_ref()
+                    .map(|cwd| cwd.to_string_lossy().into_owned())
+                    .into_iter()
+                    .collect()
+            } else {
+                paths.clone()
+            },
+            is_explicit: !paths.is_empty() || !diff_paths.is_empty(),
             reuses_windows: !paths.is_empty()
                 && diff_paths.is_empty()
                 && !dev_container
                 && env.is_none()
                 && matches!(
                     open_behavior,
-                    cli::OpenBehavior::Default | cli::OpenBehavior::ExistingWindow
+                    cli::OpenBehavior::Default
+                        | cli::OpenBehavior::ExistingWindow
+                        | cli::OpenBehavior::Add
                 ),
+            preserves_saved_diff_workspace: preserves_saved_diff_workspace(request),
+            workspace_matching: crate::zed::open_options_for_behavior(
+                *open_behavior,
+                &SerializedWorkspaceLocation::Local,
+                cx,
+            )
+            .workspace_matching,
         })
     }
 }
 
+fn preserves_saved_diff_workspace(request: &cli::CliRequest) -> bool {
+    let cli::CliRequest::Open {
+        urls,
+        paths,
+        diff_paths,
+        wait,
+        open_behavior,
+        env,
+        dev_container,
+        cwd,
+        ..
+    } = request
+    else {
+        return false;
+    };
+
+    urls.is_empty()
+        && paths.is_empty()
+        && !diff_paths.is_empty()
+        && !wait
+        && *open_behavior == cli::OpenBehavior::AlwaysNew
+        && env.is_none()
+        && !dev_container
+        && cwd.is_some()
+}
+
+#[derive(Clone)]
 struct RequestedProject {
+    is_explicit: bool,
+    can_match_saved_workspace: bool,
+    preserves_saved_diff_workspace: bool,
+    should_fallback_to_existing_workspace: bool,
+    has_saved_workspace_for_requested_paths: bool,
     paths: Vec<PathBuf>,
+    matching_paths: Vec<(PathBuf, bool)>,
     roots: Vec<PathBuf>,
     repositories: PathList,
+    workspace_matching: workspace::WorkspaceMatching,
     joins_restored_windows: bool,
 }
 
 impl RequestedProject {
     async fn new(fs: &dyn Fs, db: &workspace::WorkspaceDb, requested: &RequestedPaths) -> Self {
+        let matching_paths = derive_paths_with_position(fs, &requested.matching_paths)
+            .await
+            .into_iter()
+            .map(|path| path.path)
+            .collect::<Vec<_>>();
+        let mut matching_path_directories = Vec::with_capacity(matching_paths.len());
+        for path in &matching_paths {
+            matching_path_directories.push(fs.is_dir(path).await);
+        }
+        let matching_paths = resolved_paths(fs, &matching_paths).await;
+        let matching_paths: Vec<(PathBuf, bool)> = matching_paths
+            .into_iter()
+            .zip(matching_path_directories)
+            .collect();
         let paths = derive_paths_with_position(fs, &requested.paths)
             .await
             .into_iter()
             .map(|path| path.path)
             .collect::<Vec<_>>();
-        let mut joins_restored_windows =
-            requested.reuses_windows && !db.has_workspace_for_roots(&paths);
-        for path in &paths {
-            if fs.is_dir(path).await {
-                joins_restored_windows = false;
-            }
+        let mut workspace_paths = paths.clone();
+        if workspace_paths.is_empty() {
+            workspace_paths = matching_paths
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect();
         }
-        let paths = resolved_paths(fs, &paths).await;
+        let mut path_directories = Vec::with_capacity(paths.len());
+        for path in &paths {
+            path_directories.push(fs.is_dir(path).await);
+        }
+        let has_saved_workspace_for_paths = db.has_workspace_for_roots(&paths);
+        let joins_restored_windows = requested.reuses_windows
+            && !has_saved_workspace_for_paths
+            && !path_directories.iter().any(|is_directory| *is_directory);
+        let paths = resolved_paths(fs, &workspace_paths).await;
+        let has_saved_workspace_for_requested_paths = db.has_workspace_for_roots(&paths);
+        let should_fallback_to_existing_workspace = requested.reuses_windows
+            && !paths.is_empty()
+            && !has_saved_workspace_for_requested_paths
+            && workspace::should_fallback_to_existing_workspace(
+                fs,
+                &paths,
+                &workspace::OpenOptions {
+                    workspace_matching: requested.workspace_matching.clone(),
+                    ..Default::default()
+                },
+            )
+            .await;
         let roots = outermost_paths(&paths);
         let repositories = PathList::new(&repository_paths(fs, &roots).await);
         Self {
+            is_explicit: requested.is_explicit,
+            can_match_saved_workspace: requested.reuses_windows
+                || requested.preserves_saved_diff_workspace,
+            preserves_saved_diff_workspace: requested.preserves_saved_diff_workspace,
+            should_fallback_to_existing_workspace,
+            has_saved_workspace_for_requested_paths,
             paths,
+            matching_paths,
             roots,
             repositories,
+            workspace_matching: requested.workspace_matching.clone(),
             joins_restored_windows,
         }
     }
@@ -1246,6 +1373,10 @@ impl RequestedProject {
     async fn opens(&self, fs: &dyn Fs, roots: &[PathBuf]) -> bool {
         if roots.is_empty() {
             return false;
+        }
+        #[cfg(test)]
+        if let Some(hook) = REQUESTED_PROJECT_OPENS_HOOK.with(|hook| hook.borrow().clone()) {
+            hook().await;
         }
         let roots = resolved_paths(fs, roots).await;
         let outermost_roots = outermost_paths(&roots);
@@ -1257,6 +1388,82 @@ impl RequestedProject {
         PathList::new(&repository_paths(fs, &roots).await) == self.repositories
     }
 
+    async fn matches_restored_window(
+        &self,
+        multi_workspace: &workspace::SerializedMultiWorkspace,
+        app_state: &AppState,
+        cx: &mut AsyncApp,
+    ) -> anyhow::Result<bool> {
+        let saved = &multi_workspace.active_workspace;
+        if saved.location != SerializedWorkspaceLocation::Local {
+            return Ok(false);
+        }
+        if self.should_fallback_to_existing_workspace {
+            return Ok(true);
+        }
+        if self.workspace_matching == workspace::WorkspaceMatching::None {
+            return Ok(false);
+        }
+        if self.has_saved_workspace_for_requested_paths
+            && PathList::new(saved.paths.paths()) != PathList::new(&self.paths)
+        {
+            return Ok(false);
+        }
+
+        let mut roots = saved.paths.paths().to_vec();
+        for group in &multi_workspace.state.project_groups {
+            let key = ProjectGroupKey::from(group.clone());
+            if key.host().is_none() {
+                roots.extend(key.path_list().paths().iter().cloned());
+            }
+        }
+        if roots.is_empty() {
+            return Ok(false);
+        }
+
+        let project = cx.update(|cx| {
+            Project::local(
+                app_state.client.clone(),
+                app_state.managed_resources.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                None,
+                project::LocalProjectFlags {
+                    init_worktree_trust: true,
+                    ..project::LocalProjectFlags::default()
+                },
+                cx,
+            )
+        });
+        for root in roots {
+            let worktree = project.update(cx, |project, cx| {
+                project.find_or_create_worktree(root, true, cx)
+            });
+            worktree.await?;
+        }
+        let initial_scan =
+            cx.update(|cx| project.read_with(cx, |project, cx| project.wait_for_initial_scan(cx)));
+        initial_scan.await;
+
+        let matching_paths = self
+            .matching_paths
+            .iter()
+            .map(|(path, _is_directory)| path.as_path())
+            .collect::<Vec<_>>();
+        Ok(cx.update(|cx| {
+            project.read_with(cx, |project, cx| {
+                workspace::workspace_path_visibility(
+                    project,
+                    &matching_paths,
+                    &self.workspace_matching,
+                    cx,
+                )
+                .is_some()
+            })
+        }))
+    }
+
     async fn window_to_restore(
         &self,
         fs: &dyn Fs,
@@ -1266,7 +1473,11 @@ impl RequestedProject {
         if saved.location != SerializedWorkspaceLocation::Local {
             return None;
         }
-        if self.opens(fs, saved.paths.paths()).await {
+        let opens_saved_workspace = self.opens(fs, saved.paths.paths()).await;
+        if opens_saved_workspace && self.preserves_saved_diff_workspace {
+            return Some(multi_workspace);
+        }
+        if opens_saved_workspace {
             return None;
         }
         let mut project_groups = Vec::new();
@@ -1286,12 +1497,25 @@ async fn restore_local_windows(
     requested: RequestedProject,
     mut restore_wait: &mut (impl FusedFuture<Output = ()> + Unpin),
     cx: &mut AsyncApp,
-) -> bool {
+) -> (bool, bool) {
+    let restore_on_startup = cx.update(|cx| WorkspaceSettings::get_global(cx).restore_on_startup);
+    let skip_unmatched_last_workspace = matches!(
+        restore_on_startup,
+        workspace::RestoreOnStartupBehavior::LastWorkspace
+    );
+    let can_join_restored_window = requested.joins_restored_windows
+        || (requested.can_match_saved_workspace
+            && !requested.preserves_saved_diff_workspace
+            && !requested.matching_paths.is_empty()
+            && requested.paths.is_empty()
+            && requested.is_explicit);
+    let has_last_workspace_request = skip_unmatched_last_workspace && requested.is_explicit;
     let fs = app_state.fs.clone();
     let mut windows_to_restore = cx
         .spawn({
             let app_state = app_state.clone();
             let fs = fs.clone();
+            let requested = requested.clone();
             async move |cx| {
                 let mut multi_workspaces = restorable_workspaces(cx, &app_state).await?;
                 if requested.joins_restored_windows {
@@ -1304,7 +1528,23 @@ async fn restore_local_windows(
                     });
                 }
                 let mut windows_to_restore = Vec::new();
+                if has_last_workspace_request && !requested.can_match_saved_workspace {
+                    return Some(windows_to_restore);
+                }
                 for multi_workspace in multi_workspaces {
+                    if has_last_workspace_request {
+                        if has_local_active_workspace(&multi_workspace) {
+                            if requested
+                                .matches_restored_window(&multi_workspace, &app_state, cx)
+                                .await
+                                .log_err()
+                                .unwrap_or(false)
+                            {
+                                windows_to_restore.push(multi_workspace);
+                            }
+                        }
+                        continue;
+                    }
                     windows_to_restore.extend(
                         requested
                             .window_to_restore(fs.as_ref(), multi_workspace)
@@ -1317,12 +1557,29 @@ async fn restore_local_windows(
         .fuse();
     let windows_to_restore = futures::select_biased! {
         windows_to_restore = windows_to_restore => windows_to_restore,
-        () = restore_wait => return false,
-    };
+        () = restore_wait => return (false, can_join_restored_window),
+    }
+    .unwrap_or_default();
 
     let mut error_count = 0;
     let mut restored_in_time = true;
-    for multi_workspace in windows_to_restore.into_iter().flatten() {
+    let mut matching_saved_workspace = false;
+    for multi_workspace in windows_to_restore {
+        let matches_saved_diff_workspace = if requested.preserves_saved_diff_workspace {
+            let mut matches_saved_diff_workspace = requested
+                .opens(fs.as_ref(), multi_workspace.active_workspace.paths.paths())
+                .boxed_local()
+                .fuse();
+            futures::select_biased! {
+                matches_saved_diff_workspace = matches_saved_diff_workspace => matches_saved_diff_workspace,
+                () = restore_wait => {
+                    restored_in_time = false;
+                    break;
+                }
+            }
+        } else {
+            false
+        };
         let saved = multi_workspace.active_workspace;
         let state = multi_workspace.state;
         let restored_project = Rc::new(Cell::new(None));
@@ -1349,6 +1606,20 @@ async fn restore_local_windows(
                     workspace::restore_native_window_state(window, workspace_id, &mut cx);
                     workspace::apply_restored_multiworkspace_state(window, &state, fs, &mut cx)
                         .await;
+                    let projects = cx.update(|cx| {
+                        window.read_with(cx, |multi_workspace, cx| {
+                            multi_workspace
+                                .workspaces()
+                                .map(|workspace| workspace.read(cx).project().clone())
+                                .collect::<Vec<_>>()
+                        })
+                    })?;
+                    for project in projects {
+                        let initial_scan = cx.update(|cx| {
+                            project.read_with(cx, |project, cx| project.wait_for_initial_scan(cx))
+                        });
+                        initial_scan.await;
+                    }
                     anyhow::Ok(window)
                 }
             })
@@ -1360,6 +1631,34 @@ async fn restore_local_windows(
         };
         match restored {
             Some(Ok(window)) => {
+                let matches_requested_paths = has_last_workspace_request
+                    && requested.can_match_saved_workspace
+                    && (requested.should_fallback_to_existing_workspace
+                        || cx.update(|cx| {
+                            window.read(cx).is_ok_and(|multi_workspace| {
+                                let matching_paths = requested
+                                    .matching_paths
+                                    .iter()
+                                    .map(|(path, _is_directory)| path.as_path())
+                                    .collect::<Vec<_>>();
+                                multi_workspace.workspaces().any(|workspace| {
+                                    workspace::workspace_path_visibility(
+                                        workspace.read(cx).project().read(cx),
+                                        &matching_paths,
+                                        &requested.workspace_matching,
+                                        cx,
+                                    )
+                                    .is_some()
+                                })
+                            })
+                        }));
+                if has_last_workspace_request && !matches_requested_paths {
+                    window
+                        .update(cx, |_, window, _| window.remove_window())
+                        .log_err();
+                    continue;
+                }
+                matching_saved_workspace |= matches_requested_paths || matches_saved_diff_workspace;
                 window
                     .update(cx, |_, window, _| window.activate_window())
                     .log_err();
@@ -1373,13 +1672,20 @@ async fn restore_local_windows(
                     .get()
                     .and_then(|project| cx.update(|cx| window_of_project(project, cx)));
                 if let Some(window) = window {
-                    window
-                        .update(cx, |_, window, _| window.activate_window())
-                        .log_err();
-                    cx.spawn(async move |_| {
-                        restoring.await.log_err();
-                    })
-                    .detach();
+                    if has_last_workspace_request {
+                        window
+                            .update(cx, |_, window, _| window.remove_window())
+                            .log_err();
+                        drop(restoring);
+                    } else {
+                        window
+                            .update(cx, |_, window, _| window.activate_window())
+                            .log_err();
+                        cx.spawn(async move |_| {
+                            restoring.await.log_err();
+                        })
+                        .detach();
+                    }
                 }
                 restored_in_time = false;
                 break;
@@ -1390,7 +1696,18 @@ async fn restore_local_windows(
         let message = restore_errors_message(error_count);
         cx.update(|cx| show_toast_in_active_workspace(&message, cx));
     }
-    restored_in_time
+    (
+        restored_in_time,
+        if has_last_workspace_request {
+            matching_saved_workspace
+        } else {
+            can_join_restored_window || matching_saved_workspace
+        },
+    )
+}
+
+fn has_local_active_workspace(multi_workspace: &workspace::SerializedMultiWorkspace) -> bool {
+    multi_workspace.active_workspace.location == SerializedWorkspaceLocation::Local
 }
 
 fn window_of_project(project: EntityId, cx: &App) -> Option<WindowHandle<MultiWorkspace>> {
