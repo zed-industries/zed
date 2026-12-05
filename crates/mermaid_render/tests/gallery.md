@@ -234,6 +234,9 @@ requirement api {
 ```mermaid
 sankey-beta
 API,Store,5
+API,Client,1
+API2,Client,1
+API2,Store,3
 ```
 
 ## Sequence

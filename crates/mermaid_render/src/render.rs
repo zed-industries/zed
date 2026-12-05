@@ -78,8 +78,16 @@ struct LabelMeasurer {
     control: merman::OperationControl,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct FontKey {
+    family: String,
+    size_bits: u32,
+    weight: String,
+    style: String,
+}
+
 struct Measurements {
-    widths: HashMap<(String, u64, Option<String>, Option<String>), f64>,
+    widths: HashMap<FontKey, HashMap<String, f64>>,
     remaining_budget: usize,
 }
 
@@ -88,37 +96,45 @@ impl LabelMeasurer {
         if self.error.get().is_some() {
             return 0.0;
         }
-        let key = (
-            text.to_owned(),
-            style.font_size.to_bits(),
-            style.font_weight.clone(),
-            style.font_style.clone(),
-        );
-        let mut measurements = self
-            .measurements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(width) = measurements.widths.get(&key) {
-            return *width;
-        }
-        let Some(remaining_budget) = measurements
-            .remaining_budget
-            .checked_sub(measurement_cost(text))
-        else {
-            return self.fail("the diagram has too much text".to_string());
-        };
-        measurements.remaining_budget = remaining_budget;
         let font = SvgTextFont {
-            family: &self.font_family,
+            family: style
+                .font_family
+                .as_deref()
+                .filter(|family| !family.is_empty())
+                .unwrap_or(&self.font_family),
             size: style.font_size as f32,
             weight: style.font_weight.as_deref().unwrap_or("normal"),
             style: style.font_style.as_deref().unwrap_or("normal"),
         };
+        let mut measurements = self
+            .measurements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Measurements {
+            widths,
+            remaining_budget,
+        } = &mut *measurements;
+        let widths = widths
+            .entry(FontKey {
+                family: font.family.to_owned(),
+                size_bits: font.size.to_bits(),
+                weight: font.weight.to_owned(),
+                style: font.style.to_owned(),
+            })
+            .or_default();
+        if let Some(width) = widths.get(text) {
+            return *width;
+        }
+        let Some(budget_after_measurement) = remaining_budget.checked_sub(measurement_cost(text))
+        else {
+            return self.fail("the diagram has too much text".to_string());
+        };
+        *remaining_budget = budget_after_measurement;
         let width = match self.svg_renderer.measure_text_width(text, &font) {
             Ok(width) => f64::from(width),
             Err(error) => return self.fail(error.to_string()),
         };
-        measurements.widths.insert(key, width);
+        widths.insert(text.to_owned(), width);
         width
     }
 
@@ -326,15 +342,7 @@ mod tests {
             assert!(!labels.is_empty(), "no label viewports in: {svg}");
 
             for label in labels {
-                let font = SvgTextFont {
-                    family: font_family,
-                    size: label.font_size,
-                    weight: &label.font_weight,
-                    style: &label.font_style,
-                };
-                let text_width = svg_renderer
-                    .measure_text_width(&label.text, &font)
-                    .expect("measuring failed");
+                let text_width = label.measured_width(&svg_renderer);
                 assert!(
                     text_width <= label.viewport_width + 0.01,
                     "{:?} is {text_width}px wide in a {}px viewport of: {source}",
@@ -342,6 +350,42 @@ mod tests {
                     label.viewport_width,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn identical_labels_with_different_fonts_get_their_own_widths() {
+        let renderer = svg_renderer();
+        let theme = MermaidTheme {
+            font_family: "IBM Plex Sans".into(),
+            ..MermaidTheme::default()
+        };
+        let svg = render_mermaid(
+            "flowchart LR\nA[iiiiiiiiiiiiii] --> B[iiiiiiiiiiiiii]\nstyle B font-family:Lilex",
+            &theme,
+            &renderer,
+        )
+        .expect("render failed");
+        let labels = viewport_labels(&svg);
+        assert_eq!(labels.len(), 2);
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.font_family.contains("IBM Plex Sans"))
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.font_family.contains("Lilex"))
+        );
+        for label in labels {
+            let width = label.measured_width(&renderer);
+            assert!(
+                (label.viewport_width - width).abs() <= 1.0,
+                "{}: viewport {}px, rendered text {width}px",
+                label.font_family,
+                label.viewport_width
+            );
         }
     }
 
@@ -498,9 +542,24 @@ mod tests {
     struct ViewportLabel {
         viewport_width: f32,
         text: String,
+        font_family: String,
         font_size: f32,
         font_weight: String,
         font_style: String,
+    }
+
+    impl ViewportLabel {
+        fn measured_width(&self, renderer: &SvgRenderer) -> f32 {
+            let font = SvgTextFont {
+                family: &self.font_family,
+                size: self.font_size,
+                weight: &self.font_weight,
+                style: &self.font_style,
+            };
+            renderer
+                .measure_text_width(&self.text, &font)
+                .expect("measuring failed")
+        }
     }
 
     fn svg_renderer() -> SvgRenderer {
@@ -539,6 +598,7 @@ mod tests {
                         .filter(|node| node.is_text())
                         .filter_map(|node| node.text())
                         .collect(),
+                    font_family: declaration("font-family").to_string(),
                     font_size: declaration("font-size")
                         .trim_end_matches("px")
                         .parse()

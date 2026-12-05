@@ -4,7 +4,7 @@ mod render;
 
 use anyhow::Result;
 use gpui::Hsla;
-use merman::theme::{Appearance, ThemeSelection};
+use merman::theme::{Appearance, ThemeCompiler, ThemeSelection};
 
 pub use render::render_to_svg;
 
@@ -79,10 +79,12 @@ impl MermaidTheme {
                 "node_ordinal_palette": true,
             }],
         });
-        Ok(ThemeSelection::document(
-            serde_json::from_value(document)?,
-            Some(appearance),
-        )?)
+        // Player colors are suitable as fills, but a thin stroke in the same
+        // color can disappear against the canvas (e.g. yellow in Ayu Light).
+        let theme = ThemeCompiler::new()
+            .with_auto_fix_contrast(true)
+            .compile(&serde_json::from_value(document)?, Some(appearance))?;
+        Ok(ThemeSelection::compiled(theme))
     }
 }
 
