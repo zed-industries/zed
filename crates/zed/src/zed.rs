@@ -9702,7 +9702,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_last_session_always_new_diff_only_restores_saved_cwd_workspace_once(
+    async fn test_last_session_always_new_diff_only_preserves_saved_workspace_and_opens_new_window(
         cx: &mut TestAppContext,
     ) {
         let app_state = init_startup_test(cx).await;
@@ -9743,14 +9743,234 @@ mod tests {
         open_on_startup(request, &app_state, cx).await;
 
         let windows = startup_windows(cx);
-        assert_eq!(windows.len(), 1);
-        assert_eq!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
+        assert_eq!(windows.len(), 2);
         assert!(
-            windows[0]
-                .1
+            windows
                 .iter()
+                .all(|(roots, _)| { roots == &[PathBuf::from(path!("/project"))] })
+        );
+        assert!(
+            windows
+                .iter()
+                .flat_map(|(_, items)| items)
                 .any(|(text, dirty)| text == "draft" && *dirty)
         );
+    }
+
+    #[gpui::test]
+    async fn test_last_session_diff_only_startup_deadline_covers_saved_workspace_lookup(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": { "old.txt": "old", "new.txt": "new" },
+                }),
+            )
+            .await;
+        open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[
+                path!("/project/old.txt").to_owned(),
+                path!("/project/new.txt").to_owned(),
+            ]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::AlwaysNew,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: Some(PathBuf::from(path!("/project"))),
+        });
+        let lookup_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (deadline_tx, deadline_rx) = futures::channel::oneshot::channel();
+        let deadline_tx = Arc::new(parking_lot::Mutex::new(Some(deadline_tx)));
+        let _opens_hook = crate::set_requested_project_opens_hook({
+            let lookup_count = lookup_count.clone();
+            move || {
+                let lookup_count = lookup_count.clone();
+                let deadline_tx = deadline_tx.clone();
+                Box::pin(async move {
+                    if lookup_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                        if let Some(deadline_tx) = deadline_tx.lock().take() {
+                            deadline_tx.send(()).ok();
+                        }
+                        futures::future::pending::<()>().await;
+                    }
+                })
+            }
+        });
+        cx.update(|cx| {
+            crate::open_startup_request(
+                request,
+                app_state.clone(),
+                async move {
+                    deadline_rx.await.ok();
+                },
+                cx,
+            )
+        })
+        .await;
+        cx.run_until_parked();
+
+        assert_eq!(lookup_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].0, vec![PathBuf::from(path!("/project"))]);
+        let window = cx
+            .windows()
+            .into_iter()
+            .map(|window| window.downcast::<MultiWorkspace>().unwrap())
+            .find(|window| {
+                window
+                    .read_with(cx, |multi_workspace, cx| {
+                        multi_workspace
+                            .workspace()
+                            .read(cx)
+                            .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                            .is_some()
+                    })
+                    .is_ok_and(|contains_diff| contains_diff)
+            })
+            .expect("the diff should open in a new workspace");
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .root_paths(cx)
+                        .iter()
+                        .map(|path| path.to_path_buf())
+                        .collect::<Vec<_>>(),
+                    vec![PathBuf::from(path!("/project"))]
+                );
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                        .is_some()
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_last_session_always_new_diff_only_uses_project_only_workspace_with_overlapping_roots(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": { "old.txt": "old", "new.txt": "new", "note.txt": "project" },
+                    "other": { "note.txt": "other" },
+                }),
+            )
+            .await;
+        let project_window = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(project_window, "project draft", cx).await;
+        let multi_root_window = open_test_workspace_paths(
+            vec![
+                PathBuf::from(path!("/project")),
+                PathBuf::from(path!("/other")),
+            ],
+            app_state.clone(),
+            cx,
+        )
+        .await
+        .window;
+        add_unsaved_buffer(multi_root_window, "multi-root draft", cx).await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_connection(cli::CliRequest::Open {
+            paths: Vec::new(),
+            urls: Vec::new(),
+            diff_paths: vec![[
+                path!("/project/old.txt").to_owned(),
+                path!("/project/new.txt").to_owned(),
+            ]],
+            diff_all: false,
+            wsl: None,
+            wait: false,
+            open_behavior: cli::OpenBehavior::AlwaysNew,
+            env: None,
+            user_data_dir: None,
+            dev_container: false,
+            cwd: Some(PathBuf::from(path!("/project"))),
+        });
+        open_on_startup(request, &app_state, cx).await;
+
+        let windows = startup_windows(cx);
+        assert_eq!(windows.len(), 3);
+        assert!(windows.iter().any(|(roots, items)| {
+            roots == &[PathBuf::from(path!("/project"))]
+                && items
+                    .iter()
+                    .any(|(text, dirty)| text == "project draft" && *dirty)
+        }));
+        assert!(windows.iter().any(|(roots, items)| {
+            roots.len() == 2
+                && roots.contains(&PathBuf::from(path!("/other")))
+                && roots.contains(&PathBuf::from(path!("/project")))
+                && items
+                    .iter()
+                    .any(|(text, dirty)| text == "multi-root draft" && *dirty)
+        }));
+        let diff_window = cx
+            .windows()
+            .into_iter()
+            .map(|window| window.downcast::<MultiWorkspace>().unwrap())
+            .find(|window| {
+                window
+                    .read_with(cx, |multi_workspace, cx| {
+                        multi_workspace
+                            .workspace()
+                            .read(cx)
+                            .active_item_as::<git_ui_core::file_diff_view::FileDiffView>(cx)
+                            .is_some()
+                    })
+                    .is_ok_and(|matches| matches)
+            })
+            .expect("the diff should open in a new workspace");
+        diff_window
+            .read_with(cx, |multi_workspace, cx| {
+                assert_eq!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .root_paths(cx)
+                        .iter()
+                        .map(|path| path.to_path_buf())
+                        .collect::<Vec<_>>(),
+                    vec![PathBuf::from(path!("/project"))]
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

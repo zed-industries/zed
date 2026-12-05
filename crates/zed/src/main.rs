@@ -999,6 +999,29 @@ fn main() {
 
 const STARTUP_RESTORE_WAIT: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+thread_local! {
+    static REQUESTED_PROJECT_OPENS_HOOK: RefCell<Option<Rc<dyn Fn() -> futures::future::BoxFuture<'static, ()>>>> = RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) struct RequestedProjectOpensHookGuard;
+
+#[cfg(test)]
+impl Drop for RequestedProjectOpensHookGuard {
+    fn drop(&mut self) {
+        REQUESTED_PROJECT_OPENS_HOOK.with(|current| current.borrow_mut().take());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_requested_project_opens_hook(
+    hook: impl Fn() -> futures::future::BoxFuture<'static, ()> + 'static,
+) -> RequestedProjectOpensHookGuard {
+    REQUESTED_PROJECT_OPENS_HOOK.with(|current| *current.borrow_mut() = Some(Rc::new(hook)));
+    RequestedProjectOpensHookGuard
+}
+
 pub(crate) fn open_startup_request(
     request: OpenRequest,
     app_state: Arc<AppState>,
@@ -1041,9 +1064,6 @@ pub(crate) fn open_startup_request(
         };
         let (restored_in_time, joins_restored_windows) =
             restore_local_windows(&app_state, requested, &mut restore_wait, cx).await;
-        if joins_restored_windows {
-            request.reuse_saved_diff_workspace();
-        }
         if !joins_restored_windows || !restored_in_time {
             request.open_in_new_window();
         }
@@ -1108,15 +1128,6 @@ impl StartupRequest {
             } => *open_behavior = cli::OpenBehavior::AlwaysNew,
             Self::Cli { .. } => {}
             Self::Other(request) => request.open_behavior = Some(cli::OpenBehavior::AlwaysNew),
-        }
-    }
-
-    fn reuse_saved_diff_workspace(&mut self) {
-        if let Self::Cli { request, .. } = self
-            && preserves_saved_diff_workspace(request)
-            && let cli::CliRequest::Open { open_behavior, .. } = request
-        {
-            *open_behavior = cli::OpenBehavior::ExistingWindow;
         }
     }
 
@@ -1363,6 +1374,10 @@ impl RequestedProject {
         if roots.is_empty() {
             return false;
         }
+        #[cfg(test)]
+        if let Some(hook) = REQUESTED_PROJECT_OPENS_HOOK.with(|hook| hook.borrow().clone()) {
+            hook().await;
+        }
         let roots = resolved_paths(fs, roots).await;
         let outermost_roots = outermost_paths(&roots);
         if outermost_roots.iter().all(|root| self.paths.contains(root))
@@ -1550,10 +1565,21 @@ async fn restore_local_windows(
     let mut restored_in_time = true;
     let mut matching_saved_workspace = false;
     for multi_workspace in windows_to_restore {
-        let matches_saved_diff_workspace = requested.preserves_saved_diff_workspace
-            && requested
+        let matches_saved_diff_workspace = if requested.preserves_saved_diff_workspace {
+            let mut matches_saved_diff_workspace = requested
                 .opens(fs.as_ref(), multi_workspace.active_workspace.paths.paths())
-                .await;
+                .boxed_local()
+                .fuse();
+            futures::select_biased! {
+                matches_saved_diff_workspace = matches_saved_diff_workspace => matches_saved_diff_workspace,
+                () = restore_wait => {
+                    restored_in_time = false;
+                    break;
+                }
+            }
+        } else {
+            false
+        };
         let saved = multi_workspace.active_workspace;
         let state = multi_workspace.state;
         let restored_project = Rc::new(Cell::new(None));
