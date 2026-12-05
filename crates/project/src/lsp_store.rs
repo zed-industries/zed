@@ -9498,7 +9498,7 @@ impl LspStore {
                 };
 
                 let worktree = worktree_handle.read(cx);
-                if !worktree.is_visible() {
+                if !(worktree.is_visible() || worktree.is_single_file()) {
                     continue;
                 }
 
@@ -9614,6 +9614,7 @@ impl LspStore {
 
                                     let path = if let Some((tree, rel_path)) =
                                         this.worktree_store.read(cx).find_worktree(&abs_path, cx)
+                                        && !tree.read(cx).is_single_file()
                                     {
                                         let worktree_id = tree.read(cx).id();
                                         SymbolLocation::InProject(ProjectPath {
