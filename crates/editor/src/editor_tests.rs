@@ -1105,14 +1105,10 @@ fn test_clone(cx: &mut TestAppContext) {
         );
     });
 
-    let cloned_editor = editor
-        .update(cx, |editor, _, cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| editor.clone(window, cx))
-            })
-        })
-        .unwrap()
-        .unwrap();
+    let original_editor = editor.root(cx).unwrap();
+    let cloned_editor = cx.add_window(move |window, cx| {
+        original_editor.update(cx, |editor, cx| editor.clone(window, cx))
+    });
 
     let snapshot = editor
         .update(cx, |e, window, cx| e.snapshot(window, cx))
@@ -28072,6 +28068,7 @@ async fn test_following(cx: &mut TestAppContext) {
     });
     let leader = cx.add_window(|window, cx| build_editor(buffer.clone(), window, cx));
     let follower = cx.update(|cx| {
+        let buffer = buffer.clone();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::from_corners(
@@ -28080,10 +28077,10 @@ async fn test_following(cx: &mut TestAppContext) {
                 ))),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| build_editor(buffer.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| build_editor(buffer, window, cx)),
         )
-        .unwrap()
     });
+    let follower = follower.await.unwrap();
 
     let is_still_following = Rc::new(RefCell::new(true));
     let follower_edit_event_count = Rc::new(RefCell::new(0));
@@ -37028,6 +37025,67 @@ async fn test_find_enclosing_node_with_task(cx: &mut TestAppContext) {
         });
         let (_, row, _) = editor.find_enclosing_node_task(cx).unwrap();
         assert_eq!(row, 8, "Should find task when cursor is on function name");
+    });
+}
+
+#[gpui::test]
+fn test_run_indicators_after_edit_before_runnables_refresh(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let buffer = cx.new(|cx| Buffer::local("a\n".repeat(20), cx));
+    let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let editor = cx.add_window(|window, cx| build_editor(multi_buffer, window, cx));
+
+    _ = editor.update(cx, |editor, window, cx| {
+        let buffer_id = buffer.read(cx).remote_id();
+        let runnable = |offset| RunnableTasks {
+            templates: Vec::new(),
+            offset,
+            column: 0,
+            extra_variables: HashMap::default(),
+            context_range: BufferOffset(0)..BufferOffset(0),
+        };
+
+        // A refresh can store rows computed before an edit.
+        let old_snapshot = editor.buffer().read(cx).snapshot(cx);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "\n".repeat(10))], None, cx)
+        });
+        for row in [2, 4] {
+            let anchor = old_snapshot.anchor_before(Point::new(row, 0));
+            editor.insert_runnables(&old_snapshot, (buffer_id, row), runnable(anchor), cx);
+        }
+
+        let snapshot = editor.snapshot(window, cx);
+        let rows =
+            editor.active_run_indicators(Point::new(10, 0)..Point::new(15, 0), &snapshot, cx);
+        assert_eq!(rows, HashSet::from_iter([DisplayRow(12), DisplayRow(14)]));
+
+        // A refresh of the edited buffer replaces those rows. Rows are looked up by row: row 16
+        // is skipped, though its anchor is in the range.
+        let new_snapshot = editor.buffer().read(cx).snapshot(cx);
+        for (row, anchor_row) in [(13, 13), (15, 15), (16, 14)] {
+            let anchor = new_snapshot.anchor_before(Point::new(anchor_row, 0));
+            editor.insert_runnables(&new_snapshot, (buffer_id, row), runnable(anchor), cx);
+        }
+        assert!(editor.runnables.runnables((buffer_id, 2)).is_none());
+        let rows =
+            editor.active_run_indicators(Point::new(13, 0)..Point::new(15, 0), &snapshot, cx);
+        assert_eq!(rows, HashSet::from_iter([DisplayRow(13), DisplayRow(15)]));
+
+        // An undone edit changes the version but not the text: a refresh keeps the rows.
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "a")], None, cx);
+            buffer.undo(cx);
+        });
+        let new_snapshot = editor.buffer().read(cx).snapshot(cx);
+        let anchor = new_snapshot.anchor_before(Point::new(16, 0));
+        editor.insert_runnables(&new_snapshot, (buffer_id, 16), runnable(anchor), cx);
+        let version = buffer.read(cx).version();
+        assert!(editor.runnables.has_cached(buffer_id, &version));
+        let snapshot = editor.snapshot(window, cx);
+        let rows =
+            editor.active_run_indicators(Point::new(13, 0)..Point::new(15, 0), &snapshot, cx);
+        assert_eq!(rows, HashSet::from_iter([DisplayRow(13), DisplayRow(15)]));
     });
 }
 
@@ -50611,7 +50669,7 @@ async fn test_custom_fallback_highlights(cx: &mut TestAppContext) {
     for (test_case, expected) in test_cases {
         let custom_rust_lang = Arc::into_inner(rust_lang())
             .unwrap()
-            .with_highlights_query(format! {r#"(type_identifier) {test_case}"#}.as_str())
+            .with_highlights_query(format! {r#"(type_identifier) {test_case}"#})
             .unwrap();
         let theme = setup_syntax_highlighting(Arc::new(custom_rust_lang), &mut cx);
         let expected = expected.map_or_else(Vec::new, |expected_color| {

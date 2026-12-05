@@ -14,8 +14,8 @@ mod example_support;
 #[cfg(target_os = "macos")]
 mod example {
     use gpui::{
-        App, Context, Focusable as _, NativeView, Task, Window, WindowOptions, div, prelude::*, px,
-        rgb,
+        App, Context, Focusable as _, NativeView, Task, TaskExt as _, Window, WindowOptions, div,
+        prelude::*, px, rgb,
     };
     use objc2::{
         class, msg_send,
@@ -209,7 +209,7 @@ mod example {
             cx.open_window(WindowOptions::default(), |window, cx| {
                 cx.new(|cx| Example::new(window, cx))
             })
-            .expect("opening the example window");
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
     }
