@@ -1053,6 +1053,8 @@ impl DebugPanel {
                     running.activate_pane_in_direction(direction, window, cx);
                 })
             });
+        } else {
+            cx.propagate();
         }
     }
 
@@ -1629,7 +1631,7 @@ impl Render for DebugPanel {
                     this.update(cx, |this, cx| {
                         this.activate_pane_in_direction(SplitDirection::Left, window, cx);
                     })
-                    .ok();
+                    .log_err();
                 }
             })
             .on_action({
@@ -1638,7 +1640,7 @@ impl Render for DebugPanel {
                     this.update(cx, |this, cx| {
                         this.activate_pane_in_direction(SplitDirection::Right, window, cx);
                     })
-                    .ok();
+                    .log_err();
                 }
             })
             .on_action({
@@ -1647,7 +1649,7 @@ impl Render for DebugPanel {
                     this.update(cx, |this, cx| {
                         this.activate_pane_in_direction(SplitDirection::Up, window, cx);
                     })
-                    .ok();
+                    .log_err();
                 }
             })
             .on_action({
@@ -1656,7 +1658,7 @@ impl Render for DebugPanel {
                     this.update(cx, |this, cx| {
                         this.activate_pane_in_direction(SplitDirection::Down, window, cx);
                     })
-                    .ok();
+                    .log_err();
                 }
             })
             .on_action({

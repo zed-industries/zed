@@ -62,6 +62,23 @@ Non-negative `float` values
 
 `float` values
 
+## Active Panel Modifiers
+
+Set `active_panel_modifiers` to highlight the focused dock panel or threads sidebar.
+`border_size` sets the inset border width in pixels. The border uses the theme's `panel.focused_border` color.
+`inactive_opacity` controls how much unfocused panel content is visible, from `0.0` (hidden) to `1.0` (fully visible).
+
+Both effects are off by default.
+
+```json [settings]
+{
+  "active_panel_modifiers": {
+    "border_size": 0.0,
+    "inactive_opacity": 1.0
+  }
+}
+```
+
 ## Zoomed Padding {#zoomed-padding}
 
 - Description: Add padding around zoomed center panes and along the inner edge of zoomed dock panels.

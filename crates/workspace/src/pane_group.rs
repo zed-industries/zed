@@ -520,6 +520,11 @@ impl Member {
 
                 let decoration = render_cx.decorate(pane, cx);
                 let is_active = pane == render_cx.active_pane();
+                let highlight = if basis == 0 || is_maximized {
+                    crate::pane_highlight(pane.read(cx).has_focus(window, cx), cx)
+                } else {
+                    None
+                };
 
                 let pane = div()
                     .relative()
@@ -546,7 +551,8 @@ impl Member {
                                 .border_color(color),
                         )
                     })
-                    .children(decoration.status_box);
+                    .children(decoration.status_box)
+                    .children(highlight);
 
                 PaneRenderResult {
                     element: div()
@@ -956,16 +962,10 @@ impl PaneAxis {
             .iter()
             .enumerate()
             .map(|(ix, member)| {
-                match member {
-                    Member::Pane(pane) => {
-                        is_leaf_pane[ix] = true;
-                        if pane == render_cx.active_pane() {
-                            active_pane_ix = pane.read(cx).has_focus(window, cx).then_some(ix);
-                            contains_active_pane = true;
-                        }
-                    }
-                    Member::Axis(_) => {
-                        is_leaf_pane[ix] = false;
+                if let Member::Pane(pane) = member {
+                    is_leaf_pane[ix] = true;
+                    if pane.read(cx).has_focus(window, cx) {
+                        active_pane_ix = Some(ix);
                     }
                 }
 
