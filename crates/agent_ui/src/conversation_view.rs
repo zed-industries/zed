@@ -21398,6 +21398,125 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_input_row_jumps_to_pending_question_out_of_view(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _cx| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Ask me a question", cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        // The agent asks a question. Then more output arrives below it, as
+        // from a background subagent.
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let response_task = thread.update(cx, |thread, cx| {
+            thread
+                .request_elicitation(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(session_id.clone()),
+                            acp_v2::ElicitationSchema::new().string("answer", true),
+                        ),
+                        "Which option?",
+                    ),
+                    cx,
+                )
+                .expect("question should be accepted")
+        });
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        "Subagent output".into(),
+                    )),
+                    cx,
+                )
+                .expect("assistant message should be accepted");
+        });
+        cx.run_until_parked();
+
+        let (entry_ix, elicitation_id) = thread.read_with(cx, |thread, _| {
+            thread
+                .entries()
+                .iter()
+                .enumerate()
+                .find_map(|(entry_ix, entry)| match entry {
+                    AgentThreadEntry::Elicitation(id) => Some((entry_ix, id.clone())),
+                    _ => None,
+                })
+                .expect("question entry should exist")
+        });
+
+        // The question is above the viewport: the row shows.
+        draw_thread_list_at(
+            &thread_view,
+            ListOffset {
+                item_ix: entry_ix + 1,
+                offset_in_item: px(0.0),
+            },
+            cx,
+        );
+        thread_view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.render_main_agent_awaiting_input(cx).is_some(),
+                "Jump-to row should show while the pending question is out of view"
+            );
+            assert!(
+                view.render_activity_bar(window, cx).is_some(),
+                "Activity bar should hold the jump-to row for the pending question"
+            );
+        });
+
+        // "Scroll" brings the question into view: the row goes away.
+        draw_thread_list_at(
+            &thread_view,
+            ListOffset {
+                item_ix: entry_ix,
+                offset_in_item: px(0.0),
+            },
+            cx,
+        );
+        thread_view.update_in(cx, |view, _window, cx| {
+            assert!(
+                view.render_main_agent_awaiting_input(cx).is_none(),
+                "Jump-to row should hide when the question is in view"
+            );
+        });
+
+        // An answered question does not get the row.
+        thread.update(cx, |thread, cx| {
+            thread.respond_to_elicitation(
+                &elicitation_id,
+                acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Cancel),
+                cx,
+            );
+        });
+        response_task.await;
+        cx.run_until_parked();
+        draw_thread_list_at(
+            &thread_view,
+            ListOffset {
+                item_ix: entry_ix + 1,
+                offset_in_item: px(0.0),
+            },
+            cx,
+        );
+        thread_view.update_in(cx, |view, _window, cx| {
+            assert!(
+                view.render_main_agent_awaiting_input(cx).is_none(),
+                "Jump-to row should hide when no question is pending"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_permission_row_ignores_subagent_requests(cx: &mut TestAppContext) {
         init_test(cx);
 
