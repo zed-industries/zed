@@ -13380,14 +13380,14 @@ async fn test_add_to_gitignore_allows_directory_named_gitignore(cx: &mut gpui::T
 }
 
 #[gpui::test]
-async fn test_add_to_gitignore_skips_already_ignored_entry(cx: &mut gpui::TestAppContext) {
+async fn test_add_to_gitignore_allows_entry_ignored_by_info_exclude(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree(
         path!("/root"),
         json!({
-            ".git": {},
-            ".gitignore": "*.log\n",
+            ".git": { "info": { "exclude": "*.log\n" } },
+            ".gitignore": "",
             "debug.log": "",
         }),
     )
@@ -13402,8 +13402,7 @@ async fn test_add_to_gitignore_skips_already_ignored_entry(cx: &mut gpui::TestAp
     )
     .await;
 
-    // A wildcard is used so the existing exact-line dedup can't make this pass on its own.
-    assert_eq!(contents, "*.log\n");
+    assert_eq!(contents, "debug.log\n");
 }
 
 #[gpui::test]
