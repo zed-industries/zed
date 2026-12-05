@@ -929,7 +929,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(content) = self.terminal.read(cx).last_content.selection_text.clone() else {
+        let Some(content) = self.terminal.read(cx).selection_text().map(str::to_owned) else {
             return;
         };
         self.open_text_in_editor(content, window, cx);
@@ -2518,9 +2518,8 @@ mod tests {
                 terminal.select_all();
                 terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
                 terminal
-                    .last_content
-                    .selection_text
-                    .clone()
+                    .selection_text()
+                    .map(str::to_owned)
                     .expect("select all should produce a selection")
             })
         });
