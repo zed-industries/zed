@@ -12,7 +12,9 @@ use dap::{
 };
 use db::kvp::KeyValueStore;
 use editor::{Editor, ToPoint as _};
-use gpui::{Action, BackgroundExecutor, ClipboardItem, Focusable, TestAppContext, VisualTestContext};
+use gpui::{
+    Action, BackgroundExecutor, ClipboardItem, Focusable, TestAppContext, VisualTestContext,
+};
 use project::{FakeFs, Project};
 use serde_json::json;
 use std::sync::Arc;
