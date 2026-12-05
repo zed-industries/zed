@@ -6,12 +6,18 @@ use futures::{
 };
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, Method, Request as HttpRequest, RequestBuilderExt,
+    StatusCode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::convert::TryFrom;
 
 pub const DEEPSEEK_API_URL: &str = "https://api.deepseek.com/v1";
+
+/// DeepSeek counts the requested completion budget against the model's context
+/// window, so a large reservation shrinks the usable prompt. Reserve a smaller
+/// budget for the built-in models so the prompt can use most of the window.
+const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_768;
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -109,7 +115,7 @@ impl Model {
 
     pub fn max_output_tokens(&self) -> Option<u64> {
         match self {
-            Self::V4_1Flash | Self::V4Pro => Some(384_000),
+            Self::V4_1Flash | Self::V4Pro => Some(DEFAULT_MAX_OUTPUT_TOKENS),
             Self::Custom {
                 max_output_tokens, ..
             } => *max_output_tokens,
@@ -344,6 +350,25 @@ pub struct FunctionChunk {
     pub arguments: Option<String>,
 }
 
+/// A non-success HTTP response from the DeepSeek API.
+///
+/// Carrying the status and parsed error message lets the provider classify
+/// context-window rejections instead of collapsing every failure into a
+/// generic error.
+#[derive(Debug)]
+pub struct HttpError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DeepSeek API returned {}: {}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for HttpError {}
+
 pub async fn stream_completion(
     client: &dyn HttpClient,
     api_url: &str,
@@ -380,12 +405,19 @@ pub async fn stream_completion(
             })
             .boxed())
     } else {
+        let status = response.status();
         let mut body = String::new();
         response.body_mut().read_to_string(&mut body).await?;
-        anyhow::bail!(
-            "Failed to connect to DeepSeek API: {} {}",
-            response.status(),
-            body,
-        );
+        let message = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or(body);
+        Err(anyhow!(HttpError { status, message }))
     }
 }
