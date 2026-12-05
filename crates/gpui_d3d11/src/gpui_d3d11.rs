@@ -16,7 +16,7 @@ use windows::Win32::Foundation::HWND;
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 pub use directx_renderer::D3D11Renderer;
 
-/// System text rendering preferences used for glyph blending.
+/// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]
 pub struct FontRenderingParams {
     pub gamma_ratios: [f32; 4],

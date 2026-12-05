@@ -29,9 +29,9 @@ use windows::{
 };
 
 use crate::direct_manipulation::DirectManipulationHandler;
+use crate::graphics::{GraphicsRenderer, GraphicsSession};
 use crate::*;
 use gpui::*;
-use gpui_d3d11::{D3D11Renderer, D3D11Session};
 
 pub(crate) struct WindowsWindow {
     inner: Rc<WindowsWindowInner>,
@@ -67,7 +67,7 @@ pub struct WindowsWindowState {
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
 
-    pub(crate) renderer: RefCell<D3D11Renderer>,
+    pub(crate) renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
@@ -117,7 +117,7 @@ pub(crate) struct WindowsWindowInner {
 impl WindowsWindowState {
     fn new(
         hwnd: HWND,
-        graphics: &D3D11Session,
+        graphics: &GraphicsSession,
         window_params: &CREATESTRUCTW,
         current_cursor: Option<HCURSOR>,
         cursor_visible: Arc<AtomicBool>,
@@ -144,7 +144,10 @@ impl WindowsWindowState {
         };
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
-        let renderer = graphics.create_renderer(hwnd, *system_font_rendering_params())?;
+        let font_params = system_font_rendering_params();
+        #[cfg(feature = "d3d11")]
+        let font_params = font_params.into();
+        let renderer = graphics.create_renderer(hwnd, font_params)?;
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
@@ -435,7 +438,7 @@ struct WindowCreateContext {
     platform: Weak<WindowsPlatformInner>,
     appearance: WindowAppearance,
     windows_build_number: u32,
-    graphics: D3D11Session,
+    graphics: GraphicsSession,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
 }

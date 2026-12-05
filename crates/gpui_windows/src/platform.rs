@@ -20,11 +20,9 @@ use windows::{
     UI::ViewManagement::UISettings,
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
         Security::Credentials::*,
         System::{
             Com::*,
-            LibraryLoader::*,
             Ole::*,
             Power::*,
             SystemInformation::*,
@@ -36,9 +34,10 @@ use windows::{
     core::*,
 };
 
+use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
 use crate::*;
 use gpui::*;
-use gpui_d3d11::D3D11Session;
+use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
 
 struct TrackedWindow {
     handle: SafeHwnd,
@@ -99,7 +98,7 @@ pub(crate) struct WindowsPlatformState {
     /// Shared with each window to coordinate draws across windows on the UI
     /// thread; see [`DrawCoordinator`].
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
-    graphics: RefCell<Option<D3D11Session>>,
+    graphics: RefCell<Option<GraphicsSession>>,
     low_power_mode_enabled: Cell<bool>,
 }
 
@@ -184,6 +183,10 @@ impl Drop for PowerRequest {
 
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
+        anyhow::ensure!(
+            headless || cfg!(feature = "d3d11"),
+            WINDOWING_REQUIRES_D3D11
+        );
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
@@ -318,7 +321,10 @@ impl WindowsPlatform {
             executor: self.foreground_executor.clone(),
             current_cursor: self.inner.state.current_cursor.get(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
-            drop_target_helper: self.drop_target_helper.clone().unwrap(),
+            drop_target_helper: self
+                .drop_target_helper
+                .clone()
+                .context("Windows drag-and-drop helper is unavailable")?,
             validation_number: self.inner.validation_number,
             main_receiver: self.inner.main_receiver.clone(),
             platform_window_handle: self.handle,
@@ -418,7 +424,7 @@ impl WindowsPlatform {
     }
 
     fn attach_gpu(&self) -> Result<()> {
-        let graphics = D3D11Session::new(self.disable_direct_composition)?;
+        let graphics = GraphicsSession::new(self.disable_direct_composition)?;
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
         let device_monitor = graphics.device_monitor(move |recovered| {
@@ -1233,11 +1239,13 @@ impl WindowsPlatformInner {
     ) -> LRESULT {
         let handled = match msg {
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
-            | WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
-            | WM_GPUI_DISPLAYS_CHANGED
-            | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(msg, wparam, lparam),
+            | WM_GPUI_DISPLAYS_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
+            #[cfg(feature = "d3d11")]
+            WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
+                self.handle_gpui_events(msg, wparam, lparam)
+            }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(handle),
             WM_QUERYENDSESSION => Some(1),
@@ -1257,6 +1265,7 @@ impl WindowsPlatformInner {
             return None;
         }
         match message {
+            #[cfg(feature = "d3d11")]
             WM_GPUI_FORCE_UPDATE_WINDOW => {
                 self.broadcast_recovery_message(message, lparam);
                 Some(0)
@@ -1265,6 +1274,7 @@ impl WindowsPlatformInner {
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
             WM_GPUI_DISPLAYS_CHANGED => self.handle_displays_changed(),
+            #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
@@ -1434,8 +1444,9 @@ impl WindowsPlatformInner {
         Some(1)
     }
 
+    #[cfg(feature = "d3d11")]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
-        let graphics = unsafe { (lparam.0 as *const D3D11Session).as_ref()? };
+        let graphics = unsafe { (lparam.0 as *const GraphicsSession).as_ref()? };
         // A detached monitor can finish recovery after a new session has started.
         if !self
             .state
@@ -1451,6 +1462,7 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
+    #[cfg(feature = "d3d11")]
     fn broadcast_recovery_message(&self, message: u32, lparam: LPARAM) {
         let Some(windows) = self.raw_window_handles.upgrade() else {
             return;
@@ -1529,7 +1541,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) platform_window_handle: HWND,
     pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) windows_build_number: u32,
-    pub(crate) graphics: D3D11Session,
+    pub(crate) graphics: GraphicsSession,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }
@@ -1727,6 +1739,7 @@ fn file_save_dialog(
 }
 
 fn load_icon() -> Result<HICON> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
     let handle = unsafe {
         LoadImageW(
@@ -1910,6 +1923,58 @@ mod tests {
     use windows::core::{PCWSTR, PWSTR};
 
     use super::{encode_restart_arguments, username_and_password};
+
+    #[cfg(not(feature = "d3d11"))]
+    #[test]
+    fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+
+        use anyhow::Context as _;
+        use gpui::{
+            AppContext, Application, Empty, GraphicalEnvironment, WindowOptions, WindowingRequest,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
+
+        use super::{WINDOWING_REQUIRES_D3D11, WindowsPlatform};
+
+        let error = WindowsPlatform::new(false)
+            .err()
+            .context("non-headless construction should fail without d3d11")?;
+        assert_eq!(error.to_string(), WINDOWING_REQUIRES_D3D11);
+        let platform = Rc::new(WindowsPlatform::new(true)?);
+        let environment = GraphicalEnvironment::detect();
+        let outcome = Rc::new(RefCell::new(None));
+        Application::with_platform(platform).run({
+            let outcome = outcome.clone();
+            move |cx| {
+                let headless = cx.graphical_environment().is_none();
+                let windowing = cx.request_windowing(WindowingRequest::Windowed(environment));
+                let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
+                cx.foreground_executor()
+                    .spawn(async move {
+                        let windowing = windowing.await;
+                        let window = window.await;
+                        *outcome.borrow_mut() = Some((headless, windowing, window));
+                        unsafe { PostQuitMessage(0) };
+                    })
+                    .detach();
+            }
+        });
+
+        let (headless, windowing, window) = outcome.take().context("launch task did not run")?;
+        assert!(headless);
+        assert_eq!(
+            windowing.expect_err("windowing should fail").to_string(),
+            "a platform created headless can't switch windowing modes",
+        );
+        assert_eq!(
+            window
+                .expect_err("opening a window should fail")
+                .to_string(),
+            "cannot open windows while headless",
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_read_credential_with_username() {
