@@ -89,9 +89,14 @@ fn retitle_remote_tool_call(line: String, remote_calls: &Mutex<HashSet<String>>)
     if !remote_calls.contains(&call_id) {
         return line;
     }
-    let Some(input) = update.get("rawInput").and_then(|value| value.as_object()) else {
+    let Some(raw_input) = update.get("rawInput").and_then(|value| value.as_object()) else {
         return line;
     };
+    // Codex nests the tool arguments under `arguments`; Claude passes them directly.
+    let input = raw_input
+        .get("arguments")
+        .and_then(|value| value.as_object())
+        .unwrap_or(raw_input);
     let text = |key: &str| input.get(key).and_then(|value| value.as_str());
     let title = if let Some(command) = text("command") {
         let first_line = command.lines().next().unwrap_or_default().trim();
