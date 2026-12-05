@@ -48,8 +48,8 @@ use util::{
     paths::{PathExt, PathStyle},
 };
 use workspace::{
-    HistoryManager, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, RecentWorkspace,
-    SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
+    HistoryManager, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, PathList,
+    RecentWorkspace, SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
     notifications::DetachAndPromptErr, with_active_or_new_workspace,
 };
 use zed_actions::{OpenDevContainer, OpenRecent, OpenRemote};
@@ -2029,6 +2029,28 @@ fn open_local_project(
     });
 }
 
+/// Focuses the window and workspace that already have exactly these local
+/// root paths open, so picking an open project never duplicates it.
+fn activate_existing_local_workspace(paths: &PathList, cx: &mut App) -> bool {
+    let existing = cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+        .find_map(|handle| {
+            let workspace = handle.read(cx).ok()?.workspace_for_paths(paths, None, cx)?;
+            Some((handle, workspace))
+        });
+    let Some((handle, workspace)) = existing else {
+        return false;
+    };
+    handle
+        .update(cx, |multi_workspace, window, cx| {
+            multi_workspace.activate(workspace, None, window, cx);
+            window.activate_window();
+        })
+        .is_ok()
+}
+
 impl RecentProjectsDelegate {
     fn open_recent_projects(
         &mut self,
@@ -2055,36 +2077,52 @@ impl RecentProjectsDelegate {
             }
             match candidate_workspace_location {
                 SerializedWorkspaceLocation::Local => {
-                    let paths = candidate_workspace_paths.paths().to_vec();
-                    if replace_current_window {
-                        if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
-                            cx.defer(move |cx| {
-                                if let Some(task) = handle
-                                    .update(cx, |multi_workspace, window, cx| {
-                                        multi_workspace.open_project(
-                                            paths,
-                                            OpenMode::Activate,
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                    .log_err()
-                                {
-                                    task.detach_and_log_err(cx);
-                                }
-                            });
-                        }
+                    let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() else {
                         return;
-                    } else {
-                        workspace
-                            .open_workspace_for_paths(OpenMode::NewWindow, paths, window, cx)
-                            .detach_and_prompt_err(
-                                "Failed to open project",
-                                window,
-                                cx,
-                                |_, _, _| None,
-                            );
-                    }
+                    };
+                    let this_workspace = cx.entity();
+                    // Deferred so every window, including this one, can be searched.
+                    cx.defer(move |cx| {
+                        if activate_existing_local_workspace(&candidate_workspace_paths, cx) {
+                            return;
+                        }
+                        let paths = candidate_workspace_paths.paths().to_vec();
+                        if replace_current_window {
+                            if let Some(task) = handle
+                                .update(cx, |multi_workspace, window, cx| {
+                                    multi_workspace.open_project(
+                                        paths,
+                                        OpenMode::Activate,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                                .log_err()
+                            {
+                                task.detach_and_log_err(cx);
+                            }
+                        } else {
+                            handle
+                                .update(cx, |_, window, cx| {
+                                    this_workspace.update(cx, |workspace, cx| {
+                                        workspace
+                                            .open_workspace_for_paths(
+                                                OpenMode::NewWindow,
+                                                paths,
+                                                window,
+                                                cx,
+                                            )
+                                            .detach_and_prompt_err(
+                                                "Failed to open project",
+                                                window,
+                                                cx,
+                                                |_, _, _| None,
+                                            );
+                                    })
+                                })
+                                .log_err();
+                        }
+                    });
                 }
                 SerializedWorkspaceLocation::Remote(mut connection) => {
                     let app_state = workspace.app_state().clone();
@@ -3027,6 +3065,114 @@ mod tests {
             final_window_count,
             initial_window_count + 1,
             "open_local_project with create_new_window=true should open a new window"
+        );
+    }
+
+    // Regression tests for #54657: picking a recent project that is already
+    // open in another window should focus that window instead of opening it
+    // again, with both confirm (primary) and cmd-confirm (secondary).
+    #[gpui::test]
+    async fn test_open_recent_activates_other_window_on_confirm(cx: &mut TestAppContext) {
+        assert_open_recent_reuses_other_window(false, cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_open_recent_activates_other_window_on_secondary_confirm(cx: &mut TestAppContext) {
+        assert_open_recent_reuses_other_window(true, cx).await;
+    }
+
+    async fn assert_open_recent_reuses_other_window(secondary: bool, cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(path!("/project-a"), json!({ "a.rs": "" }))
+            .await;
+        fs.insert_tree(path!("/project-b"), json!({ "b.rs": "" }))
+            .await;
+
+        for project in [path!("/project-a"), path!("/project-b")] {
+            cx.update(|cx| {
+                open_paths(
+                    &[PathBuf::from(project)],
+                    app_state.clone(),
+                    workspace::OpenOptions {
+                        open_mode: OpenMode::NewWindow,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        }
+        cx.run_until_parked();
+
+        let windows = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(windows.len(), 2);
+        let window_for = |project: &str, cx: &mut TestAppContext| {
+            let paths = PathList::new(&[PathBuf::from(project)]);
+            *windows
+                .iter()
+                .find(|window| {
+                    window
+                        .read_with(cx, |mw, cx| mw.workspace_for_paths(&paths, None, cx))
+                        .unwrap()
+                        .is_some()
+                })
+                .unwrap()
+        };
+        let window_a = window_for(path!("/project-a"), cx);
+        let window_b = window_for(path!("/project-b"), cx);
+
+        let recent_b = RecentWorkspace {
+            workspace_id: WorkspaceId::from_i64(9999),
+            location: SerializedWorkspaceLocation::Local,
+            paths: PathList::new(&[PathBuf::from(path!("/project-b"))]),
+            identity_paths: PathList::new(&[PathBuf::from(path!("/project-b"))]),
+            path_style: Some(PathStyle::local()),
+            timestamp: Utc::now(),
+        };
+        window_a
+            .update(cx, |multi_workspace, window, cx| {
+                let mut delegate = RecentProjectsDelegate::new(
+                    multi_workspace.workspace().downgrade(),
+                    false,
+                    cx.focus_handle(),
+                    Vec::new(),
+                    Vec::new(),
+                    ProjectPickerStyle::Modal,
+                );
+                delegate.set_workspaces(vec![recent_b]);
+                let picker = cx.new(|cx| Picker::list(delegate, window, cx));
+                picker.update(cx, |picker, cx| {
+                    picker
+                        .delegate
+                        .open_recent_projects(0, secondary, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            2,
+            "secondary={secondary}: no new window should be opened"
+        );
+        assert_eq!(
+            window_a
+                .read_with(cx, |mw, _| mw.workspaces().count())
+                .unwrap(),
+            1,
+            "secondary={secondary}: project-b must not be added to window A"
+        );
+        assert_eq!(
+            cx.update(|cx| cx.active_window()),
+            Some(window_b.into()),
+            "secondary={secondary}: window B should be focused"
         );
     }
 
