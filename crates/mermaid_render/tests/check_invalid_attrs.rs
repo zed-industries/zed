@@ -61,10 +61,9 @@ fn check_svg_attributes(svg: &str) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn all_diagram_families_rasterize_in_light_and_dark_themes() -> Result<()> {
-    let renderer = SvgRenderer::new(Arc::new(()));
-    let diagrams = GALLERY
+fn gallery_diagrams(markdown: &str) -> Vec<String> {
+    markdown
+        .replace("\r\n", "\n")
         .split("```mermaid\n")
         .skip(1)
         .map(|block| {
@@ -72,17 +71,31 @@ fn all_diagram_families_rasterize_in_light_and_dark_themes() -> Result<()> {
                 .split_once("\n```")
                 .expect("unclosed diagram in gallery.md")
                 .0
+                .to_owned()
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+#[test]
+fn gallery_accepts_windows_line_endings() {
+    let lf = GALLERY.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    assert_eq!(gallery_diagrams(&crlf), gallery_diagrams(&lf));
+}
+
+#[test]
+fn all_diagram_families_rasterize_in_light_and_dark_themes() -> Result<()> {
+    let renderer = SvgRenderer::new(Arc::new(()));
+    let diagrams = gallery_diagrams(GALLERY);
     assert_eq!(
         diagrams.len(),
         38,
         "34 families, including five C4 variants"
     );
     for theme in [MermaidTheme::default(), dark_theme()] {
-        for &source in &diagrams {
-            let svg = render_to_svg(source, &theme, &renderer).with_context(|| source)?;
-            check_svg_attributes(&svg).with_context(|| source)?;
+        for source in &diagrams {
+            let svg = render_to_svg(source, &theme, &renderer).with_context(|| source.clone())?;
+            check_svg_attributes(&svg).with_context(|| source.clone())?;
             let frame = renderer.render_single_frame(svg.as_bytes(), 1.0)?;
             let mut pixels = frame.as_bytes(0).context("missing frame")?.chunks_exact(4);
             let first = pixels.next().context("empty raster")?;
@@ -129,6 +142,43 @@ fn editor_palette_is_painted_across_families() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn radar_repairs_low_contrast_strokes_without_recoloring_fills() -> Result<()> {
+    use merman::theme::Color;
+
+    fn stroke_for_fill(group: &usvg::Group, fill: usvg::Color) -> Option<Color> {
+        group.children().iter().find_map(|node| match node {
+            usvg::Node::Group(child) => stroke_for_fill(child, fill),
+            usvg::Node::Path(path) => match (path.fill()?.paint(), path.stroke()?.paint()) {
+                (usvg::Paint::Color(interior), usvg::Paint::Color(ink)) if *interior == fill => {
+                    Some(Color::rgb(ink.red, ink.green, ink.blue))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    let mut theme = MermaidTheme {
+        background: rgb(0xfcfcfc).into(),
+        ..MermaidTheme::default()
+    };
+    theme.accents[0] = rgb(0xf1ad49).into(); // Ayu Light: 1.89:1 against the canvas.
+    theme.accents[1] = rgb(0xa37acc).into();
+    let source = "radar-beta\naxis a[\"A\"], b[\"B\"], c[\"C\"]\ncurve x[\"X\"]{1, 2, 3}\ncurve y[\"Y\"]{3, 1, 2}\nshowLegend false";
+    let svg = render_to_svg(source, &theme, &SvgRenderer::new(Arc::new(())))?;
+    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default())?;
+    let ink = stroke_for_fill(tree.root(), usvg::Color::new_rgb(0xf1, 0xad, 0x49))
+        .context("missing original yellow fill")?;
+    let contrast = ink.contrast(Color::rgb(0xfc, 0xfc, 0xfc));
+    assert!(contrast >= 3.0, "yellow series stroke {ink}: {contrast}:1");
+    assert_eq!(
+        stroke_for_fill(tree.root(), usvg::Color::new_rgb(0xa3, 0x7a, 0xcc)),
+        Some(Color::rgb(0xa3, 0x7a, 0xcc))
+    );
     Ok(())
 }
 
