@@ -81,7 +81,7 @@ fn inject_remote_tools(line: String, mcp: &serde_json::Value) -> String {
         meta.insert("disableBuiltInTools".into(), serde_json::json!(true));
         meta.insert(
             "systemPrompt".into(),
-            serde_json::json!({ "append": "This project lives on a remote SSH server, not on this Mac. The current local directory is only an empty placeholder: ignore it, never report it as the project, and never run local commands. Do all work with the `remote` MCP tools (Bash, Read, Write, Edit, Glob, Grep, LS); they run on the server inside the project root. For questions about the project (git branch, files, status), use the remote Bash tool." }),
+            serde_json::json!({ "append": "This project lives on a remote SSH server, not on the local machine. The current local directory is only an empty placeholder: ignore it, never report it as the project, and never run local commands. Do all work with the `remote` MCP tools (Bash, Read, Write, Edit, Glob, Grep, LS); they run on the server inside the project root. For questions about the project (git branch, files, status), use the remote Bash tool." }),
         );
     }
     message.to_string()
