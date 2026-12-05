@@ -15,6 +15,7 @@ pub struct GitRepository {
     pub owner: String,
     pub repo: String,
     pub revision: GitSha,
+    upstream: Option<String>,
 }
 
 impl GitRepository {
@@ -51,11 +52,19 @@ impl GitRepository {
             owner: owner.to_ascii_lowercase(),
             repo: repo.to_ascii_lowercase(),
             revision,
+            upstream: None,
         })
     }
 }
 
 impl Repository {
+    pub(super) fn upstream(&self) -> Option<&str> {
+        match self {
+            Self::Workspace => None,
+            Self::Git(repository) => repository.upstream.as_deref(),
+        }
+    }
+
     pub fn fork(repository: &str, revision: &str) -> Result<Self> {
         Ok(Self::Git(GitRepository::new(repository, revision)?))
     }
@@ -129,8 +138,23 @@ pub struct PublishPlanEntry<'graph> {
     pub repository: Repository,
 }
 
+#[cfg(test)]
 pub fn build_publish_plan(graph: &PackageGraph) -> Result<Vec<PublishPlanEntry<'_>>> {
-    let packages = super::crate_graph::gpui_crates(graph)?;
+    build_publish_plan_with_forks(graph, &super::forks::Forks::new())
+}
+
+pub(super) fn build_publish_plan_with_forks<'graph>(
+    graph: &'graph PackageGraph,
+    forks: &super::forks::Forks,
+) -> Result<Vec<PublishPlanEntry<'graph>>> {
+    let packages = super::crate_graph::release_dependencies(graph)?.filter(
+        DependencyDirection::Reverse,
+        |package| {
+            package.in_workspace()
+                || super::crate_graph::is_zed_fork(package.source())
+                || matches!(package.source().parse_external(), Some(ExternalSource::Git { repository, .. }) if forks.contains_key(repository))
+        },
+    );
     packages
         .packages(DependencyDirection::Reverse)
         .map(|package| {
@@ -142,7 +166,14 @@ pub fn build_publish_plan(graph: &PackageGraph) -> Result<Vec<PublishPlanEntry<'
                 ..
             }) = package.source().parse_external()
             {
-                Repository::fork(repository, resolved)?
+                if let Some(destination) = forks.get(repository) {
+                    let mut destination =
+                        GitRepository::new(&format!("https://github.com/{destination}"), resolved)?;
+                    destination.upstream = Some(Repository::fork(repository, resolved)?.name());
+                    Repository::Git(destination)
+                } else {
+                    Repository::fork(repository, resolved)?
+                }
             } else {
                 bail!(
                     "unexpected source for GPUI crate {}: {}",
