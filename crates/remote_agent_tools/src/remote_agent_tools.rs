@@ -6,10 +6,13 @@
 //! the command runs with the full permissions of the SSH user, like a terminal.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 
 pub const FLAG: &str = "--remote-agent-tools";
+
+/// Upper bound on output held in memory per command; a file read of up to 5 MB must still fit.
+const MAX_OUTPUT_BYTES: u64 = 6_000_000;
 
 /// Call first thing in `main`: if invoked as the tool server, serve and exit.
 pub fn run_if_invoked() {
@@ -166,8 +169,29 @@ impl Server {
         if let (Some(data), Some(mut si)) = (input, child.stdin.take()) {
             let _ = si.write_all(data);
         }
-        let o = child.wait_with_output().map_err(|e| e.to_string())?;
-        Ok(Out { code: o.status.code().unwrap_or(-1), stdout: o.stdout, stderr: o.stderr })
+        let stderr_pipe = child.stderr.take();
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(pipe) = stderr_pipe {
+                pipe.take(MAX_OUTPUT_BYTES).read_to_end(&mut buffer).ok();
+            }
+            buffer
+        });
+        let mut stdout = Vec::new();
+        if let Some(pipe) = child.stdout.take() {
+            pipe.take(MAX_OUTPUT_BYTES + 1)
+                .read_to_end(&mut stdout)
+                .map_err(|e| e.to_string())?;
+        }
+        let truncated = stdout.len() as u64 > MAX_OUTPUT_BYTES;
+        if truncated {
+            stdout.truncate(MAX_OUTPUT_BYTES as usize);
+            stdout.extend_from_slice(b"\n[output truncated]");
+            child.kill().ok();
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let stderr = stderr_reader.join().unwrap_or_default();
+        Ok(Out { code: status.code().unwrap_or(-1), stdout, stderr })
     }
 
     /// Resolve symlinks remotely and refuse anything outside the project root.
@@ -220,13 +244,20 @@ impl Server {
         Ok(o.stdout)
     }
 
-    /// Atomic write; the previous version is backed up under ~/.zed-bridge-backups on the host.
+    /// Atomic write; the previous version is backed up (owner-only, pruned after 7 days) under
+    /// ~/.zed-bridge-backups on the host.
     fn write(&self, path: &str, data: &[u8]) -> Result<(), String> {
         let script = format!(
             "set -e; {guard}mkdir -p -- \"$(dirname -- \"$p\")\"; \
-             if [ -e \"$p\" ]; then b=\"$HOME/.zed-bridge-backups/$(date +%Y%m%d-%H%M%S)$p\"; \
-               mkdir -p -- \"$(dirname -- \"$b\")\"; cp -p -- \"$p\" \"$b\"; fi; \
-             t=\"$p.zbridge-tmp.$$\"; cat > \"$t\"; mv -f -- \"$t\" \"$p\"",
+             if [ -e \"$p\" ]; then \
+               (umask 077; b=\"$HOME/.zed-bridge-backups/$(date +%Y%m%d-%H%M%S)$p\"; \
+                mkdir -p -- \"$(dirname -- \"$b\")\"; cp -p -- \"$p\" \"$b\"; \
+                find \"$HOME/.zed-bridge-backups\" -type f -mtime +7 -delete 2>/dev/null || true); \
+             fi; \
+             t=$(mktemp -- \"$p.zbridge-XXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; \
+             cat > \"$t\"; \
+             if [ -e \"$p\" ]; then chmod --reference=\"$p\" -- \"$t\" 2>/dev/null || chmod \"$(stat -f %Lp \"$p\")\" \"$t\" 2>/dev/null || true; else chmod 644 -- \"$t\"; fi; \
+             mv -f -- \"$t\" \"$p\"; trap - EXIT",
             guard = self.guard(path)
         );
         let o = self.run(&script, Some(data))?;
