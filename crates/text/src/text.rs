@@ -513,7 +513,7 @@ struct Edits<'a, D: TextDimension, F: FnMut(&FragmentSummary) -> bool> {
     since: &'a clock::Global,
     old_end: D,
     new_end: D,
-    range: Range<(&'a Locator, u32)>,
+    range_end: (&'a Locator, u32),
     buffer_id: BufferId,
 }
 
@@ -2769,12 +2769,12 @@ impl BufferSnapshot {
         if *since == self.version {
             return None.into_iter().flatten();
         }
+        let start_fragment_id = self.fragment_id_for_anchor(&range.start);
         let mut cursor = self.fragments.filter(&None, move |summary| {
-            !since.observed_all(&summary.max_version)
+            !since.observed_all(&summary.max_version) && summary.max_id >= *start_fragment_id
         });
         cursor.next();
         let fragments_cursor = Some(cursor);
-        let start_fragment_id = self.fragment_id_for_anchor(&range.start);
         let (start, _, item) = self
             .fragments
             .find::<Dimensions<Option<&Locator>, FragmentTextSummary>, _>(
@@ -2802,7 +2802,7 @@ impl BufferSnapshot {
             since,
             old_end: D::zero(()),
             new_end: D::zero(()),
-            range: (start_fragment_id, range.start.offset)..(end_fragment_id, range.end.offset),
+            range_end: (end_fragment_id, range.end.offset),
             buffer_id: self.remote_id,
         })
         .into_iter()
@@ -3044,10 +3044,7 @@ impl<D: TextDimension + Ord, F: FnMut(&FragmentSummary) -> bool> Iterator for Ed
         let cursor = self.fragments_cursor.as_mut()?;
 
         while let Some(fragment) = cursor.item() {
-            if fragment.id < *self.range.start.0 {
-                cursor.next();
-                continue;
-            } else if fragment.id > *self.range.end.0 {
+            if fragment.id > *self.range_end.0 {
                 break;
             }
 
@@ -3079,11 +3076,11 @@ impl<D: TextDimension + Ord, F: FnMut(&FragmentSummary) -> bool> Iterator for Ed
 
             if !fragment.was_visible(self.since, self.undos) && fragment.visible {
                 let mut visible_end = cursor.end().visible;
-                if fragment.id == *self.range.end.0 {
+                if fragment.id == *self.range_end.0 {
                     visible_end = cmp::min(
                         visible_end,
                         cursor.start().visible
-                            + (self.range.end.1 - fragment.insertion_offset) as usize,
+                            + (self.range_end.1 - fragment.insertion_offset) as usize,
                     );
                 }
 
@@ -3106,11 +3103,11 @@ impl<D: TextDimension + Ord, F: FnMut(&FragmentSummary) -> bool> Iterator for Ed
                 self.new_end = new_end;
             } else if fragment.was_visible(self.since, self.undos) && !fragment.visible {
                 let mut deleted_end = cursor.end().deleted;
-                if fragment.id == *self.range.end.0 {
+                if fragment.id == *self.range_end.0 {
                     deleted_end = cmp::min(
                         deleted_end,
                         cursor.start().deleted
-                            + (self.range.end.1 - fragment.insertion_offset) as usize,
+                            + (self.range_end.1 - fragment.insertion_offset) as usize,
                     );
                 }
 

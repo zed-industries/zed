@@ -24,6 +24,7 @@ pub(super) struct Release {
 pub(super) struct RepositoryRelease {
     pub(super) repository: String,
     pub(super) revision: String,
+    upstream: Option<String>,
     pub(super) crates: Vec<CrateRelease>,
     pub(super) dependencies: BTreeMap<PathBuf, BTreeMap<String, DependencyEdit>>,
     #[serde(skip)]
@@ -50,6 +51,7 @@ struct RepositoryMatrixEntry<'a> {
     repository: &'a str,
     repo: &'a str,
     revision: &'a str,
+    upstream: Option<&'a str>,
     tag: &'a str,
 }
 
@@ -80,6 +82,7 @@ impl Release {
                 repository: &group.repository,
                 repo,
                 revision: &group.revision,
+                upstream: group.upstream.as_deref(),
                 tag: &tag,
             };
             repositories.push(repository);
@@ -91,7 +94,7 @@ impl Release {
                     first_publish: krate.first_publish,
                     prepare_ref: index == 0,
                     runner: match krate.original_name.as_str() {
-                        "windows-capture" | "gpui_windows" => "windows-2022",
+                        "windows-capture" | "gpui_d3d11" | "gpui_windows" => "windows-2022",
                         "gpui_apple" | "gpui_macos" => "namespace-profile-mac-large-xcode26",
                         _ => "namespace-profile-16x32-ubuntu-2204",
                     },
@@ -140,13 +143,14 @@ pub(super) fn build(
             .or_insert_with(|| RepositoryRelease {
                 repository: repository.clone(),
                 revision: revision.to_owned(),
+                upstream: entry.repository.upstream().map(str::to_owned),
                 crates: Vec::new(),
                 dependencies: BTreeMap::new(),
                 prerequisites: BTreeSet::new(),
             });
         ensure!(
-            group.revision == revision,
-            "{repository} is required at multiple revisions; cannot create one GPUI tag"
+            group.revision == revision && group.upstream.as_deref() == entry.repository.upstream(),
+            "{repository} is required from multiple source checkouts; cannot create one GPUI tag"
         );
         group.crates.push(CrateRelease {
             original_name: entry.package.name().to_owned(),
@@ -165,25 +169,34 @@ pub(super) fn build(
             resolved,
             ..
         }) = package.source().parse_external()
-            && super::crate_graph::is_zed_fork(package.source())
         {
-            Repository::fork(repository, resolved)?
+            match Repository::fork(repository, resolved) {
+                Ok(repository) => repository,
+                Err(_) => continue,
+            }
         } else {
             continue;
         };
         let repository_name = repository.name();
-        let Some(group) = repositories.get_mut(&repository_name) else {
+        let destination = repositories
+            .values()
+            .find(|group| {
+                group.upstream.as_deref().unwrap_or(&group.repository) == repository_name
+                    && repository.revision(sha).as_ref() == group.revision
+            })
+            .map(|group| group.repository.clone());
+        let Some(group) = destination
+            .as_ref()
+            .and_then(|destination| repositories.get_mut(destination))
+        else {
             continue;
         };
-        if repository.revision(sha).as_ref() != group.revision {
-            continue;
-        }
         for link in package.direct_links() {
             let dependency = link.to();
             let Some((target_repository, name)) = targets.get(dependency.id()) else {
                 continue;
             };
-            let same_repository = *target_repository == repository_name;
+            let same_repository = *target_repository == group.repository;
             if !same_repository {
                 group.prerequisites.insert(target_repository.clone());
             }

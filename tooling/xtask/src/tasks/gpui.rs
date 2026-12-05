@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_methods, reason = "tooling is exempt")]
 
 pub mod crate_graph;
+mod forks;
 mod manifest;
 pub mod publish_plan;
 pub mod registry;
@@ -75,8 +76,10 @@ pub fn run_gpui(command: GpuiCommand) -> Result<()> {
     match command {
         GpuiCommand::Plan(args) => {
             let graph = crate_graph::load_workspace_graph()?;
-            let plan = publish_plan::build_publish_plan(&graph)?;
-            validation::validate(&plan, &crate_graph::release_dependencies(&graph)?)?;
+            let dependencies = crate_graph::release_dependencies(&graph)?;
+            let forks = forks::discover(&dependencies)?;
+            let plan = publish_plan::build_publish_plan_with_forks(&graph, &forks)?;
+            validation::validate(&plan, &dependencies)?;
             let token = std::env::var("CARGO_REGISTRY_TOKEN").context(
                 "CARGO_REGISTRY_TOKEN is required to inspect crates.io trusted publishing",
             )?;

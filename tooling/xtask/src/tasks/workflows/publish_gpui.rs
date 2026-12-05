@@ -34,6 +34,10 @@ pub fn publish_gpui() -> Workflow {
 }
 
 fn plan(bump: &WorkflowInput) -> NamedJob {
+    let (authenticate, token) = steps::authenticate_as_zippy()
+        .for_repository(RepositoryTarget::new("zed-industries", &[]))
+        .with_permissions([(TokenPermissions::Metadata, Level::Read)])
+        .into();
     let plan = named::bash(indoc! {r#"
         cargo xtask gpui plan --sha "$GITHUB_SHA" --bump "$BUMP" \
             --workflow-output "$GITHUB_OUTPUT"
@@ -42,6 +46,7 @@ fn plan(bump: &WorkflowInput) -> NamedJob {
     "#})
     .id("plan")
     .add_env(("BUMP", bump.to_string()))
+    .add_env(("GH_TOKEN", token.to_string()))
     .add_env(("CARGO_REGISTRY_TOKEN", CRATES_IO_TOKEN));
     let repositories = StepOutput::new_unchecked(&plan, "repositories");
     let crates = StepOutput::new_unchecked(&plan, "crates");
@@ -57,6 +62,7 @@ fn plan(bump: &WorkflowInput) -> NamedJob {
             ])
             .add_step(steps::checkout_repo())
             .add_step(steps::cache_rust_dependencies_namespace())
+            .add_step(authenticate)
             .add_step(plan)
             .add_step(steps::upload_artifact("gpui-release", "release.json")),
     )
@@ -94,9 +100,13 @@ fn prepare(plan: &NamedJob) -> NamedJob {
             .add_step(
                 steps::checkout_repo()
                     .with_repository(REPOSITORY)
-                    .with_ref(REVISION)
+                    .with_ref("${{ !matrix.release.upstream && matrix.release.revision || '' }}")
+                    .with_custom_fetch_depth("${{ matrix.release.upstream && '0' || '1' }}")
                     .with_path(CHECKOUT)
                     .with_token(&token),
+            )
+            .add_step(
+                fetch_upstream().if_condition(Expression::new("matrix.release.upstream != null")),
             )
             .add_step(steps::cache_rust_dependencies_namespace())
             .add_step(steps::download_artifact().artifact_name("gpui-release"))
@@ -115,7 +125,8 @@ fn publish(plan: &NamedJob, prepare: &NamedJob) -> NamedJob {
     let checkout: Step<Use> = steps::checkout_repo()
         .with_repository(REPOSITORY)
         .with_path(CHECKOUT)
-        .with_ref("${{ matrix.release.prepare_ref && matrix.release.revision || format('refs/tags/{0}', matrix.release.tag) }}")
+        .with_ref("${{ !matrix.release.prepare_ref && format('refs/tags/{0}', matrix.release.tag) || (!matrix.release.upstream && matrix.release.revision || '') }}")
+        .with_custom_fetch_depth("${{ matrix.release.prepare_ref && matrix.release.upstream && '0' || '1' }}")
         .into();
     let patch: Step<Use> = steps::download_artifact()
         .artifact_name(prepared_artifact())
@@ -171,6 +182,9 @@ fn publish(plan: &NamedJob, prepare: &NamedJob) -> NamedJob {
                     .if_condition(Expression::new("runner.os == 'Linux'")),
             )
             .add_step(setup_toolchain())
+            .add_step(fetch_upstream().if_condition(Expression::new(
+                "matrix.release.prepare_ref && matrix.release.upstream != null",
+            )))
             .add_step(patch.if_condition(prepare_ref.clone()))
             .add_step(update_refs().if_condition(prepare_ref.clone()))
             .add_step(commit.if_condition(prepare_ref.clone()))
@@ -199,6 +213,18 @@ fn authenticate_repository(level: Level) -> (Step<Use>, StepOutput) {
         .for_repository(RepositoryTarget::new("zed-industries", &[REPOSITORY_NAME]))
         .with_permissions(permissions)
         .into()
+}
+
+fn fetch_upstream() -> Step<Run> {
+    named::bash(indoc! {r#"
+        if ! git cat-file -e "$REVISION^{commit}"; then
+            git fetch --no-tags "https://github.com/$UPSTREAM.git" "$REVISION"
+        fi
+        git checkout --detach "$REVISION"
+    "#})
+    .working_directory(CHECKOUT)
+    .add_env(("UPSTREAM", "${{ matrix.release.upstream }}"))
+    .add_env(("REVISION", REVISION))
 }
 
 fn setup_toolchain() -> Step<Run> {
