@@ -151,6 +151,7 @@ impl WebWindowInner {
             self.register_pointer_up(),
             self.register_pointer_cancel(),
             self.register_touch_end(),
+            self.register_compat_mouse_down(),
             self.register_pointer_move(),
             self.register_pointer_leave(),
             self.register_wheel(),
@@ -253,6 +254,7 @@ impl WebWindowInner {
             this.canvas.set_pointer_capture(event.pointer_id()).ok();
 
             if pointer_type == "touch" {
+                this.preserve_keyboard_touch_end.set(false);
                 // Android can reopen a manually dismissed keyboard on the
                 // next touch even without another focus() call. Disarm the
                 // still-focused mirror before the browser handles that
@@ -475,11 +477,27 @@ impl WebWindowInner {
     /// transfer pointer-event cancellation to the corresponding touch event.
     /// During native scrolling, touchend may be non-cancelable.
     fn register_touch_end(self: &Rc<Self>) -> EventListenerHandle {
+        let this = Rc::clone(self);
         self.listen_non_passive("touchend", move |event: JsValue| {
+            // Cancelling this event makes iOS discard the keyboard request
+            // made while handling the preceding pointerup.
+            if this.preserve_keyboard_touch_end.replace(false) {
+                return;
+            }
             let event: web_sys::Event = event.unchecked_into();
             if event.cancelable() {
                 event.prevent_default();
             }
+        })
+    }
+
+    // An uncancelled touchend can emit compatibility mouse events whose default
+    // mousedown moves focus from the IME mirror back to the canvas. Pointer
+    // listeners already dispatch mouse input; suppress only this default action.
+    fn register_compat_mouse_down(self: &Rc<Self>) -> EventListenerHandle {
+        self.listen_non_passive("mousedown", move |event: JsValue| {
+            let event: web_sys::Event = event.unchecked_into();
+            event.prevent_default();
         })
     }
 
@@ -503,6 +521,7 @@ impl WebWindowInner {
         if !self.touch_input {
             return;
         }
+        self.preserve_keyboard_touch_end.set(true);
         let was_enabled = self.ime_mirror.virtual_keyboard_enabled();
         self.set_virtual_keyboard_enabled(true);
         // Trigger a focus event only when the keyboard actually needs
