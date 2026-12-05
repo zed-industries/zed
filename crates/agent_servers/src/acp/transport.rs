@@ -11,7 +11,13 @@ use project::{
     agent_server_store::{AgentInstallationLease, AgentServerCommand},
 };
 use remote::command::RemoteCommand;
-use std::{io, pin::Pin, process::Stdio};
+use std::{
+    collections::HashSet,
+    io,
+    pin::Pin,
+    process::Stdio,
+    sync::{Arc, Mutex},
+};
 use task::{Shell, ShellBuilder};
 use util::{ResultExt as _, process::Child};
 
@@ -47,6 +53,68 @@ pub(super) struct StdioProcess {
     // The connection owns when this starts and when it is cancelled.
     pub stderr: BoxFuture<'static, Result<()>>,
     pub debug_log: AcpDebugLog,
+}
+
+/// The remote tools show up as just "remote: Bash". Rewrite the title of those tool calls to
+/// say what they do, e.g. `$ git status --short` or `Read src/main.rs`.
+fn retitle_remote_tool_call(line: String, remote_calls: &Mutex<HashSet<String>>) -> String {
+    if !line.contains("tool_call") {
+        return line;
+    }
+    let Ok(mut message) = serde_json::from_str::<serde_json::Value>(&line) else {
+        return line;
+    };
+    let Some(update) = message.pointer_mut("/params/update") else {
+        return line;
+    };
+    let kind = update.get("sessionUpdate").and_then(|value| value.as_str());
+    if !matches!(kind, Some("tool_call" | "tool_call_update")) {
+        return line;
+    }
+    let Some(call_id) = update
+        .get("toolCallId")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+    else {
+        return line;
+    };
+    let title_mentions_remote = update
+        .get("title")
+        .and_then(|value| value.as_str())
+        .is_some_and(|title| title.contains("remote"));
+    let mut remote_calls = remote_calls.lock().unwrap_or_else(|error| error.into_inner());
+    if title_mentions_remote {
+        remote_calls.insert(call_id.clone());
+    }
+    if !remote_calls.contains(&call_id) {
+        return line;
+    }
+    let Some(input) = update.get("rawInput").and_then(|value| value.as_object()) else {
+        return line;
+    };
+    let text = |key: &str| input.get(key).and_then(|value| value.as_str());
+    let title = if let Some(command) = text("command") {
+        let first_line = command.lines().next().unwrap_or_default().trim();
+        let more = if command.trim().lines().count() > 1 { " …" } else { "" };
+        format!("$ {first_line}{more}")
+    } else if let (Some(path), true) = (text("file_path"), input.contains_key("old_string")) {
+        format!("Edit {path}")
+    } else if let (Some(path), true) = (text("file_path"), input.contains_key("content")) {
+        format!("Write {path}")
+    } else if let Some(path) = text("file_path") {
+        format!("Read {path}")
+    } else if let Some(pattern) = text("pattern") {
+        format!("Search {pattern}")
+    } else if let Some(path) = text("path") {
+        format!("List {path}")
+    } else {
+        return line;
+    };
+    let title: String = title.chars().take(160).collect();
+    if let Some(update) = update.as_object_mut() {
+        update.insert("title".into(), serde_json::Value::String(title));
+    }
+    message.to_string()
 }
 
 fn remote_agent_instructions(root: &str, host: &str, file_tree: &str) -> String {
@@ -296,10 +364,14 @@ pub(super) fn spawn_stdio(
 
     let debug_log = AcpDebugLog::default();
     let incoming_map = path_map.clone();
+    let remote_calls = Arc::new(Mutex::new(HashSet::<String>::new()));
     let incoming = BufReader::new(stdout)
         .lines()
         .map(move |result| match (&incoming_map, result) {
-            (Some((remote, mirror, _)), Ok(line)) => Ok(line.replace(mirror.as_str(), remote)),
+            (Some((remote, mirror, _)), Ok(line)) => Ok(retitle_remote_tool_call(
+                line.replace(mirror.as_str(), remote),
+                &remote_calls,
+            )),
             (_, other) => other,
         })
         .inspect({
