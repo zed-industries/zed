@@ -1,0 +1,17 @@
+[package]
+name = "remote_agent_tools"
+description = "Stdio MCP server giving local AI agents file/shell tools on an SSH host (Zed Bridge)"
+edition.workspace = true
+version = "0.1.0"
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/remote_agent_tools.rs"
+doctest = false
+
+[dependencies]
+serde_json.workspace = true

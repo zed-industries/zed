@@ -183,6 +183,7 @@ members = [
     "crates/refineable/derive_refineable",
     "crates/release_channel",
     "crates/remote",
+    "crates/remote_agent_tools",
     "crates/remote_connection",
     "crates/remote_server",
     "crates/repl",
@@ -462,6 +463,7 @@ recent_projects = { path = "crates/recent_projects" }
 refineable = { path = "crates/refineable" }
 release_channel = { path = "crates/release_channel" }
 remote = { path = "crates/remote" }
+remote_agent_tools = { path = "crates/remote_agent_tools" }
 remote_connection = { path = "crates/remote_connection" }
 remote_server = { path = "crates/remote_server" }
 repl = { path = "crates/repl" }
