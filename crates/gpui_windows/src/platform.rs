@@ -42,6 +42,9 @@ use gpui::*;
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    /// Whether the window was presentable at the last vsync. Only the vsync
+    /// thread uses it.
+    presentable: AtomicBool,
 }
 
 impl TrackedWindow {
@@ -72,12 +75,13 @@ pub struct WindowsPlatform {
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
     disable_direct_composition: bool,
+    windows_build_number: u32,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
 }
 
-struct WindowsPlatformInner {
+pub(crate) struct WindowsPlatformInner {
     state: WindowsPlatformState,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     // The below members will never change throughout the entire lifecycle of the app.
@@ -252,6 +256,7 @@ impl WindowsPlatform {
             .is_ok_and(|value| value == "true" || value == "1");
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let system_notifications = SystemNotificationState::new(&foreground_executor);
 
         let drop_target_helper: Option<IDropTargetHelper> = if !headless {
             Some(unsafe {
@@ -281,11 +286,12 @@ impl WindowsPlatform {
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
             disable_direct_composition,
+            windows_build_number: windows_build_number(),
             has_package_identity: has_package_identity(),
             drop_target_helper,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
             app_identity: RefCell::new(None),
-            system_notifications: RefCell::new(SystemNotificationState::new()),
+            system_notifications: RefCell::new(system_notifications),
         })
     }
 
@@ -313,7 +319,9 @@ impl WindowsPlatform {
             validation_number: self.inner.validation_number,
             main_receiver: self.inner.main_receiver.clone(),
             platform_window_handle: self.handle,
+            platform: Rc::downgrade(&self.inner),
             disable_direct_composition: self.disable_direct_composition,
+            windows_build_number: self.windows_build_number,
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
@@ -455,7 +463,6 @@ impl WindowsPlatform {
                             &mut directx_device,
                             platform_window.as_raw(),
                             validation_number,
-                            &all_windows,
                         ) {
                             panic!("Device lost: {err}");
                         }
@@ -464,17 +471,28 @@ impl WindowsPlatform {
                         break;
                     };
                     for hwnd in all_windows.read().iter() {
-                        unsafe {
-                            if let Some(signal_at) = signal_at {
-                                if IsWindowVisible(hwnd.as_raw()).as_bool()
-                                    && !IsIconic(hwnd.as_raw()).as_bool()
-                                {
-                                    hwnd.frame_signal.record(signal_at, signal_source);
-                                } else {
-                                    // Hidden windows may not consume WM_PAINT until shown again.
-                                    hwnd.frame_signal.take();
-                                }
+                        let presentable = is_window_presentable(hwnd.as_raw());
+                        if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
+                            unsafe {
+                                PostMessageW(
+                                    Some(hwnd.as_raw()),
+                                    WM_GPUI_PRESENTABILITY_CHANGED,
+                                    WPARAM(validation_number),
+                                    LPARAM(0),
+                                )
                             }
+                            .log_err();
+                        }
+                        if let Some(signal_at) = signal_at {
+                            if presentable {
+                                hwnd.frame_signal.record(signal_at, signal_source);
+                            } else {
+                                // Hidden, minimized or cloaked windows may not
+                                // paint until shown, so don't latch a signal.
+                                hwnd.frame_signal.take();
+                            }
+                        }
+                        unsafe {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
                                 .ok()
                                 .log_err();
@@ -752,6 +770,7 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
+            presentable: AtomicBool::new(false),
         });
 
         Ok(Box::new(window))
@@ -915,20 +934,17 @@ impl Platform for WindowsPlatform {
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         let app_identity = self.app_identity.borrow().clone();
-        self.system_notifications
-            .borrow_mut()
-            .show(
-                self.has_package_identity,
-                app_identity
-                    .as_ref()
-                    .map(|(identifier, name)| (identifier.as_str(), name.as_str())),
-                notification,
-            )
-            .log_err();
+        self.system_notifications.borrow().show(
+            self.has_package_identity,
+            app_identity,
+            notification,
+        );
     }
 
-    fn dismiss_system_notification(&self, tag: &str) {
-        self.system_notifications.borrow_mut().dismiss(tag);
+    fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
+        self.system_notifications
+            .borrow()
+            .dismiss(&self.foreground_executor, tag)
     }
 
     fn on_system_notification_response(
@@ -1210,8 +1226,8 @@ impl WindowsPlatformInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
-            WM_GPUI_CLOSE_ONE_WINDOW
-            | WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
+            WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
+            | WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
             | WM_GPUI_DISPLAYS_CHANGED
@@ -1235,8 +1251,8 @@ impl WindowsPlatformInner {
             return None;
         }
         match message {
-            WM_GPUI_CLOSE_ONE_WINDOW => {
-                self.close_one_window(HWND(lparam.0 as _));
+            WM_GPUI_FORCE_UPDATE_WINDOW => {
+                self.broadcast_recovery_message(message, lparam);
                 Some(0)
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
@@ -1289,19 +1305,10 @@ impl WindowsPlatformInner {
         Some(0)
     }
 
-    fn close_one_window(&self, target_window: HWND) -> bool {
-        let Some(all_windows) = self.raw_window_handles.upgrade() else {
-            log::error!("Failed to upgrade raw window handles");
-            return false;
-        };
-        let mut lock = all_windows.write();
-        let index = lock
-            .iter()
-            .position(|handle| handle.as_raw() == target_window)
-            .unwrap();
-        lock.remove(index);
-
-        lock.is_empty()
+    pub(crate) fn unregister_window(&self, hwnd: HWND) {
+        if let Some(windows) = self.raw_window_handles.upgrade() {
+            windows.write().retain(|window| window.as_raw() != hwnd);
+        }
     }
 
     #[inline]
@@ -1424,13 +1431,42 @@ impl WindowsPlatformInner {
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let directx_devices = lparam.0 as *const DirectXDevices;
         let directx_devices = unsafe { &*directx_devices };
-        let mut current = self.state.directx_devices.borrow_mut();
         // The platform may have switched to headless while the device was being recovered.
-        if current.is_some() {
-            *current = Some(directx_devices.clone());
+        if self.state.directx_devices.borrow().is_some() {
+            self.state
+                .directx_devices
+                .replace(Some(directx_devices.clone()));
         }
-
+        self.broadcast_recovery_message(WM_GPUI_GPU_DEVICE_LOST, lparam);
         Some(0)
+    }
+
+    fn broadcast_recovery_message(&self, message: u32, lparam: LPARAM) {
+        let Some(windows) = self.raw_window_handles.upgrade() else {
+            return;
+        };
+        // A recovery callback can re-enter teardown. Never hold the registry lock
+        // while dispatching, or send to an HWND recycled since the snapshot.
+        let windows: SmallVec<[_; 4]> = windows
+            .read()
+            .iter()
+            .filter_map(|window| {
+                let hwnd = window.as_raw();
+                Some((hwnd, window_from_hwnd(hwnd)?))
+            })
+            .collect();
+        for (hwnd, window) in windows {
+            if !window.destroyed.get() {
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        message,
+                        Some(WPARAM(self.validation_number)),
+                        Some(lparam),
+                    )
+                };
+            }
+        }
     }
 }
 
@@ -1481,7 +1517,9 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
+    pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) disable_direct_composition: bool,
+    pub(crate) windows_build_number: u32,
     pub(crate) directx_devices: DirectXDevices,
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
@@ -1763,7 +1801,6 @@ fn handle_gpu_device_lost(
     directx_devices: &mut DirectXDevices,
     platform_window: HWND,
     validation_number: usize,
-    all_windows: &std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
 ) -> Result<()> {
     // Here we wait a bit to ensure the system has time to recover from the device lost state.
     // If we don't wait, the final drawing result will be blank.
@@ -1784,28 +1821,14 @@ fn handle_gpu_device_lost(
         );
     }
 
-    if let Some(all_windows) = all_windows.upgrade() {
-        for window in all_windows.read().iter() {
-            unsafe {
-                SendMessageW(
-                    window.as_raw(),
-                    WM_GPUI_GPU_DEVICE_LOST,
-                    Some(WPARAM(validation_number)),
-                    Some(lparam),
-                );
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        for window in all_windows.read().iter() {
-            unsafe {
-                SendMessageW(
-                    window.as_raw(),
-                    WM_GPUI_FORCE_UPDATE_WINDOW,
-                    Some(WPARAM(validation_number)),
-                    None,
-                );
-            }
-        }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    unsafe {
+        SendMessageW(
+            platform_window,
+            WM_GPUI_FORCE_UPDATE_WINDOW,
+            Some(WPARAM(validation_number)),
+            None,
+        );
     }
     Ok(())
 }
@@ -1919,6 +1942,7 @@ unsafe fn username_and_password(credential: &CREDENTIALW) -> Result<(String, Vec
 mod tests {
     use std::ffi::{OsStr, OsString};
 
+    use crate::clipboard::read_raw_clipboard_text;
     use crate::{read_from_clipboard, write_to_clipboard};
     use gpui::ClipboardItem;
     use windows::Win32::Security::Credentials::{
@@ -2020,6 +2044,23 @@ mod tests {
             Some(ClipboardItem::new_string_with_json_metadata(
                 "before after".to_string(),
                 vec![12],
+            )),
+        );
+
+        let item = ClipboardItem::new_string_with_json_metadata("a\nb\nc".to_string(), vec![5]);
+        write_to_clipboard(item.clone());
+        assert_eq!(read_raw_clipboard_text().as_deref(), Some("a\r\nb\r\nc"));
+        assert_eq!(read_from_clipboard(), Some(item));
+
+        let item =
+            ClipboardItem::new_string_with_json_metadata("a\r\nb\nc\rd".to_string(), vec![6]);
+        write_to_clipboard(item);
+        assert_eq!(read_raw_clipboard_text().as_deref(), Some("a\r\nb\r\nc\rd"));
+        assert_eq!(
+            read_from_clipboard(),
+            Some(ClipboardItem::new_string_with_json_metadata(
+                "a\nb\nc\rd".to_string(),
+                vec![6],
             )),
         );
     }

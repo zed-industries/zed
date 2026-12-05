@@ -14,11 +14,11 @@ pub use bench_metrics::{BenchMeasurement, CountingAllocator, MetricReport};
 use hdrhistogram::Histogram;
 
 use crate::{
-    AnyView, AnyWindowHandle, App, AppCell, AppContext, BackgroundExecutor, Bounds, Context, Empty,
-    Entity, EntityId, Focusable, ForegroundExecutor, Global, GpuStats, GpuStatsUnsupported, Pixels,
-    Platform, PlatformHeadlessRenderer, PlatformTextSystem, Render, Reservation, Size, Task,
-    TestPlatform, ThreadedDispatcher, VisualContext, Window, WindowBounds, WindowHandle,
-    WindowOptions,
+    AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
+    Context, Empty, Entity, EntityId, Focusable, ForegroundExecutor, Global, GpuStats,
+    GpuStatsUnsupported, Pixels, Platform, PlatformHeadlessRenderer, PlatformTextSystem, Render,
+    Reservation, Size, SvgRenderer, Task, TestPlatform, ThreadedDispatcher, VisualContext, Window,
+    WindowBounds, WindowHandle, WindowOptions,
     app::GpuiBorrow,
     profiler::{
         self, FrameEvent, FrameTimingCollector,
@@ -663,6 +663,17 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         read(&app)
     }
 
+    /// Replaces the app's asset source, as [`crate::Application::with_assets`] does,
+    /// so benchmarks load assets such as SVG icons by path like production code.
+    ///
+    /// Call this during setup, before any window draws an asset.
+    pub fn set_asset_source(&mut self, asset_source: impl AssetSource) {
+        let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
+        let mut app = self.app.borrow_mut();
+        app.svg_renderer = SvgRenderer::new(asset_source.clone());
+        app.asset_source = asset_source;
+    }
+
     /// Runs queued foreground tasks on this thread and waits for in flight
     /// background work to finish. Timers that aren't due yet are not waited
     /// for (see [`ThreadedDispatcher::run_until_idle`]). Scheduled frames are
@@ -882,7 +893,17 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     ) where
         V: 'static + Render,
     {
-        let bencher = self.take_bencher("bench_renderer");
+        let mut cx = self.clone();
+        self.bench_frames("bench_renderer", || {
+            cx.with_window(view.entity_id(), |window, cx| {
+                view.update(cx, |view, cx| update(view, window, cx));
+            })
+            .expect("cannot benchmark renderer for entity without a current window");
+        });
+    }
+
+    fn bench_frames(&mut self, method: &str, mut step: impl FnMut()) {
+        let bencher = self.take_bencher(method);
         let dispatcher = self.background_executor.dispatcher().clone();
         self.dispatch_pending_frames(|| true);
         self.take_gpu_stats();
@@ -900,10 +921,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                         self.dispatch_pending_frames(|| true);
                     },
                 );
-            self.with_window(view.entity_id(), |window, cx| {
-                view.update(cx, |view, cx| update(view, window, cx));
-            })
-            .expect("cannot benchmark renderer for entity without a current window");
+            step();
             self.dispatch_pending_frames(|| true);
         };
         bencher.iter(&mut benchmark);
@@ -1125,7 +1143,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let window = {
             let mut app = self.app.borrow_mut();
             let window: AnyWindowHandle = app
-                .open_window(
+                .open_window_sync(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         ..Default::default()
@@ -1338,6 +1356,13 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
                 .clone()
         };
         platform_window.simulate_resize(size);
+    }
+
+    /// Measures unpaced window-level updates and rendering, for operations such as
+    /// [`Self::simulate_resize`] that must run outside [`Self::update`].
+    pub fn bench_window(&mut self, mut update: impl FnMut(&mut Self)) {
+        let mut cx = self.cx.clone();
+        cx.bench_frames("bench_window", || update(self));
     }
 }
 
@@ -1695,6 +1720,176 @@ mod tests {
             "expected a ~20ms task poll to be recorded, got {:?}",
             summary.max
         );
+    }
+
+    #[test]
+    fn bench_renderer_records_gpu_stats_and_excludes_setup_frames() {
+        struct RecordingRenderer {
+            atlas: Arc<dyn crate::PlatformAtlas>,
+            next_frame_ms: u64,
+            frame_times: Vec<Duration>,
+            vertex_invocations: Vec<u64>,
+            fragment_invocations: Vec<u64>,
+        }
+
+        impl PlatformHeadlessRenderer for RecordingRenderer {
+            fn render_scene_to_image(
+                &mut self,
+                _scene: &crate::Scene,
+                size: crate::Size<crate::DevicePixels>,
+            ) -> Result<image::RgbaImage> {
+                Ok(image::RgbaImage::new(
+                    size.width.0.max(1) as u32,
+                    size.height.0.max(1) as u32,
+                ))
+            }
+
+            fn render_scene(
+                &mut self,
+                _scene: &crate::Scene,
+                _size: crate::Size<crate::DevicePixels>,
+            ) -> Result<()> {
+                let duration_ms = self.next_frame_ms;
+                self.next_frame_ms = 2;
+                self.frame_times.push(Duration::from_millis(duration_ms));
+                self.vertex_invocations.push(120);
+                self.fragment_invocations.push(4_096);
+                Ok(())
+            }
+
+            fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+                self.atlas.clone()
+            }
+
+            fn take_gpu_stats(&mut self) -> Result<GpuStats> {
+                Ok(GpuStats {
+                    frame_times: std::mem::take(&mut self.frame_times),
+                    vertex_shader_invocations: std::mem::take(&mut self.vertex_invocations),
+                    fragment_shader_invocations: std::mem::take(&mut self.fragment_invocations),
+                })
+            }
+        }
+
+        let platform = bench_platform(
+            Some(Box::new(|| {
+                Ok(Some(Box::new(RecordingRenderer {
+                    atlas: Arc::new(crate::HeadlessAtlas::default()),
+                    // Setup frame reports an unmistakable 500ms GPU duration that must be discarded.
+                    next_frame_ms: 500,
+                    frame_times: Vec::new(),
+                    vertex_invocations: Vec::new(),
+                    fragment_invocations: Vec::new(),
+                })))
+            })),
+            Arc::new(crate::NoopTextSystem::new()),
+        );
+        let report = BenchReport::default();
+        let name = "bench_renderer_records_gpu_stats_and_excludes_setup_frames";
+
+        let mut criterion = criterion::Criterion::default()
+            .with_measurement(BenchMeasurement::new(criterion::measurement::WallTime))
+            .without_plots()
+            .sample_size(10)
+            .warm_up_time(Duration::from_millis(1))
+            .measurement_time(Duration::from_millis(1));
+
+        criterion.bench_function(name, |bencher| {
+            let mut cx = BenchAppContext::new_with_platform_and_report(
+                platform.clone(),
+                Some(name),
+                bencher,
+                report.clone(),
+            );
+            let mut window = cx.add_empty_window();
+            let view = window.update(|window, cx| window.replace_root(cx, |_, _| Empty));
+            cx.run_until_idle();
+            cx.bench_renderer(view, |_, _, cx| cx.notify());
+            cx.teardown();
+        });
+
+        let snapshot = report.frame_snapshot.borrow();
+        assert!(
+            snapshot.gpu_frame_time.len() > 0,
+            "measured GPU frames should be recorded"
+        );
+        assert!(
+            Duration::from_nanos(snapshot.gpu_frame_time.max()) < Duration::from_millis(50),
+            "setup frame's 500ms GPU time must be discarded, got {:?}",
+            Duration::from_nanos(snapshot.gpu_frame_time.max())
+        );
+        assert_eq!(snapshot.gpu_vertex_invocations.min, 120);
+        assert_eq!(snapshot.gpu_vertex_invocations.max, 120);
+        assert_eq!(snapshot.gpu_fragment_invocations.min, 4_096);
+        assert_eq!(snapshot.gpu_fragment_invocations.max, 4_096);
+    }
+
+    #[test]
+    fn bench_renderer_skips_unsupported_gpu_stats_without_failing() {
+        struct UnsupportedRenderer {
+            atlas: Arc<dyn crate::PlatformAtlas>,
+        }
+
+        impl PlatformHeadlessRenderer for UnsupportedRenderer {
+            fn render_scene_to_image(
+                &mut self,
+                _scene: &crate::Scene,
+                size: crate::Size<crate::DevicePixels>,
+            ) -> Result<image::RgbaImage> {
+                Ok(image::RgbaImage::new(
+                    size.width.0.max(1) as u32,
+                    size.height.0.max(1) as u32,
+                ))
+            }
+
+            fn render_scene(
+                &mut self,
+                _scene: &crate::Scene,
+                _size: crate::Size<crate::DevicePixels>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+                self.atlas.clone()
+            }
+        }
+
+        let platform = bench_platform(
+            Some(Box::new(|| {
+                Ok(Some(Box::new(UnsupportedRenderer {
+                    atlas: Arc::new(crate::HeadlessAtlas::default()),
+                })))
+            })),
+            Arc::new(crate::NoopTextSystem::new()),
+        );
+        let report = BenchReport::default();
+        let name = "bench_renderer_skips_unsupported_gpu_stats_without_failing";
+
+        let mut criterion = criterion::Criterion::default()
+            .with_measurement(BenchMeasurement::new(criterion::measurement::WallTime))
+            .without_plots()
+            .sample_size(10)
+            .warm_up_time(Duration::from_millis(1))
+            .measurement_time(Duration::from_millis(1));
+
+        criterion.bench_function(name, |bencher| {
+            let mut cx = BenchAppContext::new_with_platform_and_report(
+                platform.clone(),
+                Some(name),
+                bencher,
+                report.clone(),
+            );
+            let mut window = cx.add_empty_window();
+            let view = window.update(|window, cx| window.replace_root(cx, |_, _| Empty));
+            cx.run_until_idle();
+            cx.bench_renderer(view, |_, _, cx| cx.notify());
+            cx.teardown();
+        });
+
+        let snapshot = report.frame_snapshot.borrow();
+        assert!(snapshot.gpu_frame_time.is_empty());
+        assert_eq!(snapshot.gpu_vertex_invocations.samples, 0);
+        assert_eq!(snapshot.gpu_fragment_invocations.samples, 0);
     }
 
     #[test]

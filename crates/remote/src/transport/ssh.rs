@@ -1039,16 +1039,16 @@ impl SshRemoteConnection {
         let dst_path =
             paths::remote_server_dir_relative().join(RelPath::from_unix_str(&binary_name).unwrap());
 
-        let binary_exists_on_server = self
-            .socket
-            .run_command(
-                self.ssh_shell_kind,
-                &dst_path.display(self.path_style()),
-                &["version"],
-                true,
-            )
-            .await
-            .is_ok();
+        let binary_exists_on_server = server_binary_responded(
+            self.socket
+                .run_command(
+                    self.ssh_shell_kind,
+                    &dst_path.display(self.path_style()),
+                    &["version"],
+                    false,
+                )
+                .await,
+        );
 
         #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
         if let Some(remote_server_path) = super::build_remote_server_from_source(
@@ -1643,12 +1643,18 @@ impl SshSocket {
         self.ssh_command(ShellKind::Posix, "sh", &["-s"], false)
     }
 
+    fn environment_posix_argument_command(&self, script: &str) -> Command {
+        self.ssh_command(ShellKind::Posix, "sh", &["-c", script], false)
+    }
+
     async fn environment_posix(&self) -> Result<RemoteEnvironment> {
         let script = RemoteEnvironment::posix_script();
-        let output = command_output(self.environment_posix_command(), Some(script.as_bytes()))
-            .await
-            .context("determining remote environment")?;
-        RemoteEnvironment::parse_posix(&output)
+        probe_environment_posix(
+            self.environment_posix_command(),
+            || self.environment_posix_argument_command(&script),
+            &script,
+        )
+        .await
     }
 
     /// Best-effort detection of the remote OS version. Failures are logged and
@@ -1759,6 +1765,23 @@ impl SshSocket {
     }
 }
 
+/// Whether running `<server binary> version` on the remote shows that the binary exists.
+///
+/// The exit status alone is not enough: some SSH servers report 0 for every command
+/// (Tailscale SSH on macOS, tailscale/tailscale#18256), so a missing binary looks like
+/// a successful run. The server always prints its version, so empty output means it
+/// did not run.
+fn server_binary_responded(version_output: Result<String>) -> bool {
+    match version_output {
+        Ok(output) if output.trim().is_empty() => {
+            log::warn!("remote server binary printed no version despite a successful exit status");
+            false
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
 async fn command_output(mut command: Command, input: Option<&[u8]>) -> Result<String> {
     let (output, write_result) = if let Some(input) = input {
         let mut child = command.kill_on_drop(true).spawn()?;
@@ -1784,6 +1807,28 @@ async fn command_output(mut command: Command, input: Option<&[u8]>) -> Result<St
     );
     write_result.with_context(|| format!("writing stdin for command {command:?}"))?;
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+async fn probe_environment_posix(
+    stdin_command: Command,
+    argument_command: impl FnOnce() -> Command,
+    script: &str,
+) -> Result<RemoteEnvironment> {
+    let output = command_output(stdin_command, Some(script.as_bytes()))
+        .await
+        .context("determining remote environment")?;
+    match RemoteEnvironment::parse_posix(&output) {
+        Ok(environment) => Ok(environment),
+        Err(error) => {
+            log::warn!(
+                "Failed to parse the remote environment probed via stdin, retrying with the script as an argument: {error:#}"
+            );
+            let output = command_output(argument_command(), None)
+                .await
+                .context("determining remote environment")?;
+            RemoteEnvironment::parse_posix(&output)
+        }
+    }
 }
 
 fn parse_port_number(port_str: &str) -> Result<u16> {
@@ -1888,7 +1933,7 @@ impl SshConnectionOptions {
 
         'outer: while let Some(arg) = tokens.next() {
             if ALLOWED_OPTS.contains(&(&arg as &str)) {
-                args.push(arg.to_string());
+                args.push(arg);
                 continue;
             }
             if arg == "-p" {
@@ -1905,11 +1950,11 @@ impl SshConnectionOptions {
                 username = Some(l.to_string());
                 continue;
             }
-            if arg == "-L" || arg.starts_with("-L") {
-                let forward_spec = if arg == "-L" {
+            if let Some(spec) = arg.strip_prefix("-L") {
+                let forward_spec = if spec.is_empty() {
                     tokens.next()
                 } else {
-                    Some(arg.strip_prefix("-L").unwrap().to_string())
+                    Some(spec.to_string())
                 };
 
                 if let Some(spec) = forward_spec {
@@ -1945,11 +1990,10 @@ impl SshConnectionOptions {
             // IPv6 addresses can be: 2001:db8::1 or [2001:db8::1]:22
             if input.starts_with('[') {
                 if let Some((rest, p)) = input.rsplit_once("]:") {
-                    input = rest.strip_prefix('[').unwrap_or(rest);
+                    input = rest.trim_prefix('[');
                     port = p.parse().ok();
                 } else if input.ends_with(']') {
-                    input = input.strip_prefix('[').unwrap_or(input);
-                    input = input.strip_suffix(']').unwrap_or(input);
+                    input = input.trim_prefix('[').trim_suffix(']');
                 }
             } else if let Some((rest, p)) = input.rsplit_once(':')
                 && !rest.contains(":")
@@ -2594,6 +2638,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn environment_posix_probe_retries_when_stdin_is_consumed() -> Result<()> {
+        let socket = smol::block_on(SshSocket::new(
+            SshConnectionOptions::default(),
+            PathBuf::from("/tmp/zed-test.sock"),
+        ))?;
+        let script = RemoteEnvironment::posix_script();
+        let stdin_command = stdin_consuming_remote_shell(&socket.environment_posix_command())?;
+        let argument_command =
+            stdin_consuming_remote_shell(&socket.environment_posix_argument_command(&script))?;
+        let environment = smol::block_on(probe_environment_posix(
+            stdin_command,
+            move || argument_command,
+            &script,
+        ))?;
+        assert_eq!(environment.shell, "/bin/bash");
+        assert_eq!(environment.platform.arch.as_str(), std::env::consts::ARCH);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn version_query_failure_does_not_abort_probe() -> Result<()> {
         let command = if cfg!(target_os = "macos") {
             "sw_vers"
@@ -2716,6 +2781,15 @@ mod tests {
         .join("\0");
         assert_eq!(RemoteEnvironment::parse_windows(&output)?.shell, "cmd.exe");
         Ok(())
+    }
+
+    #[test]
+    fn server_binary_must_print_its_version() {
+        assert!(server_binary_responded(Ok("1.2.3\n".into())));
+        assert!(server_binary_responded(Ok("0123abc\n".into())));
+        assert!(!server_binary_responded(Ok(String::new())));
+        assert!(!server_binary_responded(Ok("\n".into())));
+        assert!(!server_binary_responded(Err(anyhow!("exit status 127"))));
     }
 
     #[test]
@@ -3330,5 +3404,23 @@ mod tests {
             options.ssh_destination_args(),
             ["--", "-oProxyCommand=touch /tmp/pwned"]
         );
+    }
+
+    #[cfg(unix)]
+    fn stdin_consuming_remote_shell(ssh_command: &Command) -> Result<Command> {
+        let remote_command = ssh_command
+            .get_args()
+            .last()
+            .context("Missing remote command")?
+            .to_string_lossy();
+        let mut command = util::command::new_command("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("cat > /dev/null; {remote_command}"))
+            .env("SHELL", "/bin/bash")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Ok(command)
     }
 }
