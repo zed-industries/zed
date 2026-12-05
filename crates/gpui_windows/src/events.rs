@@ -647,59 +647,41 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn retrieve_caret_position(&self) -> Option<POINT> {
+    fn retrieve_caret_position(&self) -> Option<RECT> {
         self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
-            let caret_range = input_handler.selected_text_range(false)?;
-            let caret_position = input_handler.bounds_for_range(caret_range.range)?;
-            Some(POINT {
-                // logical to physical
-                x: (caret_position.origin.x.as_f32() * scale_factor) as i32,
-                y: (caret_position.origin.y.as_f32() * scale_factor) as i32
-                    + ((caret_position.size.height.as_f32() * scale_factor) as i32 / 2),
-            })
+            let caret_bounds = resolve_ime_caret_bounds(
+                input_handler,
+                |handler| handler.marked_text_range(),
+                |handler| handler.selected_text_range(false),
+                |handler, range| handler.bounds_for_range(range),
+            )?;
+            Some(ime_rect_from_bounds(caret_bounds, scale_factor))
         })
     }
 
     fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
-        if let Some(caret_position) = self.retrieve_caret_position() {
-            self.update_ime_position(handle, caret_position);
+        if let Some(caret_rect) = self.retrieve_caret_position() {
+            self.update_ime_position(handle, caret_rect);
         }
         Some(0)
     }
 
-    pub(crate) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
+    pub(crate) fn update_ime_position(&self, handle: HWND, caret_rect: RECT) {
         let Some(ctx) = ImeContext::get(handle) else {
             return;
         };
+        let composition_form = composition_form_from_rect(caret_rect);
+        let candidate_form = candidate_form_from_rect(caret_rect);
         unsafe {
-            ImmSetCompositionWindow(
-                *ctx,
-                &COMPOSITIONFORM {
-                    dwStyle: CFS_POINT,
-                    ptCurrentPos: caret_position,
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .log_err();
+            ImmSetCompositionWindow(*ctx, &composition_form)
+                .ok()
+                .log_err();
 
-            ImmSetCandidateWindow(
-                *ctx,
-                &CANDIDATEFORM {
-                    dwStyle: CFS_CANDIDATEPOS,
-                    ptCurrentPos: caret_position,
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .log_err();
+            ImmSetCandidateWindow(*ctx, &candidate_form).ok().log_err();
         }
     }
 
-    fn update_ime_enabled(&self, handle: HWND) {
-        let ime_enabled = self
-            .with_input_handler(|input_handler| input_handler.query_accepts_text_input())
-            .unwrap_or(false);
+    pub(crate) fn set_ime_enabled(&self, handle: HWND, ime_enabled: bool) {
         if ime_enabled == self.state.ime_enabled.get() {
             return;
         }
@@ -726,6 +708,13 @@ impl WindowsWindowInner {
         }
     }
 
+    fn update_ime_enabled(&self, handle: HWND) {
+        let ime_enabled = self
+            .with_input_handler(|input_handler| input_handler.query_accepts_text_input())
+            .unwrap_or(false);
+        self.set_ime_enabled(handle, ime_enabled);
+    }
+
     fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let ctx = ImeContext::get(handle)?;
         self.handle_ime_composition_inner(*ctx, lparam)
@@ -739,6 +728,7 @@ impl WindowsWindowInner {
             self.with_input_handler(|input_handler| {
                 input_handler.replace_text_in_range(None, "");
             })?;
+            self.state.ime_position_dirty.set(true);
             Some(0)
         } else {
             if lparam & GCS_RESULTSTR.0 > 0 {
@@ -747,19 +737,22 @@ impl WindowsWindowInner {
                     input_handler
                         .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
                 })?;
+                self.state.ime_position_dirty.set(true);
             }
             if lparam & GCS_COMPSTR.0 > 0 {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
-                let caret_pos =
-                    (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
-                        let cursor_pos = retrieve_composition_cursor_position(ctx);
+                let caret_pos = if !comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0 {
+                    retrieve_composition_cursor_position(ctx).map(|cursor_pos| {
                         let pos = if should_use_ime_cursor_position(ctx, cursor_pos) {
-                            cursor_pos
+                            cursor_pos.min(comp_string.len())
                         } else {
                             comp_string.len()
                         };
                         pos..pos
-                    });
+                    })
+                } else {
+                    None
+                };
                 self.with_input_handler(|input_handler| {
                     input_handler.replace_and_mark_text_in_range(
                         None,
@@ -767,6 +760,7 @@ impl WindowsWindowInner {
                         caret_pos,
                     );
                 })?;
+                self.state.ime_position_dirty.set(true);
             }
             if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
                 return Some(0);
@@ -1422,6 +1416,9 @@ impl WindowsWindowInner {
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
+        if self.state.ime_position_dirty.take() && self.state.ime_enabled.get() {
+            self.handle_ime_position(handle);
+        }
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         Some(0)
@@ -1764,13 +1761,80 @@ fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) ->
     }
 }
 
+/// Converts logical caret bounds into a non-empty physical pixel rectangle for IMM32 placement.
+pub(crate) fn ime_rect_from_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> RECT {
+    let left = (bounds.origin.x.as_f32() * scale_factor).round() as i32;
+    let top = (bounds.origin.y.as_f32() * scale_factor).round() as i32;
+    let width = (bounds.size.width.as_f32() * scale_factor).round().max(1.0) as i32;
+    let height = (bounds.size.height.as_f32() * scale_factor)
+        .round()
+        .max(1.0) as i32;
+    RECT {
+        left,
+        top,
+        right: left.saturating_add(width),
+        bottom: top.saturating_add(height),
+    }
+}
+
+fn resolve_ime_caret_bounds<C>(
+    ctx: &mut C,
+    marked_text_range: impl FnOnce(&mut C) -> Option<std::ops::Range<usize>>,
+    selected_text_range: impl FnOnce(&mut C) -> Option<UTF16Selection>,
+    mut bounds_for_range: impl FnMut(&mut C, std::ops::Range<usize>) -> Option<Bounds<Pixels>>,
+) -> Option<Bounds<Pixels>> {
+    if let Some(marked_range) = marked_text_range(ctx) {
+        let caret = marked_range.end;
+        if let Some(bounds) =
+            bounds_for_range(ctx, caret..caret).or_else(|| bounds_for_range(ctx, marked_range))
+        {
+            return Some(bounds);
+        }
+    }
+
+    let selection = selected_text_range(ctx)?;
+    let caret = if selection.reversed {
+        selection.range.start
+    } else {
+        selection.range.end
+    };
+    bounds_for_range(ctx, caret..caret).or_else(|| bounds_for_range(ctx, selection.range))
+}
+
+fn composition_form_from_rect(caret_rect: RECT) -> COMPOSITIONFORM {
+    COMPOSITIONFORM {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: POINT {
+            x: caret_rect.left,
+            y: caret_rect.top,
+        },
+        ..Default::default()
+    }
+}
+
+fn candidate_form_from_rect(caret_rect: RECT) -> CANDIDATEFORM {
+    CANDIDATEFORM {
+        dwStyle: CFS_EXCLUDE,
+        ptCurrentPos: POINT {
+            x: caret_rect.left,
+            y: caret_rect.bottom,
+        },
+        rcArea: caret_rect,
+        ..Default::default()
+    }
+}
+
 #[inline]
-fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
-    unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) as usize }
+fn retrieve_composition_cursor_position(ctx: HIMC) -> Option<usize> {
+    usize::try_from(unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) }).ok()
 }
 
 fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) } as usize;
+    let Ok(attrs_size) =
+        usize::try_from(unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) })
+    else {
+        return false;
+    };
     if attrs_size == 0 {
         return false;
     }
@@ -1856,5 +1920,204 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+#[cfg(test)]
+mod ime_position_tests {
+    use super::{
+        Bounds, CFS_EXCLUDE, CFS_POINT, RECT, UTF16Selection, candidate_form_from_rect,
+        composition_form_from_rect, ime_rect_from_bounds, point, px, resolve_ime_caret_bounds,
+        size,
+    };
+
+    #[test]
+    fn ime_rect_from_bounds_scales_rounds_and_clamps_to_non_empty() {
+        let rect = ime_rect_from_bounds(
+            Bounds {
+                origin: point(px(10.4), px(20.6)),
+                size: size(px(12.2), px(18.4)),
+            },
+            1.5,
+        );
+        assert_eq!(rect.left, 16);
+        assert_eq!(rect.top, 31);
+        assert_eq!(rect.right, 34);
+        assert_eq!(rect.bottom, 59);
+
+        let zero_width_caret = ime_rect_from_bounds(
+            Bounds {
+                origin: point(px(5.0), px(12.0)),
+                size: size(px(0.0), px(20.0)),
+            },
+            1.0,
+        );
+        assert_eq!(zero_width_caret.left, 5);
+        assert_eq!(zero_width_caret.top, 12);
+        assert_eq!(zero_width_caret.right, 6);
+        assert_eq!(zero_width_caret.bottom, 32);
+
+        let subpixel_caret = ime_rect_from_bounds(
+            Bounds {
+                origin: point(px(-10.6), px(-5.4)),
+                size: size(px(0.1), px(0.2)),
+            },
+            1.0,
+        );
+        assert_eq!(subpixel_caret.left, -11);
+        assert_eq!(subpixel_caret.top, -5);
+        assert_eq!(subpixel_caret.right, -10);
+        assert_eq!(subpixel_caret.bottom, -4);
+    }
+
+    #[test]
+    fn ime_forms_anchor_composition_at_top_and_exclude_caret_rect_for_candidates() {
+        let caret_rect = RECT {
+            left: 100,
+            top: 200,
+            right: 112,
+            bottom: 224,
+        };
+
+        let comp = composition_form_from_rect(caret_rect);
+        assert_eq!(comp.dwStyle, CFS_POINT);
+        assert_eq!(comp.ptCurrentPos.x, 100);
+        assert_eq!(comp.ptCurrentPos.y, 200);
+
+        let cand = candidate_form_from_rect(caret_rect);
+        assert_eq!(cand.dwStyle, CFS_EXCLUDE);
+        assert_eq!(cand.ptCurrentPos.x, 100);
+        assert_eq!(cand.ptCurrentPos.y, 224);
+        assert_eq!(cand.rcArea.left, 100);
+        assert_eq!(cand.rcArea.top, 200);
+        assert_eq!(cand.rcArea.right, 112);
+        assert_eq!(cand.rcArea.bottom, 224);
+    }
+
+    #[test]
+    fn resolve_ime_caret_bounds_prefers_marked_end_then_falls_back_to_marked_range() {
+        let expected = Bounds {
+            origin: point(px(40.0), px(10.0)),
+            size: size(px(2.0), px(18.0)),
+        };
+        let mut queried = Vec::new();
+        let mut selection_queried = false;
+
+        let bounds = resolve_ime_caret_bounds(
+            &mut (),
+            |_| Some(2..5),
+            |_| {
+                selection_queried = true;
+                Some(UTF16Selection {
+                    range: 0..1,
+                    reversed: false,
+                })
+            },
+            |_, range| {
+                queried.push(range.clone());
+                (range == (5..5)).then_some(expected)
+            },
+        );
+        assert_eq!(bounds, Some(expected));
+        assert_eq!(queried, vec![5..5]);
+        assert!(!selection_queried);
+
+        // Fall back to the full marked range when zero-width end bounds are unavailable.
+        let mut queried = Vec::new();
+        let bounds = resolve_ime_caret_bounds(
+            &mut (),
+            |_| Some(2..5),
+            |_| None,
+            |_, range| {
+                queried.push(range.clone());
+                (range == (2..5)).then_some(expected)
+            },
+        );
+        assert_eq!(bounds, Some(expected));
+        assert_eq!(queried, vec![5..5, 2..5]);
+    }
+
+    #[test]
+    fn resolve_ime_caret_bounds_uses_active_selection_edge_and_falls_back_to_range() {
+        let expected = Bounds {
+            origin: point(px(16.0), px(24.0)),
+            size: size(px(1.0), px(16.0)),
+        };
+
+        // Forward selection queries its end edge.
+        let mut queried = Vec::new();
+        let bounds = resolve_ime_caret_bounds(
+            &mut (),
+            |_| None,
+            |_| {
+                Some(UTF16Selection {
+                    range: 3..8,
+                    reversed: false,
+                })
+            },
+            |_, range| {
+                queried.push(range.clone());
+                (range == (8..8)).then_some(expected)
+            },
+        );
+        assert_eq!(bounds, Some(expected));
+        assert_eq!(queried, vec![8..8]);
+
+        // Reversed selection queries its start edge.
+        let mut queried = Vec::new();
+        let bounds = resolve_ime_caret_bounds(
+            &mut (),
+            |_| None,
+            |_| {
+                Some(UTF16Selection {
+                    range: 3..8,
+                    reversed: true,
+                })
+            },
+            |_, range| {
+                queried.push(range.clone());
+                (range == (3..3)).then_some(expected)
+            },
+        );
+        assert_eq!(bounds, Some(expected));
+        assert_eq!(queried, vec![3..3]);
+
+        // Fall back to the full selection range when zero-width caret bounds are unavailable.
+        let mut queried = Vec::new();
+        let bounds = resolve_ime_caret_bounds(
+            &mut (),
+            |_| None,
+            |_| {
+                Some(UTF16Selection {
+                    range: 3..8,
+                    reversed: true,
+                })
+            },
+            |_, range| {
+                queried.push(range.clone());
+                (range == (3..8)).then_some(expected)
+            },
+        );
+        assert_eq!(bounds, Some(expected));
+        assert_eq!(queried, vec![3..3, 3..8]);
+
+        // Fall back to selection when marked range yields no bounds.
+        let mut queried = Vec::new();
+        let bounds = resolve_ime_caret_bounds(
+            &mut (),
+            |_| Some(1..4),
+            |_| {
+                Some(UTF16Selection {
+                    range: 2..6,
+                    reversed: false,
+                })
+            },
+            |_, range| {
+                queried.push(range.clone());
+                (range == (6..6)).then_some(expected)
+            },
+        );
+        assert_eq!(bounds, Some(expected));
+        assert_eq!(queried, vec![4..4, 1..4, 6..6]);
     }
 }
