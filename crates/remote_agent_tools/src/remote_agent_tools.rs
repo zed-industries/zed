@@ -143,7 +143,12 @@ impl Server {
         let mut c = Command::new("ssh");
         let home = std::env::var("HOME").unwrap_or_default();
         c.args(["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ConnectTimeout=15"]);
-        match &self.control_path {
+        // The socket disappears when Zed reconnects; fall back to our own key-based connection.
+        let live_socket = self
+            .control_path
+            .as_ref()
+            .filter(|socket| std::path::Path::new(socket.as_str()).exists());
+        match live_socket {
             // Zed's own authenticated connection: never start a new master or authenticate.
             Some(socket) => {
                 c.args(["-o", "ControlMaster=no", "-o", &format!("ControlPath={socket}")]);
@@ -230,6 +235,12 @@ impl Server {
         }
         if o.code != 0 {
             s.push_str(&format!("\n[exit code {}]", o.code));
+        }
+        if o.code == 255 && e.contains("Permission denied") {
+            s.push_str(
+                "\nThe SSH connection needs a password or passphrase that this tool cannot enter. \
+                 Reconnect the project in Zed so it can reuse Zed's own connection.",
+            );
         }
         Ok(s)
     }
