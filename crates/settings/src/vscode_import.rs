@@ -138,6 +138,15 @@ impl VsCodeSettings {
         self.content.get(key).and_then(Value::as_str).and_then(f)
     }
 
+    fn read_bracket_pair_guides_mode(&self, setting: &str) -> Option<BracketPairGuidesMode> {
+        match self.read_value(setting)? {
+            Value::Bool(true) => Some(BracketPairGuidesMode::All),
+            Value::Bool(false) => Some(BracketPairGuidesMode::Disabled),
+            Value::String(mode) if mode == "active" => Some(BracketPairGuidesMode::Active),
+            _ => None,
+        }
+    }
+
     fn read_fonts(&self, key: &str) -> (Option<FontFamilyName>, Option<Vec<FontFamilyName>>) {
         let Some(css_name) = self.content.get(key).and_then(Value::as_str) else {
             return (None, None);
@@ -608,6 +617,13 @@ impl VsCodeSettings {
             indent_guides: skip_default(IndentGuideSettingsContent {
                 enabled: self.read_bool("editor.guides.indentation"),
                 ..Default::default()
+            }),
+            bracket_pair_guides: skip_default(BracketPairGuidesSettingsContent {
+                bracket_pairs: self.read_bracket_pair_guides_mode("editor.guides.bracketPairs"),
+                bracket_pairs_horizontal: self
+                    .read_bracket_pair_guides_mode("editor.guides.bracketPairsHorizontal"),
+                highlight_active_bracket_pair: self
+                    .read_bool("editor.guides.highlightActiveBracketPair"),
             }),
             inlay_hints: None,
             jsx_tag_auto_close: None,
@@ -1631,6 +1647,50 @@ mod tests {
             .all_languages
             .defaults
             .soft_wrap_indent
+    }
+
+    fn imported_bracket_pair_guides(
+        content: &str,
+    ) -> Option<crate::BracketPairGuidesSettingsContent> {
+        VsCodeSettings::from_str(content, VsCodeSettingsSource::VsCode)
+            .unwrap()
+            .settings_content()
+            .project
+            .all_languages
+            .defaults
+            .bracket_pair_guides
+    }
+
+    #[test]
+    fn test_import_bracket_pair_guides() {
+        let settings = imported_bracket_pair_guides(
+            r#"{
+                "editor.guides.bracketPairs": true,
+                "editor.guides.bracketPairsHorizontal": "active",
+                "editor.guides.highlightActiveBracketPair": false
+            }"#,
+        )
+        .expect("bracket pair guide settings should be imported");
+        assert_eq!(settings.bracket_pairs, Some(BracketPairGuidesMode::All));
+        assert_eq!(
+            settings.bracket_pairs_horizontal,
+            Some(BracketPairGuidesMode::Active)
+        );
+        assert_eq!(settings.highlight_active_bracket_pair, Some(false));
+
+        // `"active"` maps to the same tri-state mode.
+        let settings =
+            imported_bracket_pair_guides(r#"{ "editor.guides.bracketPairs": "active" }"#).unwrap();
+        assert_eq!(settings.bracket_pairs, Some(BracketPairGuidesMode::Active));
+        assert_eq!(settings.bracket_pairs_horizontal, None);
+        assert_eq!(settings.highlight_active_bracket_pair, None);
+
+        // Unsupported values are ignored instead of imported as defaults.
+        assert_eq!(
+            imported_bracket_pair_guides(r#"{ "editor.guides.bracketPairs": "invalid" }"#),
+            None
+        );
+        assert_eq!(imported_bracket_pair_guides("{}"), None);
     }
 
     #[test]

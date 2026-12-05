@@ -16,7 +16,7 @@ use itertools::Itertools;
 use settings::{DelayMs, DocumentFoldingRanges, DocumentSymbols, IntoGpui, SemanticTokens};
 
 pub use settings::{
-    AutoIndentMode, CompletionSettingsContent, ConfiguredLanguageServer,
+    AutoIndentMode, BracketPairGuidesMode, CompletionSettingsContent, ConfiguredLanguageServer,
     EditPredictionDataCollectionChoice, EditPredictionPromptFormatContent, EditPredictionProvider,
     EditPredictionsMode, FormatOnSave, Formatter, FormatterList, InlayHintKind,
     LanguageSettingsContent, LineEndingSetting, LspInsertMode, REST_OF_LANGUAGE_SERVERS,
@@ -79,6 +79,8 @@ pub struct LanguageSettings {
     pub wrap_guides: Vec<usize>,
     /// Indent guide related settings.
     pub indent_guides: IndentGuideSettings,
+    /// Bracket pair guide related settings.
+    pub bracket_pair_guides: BracketPairGuidesSettings,
     /// Whether or not to perform a buffer format before saving.
     pub format_on_save: FormatOnSave,
     /// Whether or not to remove any trailing whitespace from lines of a buffer
@@ -250,6 +252,26 @@ impl IndentGuideSettings {
             self.line_width
         };
         Some(width.clamp(1, 10))
+    }
+}
+
+/// The settings for bracket pair guides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BracketPairGuidesSettings {
+    /// Which vertical bracket pair guides are shown.
+    pub bracket_pairs: BracketPairGuidesMode,
+    /// Which horizontal bracket pair guides are shown.
+    ///
+    /// Ignored when [`Self::bracket_pairs`] is [`BracketPairGuidesMode::Disabled`].
+    pub bracket_pairs_horizontal: BracketPairGuidesMode,
+    /// Whether the bracket pair containing the cursor is highlighted.
+    pub highlight_active_bracket_pair: bool,
+}
+
+impl BracketPairGuidesSettings {
+    /// Returns whether any bracket pair guide should be rendered.
+    pub fn is_enabled(&self) -> bool {
+        self.bracket_pairs != BracketPairGuidesMode::Disabled
     }
 }
 
@@ -835,6 +857,7 @@ impl settings::Settings for AllLanguageSettings {
             let completions = settings.completions.unwrap();
             let prettier = settings.prettier.unwrap();
             let indent_guides = settings.indent_guides.unwrap();
+            let bracket_pair_guides = settings.bracket_pair_guides.unwrap();
             let tasks = settings.tasks.unwrap();
             let whitespace_map = settings.whitespace_map.unwrap();
 
@@ -852,6 +875,13 @@ impl settings::Settings for AllLanguageSettings {
                     active_line_width: indent_guides.active_line_width.unwrap(),
                     coloring: indent_guides.coloring.unwrap(),
                     background_coloring: indent_guides.background_coloring.unwrap(),
+                },
+                bracket_pair_guides: BracketPairGuidesSettings {
+                    bracket_pairs: bracket_pair_guides.bracket_pairs.unwrap(),
+                    bracket_pairs_horizontal: bracket_pair_guides.bracket_pairs_horizontal.unwrap(),
+                    highlight_active_bracket_pair: bracket_pair_guides
+                        .highlight_active_bracket_pair
+                        .unwrap(),
                 },
                 format_on_save: settings.format_on_save.unwrap(),
                 remove_trailing_whitespace_on_save: settings
