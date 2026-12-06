@@ -1,6 +1,8 @@
 mod preview;
 mod repl_menu;
 
+use std::rc::Rc;
+
 use agent_settings::AgentSettings;
 use editor::actions::{
     AddSelectionAbove, AddSelectionBelow, CodeActionSource, DuplicateLineDown, GoToDiagnostic,
@@ -10,6 +12,7 @@ use editor::actions::{
 };
 use editor::code_context_menus::{CodeContextMenu, ContextMenuOrigin};
 use editor::{Editor, EditorSettings};
+use file_preview::{FilePreviewHandle, ViewMode, file_preview_for_item};
 use gpui::{
     Action, Anchor, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, ParentElement, Render, Styled, Subscription, WeakEntity, Window, anchored,
@@ -36,6 +39,7 @@ const MAX_CODE_ACTION_MENU_LINES: u32 = 16;
 
 pub struct QuickActionBar {
     _inlay_hints_enabled_subscription: Option<Subscription>,
+    _file_preview_subscription: Option<Subscription>,
     _ai_settings_subscription: Subscription,
     active_item: Option<Box<dyn ItemHandle>>,
     buffer_search_bar: Entity<BufferSearchBar>,
@@ -67,6 +71,7 @@ impl QuickActionBar {
 
         let mut this = Self {
             _inlay_hints_enabled_subscription: None,
+            _file_preview_subscription: None,
             _ai_settings_subscription: ai_settings_subscription,
             active_item: None,
             buffer_search_bar,
@@ -81,10 +86,17 @@ impl QuickActionBar {
         this
     }
 
-    fn active_editor(&self) -> Option<Entity<Editor>> {
-        self.active_item
-            .as_ref()
-            .and_then(|item| item.downcast::<Editor>())
+    // Not `act_as::<Editor>`: many views (project search, diffs, diagnostics) expose an inner
+    // editor that way and must keep the bar hidden. File preview views opt in explicitly.
+    fn active_editor(&self, cx: &App) -> Option<Entity<Editor>> {
+        let item = self.active_item.as_ref()?;
+        item.downcast::<Editor>().or_else(|| {
+            file_preview_for_item(item.as_ref(), cx).map(|file_preview| file_preview.editor(cx))
+        })
+    }
+
+    fn active_file_preview(&self, cx: &App) -> Option<Rc<dyn FilePreviewHandle>> {
+        file_preview_for_item(self.active_item.as_ref()?.as_ref(), cx)
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -92,13 +104,13 @@ impl QuickActionBar {
         if new_show != self.show {
             self.show = new_show;
             cx.emit(ToolbarItemEvent::ChangeLocation(
-                self.get_toolbar_item_location(),
+                self.get_toolbar_item_location(cx),
             ));
         }
     }
 
-    fn get_toolbar_item_location(&self) -> ToolbarItemLocation {
-        if self.show && self.active_editor().is_some() {
+    fn get_toolbar_item_location(&self, cx: &App) -> ToolbarItemLocation {
+        if self.show && self.active_editor(cx).is_some() {
             ToolbarItemLocation::PrimaryRight
         } else {
             ToolbarItemLocation::Hidden
@@ -108,9 +120,14 @@ impl QuickActionBar {
 
 impl Render for QuickActionBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(editor) = self.active_editor() else {
+        let Some(editor) = self.active_editor(cx) else {
             return div().id("empty quick action bar");
         };
+        // The editor actions don't apply to a rendering. Their buttons stay in place, disabled,
+        // so that switching modes doesn't move the mode switcher.
+        let editor_hidden = self
+            .active_file_preview(cx)
+            .is_some_and(|file_preview| file_preview.mode(cx) == ViewMode::Rendered);
 
         let supports_inlay_hints = editor.update(cx, |editor, cx| editor.supports_inlay_hints(cx));
         let supports_semantic_tokens =
@@ -158,6 +175,7 @@ impl Render for QuickActionBar {
                     }
                 },
             )
+            .disabled(editor_hidden)
         });
 
         let assistant_button = QuickActionBarButton::new(
@@ -170,7 +188,8 @@ impl Render for QuickActionBar {
             move |_, window, cx| {
                 window.dispatch_action(Box::new(InlineAssist::default()), cx);
             },
-        );
+        )
+        .disabled(editor_hidden);
 
         let code_actions_dropdown = code_action_enabled.then(|| {
             let is_deployed = {
@@ -194,7 +213,7 @@ impl Render for QuickActionBar {
                     IconButton::new("toggle_code_actions_icon", IconName::BoltOutlined)
                         .icon_size(IconSize::Small)
                         .style(ButtonStyle::Subtle)
-                        .disabled(!has_available_code_actions)
+                        .disabled(editor_hidden || !has_available_code_actions)
                         .toggle_state(is_deployed)
                         .when(!is_deployed, |this| {
                             this.when(has_available_code_actions, |this| {
@@ -266,6 +285,7 @@ impl Render for QuickActionBar {
                     IconButton::new("toggle_editor_selections_icon", IconName::CursorIBeam)
                         .icon_size(IconSize::Small)
                         .style(ButtonStyle::Subtle)
+                        .disabled(editor_hidden)
                         .toggle_state(self.toggle_selections_handle.is_deployed()),
                     Tooltip::text("Selection Controls"),
                 )
@@ -344,6 +364,7 @@ impl Render for QuickActionBar {
                 .trigger_with_tooltip(
                     IconButton::new("toggle_editor_settings_icon", IconName::Filter)
                         .icon_size(IconSize::Small)
+                        .disabled(editor_hidden)
                         .toggle_state(self.toggle_settings_handle.is_deployed()),
                     Tooltip::text("Editor Controls"),
                 )
@@ -732,6 +753,7 @@ struct QuickActionBarButton {
     id: ElementId,
     icon: IconName,
     toggled: bool,
+    disabled: bool,
     action: Box<dyn Action>,
     focus_handle: FocusHandle,
     tooltip: SharedString,
@@ -752,11 +774,17 @@ impl QuickActionBarButton {
             id: id.into(),
             icon,
             toggled,
+            disabled: false,
             action,
             focus_handle,
             tooltip: tooltip.into(),
             on_click: Box::new(on_click),
         }
+    }
+
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 }
 
@@ -769,6 +797,7 @@ impl RenderOnce for QuickActionBarButton {
             .icon_size(IconSize::Small)
             .style(ButtonStyle::Subtle)
             .toggle_state(self.toggled)
+            .disabled(self.disabled)
             .tooltip(move |_window, cx| {
                 Tooltip::for_action_in(tooltip.clone(), &*action, &self.focus_handle, cx)
             })
@@ -784,10 +813,19 @@ impl ToolbarItemView for QuickActionBar {
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
         self.active_item = active_pane_item.map(ItemHandle::boxed_clone);
-        if let Some(active_item) = active_pane_item {
+        self._file_preview_subscription = self.active_file_preview(cx).map(|file_preview| {
+            let quick_action_bar = cx.weak_entity();
+            file_preview.observe(
+                Box::new(move |cx| {
+                    quick_action_bar.update(cx, |_, cx| cx.notify()).ok();
+                }),
+                cx,
+            )
+        });
+        if active_pane_item.is_some() {
             self._inlay_hints_enabled_subscription.take();
 
-            if let Some(editor) = active_item.downcast::<Editor>() {
+            if let Some(editor) = self.active_editor(cx) {
                 let (
                     mut inlay_hints_enabled,
                     mut supports_inlay_hints,
@@ -824,6 +862,6 @@ impl ToolbarItemView for QuickActionBar {
                     }));
             }
         }
-        self.get_toolbar_item_location()
+        self.get_toolbar_item_location(cx)
     }
 }
