@@ -2137,7 +2137,29 @@ impl Editor {
                                         && (buffer.chars_at(after_pair).next().is_none()
                                             || pair_enabled_at(after_pair))
                                 };
-                                if enabled || (enabled_before_pair() && enabled_after_pair()) {
+                                // A quote pair must be the delimiters of a string node, not literal
+                                // text such as a template-string fragment next to a substitution.
+                                let is_delimiter_pair = || {
+                                    let pair_end = caret + pair.end.len();
+                                    pair.start != pair.end
+                                        || buffer
+                                            .syntax_ancestor(pair_start..pair_end)
+                                            .and_then(|(ancestor, _)| {
+                                                ancestor.descendant_for_byte_range(
+                                                    pair_start.0,
+                                                    pair_end.0,
+                                                )
+                                            })
+                                            .is_some_and(|node| {
+                                                node.byte_range() == (pair_start.0..pair_end.0)
+                                                    && node.child_count() > 0
+                                            })
+                                };
+                                if enabled
+                                    || (is_delimiter_pair()
+                                        && enabled_before_pair()
+                                        && enabled_after_pair())
+                                {
                                     selection.start -= pair_start_len;
                                     selection.end += pair.end.len();
 

@@ -18945,6 +18945,27 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_tsx(cx: &m
     });
     cx.assert_editor_state(&r#"const a = `aˇ"`;"#);
 
+    // Quotes that are template-string text next to a substitution are not delimiters.
+    cx.set_state(&r#"const a = `${1}"ˇ"${2}`;"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"const a = `${1}ˇ"${2}`;"#);
+
+    // Quotes that are the only content of a template string are text: one quote is removed.
+    cx.set_state(&r#"const a = `"ˇ"`;"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"const a = `ˇ"`;"#);
+
+    // A real empty string inside a substitution is code: both quotes are removed.
+    cx.set_state(&r#"const a = `${"ˇ"}`;"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"const a = `${ˇ}`;"#);
+
     // Empty string as a type argument is code: both quotes are removed.
     cx.set_state(&r#"let a: Array<"ˇ">;"#);
     cx.update_editor(|editor, window, cx| {
