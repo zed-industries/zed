@@ -41,6 +41,37 @@ pub use util::{
     resolve_canonical,
 };
 
+/// Filesystem access set by a matching ordered rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderedPathAccess {
+    Hidden,
+    ReadOnly,
+    ReadWrite,
+}
+
+/// A rule in an ordered filesystem policy. The last matching rule wins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderedPathRule {
+    pub path: HostFilesystemLocation,
+    pub matching: OrderedPathMatch,
+    pub access: OrderedPathAccess,
+}
+
+/// How an ordered rule matches relative to its captured path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrderedPathMatch {
+    /// Matches the captured path and its descendants.
+    Subtree,
+    /// Matches a descendant name (ASCII case-insensitive) and its subtree.
+    DescendantName(ProtectedFileName),
+    /// Matches descendants with this prefix, except when followed by exactly
+    /// `excluded_suffix`, which must be a nonempty ASCII alphanumeric string.
+    DescendantNamePrefix {
+        prefix: ProtectedFileName,
+        excluded_suffix: String,
+    },
+}
+
 /// A path *inside the sandbox* — i.e. where a host location is exposed in the
 /// sandboxed process's view of the filesystem (for example, a bind-mount
 /// destination on Linux).
@@ -749,6 +780,8 @@ pub struct Sandbox {
     validation_fd_sender: Option<linux_bubblewrap::ValidationFdSender>,
     #[cfg(target_os = "macos")]
     seatbelt_config: Option<macos_seatbelt::SeatbeltConfigFile>,
+    #[cfg(target_os = "macos")]
+    ordered_paths: Vec<OrderedPathRule>,
 }
 
 impl Sandbox {
@@ -898,7 +931,52 @@ impl Sandbox {
             validation_fd_sender: None,
             #[cfg(target_os = "macos")]
             seatbelt_config: None,
+            #[cfg(target_os = "macos")]
+            ordered_paths: Vec::new(),
         })
+    }
+
+    /// Creates a macOS sandbox with an ordered filesystem policy.
+    ///
+    /// Unmatched paths use the platform's default of readable but not writable.
+    /// Pass a rule for `/` first to change that default. Each rule sets both read
+    /// and write access, so a read-only rule also revokes an earlier write allow.
+    /// The sandbox also denies moving ancestors of a still-restricted path.
+    /// Independent policies cannot be composed by concatenating their rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::UnsupportedPolicy`] on other platforms.
+    pub fn with_ordered_paths(
+        rules: Vec<OrderedPathRule>,
+        network: SandboxNetPolicy,
+        allowed_unix_sockets: Vec<HostFilesystemLocation>,
+        network_events: Option<UnboundedSender<ProxyEvent>>,
+    ) -> Result<Self, SandboxError> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut sandbox = Self::new(SandboxPolicy {
+                fs: SandboxFsPolicy::Restricted {
+                    writable_paths: Vec::new(),
+                    protected_paths: Vec::new(),
+                    protected_file_names: Vec::new(),
+                    paths_disallowing_reads: Vec::new(),
+                    paths_allowing_reads: Vec::new(),
+                },
+                network,
+                allowed_unix_sockets,
+            })?;
+            sandbox.ordered_paths = rules;
+            sandbox.network_events = network_events;
+            Ok(sandbox)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            drop((rules, network, allowed_unix_sockets, network_events));
+            Err(SandboxError::UnsupportedPolicy(
+                "ordered filesystem rules require the macOS sandbox".to_string(),
+            ))
+        }
     }
 
     /// Like [`Sandbox::new`], but also forward every event of the network
@@ -1222,7 +1300,7 @@ impl Sandbox {
             .map(HostFilesystemLocation::macos_canonical_path)
             .collect();
 
-        let (program, args, config) = macos_seatbelt::wrap_invocation(
+        let (program, args, config) = macos_seatbelt::wrap_invocation_with_paths(
             &command.program,
             &command.args,
             &writable,
@@ -1233,6 +1311,7 @@ impl Sandbox {
             &allowed_unix_sockets,
             allowed_tcp_ports,
             permissions,
+            &self.ordered_paths,
         )
         .map_err(map_anyhow_error)?;
         // Keep the temporary Seatbelt policy file alive for the command's life.
@@ -2185,6 +2264,65 @@ mod tests {
                 false
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ordered_paths_restore_read_without_restoring_write() {
+        let directory = tempfile::tempdir().expect("create root dir");
+        let root = directory.path();
+        let hidden = root.join("hidden");
+        let exception = hidden.join("exception");
+        std::fs::create_dir_all(&exception).expect("create exception directory");
+        for path in [
+            hidden.join("peer"),
+            exception.join("file"),
+            exception.join("hidden"),
+        ] {
+            std::fs::write(path, "data").expect("create test file");
+        }
+        let mut sandbox = Sandbox::with_ordered_paths(
+            [
+                (root.to_path_buf(), OrderedPathAccess::ReadWrite),
+                (hidden, OrderedPathAccess::Hidden),
+                (exception.clone(), OrderedPathAccess::ReadOnly),
+                (exception.join("hidden"), OrderedPathAccess::Hidden),
+            ]
+            .into_iter()
+            .map(|(path, access)| OrderedPathRule {
+                path: location(&path),
+                matching: OrderedPathMatch::Subtree,
+                access,
+            })
+            .collect(),
+            SandboxNetPolicy::Blocked,
+            Vec::new(),
+            None,
+        )
+        .expect("create sandbox");
+        let output = run_shell(
+            &mut sandbox,
+            &format!(
+                "cd '{}' &&
+                 cat hidden/exception/file &&
+                 ! cat hidden/peer &&
+                 ! cat hidden/exception/hidden &&
+                 ! (echo write >> hidden/exception/file) &&
+                 echo write > writable",
+                root.display(),
+            ),
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"data");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn ordered_paths_reject_unsupported_platforms() {
+        assert!(matches!(
+            Sandbox::with_ordered_paths(Vec::new(), SandboxNetPolicy::Blocked, Vec::new(), None),
+            Err(SandboxError::UnsupportedPolicy(_))
+        ));
     }
 
     fn location(path: &Path) -> HostFilesystemLocation {

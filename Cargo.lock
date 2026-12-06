@@ -2350,6 +2350,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -3301,7 +3302,6 @@ dependencies = [
  "menu",
  "multi_buffer",
  "nanoid",
- "node_runtime",
  "notifications",
  "parking_lot",
  "pretty_assertions",
@@ -3514,7 +3514,6 @@ dependencies = [
  "gpui_platform",
  "language",
  "log",
- "node_runtime",
  "notifications",
  "project",
  "release_channel",
@@ -3697,6 +3696,7 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "node_runtime",
  "parking_lot",
  "paths",
@@ -4318,6 +4318,7 @@ dependencies = [
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
+ "serdect",
  "subtle",
  "zeroize",
 ]
@@ -4340,6 +4341,16 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "getrandom 0.4.1",
  "hybrid-array",
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "crypto-primes"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
+dependencies = [
+ "crypto-bigint",
  "rand_core 0.10.1",
 ]
 
@@ -4495,7 +4506,7 @@ dependencies = [
  "http_client",
  "language",
  "log",
- "node_runtime",
+ "managed_resources",
  "parking_lot",
  "paths",
  "proto",
@@ -4536,6 +4547,7 @@ dependencies = [
  "http_client",
  "language",
  "log",
+ "managed_resources",
  "node_runtime",
  "paths",
  "serde_json",
@@ -5027,6 +5039,7 @@ dependencies = [
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -5326,8 +5339,8 @@ dependencies = [
  "languages",
  "log",
  "lsp",
+ "managed_resources",
  "menu",
- "node_runtime",
  "ollama",
  "open_ai",
  "parking_lot",
@@ -5394,7 +5407,7 @@ dependencies = [
  "languages",
  "libc",
  "log",
- "node_runtime",
+ "managed_resources",
  "open_ai",
  "paths",
  "pretty_assertions",
@@ -5406,7 +5419,6 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
- "shellexpand",
  "similar",
  "smol",
  "sqlez",
@@ -5418,7 +5430,6 @@ dependencies = [
  "toml 0.9.8",
  "util",
  "wasmtime",
- "watch",
  "workspace",
  "zeta_prompt",
 ]
@@ -5976,7 +5987,7 @@ dependencies = [
  "language_model",
  "language_models",
  "languages",
- "node_runtime",
+ "managed_resources",
  "paths",
  "project",
  "prompt_store",
@@ -5985,12 +5996,10 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
- "shellexpand",
  "terminal_view",
  "theme",
  "theme_settings",
  "util",
- "watch",
 ]
 
 [[package]]
@@ -6157,6 +6166,7 @@ dependencies = [
  "language_extension",
  "log",
  "lsp",
+ "managed_resources",
  "moka",
  "node_runtime",
  "parking_lot",
@@ -7468,7 +7478,6 @@ dependencies = [
  "backtrace",
  "bench_metrics",
  "bitflags 2.13.1",
- "chrono",
  "criterion",
  "derive_more",
  "dioxus-cli-config",
@@ -7491,6 +7500,7 @@ dependencies = [
  "image",
  "inventory",
  "itertools 0.14.0",
+ "jiff",
  "libc",
  "log",
  "lyon_extra",
@@ -7576,6 +7586,22 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
  "zed-font-kit",
+]
+
+[[package]]
+name = "gpui_d3d11"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "etagere",
+ "gpui",
+ "gpui_util",
+ "image",
+ "itertools 0.14.0",
+ "log",
+ "parking_lot",
+ "windows 0.62.2",
+ "windows-registry 0.6.1",
 ]
 
 [[package]]
@@ -7789,6 +7815,7 @@ dependencies = [
  "raw-window-handle",
  "smallvec",
  "swash",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-segmentation",
  "web-sys",
@@ -7804,9 +7831,9 @@ dependencies = [
  "accesskit_windows",
  "anyhow",
  "dunce",
- "etagere",
  "futures 0.3.34",
  "gpui",
+ "gpui_d3d11",
  "gpui_util",
  "image",
  "itertools 0.14.0",
@@ -9175,10 +9202,12 @@ checksum = "be1f93b8b1eb69c77f24bbb0afdf66f54b632ee39af40ca21c4365a1d7347e49"
 dependencies = [
  "jiff-static",
  "jiff-tzdb-platform",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde",
+ "wasm-bindgen",
  "windows-sys 0.59.0",
 ]
 
@@ -9335,6 +9364,7 @@ dependencies = [
  "feature_flags",
  "fs",
  "gpui",
+ "jsonschema",
  "language",
  "parking_lot",
  "paths",
@@ -9923,14 +9953,17 @@ dependencies = [
  "globset",
  "gpui",
  "grammars",
+ "http_client",
  "indoc",
  "itertools 0.14.0",
  "json_schema_store",
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "node_runtime",
  "parking_lot",
+ "paths",
  "pet",
  "pet-conda",
  "pet-core",
@@ -10650,6 +10683,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
+name = "managed_resources"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures 0.3.34",
+ "gpui",
+ "semver",
+ "serde",
+ "serde_json",
+ "settings",
+ "settings_content",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "manatee"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10686,9 +10734,9 @@ dependencies = [
  "languages",
  "linkify",
  "log",
+ "managed_resources",
  "markup5ever_rcdom",
  "mermaid_render",
- "node_runtime",
  "pulldown-cmark 0.13.6",
  "settings",
  "smallvec",
@@ -11478,12 +11526,16 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures 0.3.34",
+ "gpui",
  "http_client",
  "log",
+ "managed_resources",
  "paths",
  "semver",
  "serde",
  "serde_json",
+ "settings",
+ "shellexpand",
  "smol",
  "tempfile",
  "thiserror 2.0.21",
@@ -13701,6 +13753,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkcs1"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
+dependencies = [
+ "der 0.8.3",
+ "spki 0.8.1",
+]
+
+[[package]]
 name = "pkcs8"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13938,6 +14000,7 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "node_runtime",
  "parking_lot",
  "paths",
@@ -14161,6 +14224,7 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "markdown",
  "node_runtime",
  "parking_lot",
@@ -14222,14 +14286,13 @@ dependencies = [
  "gpui_platform",
  "http_client",
  "language",
- "node_runtime",
+ "managed_resources",
  "project",
  "release_channel",
  "remote",
  "rpassword",
  "semver",
  "settings",
- "watch",
 ]
 
 [[package]]
@@ -15076,7 +15139,6 @@ dependencies = [
  "language",
  "log",
  "menu",
- "node_runtime",
  "open_path_prompt",
  "ordered-float 5.5.0",
  "paths",
@@ -15325,8 +15387,8 @@ dependencies = [
  "libc",
  "log",
  "lsp",
+ "managed_resources",
  "net",
- "node_runtime",
  "paths",
  "pretty_assertions",
  "project",
@@ -15354,7 +15416,6 @@ dependencies = [
  "unindent",
  "util",
  "uuid",
- "watch",
  "workspace",
  "worktree",
  "zlog",
@@ -15678,15 +15739,15 @@ dependencies = [
  "base64 0.22.1",
  "collections",
  "futures 0.3.34",
+ "getrandom 0.4.1",
  "gpui",
  "gpui_util",
  "parking_lot",
  "proto",
  "rand 0.9.4",
- "rsa",
+ "rsa 0.10.0",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "strum 0.28.0",
  "tracing",
  "zlog",
@@ -15704,12 +15765,33 @@ dependencies = [
  "num-bigint-dig 0.8.6",
  "num-integer",
  "num-traits",
- "pkcs1",
+ "pkcs1 0.7.5",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "signature 2.2.0",
  "spki 0.7.3",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rsa"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
+dependencies = [
+ "const-oid 0.10.3",
+ "crypto-bigint",
+ "crypto-common 0.2.2",
+ "crypto-primes",
+ "digest 0.11.3",
+ "hmac 0.13.0",
+ "pkcs1 0.8.0",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha2 0.11.1",
+ "signature 3.0.0",
+ "spki 0.8.1",
  "zeroize",
 ]
 
@@ -16037,7 +16119,6 @@ version = "0.1.0"
 dependencies = [
  "async-task",
  "backtrace",
- "chrono",
  "flume 0.12.0",
  "futures 0.3.34",
  "parking_lot",
@@ -16881,7 +16962,6 @@ dependencies = [
  "language_model",
  "log",
  "menu",
- "node_runtime",
  "notifications",
  "platform_title_bar",
  "pretty_assertions",
@@ -17410,7 +17490,7 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "rand 0.8.6",
- "rsa",
+ "rsa 0.9.10",
  "serde",
  "sha1 0.10.6",
  "sha2 0.10.9",
@@ -18124,10 +18204,11 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.15.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c8480887e8803986d96a7173729565520d4bbb721ad6b7ad6941a22897207aa"
+checksum = "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b"
 dependencies = [
+ "rustc-hash 2.1.3",
  "serde",
  "slotmap",
  "smallvec",
@@ -18190,8 +18271,8 @@ dependencies = [
  "itertools 0.14.0",
  "language",
  "languages",
+ "managed_resources",
  "menu",
- "node_runtime",
  "picker",
  "project",
  "serde_json",
@@ -22236,10 +22317,11 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "markdown",
  "menu",
- "node_runtime",
  "parking_lot",
+ "paths",
  "postage",
  "pretty_assertions",
  "project",
@@ -22723,7 +22805,7 @@ dependencies = [
 
 [[package]]
 name = "zed"
-version = "1.32.0"
+version = "1.33.0"
 dependencies = [
  "acp_thread",
  "acp_tools",
@@ -22812,6 +22894,7 @@ dependencies = [
  "log",
  "lsp_command_selector",
  "lsp_locations",
+ "managed_resources",
  "markdown",
  "markdown_preview",
  "menu",
@@ -22819,7 +22902,6 @@ dependencies = [
  "mimalloc",
  "miniprofiler_ui",
  "nix 0.30.1",
- "node_runtime",
  "notifications",
  "onboarding",
  "outline",
@@ -22854,7 +22936,6 @@ dependencies = [
  "settings",
  "settings_profile_selector",
  "settings_ui",
- "shellexpand",
  "sidebar",
  "smol",
  "snippet_provider",
@@ -22886,7 +22967,6 @@ dependencies = [
  "uuid",
  "vim",
  "vim_mode_setting",
- "watch",
  "web_search",
  "web_search_providers",
  "which_key",

@@ -4273,6 +4273,12 @@ impl Thread {
         self.pending_title_generation.is_some()
     }
 
+    pub fn cancel_title_generation(&mut self, cx: &mut Context<Self>) {
+        if self.pending_title_generation.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn has_failed_title_generation(&self) -> bool {
         self.title_generation_error.is_some()
     }

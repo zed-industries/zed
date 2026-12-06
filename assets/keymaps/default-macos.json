@@ -1099,6 +1099,7 @@
     "context": "ProjectPanel && not_editing",
     "use_key_equivalents": true,
     "bindings": {
+      "cmd-y": "project_panel::QuickLook",
       "space": "project_panel::Open",
     },
   },

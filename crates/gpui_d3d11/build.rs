@@ -6,9 +6,12 @@ use std::{env, fs, path::PathBuf};
 ///
 /// On Windows they are compiled with `fxc.exe`. Other hosts (e.g. cross-compiling
 /// with `cargo-xwin`) have no `fxc.exe`, so set `GPUI_SHADERS_BYTES` to the
-/// `shaders_bytes.rs` produced by a Windows build from the same `shaders.hlsl`.
+/// `shaders_bytes.rs` produced by a Windows build with the same HLSL sources.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/shaders.hlsl");
+    println!("cargo:rerun-if-changed=src/alpha_correction.hlsl");
+    println!("cargo:rerun-if-env-changed=GPUI_FXC_PATH");
     println!("cargo:rerun-if-env-changed=GPUI_SHADERS_BYTES");
 
     let targets_windows = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
@@ -31,7 +34,8 @@ fn main() {
     #[cfg(not(windows))]
     panic!(
         "Release builds for Windows compile shaders with fxc.exe, which only runs on Windows. \
-         Set GPUI_SHADERS_BYTES to a shaders_bytes.rs taken from a Windows build's OUT_DIR."
+         Set GPUI_SHADERS_BYTES to the shaders_bytes.rs from gpui_d3d11's OUT_DIR \
+         in a Windows release build."
     );
 }
 
@@ -49,12 +53,8 @@ mod shader_compilation {
             PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/shaders.hlsl");
         let out_dir = std::env::var("OUT_DIR").unwrap();
 
-        println!("cargo:rerun-if-changed={}", shader_path.display());
-
-        // Check if fxc.exe is available
         let fxc_path = find_fxc_compiler();
 
-        // Define all modules
         let modules = [
             "quad",
             "opaque_quad",
