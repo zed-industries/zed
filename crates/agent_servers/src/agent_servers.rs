@@ -114,23 +114,85 @@ impl dyn AgentServer {
 pub fn load_proxy_env(cx: &mut App) -> HashMap<String, String> {
     let proxy_url = cx
         .read_global(|settings: &SettingsStore, _| settings.get::<ProxySettings>(None).proxy_url());
+    let no_proxy = read_no_proxy_from_env();
+    proxy_environment(
+        proxy_url.as_ref().map(|url| url.as_str()),
+        no_proxy.as_deref(),
+    )
+}
+
+fn proxy_environment(proxy_url: Option<&str>, no_proxy: Option<&str>) -> HashMap<String, String> {
     let mut env = HashMap::default();
 
-    if let Some(proxy_url) = &proxy_url {
-        let env_var = if proxy_url.scheme() == "https" {
-            "HTTPS_PROXY"
-        } else {
-            "HTTP_PROXY"
-        };
-        env.insert(env_var.to_owned(), proxy_url.to_string());
+    if let Some(proxy_url) = proxy_url {
+        for env_var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            env.insert(env_var.to_owned(), proxy_url.to_owned());
+        }
     }
 
-    if let Some(no_proxy) = read_no_proxy_from_env() {
-        env.insert("NO_PROXY".to_owned(), no_proxy);
+    if let Some(no_proxy) = no_proxy {
+        for env_var in ["NO_PROXY", "no_proxy"] {
+            env.insert(env_var.to_owned(), no_proxy.to_owned());
+        }
     } else if proxy_url.is_some() {
         // We sometimes need local MCP servers that we don't want to proxy
-        env.insert("NO_PROXY".to_owned(), "localhost,127.0.0.1".to_owned());
+        for env_var in ["NO_PROXY", "no_proxy"] {
+            env.insert(env_var.to_owned(), "localhost,127.0.0.1".to_owned());
+        }
     }
 
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proxy_environment;
+
+    #[test]
+    fn proxy_environment_sets_all_proxy_aliases() {
+        let environment = proxy_environment(Some("http://127.0.0.1:8080"), None);
+
+        for variable in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            assert_eq!(
+                environment.get(variable).map(String::as_str),
+                Some("http://127.0.0.1:8080")
+            );
+        }
+        assert_eq!(
+            environment.get("NO_PROXY").map(String::as_str),
+            Some("localhost,127.0.0.1")
+        );
+        assert_eq!(
+            environment.get("no_proxy").map(String::as_str),
+            Some("localhost,127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn proxy_environment_preserves_no_proxy_aliases() {
+        let environment = proxy_environment(Some("socks5h://127.0.0.1:1080"), Some("example.com"));
+
+        assert_eq!(
+            environment.get("NO_PROXY").map(String::as_str),
+            Some("example.com")
+        );
+        assert_eq!(
+            environment.get("no_proxy").map(String::as_str),
+            Some("example.com")
+        );
+    }
 }
