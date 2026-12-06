@@ -291,11 +291,26 @@ impl DeepSeekLanguageModelProvider {
                 request,
                 &extra_headers,
             );
-            let response = request.await?;
+            let response = match request.await {
+                Ok(response) => response,
+                Err(error) => return Err(completion_error_from_deepseek(error)),
+            };
             Ok(response)
         });
 
         async move { Ok(future.await?.boxed()) }.boxed()
+    }
+}
+
+fn completion_error_from_deepseek(error: anyhow::Error) -> LanguageModelCompletionError {
+    match error.downcast::<deepseek::HttpError>() {
+        Ok(http_error) => LanguageModelCompletionError::from_http_status(
+            PROVIDER_NAME,
+            http_error.status,
+            http_error.message,
+            None,
+        ),
+        Err(error) => error.into(),
     }
 }
 
@@ -756,5 +771,38 @@ mod tests {
             assert_eq!(serde_json::to_value(request)?["max_tokens"], expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn built_in_models_leave_most_of_the_window_for_the_prompt() {
+        for model in [deepseek::Model::V4_1Flash, deepseek::Model::V4Pro] {
+            let effective_input = model
+                .max_token_count()
+                .saturating_sub(model.max_output_tokens().unwrap_or(0));
+            assert!(
+                effective_input >= model.max_token_count() * 95 / 100,
+                "{} reserves too much output space: only {effective_input} of {} tokens are usable for the prompt",
+                model.display_name(),
+                model.max_token_count(),
+            );
+        }
+    }
+
+    #[test]
+    fn context_window_errors_are_classified_as_prompt_too_large() {
+        let error = completion_error_from_deepseek(anyhow::anyhow!(deepseek::HttpError {
+            status: http_client::StatusCode::BAD_REQUEST,
+            message: "maximum context length is 1048576 tokens. However, you requested 1048576 \
+                tokens (664576 in the messages, 384000 in the completion)."
+                .to_string(),
+        }));
+
+        assert!(matches!(
+            error,
+            LanguageModelCompletionError::ProviderRejection {
+                category: language_model::ProviderErrorCategory::PromptTooLarge { .. },
+                ..
+            }
+        ));
     }
 }
