@@ -258,6 +258,22 @@ impl PlatformTextSystem for CosmicTextSystem {
         self.0.read().glyph_for_char(font_id, ch)
     }
 
+    fn font_table(&self, font_id: FontId, tag: &[u8; 4]) -> Option<Vec<u8>> {
+        let state = self.0.read();
+        let font = state.loaded_fonts.get(font_id.0)?;
+        let tag = ttf_parser::Tag::from_bytes(tag);
+        state
+            .font_system
+            .db()
+            .with_face_data(font.font.id(), |data, face_index| {
+                ttf_parser::RawFace::parse(data, face_index)
+                    .ok()?
+                    .table(tag)
+                    .map(|slice| slice.to_vec())
+            })
+            .flatten()
+    }
+
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         self.0.write().raster_bounds(params)
     }
@@ -1559,6 +1575,68 @@ mod tests {
             platform_text_system.0.read().loaded_fonts.len(),
             loaded_font_count
         );
+        Ok(())
+    }
+
+    #[test]
+    fn coalescing_runs_using_font_tables_matches_split_shaping() -> Result<()> {
+        let platform = Arc::new(text_system()?);
+        platform.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let window_text_system =
+            gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform.clone())));
+        let glyphs = |layout: &LineLayout| {
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|glyph| (run.font_id, glyph.id, glyph.index, glyph.position.x))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for (family, is_monospace) in [("Lilex", true), ("IBM Plex Sans", false)] {
+            let font_id = platform.font_id(&gpui::font(family))?;
+            assert!(platform.font_table(font_id, b"GSUB").is_some());
+            for line in [
+                "    let mut result = Vec::with_capacity(items.len()); // -> collect",
+                "fn main() -> Result<(), Error> { x != y && a >= b || c <= d }",
+                "Tea Time: AV To Yo, \"quoted\" <!-- comment --> www 0xFF 10:20 1/2 fi fl",
+            ] {
+                let runs = line
+                    .chars()
+                    .enumerate()
+                    .map(|(index, character)| gpui::TextRun {
+                        len: character.len_utf8(),
+                        font: gpui::font(family),
+                        color: gpui::hsla(index as f32 / 128., 1., 0.5, 1.),
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>();
+                let font_runs = runs
+                    .iter()
+                    .map(|run| FontRun {
+                        font_id,
+                        len: run.len,
+                    })
+                    .collect::<Vec<_>>();
+                let merged =
+                    glyphs(&window_text_system.layout_line(line, gpui::px(14.), &runs, None));
+                let split = glyphs(&platform.layout_line(line, gpui::px(14.), &font_runs));
+                assert_eq!(merged.len(), split.len(), "{family}: {line}");
+                for (merged, split) in merged.into_iter().zip(split) {
+                    assert_eq!(merged.0, split.0, "{family}: {line}");
+                    assert_eq!((merged.1, merged.2), (split.1, split.2), "{family}: {line}");
+                    if is_monospace {
+                        assert!(
+                            (merged.3 - split.3).abs() <= gpui::px(0.01),
+                            "{family}: {line}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

@@ -1686,6 +1686,11 @@ pub trait PlatformTextSystem: Send + Sync {
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>>;
     /// Get the glyph ID for a character.
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId>;
+    /// Returns the raw bytes of an OpenType, TrueType, or Apple AAT font table (such as `b"GSUB"`,
+    /// `b"GDEF"`, or `b"morx"`), if the platform can expose it.
+    fn font_table(&self, _font_id: FontId, _tag: &[u8; 4]) -> Option<Vec<u8>> {
+        None
+    }
     /// Get raster bounds for a glyph.
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>>;
     /// Rasterize a glyph.
