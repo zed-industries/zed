@@ -774,6 +774,19 @@ fn subagent_sessions_referenced_by_tool_calls(
     })
 }
 
+/// Returns true when the unsent prompt of `thread` goes into the draft prompt
+/// store. The native agent keeps the prompt of a thread with messages in its
+/// own thread database. An external agent has no such database, so the store
+/// keeps its prompt for all of its threads.
+fn stores_draft_prompt_in_kvp(thread: &AcpThread) -> bool {
+    thread.is_draft_thread()
+        || thread
+            .connection()
+            .clone()
+            .downcast::<agent::NativeAgentConnection>()
+            .is_none()
+}
+
 fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
     match event {
         AcpThreadEvent::NewEntry
@@ -1509,6 +1522,15 @@ impl ConversationView {
                         if let Some(recovery) = &this.recovery {
                             thread.update(cx, |thread, cx| {
                                 thread.set_draft_prompt(Some(recovery.draft.clone()), cx);
+                            });
+                        } else if resume_session_id.is_some()
+                            && initial_content.is_none()
+                            && thread.read(cx).draft_prompt().is_none()
+                            && stores_draft_prompt_in_kvp(thread.read(cx))
+                            && let Some(draft) = crate::draft_prompt_store::read(this.thread_id, cx)
+                        {
+                            thread.update(cx, |thread, cx| {
+                                thread.set_draft_prompt(Some(draft), cx);
                             });
                         }
                         this.clear_resolved_request_elicitations_for_connection(&connection, cx);
@@ -2462,7 +2484,7 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::PromptUpdated => {
-                if !is_subagent && thread.read(cx).is_draft_thread() {
+                if !is_subagent && stores_draft_prompt_in_kvp(thread.read(cx)) {
                     self.schedule_draft_prompt_persist(cx);
                 }
                 cx.notify();
@@ -2480,7 +2502,7 @@ impl ConversationView {
             let persist = this.update(cx, |this, cx| {
                 let thread = this.root_thread(cx)?;
                 let thread = thread.read(cx);
-                if !thread.is_draft_thread() {
+                if !stores_draft_prompt_in_kvp(thread) {
                     return None;
                 }
                 let snapshot: Vec<acp_v2::ContentBlock> = thread
@@ -5483,6 +5505,81 @@ pub(crate) mod tests {
             assert!(view.message_editor.read(cx).is_empty(cx));
             assert!(view.thread.read(cx).draft_prompt().is_none());
         });
+    }
+
+    #[gpui::test]
+    async fn test_external_agent_unsent_prompt_survives_reload(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let thread_id = conversation_view.read_with(cx, |view, _| view.thread_id);
+        let message_editor = message_editor(&conversation_view, cx);
+
+        // Send one message, so that the thread is no longer a draft.
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Done".into()),
+        )]);
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("First message", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        let session_id = active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
+            assert!(!view.thread.read(cx).is_draft_thread());
+            view.thread.read(cx).session_id().clone()
+        });
+
+        // Type a prompt and do not send it.
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Unsent follow-up", window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(DRAFT_PROMPT_PERSIST_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::draft_prompt_store::read(thread_id, cx)),
+            Some(vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                "Unsent follow-up"
+            ))]),
+        );
+
+        // Load the same thread again, as Zed does after a restart.
+        let (workspace, project) = conversation_view
+            .read_with(cx, |view, _| (view.workspace.clone(), view.project.clone()));
+        let thread_store = cx.update(|_, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+        let restored_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::new(connection.clone())),
+                    connection_store,
+                    Agent::Custom { id: "Test".into() },
+                    Some(session_id),
+                    Some(thread_id),
+                    None,
+                    None,
+                    None,
+                    workspace,
+                    project,
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+
+        let restored_editor =
+            active_thread(&restored_view, cx).read_with(cx, |view, _| view.message_editor.clone());
+        assert_eq!(
+            restored_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "Unsent follow-up"
+        );
     }
 
     #[gpui::test]
