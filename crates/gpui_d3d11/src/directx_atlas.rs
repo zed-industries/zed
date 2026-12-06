@@ -1,5 +1,6 @@
 use etagere::AtlasAllocator;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -33,7 +34,10 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
 }
 
-pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
+pub(crate) struct DirectXAtlas {
+    state: Mutex<AtlasState<DirectXAtlasTextures>>,
+    was_cleared: AtomicBool,
+}
 
 struct DirectXAtlasTextures {
     device: ID3D11Device,
@@ -57,13 +61,16 @@ struct DirectXAtlasTexture {
 
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
-        DirectXAtlas(Mutex::new(AtlasState::new(DirectXAtlasTextures {
-            device: device.clone(),
-            device_context: device_context.clone(),
-            monochrome_textures: Default::default(),
-            polychrome_textures: Default::default(),
-            subpixel_textures: Default::default(),
-        })))
+        DirectXAtlas {
+            state: Mutex::new(AtlasState::new(DirectXAtlasTextures {
+                device: device.clone(),
+                device_context: device_context.clone(),
+                monochrome_textures: Default::default(),
+                polychrome_textures: Default::default(),
+                subpixel_textures: Default::default(),
+            })),
+            was_cleared: AtomicBool::new(false),
+        }
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -74,7 +81,7 @@ impl DirectXAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
-        let lock = self.0.lock();
+        let lock = self.state.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())
     }
@@ -84,7 +91,7 @@ impl DirectXAtlas {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
-        let mut lock = self.0.lock();
+        let mut lock = self.state.lock();
         lock.clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();
@@ -92,6 +99,7 @@ impl DirectXAtlas {
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
         });
+        self.was_cleared.store(true, Ordering::Release);
     }
 }
 
@@ -103,19 +111,23 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        self.state.lock().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.0.lock().remove(key);
+        self.state.lock().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.0.lock().remove_where(predicate);
+        self.state.lock().remove_where(predicate);
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.0.lock().texture_bytes(texture_id)
+        self.state.lock().texture_bytes(texture_id)
+    }
+
+    fn take_was_cleared(&self) -> bool {
+        self.was_cleared.load(Ordering::Acquire) && self.was_cleared.swap(false, Ordering::AcqRel)
     }
 }
 

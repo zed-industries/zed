@@ -1930,6 +1930,11 @@ pub trait PlatformAtlas {
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
 
+    /// Returns `true` if the atlas was cleared since the last call.
+    fn take_was_cleared(&self) -> bool {
+        false
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false

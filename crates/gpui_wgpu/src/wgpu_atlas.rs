@@ -6,11 +6,15 @@ use gpui::{
 };
 use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
-use std::{borrow::Cow, ops, sync::Arc};
 #[cfg(not(target_family = "wasm"))]
+use std::time::Duration;
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    borrow::Cow,
+    ops,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::WgpuContext;
@@ -46,12 +50,15 @@ struct ReclaimPollState {
     stopped: bool,
 }
 
-pub struct WgpuAtlas(Mutex<AtlasState<WgpuAtlasTextures>>);
+pub struct WgpuAtlas {
+    state: Mutex<AtlasState<WgpuAtlasTextures>>,
+    was_cleared: AtomicBool,
+}
 
 #[cfg(not(target_family = "wasm"))]
 impl Drop for WgpuAtlas {
     fn drop(&mut self) {
-        self.0.lock().backend.reclaim_poll.lock().stopped = true;
+        self.state.lock().backend.reclaim_poll.lock().stopped = true;
     }
 }
 
@@ -87,19 +94,22 @@ impl WgpuAtlas {
         color_texture_format: wgpu::TextureFormat,
     ) -> Self {
         let max_texture_size = device.limits().max_texture_dimension_2d;
-        WgpuAtlas(Mutex::new(AtlasState::new(WgpuAtlasTextures {
-            device,
-            queue,
-            max_texture_size,
-            color_texture_format,
-            storage: WgpuAtlasStorage::default(),
-            pending_uploads: FxHashMap::default(),
-            next_texture_generation: 0,
-            dropped_textures: false,
-            dropped_texture_count: 0,
-            #[cfg(not(target_family = "wasm"))]
-            reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
-        })))
+        WgpuAtlas {
+            state: Mutex::new(AtlasState::new(WgpuAtlasTextures {
+                device,
+                queue,
+                max_texture_size,
+                color_texture_format,
+                storage: WgpuAtlasStorage::default(),
+                pending_uploads: FxHashMap::default(),
+                next_texture_generation: 0,
+                dropped_textures: false,
+                dropped_texture_count: 0,
+                #[cfg(not(target_family = "wasm"))]
+                reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
+            })),
+            was_cleared: AtomicBool::new(false),
+        }
     }
 
     pub fn from_context(context: &WgpuContext) -> Self {
@@ -111,17 +121,17 @@ impl WgpuAtlas {
     }
 
     pub fn before_frame(&self) {
-        self.0.lock().backend.flush_uploads();
+        self.state.lock().backend.flush_uploads();
     }
 
     pub fn take_dropped_textures(&self) -> bool {
-        std::mem::take(&mut self.0.lock().backend.dropped_textures)
+        std::mem::take(&mut self.state.lock().backend.dropped_textures)
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub fn schedule_reclaim_poll(&self) {
         let (device, queue, reclaim_poll) = {
-            let lock = self.0.lock();
+            let lock = self.state.lock();
             (
                 Arc::clone(&lock.backend.device),
                 Arc::clone(&lock.backend.queue),
@@ -226,7 +236,7 @@ impl WgpuAtlas {
     /// replays a paint from before the image was dropped, so callers must skip
     /// those sprites rather than assume the texture exists.
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
-        let lock = self.0.lock();
+        let lock = self.state.lock();
         let texture = lock.backend.storage.get(id)?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
@@ -237,17 +247,20 @@ impl WgpuAtlas {
     /// Clears all cached textures and tiles, forcing them to be recreated.
     /// Use this for incremental recovery when the device is still valid.
     pub fn clear(&self) {
-        self.0.lock().clear(|textures| {
+        let mut lock = self.state.lock();
+        lock.clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
         });
+        self.was_cleared.store(true, Ordering::Release);
     }
 
     /// Handles device lost by clearing all textures and cached tiles.
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
-        self.0.lock().clear(|textures| {
+        let mut lock = self.state.lock();
+        lock.clear(|textures| {
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
@@ -260,6 +273,7 @@ impl WgpuAtlas {
                 textures.reclaim_poll = Arc::new(Mutex::new(ReclaimPollState::default()));
             }
         });
+        self.was_cleared.store(true, Ordering::Release);
     }
 }
 
@@ -269,13 +283,13 @@ impl PlatformAtlas for WgpuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        self.state.lock().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
         #[cfg(not(target_family = "wasm"))]
         let reclaim_targets = {
-            let mut lock = self.0.lock();
+            let mut lock = self.state.lock();
             let dropped_before = lock.backend.dropped_texture_count;
             lock.remove(key);
             (lock.backend.dropped_texture_count != dropped_before).then(|| {
@@ -287,7 +301,7 @@ impl PlatformAtlas for WgpuAtlas {
             })
         };
         #[cfg(target_family = "wasm")]
-        self.0.lock().remove(key);
+        self.state.lock().remove(key);
         #[cfg(not(target_family = "wasm"))]
         if let Some((device, queue, reclaim_poll)) = reclaim_targets {
             match device.poll(wgpu::PollType::Poll) {
@@ -301,7 +315,7 @@ impl PlatformAtlas for WgpuAtlas {
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
         #[cfg(not(target_family = "wasm"))]
         let reclaim_targets = {
-            let mut lock = self.0.lock();
+            let mut lock = self.state.lock();
             let dropped_before = lock.backend.dropped_texture_count;
             lock.remove_where(predicate);
             (lock.backend.dropped_texture_count != dropped_before).then(|| {
@@ -313,7 +327,7 @@ impl PlatformAtlas for WgpuAtlas {
             })
         };
         #[cfg(target_family = "wasm")]
-        self.0.lock().remove_where(predicate);
+        self.state.lock().remove_where(predicate);
         #[cfg(not(target_family = "wasm"))]
         if let Some((device, queue, reclaim_poll)) = reclaim_targets {
             match device.poll(wgpu::PollType::Poll) {
@@ -325,7 +339,11 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.0.lock().texture_bytes(texture_id)
+        self.state.lock().texture_bytes(texture_id)
+    }
+
+    fn take_was_cleared(&self) -> bool {
+        self.was_cleared.load(Ordering::Acquire) && self.was_cleared.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -868,7 +886,7 @@ mod tests {
 
         assert_ne!(wide_tile.texture_id, small_tile.texture_id);
         {
-            let lock = atlas.0.lock();
+            let lock = atlas.state.lock();
             let wide_texture = lock
                 .backend
                 .storage
@@ -927,7 +945,7 @@ mod tests {
         }
 
         let live_polychrome_textures = atlas
-            .0
+            .state
             .lock()
             .backend
             .storage
@@ -971,7 +989,7 @@ mod tests {
         assert_eq!(keeper_tile.texture_id, transient_tile.texture_id);
 
         atlas.remove(&transient_key);
-        let pending_uploads = &atlas.0.lock().backend.pending_uploads;
+        let pending_uploads = &atlas.state.lock().backend.pending_uploads;
         assert_eq!(pending_uploads.len(), 1);
         assert!(pending_uploads.contains_key(&(keeper_tile.texture_id, keeper_tile.tile_id.0)));
         Ok(())
