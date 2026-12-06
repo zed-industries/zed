@@ -124,10 +124,6 @@ impl PlatformAtlas for MetalAtlas {
         self.0.lock().remove_where(predicate);
     }
 
-    fn glyph_generation(&self) -> usize {
-        self.0.lock().glyph_generation()
-    }
-
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.0.lock().texture_bytes(texture_id)
     }

@@ -1899,9 +1899,6 @@ pub trait PlatformAtlas {
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
 
-    /// Changes whenever a glyph tile is removed, so callers know when glyph tiles they hold are stale.
-    fn glyph_generation(&self) -> usize;
-
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -1928,7 +1925,6 @@ pub trait AtlasBackend {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
-    glyph_generation: usize,
     pub backend: Backend,
 }
 
@@ -1936,7 +1932,6 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
-            glyph_generation: 0,
             backend,
         }
     }
@@ -1945,13 +1940,8 @@ impl<Backend> AtlasState<Backend> {
         self.tiles_by_key.contains_key(key)
     }
 
-    pub fn glyph_generation(&self) -> usize {
-        self.glyph_generation
-    }
-
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
-        self.glyph_generation += 1;
         reset_backend(&mut self.backend);
     }
 }
@@ -1988,17 +1978,14 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(tile) = self.tiles_by_key.remove(key) {
             self.backend.remove(tile);
-            self.glyph_generation += usize::from(matches!(key, AtlasKey::Glyph(_)));
         }
     }
 
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
         let backend = &mut self.backend;
-        let glyph_generation = &mut self.glyph_generation;
         self.tiles_by_key.retain(|key, tile| {
             if predicate(key) {
                 backend.remove(*tile);
-                *glyph_generation += usize::from(matches!(key, AtlasKey::Glyph(_)));
                 false
             } else {
                 true
@@ -2082,10 +2069,6 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
         self.0.lock().remove_where(predicate);
-    }
-
-    fn glyph_generation(&self) -> usize {
-        self.0.lock().glyph_generation()
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
@@ -4000,39 +3983,6 @@ mod atlas_tests {
         assert_eq!(state.backend.removed_tiles.len(), 2);
         assert!(state.backend.removed_tiles.contains(&tile_one));
         assert!(state.backend.removed_tiles.contains(&tile_three));
-        Ok(())
-    }
-
-    #[test]
-    fn only_removed_glyphs_change_glyph_generation() -> Result<()> {
-        let mut state = AtlasState::new(RecordingAtlasBackend::default());
-        let image_key = image_key(1);
-        let glyph_key = AtlasKey::Glyph(RenderGlyphParams {
-            font_id: FontId(0),
-            glyph_id: GlyphId(1),
-            font_size: px(14.),
-            subpixel_variant: Point::default(),
-            scale_factor: 1.,
-            is_emoji: false,
-            subpixel_rendering: false,
-            dilation: 0,
-        });
-        let removals: [fn(&mut AtlasState<RecordingAtlasBackend>, &AtlasKey); 2] = [
-            |state, key| state.remove(key),
-            |state, key| state.remove_where(|candidate| candidate == key),
-        ];
-        for remove in removals {
-            state.get_or_insert_with(image_key.clone(), &mut build_tile)?;
-            state.get_or_insert_with(glyph_key.clone(), &mut build_tile)?;
-            let generation = state.glyph_generation();
-            remove(&mut state, &image_key);
-            assert_eq!(state.glyph_generation(), generation);
-            remove(&mut state, &glyph_key);
-            assert_ne!(state.glyph_generation(), generation);
-        }
-        let generation = state.glyph_generation();
-        state.clear(|_| {});
-        assert_ne!(state.glyph_generation(), generation);
         Ok(())
     }
 }

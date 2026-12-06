@@ -1458,7 +1458,6 @@ pub struct Window {
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
     glyph_tiles: FxHashMap<RenderGlyphParams, Option<(Point<DevicePixels>, AtlasTile)>>,
-    glyph_tiles_generation: usize,
     text_system: Rc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -2671,7 +2670,6 @@ impl Window {
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
             glyph_tiles: FxHashMap::default(),
-            glyph_tiles_generation: 0,
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -4171,11 +4169,8 @@ impl Window {
                 });
                 self.last_atlas_scale_factor = scale_factor;
             }
-            let glyph_generation = self.sprite_atlas.glyph_generation();
-            if glyph_generation != self.glyph_tiles_generation {
-                self.glyph_tiles.clear();
-                self.glyph_tiles_generation = glyph_generation;
-            }
+            // The atlas can drop glyph tiles between paints, as above, but not during one.
+            self.glyph_tiles.clear();
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
             {
@@ -11896,9 +11891,6 @@ mod tests {
                 .unwrap()
                 .map(|tile| (Point::default(), tile));
             window
-                .glyph_tiles
-                .insert(stale_glyph_params.clone(), glyph_tile);
-            window
                 .sprite_atlas
                 .get_or_insert_with(stale_svg.clone(), &mut || {
                     Ok(Some((
@@ -11908,10 +11900,12 @@ mod tests {
                 })
                 .unwrap();
             window.draw(cx).clear(cx);
+            window
+                .glyph_tiles
+                .insert(stale_glyph_params.clone(), glyph_tile);
         });
 
         assert!(cx.update(|window, _| window.has_atlas_key(&stale_glyph)));
-        assert!(cx.update(|window, _| window.glyph_tiles.contains_key(&stale_glyph_params)));
         assert!(cx.update(|window, _| window.has_atlas_key(&stale_svg)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
@@ -12016,10 +12010,6 @@ mod tests {
 
         fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
             self.keys.lock().retain(|key, _| !predicate(key));
-        }
-
-        fn glyph_generation(&self) -> usize {
-            0
         }
 
         fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
