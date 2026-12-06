@@ -26,7 +26,7 @@ use language::{
     OffsetRangeExt as _, ReplicaId, Rope, TextBuffer,
 };
 use markdown::{Markdown, MarkdownElement, MarkdownStyle};
-use multi_buffer::PathKey;
+use multi_buffer::{ExcerptBoundaryInfo, PathKey};
 use project::{
     Project, ProjectPath, WorktreeId,
     git_store::{CommitDiff, CommitFile, Repository, UnshallowState},
@@ -95,6 +95,7 @@ pub struct CommitView {
 
 pub(crate) struct GitBlob {
     pub(crate) path: RepoPath,
+    pub(crate) old_path: Option<RepoPath>,
     pub(crate) worktree_id: WorktreeId,
     pub(crate) is_deleted: bool,
     pub(crate) is_binary: bool,
@@ -138,6 +139,24 @@ impl Addon for CommitDiffAddon {
         _cx: &App,
     ) -> Option<FileStatus> {
         self.file_statuses.get(&buffer_id).copied()
+    }
+
+    fn render_buffer_header_controls(
+        &self,
+        _: &ExcerptBoundaryInfo,
+        buffer: &language::BufferSnapshot,
+        _: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let blob = (buffer.file()?.as_ref() as &dyn std::any::Any).downcast_ref::<GitBlob>()?;
+        let old_path = blob.old_path.as_ref()?;
+        Some(
+            Label::new(format!("{} →", old_path.display(PathStyle::local())))
+                .single_line()
+                .buffer_font(cx)
+                .color(Color::Muted)
+                .into_any_element(),
+        )
     }
 
     fn extend_buffer_header_context_menu(
@@ -247,7 +266,9 @@ impl CommitView {
 
                 // Filter to specific file if requested
                 if let Some(ref filter_path) = options.file_filter {
-                    commit_diff.files.retain(|f| &f.path == filter_path);
+                    commit_diff
+                        .files
+                        .retain(|file| file.touches_path(filter_path));
                 }
 
                 let repo = repo.upgrade()?;
@@ -372,7 +393,9 @@ impl CommitView {
             // header.
             let target_file = reveal_file_clone
                 .as_ref()
-                .and_then(|target_path| files.iter().position(|file| &file.path == target_path))
+                .and_then(|target_path| {
+                    files.iter().position(|file| file.touches_path(target_path))
+                })
                 .map(|index| files.remove(index));
 
             if let Some(file) = target_file {
@@ -480,6 +503,7 @@ impl CommitView {
     ) -> Result<(BufferId, FileStatus)> {
         let is_created = file.old_text.is_none();
         let is_deleted = file.new_text.is_none();
+        let is_renamed = file.old_path.is_some();
         let is_binary = file.is_binary;
         let raw_old_text = file.old_text;
         let raw_new_text = file.new_text.unwrap_or_default();
@@ -507,6 +531,7 @@ impl CommitView {
         let display_name = format!("{short_sha} - {file_name}");
         let file = Arc::new(GitBlob {
             path: file.path.clone(),
+            old_path: file.old_path,
             is_deleted,
             is_binary,
             worktree_id,
@@ -543,13 +568,14 @@ impl CommitView {
             build_buffer_diff(old_text, &buffer, language_registry, cx).await?
         };
 
-        let (excerpt_ranges, path) = cx.update(|_window, cx| {
+        let (excerpt_ranges, path, is_unchanged) = cx.update(|_window, cx| {
             let snapshot = buffer.read(cx).snapshot();
             let path = PathKey::with_sort_prefix(
                 FILE_NAMESPACE_SORT_PREFIX,
                 snapshot.file().unwrap().path().clone(),
             );
 
+            let mut is_unchanged = false;
             let ranges = if is_binary {
                 vec![language::Point::zero()..snapshot.max_point()]
             } else {
@@ -557,6 +583,7 @@ impl CommitView {
                 let mut hunks = diff_snapshot.hunks(&snapshot).peekable();
 
                 if hunks.peek().is_none() {
+                    is_unchanged = true;
                     vec![language::Point::zero()..snapshot.max_point()]
                 } else {
                     hunks
@@ -565,8 +592,9 @@ impl CommitView {
                 }
             };
 
-            (ranges, path)
+            (ranges, path, is_unchanged)
         })?;
+        let fold = fold || (is_renamed && is_unchanged);
 
         // Batch the insertion of excerpts and yield between batches, to avoid
         // blocking the main thread when a single file has many hunks.
@@ -1734,6 +1762,7 @@ mod tests {
             files: ["a.txt", "b.txt"]
                 .map(|path| CommitFile {
                     path: RepoPath::new(path).expect("valid repository path"),
+                    old_path: None,
                     old_text: Some(format!("{path} old\n")),
                     new_text: Some(format!("{path} new\n")),
                     is_binary: false,
@@ -1866,6 +1895,7 @@ mod tests {
         .to_string();
         let blob = Arc::new(GitBlob {
             path: RepoPath::new("notes.md").unwrap(),
+            old_path: None,
             worktree_id: WorktreeId::from_usize(0),
             is_deleted: false,
             is_binary: false,
@@ -1931,6 +1961,7 @@ mod tests {
             .map(|(path, display_name)| {
                 let blob = Arc::new(GitBlob {
                     path: RepoPath::new(path).expect("valid repository path"),
+                    old_path: None,
                     worktree_id: WorktreeId::from_usize(0),
                     is_deleted: false,
                     is_binary: false,
@@ -2012,6 +2043,7 @@ mod tests {
 
             CommitFile {
                 path: RepoPath::new(name).expect("should be valid repository path"),
+                old_path: None,
                 old_text: Some(old_text),
                 new_text: Some(new_text),
                 is_binary: false,
@@ -2160,6 +2192,7 @@ mod tests {
 
             CommitFile {
                 path: RepoPath::new(name).expect("should be valid repository path"),
+                old_path: None,
                 old_text: Some(old_text),
                 new_text: Some(new_text),
                 is_binary: false,
@@ -2168,6 +2201,7 @@ mod tests {
 
         let binary_file = CommitFile {
             path: RepoPath::new("b.bin").expect("should be valid repository path"),
+            old_path: None,
             old_text: Some(String::new()),
             new_text: Some(String::new()),
             is_binary: true,
