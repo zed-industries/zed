@@ -3055,6 +3055,55 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_return_to_editor_after_dismissing_find(cx: &mut TestAppContext) {
+        init_globals(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        let (search, editor, panel) = workspace.update_in(cx, |workspace, window, cx| {
+            let search = cx.new(|cx| BufferSearchBar::new(None, window, cx));
+            workspace
+                .active_pane()
+                .read(cx)
+                .toolbar()
+                .clone()
+                .update(cx, |toolbar, cx| {
+                    toolbar.add_item(search.clone(), window, cx);
+                });
+            let editor = cx.new(|cx| Editor::multi_line(window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            (search, editor, panel)
+        });
+
+        search.update_in(cx, |search, window, cx| {
+            search.deploy(&Deploy::replace(), None, window, cx)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_panel::<TestPanel>(window, cx)
+        });
+        cx.run_until_parked();
+        let query = search.read_with(cx, |search, cx| search.query_editor.focus_handle(cx));
+        cx.update(|window, cx| query.focus(window, cx));
+        cx.run_until_parked();
+        search.update_in(cx, |search, window, cx| {
+            search.dismiss(&Dismiss, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!query.is_rendered(window));
+            assert!(editor.focus_handle(cx).is_focused(window));
+            panel.focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(workspace::ActivatePaneLeft);
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+    }
+
+    #[gpui::test]
     async fn test_replace_with_editor_focused(cx: &mut TestAppContext) {
         init_globals(cx);
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
