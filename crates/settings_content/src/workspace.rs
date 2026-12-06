@@ -15,6 +15,8 @@ use crate::{
 pub struct WorkspaceSettingsContent {
     /// Active pane styling settings.
     pub active_pane_modifiers: Option<ActivePaneModifiers>,
+    /// Focus styling for dock panels and the threads sidebar.
+    pub active_panel_modifiers: Option<ActivePaneModifiers>,
     /// The text rendering mode to use.
     ///
     /// Default: platform_default

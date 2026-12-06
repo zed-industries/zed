@@ -426,10 +426,10 @@ impl Dock {
             let focus_subscription =
                 cx.on_focus(&focus_handle, window, |dock: &mut Dock, window, cx| {
                     if let Some(active_entry) = dock.active_panel_entry() {
-                        active_entry
-                            .panel
-                            .activation_focus_handle(cx)
-                            .focus(window, cx)
+                        let panel_focus_handle = active_entry.panel.activation_focus_handle(cx);
+                        if dock.focus_handle.contains(&panel_focus_handle, window) {
+                            panel_focus_handle.focus(window, cx);
+                        }
                     }
                 });
             let zoom_subscription = cx.subscribe(&workspace, |dock, workspace, e: &Event, cx| {
@@ -973,14 +973,6 @@ impl Dock {
         }
     }
 
-    /// Panel buttons focus this before dispatching their action. A zoomed panel isn't rendered
-    /// inside its dock, so the dock's own handle would be outside the frame and the action dropped.
-    pub(crate) fn panel_button_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
-        self.zoomed_panel(window, cx)
-            .map(|panel| panel.panel_focus_handle(cx))
-            .unwrap_or_else(|| self.focus_handle.clone())
-    }
-
     pub fn active_panel_size(&self) -> Option<PanelSizeState> {
         if self.is_open {
             self.active_panel_entry().map(|entry| entry.size_state)
@@ -1363,7 +1355,9 @@ impl Render for Dock {
             div()
                 .id("dock-panel")
                 .key_context(dispatch_context)
-                .track_focus(&self.focus_handle(cx))
+                // An open empty dock can receive focus. A closed dock must let
+                // focus recovery continue past it when its panel disappears.
+                .when(self.is_open, |dock| dock.track_focus(&self.focus_handle))
         }
     }
 }
@@ -1427,7 +1421,11 @@ impl Render for PanelButtons {
                     (action, icon_tooltip.into())
                 };
 
-                let focus_handle = dock.panel_button_focus_handle(window, cx);
+                let focus_handle = if is_open {
+                    dock.focus_handle(cx)
+                } else {
+                    workspace.upgrade()?.read(cx).status_bar().focus_handle(cx)
+                };
                 let icon_label = entry.panel.icon_label(window, cx);
 
                 Some(
@@ -1611,6 +1609,7 @@ pub mod test {
         pub flexible: bool,
         pub activation_priority: u32,
         pub pane: Option<Entity<Pane>>,
+        pub track_focus: bool,
     }
     actions!(test_only, [ToggleTestPanel]);
 
@@ -1629,6 +1628,7 @@ pub mod test {
                 flexible: false,
                 activation_priority,
                 pane: None,
+                track_focus: true,
             }
         }
 
@@ -1659,7 +1659,9 @@ pub mod test {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
                 .id("test")
-                .track_focus(&self.focus_handle(cx))
+                .when(self.track_focus, |this| {
+                    this.track_focus(&self.focus_handle(cx))
+                })
                 .children(self.activation_focus_handle.iter().map(|focus_handle| {
                     div().id("test-activation-child").track_focus(focus_handle)
                 }))

@@ -14,6 +14,7 @@ use settings::{CommandAliasTarget, SettingsStore};
 #[derive(RegisterSetting)]
 pub struct WorkspaceSettings {
     pub active_pane_modifiers: ActivePanelModifiers,
+    pub active_panel_modifiers: ActivePanelModifiers,
     pub bottom_dock_layout: settings::BottomDockLayout,
     pub pane_split_direction_horizontal: settings::PaneSplitDirectionHorizontal,
     pub pane_split_direction_vertical: settings::PaneSplitDirectionVertical,
@@ -86,6 +87,15 @@ pub struct ActivePanelModifiers {
     pub inactive_opacity: Option<InactiveOpacity>,
 }
 
+impl From<settings::ActivePaneModifiers> for ActivePanelModifiers {
+    fn from(modifiers: settings::ActivePaneModifiers) -> Self {
+        Self {
+            border_size: modifiers.border_size.map(|size| size.0),
+            inactive_opacity: modifiers.inactive_opacity,
+        }
+    }
+}
+
 #[derive(Deserialize, RegisterSetting)]
 pub struct TabBarSettings {
     pub show: bool,
@@ -98,22 +108,8 @@ impl Settings for WorkspaceSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let workspace = &content.workspace;
         Self {
-            active_pane_modifiers: ActivePanelModifiers {
-                border_size: Some(
-                    *workspace
-                        .active_pane_modifiers
-                        .unwrap()
-                        .border_size
-                        .unwrap(),
-                ),
-                inactive_opacity: Some(
-                    workspace
-                        .active_pane_modifiers
-                        .unwrap()
-                        .inactive_opacity
-                        .unwrap(),
-                ),
-            },
+            active_pane_modifiers: workspace.active_pane_modifiers.unwrap_or_default().into(),
+            active_panel_modifiers: workspace.active_panel_modifiers.unwrap_or_default().into(),
             bottom_dock_layout: workspace.bottom_dock_layout.unwrap(),
             pane_split_direction_horizontal: workspace.pane_split_direction_horizontal.unwrap(),
             pane_split_direction_vertical: workspace.pane_split_direction_vertical.unwrap(),
