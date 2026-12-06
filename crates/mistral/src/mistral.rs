@@ -474,3 +474,95 @@ pub async fn stream_completion(
         );
     }
 }
+
+#[derive(Debug, Deserialize)]
+struct ListModelsResponse {
+    #[serde(default)]
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelEntry {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    max_context_length: Option<u64>,
+    #[serde(default)]
+    capabilities: Option<ModelCapabilities>,
+}
+
+#[derive(Default, Debug, Clone, Deserialize)]
+struct ModelCapabilities {
+    #[serde(default)]
+    completion_chat: Option<bool>,
+    #[serde(default)]
+    function_calling: Option<bool>,
+    #[serde(default)]
+    vision: Option<bool>,
+}
+
+pub async fn list_models(
+    client: &dyn HttpClient,
+    api_url: &str,
+    api_key: &str,
+    extra_headers: &CustomHeaders,
+) -> Result<Vec<Model>> {
+    let uri = format!("{api_url}/models");
+    let request = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .extra_headers(extra_headers)
+        .body(AsyncBody::default())?;
+    let mut response = client.send(request).await?;
+
+    let mut body = String::new();
+    response.body_mut().read_to_string(&mut body).await?;
+
+    if response.status().is_success() {
+        let response: ListModelsResponse = serde_json::from_str(&body)?;
+
+        let models = response
+            .data
+            .into_iter()
+            // Skip models that cannot be used with the chat completions API,
+            // such as embeddings, moderation and OCR models.
+            .filter(|entry| {
+                entry
+                    .capabilities
+                    .as_ref()
+                    .and_then(|capabilities| capabilities.completion_chat)
+                    .unwrap_or(true)
+            })
+            .map(|entry| {
+                // For models that are known, the curated configuration is
+                // used, because it tracks capabilities (such as thinking)
+                // that the API doesn't report. Other models are configured
+                // from the capabilities reported by the API.
+                Model::from_id(&entry.id).unwrap_or_else(|_| {
+                    let capabilities = entry.capabilities.clone().unwrap_or_default();
+                    Model::Custom {
+                        name: entry.id.clone(),
+                        display_name: entry.name.clone(),
+                        max_tokens: entry.max_context_length.unwrap_or(0),
+                        max_output_tokens: None,
+                        max_completion_tokens: None,
+                        supports_tools: capabilities.function_calling,
+                        supports_images: capabilities.vision,
+                        supports_thinking: None,
+                    }
+                })
+            })
+            .collect();
+
+        Ok(models)
+    } else {
+        anyhow::bail!(
+            "Failed to list models from Mistral API: {} {}",
+            response.status(),
+            body,
+        );
+    }
+}
