@@ -296,6 +296,15 @@ pub trait PaneLeaderDecorator {
     fn editor_region(&self) -> Option<&FocusHandle> {
         None
     }
+
+    fn pane_has_focus(&self, pane: &Entity<Pane>, window: &Window, cx: &App) -> bool {
+        pane.read(cx).has_focus(window, cx)
+            || (pane == self.active_pane()
+                && self
+                    .editor_region()
+                    .is_some_and(|region| region.is_focused(window)))
+    }
+
     fn decorate(&self, pane: &Entity<Pane>, cx: &App) -> LeaderDecoration;
     fn active_pane(&self) -> &Entity<Pane>;
     fn workspace(&self) -> &WeakEntity<Workspace>;
@@ -530,7 +539,7 @@ impl Member {
                 let is_active = pane == render_cx.active_pane();
                 let highlight =
                     if (basis == 0 && render_cx.editor_region().is_some()) || is_maximized {
-                        crate::pane_highlight(pane.read(cx).has_focus(window, cx), cx)
+                        crate::pane_highlight(render_cx.pane_has_focus(pane, window, cx), cx)
                     } else {
                         None
                     };
@@ -973,7 +982,7 @@ impl PaneAxis {
             .map(|(ix, member)| {
                 if let Member::Pane(pane) = member {
                     is_leaf_pane[ix] = true;
-                    if pane.read(cx).has_focus(window, cx) {
+                    if render_cx.pane_has_focus(pane, window, cx) {
                         active_pane_ix = Some(ix);
                     }
                 }

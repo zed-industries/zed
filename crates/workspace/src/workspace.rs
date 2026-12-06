@@ -84,6 +84,7 @@ use notifications::{
     simple_message_notification::MessageNotification,
 };
 pub use pane::*;
+use pane_group::PaneLeaderDecorator as _;
 pub use pane_group::{
     ActivePaneDecorator, HANDLE_HITBOX_SIZE, Member, PaneAxis, PaneGroup, PaneRenderContext,
     SplitDirection,
@@ -10742,7 +10743,11 @@ impl Render for Workspace {
                                         .size_full()
                                         .child(view)
                                         .children(pane_highlight(
-                                            self.active_pane.read(cx).has_focus(window, cx),
+                                            pane_render_context.pane_has_focus(
+                                                &self.active_pane,
+                                                window,
+                                                cx,
+                                            ),
                                             cx,
                                         ))
                                         .into_any_element()
@@ -17153,6 +17158,65 @@ mod tests {
             let result = render_center_group(workspace, window, cx);
             assert_eq!(result.decorated_pane_ix, Some(1));
         });
+    }
+
+    #[gpui::test]
+    async fn test_editor_landmark_highlights_the_active_pane(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(r#"{"active_pane_modifiers":{"inactive_opacity":0.37}}"#, cx)
+                .expect("valid pane modifiers");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_an_item_to_active_pane(cx, &workspace, 1);
+        cx.simulate_accessibility_activation();
+
+        for split in [false, true] {
+            if split {
+                split_pane(cx, &workspace);
+                add_an_item_to_active_pane(cx, &workspace, 2);
+            }
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.status_bar().focus_handle(cx).focus(window, cx);
+                workspace.move_part_focus(false, window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(workspace.region_focus_handles.editor.is_focused(window));
+                let mut dim_color = cx.theme().colors().editor_background;
+                dim_color.fade_out(0.37);
+                let quads = window.painted_quads();
+                let mut overlays = quads
+                    .iter()
+                    .filter(|quad| quad.background.as_solid() == Some(dim_color));
+                if split {
+                    let inactive_pane = workspace.center.first_pane();
+                    assert_ne!(&inactive_pane, workspace.active_pane());
+                    let center = workspace
+                        .center
+                        .bounding_box_for_pane(&inactive_pane)
+                        .expect("inactive pane bounds")
+                        .center()
+                        .scale(window.scale_factor());
+                    assert!(
+                        overlays
+                            .next()
+                            .expect("inactive split overlay")
+                            .bounds
+                            .contains(&center)
+                    );
+                }
+                assert!(
+                    overlays.next().is_none(),
+                    "the active pane should stay visible"
+                );
+            });
+        }
     }
 
     #[gpui::test]
