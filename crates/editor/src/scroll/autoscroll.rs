@@ -223,6 +223,15 @@ impl Editor {
             target_bottom = target_top + 1.;
         }
 
+        // An offset carried over from another viewport may not fit this one, which would
+        // leave the target offscreen; reveal it like `Newest` instead.
+        let strategy = match strategy {
+            AutoscrollStrategy::TopRelative(lines) if lines + 1. > visible_lines => {
+                AutoscrollStrategy::Newest
+            }
+            strategy => strategy,
+        };
+
         let visible_sticky_headers =
             self.visible_sticky_header_count_for_point(&display_map, target_point, cx);
 
