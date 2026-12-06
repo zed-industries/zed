@@ -164,6 +164,9 @@ pub struct ScrollManager {
     forbid_vertical_scroll: bool,
     minimap_thumb_state: Option<ScrollbarThumbState>,
     _save_scroll_position_task: Task<()>,
+    /// The item id the editor's session state is stored under, when it isn't the editor's own
+    /// entity id: an editor embedded in another item is stored under that item's id.
+    pub(crate) serialization_item_id: Option<ItemId>,
 }
 
 impl ScrollManager {
@@ -187,7 +190,13 @@ impl ScrollManager {
             forbid_vertical_scroll: false,
             minimap_thumb_state: None,
             _save_scroll_position_task: Task::ready(()),
+            serialization_item_id: None,
         }
+    }
+
+    pub(crate) fn serialization_item_id(&self, cx: &Context<Editor>) -> ItemId {
+        self.serialization_item_id
+            .unwrap_or_else(|| cx.entity_id().as_u64() as ItemId)
     }
 
     pub fn clone_state(
@@ -398,7 +407,7 @@ impl ScrollManager {
         cx.emit(EditorEvent::ScrollPositionChanged { local, autoscroll });
         self.show_scrollbars(window, cx);
         if let Some(workspace_id) = workspace_id {
-            let item_id = cx.entity().entity_id().as_u64() as ItemId;
+            let item_id = self.serialization_item_id(cx);
             let executor = cx.background_executor().clone();
 
             let db = EditorDb::global(cx);
