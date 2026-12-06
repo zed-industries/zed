@@ -164,6 +164,44 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         self.state.read().glyph_for_char(font_id, ch)
     }
 
+    fn font_table(&self, font_id: FontId, tag: &[u8; 4]) -> Option<Vec<u8>> {
+        let state = self.state.read();
+        let font_info = state.fonts.get(font_id.0)?;
+        // DirectWrite's DWRITE_MAKE_OPENTYPE_TAG packs the 4-byte ASCII tag in little-endian order.
+        let opentype_tag = u32::from_le_bytes(*tag);
+        let mut table_data: *mut c_void = std::ptr::null_mut();
+        let mut table_size = 0u32;
+        let mut table_context: *mut c_void = std::ptr::null_mut();
+        let mut exists = BOOL(0);
+        unsafe {
+            font_info
+                .font_face
+                .TryGetFontTable(
+                    opentype_tag,
+                    &mut table_data,
+                    &mut table_size,
+                    &mut table_context,
+                    &mut exists,
+                )
+                .ok()?;
+            if !exists.as_bool() {
+                return None;
+            }
+            let bytes = if table_size == 0 {
+                Some(Vec::new())
+            } else if !table_data.is_null() {
+                Some(
+                    std::slice::from_raw_parts(table_data as *const u8, table_size as usize)
+                        .to_vec(),
+                )
+            } else {
+                None
+            };
+            font_info.font_face.ReleaseFontTable(table_context);
+            bytes
+        }
+    }
+
     fn glyph_raster_bounds(
         &self,
         params: &RenderGlyphParams,
