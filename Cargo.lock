@@ -7594,6 +7594,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "etagere",
+ "find-msvc-tools",
  "gpui",
  "gpui_util",
  "image",
@@ -7601,7 +7602,6 @@ dependencies = [
  "log",
  "parking_lot",
  "windows 0.62.2",
- "windows-registry 0.6.1",
 ]
 
 [[package]]
