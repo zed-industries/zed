@@ -136,10 +136,6 @@ impl SessionCapabilities {
                         )
                     }
                 },
-                requires_argument: matches!(
-                    command_input(command),
-                    Some(acp_v2::AvailableCommandInput::Text(_))
-                ),
                 source: None,
                 category: acp_thread::command_category_from_meta(command.meta()),
             })
@@ -217,10 +213,6 @@ impl PromptCompletionProviderDelegate for MessageEditorCompletionDelegate {
                 cx.emit(MessageEditorEvent::SlashAutocompleteOpened);
             });
         });
-    }
-
-    fn confirm_command(&self, cx: &mut App) {
-        let _ = self.message_editor.update(cx, |this, cx| this.send(cx));
     }
 }
 
@@ -2359,6 +2351,7 @@ mod tests {
     use ui::{App, Context, IntoElement, Render, SharedString, Window};
     use util::{path, paths::PathStyle, rel_path::rel_path};
     use workspace::{AppState, Item, MultiWorkspace, Workspace};
+    use zed_actions::agent::Chat;
 
     use crate::completion_provider::{AgentContextSelection, AvailableSkill, PromptContextType};
     use crate::{
@@ -2976,7 +2969,7 @@ mod tests {
             ],
         )));
 
-        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let (message_editor, editor) = workspace.update_in(&mut cx, |workspace, window, cx| {
             let workspace_handle = cx.weak_entity();
             let message_editor = cx.new(|cx| {
                 MessageEditor::new(
@@ -3005,7 +2998,20 @@ mod tests {
                 );
             });
             message_editor.read(cx).focus_handle(cx).focus(window, cx);
-            message_editor.read(cx).editor().clone()
+            let editor = message_editor.read(cx).editor().clone();
+            (message_editor, editor)
+        });
+
+        let send_count = Rc::new(std::cell::Cell::new(0));
+        let _send_subscription = cx.update(|_, cx| {
+            cx.subscribe(&message_editor, {
+                let send_count = send_count.clone();
+                move |_editor, event, _cx| {
+                    if let MessageEditorEvent::Send = event {
+                        send_count.set(send_count.get() + 1);
+                    }
+                }
+            })
         });
 
         cx.simulate_input("/");
@@ -3044,11 +3050,44 @@ mod tests {
 
         cx.run_until_parked();
 
-        editor.update_in(&mut cx, |editor, window, cx| {
+        editor.update_in(&mut cx, |editor, _window, cx| {
             assert_eq!(editor.display_text(cx), "/quick-math ");
+            assert!(!editor.has_visible_completions_menu());
+        });
+
+        // Confirming a command only inserts it; it must not submit the message.
+        assert_eq!(send_count.get(), 0);
+
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(Chat), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(send_count.get(), 1);
+
+        // Clicking a completion row (`item_ix`) follows the same path.
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("", window, cx);
+        });
+        cx.simulate_input("/qui");
+        cx.run_until_parked();
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            assert!(editor.has_visible_completions_menu());
+            // Entry 0 is the "Commands" section header, so entry 1 is the command.
+            editor.confirm_completion(
+                &editor::actions::ConfirmCompletion { item_ix: Some(1) },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), "/quick-math ");
             assert!(!editor.has_visible_completions_menu());
             editor.set_text("", window, cx);
         });
+        assert_eq!(send_count.get(), 1);
 
         cx.simulate_input("/say");
 
@@ -3074,6 +3113,7 @@ mod tests {
             assert_eq!(editor.display_text(cx), "/say-hello <name>");
             assert!(!editor.has_visible_completions_menu());
         });
+        assert_eq!(send_count.get(), 1);
 
         cx.simulate_input("GPT5");
 
