@@ -1062,6 +1062,7 @@ impl LanguageRegistry {
         server_id: LanguageServerId,
         name: &LanguageServerName,
         binary: lsp::LanguageServerBinary,
+        workspace_folders: collections::BTreeSet<lsp::Uri>,
         cx: &mut gpui::AsyncApp,
     ) -> Option<lsp::LanguageServer> {
         let mut state = self.state.write();
@@ -1074,6 +1075,7 @@ impl LanguageRegistry {
             fake_entry.capabilities.clone(),
             cx,
         );
+        server.set_workspace_folders(workspace_folders);
         fake_entry._server = Some(fake_server.clone());
 
         if let Some(initializer) = &fake_entry.initializer {

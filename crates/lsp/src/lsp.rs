@@ -1729,36 +1729,6 @@ impl LanguageServer {
         }
     }
 
-    /// Remove existing workspace folder from the list.
-    pub fn remove_workspace_folder(&self, uri: Uri) {
-        if self
-            .capabilities()
-            .workspace
-            .and_then(|ws| {
-                ws.workspace_folders.and_then(|folders| {
-                    folders
-                        .change_notifications
-                        .map(|caps| !matches!(caps, OneOf::Left(false)))
-                })
-            })
-            .unwrap_or(true)
-        {
-            return;
-        }
-        let Some(workspace_folders) = self.workspace_folders.as_ref() else {
-            return;
-        };
-        let was_removed = workspace_folders.lock().remove(&uri);
-        if was_removed {
-            let params = DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent {
-                    added: vec![],
-                    removed: vec![workspace_folder_for_uri(uri)],
-                },
-            };
-            self.notify::<DidChangeWorkspaceFolders>(params).ok();
-        }
-    }
     pub fn set_workspace_folders(&self, folders: BTreeSet<Uri>) {
         let Some(workspace_folders) = self.workspace_folders.as_ref() else {
             return;
@@ -1778,7 +1748,13 @@ impl LanguageServer {
             .map(workspace_folder_for_uri)
             .collect();
         *workspace_folders = folders;
-        let should_notify = !added.is_empty() || !removed.is_empty();
+        let supports_folder_changes = self
+            .capabilities()
+            .workspace
+            .and_then(|workspace| workspace.workspace_folders)
+            .and_then(|folders| folders.change_notifications)
+            .is_some_and(|notifications| !matches!(notifications, OneOf::Left(false)));
+        let should_notify = supports_folder_changes && (!added.is_empty() || !removed.is_empty());
         if should_notify {
             drop(workspace_folders);
             let params = DidChangeWorkspaceFoldersParams {

@@ -403,7 +403,15 @@ pub struct LocalLspStore {
 }
 
 fn workspace_folder_uri(worktree: &Worktree, path: &RelPath) -> Option<Uri> {
-    if !worktree.entry_for_path(path)?.is_dir() {
+    let is_directory = worktree
+        .entry_for_path(path)
+        .is_some_and(|entry| entry.is_dir());
+    let is_hidden_by_unloaded_ancestor = path
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| worktree.entry_for_path(ancestor))
+        .is_some_and(|entry| entry.kind.is_unloaded());
+    if !is_directory && !is_hidden_by_unloaded_ancestor {
         return None;
     }
 
@@ -583,6 +591,11 @@ impl LocalLspStore {
             let pending_workspace_folders = pending_workspace_folders.clone();
             async move |cx| {
                 let binary = binary.await?;
+                // Snapshot the roots already registered during startup.
+                // Sharing the pending set would make later additions appear
+                // already communicated to the server, suppressing their
+                // post-initialization notifications.
+                let workspace_folders = pending_workspace_folders.lock().clone();
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(server) = lsp_store
                     .update(&mut cx.clone(), |this, cx| {
@@ -590,6 +603,7 @@ impl LocalLspStore {
                             server_id,
                             &server_name,
                             binary.clone(),
+                            workspace_folders.clone(),
                             &mut cx.to_async(),
                         )
                     })
@@ -607,7 +621,7 @@ impl LocalLspStore {
                     binary,
                     &worktree_abs_path,
                     code_action_kinds,
-                    Some(pending_workspace_folders),
+                    Some(Arc::new(Mutex::new(workspace_folders))),
                     cx,
                 )
             }
@@ -4083,6 +4097,50 @@ impl LocalLspStore {
         })
     }
 
+    // A shared server can have multiple project roots across multiple
+    // worktrees.
+    // Derive its folders from the remaining registrations and existing entries,
+    // knowing that `set_workspace_folders` sends only the resulting additions
+    // and removals.
+    fn refresh_workspace_folders(&self, server_ids: &[LanguageServerId], cx: &App) {
+        let worktree_store = self.worktree_store.read(cx);
+        for server_id in server_ids {
+            let current_workspace_folders = self
+                .language_servers
+                .get(server_id)
+                .map(|server| match server {
+                    LanguageServerState::Starting {
+                        pending_workspace_folders,
+                        ..
+                    } => pending_workspace_folders.lock().clone(),
+                    LanguageServerState::Running { server, .. } => server.workspace_folders(),
+                })
+                .unwrap_or_default();
+            let mut workspace_folders = BTreeSet::new();
+            for (seed, server) in &self.language_server_ids {
+                if server.id != *server_id {
+                    continue;
+                }
+                let Some(worktree) = worktree_store.worktree_for_id(seed.worktree_id, cx) else {
+                    continue;
+                };
+                let worktree = worktree.read(cx);
+                workspace_folders.extend(server.project_roots.iter().filter_map(|path| {
+                    let workspace_folder = workspace_folder_uri(worktree, path)?;
+                    if worktree.entry_for_path(path).is_none()
+                        && !current_workspace_folders.contains(&workspace_folder)
+                    {
+                        return None;
+                    }
+                    Some(workspace_folder)
+                }));
+            }
+            if let Some(server) = self.language_servers.get(server_id) {
+                server.set_workspace_folders(workspace_folders);
+            }
+        }
+    }
+
     fn remove_worktree(
         &mut self,
         id_to_remove: WorktreeId,
@@ -4103,11 +4161,17 @@ impl LocalLspStore {
                 servers_to_preserve.insert(state.id);
             }
         }
+        let servers_to_update = servers_to_remove
+            .iter()
+            .filter(|server_id| servers_to_preserve.contains(server_id))
+            .copied()
+            .collect::<Vec<_>>();
         servers_to_remove.retain(|server_id| !servers_to_preserve.contains(server_id));
         self.language_server_ids.retain(|seed, state| {
             seed.worktree_id != id_to_remove && !servers_to_remove.contains(&state.id)
         });
         self.lsp_tree.instances.remove(&id_to_remove);
+        self.refresh_workspace_folders(&servers_to_update, cx);
         for server_id_to_remove in &servers_to_remove {
             self.language_server_watched_paths
                 .remove(server_id_to_remove);
@@ -14098,7 +14162,6 @@ impl LspStore {
         language_server_ids.sort_unstable();
         language_server_ids.dedup();
 
-        // let abs_path = worktree_handle.read(cx).abs_path();
         for server_id in &language_server_ids {
             if let Some(LanguageServerState::Running { server, .. }) =
                 local.language_servers.get(server_id)
@@ -14136,6 +14199,11 @@ impl LspStore {
                 }
             }
         }
+
+        // A registered project root can disappear or reappear within a worktree
+        // without the worktree itself being removed.
+        local.refresh_workspace_folders(&language_server_ids, cx);
+
         for (path, _, _) in changes {
             if let Some(file_name) = path.file_name()
                 && local.watched_manifest_filenames.contains(file_name)
@@ -16830,15 +16898,17 @@ impl LanguageServerState {
             }
         }
     }
-    fn _remove_workspace_folder(&self, uri: Uri) {
+    fn set_workspace_folders(&self, workspace_folders: BTreeSet<Uri>) {
         match self {
             LanguageServerState::Starting {
                 pending_workspace_folders,
                 ..
             } => {
-                pending_workspace_folders.lock().remove(&uri);
+                *pending_workspace_folders.lock() = workspace_folders;
             }
-            LanguageServerState::Running { server, .. } => server.remove_workspace_folder(uri),
+            LanguageServerState::Running { server, .. } => {
+                server.set_workspace_folders(workspace_folders);
+            }
         }
     }
 }
