@@ -13406,6 +13406,63 @@ async fn test_add_to_gitignore_allows_entry_ignored_by_info_exclude(cx: &mut gpu
 }
 
 #[gpui::test]
+async fn test_add_to_gitignore_allows_uppercase_gitignore_on_case_sensitive_fs(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.set_case_sensitive(true);
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            ".gitignore": "",
+            ".GITIGNORE": "",
+        }),
+    )
+    .await;
+
+    let contents = add_to_gitignore_and_read(
+        &fs,
+        path!("/root"),
+        "root/.GITIGNORE",
+        path!("/root/.gitignore"),
+        cx,
+    )
+    .await;
+
+    assert_eq!(contents, ".GITIGNORE\n");
+}
+
+#[gpui::test]
+async fn test_add_to_gitignore_skips_uppercase_gitignore_on_case_insensitive_fs(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.set_case_sensitive(false);
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            ".GITIGNORE": "",
+        }),
+    )
+    .await;
+
+    let contents = add_to_gitignore_and_read(
+        &fs,
+        path!("/root"),
+        "root/.GITIGNORE",
+        path!("/root/.gitignore"),
+        cx,
+    )
+    .await;
+
+    assert_eq!(contents, "");
+}
+
+#[gpui::test]
 async fn test_delete_prompt_escapes_markdown_in_file_name(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
