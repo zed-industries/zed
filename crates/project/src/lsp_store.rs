@@ -4105,6 +4105,17 @@ impl LocalLspStore {
     fn refresh_workspace_folders(&self, server_ids: &[LanguageServerId], cx: &App) {
         let worktree_store = self.worktree_store.read(cx);
         for server_id in server_ids {
+            let current_workspace_folders = self
+                .language_servers
+                .get(server_id)
+                .map(|server| match server {
+                    LanguageServerState::Starting {
+                        pending_workspace_folders,
+                        ..
+                    } => pending_workspace_folders.lock().clone(),
+                    LanguageServerState::Running { server, .. } => server.workspace_folders(),
+                })
+                .unwrap_or_default();
             let mut workspace_folders = BTreeSet::new();
             for (seed, server) in &self.language_server_ids {
                 if server.id != *server_id {
@@ -4114,12 +4125,15 @@ impl LocalLspStore {
                     continue;
                 };
                 let worktree = worktree.read(cx);
-                workspace_folders.extend(
-                    server
-                        .project_roots
-                        .iter()
-                        .filter_map(|path| workspace_folder_uri(worktree, path)),
-                );
+                workspace_folders.extend(server.project_roots.iter().filter_map(|path| {
+                    let workspace_folder = workspace_folder_uri(worktree, path)?;
+                    if worktree.entry_for_path(path).is_none()
+                        && !current_workspace_folders.contains(&workspace_folder)
+                    {
+                        return None;
+                    }
+                    Some(workspace_folder)
+                }));
             }
             if let Some(server) = self.language_servers.get(server_id) {
                 server.set_workspace_folders(workspace_folders);
