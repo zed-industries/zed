@@ -9902,7 +9902,7 @@ pub(crate) fn panel_highlight_overlay(
         .overlay(
             focused_surface? == surface,
             colors.panel_focused_border,
-            colors.panel_background_for_overlay(),
+            colors.panel_background_for_overlay().alpha(1.),
         )
 }
 
@@ -17554,8 +17554,7 @@ mod tests {
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
                 let colors = cx.theme().colors();
-                let mut dim_color = colors.panel_background_for_overlay();
-                dim_color.fade_out(opacity);
+                let dim_color = colors.panel_background_for_overlay().alpha(1. - opacity);
                 let quads = window.painted_quads();
                 assert_eq!(
                     quads
