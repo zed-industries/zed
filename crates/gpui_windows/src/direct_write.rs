@@ -1234,7 +1234,7 @@ fn to_unorm8(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-// These mirror the functions of the same names in `alpha_correction.hlsl`.
+// These mirror the functions of the same names in `gpui_d3d11`'s `shaders.hlsl`.
 
 fn color_brightness([red, green, blue]: [f32; 3]) -> f32 {
     red * 0.30 + green * 0.59 + blue * 0.11

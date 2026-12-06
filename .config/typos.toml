@@ -87,6 +87,8 @@ extend-ignore-re = [
     "numer",
     # Abbreviation for foreignObject in mermaid SVG processing
     "fo",
+    # fxc.exe's output file flag
+    '"/Fo"',
     # Mermaid CSS class name for state diagram composites
     "composit",
     # Used in truncating tests to ensure byte-length vs char like in café
