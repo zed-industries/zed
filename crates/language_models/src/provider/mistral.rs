@@ -6,8 +6,8 @@ use futures::{FutureExt, Stream, StreamExt, future::BoxFuture};
 use gpui::{App, AppContext, AsyncApp, Context, Entity, Global, SharedString, Task};
 use http_client::{CustomHeaders, HttpClient};
 use language_model::{
-    ApiKeyConfiguration, ApiKeyState, AuthenticateError, EnvVar, IconOrSvg, LanguageModel,
-    LanguageModelClient, LanguageModelCompletionError, LanguageModelCompletionEvent,
+    ApiKeyConfiguration, ApiKeyState, AuthenticateError, DisabledReason, EnvVar, IconOrSvg,
+    LanguageModel, LanguageModelClient, LanguageModelCompletionError, LanguageModelCompletionEvent,
     LanguageModelCompletionStream, LanguageModelId, LanguageModelName, LanguageModelProvider,
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelProviderState,
     LanguageModelRequest, LanguageModelToolChoice, LanguageModelToolChoiceSupport,
@@ -49,7 +49,7 @@ pub struct State {
     api_key_state: ApiKeyState,
     credentials_provider: Arc<dyn CredentialsProvider>,
     http_client: Arc<dyn HttpClient>,
-    available_models: Vec<mistral::Model>,
+    available_models: Vec<mistral::ListedModel>,
     fetch_models_task: Option<Task<()>>,
     last_fetch_models_error: Option<String>,
 }
@@ -194,25 +194,28 @@ impl MistralLanguageModelProvider {
 
     /// Every model this provider offers, keyed by id: the models fetched from
     /// the Mistral API, with settings entries added or overriding fetched ones.
-    fn mistral_models(&self, cx: &App) -> BTreeMap<String, mistral::Model> {
+    fn mistral_models(&self, cx: &App) -> BTreeMap<String, mistral::ListedModel> {
         let mut models = BTreeMap::default();
 
-        for model in self.state.read(cx).available_models.clone() {
-            models.insert(model.id().to_string(), model);
+        for listed_model in self.state.read(cx).available_models.clone() {
+            models.insert(listed_model.model.id().to_string(), listed_model);
         }
 
         for model in &Self::settings(cx).available_models {
             models.insert(
                 model.name.clone(),
-                mistral::Model::Custom {
-                    name: model.name.clone(),
-                    display_name: model.display_name.clone(),
-                    max_tokens: model.max_tokens,
-                    max_output_tokens: model.max_output_tokens,
-                    max_completion_tokens: model.max_completion_tokens,
-                    supports_tools: model.supports_tools,
-                    supports_images: model.supports_images,
-                    supports_thinking: model.supports_thinking,
+                mistral::ListedModel {
+                    model: mistral::Model::Custom {
+                        name: model.name.clone(),
+                        display_name: model.display_name.clone(),
+                        max_tokens: model.max_tokens,
+                        max_output_tokens: model.max_output_tokens,
+                        max_completion_tokens: model.max_completion_tokens,
+                        supports_tools: model.supports_tools,
+                        supports_images: model.supports_images,
+                        supports_thinking: model.supports_thinking,
+                    },
+                    deprecation: None,
                 },
             );
         }
@@ -222,10 +225,13 @@ impl MistralLanguageModelProvider {
 
     /// The listed model with `id`, or the built-in default model when `id`
     /// names it, even if the fetched list doesn't include it.
-    fn mistral_model(&self, id: &str, cx: &App) -> Option<mistral::Model> {
+    fn mistral_model(&self, id: &str, cx: &App) -> Option<mistral::ListedModel> {
         self.mistral_models(cx).remove(id).or_else(|| {
             let default = mistral::Model::default();
-            (default.id() == id).then_some(default)
+            (default.id() == id).then(|| mistral::ListedModel {
+                model: default,
+                deprecation: None,
+            })
         })
     }
 
@@ -236,6 +242,7 @@ impl MistralLanguageModelProvider {
         cx: &App,
     ) -> Result<mistral::Model, LanguageModelCompletionError> {
         self.mistral_model(model.id.0.as_ref(), cx)
+            .map(|listed_model| listed_model.model)
             .ok_or_else(|| unavailable_error(model))
     }
 
@@ -394,8 +401,22 @@ impl LanguageModelClient for MistralLanguageModelProvider {
     }
 }
 
-fn language_model(model: &mistral::Model) -> LanguageModel {
+fn language_model(listed_model: &mistral::ListedModel) -> LanguageModel {
+    let model = &listed_model.model;
     let supports_tools = model.supports_tools();
+    let disabled_reason = listed_model
+        .deprecation
+        .as_ref()
+        .filter(|_| listed_model.is_deprecated())
+        .map(|deprecation| {
+            let date = deprecation.date.format("%Y-%m-%d");
+            DisabledReason::new(match deprecation.replacement.as_deref() {
+                Some(replacement) => {
+                    format!("Deprecated by Mistral on {date}; use {replacement} instead")
+                }
+                None => format!("Deprecated by Mistral on {date}"),
+            })
+        });
     LanguageModel {
         supports_tools,
         supports_streaming_tools: true,
@@ -409,6 +430,7 @@ fn language_model(model: &mistral::Model) -> LanguageModel {
         supports_thinking: model.supports_thinking(),
         supports_disabling_thinking: model.supports_disabling_thinking(),
         max_output_tokens: model.max_output_tokens(),
+        disabled_reason,
         ..LanguageModel::new(
             LanguageModelId::from(model.id().to_string()),
             LanguageModelName::from(model.display_name().to_string()),
@@ -1166,6 +1188,59 @@ mod tests {
         assert!(
             error.is_some(),
             "a failed model fetch should be recorded, not silently dropped"
+        );
+    }
+
+    fn listed_model(deprecation: Option<mistral::Deprecation>) -> mistral::ListedModel {
+        mistral::ListedModel {
+            model: mistral::Model::Custom {
+                name: "mistral-large-2411".into(),
+                display_name: None,
+                max_tokens: 131072,
+                max_output_tokens: None,
+                max_completion_tokens: None,
+                supports_tools: Some(true),
+                supports_images: Some(false),
+                supports_thinking: Some(false),
+            },
+            deprecation,
+        }
+    }
+
+    fn parse_rfc3339(date: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(date)
+            .expect("valid RFC 3339 date")
+            .into()
+    }
+
+    #[test]
+    fn deprecated_models_are_disabled_with_a_reason() {
+        let listed_model = listed_model(Some(mistral::Deprecation {
+            date: parse_rfc3339("2020-01-01T00:00:00Z"),
+            replacement: Some("mistral-large-latest".into()),
+        }));
+
+        let model = language_model(&listed_model);
+
+        let reason = model.is_disabled().expect("model should be disabled");
+        assert_eq!(
+            reason.0.as_ref(),
+            "Deprecated by Mistral on 2020-01-01; use mistral-large-latest instead"
+        );
+    }
+
+    #[test]
+    fn models_deprecated_in_the_future_remain_enabled() {
+        let listed_model = listed_model(Some(mistral::Deprecation {
+            date: parse_rfc3339("2999-01-01T00:00:00Z"),
+            replacement: None,
+        }));
+
+        let model = language_model(&listed_model);
+
+        assert!(
+            model.is_disabled().is_none(),
+            "a model with an upcoming deprecation date should stay enabled"
         );
     }
 }

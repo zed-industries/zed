@@ -1,4 +1,5 @@
 use anyhow::{Result, anyhow};
+use chrono::{DateTime, Utc};
 use futures::{AsyncBufReadExt, AsyncReadExt, StreamExt, io::BufReader, stream::BoxStream};
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, HttpRequestExt, Method, Request as HttpRequest,
@@ -492,6 +493,10 @@ struct ModelEntry {
     capabilities: Option<ModelCapabilities>,
     #[serde(default)]
     internal: Option<bool>,
+    #[serde(default)]
+    deprecation: Option<DateTime<Utc>>,
+    #[serde(default)]
+    deprecation_replacement_model: Option<String>,
 }
 
 #[derive(Default, Debug, Clone, Deserialize)]
@@ -506,12 +511,38 @@ struct ModelCapabilities {
     vision: Option<bool>,
 }
 
+/// Deprecation info the Mistral API reports for a listed model.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Deprecation {
+    /// When Mistral stops serving the model.
+    pub date: DateTime<Utc>,
+    /// The model Mistral recommends using instead, if any.
+    pub replacement: Option<String>,
+}
+
+/// A model listed by the Mistral API, together with listing metadata that
+/// doesn't configure requests.
+#[derive(Clone, Debug)]
+pub struct ListedModel {
+    pub model: Model,
+    pub deprecation: Option<Deprecation>,
+}
+
+impl ListedModel {
+    /// Whether Mistral has stopped serving this model.
+    pub fn is_deprecated(&self) -> bool {
+        self.deprecation
+            .as_ref()
+            .map_or(false, |deprecation| deprecation.date <= Utc::now())
+    }
+}
+
 pub async fn list_models(
     client: &dyn HttpClient,
     api_url: &str,
     api_key: &str,
     extra_headers: &CustomHeaders,
-) -> Result<Vec<Model>> {
+) -> Result<Vec<ListedModel>> {
     let uri = format!("{api_url}/models");
     let request = HttpRequest::builder()
         .method(Method::GET)
@@ -543,12 +574,16 @@ pub async fn list_models(
                         .unwrap_or(true)
             })
             .map(|entry| {
+                let deprecation = entry.deprecation.map(|date| Deprecation {
+                    date,
+                    replacement: entry.deprecation_replacement_model.clone(),
+                });
                 // For models that are known, the curated configuration is
                 // used, because it tracks capabilities that the API doesn't
                 // report, such as which reasoning efforts are supported.
                 // Other models are configured from the capabilities reported
                 // by the API.
-                Model::from_id(&entry.id).unwrap_or_else(|_| {
+                let model = Model::from_id(&entry.id).unwrap_or_else(|_| {
                     let capabilities = entry.capabilities.clone().unwrap_or_default();
                     Model::Custom {
                         name: entry.id.clone(),
@@ -560,7 +595,8 @@ pub async fn list_models(
                         supports_images: capabilities.vision,
                         supports_thinking: capabilities.reasoning,
                     }
-                })
+                });
+                ListedModel { model, deprecation }
             })
             .collect();
 
