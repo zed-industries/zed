@@ -1526,6 +1526,7 @@ impl Render for TerminalPanel {
                         workspace.zoomed_item(),
                         None,
                         &workspace::PaneRenderContext {
+                            editor_region: None,
                             follower_states: &HashMap::default(),
                             active_call: workspace.active_call(),
                             active_pane: &self.active_pane,
@@ -2664,6 +2665,50 @@ mod tests {
                 "the terminal should still be added to the panel"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_pane_dimming_with_a_single_terminal_in_the_dock(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.set_user_settings(
+                r#"{"active_pane_modifiers":{"inactive_opacity":0.37},"active_panel_modifiers":{"inactive_opacity":1}}"#,
+                cx,
+            ).expect("valid modifier settings");
+        });
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let center = window_handle
+            .update(cx, |root, _, cx| {
+                root.workspace().read(cx).active_pane().focus_handle(cx)
+            })
+            .expect("workspace center");
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("open a terminal");
+
+        for focus_center in [false, true] {
+            if focus_center {
+                cx.update(|window, cx| center.focus(window, cx));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(center.contains_focused(window, cx), focus_center);
+                let mut dim_color = cx.theme().colors().editor_background;
+                dim_color.fade_out(0.37);
+                let dimmed = window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background.as_solid() == Some(dim_color))
+                    .count();
+                assert_eq!(dimmed, usize::from(!focus_center));
+            });
+        }
     }
 
     #[gpui::test]

@@ -10322,6 +10322,7 @@ impl Render for Workspace {
 
         let focused_surface = self.focused_surface(window, cx);
         let pane_render_context = PaneRenderContext {
+            editor_region: Some(&self.region_focus_handles.editor),
             follower_states: &self.follower_states,
             active_call: self.active_call(),
             active_pane: &self.active_pane,
@@ -17080,6 +17081,7 @@ mod tests {
             None,
             None,
             &PaneRenderContext {
+                editor_region: Some(&workspace.region_focus_handles.editor),
                 follower_states: &workspace.follower_states,
                 active_call: workspace.active_call(),
                 active_pane: &workspace.active_pane,
