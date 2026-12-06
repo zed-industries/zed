@@ -10770,6 +10770,7 @@ dependencies = [
  "buffer_diff",
  "db",
  "editor",
+ "file_preview",
  "fs",
  "gpui",
  "language",
