@@ -9483,11 +9483,15 @@ impl LspStore {
             }
 
             let mut requests = Vec::new();
-            let mut requested_servers = BTreeSet::new();
             let request_timeout = ProjectSettings::get_global(cx)
                 .global_lsp_settings
                 .get_request_timeout();
 
+            // A server can be registered under several worktrees. Use a visible worktree as a
+            // symbol's source where possible: invisible single-file worktrees can be dropped while
+            // cached symbols are still in use. `open_buffer_for_symbol` rejects symbols with a
+            // non-existent source worktree.
+            let mut source_worktree_by_server = BTreeMap::new();
             for (seed, state) in local.language_server_ids.iter() {
                 let Some(worktree_handle) = self
                     .worktree_store
@@ -9502,11 +9506,20 @@ impl LspStore {
                     continue;
                 }
 
-                if !requested_servers.insert(state.id) {
-                    continue;
+                match source_worktree_by_server.entry(state.id) {
+                    btree_map::Entry::Vacant(e) => {
+                        e.insert(worktree_handle);
+                    }
+                    btree_map::Entry::Occupied(mut e) => {
+                        if !e.get().read(cx).is_visible() && worktree.is_visible() {
+                            e.insert(worktree_handle);
+                        }
+                    }
                 }
+            }
 
-                let (lsp_adapter, server) = match local.language_servers.get(&state.id) {
+            for (server_id, worktree_handle) in source_worktree_by_server.iter() {
+                let (lsp_adapter, server) = match local.language_servers.get(server_id) {
                     Some(LanguageServerState::Running {
                         adapter, server, ..
                     }) => (adapter.clone(), server),

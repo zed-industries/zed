@@ -276,6 +276,116 @@ async fn test_removing_invisible_worktree_cleans_reused_lsp_bookkeeping(cx: &mut
 }
 
 #[gpui::test]
+async fn test_symbols_prefer_visible_source_worktree_for_shared_server(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({ "foo.rs": "" }))
+        .await;
+    fs.insert_tree(path!("/external"), json!({ "bar.rs": "" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+
+    let (visible_buffer, _visible_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/project/foo.rs"), cx)
+        })
+        .await
+        .unwrap();
+
+    let visible_worktree_id =
+        visible_buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+
+    let fake_server = fake_servers.next().await.unwrap();
+    fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| async move {
+        Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+            #[allow(deprecated)]
+            lsp::SymbolInformation {
+                name: "MySymbol".into(),
+                location: lsp::Location {
+                    uri: lsp::Uri::from_file_path(path!("/project/foo.rs")).unwrap(),
+                    range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 1)),
+                },
+                kind: lsp::SymbolKind::CONSTANT,
+                tags: None,
+                container_name: None,
+                deprecated: None,
+            },
+        ])))
+    });
+    cx.run_until_parked();
+
+    let server_id = project.read_with(cx, |project, cx| {
+        project
+            .lsp_store()
+            .read(cx)
+            .language_server_statuses()
+            .next()
+            .unwrap()
+            .0
+    });
+    let external_uri = Uri::from_file_path(path!("/external/bar.rs")).unwrap();
+    let external_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_via_lsp(external_uri, server_id, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let invisible_worktree_id =
+        external_buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    project.read_with(cx, |project, cx| {
+        let worktree = project.worktree_for_id(invisible_worktree_id, cx).unwrap();
+        assert!(!worktree.read(cx).is_visible());
+        assert!(worktree.read(cx).is_single_file());
+        assert!(
+            project
+                .lsp_store()
+                .read(cx)
+                .has_language_server_seed_for_worktree(invisible_worktree_id)
+        );
+    });
+
+    project.read_with(cx, |project, cx| {
+        let lsp_store = project.lsp_store().read(cx);
+        assert_eq!(lsp_store.language_server_statuses().count(), 1);
+    });
+
+    let symbols = project
+        .update(cx, |project, cx| {
+            project
+                .lsp_store()
+                .update(cx, |lsp_store, cx| lsp_store.symbols("", cx))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(symbols.len(), 1);
+
+    project.update(cx, |project, cx| {
+        project.remove_worktree(invisible_worktree_id, cx);
+    });
+    cx.run_until_parked();
+
+    let symbol = &symbols[0];
+
+    assert_eq!(symbol.source_worktree_id, visible_worktree_id);
+
+    let buffer_containing_symbol = project
+        .update(cx, |project, cx| project.open_buffer_for_symbol(symbol, cx))
+        .await
+        .expect("open_buffer_for_symbol should succeed after the invisible worktree is removed");
+
+    assert_eq!(buffer_containing_symbol, visible_buffer);
+}
+
+#[gpui::test]
 async fn test_open_buffer_via_lsp_case_variant_no_duplicate(cx: &mut TestAppContext) {
     init_test(cx);
     cx.executor().allow_parking();
