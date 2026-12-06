@@ -5,16 +5,15 @@ use collections::HashMap;
 use gpui::{App, Subscription};
 use serde::Deserialize;
 pub use settings::{
-    AutosaveSetting, BottomDockLayout, EncodingDisplayOptions, InactiveOpacity,
-    PaneSplitDirectionHorizontal, PaneSplitDirectionVertical, RegisterSetting,
-    RestoreOnStartupBehavior, Settings,
+    AutosaveSetting, BottomDockLayout, EncodingDisplayOptions, PaneSplitDirectionHorizontal,
+    PaneSplitDirectionVertical, RegisterSetting, RestoreOnStartupBehavior, Settings,
 };
 use settings::{CommandAliasTarget, SettingsStore};
 
 #[derive(RegisterSetting)]
 pub struct WorkspaceSettings {
-    pub active_pane_modifiers: ActivePanelModifiers,
-    pub active_panel_modifiers: ActivePanelModifiers,
+    pub active_pane_modifiers: settings::ActivePaneModifiers,
+    pub active_panel_modifiers: settings::ActivePaneModifiers,
     pub bottom_dock_layout: settings::BottomDockLayout,
     pub pane_split_direction_horizontal: settings::PaneSplitDirectionHorizontal,
     pub pane_split_direction_vertical: settings::PaneSplitDirectionVertical,
@@ -68,34 +67,6 @@ pub struct FocusFollowsMouse {
     pub debounce: Duration,
 }
 
-#[derive(Copy, Clone, PartialEq, Debug, Default)]
-pub struct ActivePanelModifiers {
-    /// Size of the border surrounding the active pane.
-    /// When set to 0, the active pane doesn't have any border.
-    /// The border is drawn inset.
-    ///
-    /// Default: `0.0`
-    // TODO: make this not an option, it is never None
-    pub border_size: Option<f32>,
-    /// Opacity of inactive panels.
-    /// When set to 1.0, the inactive panes have the same opacity as the active one.
-    /// If set to 0, the inactive panes content will not be visible at all.
-    /// Values are clamped to the [0.0, 1.0] range.
-    ///
-    /// Default: `1.0`
-    // TODO: make this not an option, it is never None
-    pub inactive_opacity: Option<InactiveOpacity>,
-}
-
-impl From<settings::ActivePaneModifiers> for ActivePanelModifiers {
-    fn from(modifiers: settings::ActivePaneModifiers) -> Self {
-        Self {
-            border_size: modifiers.border_size.map(|size| size.0),
-            inactive_opacity: modifiers.inactive_opacity,
-        }
-    }
-}
-
 #[derive(Deserialize, RegisterSetting)]
 pub struct TabBarSettings {
     pub show: bool,
@@ -108,8 +79,8 @@ impl Settings for WorkspaceSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let workspace = &content.workspace;
         Self {
-            active_pane_modifiers: workspace.active_pane_modifiers.unwrap_or_default().into(),
-            active_panel_modifiers: workspace.active_panel_modifiers.unwrap_or_default().into(),
+            active_pane_modifiers: workspace.active_pane_modifiers.unwrap_or_default(),
+            active_panel_modifiers: workspace.active_panel_modifiers.unwrap_or_default(),
             bottom_dock_layout: workspace.bottom_dock_layout.unwrap(),
             pane_split_direction_horizontal: workspace.pane_split_direction_horizontal.unwrap(),
             pane_split_direction_vertical: workspace.pane_split_direction_vertical.unwrap(),
