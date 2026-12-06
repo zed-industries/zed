@@ -499,6 +499,8 @@ struct ModelCapabilities {
     #[serde(default)]
     function_calling: Option<bool>,
     #[serde(default)]
+    reasoning: Option<bool>,
+    #[serde(default)]
     vision: Option<bool>,
 }
 
@@ -538,9 +540,10 @@ pub async fn list_models(
             })
             .map(|entry| {
                 // For models that are known, the curated configuration is
-                // used, because it tracks capabilities (such as thinking)
-                // that the API doesn't report. Other models are configured
-                // from the capabilities reported by the API.
+                // used, because it tracks capabilities that the API doesn't
+                // report, such as which reasoning efforts are supported.
+                // Other models are configured from the capabilities reported
+                // by the API.
                 Model::from_id(&entry.id).unwrap_or_else(|_| {
                     let capabilities = entry.capabilities.clone().unwrap_or_default();
                     Model::Custom {
@@ -551,7 +554,7 @@ pub async fn list_models(
                         max_completion_tokens: None,
                         supports_tools: capabilities.function_calling,
                         supports_images: capabilities.vision,
-                        supports_thinking: None,
+                        supports_thinking: capabilities.reasoning,
                     }
                 })
             })
