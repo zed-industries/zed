@@ -4128,6 +4128,7 @@ impl ThreadView {
 
         let awaiting_permission = self
             .render_main_agent_awaiting_permission(window, cx)
+            .or_else(|| self.render_main_agent_awaiting_input(cx))
             .or_else(|| self.render_subagents_awaiting_permission(cx));
         let generic_permissions = self.render_generic_permissions(cx);
         let awaiting_permission = match (generic_permissions, awaiting_permission) {
@@ -4855,13 +4856,7 @@ impl ThreadView {
             })
             .count();
 
-        let scroll_icon = if self.list_state.item_is_above_viewport(entry_ix)? {
-            IconName::ArrowUp
-        } else if self.list_state.item_is_below_viewport(entry_ix)? {
-            IconName::ArrowDown
-        } else {
-            return None;
-        };
+        let scroll_icon = self.awaiting_entry_scroll_icon(entry_ix)?;
 
         let focus_handle = self.focus_handle(cx);
 
@@ -4881,14 +4876,88 @@ impl ThreadView {
             "Awaiting Confirmation".into()
         };
 
-        let header = h_flex()
+        let header = self
+            .render_awaiting_entry_header(
+                "main-agent-permission-scroll-to",
+                label,
+                entry_ix,
+                scroll_icon,
+                cx,
+            )
+            .border_b_1()
+            .border_color(cx.theme().colors().border);
+
+        Some(v_flex().child(header).child(card).into_any())
+    }
+
+    /// Renders the jump-to row for a pending question (an elicitation form) of
+    /// the active thread while that form is out of view.
+    pub(crate) fn render_main_agent_awaiting_input(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let thread = self.thread.read(cx);
+        let pending_entry_ixs = thread
+            .entries()
+            .iter()
+            .enumerate()
+            .filter_map(|(entry_ix, entry)| {
+                let AgentThreadEntry::Elicitation(elicitation_id) = entry else {
+                    return None;
+                };
+                let (_, elicitation) = thread.elicitation(elicitation_id)?;
+                (matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                    && should_render_elicitation(elicitation))
+                .then_some(entry_ix)
+            })
+            .collect::<Vec<_>>();
+        let entry_ix = *pending_entry_ixs.first()?;
+        let scroll_icon = self.awaiting_entry_scroll_icon(entry_ix)?;
+
+        let label: SharedString = if pending_entry_ixs.len() > 1 {
+            format!("Awaiting Input ({})", pending_entry_ixs.len()).into()
+        } else {
+            "Awaiting Input".into()
+        };
+
+        Some(
+            self.render_awaiting_entry_header(
+                "main-agent-input-scroll-to",
+                label,
+                entry_ix,
+                scroll_icon,
+                cx,
+            )
+            .into_any(),
+        )
+    }
+
+    /// Returns the icon for the "Scroll" button of an awaiting row, or `None`
+    /// when the entry is in view or the list has not measured it yet.
+    fn awaiting_entry_scroll_icon(&self, entry_ix: usize) -> Option<IconName> {
+        if self.list_state.item_is_above_viewport(entry_ix)? {
+            Some(IconName::ArrowUp)
+        } else if self.list_state.item_is_below_viewport(entry_ix)? {
+            Some(IconName::ArrowDown)
+        } else {
+            None
+        }
+    }
+
+    fn render_awaiting_entry_header(
+        &self,
+        button_id: &'static str,
+        label: SharedString,
+        entry_ix: usize,
+        scroll_icon: IconName,
+        cx: &Context<Self>,
+    ) -> Div {
+        h_flex()
             .p_1p5()
             .pl_2()
             .w_full()
             .gap_1p5()
             .justify_between()
-            .border_b_1()
-            .border_color(cx.theme().colors().border)
             .child(
                 h_flex()
                     .gap_1p5()
@@ -4901,7 +4970,7 @@ impl ThreadView {
                     .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
             )
             .child(
-                Button::new("main-agent-permission-scroll-to", "Scroll")
+                Button::new(button_id, "Scroll")
                     .label_size(LabelSize::Small)
                     .end_icon(
                         Icon::new(scroll_icon)
@@ -4915,9 +4984,7 @@ impl ThreadView {
                         });
                         cx.notify();
                     })),
-            );
-
-        Some(v_flex().child(header).child(card).into_any())
+            )
     }
 
     fn render_message_queue_summary(
