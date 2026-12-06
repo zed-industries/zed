@@ -1829,20 +1829,8 @@ pub enum OpenMode {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FocusedSurface {
     Center,
-    LeftDock,
-    RightDock,
-    BottomDock,
+    Dock(DockPosition),
     Sidebar,
-}
-
-impl From<DockPosition> for FocusedSurface {
-    fn from(position: DockPosition) -> Self {
-        match position {
-            DockPosition::Left => Self::LeftDock,
-            DockPosition::Right => Self::RightDock,
-            DockPosition::Bottom => Self::BottomDock,
-        }
-    }
 }
 
 impl Workspace {
@@ -6034,8 +6022,16 @@ impl Workspace {
         cx: &mut App,
     ) {
         use FocusedSurface as Origin;
+        use SplitDirection::{Down, Left, Right, Up};
 
         let origin = self.focused_panel(window, cx).unwrap_or(Origin::Center);
+        if origin == Origin::Center
+            && let Some(pane) = self.find_pane_in_direction(direction, cx)
+        {
+            pane.focus_handle(cx).focus(window, cx);
+            return;
+        }
+
         let try_dock = |dock: &Entity<Dock>| {
             let dock = dock.read(cx);
             dock.is_open().then(|| dock.focus_handle(cx))
@@ -6053,110 +6049,48 @@ impl Workspace {
             }
             pane.focus_handle(cx)
         };
-        let sidebar_target = self.sidebar_focus_handle.clone();
-
         let sidebar_on_right = self
             .multi_workspace
             .as_ref()
-            .and_then(|mw| mw.upgrade())
-            .map_or(false, |mw| {
-                mw.read(cx).sidebar_side(cx) == SidebarSide::Right
-            });
-
-        let away_from_sidebar = if sidebar_on_right {
-            SplitDirection::Left
+            .and_then(WeakEntity::upgrade)
+            .is_some_and(|workspace| workspace.read(cx).sidebar_side(cx) == SidebarSide::Right);
+        let (toward_sidebar, near_dock, far_dock) = if sidebar_on_right {
+            (Right, &self.right_dock, &self.left_dock)
         } else {
-            SplitDirection::Right
+            (Left, &self.left_dock, &self.right_dock)
         };
-
-        let (near_dock, far_dock) = if sidebar_on_right {
-            (&self.right_dock, &self.left_dock)
-        } else {
-            (&self.left_dock, &self.right_dock)
+        let sidebar_target = || {
+            self.sidebar_focus_handle
+                .as_ref()
+                .filter(|_| direction == toward_sidebar)
+                .cloned()
         };
 
         let target = match (origin, direction) {
-            (Origin::Sidebar, dir) if dir == away_from_sidebar => Some(
+            (Origin::Sidebar, direction) if direction == toward_sidebar.opposite() => Some(
                 try_dock(near_dock)
                     .unwrap_or_else(|| center_target(&[&self.bottom_dock, far_dock])),
             ),
-
-            (Origin::Sidebar, _) => None,
-
-            // We're in the center, so we first try to go to a different pane,
-            // otherwise try to go to a dock.
-            (Origin::Center, direction) => {
-                if let Some(pane) = self.find_pane_in_direction(direction, cx) {
-                    Some(pane.focus_handle(cx))
+            (Origin::Center | Origin::Dock(DockPosition::Bottom), Left | Right) => {
+                let dock = if direction == Left {
+                    &self.left_dock
                 } else {
-                    match direction {
-                        SplitDirection::Up => None,
-                        SplitDirection::Down => try_dock(&self.bottom_dock),
-                        SplitDirection::Left => {
-                            let dock_target = try_dock(&self.left_dock);
-                            if sidebar_on_right {
-                                dock_target
-                            } else {
-                                dock_target.or(sidebar_target)
-                            }
-                        }
-                        SplitDirection::Right => {
-                            let dock_target = try_dock(&self.right_dock);
-                            if sidebar_on_right {
-                                dock_target.or(sidebar_target)
-                            } else {
-                                dock_target
-                            }
-                        }
-                    }
-                }
+                    &self.right_dock
+                };
+                try_dock(dock).or_else(sidebar_target)
             }
-
-            (Origin::LeftDock, SplitDirection::Right) => {
+            (Origin::Center | Origin::Dock(DockPosition::Left | DockPosition::Right), Down) => {
+                try_dock(&self.bottom_dock)
+            }
+            (Origin::Dock(DockPosition::Bottom), Up) => Some(center_target(&[])),
+            (Origin::Dock(DockPosition::Left), Right) => {
                 Some(center_target(&[&self.bottom_dock, &self.right_dock]))
             }
-
-            (Origin::LeftDock, SplitDirection::Left) => {
-                if sidebar_on_right {
-                    None
-                } else {
-                    sidebar_target
-                }
-            }
-
-            (Origin::LeftDock, SplitDirection::Down)
-            | (Origin::RightDock, SplitDirection::Down) => try_dock(&self.bottom_dock),
-
-            (Origin::BottomDock, SplitDirection::Up) => Some(center_target(&[])),
-            (Origin::BottomDock, SplitDirection::Left) => {
-                let dock_target = try_dock(&self.left_dock);
-                if sidebar_on_right {
-                    dock_target
-                } else {
-                    dock_target.or(sidebar_target)
-                }
-            }
-            (Origin::BottomDock, SplitDirection::Right) => {
-                let dock_target = try_dock(&self.right_dock);
-                if sidebar_on_right {
-                    dock_target.or(sidebar_target)
-                } else {
-                    dock_target
-                }
-            }
-
-            (Origin::RightDock, SplitDirection::Left) => {
+            (Origin::Dock(DockPosition::Right), Left) => {
                 Some(center_target(&[&self.bottom_dock, &self.left_dock]))
             }
-
-            (Origin::RightDock, SplitDirection::Right) => {
-                if sidebar_on_right {
-                    sidebar_target
-                } else {
-                    None
-                }
-            }
-
+            (Origin::Dock(DockPosition::Left), Left)
+            | (Origin::Dock(DockPosition::Right), Right) => sidebar_target(),
             _ => None,
         };
 
@@ -9058,7 +8992,7 @@ impl Workspace {
             Some(FocusedSurface::Sidebar)
         } else {
             self.focused_dock_position(window, cx)
-                .map(FocusedSurface::from)
+                .map(FocusedSurface::Dock)
         }
     }
 
@@ -9141,7 +9075,7 @@ impl Workspace {
             .when(dock_is_open, |container| {
                 container.children(panel_highlight_overlay(
                     focused_surface,
-                    position.into(),
+                    FocusedSurface::Dock(position),
                     cx,
                 ))
             });
