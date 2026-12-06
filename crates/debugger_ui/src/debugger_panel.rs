@@ -1625,42 +1625,26 @@ impl Render for DebugPanel {
             .key_context("DebugPanel")
             .child(h_flex().children(self.top_controls_strip(window, cx)))
             .track_focus(&self.focus_handle(cx))
-            .on_action({
-                let this = this.clone();
-                move |_: &workspace::ActivatePaneLeft, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.activate_pane_in_direction(SplitDirection::Left, window, cx);
-                    })
-                    .log_err();
-                }
-            })
-            .on_action({
-                let this = this.clone();
-                move |_: &workspace::ActivatePaneRight, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.activate_pane_in_direction(SplitDirection::Right, window, cx);
-                    })
-                    .log_err();
-                }
-            })
-            .on_action({
-                let this = this.clone();
-                move |_: &workspace::ActivatePaneUp, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.activate_pane_in_direction(SplitDirection::Up, window, cx);
-                    })
-                    .log_err();
-                }
-            })
-            .on_action({
-                let this = this.clone();
-                move |_: &workspace::ActivatePaneDown, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.activate_pane_in_direction(SplitDirection::Down, window, cx);
-                    })
-                    .log_err();
-                }
-            })
+            .on_action(
+                cx.listener(|panel, _: &workspace::ActivatePaneLeft, window, cx| {
+                    panel.activate_pane_in_direction(SplitDirection::Left, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|panel, _: &workspace::ActivatePaneRight, window, cx| {
+                    panel.activate_pane_in_direction(SplitDirection::Right, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|panel, _: &workspace::ActivatePaneUp, window, cx| {
+                    panel.activate_pane_in_direction(SplitDirection::Up, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|panel, _: &workspace::ActivatePaneDown, window, cx| {
+                    panel.activate_pane_in_direction(SplitDirection::Down, window, cx);
+                }),
+            )
             .on_action({
                 let this = this.clone();
                 move |_: &FocusConsole, window, cx| {
