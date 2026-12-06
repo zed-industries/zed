@@ -91,6 +91,14 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    #[cfg(feature = "bench-support")]
+    pub(crate) fn take_gpu_stats(&self) -> anyhow::Result<crate::GpuStats> {
+        match self.0.lock().renderer.as_mut() {
+            Some(renderer) => renderer.take_gpu_stats(),
+            None => Err(crate::GpuStatsUnsupported.into()),
+        }
+    }
+
     pub(crate) fn simulate_accessibility_activation(&self) {
         let callbacks = self.0.lock().a11y_callbacks.take();
         if let Some(callbacks) = callbacks {
