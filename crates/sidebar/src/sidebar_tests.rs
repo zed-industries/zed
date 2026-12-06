@@ -2900,7 +2900,7 @@ async fn test_sidebar_highlight_follows_window_corners(cx: &mut TestAppContext) 
                 "experimental.theme_overrides": {
                     "background": "#22334480",
                     "panel.background": "#44556680",
-                    "panel.overlay_background": "#cc4488"
+                    "panel.overlay_background": "#cc448880"
                 }
             });
             store
@@ -2955,7 +2955,7 @@ async fn test_sidebar_highlight_follows_window_corners(cx: &mut TestAppContext) 
                                     quad.border_color == colors.panel_focused_border
                                 } else {
                                     quad.background.as_solid()
-                                        == Some(colors.panel_overlay_background)
+                                        == Some(colors.panel_overlay_background.alpha(1.))
                                 }
                         }),
                         "sidebar highlight geometry for {position:?}, {tiling:?}, focused={focused}"
