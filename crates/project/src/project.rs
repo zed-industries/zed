@@ -2468,6 +2468,23 @@ impl Project {
         cx.reveal_path(path);
     }
 
+    pub fn open_with_system(&self, path: &Path, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        if let Some(RemoteConnectionOptions::Wsl(wsl_options)) = self.remote_connection_options(cx)
+        {
+            let windows_path = wsl_path_to_windows_path(wsl_options, path);
+            cx.spawn(async move |_, cx| {
+                windows_path
+                    .await
+                    .map(|path| cx.update(|cx| cx.open_with_system(&path)))
+            })
+            .detach_and_log_err(cx);
+            return;
+        }
+
+        cx.open_with_system(path);
+    }
+
     #[inline]
     pub fn replica_id(&self) -> ReplicaId {
         match self.client_state {
