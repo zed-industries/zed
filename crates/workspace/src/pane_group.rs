@@ -995,12 +995,22 @@ impl PaneAxis {
             })
             .collect::<Vec<_>>();
 
+        let settings = WorkspaceSettings::get_global(cx);
+        let panel = settings.active_panel_modifiers;
+        let panel_highlight_enabled = panel.border_size.is_some_and(|size| size.0 > 0.)
+            || panel.inactive_opacity.is_some_and(|opacity| opacity.0 < 1.);
+        let modifiers = if render_cx.editor_region().is_none() && panel_highlight_enabled {
+            Default::default()
+        } else {
+            settings.active_pane_modifiers
+        };
         let element = pane_axis(
             self.axis,
             basis,
             self.flexes.clone(),
             self.bounding_boxes.clone(),
             render_cx.workspace().clone(),
+            modifiers,
         )
         .with_is_leaf_pane_mask(is_leaf_pane)
         .children(rendered_children)
@@ -1099,14 +1109,12 @@ mod element {
     };
     use gpui::{CursorStyle, Hitbox};
     use parking_lot::Mutex;
-    use settings::Settings;
+    use settings::ActivePaneModifiers;
     use smallvec::SmallVec;
     use ui::prelude::*;
     use util::ResultExt;
 
     use crate::Workspace;
-
-    use crate::WorkspaceSettings;
 
     use super::{HANDLE_HITBOX_SIZE, HORIZONTAL_MIN_SIZE, VERTICAL_MIN_SIZE};
 
@@ -1118,6 +1126,7 @@ mod element {
         flexes: Arc<Mutex<Vec<f32>>>,
         bounding_boxes: Arc<Mutex<Vec<Option<Bounds<Pixels>>>>>,
         workspace: WeakEntity<Workspace>,
+        modifiers: ActivePaneModifiers,
     ) -> PaneAxisElement {
         PaneAxisElement {
             axis,
@@ -1127,6 +1136,7 @@ mod element {
             children: SmallVec::new(),
             active_pane_ix: None,
             workspace,
+            modifiers,
             is_leaf_pane_mask: Vec::new(),
         }
     }
@@ -1141,6 +1151,7 @@ mod element {
         children: SmallVec<[AnyElement; 2]>,
         active_pane_ix: Option<usize>,
         workspace: WeakEntity<Workspace>,
+        modifiers: ActivePaneModifiers,
         // Track which children are leaf panes (Member::Pane) vs axes (Member::Axis)
         is_leaf_pane_mask: Vec<bool>,
     }
@@ -1418,24 +1429,21 @@ mod element {
                 child.element.paint(window, cx);
             }
 
-            let overlay_opacity = WorkspaceSettings::get(None, cx)
-                .active_pane_modifiers
+            let inactive_background = self
+                .modifiers
                 .inactive_opacity
-                .map(|val| val.0.clamp(0.0, 1.0))
-                .and_then(|val| (val <= 1.).then_some(val));
+                .filter(|opacity| opacity.0 < 1.)
+                .map(|opacity| {
+                    cx.theme()
+                        .colors()
+                        .editor_background
+                        .opacity(1. - opacity.0)
+                });
+            let active_border = self.modifiers.border_size.filter(|size| size.0 > 0.);
 
-            let mut overlay_background = cx.theme().colors().editor_background;
-            if let Some(opacity) = overlay_opacity {
-                overlay_background.fade_out(opacity);
-            }
-
-            let overlay_border = WorkspaceSettings::get(None, cx)
-                .active_pane_modifiers
-                .border_size
-                .filter(|size| size.0 >= 0.);
-
-            for (ix, child) in &mut layout.children.iter_mut().enumerate() {
-                if overlay_opacity.is_some() || overlay_border.is_some() {
+            for (ix, child) in layout.children.iter_mut().enumerate() {
+                if child.is_leaf_pane && (inactive_background.is_some() || active_border.is_some())
+                {
                     // the overlay has to be painted in origin+1px with size width-1px
                     // in order to accommodate the divider between panels
                     let overlay_bounds = Bounds {
@@ -1449,16 +1457,14 @@ mod element {
                             .apply_along(Axis::Horizontal, |val| val - px(1.)),
                     };
 
-                    if overlay_opacity.is_some()
-                        && child.is_leaf_pane
+                    if let Some(background) = inactive_background
                         && self.active_pane_ix != Some(ix)
                     {
-                        window.paint_quad(gpui::fill(overlay_bounds, overlay_background));
+                        window.paint_quad(gpui::fill(overlay_bounds, background));
                     }
 
-                    if let Some(border) = overlay_border
+                    if let Some(border) = active_border
                         && self.active_pane_ix == Some(ix)
-                        && child.is_leaf_pane
                     {
                         window.paint_quad(gpui::quad(
                             overlay_bounds,
