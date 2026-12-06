@@ -3416,6 +3416,26 @@ impl BackgroundScannerState {
         entry
     }
 
+    /// The worktree's watches don't cover the target of a symlinked file that
+    /// points outside of the worktree. Watch the target and map its events back
+    /// to the symlink, the same way as for symlinked directories.
+    ///
+    /// This runs again whenever the symlink is reloaded, which re-registers a
+    /// watch that went stale because the target was replaced by a new file.
+    fn watch_external_symlinked_file(&mut self, entry: &Entry, watcher: &dyn Watcher) {
+        if entry.is_dir() || !entry.is_external {
+            return;
+        }
+        let Some(target) = entry.canonical_path.clone() else {
+            return;
+        };
+        watcher.add(&target).log_err();
+        let paths = self.symlink_paths_by_target.entry(target).or_default();
+        if !paths.contains(&entry.path) {
+            paths.push(entry.path.clone());
+        }
+    }
+
     fn populate_dir(
         &mut self,
         parent_path: Arc<RelPath>,
@@ -5825,6 +5845,9 @@ impl BackgroundScanner {
             }
         }
 
+        for entry in &new_entries {
+            state.watch_external_symlinked_file(entry, self.watcher.as_ref());
+        }
         state.populate_dir(job.path.clone(), new_entries, new_ignore);
 
         for new_job in new_jobs.into_iter().flatten() {
@@ -5956,6 +5979,7 @@ impl BackgroundScanner {
                     state
                         .insert_entry(fs_entry.clone(), self.fs.as_ref(), self.watcher.as_ref())
                         .await;
+                    state.watch_external_symlinked_file(&fs_entry, self.watcher.as_ref());
 
                     if path.is_empty()
                         && let Some((ignores, exclude, repo)) = new_ancestor_repo.take()

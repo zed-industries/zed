@@ -1790,6 +1790,219 @@ async fn test_internal_symlink_updates_preserve_entry_ids(cx: &mut TestAppContex
     });
 }
 
+#[gpui::test]
+async fn test_symlinked_file_outside_worktree_follows_replaced_target(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "project": {
+                "docs": {},
+            },
+            "real": {
+                "note.md": "v1",
+                "other.md": "other",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink("/root/project/note.md".as_ref(), "../real/note.md".into())
+        .await
+        .unwrap();
+    // A second symlink to the same target.
+    fs.create_symlink(
+        "/root/project/docs/alias.md".as_ref(),
+        "../../real/note.md".into(),
+    )
+    .await
+    .unwrap();
+
+    let tree = Worktree::local(
+        Path::new("/root/project"),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+
+    let entry_for = |path: &'static str, cx: &mut TestAppContext| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path(path)).unwrap().clone()
+        })
+    };
+    for path in ["note.md", "docs/alias.md"] {
+        let entry = entry_for(path, cx);
+        assert!(entry.is_external);
+        assert!(entry.is_file());
+        assert_eq!(
+            entry.canonical_path.as_deref(),
+            Some(Path::new("/root/real/note.md"))
+        );
+    }
+
+    // Replace the target the way editors and tools save atomically: write a
+    // temporary file next to it, then rename it over the target. Do it twice,
+    // so the watch has to survive a replacement.
+    for contents in ["v2", "v3"] {
+        let previous = entry_for("note.md", cx);
+        fs.insert_file("/root/real/note.tmp", contents.as_bytes().to_vec())
+            .await;
+        fs.rename(
+            Path::new("/root/real/note.tmp"),
+            Path::new("/root/real/note.md"),
+            fs::RenameOptions {
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let target_inode = fs
+            .metadata(Path::new("/root/real/note.md"))
+            .await
+            .unwrap()
+            .unwrap()
+            .inode;
+        assert_ne!(target_inode, previous.inode);
+
+        wait_for_condition(cx, |cx| {
+            ["note.md", "docs/alias.md"]
+                .into_iter()
+                .all(|path| entry_for(path, cx).inode == target_inode)
+        })
+        .await;
+
+        for path in ["note.md", "docs/alias.md"] {
+            let entry = entry_for(path, cx);
+            assert!(entry.is_external);
+            assert_ne!(entry.mtime, previous.mtime);
+            assert_eq!(
+                entry.canonical_path.as_deref(),
+                Some(Path::new("/root/real/note.md"))
+            );
+        }
+    }
+
+    // Point the symlink somewhere else. It follows the new target, and later
+    // changes to the old target don't affect it.
+    fs.remove_file(Path::new("/root/project/note.md"), Default::default())
+        .await
+        .unwrap();
+    fs.create_symlink("/root/project/note.md".as_ref(), "../real/other.md".into())
+        .await
+        .unwrap();
+    let other_inode = fs
+        .metadata(Path::new("/root/real/other.md"))
+        .await
+        .unwrap()
+        .unwrap()
+        .inode;
+    wait_for_condition(cx, |cx| entry_for("note.md", cx).inode == other_inode).await;
+
+    fs.write(Path::new("/root/real/note.md"), b"v4")
+        .await
+        .unwrap();
+    let note_mtime = fs
+        .metadata(Path::new("/root/real/note.md"))
+        .await
+        .unwrap()
+        .unwrap()
+        .mtime;
+    wait_for_condition(cx, |cx| {
+        entry_for("docs/alias.md", cx).mtime == Some(note_mtime)
+    })
+    .await;
+    let entry = entry_for("note.md", cx);
+    assert_eq!(entry.inode, other_inode);
+    assert_eq!(
+        entry.canonical_path.as_deref(),
+        Some(Path::new("/root/real/other.md"))
+    );
+
+    fs.write(Path::new("/root/real/other.md"), b"other 2")
+        .await
+        .unwrap();
+    let other_mtime = fs
+        .metadata(Path::new("/root/real/other.md"))
+        .await
+        .unwrap()
+        .unwrap()
+        .mtime;
+    wait_for_condition(cx, |cx| entry_for("note.md", cx).mtime == Some(other_mtime)).await;
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn test_real_fs_symlinked_file_outside_worktree_follows_replaced_target(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    cx.executor().allow_parking();
+    init_test(cx);
+
+    let temp_root = TempTree::new(json!({
+        "project": {
+            "a.txt": "",
+        },
+        "real": {
+            "note.md": "v1",
+        },
+    }));
+    std::os::unix::fs::symlink("../real/note.md", temp_root.path().join("project/note.md"))
+        .unwrap();
+
+    let tree = Worktree::local(
+        temp_root.path().join("project").as_path(),
+        true,
+        RealFs::new(None, cx.executor()),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.flush_fs_events(cx).await;
+
+    let target = temp_root.path().join("real/note.md");
+    let temp = temp_root.path().join("real/note.tmp");
+    for contents in ["v2", "v3"] {
+        let previous_inode = std::fs::metadata(&target).unwrap().ino();
+        std::fs::write(&temp, contents).unwrap();
+        std::fs::rename(&temp, &target).unwrap();
+        let new_inode = std::fs::metadata(&target).unwrap().ino();
+        assert_ne!(previous_inode, new_inode);
+
+        let mut updated = false;
+        for _ in 0..200 {
+            cx.executor().run_until_parked();
+            updated = tree.read_with(cx, |tree, _| {
+                tree.entry_for_path(rel_path("note.md")).unwrap().inode == new_inode
+            });
+            if updated {
+                break;
+            }
+            cx.background_executor
+                .timer(std::time::Duration::from_millis(10))
+                .await;
+        }
+        assert!(
+            updated,
+            "worktree entry for the symlink did not pick up the replaced target ({contents})"
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[gpui::test]
 async fn test_renaming_case_only(cx: &mut TestAppContext) {
