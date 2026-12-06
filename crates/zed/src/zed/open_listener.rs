@@ -44,6 +44,7 @@ pub struct OpenRequest {
     pub join_channel: Option<u64>,
     pub remote_connection: Option<RemoteConnectionOptions>,
     pub open_behavior: Option<cli::OpenBehavior>,
+    pub(crate) preferred_window: Option<WindowHandle<MultiWorkspace>>,
 }
 
 pub enum OpenRequestKind {
@@ -595,7 +596,7 @@ pub async fn handle_cli_connection(
     cx: &mut AsyncApp,
 ) {
     if let Some(request) = requests.next().await {
-        handle_cli_request(request, requests, responses, app_state, cx).await;
+        handle_cli_request(request, requests, responses, app_state, None, cx).await;
     }
 }
 
@@ -604,6 +605,7 @@ pub async fn handle_cli_request(
     mut requests: mpsc::UnboundedReceiver<CliRequest>,
     responses: Box<dyn CliResponseSink>,
     app_state: Arc<AppState>,
+    preferred_window: Option<WindowHandle<MultiWorkspace>>,
     cx: &mut AsyncApp,
 ) {
     match request {
@@ -633,7 +635,8 @@ pub async fn handle_cli_request(
                         },
                         cx,
                     ) {
-                        Ok(open_request) => {
+                        Ok(mut open_request) => {
+                            open_request.preferred_window = preferred_window;
                             cx.activate(true);
                             handle_open_request(open_request, app_state.clone(), cx);
                             responses.send(CliResponse::Exit { status: 0 }).log_err();
@@ -688,6 +691,7 @@ pub async fn handle_cli_request(
                 app_state.clone(),
                 env,
                 cwd,
+                preferred_window,
                 cx,
             )
             .await;
@@ -876,6 +880,7 @@ async fn open_workspaces(
     app_state: Arc<AppState>,
     env: Option<collections::HashMap<String, String>>,
     cwd: Option<PathBuf>,
+    preferred_window: Option<WindowHandle<MultiWorkspace>>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
     if paths.is_empty()
@@ -926,6 +931,7 @@ async fn open_workspaces(
             wait,
             env: env.clone(),
             open_in_dev_container: dev_container,
+            preferred_window,
             ..base_open_options
         };
 

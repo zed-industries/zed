@@ -44,9 +44,16 @@ impl Drop for RemoteConnectionPrompt {
     }
 }
 
+struct ConnectionFailure {
+    message: SharedString,
+    detail: SharedString,
+    retry: oneshot::Sender<()>,
+}
+
 pub struct RemoteConnectionModal {
     pub prompt: Entity<RemoteConnectionPrompt>,
     paths: Vec<PathBuf>,
+    failure: Option<ConnectionFailure>,
     finished: bool,
 }
 
@@ -273,12 +280,38 @@ impl RemoteConnectionModal {
             }),
             finished: false,
             paths,
+            failure: None,
         }
     }
 
+    pub fn show_error(
+        &mut self,
+        message: SharedString,
+        detail: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<()> {
+        let (retry, response) = oneshot::channel();
+        self.failure = Some(ConnectionFailure {
+            message,
+            detail,
+            retry,
+        });
+        window.focus(&self.focus_handle(cx), cx);
+        cx.notify();
+        response
+    }
+
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        self.prompt
-            .update(cx, |prompt, cx| prompt.confirm(window, cx))
+        if let Some(failure) = self.failure.take() {
+            if failure.retry.send(()).is_err() {
+                log::debug!("Remote connection stopped waiting for a retry decision");
+            }
+            self.finished(cx);
+        } else {
+            self.prompt
+                .update(cx, |prompt, cx| prompt.confirm(window, cx));
+        }
     }
 
     pub fn finished(&mut self, cx: &mut Context<Self>) {
@@ -287,6 +320,7 @@ impl RemoteConnectionModal {
     }
 
     fn dismiss(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        self.failure.take();
         if let Some(tx) = self
             .prompt
             .update(cx, |prompt, _cx| prompt.cancellation.take())
@@ -371,6 +405,35 @@ impl Render for RemoteConnectionModal {
 
         let theme = cx.theme().clone();
         let body_color = theme.colors().editor_background;
+        let focus_handle = self.focus_handle(cx);
+        let action_row =
+            |id: &'static str, label: &'static str, icon, action: &dyn gpui::Action| {
+                ListItem::new(id)
+                    .inset(true)
+                    .spacing(ui::ListItemSpacing::Sparse)
+                    .start_slot(Icon::new(icon).color(Color::Muted))
+                    .child(Label::new(label))
+                    .end_slot(
+                        KeyBinding::for_action_in(action, &focus_handle, cx)
+                            .size(rems_from_px(12_f32)),
+                    )
+            };
+        let retry = self.failure.as_ref().map(|_| {
+            action_row(
+                "retry-remote-connection",
+                "Retry",
+                IconName::RotateCw,
+                &menu::Confirm,
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.confirm(&menu::Confirm, window, cx)))
+        });
+        let cancel = action_row(
+            "li-devcontainer-go-back",
+            "Cancel",
+            IconName::Close,
+            &menu::Cancel,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.dismiss(&menu::Cancel, window, cx)));
 
         v_flex()
             .elevation_3(cx)
@@ -378,7 +441,7 @@ impl Render for RemoteConnectionModal {
             .border_1()
             .border_color(theme.colors().border)
             .key_context("SshConnectionModal")
-            .track_focus(&self.focus_handle(cx))
+            .track_focus(&focus_handle)
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::confirm))
             .child(
@@ -397,24 +460,28 @@ impl Render for RemoteConnectionModal {
                     .bg(body_color)
                     .border_y_1()
                     .border_color(theme.colors().border_variant)
-                    .child(self.prompt.clone()),
+                    .map(|body| {
+                        if let Some(failure) = &self.failure {
+                            body.child(
+                                v_flex()
+                                    .gap_1()
+                                    .p_3()
+                                    .child(Label::new(failure.message.clone()).color(Color::Error))
+                                    .child(
+                                        div()
+                                            .id("remote-connection-error")
+                                            .max_h(rems(12.))
+                                            .overflow_y_scroll()
+                                            .text_sm()
+                                            .child(failure.detail.clone()),
+                                    ),
+                            )
+                        } else {
+                            body.child(self.prompt.clone())
+                        }
+                    }),
             )
-            .child(
-                div().w_full().py_1().child(
-                    ListItem::new("li-devcontainer-go-back")
-                        .inset(true)
-                        .spacing(ui::ListItemSpacing::Sparse)
-                        .start_slot(Icon::new(IconName::Close).color(Color::Muted))
-                        .child(Label::new("Cancel"))
-                        .end_slot(
-                            KeyBinding::for_action_in(&menu::Cancel, &self.focus_handle(cx), cx)
-                                .size(rems_from_px(12_f32)),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.dismiss(&menu::Cancel, window, cx);
-                        })),
-                ),
-            )
+            .child(div().w_full().py_1().children(retry).child(cancel))
     }
 }
 

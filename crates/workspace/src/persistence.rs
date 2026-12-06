@@ -2528,9 +2528,9 @@ impl WorkspaceDb {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     query! {
-        pub(crate) async fn set_timestamp_for_tests(workspace_id: WorkspaceId, timestamp: String) -> Result<()> {
+        pub async fn set_timestamp_for_tests(workspace_id: WorkspaceId, timestamp: String) -> Result<()> {
             UPDATE workspaces
             SET timestamp = ?2
             WHERE workspace_id = ?1
@@ -2549,6 +2549,26 @@ impl WorkspaceDb {
                 native_window_state = ?8
             WHERE workspace_id = ?1
         }
+    }
+
+    pub(crate) fn window_placement(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Option<(Option<Uuid>, Option<SerializedWindowBounds>, PathStyle)>> {
+        let placement = self.select_row_bound(sql! {
+            SELECT display, window_state, window_x, window_y, window_width, window_height, path_style
+            FROM workspaces
+            WHERE workspace_id = ?
+        })?(workspace_id)?;
+
+        Ok(
+            placement.map(|(display, bounds, path_style): (_, _, Option<String>)| {
+                let path_style = path_style
+                    .and_then(deserialize_path_style)
+                    .unwrap_or(PathStyle::local());
+                (display, bounds, path_style)
+            }),
+        )
     }
 
     query! {
@@ -3011,8 +3031,12 @@ pub fn delete_unloaded_items(
             .collect::<Vec<&str>>()
             .join(", ");
 
+        // The saved layout can still refer to the previous item IDs if restoration is cancelled.
         let query = format!(
-            "DELETE FROM {table} WHERE workspace_id = ? AND item_id NOT IN ({placeholders})"
+            "DELETE FROM {table} WHERE workspace_id = ?1 AND item_id NOT IN ({placeholders})
+             AND NOT EXISTS (
+                 SELECT 1 FROM items WHERE items.workspace_id = ?1 AND items.item_id = {table}.item_id
+             )"
         );
 
         db.write(move |conn| {
@@ -7517,14 +7541,21 @@ mod tests {
             multi_workspace.read_with(cx, |mw, cx| mw.workspace().read(cx).app_state().clone());
 
         let serialized_mw = multi_workspaces.into_iter().next().unwrap();
-        let restored_handle: gpui::WindowHandle<MultiWorkspace> = cx
-            .update(|_, cx| {
-                cx.spawn(async move |mut cx| {
-                    crate::restore_multiworkspace(serialized_mw, app_state, &mut cx).await
-                })
-            })
+        let restored_handle = cx
+            .update(|_, cx| crate::open_restoring_window(&serialized_mw, app_state.clone(), cx))
             .await
-            .expect("restore_multiworkspace should succeed");
+            .expect("loading window should open");
+        crate::restore_multiworkspace(
+            serialized_mw,
+            app_state,
+            restored_handle,
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("restore_multiworkspace should succeed");
+        restored_handle
+            .update(cx, MultiWorkspace::finish_restoring)
+            .expect("restored window should still be open");
 
         cx.run_until_parked();
 
