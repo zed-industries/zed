@@ -478,6 +478,8 @@ fn test_dynamic_language_injection(cx: &mut App) {
         &[
             "(document (section (paragraph (inline)) (fenced_code_block (fenced_code_block_delimiter) (info_string (language)) (block_continuation) (code_fence_content (block_continuation)) (fenced_code_block_delimiter))))",
             "(inline (code_span (code_span_delimiter) (code_span_delimiter)))",
+            // HTML blocks in the Markdown document, combined into one (empty) layer
+            "(document)",
             "(document (text))",
         ],
     );
@@ -1155,6 +1157,8 @@ fn test_empty_combined_injections_inside_injections(cx: &mut App) {
         &[
             // Markdown document
             "(document (section (fenced_code_block (fenced_code_block_delimiter) (info_string (language)) (block_continuation) (code_fence_content (block_continuation)) (fenced_code_block_delimiter)) (paragraph (inline))))",
+            // HTML blocks in the Markdown document, combined into one (empty) layer
+            "(document)",
             // ERB template in the code block
             "(template...",
             // Markdown inline content
@@ -1279,6 +1283,7 @@ fn test_markdown_injections_with_same_start_and_different_ends(cx: &mut App) {
                 .collect::<Vec<_>>(),
             vec![
                 (0, 0..document_end, Some(markdown.id)),
+                (1, 0..document_end, Some(html.id)),
                 (1, 0..1, Some(markdown_inline.id)),
                 (1, 3..inline_end, Some(markdown_inline.id)),
                 (2, 0..1, Some(html.id)),
