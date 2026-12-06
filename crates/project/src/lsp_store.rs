@@ -403,7 +403,15 @@ pub struct LocalLspStore {
 }
 
 fn workspace_folder_uri(worktree: &Worktree, path: &RelPath) -> Option<Uri> {
-    if !worktree.entry_for_path(path)?.is_dir() {
+    let is_directory = worktree
+        .entry_for_path(path)
+        .is_some_and(|entry| entry.is_dir());
+    let is_hidden_by_unloaded_ancestor = path
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| worktree.entry_for_path(ancestor))
+        .is_some_and(|entry| entry.kind.is_unloaded());
+    if !is_directory && !is_hidden_by_unloaded_ancestor {
         return None;
     }
 

@@ -151,6 +151,111 @@ async fn test_deleted_workspace_folders_are_removed(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_workspace_folder_is_preserved_when_hidden_by_unloaded_ancestor(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        ManifestProvidersStore::global(cx).register(Arc::new(PythonManifestProvider));
+    });
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.project.worktree.file_scan_depth = Some(0);
+        });
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "main.py": "root = 1",
+            "deep": {
+                "pkg": { "pyproject.toml": "", "main.py": "nested = 2" }
+            }
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(super::python_lang(fs));
+
+    let mut servers = languages.register_fake_lsp(
+        "Python",
+        FakeLspAdapter {
+            name: "basedpyright",
+            capabilities: lsp::ServerCapabilities {
+                workspace: Some(lsp::WorkspaceServerCapabilities {
+                    workspace_folders: Some(lsp::WorkspaceFoldersServerCapabilities {
+                        supported: Some(true),
+                        change_notifications: Some(lsp::OneOf::Left(true)),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    let (_root_buffer, _root_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/root/main.py"), cx)
+        })
+        .await
+        .expect("root Python file should open");
+    let mut server = servers.next().await.expect("Python server should start");
+    let (nested_buffer, nested_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/root/deep/pkg/main.py"), cx)
+        })
+        .await
+        .expect("nested Python file should open");
+    cx.run_until_parked();
+
+    let nested_uri = Uri::from_file_path(path!("/root/deep/pkg"))
+        .expect("nested workspace folder URI should be valid");
+    assert!(server.server.workspace_folders().contains(&nested_uri));
+    while server
+        .try_receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
+        .now_or_never()
+        .flatten()
+        .is_some()
+    {}
+
+    drop(nested_buffer);
+    drop(nested_handle);
+    cx.run_until_parked();
+
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.project.worktree.file_scan_depth = Some(1);
+        });
+    });
+    cx.executor().run_until_parked();
+    cx.run_until_parked();
+
+    project.read_with(cx, |project, cx| {
+        let worktree = project.worktrees(cx).next().expect("worktree should exist");
+        let worktree = worktree.read(cx);
+        assert!(worktree.entry_for_path(rel_path("deep/pkg")).is_none());
+        assert!(
+            worktree
+                .entry_for_path(rel_path("deep"))
+                .is_some_and(|entry| entry.kind.is_unloaded())
+        );
+    });
+    assert!(server.server.workspace_folders().contains(&nested_uri));
+    assert!(
+        server
+            .try_receive_notification::<lsp::notification::DidChangeWorkspaceFolders>()
+            .now_or_never()
+            .flatten()
+            .is_none()
+    );
+}
+
+#[gpui::test]
 async fn test_deleted_workspace_folders_during_initialization(cx: &mut TestAppContext) {
     init_test(cx);
     cx.executor().allow_parking();
