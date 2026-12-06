@@ -506,6 +506,9 @@ pub struct Markdown {
     autoscroll_request: Option<usize>,
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
+    /// Whether the pending autoscroll puts its line at the top of the viewport instead of
+    /// just revealing it.
+    autoscroll_to_top: bool,
     active_root_block: Option<usize>,
     parsed_markdown: ParsedMarkdown,
     images_by_source_offset: HashMap<usize, Arc<Image>>,
@@ -727,6 +730,7 @@ impl Markdown {
             autoscroll_request: None,
             pending_heading_scroll: None,
             pending_autoscroll: None,
+            autoscroll_to_top: false,
             active_root_block: None,
             should_reparse: false,
             images_by_source_offset: Default::default(),
@@ -995,6 +999,7 @@ impl Markdown {
     pub fn scroll_to_heading(&mut self, slug: &str, cx: &mut Context<Self>) -> Option<usize> {
         if let Some(source_index) = self.parsed_markdown.heading_slugs.get(slug).copied() {
             self.autoscroll_request = Some(source_index);
+            self.autoscroll_to_top = false;
             cx.notify();
             Some(source_index)
         } else {
@@ -1039,6 +1044,22 @@ impl Markdown {
         source_index: usize,
         cx: &mut Context<Self>,
     ) {
+        self.request_scroll(source_index, false, cx);
+    }
+
+    /// Scrolls so that the line at `source_index` is at the top of the viewport. Only takes
+    /// effect when the element's scrolling is controlled by a scroll handle; otherwise the line
+    /// is just revealed.
+    pub fn request_scroll_to_source_index_at_top(
+        &mut self,
+        source_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_scroll(source_index, true, cx);
+    }
+
+    fn request_scroll(&mut self, source_index: usize, to_top: bool, cx: &mut Context<Self>) {
+        self.autoscroll_to_top = to_top;
         if self.pending_parse.is_some() || self.options.defer_parsing {
             self.pending_autoscroll = Some(source_index);
         } else {
@@ -1447,6 +1468,7 @@ impl Markdown {
                 {
                     this.pending_autoscroll = None;
                     this.autoscroll_request = Some(source_index);
+                    this.autoscroll_to_top = false;
                 } else if let Some(source_index) = this.pending_autoscroll.take() {
                     this.autoscroll_request = Some(source_index);
                 }
@@ -2560,6 +2582,7 @@ impl MarkdownElement {
                     markdown.selection.set_head(source_index, &rendered_text);
                     markdown.autoscroll_code_block(source_index, event.position);
                     markdown.autoscroll_request = Some(source_index);
+                    markdown.autoscroll_to_top = false;
                     cx.notify();
                 } else {
                     let is_hitbox_hovered = hitbox.is_hovered(window);
@@ -2606,6 +2629,7 @@ impl MarkdownElement {
                             markdown.footnote_definition_content_start(&pressed_footnote_ref.label)
                         {
                             markdown.autoscroll_request = Some(source_index);
+                            markdown.autoscroll_to_top = false;
                             cx.notify();
                         }
                     } else if let Some(pressed_link) = markdown.pressed_link.take()
@@ -2638,13 +2662,13 @@ impl MarkdownElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<()> {
-        let autoscroll_index = self.markdown.update(cx, |markdown, _| {
+        let (autoscroll_index, to_top) = self.markdown.update(cx, |markdown, _| {
             let source_index = markdown.autoscroll_request?;
             if markdown.has_pending_render() {
                 return None;
             }
             markdown.autoscroll_request = None;
-            Some(source_index)
+            Some((source_index, mem::take(&mut markdown.autoscroll_to_top)))
         })?;
         let (position, line_height) = rendered_text.position_for_source_index(autoscroll_index)?;
 
@@ -2656,7 +2680,9 @@ impl MarkdownElement {
                 let bottom_goal = viewport.bottom() - margin;
                 let current_offset = scroll_handle.offset();
 
-                let new_offset_y = if position.y < top_goal {
+                let new_offset_y = if to_top {
+                    current_offset.y + (viewport.top() - position.y)
+                } else if position.y < top_goal {
                     current_offset.y + (top_goal - position.y)
                 } else if position.y + line_height > bottom_goal {
                     current_offset.y + (bottom_goal - (position.y + line_height))
@@ -5560,6 +5586,82 @@ mod tests {
                 assert!(!markdown.has_pending_render());
             });
         }
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_source_index_at_top(cx: &mut TestAppContext) {
+        struct ScrollingMarkdown {
+            markdown: Entity<Markdown>,
+            scroll_handle: ScrollHandle,
+            rendered_text: Rc<RefCell<Option<RenderedText>>>,
+        }
+
+        impl Render for ScrollingMarkdown {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(CapturingMarkdownElement {
+                        markdown_element: MarkdownElement::new(
+                            self.markdown.clone(),
+                            MarkdownStyle::default(),
+                        )
+                        .scroll_handle(self.scroll_handle.clone()),
+                        rendered_text: self.rendered_text.clone(),
+                    })
+            }
+        }
+
+        ensure_theme_initialized(cx);
+        let source = (0..60)
+            .map(|index| format!("Paragraph {index}\n\n"))
+            .collect::<String>();
+        let target = source.find("Paragraph 30").unwrap();
+        // Clear of the three-line margin that a plain autoscroll keeps around its line.
+        let near_target = source.find("Paragraph 33").unwrap();
+        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+        cx.run_until_parked();
+
+        let scroll_handle = ScrollHandle::new();
+        let rendered_text = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view(|_, _| ScrollingMarkdown {
+            markdown: markdown.clone(),
+            scroll_handle: scroll_handle.clone(),
+            rendered_text: rendered_text.clone(),
+        });
+        cx.simulate_resize(size(px(600.0), px(200.0)));
+        cx.run_until_parked();
+        let target_y = |rendered_text: &Rc<RefCell<Option<RenderedText>>>| {
+            let rendered_text = rendered_text.borrow();
+            let (position, _) = rendered_text
+                .as_ref()
+                .unwrap()
+                .position_for_source_index(target)
+                .unwrap();
+            position.y
+        };
+        let viewport = scroll_handle.bounds();
+        assert!(target_y(&rendered_text) > viewport.bottom());
+
+        markdown.update(cx, |markdown, cx| {
+            markdown.request_scroll_to_source_index_at_top(target, cx)
+        });
+        cx.run_until_parked();
+        // The scroll offset is set while painting, so it shows in the next frame.
+        cx.update(|_, cx| cx.refresh_windows());
+        cx.run_until_parked();
+        assert_eq!(target_y(&rendered_text), viewport.top());
+        let top_aligned_offset = scroll_handle.offset();
+
+        // An ordinary autoscroll to a visible line leaves the scroll position alone, and doesn't
+        // inherit the top alignment of the earlier request.
+        markdown.update(cx, |markdown, cx| {
+            markdown.request_autoscroll_to_source_index(near_target, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(scroll_handle.offset(), top_aligned_offset);
     }
 
     #[gpui::test]
