@@ -588,7 +588,12 @@ impl TextSystem {
         if let Some(policy) = self.run_merge_policies.read().get(&font_id) {
             return policy.clone();
         }
+        self.run_merge_policy_uncached(font_id)
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn run_merge_policy_uncached(&self, font_id: FontId) -> RunMergePolicy {
         let generation = self.font_generation.load(Ordering::Acquire);
         let policy = compute_run_merge_policy(self.platform_text_system.as_ref(), font_id);
 
@@ -812,12 +817,11 @@ impl WindowTextSystem {
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
-        let mut font_runs = self.font_runs_buffer.take();
+        let mut font_runs = FontRunBuilder::new(self);
 
         let mut lines = SmallVec::new();
         let max_wrap_lines = line_clamp;
         let mut wrapped_lines = 0;
-        let mut last_policy = None::<(FontId, RunMergePolicy)>;
 
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
@@ -865,14 +869,12 @@ impl WindowTextSystem {
                 };
 
                 let font_id = self.resolve_font(&run.font);
-                self.push_font_run(
-                    &mut font_runs,
+                font_runs.push(
                     &line_text,
                     run_start - line_start,
                     run_len_within_line,
                     font_id,
                     glyph_decoration_changed,
-                    &mut last_policy,
                 );
 
                 // Preserve the remainder of the run for the next line
@@ -886,7 +888,7 @@ impl WindowTextSystem {
             let layout = self.line_layout_cache.layout_wrapped_line(
                 &line_text,
                 font_size,
-                &font_runs,
+                font_runs.as_slice(),
                 wrap_width,
                 max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
             );
@@ -938,7 +940,7 @@ impl WindowTextSystem {
             process_line(text, 0, end);
         }
 
-        self.font_runs_buffer.set(font_runs);
+        self.font_runs_buffer.set(font_runs.finish());
 
         Ok(lines)
     }
@@ -972,9 +974,7 @@ impl WindowTextSystem {
 
     fn font_runs(&self, text: &str, runs: &[TextRun]) -> Vec<FontRun> {
         let mut last_run = None::<&TextRun>;
-        let mut last_policy = None::<(FontId, RunMergePolicy)>;
-        let mut font_runs = self.font_runs_buffer.take();
-        font_runs.clear();
+        let mut font_runs = FontRunBuilder::new(self);
 
         let mut run_start = 0;
         for run in runs.iter() {
@@ -992,63 +992,11 @@ impl WindowTextSystem {
             };
 
             let font_id = self.resolve_font(&run.font);
-            self.push_font_run(
-                &mut font_runs,
-                text,
-                run_start,
-                run.len,
-                font_id,
-                glyph_decoration_changed,
-                &mut last_policy,
-            );
+            font_runs.push(text, run_start, run.len, font_id, glyph_decoration_changed);
             run_start += run.len;
         }
 
-        font_runs
-    }
-
-    fn push_font_run(
-        &self,
-        font_runs: &mut Vec<FontRun>,
-        text: &str,
-        run_start: usize,
-        run_len: usize,
-        font_id: FontId,
-        glyph_decoration_changed: bool,
-        last_policy: &mut Option<(FontId, RunMergePolicy)>,
-    ) {
-        if let Some(font_run) = font_runs.last_mut()
-            && font_id == font_run.font_id
-            && (!glyph_decoration_changed
-                || self.can_merge_decoration_boundary(text, run_start, font_id, last_policy))
-        {
-            font_run.len += run_len;
-        } else {
-            font_runs.push(FontRun {
-                len: run_len,
-                font_id,
-            });
-        }
-    }
-
-    fn can_merge_decoration_boundary(
-        &self,
-        text: &str,
-        offset: usize,
-        font_id: FontId,
-        last_policy: &mut Option<(FontId, RunMergePolicy)>,
-    ) -> bool {
-        if !is_printable_ascii_boundary(text, offset) {
-            return false;
-        }
-        let policy = match last_policy {
-            Some((last_font_id, policy)) if *last_font_id == font_id => policy,
-            slot => {
-                let policy = self.text_system.run_merge_policy(font_id);
-                &slot.insert((font_id, policy)).1
-            }
-        };
-        can_merge_runs_at(text, offset, policy)
+        font_runs.finish()
     }
 
     /// Returns the shaped layout width of for the given character, in the given font and size.
@@ -1071,6 +1019,80 @@ impl WindowTextSystem {
     /// Returns the shaped layout width of an `em`.
     pub fn em_layout_width(&self, font_id: FontId, font_size: Pixels) -> Pixels {
         self.layout_width(font_id, font_size, 'm')
+    }
+}
+
+struct FontRunBuilder<'a> {
+    text_system: &'a WindowTextSystem,
+    font_runs: Vec<FontRun>,
+    last_policy: Option<(FontId, RunMergePolicy)>,
+}
+
+impl<'a> FontRunBuilder<'a> {
+    fn new(text_system: &'a WindowTextSystem) -> Self {
+        let mut font_runs = text_system.font_runs_buffer.take();
+        font_runs.clear();
+        Self {
+            text_system,
+            font_runs,
+            last_policy: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.font_runs.clear();
+    }
+
+    fn as_slice(&self) -> &[FontRun] {
+        &self.font_runs
+    }
+
+    fn push(
+        &mut self,
+        text: &str,
+        run_start: usize,
+        run_len: usize,
+        font_id: FontId,
+        glyph_decoration_changed: bool,
+    ) {
+        if self
+            .font_runs
+            .last()
+            .is_some_and(|font_run| font_run.font_id == font_id)
+            && (!glyph_decoration_changed
+                || self.can_merge_decoration_boundary(text, run_start, font_id))
+            && let Some(font_run) = self.font_runs.last_mut()
+        {
+            font_run.len += run_len;
+        } else {
+            self.font_runs.push(FontRun {
+                len: run_len,
+                font_id,
+            });
+        }
+    }
+
+    fn can_merge_decoration_boundary(
+        &mut self,
+        text: &str,
+        offset: usize,
+        font_id: FontId,
+    ) -> bool {
+        if !is_printable_ascii_boundary(text, offset) {
+            return false;
+        }
+        let policy = match &mut self.last_policy {
+            Some((last_font_id, policy)) if *last_font_id == font_id => policy,
+            slot => {
+                let policy = self.text_system.text_system.run_merge_policy(font_id);
+                &slot.insert((font_id, policy)).1
+            }
+        };
+        can_merge_runs_at(text, offset, policy)
+    }
+
+    fn finish(self) -> Vec<FontRun> {
+        self.font_runs
     }
 }
 
@@ -1198,7 +1220,9 @@ impl SubstitutionPairAnalyzer {
         let mut missing_mask = 0u128;
         for byte in ASCII_PRINTABLE_START..=ASCII_PRINTABLE_END {
             let bit = 1u128 << (byte - ASCII_PRINTABLE_START);
-            if let Some(glyph_id) = face.glyph_index(byte as char) {
+            if let Some(glyph_id) = face.glyph_index(byte as char)
+                && glyph_id.0 != 0
+            {
                 *glyph_to_ascii.entry(glyph_id).or_insert(0) |= bit;
             } else {
                 missing_mask |= bit;
@@ -1316,31 +1340,32 @@ impl SubstitutionPairAnalyzer {
                         .subtables
                         .get::<SubstitutionSubtable>(subtable_index)?;
                     match subtable {
-                        SubstitutionSubtable::Single(single) => {
-                            for &(glyph, mask) in &snapshot {
-                                let destination = match single {
-                                    SingleSubstitution::Format1 { coverage, delta } => coverage
-                                        .get(glyph)
-                                        .map(|_| GlyphId(glyph.0.wrapping_add(delta as u16))),
-                                    SingleSubstitution::Format2 {
-                                        coverage,
-                                        substitutes,
-                                    } => {
-                                        coverage.get(glyph).and_then(|index| substitutes.get(index))
+                        SubstitutionSubtable::Single(single) => match single {
+                            SingleSubstitution::Format1 { coverage, delta } => {
+                                for &(glyph, mask) in &snapshot {
+                                    if coverage.get(glyph).is_some() {
+                                        let destination =
+                                            GlyphId(glyph.0.wrapping_add(delta as u16));
+                                        changed |= self.propagate(destination, mask);
                                     }
-                                };
-                                if let Some(destination) = destination {
-                                    changed |= self.propagate(destination, mask);
                                 }
                             }
-                        }
+                            SingleSubstitution::Format2 {
+                                coverage,
+                                substitutes,
+                            } => {
+                                for &(glyph, mask) in &snapshot {
+                                    if let Some(index) = coverage.get(glyph) {
+                                        let destination = substitutes.get(index)?;
+                                        changed |= self.propagate(destination, mask);
+                                    }
+                                }
+                            }
+                        },
                         SubstitutionSubtable::Multiple(multiple) => {
                             for &(glyph, mask) in &snapshot {
-                                if let Some(sequence) = multiple
-                                    .coverage
-                                    .get(glyph)
-                                    .and_then(|index| multiple.sequences.get(index))
-                                {
+                                if let Some(index) = multiple.coverage.get(glyph) {
+                                    let sequence = multiple.sequences.get(index)?;
                                     for destination in sequence.substitutes {
                                         changed |= self.propagate(destination, mask);
                                     }
@@ -1349,11 +1374,8 @@ impl SubstitutionPairAnalyzer {
                         }
                         SubstitutionSubtable::Alternate(alternate) => {
                             for &(glyph, mask) in &snapshot {
-                                if let Some(set) = alternate
-                                    .coverage
-                                    .get(glyph)
-                                    .and_then(|index| alternate.alternate_sets.get(index))
-                                {
+                                if let Some(index) = alternate.coverage.get(glyph) {
+                                    let set = alternate.alternate_sets.get(index)?;
                                     for destination in set.alternates {
                                         changed |= self.propagate(destination, mask);
                                     }
@@ -1364,13 +1386,12 @@ impl SubstitutionPairAnalyzer {
                             let mut first_masks: FxHashMap<u16, u128> = FxHashMap::default();
                             for &(glyph, mask) in &snapshot {
                                 if let Some(index) = subtable.coverage.get(glyph) {
+                                    subtable.ligature_sets.get(index)?;
                                     *first_masks.entry(index).or_insert(0) |= mask;
                                 }
                             }
                             for set_index in 0..subtable.ligature_sets.len() {
-                                let Some(set) = subtable.ligature_sets.get(set_index) else {
-                                    continue;
-                                };
+                                let set = subtable.ligature_sets.get(set_index)?;
                                 let first = first_masks.get(&set_index).copied().unwrap_or(0);
                                 for ligature_index in 0..set.len() {
                                     let ligature = set.get(ligature_index)?;
@@ -1386,11 +1407,8 @@ impl SubstitutionPairAnalyzer {
                         }
                         SubstitutionSubtable::ReverseChainSingle(reverse) => {
                             for &(glyph, mask) in &snapshot {
-                                if let Some(destination) = reverse
-                                    .coverage
-                                    .get(glyph)
-                                    .and_then(|index| reverse.substitutes.get(index))
-                                {
+                                if let Some(index) = reverse.coverage.get(glyph) {
+                                    let destination = reverse.substitutes.get(index)?;
                                     changed |= self.propagate(destination, mask);
                                 }
                             }
@@ -1426,15 +1444,12 @@ impl SubstitutionPairAnalyzer {
                     | SubstitutionSubtable::Multiple(_)
                     | SubstitutionSubtable::Alternate(_) => {}
                     SubstitutionSubtable::Ligature(subtable) => {
-                        let entries: Vec<_> = self
-                            .glyph_to_ascii
-                            .iter()
-                            .filter_map(|(&glyph, &mask)| {
-                                let set =
-                                    subtable.ligature_sets.get(subtable.coverage.get(glyph)?)?;
-                                Some((mask, set))
-                            })
-                            .collect();
+                        let mut entries = Vec::new();
+                        for (&glyph, &mask) in &self.glyph_to_ascii {
+                            if let Some(index) = subtable.coverage.get(glyph) {
+                                entries.push((mask, subtable.ligature_sets.get(index)?));
+                            }
+                        }
                         for (first_mask, set) in entries {
                             for ligature_index in 0..set.len() {
                                 let ligature = set.get(ligature_index)?;
@@ -1523,11 +1538,12 @@ impl SubstitutionPairAnalyzer {
 
         match context {
             ContextLookup::Format1 { coverage, sets } => {
-                let entries: Vec<_> = self
-                    .glyph_to_ascii
-                    .iter()
-                    .filter_map(|(&glyph, &mask)| Some((mask, sets.get(coverage.get(glyph)?)?)))
-                    .collect();
+                let mut entries = Vec::new();
+                for (&glyph, &mask) in &self.glyph_to_ascii {
+                    if let Some(index) = coverage.get(glyph) {
+                        entries.push((mask, sets.get(index)?));
+                    }
+                }
                 for (first_mask, set) in entries {
                     for rule_index in 0..set.len() {
                         let rule = set.get(rule_index)?;
@@ -1595,11 +1611,12 @@ impl SubstitutionPairAnalyzer {
 
         match chained {
             ChainedContextLookup::Format1 { coverage, sets } => {
-                let entries: Vec<_> = self
-                    .glyph_to_ascii
-                    .iter()
-                    .filter_map(|(&glyph, &mask)| Some((mask, sets.get(coverage.get(glyph)?)?)))
-                    .collect();
+                let mut entries = Vec::new();
+                for (&glyph, &mask) in &self.glyph_to_ascii {
+                    if let Some(index) = coverage.get(glyph) {
+                        entries.push((mask, sets.get(index)?));
+                    }
+                }
                 for (first_mask, set) in entries {
                     for rule_index in 0..set.len() {
                         let rule = set.get(rule_index)?;
