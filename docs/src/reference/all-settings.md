@@ -7596,6 +7596,18 @@ Example:
 
 To preview and enable a settings profile, open the command palette via {#kb command_palette::Toggle} and search for {#action settings_profile_selector::Toggle}.
 
+### Live Preview
+
+- Description: Whether highlighting a settings profile in the profile picker previews it before confirmation. The picker's Preview button updates this setting. It is read from your top-level user settings, so setting it inside a profile has no effect.
+- Setting: `settings_profile_live_preview`
+- Default: `false`
+
+```json [settings]
+{
+  "settings_profile_live_preview": true
+}
+```
+
 ## Platform and Release-Channel Overrides {#platform-and-release-channel-overrides}
 
 Apply settings only on a specific operating system or release channel by nesting them under these keys in your user settings:
