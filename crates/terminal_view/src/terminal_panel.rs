@@ -2667,11 +2667,28 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_panel_terminal_takes_focus_without_modal(cx: &mut TestAppContext) {
+    async fn test_opening_and_closing_the_last_panel_terminal_transfers_focus(
+        cx: &mut TestAppContext,
+    ) {
         cx.executor().allow_parking();
         init_test(cx);
 
         let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let (editor, dock) = window_handle
+            .update(cx, |root, window, cx| {
+                root.workspace().update(cx, |workspace, cx| {
+                    let editor = cx.new(|cx| editor::Editor::multi_line(window, cx));
+                    workspace.add_item_to_active_pane(
+                        Box::new(editor.clone()),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                    (editor, workspace.bottom_dock().clone())
+                })
+            })
+            .expect("open center editor");
         let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
 
         terminal_panel
@@ -2693,6 +2710,19 @@ mod tests {
                 terminal_view.focus_handle(cx).contains_focused(window, cx),
                 "with no modal open, a new panel terminal should take focus"
             );
+        });
+        cx.dispatch_action(workspace::pane::CloseActiveItem {
+            save_intent: Some(SaveIntent::Skip),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        for _ in 0..4 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+        cx.update(|window, cx| {
+            assert!(!dock.read(cx).is_open());
+            assert!(editor.focus_handle(cx).is_focused(window));
         });
     }
 
