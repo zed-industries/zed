@@ -118,6 +118,7 @@ use settings::{
     CenteredPaddingSettings, DefaultOpenBehavior, Settings, SettingsLocation, SettingsStore,
     update_settings_file,
 };
+use smallvec::SmallVec;
 
 use sqlez::{
     bindable::{Bind, Column, StaticColumnCount},
@@ -140,7 +141,7 @@ use std::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicUsize},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use task::{DebugScenario, SharedTaskContext, SpawnInTerminal};
 use theme::{ActiveTheme, SystemAppearance};
@@ -1549,57 +1550,236 @@ impl AppState {
     }
 }
 
-struct DelayedDebouncedEditAction {
-    task: Option<Task<()>>,
-    cancel_channel: Option<oneshot::Sender<()>>,
+/// An `autosave: after_delay` save whose timer has not fired yet.
+///
+/// The timer only holds its item weakly, so closing the item releases it right
+/// away instead of once the delay expires.
+struct PendingAutosave {
+    id: usize,
+    deadline: Instant,
+    project_item_ids: SmallVec<[EntityId; 3]>,
+    _cancel: oneshot::Sender<()>,
 }
 
-impl DelayedDebouncedEditAction {
-    fn new() -> DelayedDebouncedEditAction {
-        DelayedDebouncedEditAction {
-            task: None,
-            cancel_channel: None,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunningSaveKind {
+    /// A started delayed autosave.
+    Autosave,
+    /// Any other save of the project items, which delayed autosaves of them
+    /// wait for, but which never waits for another one of its kind.
+    Barrier,
+}
+
+struct RunningSave {
+    id: usize,
+    kind: RunningSaveKind,
+    workspace_id: EntityId,
+    item_id: Option<EntityId>,
+    project_item_ids: SmallVec<[EntityId; 3]>,
+    finished: Shared<oneshot::Receiver<()>>,
+}
+
+impl RunningSave {
+    fn is_finished(&self) -> bool {
+        self.finished.clone().now_or_never().is_some()
+    }
+
+    fn overlaps(&self, item_id: Option<EntityId>, project_item_ids: &[EntityId]) -> bool {
+        (self.item_id.is_some() && self.item_id == item_id)
+            || self
+                .project_item_ids
+                .iter()
+                .any(|id| project_item_ids.contains(id))
+    }
+}
+
+/// The saves that delayed autosaves must not overlap with, across workspaces.
+/// Global so that a pane can consult it while its workspace is being updated.
+#[derive(Default)]
+struct RunningSaves {
+    next_id: usize,
+    saves: Vec<RunningSave>,
+}
+
+impl Global for RunningSaves {}
+
+impl RunningSaves {
+    fn register(
+        kind: RunningSaveKind,
+        workspace_id: EntityId,
+        item_id: Option<EntityId>,
+        project_item_ids: SmallVec<[EntityId; 3]>,
+        cx: &mut App,
+    ) -> (usize, oneshot::Sender<()>) {
+        let this = cx.default_global::<Self>();
+        let id = this.next_id;
+        this.next_id += 1;
+        let (finished_tx, finished_rx) = oneshot::channel();
+        this.saves.retain(|save| !save.is_finished());
+        this.saves.push(RunningSave {
+            id,
+            kind,
+            workspace_id,
+            item_id,
+            project_item_ids,
+            finished: finished_rx.shared(),
+        });
+        (id, finished_tx)
+    }
+
+    fn remove(id: usize, cx: &mut App) {
+        if let Some(this) = cx.try_global::<Self>()
+            && this.saves.iter().any(|save| save.id == id)
+        {
+            cx.global_mut::<Self>().saves.retain(|save| save.id != id);
         }
     }
 
-    fn fire_new<F>(
-        &mut self,
-        delay: Duration,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-        func: F,
-    ) where
-        F: 'static
-            + Send
-            + FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> Task<Result<()>>,
-    {
-        if let Some(channel) = self.cancel_channel.take() {
-            _ = channel.send(());
-        }
-
-        let (sender, mut receiver) = oneshot::channel::<()>();
-        self.cancel_channel = Some(sender);
-
-        let previous_task = self.task.take();
-        self.task = Some(cx.spawn_in(window, async move |workspace, cx| {
-            let mut timer = cx.background_executor().timer(delay).fuse();
-            if let Some(previous_task) = previous_task {
-                previous_task.await;
-            }
-
-            futures::select_biased! {
-                _ = receiver => return,
-                    _ = timer => {}
-            }
-
-            if let Some(result) = workspace
-                .update_in(cx, |workspace, window, cx| (func)(workspace, window, cx))
-                .log_err()
-            {
-                result.await.log_err();
-            }
-        }));
+    /// Returns an unfinished save that overlaps the given item or project
+    /// items, optionally only one of the given kind.
+    fn find(
+        kind: Option<RunningSaveKind>,
+        item_id: Option<EntityId>,
+        project_item_ids: &[EntityId],
+        cx: &App,
+    ) -> Option<Shared<oneshot::Receiver<()>>> {
+        cx.try_global::<Self>()?
+            .saves
+            .iter()
+            .find(|save| {
+                kind.is_none_or(|kind| save.kind == kind)
+                    && !save.is_finished()
+                    && save.overlaps(item_id, project_item_ids)
+            })
+            .map(|save| save.finished.clone())
     }
+
+    /// Returns an unfinished autosave started by the workspace, including one
+    /// of an item that is no longer in any of its panes.
+    fn find_autosave_of_workspace(
+        workspace_id: EntityId,
+        cx: &App,
+    ) -> Option<Shared<oneshot::Receiver<()>>> {
+        cx.try_global::<Self>()?
+            .saves
+            .iter()
+            .find(|save| {
+                save.kind == RunningSaveKind::Autosave
+                    && save.workspace_id == workspace_id
+                    && !save.is_finished()
+            })
+            .map(|save| save.finished.clone())
+    }
+}
+
+/// Keeps an item that was removed from its pane alive until the running
+/// autosaves of its project items finish, so that its release, which
+/// `zed --wait` waits for, comes after their writes.
+pub(crate) fn hold_while_autosaving(item: Box<dyn ItemHandle>, cx: &mut App) {
+    let item_id = item.item_id();
+    let project_item_ids = item.project_item_model_ids(cx);
+    let find_running = move |cx: &App| {
+        RunningSaves::find(
+            Some(RunningSaveKind::Autosave),
+            Some(item_id),
+            &project_item_ids,
+            cx,
+        )
+    };
+    let Some(mut running) = find_running(cx) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        loop {
+            running.await.ok();
+            match cx.update(|cx| find_running(cx)) {
+                Some(next) => running = next,
+                None => break,
+            }
+        }
+        drop(item);
+    })
+    .detach();
+}
+
+/// Keeps a closing workspace's delayed autosaves from starting until dropped.
+struct ClosingAutosaveBlock {
+    _release: oneshot::Sender<()>,
+    released: Shared<oneshot::Receiver<()>>,
+}
+
+impl ClosingAutosaveBlock {
+    fn new() -> Self {
+        let (release, released) = oneshot::channel();
+        Self {
+            _release: release,
+            released: released.shared(),
+        }
+    }
+}
+
+/// Notes whether an item is edited from the moment it is created on.
+struct EditTracker {
+    edited: Rc<Cell<bool>>,
+    _subscription: Subscription,
+}
+
+impl EditTracker {
+    fn new(item: &dyn ItemHandle, window: &mut Window, cx: &mut App) -> Self {
+        let edited = Rc::new(Cell::new(false));
+        let subscription = item.subscribe_to_item_events(
+            window,
+            cx,
+            Box::new({
+                let edited = edited.clone();
+                move |event, _, _| {
+                    if matches!(event, item::ItemEvent::Edit) {
+                        edited.set(true);
+                    }
+                }
+            }),
+        );
+        Self {
+            edited,
+            _subscription: subscription,
+        }
+    }
+}
+
+/// The dirty items a close attempt deliberately leaves dirty. An item that is
+/// edited again stops counting, so that the new edit is handled as well.
+#[derive(Default)]
+struct LeftDirtyItems {
+    items: HashMap<EntityId, EditTracker>,
+}
+
+impl LeftDirtyItems {
+    /// Records an item, unless it was edited since `tracker` was created.
+    fn record_if_unedited(&mut self, item_id: EntityId, tracker: EditTracker) {
+        if !tracker.edited.get() {
+            self.items.insert(item_id, tracker);
+        }
+    }
+
+    fn record_current(&mut self, item: &dyn ItemHandle, window: &mut Window, cx: &mut App) {
+        self.items
+            .insert(item.item_id(), EditTracker::new(item, window, cx));
+    }
+
+    fn contains(&self, item_id: EntityId) -> bool {
+        self.items
+            .get(&item_id)
+            .is_some_and(|tracker| !tracker.edited.get())
+    }
+}
+
+/// Returned by [`Workspace::finish_autosaves`]. Delayed autosaves of its
+/// project items wait to start until it is dropped.
+pub(crate) struct AutosaveBarrier {
+    project_item_ids: SmallVec<[EntityId; 3]>,
+    /// The pending autosaves the save supersedes, if it succeeds.
+    superseded: Vec<(EntityId, usize)>,
+    _finished: oneshot::Sender<()>,
 }
 
 pub enum Event {
@@ -1773,6 +1953,24 @@ pub struct Workspace {
     active_workspace_id: Option<Rc<Cell<EntityId>>>,
     active_worktree_creation: ActiveWorktreeCreation,
     deferred_save_items: Vec<Box<dyn WeakItemHandle>>,
+    pending_autosaves: HashMap<EntityId, PendingAutosave>,
+    closing_autosave_block: Option<ClosingAutosaveBlock>,
+    /// The close attempts that hold `closing_autosave_block`.
+    closing_autosave_holds: usize,
+    /// The window close attempts that marked the workspace as `removing`.
+    closing_window_holds: usize,
+    /// The close attempts that removed the workspace from `closing_session`.
+    closing_session_holds: usize,
+    /// The session and window the workspace was in before a close attempt
+    /// removed it from the session, to restore if the close is cancelled.
+    closing_session: Option<(String, u64)>,
+    db_writes: Option<
+        mpsc::UnboundedSender<(
+            futures::channel::oneshot::Sender<()>,
+            futures::future::BoxFuture<'static, ()>,
+        )>,
+    >,
+    next_autosave_id: usize,
     persisted_recent_navigation_history: Vec<PathBuf>,
     last_active_project_path: Option<ProjectPath>,
     restoring_workspace: Rc<Cell<bool>>,
@@ -2288,6 +2486,14 @@ impl Workspace {
             open_in_dev_container: false,
             _dev_container_task: None,
             deferred_save_items: Vec::new(),
+            pending_autosaves: HashMap::default(),
+            closing_autosave_block: None,
+            closing_autosave_holds: 0,
+            closing_window_holds: 0,
+            closing_session_holds: 0,
+            closing_session: None,
+            db_writes: None,
+            next_autosave_id: 0,
             persisted_recent_navigation_history: Vec::new(),
             last_active_project_path: None,
             restoring_workspace: Rc::new(Cell::new(false)),
@@ -3881,130 +4087,220 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
+        self.prepare_to_close_internal(
+            close_intent,
+            Rc::default(),
+            true,
+            true,
+            Rc::default(),
+            window,
+            cx,
+        )
+    }
+
+    /// Like [`Self::prepare_to_close`], skipping the items in `left_dirty` and
+    /// adding the ones it leaves dirty. `hold` is set the first time a close
+    /// attempt prepares the workspace: success then holds its delayed
+    /// autosaves, and for a window close keeps it `removing`, until the attempt
+    /// is cancelled.
+    fn prepare_to_close_internal(
+        &mut self,
+        close_intent: CloseIntent,
+        left_dirty: Rc<RefCell<LeftDirtyItems>>,
+        hold: bool,
+        hold_session: bool,
+        took_session_hold: Rc<Cell<bool>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
         let active_call = self.active_global_call();
+        let hold_removing = hold && close_intent == CloseIntent::CloseWindow;
+        if hold_removing {
+            self.hold_removing_for_close();
+        }
+        let held_autosaves = Rc::new(Cell::new(false));
 
-        cx.spawn_in(window, async move |this, cx| {
-            this.update(cx, |this, _| {
-                if close_intent == CloseIntent::CloseWindow {
-                    this.removing = true;
-                }
-            })?;
-
-            let workspace_count = cx.update(|_window, cx| {
-                cx.windows()
-                    .iter()
-                    .filter(|window| window.downcast::<MultiWorkspace>().is_some())
-                    .count()
-            })?;
-
-            let (remaining_workspaces, closing_last_window_quits) = cx.update(|window, cx| {
-                let current_window = window.window_handle();
-                let remaining_workspaces =
+        let prepare = cx.spawn_in(window, {
+            let held_autosaves = held_autosaves.clone();
+            let took_session_hold = took_session_hold.clone();
+            async move |this, cx| {
+                let workspace_count = cx.update(|_window, cx| {
                     cx.windows()
-                        .into_iter()
-                        .filter(|window| *window != current_window)
-                        .filter_map(|window| window.downcast::<MultiWorkspace>())
-                        .filter_map(|multi_workspace| {
-                            multi_workspace.read(cx).ok().map(|multi_workspace| {
-                                multi_workspace.workspace().read(cx).removing
+                        .iter()
+                        .filter(|window| window.downcast::<MultiWorkspace>().is_some())
+                        .count()
+                })?;
+
+                let (remaining_workspaces, closing_last_window_quits) =
+                    cx.update(|window, cx| {
+                        let current_window = window.window_handle();
+                        let remaining_workspaces = cx
+                            .windows()
+                            .into_iter()
+                            .filter(|window| *window != current_window)
+                            .filter_map(|window| window.downcast::<MultiWorkspace>())
+                            .filter_map(|multi_workspace| {
+                                multi_workspace.read(cx).ok().map(|multi_workspace| {
+                                    multi_workspace.workspace().read(cx).removing
+                                })
                             })
+                            .filter(|removing| !removing)
+                            .count();
+
+                        (remaining_workspaces, closing_last_window_quits_app(cx))
+                    })?;
+
+                let save_last_workspace = close_intent != CloseIntent::ReplaceWindow
+                    && remaining_workspaces == 0
+                    && closing_last_window_quits;
+
+                if let Some(active_call) = active_call
+                    && workspace_count == 1
+                    && cx
+                        .update(|_window, cx| active_call.0.is_in_room(cx))
+                        .unwrap_or(false)
+                {
+                    if close_intent == CloseIntent::CloseWindow {
+                        this.update(cx, |_, cx| cx.emit(Event::Activate))?;
+                        let answer = cx.update(|window, cx| {
+                            window.prompt(
+                                PromptLevel::Warning,
+                                "Do you want to leave the current call?",
+                                None,
+                                &["Close window and hang up", "Cancel"],
+                                cx,
+                            )
+                        })?;
+
+                        if answer.await.log_err() == Some(1) {
+                            return anyhow::Ok(false);
+                        } else {
+                            if let Ok(task) = cx.update(|_window, cx| active_call.0.hang_up(cx)) {
+                                task.await.log_err();
+                            }
+                        }
+                    }
+                    if close_intent == CloseIntent::ReplaceWindow {
+                        _ = cx.update(|_window, cx| {
+                            let multi_workspace = cx
+                                .windows()
+                                .iter()
+                                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                                .next()
+                                .unwrap();
+                            let project = multi_workspace
+                                .read(cx)?
+                                .workspace()
+                                .read(cx)
+                                .project
+                                .clone();
+                            if project.read(cx).is_shared() {
+                                active_call.0.unshare_project(project, cx)?;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        });
+                    }
+                }
+
+                // Hot-exit silently writes dirty buffers to the DB; only allow it
+                // if the workspace will be reachable again, either via session
+                // restore or by reopening its folder paths. Otherwise prompt, so
+                // we don't orphan the buffers.
+                let allow_hot_exit_serialization = close_intent == CloseIntent::Quit
+                    || save_last_workspace
+                    || this
+                        .read_with(cx, |workspace, cx| {
+                            workspace
+                                .project
+                                .read(cx)
+                                .visible_worktrees(cx)
+                                .next()
+                                .is_some()
                         })
-                        .filter(|removing| !removing)
-                        .count();
-
-                (remaining_workspaces, closing_last_window_quits_app(cx))
-            })?;
-
-            let save_last_workspace = close_intent != CloseIntent::ReplaceWindow
-                && remaining_workspaces == 0
-                && closing_last_window_quits;
-
-            if let Some(active_call) = active_call
-                && workspace_count == 1
-                && cx
-                    .update(|_window, cx| active_call.0.is_in_room(cx))
-                    .unwrap_or(false)
-            {
-                if close_intent == CloseIntent::CloseWindow {
-                    this.update(cx, |_, cx| cx.emit(Event::Activate))?;
-                    let answer = cx.update(|window, cx| {
-                        window.prompt(
-                            PromptLevel::Warning,
-                            "Do you want to leave the current call?",
-                            None,
-                            &["Close window and hang up", "Cancel"],
+                        .unwrap_or(false);
+                // An item can become dirty while the saves below are awaited. Each
+                // round handles the dirty items no earlier round handled, so an item
+                // whose changes were discarded or kept for hot exit is not asked
+                // about again.
+                let mut removed_from_session = false;
+                let save_result = loop {
+                    let save = this.update_in(cx, |this, window, cx| {
+                        this.save_dirty_items(
+                            SaveIntent::Close,
+                            allow_hot_exit_serialization,
+                            left_dirty.clone(),
+                            window,
                             cx,
                         )
                     })?;
-
-                    if answer.await.log_err() == Some(1) {
-                        return anyhow::Ok(false);
-                    } else {
-                        if let Ok(task) = cx.update(|_window, cx| active_call.0.hang_up(cx)) {
-                            task.await.log_err();
+                    let save_result = save.await;
+                    if !save_result.as_ref().is_ok_and(|&saved| saved) {
+                        break save_result;
+                    }
+                    // Closing drops clean items without removing them from their
+                    // panes, so they must not be released while an autosave writes
+                    // their file.
+                    Self::finish_running_autosaves(&this, cx).await?;
+                    let has_unhandled_edits = this.update(cx, |this, cx| {
+                        let has_unhandled_edits =
+                            this.has_unhandled_edits(&left_dirty.borrow(), cx);
+                        // The window is about to go away: an autosave started from
+                        // here on would write after nothing waits for it anymore.
+                        // The caller resumes them if the workspace stays open after all.
+                        if !has_unhandled_edits && hold && !held_autosaves.get() {
+                            this.hold_autosaves_for_close();
+                            held_autosaves.set(true);
+                        }
+                        has_unhandled_edits
+                    })?;
+                    if has_unhandled_edits {
+                        continue;
+                    }
+                    // If we're not quitting, but closing, we remove the workspace
+                    // from the current session. Edits made meanwhile are checked
+                    // for below, with no await left after the check.
+                    if close_intent != CloseIntent::Quit
+                        && !save_last_workspace
+                        && !removed_from_session
+                    {
+                        removed_from_session = true;
+                        this.update_in(cx, |this, window, cx| {
+                            if hold_session && !took_session_hold.get() {
+                                this.hold_session_removal_for_close(window);
+                                took_session_hold.set(true);
+                            }
+                            this.remove_from_session(window, cx)
+                        })?
+                        .await;
+                        if this.read_with(cx, |this, cx| {
+                            this.has_unhandled_edits(&left_dirty.borrow(), cx)
+                        })? {
+                            continue;
                         }
                     }
-                }
-                if close_intent == CloseIntent::ReplaceWindow {
-                    _ = cx.update(|_window, cx| {
-                        let multi_workspace = cx
-                            .windows()
-                            .iter()
-                            .filter_map(|window| window.downcast::<MultiWorkspace>())
-                            .next()
-                            .unwrap();
-                        let project = multi_workspace
-                            .read(cx)?
-                            .workspace()
-                            .read(cx)
-                            .project
-                            .clone();
-                        if project.read(cx).is_shared() {
-                            active_call.0.unshare_project(project, cx)?;
-                        }
-                        Ok::<_, anyhow::Error>(())
-                    });
-                }
+                    break save_result;
+                };
+
+                save_result
             }
-
-            // Hot-exit silently writes dirty buffers to the DB; only allow it
-            // if the workspace will be reachable again, either via session
-            // restore or by reopening its folder paths. Otherwise prompt, so
-            // we don't orphan the buffers.
-            let allow_hot_exit_serialization = close_intent == CloseIntent::Quit
-                || save_last_workspace
-                || this
-                    .read_with(cx, |workspace, cx| {
-                        workspace
-                            .project
-                            .read(cx)
-                            .visible_worktrees(cx)
-                            .next()
-                            .is_some()
-                    })
-                    .unwrap_or(false);
-            let save_result = this
-                .update_in(cx, |this, window, cx| {
-                    this.save_all_internal(
-                        SaveIntent::Close,
-                        allow_hot_exit_serialization,
-                        window,
-                        cx,
-                    )
-                })?
-                .await;
-
-            // If we're not quitting, but closing, we remove the workspace from
-            // the current session.
-            if close_intent != CloseIntent::Quit
-                && !save_last_workspace
-                && save_result.as_ref().is_ok_and(|&res| res)
-            {
-                this.update_in(cx, |this, window, cx| this.remove_from_session(window, cx))?
-                    .await;
+        });
+        cx.spawn(async move |this, cx| {
+            let prepared = prepare.await;
+            if !matches!(prepared, Ok(true)) {
+                this.update(cx, |this, cx| {
+                    if held_autosaves.get() {
+                        this.resume_autosaves_after_cancelled_close();
+                    }
+                    if took_session_hold.get() {
+                        this.release_session_removal_after_cancelled_close(cx);
+                    }
+                    if hold_removing {
+                        this.release_removing_after_cancelled_close();
+                    }
+                })
+                .ok();
             }
-
-            save_result
+            prepared
         })
     }
 
@@ -4102,12 +4398,51 @@ impl Workspace {
 
     fn save_all_internal(
         &mut self,
-        mut save_intent: SaveIntent,
+        save_intent: SaveIntent,
         allow_hot_exit_serialization: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
+        self.save_dirty_items(
+            save_intent,
+            allow_hot_exit_serialization,
+            Rc::default(),
+            window,
+            cx,
+        )
+    }
+
+    fn dirty_item_ids(&self, cx: &App) -> HashSet<EntityId> {
+        self.items(cx)
+            .filter(|item| item.is_dirty(cx))
+            .map(|item| item.item_id())
+            .collect()
+    }
+
+    /// Saves the dirty items, except the ones in `left_dirty`, to which it adds
+    /// the ones it deliberately leaves dirty: kept for hot exit, discarded but
+    /// not reloadable, not saveable, or still dirty after a save without an
+    /// edit in the meantime.
+    fn save_dirty_items(
+        &mut self,
+        mut save_intent: SaveIntent,
+        allow_hot_exit_serialization: bool,
+        left_dirty: Rc<RefCell<LeftDirtyItems>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
         if self.project.read(cx).is_disconnected(cx) {
+            // Nothing can be saved; the edits stay for the caller to decide on.
+            let dirty_items = self
+                .items(cx)
+                .filter(|item| item.is_dirty(cx))
+                .map(|item| item.boxed_clone())
+                .collect::<Vec<_>>();
+            for item in dirty_items {
+                left_dirty
+                    .borrow_mut()
+                    .record_current(item.as_ref(), window, cx);
+            }
             return Task::ready(Ok(true));
         }
         let dirty_items = self
@@ -4115,7 +4450,7 @@ impl Workspace {
             .iter()
             .flat_map(|pane| {
                 pane.read(cx).items().filter_map(|item| {
-                    if item.is_dirty(cx) {
+                    if item.is_dirty(cx) && !left_dirty.borrow().contains(item.item_id()) {
                         item.tab_content_text(0, cx);
                         Some((pane.clone(), item.boxed_clone()))
                     } else {
@@ -4131,22 +4466,28 @@ impl Workspace {
                 let mut serialize_tasks = Vec::new();
                 let mut remaining_dirty_items = Vec::new();
                 if allow_hot_exit_serialization {
-                    workspace.update(cx, |workspace, cx| {
+                    workspace.update_in(cx, |workspace, window, cx| {
                         for (pane, item) in dirty_items {
+                            // Edits made from here on are not in what is serialized.
+                            let tracker = EditTracker::new(item.as_ref(), window, cx);
                             if let Some(task) = item
                                 .to_serializable_item_handle(cx)
                                 .and_then(|handle| handle.serialize(workspace, true, cx))
                             {
-                                serialize_tasks.push((pane, item, task));
+                                serialize_tasks.push((pane, item, task, tracker));
                             } else {
                                 remaining_dirty_items.push((pane, item));
                             }
                         }
                     })?;
 
-                    for (pane, item, task) in serialize_tasks {
+                    for (pane, item, task, tracker) in serialize_tasks {
                         if task.await.log_err().is_none() {
                             remaining_dirty_items.push((pane, item));
+                        } else {
+                            left_dirty
+                                .borrow_mut()
+                                .record_if_unedited(item.item_id(), tracker);
                         }
                     }
                 } else {
@@ -4185,6 +4526,19 @@ impl Workspace {
                 dirty_items
             };
 
+            // The items are discarded one after the other; until each one's
+            // turn, its pending autosave must not write the edits to discard.
+            let _discard_barriers = if save_intent == SaveIntent::Skip {
+                workspace.update(cx, |workspace, cx| {
+                    dirty_items
+                        .iter()
+                        .map(|(_, item)| workspace.block_autosaves(item.as_ref(), cx))
+                        .collect::<Vec<_>>()
+                })?
+            } else {
+                Vec::new()
+            };
+
             for (pane, item) in dirty_items {
                 let (singleton, project_entry_ids) = cx.update(|_, cx| {
                     (
@@ -4192,10 +4546,23 @@ impl Workspace {
                         item.project_entry_ids(cx),
                     )
                 })?;
-                if (singleton || !project_entry_ids.is_empty())
-                    && !Pane::save_item(project.clone(), pane, &*item, save_intent, cx).await?
-                {
+                if !(singleton || !project_entry_ids.is_empty()) {
+                    cx.update(|window, cx| {
+                        left_dirty
+                            .borrow_mut()
+                            .record_current(item.as_ref(), window, cx)
+                    })?;
+                    continue;
+                }
+                let tracker =
+                    cx.update(|window, cx| EditTracker::new(item.as_ref(), window, cx))?;
+                if !Pane::save_item(project.clone(), pane, &*item, save_intent, cx).await? {
                     return Ok(false);
+                }
+                if cx.update(|_, cx| item.is_dirty(cx))? {
+                    left_dirty
+                        .borrow_mut()
+                        .record_if_unedited(item.item_id(), tracker);
                 }
             }
             Ok(true)
@@ -6403,6 +6770,487 @@ impl Workspace {
         self.update_active_view_for_followers(window, cx);
     }
 
+    /// Schedules an `autosave: after_delay` save of an item at `deadline`,
+    /// replacing the one already pending for it.
+    ///
+    /// `start` begins the save and returns a strong handle to the item, which is
+    /// held until the write finishes.
+    pub(crate) fn schedule_autosave(
+        &mut self,
+        item_id: EntityId,
+        project_item_ids: SmallVec<[EntityId; 3]>,
+        deadline: Instant,
+        start: impl 'static
+        + FnOnce(
+            &mut Workspace,
+            &mut Window,
+            &mut Context<Workspace>,
+        ) -> Option<(Box<dyn ItemHandle>, Task<Result<()>>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_autosave_id;
+        self.next_autosave_id += 1;
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        self.pending_autosaves.insert(
+            item_id,
+            PendingAutosave {
+                id,
+                deadline,
+                project_item_ids: project_item_ids.clone(),
+                _cancel: cancel_tx,
+            },
+        );
+
+        let mut start = Some(start);
+        cx.spawn_in(window, async move |workspace, cx| {
+            let delay = deadline.saturating_duration_since(cx.background_executor().now());
+            let mut timer = cx.background_executor().timer(delay).fuse();
+            futures::select_biased! {
+                _ = cancel_rx => return,
+                _ = timer => {}
+            }
+
+            loop {
+                let running = workspace.update_in(cx, |workspace, window, cx| {
+                    if workspace
+                        .pending_autosaves
+                        .get(&item_id)
+                        .is_none_or(|pending| pending.id != id)
+                    {
+                        return None;
+                    }
+                    if let Some(block) = &workspace.closing_autosave_block {
+                        return Some(block.released.clone());
+                    }
+                    // Saves of the same file must not overlap: a save that
+                    // finishes last would overwrite a newer one.
+                    if let Some(running) =
+                        RunningSaves::find(None, Some(item_id), &project_item_ids, cx)
+                    {
+                        return Some(running);
+                    }
+                    workspace.pending_autosaves.remove(&item_id);
+                    if let Some((item, save)) =
+                        start.take().and_then(|start| start(workspace, window, cx))
+                    {
+                        let (running_id, finished) = RunningSaves::register(
+                            RunningSaveKind::Autosave,
+                            cx.entity_id(),
+                            Some(item_id),
+                            project_item_ids.clone(),
+                            cx,
+                        );
+                        // Not owned by the item: releasing it must not cancel a
+                        // save that may have already truncated the file.
+                        cx.spawn(async move |_, cx| {
+                            save.await.log_err();
+                            drop(item);
+                            cx.update(|cx| RunningSaves::remove(running_id, cx));
+                            drop(finished);
+                        })
+                        .detach();
+                    }
+                    None
+                });
+                let Ok(Some(running)) = running else {
+                    return;
+                };
+                futures::select_biased! {
+                    _ = cancel_rx => return,
+                    _ = running.fuse() => {}
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Hands the pending autosave of a released item over to other views of
+    /// its files. A view split off after the edit has no timer of its own, so
+    /// the edit would otherwise stay unsaved until the next edit.
+    fn transfer_pending_autosave(
+        &mut self,
+        item_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pending) = self.pending_autosaves.remove(&item_id) {
+            self.reassign_pending_autosave(
+                item_id,
+                &pending,
+                &pending.project_item_ids,
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Schedules the autosave of `project_item_ids` from `pending` on other
+    /// views of them. Returns the ones that no other view shows.
+    fn reassign_pending_autosave(
+        &mut self,
+        from_item_id: EntityId,
+        pending: &PendingAutosave,
+        project_item_ids: &[EntityId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SmallVec<[EntityId; 3]> {
+        let mut uncovered = SmallVec::new();
+        let mut targets: Vec<Box<dyn ItemHandle>> = Vec::new();
+        for project_item_id in project_item_ids {
+            let target = self.items(cx).find(|item| {
+                item.item_id() != from_item_id
+                    && item.buffer_kind(cx) == ItemBufferKind::Singleton
+                    && item.is_dirty(cx)
+                    && item.project_item_model_ids(cx).contains(project_item_id)
+            });
+            match target {
+                Some(target) => {
+                    if !targets
+                        .iter()
+                        .any(|existing| existing.item_id() == target.item_id())
+                    {
+                        targets.push(target.boxed_clone());
+                    }
+                }
+                None => uncovered.push(*project_item_id),
+            }
+        }
+
+        for target in targets {
+            if self.pending_autosaves.contains_key(&target.item_id())
+                || !matches!(
+                    target.workspace_settings(cx).autosave,
+                    AutosaveSetting::AfterDelay { .. }
+                )
+            {
+                continue;
+            }
+            let weak_target = target.downgrade_item();
+            self.schedule_autosave(
+                target.item_id(),
+                target.project_item_model_ids(cx),
+                pending.deadline,
+                move |workspace, window, cx| {
+                    let item = weak_target.upgrade()?;
+                    // The setting may have changed since the transfer.
+                    if !matches!(
+                        item.workspace_settings(cx).autosave,
+                        AutosaveSetting::AfterDelay { .. }
+                    ) {
+                        return None;
+                    }
+                    let save =
+                        Pane::autosave_item(item.as_ref(), workspace.project().clone(), window, cx);
+                    Some((item, save))
+                },
+                window,
+                cx,
+            );
+        }
+        uncovered
+    }
+
+    /// Waits for every running autosave of the project items of `item_id`, or
+    /// of `project_item_ids`, including ones that start while waiting.
+    ///
+    /// Used before a save that replaces what those autosaves write, so that an
+    /// older autosave can neither overwrite that save nor write after the item
+    /// is released. The returned barrier keeps delayed autosaves of the project
+    /// items from starting until it is dropped; once the save succeeds, pass it
+    /// to [`Self::supersede_pending_autosaves`]. Barriers never wait for each
+    /// other, so nested saves of the same file cannot deadlock.
+    pub(crate) async fn finish_autosaves(
+        workspace: &WeakEntity<Workspace>,
+        item_id: Option<EntityId>,
+        project_item_ids: SmallVec<[EntityId; 3]>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<AutosaveBarrier> {
+        // Registered before waiting, so that queued autosaves cannot start in
+        // between and the wait ends.
+        let barrier = workspace.update(cx, |workspace, cx| {
+            let superseded = workspace
+                .pending_autosaves
+                .iter()
+                .filter(|(pending_item_id, pending)| match item_id {
+                    Some(item_id) => **pending_item_id == item_id,
+                    None => pending
+                        .project_item_ids
+                        .iter()
+                        .any(|id| project_item_ids.contains(id)),
+                })
+                .map(|(pending_item_id, pending)| (*pending_item_id, pending.id))
+                .collect();
+            let (_, finished) = RunningSaves::register(
+                RunningSaveKind::Barrier,
+                cx.entity_id(),
+                item_id,
+                project_item_ids.clone(),
+                cx,
+            );
+            AutosaveBarrier {
+                project_item_ids: project_item_ids.clone(),
+                superseded,
+                _finished: finished,
+            }
+        })?;
+        loop {
+            let running = workspace.update(cx, |_, cx| {
+                RunningSaves::find(
+                    Some(RunningSaveKind::Autosave),
+                    item_id,
+                    &project_item_ids,
+                    cx,
+                )
+            })?;
+            match running {
+                Some(running) => {
+                    running.await.ok();
+                }
+                None => return Ok(barrier),
+            }
+        }
+    }
+
+    /// Cancels the pending autosaves that a successful save under `barrier`
+    /// made redundant. Ones scheduled while it was held are newer edits and
+    /// stay. A pending autosave of an item that also shows other project items
+    /// moves to other views of those, or stays if some have none.
+    pub(crate) fn supersede_pending_autosaves(
+        &mut self,
+        barrier: &AutosaveBarrier,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (item_id, id) in &barrier.superseded {
+            let Some(pending) = self.pending_autosaves.remove(item_id) else {
+                continue;
+            };
+            if pending.id != *id {
+                self.pending_autosaves.insert(*item_id, pending);
+                continue;
+            }
+            let remaining = pending
+                .project_item_ids
+                .iter()
+                .copied()
+                .filter(|id| !barrier.project_item_ids.contains(id))
+                .collect::<SmallVec<[EntityId; 3]>>();
+            if remaining.is_empty() {
+                continue;
+            }
+            let uncovered =
+                self.reassign_pending_autosave(*item_id, &pending, &remaining, window, cx);
+            if !uncovered.is_empty() {
+                self.schedule_buffers_autosave(*item_id, uncovered, pending.deadline, window, cx);
+            }
+        }
+    }
+
+    /// Schedules an autosave of only some buffers of an item, such as a
+    /// multibuffer, so that a save of the whole item cannot write the others.
+    fn schedule_buffers_autosave(
+        &mut self,
+        item_id: EntityId,
+        buffer_ids: SmallVec<[EntityId; 3]>,
+        deadline: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(weak_item) = self
+            .items(cx)
+            .find(|item| item.item_id() == item_id)
+            .map(|item| item.downgrade_item())
+        else {
+            return;
+        };
+        self.schedule_autosave(
+            item_id,
+            buffer_ids.clone(),
+            deadline,
+            move |workspace, _, cx| {
+                let item = weak_item.upgrade()?;
+                if !matches!(
+                    item.workspace_settings(cx).autosave,
+                    AutosaveSetting::AfterDelay { .. }
+                ) {
+                    return None;
+                }
+                let project = workspace.project().clone();
+                let buffers = project
+                    .read(cx)
+                    .buffer_store()
+                    .read(cx)
+                    .buffers()
+                    .filter(|buffer| {
+                        let snapshot = buffer.read(cx);
+                        buffer_ids.contains(&buffer.entity_id())
+                            && snapshot.is_dirty()
+                            && !snapshot.has_conflict()
+                            && !snapshot.read_only()
+                            && snapshot
+                                .file()
+                                .is_some_and(|file| !file.disk_state().is_deleted())
+                    })
+                    .collect::<HashSet<_>>();
+                if buffers.is_empty() {
+                    return None;
+                }
+                let save = project.update(cx, |project, cx| project.save_buffers(buffers, cx));
+                Some((item, save))
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn hold_autosaves_for_close(&mut self) {
+        self.closing_autosave_holds += 1;
+        if self.closing_autosave_block.is_none() {
+            self.closing_autosave_block = Some(ClosingAutosaveBlock::new());
+        }
+    }
+
+    /// Undoes the hold on delayed autosaves that a successful
+    /// [`Self::prepare_to_close`] leaves, for a workspace that stays open.
+    /// Another close attempt still in progress keeps its own hold.
+    pub(crate) fn resume_autosaves_after_cancelled_close(&mut self) {
+        self.closing_autosave_holds = self.closing_autosave_holds.saturating_sub(1);
+        if self.closing_autosave_holds == 0 {
+            self.closing_autosave_block = None;
+        }
+    }
+
+    fn hold_session_removal_for_close(&mut self, window: &Window) {
+        if self.closing_session_holds == 0
+            && let Some(session_id) = self.session_id.clone()
+        {
+            self.closing_session = Some((session_id, window.window_handle().window_id().as_u64()));
+        }
+        self.closing_session_holds += 1;
+    }
+
+    fn release_session_removal_after_cancelled_close(&mut self, cx: &mut Context<Self>) {
+        self.closing_session_holds = self.closing_session_holds.saturating_sub(1);
+        if self.closing_session_holds > 0 {
+            return;
+        }
+        // The workspace stays in its session again, even if a Quit attempt still
+        // holds its autosaves.
+        if let Some((session_id, window_id)) = self.closing_session.take()
+            && self.session_id.is_none()
+        {
+            self.session_id = Some(session_id.clone());
+            if let Some(database_id) = self.database_id() {
+                let db = WorkspaceDb::global(cx);
+                self.spawn_db_write(cx, async move {
+                    db.set_session_binding(database_id, Some(session_id), Some(window_id))
+                        .await
+                        .log_err();
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub(crate) fn spawn_db_write(
+        &mut self,
+        cx: &mut App,
+        write: impl Future<Output = ()> + Send + 'static,
+    ) -> Task<()> {
+        let sender = self.db_writes.get_or_insert_with(|| {
+            let (tx, mut rx) = mpsc::unbounded::<(
+                futures::channel::oneshot::Sender<()>,
+                futures::future::BoxFuture<'static, ()>,
+            )>();
+            cx.background_spawn(async move {
+                while let Some((mut done_tx, mut write)) = rx.next().await {
+                    if !done_tx.is_canceled() {
+                        futures::select_biased! {
+                            _ = (&mut write).fuse() => {
+                                done_tx.send(()).ok();
+                            }
+                            _ = done_tx.cancellation().fuse() => {}
+                        }
+                    }
+                }
+            })
+            .detach();
+            tx
+        });
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
+        sender.unbounded_send((done_tx, write.boxed())).ok();
+        cx.spawn(async move |_| {
+            done_rx.await.ok();
+        })
+    }
+
+    fn hold_removing_for_close(&mut self) {
+        self.closing_window_holds += 1;
+        self.removing = true;
+    }
+
+    fn release_removing_after_cancelled_close(&mut self) {
+        self.closing_window_holds = self.closing_window_holds.saturating_sub(1);
+        self.removing = self.closing_window_holds > 0;
+    }
+
+    fn has_unhandled_edits(&self, left_dirty: &LeftDirtyItems, cx: &App) -> bool {
+        self.dirty_item_ids(cx)
+            .iter()
+            .any(|item_id| !left_dirty.contains(*item_id))
+    }
+
+    /// Keeps delayed autosaves of `item` from starting until the returned
+    /// barrier drops, without waiting for running ones.
+    pub(crate) fn block_autosaves(
+        &self,
+        item: &dyn ItemHandle,
+        cx: &mut Context<Self>,
+    ) -> AutosaveBarrier {
+        let project_item_ids = item.project_item_model_ids(cx);
+        let (_, finished) = RunningSaves::register(
+            RunningSaveKind::Barrier,
+            cx.entity_id(),
+            Some(item.item_id()),
+            project_item_ids.clone(),
+            cx,
+        );
+        AutosaveBarrier {
+            project_item_ids,
+            superseded: Vec::new(),
+            _finished: finished,
+        }
+    }
+
+    /// Waits for the running autosaves the workspace started, and for those of
+    /// the files its items show.
+    async fn finish_running_autosaves(
+        workspace: &WeakEntity<Workspace>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
+        loop {
+            let running = workspace.update(cx, |workspace, cx| {
+                RunningSaves::find_autosave_of_workspace(cx.entity_id(), cx).or_else(|| {
+                    workspace.items(cx).find_map(|item| {
+                        RunningSaves::find(
+                            Some(RunningSaveKind::Autosave),
+                            Some(item.item_id()),
+                            &item.project_item_model_ids(cx),
+                            cx,
+                        )
+                    })
+                })
+            })?;
+            match running {
+                Some(running) => {
+                    running.await.ok();
+                }
+                None => return Ok(()),
+            }
+        }
+    }
+
     fn flush_deferred_saves(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let deferred = std::mem::take(&mut self.deferred_save_items);
         for weak_item in deferred {
@@ -8055,7 +8903,7 @@ impl Workspace {
         }
     }
 
-    fn serialize_workspace_internal(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+    fn serialize_workspace_internal(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
         let Some(database_id) = self.database_id() else {
             return Task::ready(());
         };
@@ -8158,7 +9006,7 @@ impl Workspace {
 
                 let db = WorkspaceDb::global(cx);
                 let kvp = db::kvp::KeyValueStore::global(cx);
-                cx.background_spawn(async move {
+                self.spawn_db_write(cx, async move {
                     if let Some(docks) = default_docks {
                         persistence::write_default_dock_state(&kvp, docks)
                             .await
@@ -12583,44 +13431,249 @@ pub async fn prepare_windows_to_quit(
     workspace_windows: &[WindowHandle<MultiWorkspace>],
     cx: &mut AsyncApp,
 ) -> bool {
-    // If the user cancels any save prompt, then keep the app open.
-    let mut prepared_windows = Vec::new();
-    let mut cancelled = false;
-    for window in workspace_windows {
-        match prepare_window_to_close(*window, CloseIntent::Quit, cx).await {
-            Ok(true) => prepared_windows.push(*window),
-            Ok(false) => {
-                cancelled = true;
-                break;
+    // A window prepared earlier can get an edit while a later one prompts, so
+    // the windows are prepared again until none has an edit left to handle.
+    let mut attempt = CloseAttempt::new(CloseIntent::Quit);
+    let mut ready = vec![false; workspace_windows.len()];
+    let prepared = 'rounds: loop {
+        let mut prepared_any = false;
+        for (index, window) in workspace_windows.iter().enumerate() {
+            if ready[index] && !cx.update(|cx| attempt.window_has_unhandled_edits(*window, cx)) {
+                continue;
             }
-            Err(error) => {
-                log::error!(
-                    "failed to prepare window {:?} to close before quitting: {error:#}",
-                    window.window_id()
-                );
-                cancelled = true;
-                break;
+            ready[index] = false;
+            prepared_any = true;
+            match prepare_window_for_attempt(*window, &mut attempt, cx).await {
+                Ok(true) => ready[index] = true,
+                Ok(false) => break 'rounds false,
+                Err(error) => {
+                    log::error!(
+                        "failed to prepare window {:?} to close before quitting: {error:#}",
+                        window.window_id()
+                    );
+                    break 'rounds false;
+                }
             }
         }
-    }
+        if !prepared_any {
+            // Flush all pending workspace serialization before quitting so that
+            // session_id/window_id are up-to-date in the database. An edit made
+            // while flushing is handled in another round.
+            flush_windows_serialization(workspace_windows, cx).await;
+            if cx.update(|cx| {
+                workspace_windows
+                    .iter()
+                    .all(|window| !attempt.window_has_unhandled_edits(*window, cx))
+            }) {
+                break true;
+            }
+        }
+    };
 
-    if cancelled {
-        flush_windows_serialization(&prepared_windows, cx).await;
-        for window in prepared_windows {
-            window
-                .update(cx, |_, window, _cx| {
-                    window.remove_window();
+    if !prepared {
+        // If the user cancels any save prompt, then keep the app open, but
+        // close the windows that are ready to, as before.
+        let ready_windows = cx.update(|cx| {
+            workspace_windows
+                .iter()
+                .zip(&ready)
+                .filter(|(window, ready)| {
+                    **ready && !attempt.window_has_unhandled_edits(**window, cx)
                 })
-                .log_err();
-        }
+                .map(|(window, _)| *window)
+                .collect::<Vec<_>>()
+        });
+        cx.update(|cx| {
+            let closing_workspaces = workspace_ids_of_windows(&ready_windows, cx);
+            attempt.cancel(
+                |workspace| closing_workspaces.contains(&workspace.entity_id()),
+                cx,
+            );
+        });
+        flush_windows_serialization(&ready_windows, cx).await;
+        // A window edited while flushing stays open; the others close with no
+        // await after this check.
+        cx.update(|cx| {
+            let (edited_windows, clean_windows): (Vec<_>, Vec<_>) = ready_windows
+                .into_iter()
+                .partition(|window| attempt.window_has_unhandled_edits(*window, cx));
+            let closing_workspaces = workspace_ids_of_windows(&clean_windows, cx);
+            if !edited_windows.is_empty() {
+                attempt.cancel(
+                    |workspace| closing_workspaces.contains(&workspace.entity_id()),
+                    cx,
+                );
+            }
+            for window in clean_windows {
+                window
+                    .update(cx, |_, window, _cx| {
+                        window.remove_window();
+                    })
+                    .log_err();
+            }
+        });
         return false;
     }
 
-    // Flush all pending workspace serialization before quitting so that
-    // session_id/window_id are up-to-date in the database.
-    flush_windows_serialization(workspace_windows, cx).await;
-
     true
+}
+
+fn workspace_ids_of_windows(
+    windows: &[WindowHandle<MultiWorkspace>],
+    cx: &App,
+) -> HashSet<EntityId> {
+    windows
+        .iter()
+        .filter_map(|window| window.read(cx).ok())
+        .flat_map(|multi_workspace| multi_workspace.workspaces())
+        .map(|workspace| workspace.entity_id())
+        .collect()
+}
+
+/// The workspaces one close attempt prepares, across windows and rounds.
+pub(crate) struct CloseAttempt {
+    close_intent: CloseIntent,
+    left_dirty: HashMap<EntityId, Rc<RefCell<LeftDirtyItems>>>,
+    /// The workspaces prepared successfully, which hold their autosaves (and
+    /// for a window close, `removing`) for this attempt.
+    held: Vec<Entity<Workspace>>,
+    /// The workspaces this attempt removed from their session.
+    session_held: Vec<Entity<Workspace>>,
+}
+
+impl CloseAttempt {
+    pub(crate) fn new(close_intent: CloseIntent) -> Self {
+        Self {
+            close_intent,
+            left_dirty: HashMap::default(),
+            held: Vec::new(),
+            session_held: Vec::new(),
+        }
+    }
+
+    pub(crate) fn has_unhandled_edits(&self, workspace: &Entity<Workspace>, cx: &App) -> bool {
+        let workspace_ref = workspace.read(cx);
+        match self.left_dirty.get(&workspace.entity_id()) {
+            Some(left_dirty) => workspace_ref.has_unhandled_edits(&left_dirty.borrow(), cx),
+            None => !workspace_ref.dirty_item_ids(cx).is_empty(),
+        }
+    }
+
+    fn window_has_unhandled_edits(&self, window: WindowHandle<MultiWorkspace>, cx: &App) -> bool {
+        window.read(cx).is_ok_and(|multi_workspace| {
+            multi_workspace
+                .workspaces()
+                .any(|workspace| self.has_unhandled_edits(workspace, cx))
+        })
+    }
+
+    /// Prepares the workspaces this attempt has not prepared yet, and again
+    /// any that got an edit since, until none is left.
+    pub(crate) async fn prepare(
+        &mut self,
+        workspaces: &[Entity<Workspace>],
+        window: gpui::AnyWindowHandle,
+        cx: &mut AsyncApp,
+    ) -> Result<bool> {
+        loop {
+            let to_prepare = cx.update(|cx| {
+                workspaces
+                    .iter()
+                    .filter(|workspace| {
+                        !self.held.contains(workspace) || self.has_unhandled_edits(workspace, cx)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            if to_prepare.is_empty() {
+                return Ok(true);
+            }
+            for workspace in &to_prepare {
+                let hold = !self.held.contains(workspace);
+                let hold_session = !self.session_held.contains(workspace);
+                let left_dirty = self
+                    .left_dirty
+                    .entry(workspace.entity_id())
+                    .or_default()
+                    .clone();
+                let close_intent = self.close_intent;
+                let took_session_hold = Rc::new(Cell::new(false));
+                let prepared = match window.update(cx, |_, window, cx| {
+                    let took_session_hold = took_session_hold.clone();
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.prepare_to_close_internal(
+                            close_intent,
+                            left_dirty,
+                            hold,
+                            hold_session,
+                            took_session_hold,
+                            window,
+                            cx,
+                        )
+                    })
+                }) {
+                    Ok(task) => task.await,
+                    Err(error) => Err(error),
+                }
+                .with_context(|| {
+                    format!("preparing workspace {:?} to close", workspace.entity_id())
+                });
+                if !matches!(prepared, Ok(true)) {
+                    return prepared;
+                }
+                if hold {
+                    self.held.push(workspace.clone());
+                }
+                if took_session_hold.get() {
+                    self.session_held.push(workspace.clone());
+                }
+            }
+        }
+    }
+
+    /// Releases what this attempt holds on the workspaces that stay open,
+    /// which are all but the ones `closing` matches, at most once each.
+    pub(crate) fn cancel(&mut self, closing: impl Fn(&Entity<Workspace>) -> bool, cx: &mut App) {
+        let close_intent = self.close_intent;
+        let session_held = &mut self.session_held;
+        self.held.retain(|workspace| {
+            if closing(workspace) {
+                return true;
+            }
+            let release_session = session_held
+                .iter()
+                .position(|held| held == workspace)
+                .map(|index| session_held.swap_remove(index))
+                .is_some();
+            workspace.update(cx, |workspace, cx| {
+                workspace.resume_autosaves_after_cancelled_close();
+                if release_session {
+                    workspace.release_session_removal_after_cancelled_close(cx);
+                }
+                if close_intent == CloseIntent::CloseWindow {
+                    workspace.release_removing_after_cancelled_close();
+                }
+            });
+            false
+        });
+    }
+}
+
+/// Prepares workspaces that close together, again for any that got an edit
+/// while another was being prepared, until none did. Unless all succeed, the
+/// holds taken are released.
+pub(crate) async fn prepare_workspaces_to_close(
+    workspaces: &[Entity<Workspace>],
+    close_intent: CloseIntent,
+    window: gpui::AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> Result<bool> {
+    let mut attempt = CloseAttempt::new(close_intent);
+    let prepared = attempt.prepare(workspaces, window, cx).await;
+    if !matches!(prepared, Ok(true)) {
+        cx.update(|cx| attempt.cancel(|_| false, cx));
+    }
+    prepared
 }
 
 pub(crate) async fn prepare_window_to_close(
@@ -12628,6 +13681,31 @@ pub(crate) async fn prepare_window_to_close(
     close_intent: CloseIntent,
     cx: &mut AsyncApp,
 ) -> Result<bool> {
+    let mut attempt = CloseAttempt::new(close_intent);
+    let prepared = loop {
+        let prepared = prepare_window_for_attempt(window, &mut attempt, cx).await;
+        if !matches!(prepared, Ok(true)) {
+            break prepared;
+        }
+        // The caller removes the window right after this returns, so an edit
+        // made while flushing is handled here, with no await after the check.
+        flush_windows_serialization(&[window], cx).await;
+        if !cx.update(|cx| attempt.window_has_unhandled_edits(window, cx)) {
+            break Ok(true);
+        }
+    };
+    if !matches!(prepared, Ok(true)) {
+        cx.update(|cx| attempt.cancel(|_| false, cx));
+    }
+    prepared
+}
+
+async fn prepare_window_for_attempt(
+    window: WindowHandle<MultiWorkspace>,
+    attempt: &mut CloseAttempt,
+    cx: &mut AsyncApp,
+) -> Result<bool> {
+    let close_intent = attempt.close_intent;
     let active_and_workspaces = window
         .update(cx, |multi_workspace, window, _cx| {
             if close_intent == CloseIntent::Quit {
@@ -12644,34 +13722,13 @@ pub(crate) async fn prepare_window_to_close(
         return Ok(true);
     };
 
-    let mut prepared = anyhow::Ok(true);
-    for workspace in workspaces {
-        prepared = match window.update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.prepare_to_close(close_intent, window, cx)
-            })
-        }) {
-            Ok(task) => task.await,
-            Err(error) => Err(error),
-        }
-        .with_context(|| format!("preparing workspace {:?} to close", workspace.entity_id()));
-        if !matches!(prepared, Ok(true)) {
-            break;
-        }
-    }
+    let prepared = attempt.prepare(&workspaces, window.into(), cx).await;
 
     // Re-activate the workspace the user actually had focused so it is the
     // one serialized (and restored on next launch) as active, rather than
     // whichever happened to be last.
     window
         .update(cx, |multi_workspace, window, cx| {
-            if !matches!(prepared, Ok(true)) {
-                for workspace in multi_workspace.workspaces() {
-                    workspace.update(cx, |workspace, _| {
-                        workspace.removing = false;
-                    });
-                }
-            }
             multi_workspace.activate(originally_active, None, window, cx);
         })
         .log_err();
@@ -14716,6 +15773,430 @@ mod tests {
             multi_workspace_handle.update(cx, |_, _, _| ()).is_ok(),
             "window should still exist after cancelling one workspace's close"
         );
+    }
+
+    fn enable_autosave_after_delay(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |settings, cx| {
+                settings.update_user_settings(cx, |settings| {
+                    settings.workspace.autosave = Some(AutosaveSetting::AfterDelay {
+                        milliseconds: 500.into(),
+                    });
+                })
+            });
+        });
+    }
+
+    fn autosaved_item(cx: &mut TestAppContext) -> Entity<TestItem> {
+        cx.new(|cx| TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "1.txt", cx)]))
+    }
+
+    fn edit(item: &Entity<TestItem>, cx: &mut TestAppContext) {
+        item.update(cx, |item, cx| {
+            item.is_dirty = true;
+            cx.emit(ItemEvent::Edit);
+        });
+    }
+
+    fn add_to_window(
+        window: WindowHandle<MultiWorkspace>,
+        item: &Entity<TestItem>,
+        cx: &mut TestAppContext,
+    ) {
+        window
+            .update(cx, |mw, window, cx| {
+                mw.workspace().update(cx, |workspace, cx| {
+                    workspace.add_item_to_active_pane(
+                        Box::new(item.clone()),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .expect("adding an item");
+    }
+
+    /// A window with workspaces A, whose item autosaves, and B, whose dirty
+    /// item prompts when closing.
+    async fn init_closing_two_workspaces_test(
+        cx: &mut TestAppContext,
+    ) -> (
+        WindowHandle<MultiWorkspace>,
+        [Entity<Workspace>; 2],
+        Entity<TestItem>,
+        VisualTestContext,
+    ) {
+        init_test(cx);
+        enable_autosave_after_delay(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "one": "" })).await;
+        let project_a = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let project_b = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+        cx.run_until_parked();
+        let item_a = autosaved_item(cx);
+        add_to_window(window, &item_a, cx);
+        let workspace_a = window
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .expect("reading the window");
+        let workspace_b = window
+            .update(cx, |mw, window, cx| {
+                mw.test_add_workspace(project_b, window, cx)
+            })
+            .expect("adding a workspace");
+        let item_b = cx.new(|cx| TestItem::new(cx).with_dirty(true));
+        add_to_window(window, &item_b, cx);
+        window
+            .update(cx, |mw, window, cx| {
+                mw.activate(workspace_a.clone(), None, window, cx)
+            })
+            .expect("activating the first workspace");
+        let cx = VisualTestContext::from_window(window.into(), cx);
+        (window, [workspace_a, workspace_b], item_a, cx)
+    }
+
+    fn remove_workspaces(
+        window: WindowHandle<MultiWorkspace>,
+        workspaces: [&Entity<Workspace>; 2],
+        cx: &mut VisualTestContext,
+    ) -> Task<Result<bool>> {
+        window
+            .update(cx, |mw, window, cx| {
+                mw.remove(
+                    workspaces.map(|workspace| workspace.clone()),
+                    RemovalIntent::CloseProject,
+                    window,
+                    cx,
+                )
+            })
+            .expect("removing the workspaces")
+    }
+
+    #[gpui::test]
+    async fn test_closing_disconnected_workspace_with_dirty_item_finishes(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let item = cx.new(|cx| TestItem::new(cx).with_dirty(true));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx)
+        });
+        project.update(cx, |project, cx| {
+            project.mark_as_collab_for_testing();
+            project.disconnected_from_host(cx);
+        });
+        let close = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.prepare_to_close(CloseIntent::CloseWindow, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(close.await.expect("preparing to close"));
+    }
+
+    #[gpui::test]
+    async fn test_closing_workspaces_saves_edit_made_while_another_prompts(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, [workspace_a, workspace_b], item_a, mut cx) =
+            init_closing_two_workspaces_test(cx).await;
+        let remove = remove_workspaces(window, [&workspace_a, &workspace_b], &mut cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        // The first workspace is already prepared when it gets this edit.
+        edit(&item_a, &mut cx);
+        cx.simulate_prompt_answer("Don't Save");
+        assert!(remove.await.expect("removing the workspaces"));
+        item_a.read_with(&cx, |item, _| assert_eq!(item.save_count, 1));
+    }
+
+    #[gpui::test]
+    async fn test_closing_asks_again_about_item_edited_after_dont_save(cx: &mut TestAppContext) {
+        let (window, [workspace_a, workspace_b], _, mut cx) =
+            init_closing_two_workspaces_test(cx).await;
+        // An item that cannot be saved stays dirty after "Don't Save".
+        let untitled = cx.new(|cx| TestItem::new(cx).with_dirty(true));
+        workspace_a.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(untitled.clone()), None, true, window, cx)
+        });
+        let remove = remove_workspaces(window, [&workspace_a, &workspace_b], &mut cx);
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt(), "the second workspace asks next");
+        untitled.update(&mut cx, |_, cx| cx.emit(ItemEvent::Edit));
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt(), "the new edit is asked about again");
+        cx.simulate_prompt_answer("Don't Save");
+        assert!(remove.await.expect("removing the workspaces"));
+    }
+
+    #[gpui::test]
+    async fn test_cancelled_overlapping_closes_release_only_their_holds(cx: &mut TestAppContext) {
+        let (window, [workspace_a, workspace_b], item_a, mut cx) =
+            init_closing_two_workspaces_test(cx).await;
+        let fs = workspace_a.read_with(&cx, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let other_project = Project::test(fs.clone(), [], &mut cx).await;
+        let other_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(other_project, window, cx));
+        let db = cx.update(|_, cx| WorkspaceDb::global(cx));
+        let workspace_a_id = db.next_id().await.expect("allocating workspace id");
+        workspace_a
+            .update_in(&mut cx, |workspace, window, cx| {
+                workspace.set_database_id(workspace_a_id);
+                workspace.session_id = Some("session".to_string());
+                workspace.flush_serialization(window, cx)
+            })
+            .await;
+        let remove = remove_workspaces(window, [&workspace_a, &workspace_b], &mut cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        assert_eq!(
+            workspace_a.read_with(&cx, |workspace, _| workspace.session_id()),
+            None
+        );
+        // A window close fails on the prompt the removal is waiting on.
+        window
+            .update(&mut cx, |mw, window, cx| {
+                mw.close_window(&CloseWindow, window, cx)
+            })
+            .expect("closing the window");
+        cx.run_until_parked();
+
+        // The removal still holds the autosaves of the workspace it prepared.
+        edit(&item_a, &mut cx);
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        item_a.read_with(&cx, |item, _| assert_eq!(item.save_count, 0));
+
+        cx.simulate_prompt_answer("Cancel");
+        assert!(!remove.await.expect("removing the workspaces"));
+        workspace_a.read_with(&cx, |workspace, _| {
+            assert!(!workspace.removing);
+            assert_eq!(workspace.session_id(), Some("session".to_string()));
+        });
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        item_a.read_with(&cx, |item, _| assert_eq!(item.save_count, 1));
+
+        // If Quit already holds a workspace's autosaves when a session-removing
+        // close on it is cancelled, its session binding is still restored before
+        // Quit flushes the database.
+        let quit = cx.spawn(async move |mut cx| {
+            prepare_windows_to_quit(&[window, other_window], &mut cx).await
+        });
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        let remove = remove_workspaces(window, [&workspace_a, &workspace_b], &mut cx);
+        assert!(!remove.await.expect("removing the workspaces"));
+        assert_eq!(
+            workspace_a.read_with(&cx, |workspace, _| workspace.session_id()),
+            Some("session".to_string())
+        );
+        cx.simulate_prompt_answer("Don't Save");
+        assert!(quit.await);
+        let restored = db
+            .last_session_workspace_locations("session", None, fs.as_ref())
+            .await
+            .expect("loading session workspaces");
+        assert!(
+            restored.iter().any(|sw| sw.workspace_id == workspace_a_id),
+            "cancelled removal while quitting must keep the workspace in its session"
+        );
+
+        // A removal that succeeds immediately after a cancelled one must write
+        // its NULL session binding after the cancelled restore's DB write, even
+        // when detach_workspace cancels an intermediate serialization task queued
+        // behind the delayed restore.
+        let remove = remove_workspaces(window, [&workspace_a, &workspace_b], &mut cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        let (gate_tx, gate_rx) = futures::channel::oneshot::channel::<()>();
+        workspace_a.update(&mut cx, |workspace, cx| {
+            workspace
+                .spawn_db_write(cx, async move {
+                    gate_rx.await.ok();
+                })
+                .detach();
+        });
+        cx.simulate_prompt_answer("Cancel");
+        assert!(!remove.await.expect("cancelling the removal"));
+        workspace_a.update_in(&mut cx, |workspace, window, cx| {
+            workspace._serialize_workspace_task =
+                Some(workspace.serialize_workspace_internal(window, cx));
+        });
+        cx.update(|_, cx| {
+            project::DisableAiSettings::register(cx);
+            project::DisableAiSettings::override_global(
+                project::DisableAiSettings { disable_ai: true },
+                cx,
+            );
+        });
+        window
+            .update(&mut cx, |mw, window, cx| {
+                mw.activate(workspace_b.clone(), None, window, cx);
+            })
+            .expect("detaching workspace_a via single-project activation");
+        cx.run_until_parked();
+        gate_tx.send(()).ok();
+        cx.spawn(async move |mut cx| flush_windows_serialization(&[window], &mut cx).await)
+            .await;
+        let restored = db
+            .last_session_workspace_locations("session", None, fs.as_ref())
+            .await
+            .expect("loading session workspaces");
+        assert!(
+            !restored.iter().any(|sw| sw.workspace_id == workspace_a_id),
+            "subsequent removal must not be overwritten by the cancelled restore"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_quitting_saves_edit_made_in_prepared_window_while_another_prompts(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        enable_autosave_after_delay(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "one": "" })).await;
+        let mut windows = Vec::new();
+        for _ in 0..2 {
+            let project = Project::test(fs.clone(), ["root".as_ref()], cx).await;
+            windows.push(cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx)));
+        }
+        cx.run_until_parked();
+        let item_a = autosaved_item(cx);
+        add_to_window(windows[0], &item_a, cx);
+        let item_b = cx.new(|cx| TestItem::new(cx).with_dirty(true));
+        add_to_window(windows[1], &item_b, cx);
+
+        let quit = cx.spawn({
+            let windows = windows.clone();
+            async move |mut cx| prepare_windows_to_quit(&windows, &mut cx).await
+        });
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        // The first window is already prepared when it gets this edit.
+        edit(&item_a, cx);
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(quit.await);
+        item_a.read_with(cx, |item, _| assert_eq!(item.save_count, 1));
+    }
+
+    #[gpui::test]
+    async fn test_edit_at_any_point_while_closing_is_saved_before_closing(cx: &mut TestAppContext) {
+        init_test(cx);
+        enable_autosave_after_delay(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "one": "" })).await;
+        // Lands the edit after a different number of steps of the close each
+        // time, including while the window's serialization is flushed.
+        for quit in [false, true] {
+            for steps in 0..60 {
+                let project = Project::test(fs.clone(), ["root".as_ref()], cx).await;
+                let window =
+                    cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+                let item = autosaved_item(cx);
+                add_to_window(window, &item, cx);
+                cx.run_until_parked();
+                let finished = Rc::new(Cell::new(false));
+                let close = cx.spawn({
+                    let finished = finished.clone();
+                    async move |mut cx| {
+                        let closed = if quit {
+                            prepare_windows_to_quit(&[window], &mut cx).await
+                        } else {
+                            let closed =
+                                prepare_window_to_close(window, CloseIntent::CloseWindow, &mut cx)
+                                    .await
+                                    .unwrap_or(false);
+                            if closed {
+                                window
+                                    .update(&mut cx, |_, window, _| window.remove_window())
+                                    .ok();
+                            }
+                            closed
+                        };
+                        finished.set(true);
+                        closed
+                    }
+                });
+                for _ in 0..steps {
+                    if !cx.executor().tick() {
+                        break;
+                    }
+                }
+                let edited_before_closing = !finished.get();
+                edit(&item, cx);
+                cx.run_until_parked();
+                assert!(close.await);
+                if edited_before_closing {
+                    let save_count = item.read_with(cx, |item, _| item.save_count);
+                    assert_eq!(save_count, 1, "edit {steps} steps in (quit: {quit})");
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_closing_holds_autosaves_while_leaving_the_session(cx: &mut TestAppContext) {
+        init_test(cx);
+        enable_autosave_after_delay(cx);
+        cx.update(|cx| register_serializable_item::<TestItem>(cx));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/root", json!({ "one": "" })).await;
+        // The delay expires after a different number of steps of the close
+        // each time, including while the workspace leaves its session.
+        for steps in 0..40 {
+            let project = Project::test(fs.clone(), ["root".as_ref()], cx).await;
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            // Leaving the session writes to the database, which takes a while.
+            workspace.update(cx, |workspace, _| {
+                workspace.set_random_database_id();
+                workspace.session_id = Some("session".to_string())
+            });
+            // Kept for hot exit when closing, with its autosave still pending.
+            let item = cx.new(|cx| {
+                TestItem::new(cx)
+                    .with_dirty(true)
+                    .with_project_items(&[TestProjectItem::new(1, "1.txt", cx)])
+                    .with_serialize(|| Some(Task::ready(Ok(()))))
+            });
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx)
+            });
+            item.update(cx, |_, cx| cx.emit(ItemEvent::Edit));
+            let close = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
+            });
+            for _ in 0..steps {
+                if !cx.executor().tick() {
+                    break;
+                }
+            }
+            let (leaving_session, holds) = workspace.read_with(cx, |workspace, _| {
+                (
+                    workspace.session_id.is_none(),
+                    workspace.closing_autosave_holds,
+                )
+            });
+            // Leaving the session awaits a database write, during which an
+            // autosave must not start.
+            assert!(!leaving_session || holds > 0, "{steps} steps in");
+            cx.executor().advance_clock(Duration::from_millis(600));
+            cx.run_until_parked();
+            assert!(close.await.expect("preparing to close"));
+            if leaving_session {
+                let save_count = item.read_with(cx, |item, _| item.save_count);
+                assert_eq!(save_count, 0, "autosave {steps} steps in");
+            }
+        }
     }
 
     #[gpui::test]

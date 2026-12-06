@@ -977,7 +977,14 @@ impl Item for Editor {
                 // `save_as`. Trying to save it here errors and aborts the whole save.
                 .filter(|buffer| {
                     let buffer = buffer.read(cx);
-                    buffer.is_dirty() && !buffer.read_only() && buffer.file().is_some()
+                    buffer.is_dirty()
+                        && !buffer.read_only()
+                        && buffer.file().is_some_and(|file| {
+                            // An autosave leaves the buffers it must not write
+                            // alone, instead of skipping the whole multi-buffer.
+                            !options.autosave
+                                || (!buffer.has_conflict() && !file.disk_state().is_deleted())
+                        })
                 })
                 .collect()
         };
