@@ -1,10 +1,13 @@
 //! Conversion from UIKit events to GPUI input events.
 
+use std::time::{Duration, Instant};
+
 use gpui::{
     BackGestureEvent, BackGesturePhase, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent,
     ScrollSource, TouchId, TouchPhase, px,
 };
 use objc2_core_foundation::CGPoint;
+use objc2_foundation::NSProcessInfo;
 use objc2_ui_kit::{
     UIGestureRecognizerState, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectEdge,
     UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UIView,
@@ -76,6 +79,22 @@ pub fn touch_phase(touch: &UITouch) -> TouchPhase {
 
 pub fn touch_id(touch: &UITouch) -> TouchId {
     TouchId(touch as *const UITouch as usize as u64)
+}
+
+/// When UIKit sampled `touch`, as an [`Instant`] on the clock GPUI's gesture
+/// recognizer reads for "now".
+///
+/// `UITouch::timestamp` is seconds of system uptime, on the same
+/// `mach_absolute_time` timebase as `CACurrentMediaTime` and
+/// `NSProcessInfo.systemUptime`, not an `Instant`. The recognizer takes "now"
+/// from `Instant::now()` (the real clock; the scheduler's test clock is not
+/// involved), so convert by age: how long ago UIKit sampled the touch, taken
+/// off `Instant::now()`. Both clocks are read back to back, so it doesn't
+/// matter that they count from different epochs. Returns `None` if the
+/// result is not representable as an `Instant`.
+pub fn touch_timestamp(touch: &UITouch) -> Option<Instant> {
+    let age = (NSProcessInfo::processInfo().systemUptime() - touch.timestamp()).max(0.);
+    Instant::now().checked_sub(Duration::try_from_secs_f64(age).ok()?)
 }
 
 /// Converts one step of a trackpad or mouse-wheel scroll gesture.
