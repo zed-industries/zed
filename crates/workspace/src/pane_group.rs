@@ -8,8 +8,8 @@ use crate::{
 use anyhow::Result;
 use collections::HashMap;
 use gpui::{
-    Along, AnyView, AnyWeakView, Axis, Bounds, Entity, Hsla, IntoElement, MouseButton, Pixels,
-    Point, StyleRefinement, WeakEntity, Window,
+    Along, AnyView, AnyWeakView, Axis, Bounds, Entity, FocusHandle, Hsla, IntoElement, MouseButton,
+    Pixels, Point, StyleRefinement, WeakEntity, Window,
 };
 use parking_lot::Mutex;
 use project::Project;
@@ -280,6 +280,7 @@ pub struct PaneRenderContext<'a> {
     pub project: &'a Entity<Project>,
     pub follower_states: &'a HashMap<CollaboratorId, FollowerState>,
     pub active_call: Option<&'a dyn AnyActiveCall>,
+    pub editor_region: Option<&'a FocusHandle>,
     pub active_pane: &'a Entity<Pane>,
     pub app_state: &'a Arc<AppState>,
     pub workspace: &'a WeakEntity<Workspace>,
@@ -292,6 +293,9 @@ pub struct LeaderDecoration {
 }
 
 pub trait PaneLeaderDecorator {
+    fn editor_region(&self) -> Option<&FocusHandle> {
+        None
+    }
     fn decorate(&self, pane: &Entity<Pane>, cx: &App) -> LeaderDecoration;
     fn active_pane(&self) -> &Entity<Pane>;
     fn workspace(&self) -> &WeakEntity<Workspace>;
@@ -325,6 +329,10 @@ impl PaneLeaderDecorator for ActivePaneDecorator<'_> {
 }
 
 impl PaneLeaderDecorator for PaneRenderContext<'_> {
+    fn editor_region(&self) -> Option<&FocusHandle> {
+        self.editor_region
+    }
+
     fn decorate(&self, pane: &Entity<Pane>, cx: &App) -> LeaderDecoration {
         let follower_state = self.follower_states.iter().find_map(|(leader_id, state)| {
             if state.center_pane == *pane {
@@ -520,11 +528,12 @@ impl Member {
 
                 let decoration = render_cx.decorate(pane, cx);
                 let is_active = pane == render_cx.active_pane();
-                let highlight = if basis == 0 || is_maximized {
-                    crate::pane_highlight(pane.read(cx).has_focus(window, cx), cx)
-                } else {
-                    None
-                };
+                let highlight =
+                    if (basis == 0 && render_cx.editor_region().is_some()) || is_maximized {
+                        crate::pane_highlight(pane.read(cx).has_focus(window, cx), cx)
+                    } else {
+                        None
+                    };
 
                 let pane = div()
                     .relative()
