@@ -1432,7 +1432,7 @@ mod element {
             let overlay_border = WorkspaceSettings::get(None, cx)
                 .active_pane_modifiers
                 .border_size
-                .and_then(|val| (val >= 0.).then_some(val));
+                .filter(|size| size.0 >= 0.);
 
             for (ix, child) in &mut layout.children.iter_mut().enumerate() {
                 if overlay_opacity.is_some() || overlay_border.is_some() {
@@ -1464,7 +1464,7 @@ mod element {
                             overlay_bounds,
                             0.,
                             gpui::transparent_black(),
-                            border,
+                            border.0,
                             cx.theme().colors().border_selected,
                             BorderStyle::Solid,
                         ));
