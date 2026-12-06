@@ -9718,9 +9718,12 @@ pub enum ActiveCallEvent {
 
 fn pane_highlight(focused: bool, cx: &App) -> Option<Div> {
     let colors = cx.theme().colors();
-    WorkspaceSettings::get_global(cx)
-        .active_pane_modifiers
-        .overlay(focused, colors.border_selected, colors.editor_background)
+    highlight_overlay(
+        WorkspaceSettings::get_global(cx).active_pane_modifiers,
+        focused,
+        colors.border_selected,
+        colors.editor_background,
+    )
 }
 
 pub(crate) fn panel_highlight_overlay(
@@ -9729,26 +9732,30 @@ pub(crate) fn panel_highlight_overlay(
     cx: &App,
 ) -> Option<Div> {
     let colors = cx.theme().colors();
-    WorkspaceSettings::get_global(cx)
-        .active_panel_modifiers
-        .overlay(
-            focused_surface? == surface,
-            colors.panel_focused_border,
-            colors.panel_background_for_overlay().alpha(1.),
-        )
+    highlight_overlay(
+        WorkspaceSettings::get_global(cx).active_panel_modifiers,
+        focused_surface? == surface,
+        colors.panel_focused_border,
+        colors.panel_background_for_overlay().alpha(1.),
+    )
 }
 
-impl workspace_settings::ActivePanelModifiers {
-    fn overlay(self, focused: bool, border_color: Hsla, mut background: Hsla) -> Option<Div> {
-        let overlay = div().absolute().inset_0();
-        if focused {
-            let border = self.border_size.filter(|size| *size > 0.)?;
-            Some(overlay.border(px(border)).border_color(border_color))
-        } else {
-            let opacity = self.inactive_opacity.filter(|opacity| opacity.0 < 1.)?;
-            background.fade_out(opacity.0);
-            Some(overlay.bg(background))
-        }
+fn highlight_overlay(
+    modifiers: settings::ActivePaneModifiers,
+    focused: bool,
+    border_color: Hsla,
+    mut background: Hsla,
+) -> Option<Div> {
+    let overlay = div().absolute().inset_0();
+    if focused {
+        let border = modifiers.border_size.filter(|size| size.0 > 0.)?;
+        Some(overlay.border(px(border.0)).border_color(border_color))
+    } else {
+        let opacity = modifiers
+            .inactive_opacity
+            .filter(|opacity| opacity.0 < 1.)?;
+        background.fade_out(opacity.0);
+        Some(overlay.bg(background))
     }
 }
 
