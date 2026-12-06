@@ -2080,20 +2080,91 @@ impl Editor {
 
                 if let Some(scope) = buffer.language_scope_at(selection.start) {
                     for (pair, enabled) in scope.brackets() {
-                        if !enabled || !pair.close {
+                        if !pair.close {
                             continue;
                         }
 
                         if buffer.contains_str_at(selection.start, &pair.end) {
                             let pair_start_len = pair.start.len();
-                            if buffer.contains_str_at(
-                                selection.start.saturating_sub_usize(pair_start_len),
-                                &pair.start,
-                            ) {
-                                selection.start -= pair_start_len;
-                                selection.end += pair.end.len();
+                            let pair_start = selection.start.saturating_sub_usize(pair_start_len);
+                            if buffer.contains_str_at(pair_start, &pair.start) {
+                                // Inside an empty pair like `""` the caret's scope is the string
+                                // itself, so the pair reads as disabled. Treat it as enabled when
+                                // the pair stands alone in code, but not when it sits inside
+                                // another string (`'"ˇ"'`, `` `a"ˇ"` ``), where deleting both
+                                // characters would break the outer string.
+                                let pair_enabled_at = |offset| {
+                                    buffer
+                                        .language_scope_at(offset)
+                                        .is_some_and(|neighbor_scope| {
+                                            neighbor_scope.brackets().any(
+                                                |(other, other_enabled)| {
+                                                    other_enabled
+                                                        && other.start == pair.start
+                                                        && other.end == pair.end
+                                                },
+                                            )
+                                        })
+                                };
+                                let starts_disabled_pair = |offset| {
+                                    scope.brackets().any(|(other, other_enabled)| {
+                                        !other_enabled
+                                            && other.close
+                                            && buffer.contains_str_at(offset, &other.start)
+                                    })
+                                };
+                                let ends_disabled_pair = |offset| {
+                                    scope.brackets().any(|(other, other_enabled)| {
+                                        !other_enabled
+                                            && other.close
+                                            && buffer.contains_str_at(offset, &other.end)
+                                    })
+                                };
+                                let caret = selection.start;
+                                let enabled_before_pair =
+                                    || match buffer.reversed_chars_at(pair_start).next() {
+                                        None => true,
+                                        Some(previous) => {
+                                            let previous_start = pair_start
+                                                .saturating_sub_usize(previous.len_utf8());
+                                            !starts_disabled_pair(previous_start)
+                                                && pair_enabled_at(previous_start)
+                                        }
+                                    };
+                                let enabled_after_pair = || {
+                                    let after_pair = caret + pair.end.len();
+                                    !ends_disabled_pair(after_pair)
+                                        && (buffer.chars_at(after_pair).next().is_none()
+                                            || pair_enabled_at(after_pair))
+                                };
+                                // A quote pair must be the delimiters of a string node, not literal
+                                // text such as a template-string fragment next to a substitution.
+                                let is_delimiter_pair = || {
+                                    let pair_end = caret + pair.end.len();
+                                    pair.start != pair.end
+                                        || buffer
+                                            .syntax_ancestor(pair_start..pair_end)
+                                            .and_then(|(ancestor, _)| {
+                                                ancestor.descendant_for_byte_range(
+                                                    pair_start.0,
+                                                    pair_end.0,
+                                                )
+                                            })
+                                            .is_some_and(|node| {
+                                                node.byte_range() == (pair_start.0..pair_end.0)
+                                                    && node.child_count() > 0
+                                            })
+                                };
+                                if enabled
+                                    || (is_delimiter_pair()
+                                        && enabled_before_pair()
+                                        && enabled_after_pair())
+                                {
+                                    selection.start -= pair_start_len;
+                                    selection.end += pair.end.len();
 
-                                return selection;
+                                    return selection;
+                                }
                             }
                         }
                     }

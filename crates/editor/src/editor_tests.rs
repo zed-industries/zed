@@ -18814,6 +18814,210 @@ async fn test_always_treat_brackets_as_autoclosed_delete(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    let language = Arc::new(
+        Language::new(
+            LanguageConfig {
+                name: "Rust".into(),
+                brackets: serde_json::from_value(json!([
+                    { "start": "(", "end": ")", "close": true, "newline": true },
+                    { "start": "\"", "end": "\"", "close": true, "newline": false, "not_in": ["string"] },
+                    { "start": "'", "end": "'", "close": true, "newline": false, "not_in": ["string"] },
+                ]))
+                .unwrap(),
+                autoclose_before: "\")".into(),
+                ..Default::default()
+            },
+            Some(tree_sitter_rust::LANGUAGE.into()),
+        )
+        .with_override_query("(string_literal) @string")
+        .unwrap(),
+    );
+
+    cx.language_registry().add(language.clone());
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(Some(language), cx);
+    });
+
+    // Empty string pasted as text (no autoclose region): both quotes are removed.
+    cx.set_state(&r#"let x = "ˇ";"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"let x = ˇ;"#);
+
+    // Non-empty string: only the character before the caret is removed.
+    cx.set_state(&r#"let x = "aˇ";"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"let x = "ˇ";"#);
+
+    // An escaped quote is not the opening quote of an empty string: only it is removed.
+    cx.set_state(&r#"let x = "\"ˇ";"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"let x = "\ˇ";"#);
+
+    // An empty single-quoted pair inside a double-quoted string: only the inner opening
+    // quote is removed, the outer string is left alone.
+    cx.set_state(&r#"let x = "'ˇ'";"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"let x = "ˇ'";"#);
+
+    // Multi-byte character before the opening bracket or quote: both are removed.
+    cx.set_state(&r#"fn café(ˇ) {}"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"fn caféˇ {}"#);
+
+    cx.set_state(&r#"let x = é"ˇ";"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"let x = éˇ;"#);
+
+    // Four-byte character before the opening quote: both are removed.
+    cx.set_state(&r#"let x = 😀"ˇ";"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"let x = 😀ˇ;"#);
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_tsx(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(
+            Some(languages::language(
+                "tsx",
+                tree_sitter_typescript::LANGUAGE_TSX.into(),
+            )),
+            cx,
+        );
+    });
+    cx.executor().run_until_parked();
+
+    // Empty string from the issue: both quotes are removed.
+    cx.set_state(&r#"const example = "ˇ";"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"const example = ˇ;"#);
+
+    // Empty string inside another string: only the inner quote is removed.
+    cx.set_state(&r#"const a = '"ˇ"';"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"const a = 'ˇ"';"#);
+
+    cx.set_state(&r#"const a = "'ˇ'";"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"const a = "ˇ'";"#);
+
+    // Quotes inside a template literal are text, not an empty string: only the inner
+    // opening quote is removed.
+    cx.set_state(&r#"const a = `a"ˇ"`;"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"const a = `aˇ"`;"#);
+
+    // Quotes that are template-string text next to a substitution are not delimiters.
+    cx.set_state(&r#"const a = `${1}"ˇ"${2}`;"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"const a = `${1}ˇ"${2}`;"#);
+
+    // Quotes that are the only content of a template string are text: one quote is removed.
+    cx.set_state(&r#"const a = `"ˇ"`;"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"const a = `ˇ"`;"#);
+
+    // A real empty string inside a substitution is code: both quotes are removed.
+    cx.set_state(&r#"const a = `${"ˇ"}`;"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"const a = `${ˇ}`;"#);
+
+    // Empty string as a type argument is code: both quotes are removed.
+    cx.set_state(&r#"let a: Array<"ˇ">;"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"let a: Array<ˇ>;"#);
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_pairs_tsx(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(
+            Some(languages::language(
+                "tsx",
+                tree_sitter_typescript::LANGUAGE_TSX.into(),
+            )),
+            cx,
+        );
+    });
+    cx.executor().run_until_parked();
+
+    // Empty string as a call argument: both quotes are removed.
+    cx.set_state(&r#"f("ˇ");"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"f(ˇ);"#);
+
+    // Empty block comment with a space-padded end: the whole comment is removed.
+    cx.set_state(&r#"/*ˇ */"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"ˇ"#);
+
+    // Empty string as JSX text content: both quotes are removed.
+    cx.set_state(&r#"<div>"ˇ"</div>"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"<div>ˇ</div>"#);
+
+    // Empty quotes inside a regex literal: both quotes are removed.
+    cx.set_state(&r#"/"ˇ"/"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"/ˇ/"#);
+}
+
+#[gpui::test]
 async fn test_auto_replace_emoji_shortcode(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
