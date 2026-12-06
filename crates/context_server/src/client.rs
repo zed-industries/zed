@@ -23,7 +23,10 @@ use util::{ResultExt, TryFutureExt};
 use crate::{
     oauth::WwwAuthenticate,
     transport::{StdioTransport, Transport},
-    types::{CancelledParams, ClientNotification, Notification as _, notifications::Cancelled},
+    types::{
+        CancelledParams, ClientNotification, Notification as _, Request as _,
+        notifications::Cancelled, requests::Initialize,
+    },
 };
 
 const JSON_RPC_VERSION: &str = "2.0";
@@ -495,14 +498,16 @@ impl Client {
                 if let Some(handlers) = self.response_handlers.lock().as_mut() {
                     handlers.remove(&RequestId::Int(id));
                 }
-                self.notify(
-                    Cancelled::METHOD,
-                    ClientNotification::Cancelled(CancelledParams {
-                        request_id: RequestId::Int(id),
-                        reason: Some(format!("Request timed out after {timeout:?}")),
-                    }),
-                )
-                .log_err();
+                if method != Initialize::METHOD {
+                    self.notify(
+                        Cancelled::METHOD,
+                        ClientNotification::Cancelled(CancelledParams {
+                            request_id: RequestId::Int(id),
+                            reason: Some(format!("Request timed out after {timeout:?}")),
+                        }),
+                    )
+                    .log_err();
+                }
                 log::error!("cancelled csp request task for {method:?} id {id} which took over {timeout:?}");
                 anyhow::bail!("Context server request timeout");
             }
@@ -728,6 +733,122 @@ mod tests {
         assert!(
             client.response_handlers.lock().as_ref().unwrap().is_empty(),
             "timed-out request handler should be removed"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_initialize_timeout_does_not_send_cancelled_notification(cx: &mut TestAppContext) {
+        let (sent_tx, mut sent_rx) = mpsc::unbounded();
+        let client = Arc::new(
+            Client::new(
+                ContextServerId("test-init-timeout".into()),
+                "test-init-timeout".into(),
+                Arc::new(RecordingSilentTransport { sent_tx }),
+                Some(Duration::from_millis(50)),
+                cx.to_async(),
+            )
+            .unwrap(),
+        );
+
+        let request_task = cx.background_spawn({
+            let client = Arc::clone(&client);
+            async move {
+                client
+                    .request::<crate::types::InitializeResponse>(
+                        Initialize::METHOD,
+                        crate::types::InitializeParams {
+                            protocol_version: crate::types::ProtocolVersion(
+                                crate::types::LATEST_PROTOCOL_VERSION.to_string(),
+                            ),
+                            capabilities: crate::types::ClientCapabilities {
+                                experimental: None,
+                                sampling: None,
+                                roots: None,
+                            },
+                            meta: None,
+                            client_info: crate::types::Implementation {
+                                name: "Zed".into(),
+                                title: None,
+                                version: "1.0.0".into(),
+                                description: None,
+                            },
+                        },
+                    )
+                    .await
+            }
+        });
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        let err = match request_task.await {
+            Ok(_) => panic!("timed-out initialize handshake must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("Context server request timeout"),
+            "unexpected error: {err}"
+        );
+
+        cx.executor().run_until_parked();
+
+        let first_raw = sent_rx
+            .try_recv()
+            .expect("outbound initialize request sent");
+        let first_msg: serde_json::Value = serde_json::from_str(&first_raw).unwrap();
+        assert_eq!(first_msg["method"], Initialize::METHOD);
+
+        assert!(
+            sent_rx.try_recv().is_err(),
+            "initialize timeout must not send notifications/cancelled"
+        );
+        assert!(
+            client.response_handlers.lock().as_ref().unwrap().is_empty(),
+            "timed-out initialize handler should be removed"
+        );
+        drop(client);
+
+        // Also exercise the full ModelContextProtocol::initialize path (which drops Client on err).
+        let (sent_tx, mut sent_rx) = mpsc::unbounded();
+        let protocol = crate::protocol::ModelContextProtocol::new(
+            Client::new(
+                ContextServerId("test-protocol-init-timeout".into()),
+                "test-protocol-init-timeout".into(),
+                Arc::new(RecordingSilentTransport { sent_tx }),
+                Some(Duration::from_millis(50)),
+                cx.to_async(),
+            )
+            .unwrap(),
+        );
+        let init_task = cx.background_spawn(async move {
+            protocol
+                .initialize(crate::types::Implementation {
+                    name: "Zed".into(),
+                    title: None,
+                    version: "1.0.0".into(),
+                    description: None,
+                })
+                .await
+        });
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        let err = match init_task.await {
+            Ok(_) => panic!("timed-out protocol initialize must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("Context server request timeout"),
+            "unexpected error: {err}"
+        );
+
+        cx.executor().run_until_parked();
+
+        let first_raw = sent_rx
+            .try_recv()
+            .expect("outbound protocol initialize request sent");
+        let first_msg: serde_json::Value = serde_json::from_str(&first_raw).unwrap();
+        assert_eq!(first_msg["method"], Initialize::METHOD);
+        assert!(
+            sent_rx.try_recv().is_err(),
+            "ModelContextProtocol::initialize timeout must not send notifications/cancelled"
         );
     }
 }
