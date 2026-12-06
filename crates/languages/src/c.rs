@@ -213,7 +213,7 @@ impl super::LspAdapter for CLspAdapter {
         match completion.kind {
             Some(lsp::CompletionItemKind::FIELD) if completion.detail.is_some() => {
                 let detail = completion.detail.as_ref().unwrap();
-                let text = format!("{} {}", detail, label);
+                let text = format!("{} {}", label, detail);
                 let source = format!("struct S {{ {} }}", text);
                 let runs = language
                     .highlight_text(source.as_str(), 11..11 + text.len())
@@ -225,14 +225,14 @@ impl super::LspAdapter for CLspAdapter {
                         text.find(filter_text)
                             .map(|start| start..start + filter_text.len())
                     })
-                    .unwrap_or(detail.len() + 1..text.len());
+                    .unwrap_or(0..label.len());
                 return Some(CodeLabel::new(text, filter_range, runs));
             }
             Some(lsp::CompletionItemKind::CONSTANT | lsp::CompletionItemKind::VARIABLE)
                 if completion.detail.is_some() =>
             {
                 let detail = completion.detail.as_ref().unwrap();
-                let text = format!("{} {}", detail, label);
+                let text = format!("{} {}", label, detail);
                 let runs = language
                     .highlight_text(text.as_str(), 0..text.len())
                     .collect();
@@ -243,14 +243,14 @@ impl super::LspAdapter for CLspAdapter {
                         text.find(filter_text)
                             .map(|start| start..start + filter_text.len())
                     })
-                    .unwrap_or(detail.len() + 1..text.len());
+                    .unwrap_or(0..label.len());
                 return Some(CodeLabel::new(text, filter_range, runs));
             }
             Some(lsp::CompletionItemKind::FUNCTION | lsp::CompletionItemKind::METHOD)
                 if completion.detail.is_some() =>
             {
                 let detail = completion.detail.as_ref().unwrap();
-                let text = format!("{} {}", detail, label);
+                let text = format!("{} {}", label, detail);
                 let runs = language
                     .highlight_text(text.as_str(), 0..text.len())
                     .collect();
@@ -264,8 +264,7 @@ impl super::LspAdapter for CLspAdapter {
                     .unwrap_or_else(|| {
                         let filter_start = detail.len() + 1;
                         let filter_end = text
-                            .rfind('(')
-                            .filter(|end| *end > filter_start)
+                            .find('(')
                             .unwrap_or(text.len());
                         filter_start..filter_end
                     });
