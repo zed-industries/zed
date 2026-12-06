@@ -9149,9 +9149,6 @@ impl Workspace {
             return container.size_full();
         }
 
-        // Apply sizing only when the dock is open. When closed the dock is still
-        // included in the element tree so its focus handle remains mounted — without
-        // this, toggle_panel_focus cannot focus the panel when the dock is closed.
         let dock = dock.read(cx);
         if let Some(panel) = dock.visible_panel() {
             let size_state = dock.stored_panel_size_state(panel.as_ref());
@@ -17439,6 +17436,61 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_panel_close_restores_focus_only_when_the_dock_had_focus(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |root, _| root.workspace().clone());
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        let (panel, dock, status_bar) = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            (
+                panel,
+                workspace.bottom_dock().clone(),
+                workspace.status_bar().focus_handle(cx),
+            )
+        });
+
+        for (zoomed, focus_elsewhere) in [(false, false), (false, true), (true, false)] {
+            panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+            if zoomed {
+                panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(panel.focus_handle(cx).is_focused(window));
+                assert_eq!(workspace.read(cx).zoomed_position.is_some(), zoomed);
+                if focus_elsewhere {
+                    status_bar.focus(window, cx);
+                }
+            });
+            cx.run_until_parked();
+            panel.update(cx, |_, cx| cx.emit(PanelEvent::Close));
+            cx.run_until_parked();
+            // Focus recovery runs during drawing, then the pane forwards focus to its active item.
+            for _ in 0..4 {
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                cx.run_until_parked();
+            }
+            cx.update(|window, cx| {
+                assert!(!dock.read(cx).is_open());
+                let expected = if focus_elsewhere {
+                    status_bar.clone()
+                } else {
+                    item.focus_handle(cx)
+                };
+                assert!(
+                    expected.is_focused(window),
+                    "zoomed={zoomed}, focus_elsewhere={focus_elsewhere}"
+                );
+                assert!(!dock.focus_handle(cx).is_rendered(window));
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_activate_pane_in_direction_keeps_focus_in_empty_dock_panel(
         cx: &mut TestAppContext,
     ) {
@@ -22559,6 +22611,16 @@ mod tests {
         workspace.read_with(cx, |workspace, cx| {
             assert!(!workspace.bottom_dock().read(cx).is_open());
             assert_eq!(workspace.zoomed_position, None);
+        });
+
+        let reopen_button = cx
+            .debug_bounds("ICON-Terminal")
+            .expect("closed panel button");
+        cx.simulate_click(reopen_button.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(workspace.read(cx).bottom_dock().read(cx).is_open());
+            assert!(sibling_panel.focus_handle(cx).is_focused(window));
         });
     }
 
