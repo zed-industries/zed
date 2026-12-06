@@ -7,6 +7,7 @@ cli = { opt-level = 3 }
 editor = { opt-level = 3 }
 gpui = { opt-level = 3 }
 gpui_apple = { opt-level = 3 }
+gpui_d3d11 = { opt-level = 3 }
 gpui_linux = { opt-level = 3 }
 gpui_macos = { opt-level = 3 }
 gpui_platform = { opt-level = 3 }

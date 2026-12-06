@@ -2,6 +2,8 @@ use scheduler::Instant;
 use std::{
     any::{TypeId, type_name},
     cell::{Cell, Ref, RefCell, RefMut},
+    cmp::Reverse,
+    collections::VecDeque,
     ffi::OsString,
     marker::PhantomData,
     mem::{self, DropGuard},
@@ -25,10 +27,13 @@ pub use bench_context::{
     BenchAppContext, BenchMeasurement, BenchReport, BenchWindowContext, CountingAllocator,
     MetricReport, bench_platform,
 };
-use collections::{FxHashMap, FxHashSet, HashMap, TypeIdHashMap, TypeIdHashSet, VecDeque};
 pub use context::*;
 pub use entity_map::*;
-use gpui_util::{ResultExt, debug_panic};
+use gpui_util::{
+    ResultExt,
+    collections::{FxHashMap, FxHashSet, TypeIdHashMap, TypeIdHashSet},
+    debug_panic,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use headless_app_context::*;
 use http_client::{HttpClient, Url};
@@ -55,8 +60,8 @@ use crate::{
     PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
     Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
     SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
-    ThermalState, Window, WindowAppearance, WindowBounds, WindowButtonLayout, WindowHandle,
-    WindowId, WindowInvalidator, WindowingRequest,
+    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
+    WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
 };
@@ -423,7 +428,7 @@ impl DisplayState {
     }
 }
 
-fn read_displays(platform: &dyn Platform) -> HashMap<DisplayId, DisplayState> {
+fn read_displays(platform: &dyn Platform) -> FxHashMap<DisplayId, DisplayState> {
     platform
         .displays()
         .into_iter()
@@ -439,8 +444,8 @@ fn read_displays(platform: &dyn Platform) -> HashMap<DisplayId, DisplayState> {
 
 /// The events that turn one snapshot of the connected displays into the next.
 fn display_events(
-    previous: &HashMap<DisplayId, DisplayState>,
-    current: &HashMap<DisplayId, DisplayState>,
+    previous: &FxHashMap<DisplayId, DisplayState>,
+    current: &FxHashMap<DisplayId, DisplayState>,
 ) -> Vec<DisplayEvent> {
     let removed = previous
         .keys()
@@ -756,9 +761,86 @@ impl SystemWindowTabController {
                 tabs.push(tab);
             }
         } else {
-            let new_group_id = controller.tab_groups.len();
+            let new_group_id = controller.next_tab_group_id();
             controller.tab_groups.insert(new_group_id, tabs);
         }
+    }
+
+    // Groups can be removed from anywhere in the map, so `len()` may already be a used key.
+    fn next_tab_group_id(&self) -> usize {
+        self.tab_groups.keys().max().map_or(0, |max| max + 1)
+    }
+
+    /// Replace the recorded tab group containing `tabs` with the group reported by the platform.
+    ///
+    /// The platform can regroup windows without going through the other methods here, for
+    /// example when the OS restores windows into the same tab group after a restart.
+    pub fn sync_tab_group(cx: &mut App, tabs: Vec<SystemWindowTab>) {
+        let controller = cx.global_mut::<SystemWindowTabController>();
+        let platform_tab_ids: Vec<WindowId> = tabs.iter().map(|tab| tab.id).collect();
+
+        // Only membership is compared: reordering tabs by dragging them is not reflected in
+        // the platform's order, so comparing order would undo the user's arrangement.
+        let already_in_sync = controller.tab_groups.values().any(|group| {
+            group.len() == platform_tab_ids.len()
+                && group.iter().all(|tab| platform_tab_ids.contains(&tab.id))
+        });
+        if already_in_sync {
+            return;
+        }
+
+        let mut tabs = tabs;
+        for tab in &mut tabs {
+            let existing_tab = controller
+                .tab_groups
+                .values()
+                .flatten()
+                .find(|existing_tab| existing_tab.id == tab.id);
+            if let Some(existing_tab) = existing_tab {
+                tab.last_active_at = existing_tab.last_active_at;
+            }
+        }
+
+        // Tabs that were already grouped together keep the user's order among themselves;
+        // tabs joining them take the positions the platform reports.
+        let shared_tab_count = |group: &Vec<SystemWindowTab>| {
+            group
+                .iter()
+                .filter(|tab| platform_tab_ids.contains(&tab.id))
+                .count()
+        };
+        let existing_order: Vec<WindowId> = controller
+            .tab_groups
+            .iter()
+            .max_by_key(|(group_id, group)| (shared_tab_count(group), Reverse(**group_id)))
+            .map(|(_, group)| {
+                group
+                    .iter()
+                    .map(|tab| tab.id)
+                    .filter(|id| platform_tab_ids.contains(id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut existing_ids = existing_order.iter();
+        let ordered_ids: Vec<WindowId> = platform_tab_ids
+            .iter()
+            .map(|id| {
+                if existing_order.contains(id) {
+                    existing_ids.next().copied().unwrap_or(*id)
+                } else {
+                    *id
+                }
+            })
+            .collect();
+        tabs.sort_by_key(|tab| ordered_ids.iter().position(|id| *id == tab.id));
+
+        controller.tab_groups.retain(|_, group| {
+            group.retain(|tab| !platform_tab_ids.contains(&tab.id));
+            !group.is_empty()
+        });
+
+        let new_group_id = controller.next_tab_group_id();
+        controller.tab_groups.insert(new_group_id, tabs);
     }
 
     /// Remove a tab from a tab group.
@@ -782,7 +864,7 @@ impl SystemWindowTabController {
         let controller = cx.global_mut::<SystemWindowTabController>();
 
         if let Some(tab) = removed_tab {
-            let new_group_id = controller.tab_groups.keys().max().map_or(0, |k| k + 1);
+            let new_group_id = controller.next_tab_group_id();
             controller.tab_groups.insert(new_group_id, vec![tab]);
         }
     }
@@ -918,7 +1000,7 @@ pub struct App {
     pub(crate) display_observers: SingleSubscriberSet<DisplayHandler>,
     /// The connected displays, as of the platform's last display change
     /// notification.
-    displays: HashMap<DisplayId, DisplayState>,
+    displays: FxHashMap<DisplayId, DisplayState>,
     pub(crate) system_sleep_observers: SingleSubscriberSet<Handler>,
     pub(crate) system_wake_observers: SingleSubscriberSet<Handler>,
     app_lifecycle_observers: SingleSubscriberSet<AppLifecycleHandler>,
@@ -992,11 +1074,11 @@ pub struct App {
     _ref_counts: Arc<RwLock<EntityRefCounts>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct WindowUpdateEntry {
     window_id: WindowId,
-    bounds: WindowBounds,
     display_id: Option<DisplayId>,
+    pending_image_drops: Vec<Arc<RenderImage>>,
 }
 
 impl App {
@@ -1652,34 +1734,27 @@ impl App {
 
     /// Returns the display containing the window that is currently focused at the platform level.
     pub fn active_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        let (display_id, _) = self.active_window_placement()?;
-        self.find_display(display_id?)
-    }
-
-    pub(crate) fn active_window_placement(&self) -> Option<(Option<DisplayId>, WindowBounds)> {
         let window_id = self.active_window()?.window_id();
-
-        if let Some(state) = self
+        let display_id = if let Some(state) = self
             .window_update_stack
             .iter()
             .rev()
             .find(|state| state.window_id == window_id)
         {
-            return Some((state.display_id, state.bounds));
-        }
-
-        let window = self.windows.get(window_id)?.as_ref()?;
-        Some((window.display_id(), window.last_window_bounds()))
+            state.display_id
+        } else {
+            self.windows.get(window_id)?.as_ref()?.display_id()
+        };
+        self.find_display(display_id?)
     }
 
-    pub(crate) fn sync_window_update_entry(&mut self, window: &Window) {
+    pub(crate) fn sync_window_update_display(&mut self, window: &Window) {
         if let Some(state) = self
             .window_update_stack
             .iter_mut()
             .rev()
             .find(|state| state.window_id == window.handle.id)
         {
-            state.bounds = window.last_window_bounds();
             state.display_id = window.display_id();
         }
     }
@@ -1687,7 +1762,28 @@ impl App {
     /// Opens a new window with the given option and the root view returned by the given function.
     /// The function is invoked with a `Window`, which can be used to interact with window-specific
     /// functionality.
+    ///
+    /// Dropping a pending task cancels the request; dropping it after completion does not close
+    /// the window.
     pub fn open_window<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Task<anyhow::Result<WindowHandle<V>>> {
+        if self.quitting {
+            return Task::ready(Err(anyhow::anyhow!("app is quitting")));
+        }
+        self.spawn(async move |cx: &mut AsyncApp| {
+            cx.update(|cx| {
+                if cx.quitting {
+                    anyhow::bail!("app is quitting");
+                }
+                cx.open_window_sync(options, build_root_view)
+            })
+        })
+    }
+
+    pub(crate) fn open_window_sync<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
@@ -1699,11 +1795,15 @@ impl App {
                 Ok(mut window) => {
                     cx.window_update_stack.push(WindowUpdateEntry {
                         window_id: id,
-                        bounds: window.last_window_bounds(),
                         display_id: window.display_id(),
+                        pending_image_drops: Vec::new(),
                     });
                     let root_view = build_root_view(&mut window, cx);
-                    cx.window_update_stack.pop();
+                    if let Some(entry) = cx.window_update_stack.pop() {
+                        for image in entry.pending_image_drops {
+                            window.drop_image(image).log_err();
+                        }
+                    }
                     window.root.replace(root_view.into());
                     window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
 
@@ -2238,6 +2338,11 @@ impl App {
         self.restart_path = Some(path);
     }
 
+    /// Sets the arguments to pass when restarting the application, replacing those configured at launch.
+    pub fn set_restart_arguments(&mut self, arguments: Vec<OsString>) {
+        self.restart_arguments = arguments;
+    }
+
     /// Returns the HTTP client for the application.
     pub fn http_client(&self) -> Arc<dyn HttpClient> {
         self.http_client.clone()
@@ -2345,7 +2450,8 @@ impl App {
                 }
 
                 if self.pending_effects.is_empty() {
-                    for window in self.windows.values().filter_map(|window| window.as_deref()) {
+                    for window in self.windows.values_mut().flatten() {
+                        window.reap_dropped_images();
                         if window.invalidator.is_dirty()
                             || window.needs_present.get()
                             || !window.next_frame_callbacks.borrow().is_empty()
@@ -2980,17 +3086,19 @@ impl App {
     }
 
     /// Get a map from a deprecated action name to the canonical name.
-    pub fn deprecated_actions_to_preferred_actions(&self) -> &HashMap<&'static str, &'static str> {
+    pub fn deprecated_actions_to_preferred_actions(
+        &self,
+    ) -> &FxHashMap<&'static str, &'static str> {
         self.actions.deprecated_aliases()
     }
 
     /// Get a map from an action name to the deprecation messages.
-    pub fn action_deprecation_messages(&self) -> &HashMap<&'static str, &'static str> {
+    pub fn action_deprecation_messages(&self) -> &FxHashMap<&'static str, &'static str> {
         self.actions.deprecation_messages()
     }
 
     /// Get a map from an action name to the documentation.
-    pub fn action_documentation(&self) -> &HashMap<&'static str, &'static str> {
+    pub fn action_documentation(&self) -> &FxHashMap<&'static str, &'static str> {
         self.actions.documentation()
     }
 
@@ -3041,18 +3149,15 @@ impl App {
     /// Checks if the given action is bound in the current context, as defined by the app's current focus,
     /// the bindings in the element tree, and any global action listeners.
     pub fn is_action_available(&mut self, action: &dyn Action) -> bool {
-        let mut action_available = false;
         if let Some(window) = self.active_window()
             && let Ok(window_action_available) =
                 window.update(self, |_, window, cx| window.is_action_available(action, cx))
         {
-            action_available = window_action_available;
+            return window_action_available;
         }
 
-        action_available
-            || self
-                .global_action_listeners
-                .contains_key(&action.as_any().type_id())
+        self.global_action_listeners
+            .contains_key(&action.as_any().type_id())
     }
 
     /// Sets the menu bar for this application. This will replace any existing menu bar.
@@ -3278,9 +3383,25 @@ impl App {
     }
 
     /// Remove an asset from GPUI's cache
+    ///
+    /// Views waiting for a pending load are notified, so they request the asset again.
     pub fn remove_asset<A: Asset>(&mut self, source: &A::Source) {
         let asset_id = (TypeId::of::<A>(), hash(source));
-        self.loading_assets.remove(&asset_id);
+        let Some(entry) = self.loading_assets.remove(&asset_id) else {
+            return;
+        };
+        let views = entry
+            .downcast_ref::<CachedLoad<A::Output>>()
+            .map(CachedLoad::take_waiting_views)
+            .unwrap_or_default();
+        if !views.is_empty() {
+            // Deferred, because a notification during a draw does not schedule a frame.
+            self.defer(move |cx| {
+                for view in views {
+                    cx.notify(view);
+                }
+            });
+        }
     }
 
     /// Check whether an asset is present in GPUI's cache (loading or loaded),
@@ -3372,14 +3493,19 @@ impl App {
     /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
     /// This is a no-op if the image is not in the sprite atlas.
     pub fn drop_image(&mut self, image: Arc<RenderImage>, current_window: Option<&mut Window>) {
-        // remove the texture from all other windows
         for window in self.windows.values_mut().flatten() {
-            _ = window.drop_image(image.clone());
+            window.drop_image(image.clone()).log_err();
         }
 
-        // remove the texture from the current window
+        let current_window_id = current_window.as_ref().map(|window| window.handle.id);
+        for entry in &mut self.window_update_stack {
+            if Some(entry.window_id) != current_window_id {
+                entry.pending_image_drops.push(image.clone());
+            }
+        }
+
         if let Some(window) = current_window {
-            _ = window.drop_image(image);
+            window.drop_image(image).log_err();
         }
     }
 
@@ -3423,13 +3549,16 @@ impl App {
 
             cx.window_update_stack.push(WindowUpdateEntry {
                 window_id: window.handle.id,
-                bounds: window.last_window_bounds(),
                 display_id: window.display_id(),
+                pending_image_drops: Vec::new(),
             });
             update(Some((root_view, &mut window, cx)));
+            if let Some(entry) = cx.window_update_stack.pop() {
+                for image in entry.pending_image_drops {
+                    window.drop_image(image).log_err();
+                }
+            }
             fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
-                cx.window_update_stack.pop();
-
                 if window.removed {
                     cx.end_platform_drag(window_id);
                     cx.window_handles.remove(&window_id);
@@ -3848,8 +3977,192 @@ mod test {
 
     use crate::{
         AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        TestAppContext, Window,
+        SystemWindowTab, SystemWindowTabController, TestAppContext, Window, WindowId,
+        WindowOptions,
     };
+
+    #[gpui::test]
+    fn test_sync_tab_group_follows_platform_grouping(cx: &mut TestAppContext) {
+        let first_window = cx.add_window(|_, _| Empty);
+        let second_window = cx.add_window(|_, _| Empty);
+        let first_id = first_window.window_id();
+        let second_id = second_window.window_id();
+        let first_tab = SystemWindowTab::new("first".into(), first_window.into());
+        let second_tab = SystemWindowTab::new("second".into(), second_window.into());
+
+        cx.update(|cx| {
+            SystemWindowTabController::add_tab(cx, first_id, vec![first_tab.clone()]);
+            SystemWindowTabController::add_tab(cx, second_id, vec![second_tab.clone()]);
+            assert_eq!(
+                cx.global::<SystemWindowTabController>().tab_groups().len(),
+                2
+            );
+
+            SystemWindowTabController::sync_tab_group(
+                cx,
+                vec![first_tab.clone(), second_tab.clone()],
+            );
+            let controller = cx.global::<SystemWindowTabController>();
+            assert_eq!(controller.tab_groups().len(), 1);
+            let tab_ids: Vec<_> = controller
+                .tabs(first_id)
+                .expect("first window should be in a tab group")
+                .iter()
+                .map(|tab| tab.id)
+                .collect();
+            assert_eq!(tab_ids, vec![first_id, second_id]);
+
+            SystemWindowTabController::sync_tab_group(
+                cx,
+                vec![first_tab.clone(), second_tab.clone()],
+            );
+            assert_eq!(
+                cx.global::<SystemWindowTabController>().tab_groups().len(),
+                1
+            );
+
+            SystemWindowTabController::sync_tab_group(cx, vec![second_tab.clone()]);
+            let controller = cx.global::<SystemWindowTabController>();
+            assert_eq!(controller.tab_groups().len(), 2);
+            assert_eq!(controller.tabs(first_id).map(|tabs| tabs.len()), Some(1));
+            assert_eq!(controller.tabs(second_id).map(|tabs| tabs.len()), Some(1));
+        });
+    }
+
+    fn tab_ids(controller: &SystemWindowTabController, id: WindowId) -> Vec<WindowId> {
+        controller
+            .tabs(id)
+            .expect("window should be in a tab group")
+            .iter()
+            .map(|tab| tab.id)
+            .collect()
+    }
+
+    #[gpui::test]
+    fn test_sync_tab_group_keeps_dragged_order(cx: &mut TestAppContext) {
+        let first_window = cx.add_window(|_, _| Empty);
+        let second_window = cx.add_window(|_, _| Empty);
+        let third_window = cx.add_window(|_, _| Empty);
+        let first_id = first_window.window_id();
+        let second_id = second_window.window_id();
+        let third_id = third_window.window_id();
+        let first_tab = SystemWindowTab::new("first".into(), first_window.into());
+        let second_tab = SystemWindowTab::new("second".into(), second_window.into());
+        let third_tab = SystemWindowTab::new("third".into(), third_window.into());
+
+        cx.update(|cx| {
+            SystemWindowTabController::add_tab(cx, first_id, vec![first_tab.clone()]);
+            SystemWindowTabController::add_tab(
+                cx,
+                second_id,
+                vec![first_tab.clone(), second_tab.clone()],
+            );
+            SystemWindowTabController::update_tab_position(cx, second_id, 0);
+            assert_eq!(
+                tab_ids(cx.global::<SystemWindowTabController>(), first_id),
+                vec![second_id, first_id]
+            );
+
+            // Dragging does not reorder the platform's tabs, so activation reports the old order.
+            SystemWindowTabController::sync_tab_group(
+                cx,
+                vec![first_tab.clone(), second_tab.clone()],
+            );
+            assert_eq!(
+                tab_ids(cx.global::<SystemWindowTabController>(), first_id),
+                vec![second_id, first_id]
+            );
+
+            SystemWindowTabController::add_tab(cx, third_id, vec![third_tab.clone()]);
+            SystemWindowTabController::sync_tab_group(
+                cx,
+                vec![first_tab.clone(), third_tab.clone(), second_tab.clone()],
+            );
+            let controller = cx.global::<SystemWindowTabController>();
+            assert_eq!(controller.tab_groups().len(), 1);
+            assert_eq!(
+                tab_ids(controller, first_id),
+                vec![second_id, third_id, first_id]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_add_tab_after_sync_keeps_existing_groups(cx: &mut TestAppContext) {
+        let windows: Vec<_> = (0..4).map(|_| cx.add_window(|_, _| Empty)).collect();
+        let ids: Vec<_> = windows.iter().map(|window| window.window_id()).collect();
+        let tabs: Vec<_> = windows
+            .iter()
+            .enumerate()
+            .map(|(ix, window)| SystemWindowTab::new(format!("tab {ix}").into(), (*window).into()))
+            .collect();
+
+        cx.update(|cx| {
+            for (id, tab) in ids.iter().zip(&tabs).take(3) {
+                SystemWindowTabController::add_tab(cx, *id, vec![tab.clone()]);
+            }
+            SystemWindowTabController::sync_tab_group(cx, vec![tabs[0].clone(), tabs[1].clone()]);
+            SystemWindowTabController::add_tab(cx, ids[3], vec![tabs[3].clone()]);
+
+            let controller = cx.global::<SystemWindowTabController>();
+            assert_eq!(controller.tab_groups().len(), 3);
+            assert_eq!(tab_ids(controller, ids[0]), vec![ids[0], ids[1]]);
+            assert_eq!(tab_ids(controller, ids[2]), vec![ids[2]]);
+            assert_eq!(tab_ids(controller, ids[3]), vec![ids[3]]);
+        });
+    }
+
+    #[gpui::test]
+    fn active_display_is_available_during_window_update(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                let display = cx.active_display().expect("active window has a display");
+                assert_eq!(Some(display.id()), window.display_id());
+            })
+            .expect("window exists");
+    }
+
+    #[gpui::test]
+    async fn open_window_rejects_requests_while_quitting(cx: &mut TestAppContext) {
+        let async_app = cx.update(|cx| cx.to_async());
+        cx.update(|cx| cx.quitting = true);
+        let app_request =
+            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
+        let async_request =
+            async_app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
+        assert_eq!(
+            app_request.await.unwrap_err().to_string(),
+            "app is quitting"
+        );
+        assert_eq!(
+            async_request.await.unwrap_err().to_string(),
+            "app is quitting"
+        );
+        assert!(cx.windows().is_empty());
+        cx.update(|cx| cx.quitting = false);
+    }
+
+    #[gpui::test]
+    async fn open_window_rechecks_quitting_when_request_executes(cx: &mut TestAppContext) {
+        let async_app = cx.update(|cx| cx.to_async());
+        let app_request =
+            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
+        let async_request =
+            async_app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
+        cx.update(|cx| cx.quitting = true);
+        assert_eq!(
+            app_request.await.unwrap_err().to_string(),
+            "app is quitting"
+        );
+        assert_eq!(
+            async_request.await.unwrap_err().to_string(),
+            "app is quitting"
+        );
+        assert!(cx.windows().is_empty());
+        cx.update(|cx| cx.quitting = false);
+    }
 
     #[gpui::test]
     fn app_borrow_diagnostics(cx: &mut TestAppContext) {
@@ -4035,6 +4348,22 @@ mod test {
 
         let (path, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(path, Some(restart_path));
+        assert_eq!(restart_arguments, arguments);
+    }
+
+    #[gpui::test]
+    async fn test_restart_arguments_can_be_set_after_launch(cx: &mut TestAppContext) {
+        let _application = super::Application(cx.app.clone())
+            .with_restart_arguments(vec![OsString::from("--launch-argument")]);
+        let arguments = vec![OsString::from("zed://open-after-restart")];
+        let restart = cx.expect_restart();
+
+        cx.update(|cx| {
+            cx.set_restart_arguments(arguments.clone());
+            cx.restart();
+        });
+
+        let (_, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(restart_arguments, arguments);
     }
 

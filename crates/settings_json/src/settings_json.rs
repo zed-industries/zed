@@ -160,7 +160,7 @@ pub fn replace_value_in_json_text<T: AsRef<str>>(
             .and_then(|(key_text, key_path_value)| {
                 serde_json::to_string(key_path_value.as_ref())
                     .ok()
-                    .map(|key_path| depth < key_path.len() && key_text == key_path)
+                    .map(|serialized_key| key_text == serialized_key)
             })
             .unwrap_or(false);
 
@@ -479,16 +479,27 @@ pub fn replace_top_level_array_value_in_json_text(
         if index == 0 {
             while cursor.goto_next_sibling()
                 && (cursor.node().is_extra() || cursor.node().is_missing())
+                && !cursor.node().is_error()
             {}
-            if cursor.node().kind() == "," {
+            if cursor.node().kind() == "," || is_error_of_kind(&mut cursor, ",") {
                 remove_range.end = cursor.node().range().end_byte;
             }
-            if let Some(next_newline) = &text[remove_range.end + 1..].find('\n')
-                && text[remove_range.end + 1..remove_range.end + next_newline]
-                    .chars()
-                    .all(|c| c.is_ascii_whitespace())
-            {
-                remove_range.end = remove_range.end + next_newline;
+            if let Some(rest) = text.get(remove_range.end..) {
+                let ws_len = rest.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+                if rest[ws_len..].starts_with(']') {
+                    if rest[..ws_len].contains('\n') {
+                        let trimmed = text[..remove_range.start].trim_end_matches([' ', '\t']);
+                        if let Some(before_newline) = trimmed.strip_suffix('\n') {
+                            remove_range.start = before_newline.trim_suffix('\r').len();
+                            remove_range.end += rest
+                                .bytes()
+                                .take_while(|&b| b == b' ' || b == b'\t')
+                                .count();
+                        }
+                    }
+                } else {
+                    remove_range.end += ws_len;
+                }
             }
         } else {
             while cursor.goto_previous_sibling()
@@ -643,17 +654,18 @@ pub fn append_top_level_array_value_in_json_text(
         replace_value.push('\n');
     }
     return (replace_range, replace_value);
+}
 
-    fn is_error_of_kind(cursor: &mut tree_sitter::TreeCursor<'_>, kind: &str) -> bool {
-        if cursor.node().kind() != "ERROR" {
-            return false;
-        }
-
-        let descendant_index = cursor.descendant_index();
-        let res = cursor.goto_first_child() && cursor.node().kind() == kind;
-        cursor.goto_descendant(descendant_index);
-        res
+#[cfg(feature = "editing")]
+fn is_error_of_kind(cursor: &mut tree_sitter::TreeCursor<'_>, kind: &str) -> bool {
+    if cursor.node().kind() != "ERROR" {
+        return false;
     }
+
+    let descendant_index = cursor.descendant_index();
+    let res = cursor.goto_first_child() && cursor.node().kind() == kind;
+    cursor.goto_descendant(descendant_index);
+    res
 }
 
 /// Infers the indentation size used in JSON text by analyzing the tree structure.
@@ -2762,5 +2774,81 @@ mod tests {
             find_value_range_in_json_text(r#"{"a": 1}"#, &["a", "b"]),
             None
         );
+    }
+
+    #[test]
+    fn array_remove_first_element() {
+        #[track_caller]
+        fn check_remove_first(input: &str, expected: &str) {
+            let (range, replacement) =
+                replace_top_level_array_value_in_json_text(input, &[] as &[&str], None, None, 0, 2);
+            let mut result = input.to_string();
+            result.replace_range(range, &replacement);
+            pretty_assertions::assert_eq!(expected, result);
+        }
+
+        check_remove_first(
+            "[\r\n  {\"a\": 1},\r\n  {\"b\": 2}\r\n]",
+            "[\r\n  {\"b\": 2}\r\n]",
+        );
+        check_remove_first("[\r\n  {\"a\": 1}\r\n]", "[\r\n]");
+        check_remove_first("[\r\n  {\"a\": 1},\r\n]", "[\r\n]");
+        check_remove_first("[\n  {\"a\": 1}\n]", "[\n]");
+        check_remove_first("[\n  {\"a\": 1},\n]", "[\n]");
+        check_remove_first("[1,23\n]", "[23\n]");
+        check_remove_first("[1,\u{00A0}\n2]", "[\u{00A0}\n2]");
+        check_remove_first(
+            "[\r\n  {\"a\": 1}, // comment\r\n  {\"b\": 2}\r\n]",
+            "[\r\n  // comment\r\n  {\"b\": 2}\r\n]",
+        );
+        check_remove_first(
+            "[\r\n  {\"a\": 1}, // comment\r\n]",
+            "[\r\n  // comment\r\n]",
+        );
+    }
+
+    #[test]
+    fn replace_and_remove_deeply_nested_short_keys() {
+        let input = r#"{
+  "settings_profiles": {
+    "work": {
+      "languages": {
+        "C": {
+          "tab_size": 4
+        }
+      }
+    }
+  }
+}"#;
+        let (range, replacement) = replace_value_in_json_text(
+            input,
+            &["settings_profiles", "work", "languages", "C", "tab_size"],
+            2,
+            Some(&serde_json::json!(2)),
+            None,
+        );
+        let mut updated = input.to_string();
+        updated.replace_range(range, &replacement);
+        pretty_assertions::assert_eq!(
+            r#"{
+  "settings_profiles": {
+    "work": {
+      "languages": {
+        "C": {
+          "tab_size": 2
+        }
+      }
+    }
+  }
+}"#,
+            updated
+        );
+
+        let nested = r#"{"x": {"y": {"z": {"a": 1}}}}"#;
+        let (range, replacement) =
+            replace_value_in_json_text(nested, &["x", "y", "z", "a"], 2, None, None);
+        let mut removed = nested.to_string();
+        removed.replace_range(range, &replacement);
+        pretty_assertions::assert_eq!(r#"{"x": {"y": {"z": {}}}}"#, removed);
     }
 }

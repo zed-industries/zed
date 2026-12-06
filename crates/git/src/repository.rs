@@ -30,11 +30,9 @@ use std::process::{ExitStatus, Output};
 use std::str::FromStr;
 use std::time::SystemTime;
 use std::{
-    cmp::Ordering,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use sum_tree::MapSeekTarget;
 use thiserror::Error;
 use util::command::{Stdio, new_command};
 use util::paths::PathStyle;
@@ -775,6 +773,20 @@ pub fn delete_branch_flag(is_remote_tracking_ref: bool, force: bool) -> &'static
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GitAccess {
+    /// Either:
+    /// - the user owns `.git`
+    /// - the user doesn't own `.git`, but has both of:
+    ///   - OS-level read permissions
+    ///   - the directory is marked as safe (git config safe.directory)
+    Yes,
+
+    /// The user is not the owner of `.git`, and one of the following is true:
+    /// - the directory is not marked as safe (git config safe.directory)
+    No,
+}
+
 pub trait GitRepository: Send + Sync {
     /// Returns the contents of an entry in the repository's index, or None if there is no entry for the given path.
     ///
@@ -817,6 +829,10 @@ pub trait GitRepository: Send + Sync {
     fn load_revisions(&self, revisions: Vec<String>)
     -> BoxFuture<'_, Result<Vec<Option<Vec<u8>>>>>;
 
+    fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>>;
+
+    fn has_filter_or_ident_attribute(&self, path: RepoPath) -> BoxFuture<'_, Result<bool>>;
+
     fn head_sha(&self) -> BoxFuture<'_, Option<String>> {
         async move {
             self.revparse_batch(vec!["HEAD".into()])
@@ -836,8 +852,8 @@ pub trait GitRepository: Send + Sync {
 
     fn stash_entries(&self) -> BoxFuture<'static, Result<GitStash>>;
 
-    fn check_access(&self) -> BoxFuture<'_, Result<()>> {
-        async move { Ok(()) }.boxed()
+    fn check_access(&self) -> BoxFuture<'_, Result<GitAccess>> {
+        async move { Ok(GitAccess::Yes) }.boxed()
     }
 
     fn branches(&self) -> BoxFuture<'_, Result<BranchesScanResult>>;
@@ -1196,7 +1212,7 @@ impl RealGitRepository {
         let any_git_binary_path = system_git_binary_path
             .clone()
             .or(bundled_git_binary_path)
-            .context("no git binary available")?;
+            .context("no git binary found in PATH")?;
         log::info!(
             "opening git repository at {dotgit_path:?} using git binary {any_git_binary_path:?}"
         );
@@ -1805,6 +1821,33 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let output = git?
+                    .build_command(&["cat-file", "--textconv"])
+                    .arg(&revision)
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "git cat-file --textconv failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(output.stdout)
+            })
+            .boxed()
+    }
+
+    fn has_filter_or_ident_attribute(&self, path: RepoPath) -> BoxFuture<'_, Result<bool>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move { has_filter_or_ident_attribute_in_git(&git?, &path).await })
+            .boxed()
+    }
+
     fn load_revisions(
         &self,
         revisions: Vec<String>,
@@ -1907,13 +1950,10 @@ impl GitRepository for RealGitRepository {
         })
     }
 
-    fn check_access(&self) -> BoxFuture<'_, Result<()>> {
+    fn check_access(&self) -> BoxFuture<'_, Result<GitAccess>> {
         let git = self.git_binary_in_worktree();
         self.executor
-            .spawn(async move {
-                git?.run(&["rev-parse"]).await?;
-                Ok(())
-            })
+            .spawn(async move { git?.check_access().await })
             .boxed()
     }
 
@@ -3984,6 +4024,19 @@ impl GitBinary {
 
         run_askpass_command(ask_pass, git_process).await
     }
+
+    async fn check_access(&self) -> Result<GitAccess> {
+        let output = self.build_command(&["rev-parse"]).output().await?;
+        if output.status.success() {
+            Ok(GitAccess::Yes)
+        } else {
+            access_from_failed_rev_parse(GitBinaryCommandError {
+                stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                status: output.status,
+            })
+        }
+    }
 }
 
 /// Composes batch mode onto the ssh command git would otherwise pick, or returns
@@ -4021,6 +4074,14 @@ fn remote_command_output(output: Output) -> Result<RemoteCommandOutput> {
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
     })
+}
+
+fn access_from_failed_rev_parse(error: GitBinaryCommandError) -> Result<GitAccess> {
+    if error.stderr.contains("--add safe.directory") {
+        Ok(GitAccess::No)
+    } else {
+        Err(anyhow::Error::from(error))
+    }
 }
 
 #[derive(Error, Debug)]
@@ -4079,11 +4140,6 @@ impl RepoPath {
         Ok(Self::from_rel_path(rel_path))
     }
 
-    pub fn from_std_path(path: &Path, path_style: PathStyle) -> Result<Self> {
-        let rel_path = RelPath::new(path, path_style)?;
-        Ok(Self::from_rel_path(&rel_path))
-    }
-
     pub fn from_proto(proto: &str) -> Result<Self> {
         let rel_path = RelPath::from_unix_str(proto)?.into();
         Ok(Self(rel_path))
@@ -4118,19 +4174,6 @@ impl std::ops::Deref for RepoPath {
 
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-#[derive(Debug)]
-pub struct RepoPathDescendants<'a>(pub &'a RepoPath);
-
-impl MapSeekTarget<RepoPath> for RepoPathDescendants<'_> {
-    fn cmp_cursor(&self, key: &RepoPath) -> Ordering {
-        if key.starts_with(self.0) {
-            Ordering::Greater
-        } else {
-            self.0.cmp(key)
-        }
     }
 }
 
@@ -4271,6 +4314,103 @@ fn checkpoint_author_envs() -> HashMap<String, String> {
         ("GIT_COMMITTER_NAME".to_string(), "Zed".to_string()),
         ("GIT_COMMITTER_EMAIL".to_string(), "hi@zed.dev".to_string()),
     ])
+}
+
+async fn has_filter_or_ident_attribute_in_git(git: &GitBinary, path: &RepoPath) -> Result<bool> {
+    let attributes = git
+        .build_command(&["check-attr", "-z", "-a", "--"])
+        .arg(path.as_unix_str())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    anyhow::ensure!(
+        attributes.status.success(),
+        "git check-attr failed: {}",
+        String::from_utf8_lossy(&attributes.stderr)
+    );
+    let fields = attributes
+        .stdout
+        .split(|byte| *byte == 0)
+        .collect::<Vec<_>>();
+    let mut filter_driver = None;
+    for field in fields.chunks_exact(3) {
+        match (field[1], field[2]) {
+            (b"ident", b"set") => return Ok(true),
+            (b"filter", driver) => filter_driver = Some(driver),
+            _ => {}
+        }
+    }
+    let Some(filter_driver) = filter_driver else {
+        return Ok(false);
+    };
+
+    let config = git
+        .build_command(&["config", "-z", "--get-regexp", r"^filter\."])
+        .env_remove("GIT_CONFIG")
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    anyhow::ensure!(
+        config.status.success() || config.status.code() == Some(1),
+        "git config failed: {}",
+        String::from_utf8_lossy(&config.stderr)
+    );
+    Ok(has_configured_clean_filter(&config.stdout, filter_driver))
+}
+
+fn has_configured_clean_filter(config_stdout: &[u8], filter_driver: &[u8]) -> bool {
+    let prefix = [b"filter.", filter_driver, b"."].concat();
+    let mut has_clean = false;
+    let mut process = None;
+    let mut is_required = false;
+    for entry in config_stdout.split(|byte| *byte == 0) {
+        let Some(rest) = entry.strip_prefix(prefix.as_slice()) else {
+            continue;
+        };
+        let (variable, value) = match rest.iter().position(|byte| *byte == b'\n') {
+            Some(newline) => (&rest[..newline], Some(&rest[newline + 1..])),
+            None => (rest, None),
+        };
+        match variable {
+            b"clean" => has_clean = value.is_none_or(|value| !value.is_empty()),
+            b"process" => process = Some(value.is_none_or(|value| !value.is_empty())),
+            b"required" => is_required = value.is_none_or(|value| !git_bool_is_false(value)),
+            _ => {}
+        }
+    }
+    process.unwrap_or(has_clean) || is_required
+}
+
+fn git_bool_is_false(value: &[u8]) -> bool {
+    if value.is_empty()
+        || value.eq_ignore_ascii_case(b"false")
+        || value.eq_ignore_ascii_case(b"no")
+        || value.eq_ignore_ascii_case(b"off")
+    {
+        return true;
+    }
+    let start = value
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
+        .unwrap_or(value.len());
+    let digits = &value[start..];
+    let digits = digits
+        .strip_prefix(b"+")
+        .or_else(|| digits.strip_prefix(b"-"))
+        .unwrap_or(digits);
+    let digits = digits
+        .strip_suffix(b"k")
+        .or_else(|| digits.strip_suffix(b"K"))
+        .or_else(|| digits.strip_suffix(b"m"))
+        .or_else(|| digits.strip_suffix(b"M"))
+        .or_else(|| digits.strip_suffix(b"g"))
+        .or_else(|| digits.strip_suffix(b"G"))
+        .unwrap_or(digits);
+    let digits = digits
+        .strip_prefix(b"0x")
+        .or_else(|| digits.strip_prefix(b"0X"))
+        .unwrap_or(digits);
+    !digits.is_empty() && digits.iter().all(|byte| *byte == b'0')
 }
 
 #[cfg(test)]
@@ -4971,7 +5111,55 @@ mod tests {
 
         assert!(repository.check_access().await.is_err());
         git_init_repo(repo_dir.path());
-        assert!(repository.check_access().await.is_ok());
+        assert_eq!(repository.check_access().await.unwrap(), GitAccess::Yes);
+        assert_eq!(
+            repository
+                .git_binary_in_worktree()
+                .unwrap()
+                .envs(HashMap::from_iter([(
+                    "GIT_TEST_ASSUME_DIFFERENT_OWNER".to_owned(),
+                    "1".to_owned(),
+                )]))
+                .check_access()
+                .await
+                .unwrap(),
+            GitAccess::No,
+            "GIT_TEST_ASSUME_DIFFERENT_OWNER needs git 2.35.3 or newer",
+        );
+    }
+
+    #[test]
+    fn test_access_from_failed_rev_parse() {
+        assert_eq!(
+            [
+                "fatal : propriétaire douteux détecté dans le dépôt à '/repo'\n\
+                 Pour ajouter une exception pour ce dépôt, lancez :\n\
+                 \n\
+                 \tgit config --global --add safe.directory /repo\n",
+                "fatal: unsafe repository ('/repo' is owned by someone else)\n\
+                 To add an exception for this directory, call:\n\
+                 \n\
+                 \tgit config --global --add safe.directory /repo\n",
+                "fatal: not a git repository: '/home/user/safe.directory/.git'\n",
+                "",
+            ]
+            .map(|stderr| {
+                access_from_failed_rev_parse(GitBinaryCommandError {
+                    stdout: String::new(),
+                    stderr: stderr.to_owned(),
+                    status: ExitStatus::default(),
+                })
+                .map_err(|error| error.to_string())
+            }),
+            [
+                Ok(GitAccess::No),
+                Ok(GitAccess::No),
+                Err("Git command failed:\n\
+                     fatal: not a git repository: '/home/user/safe.directory/.git'\n\n"
+                    .to_owned()),
+                Err("Git command failed:\n\n".to_owned()),
+            ],
+        );
     }
 
     #[gpui::test]
@@ -7178,6 +7366,231 @@ mod tests {
             compose_batch_mode_ssh_command(None, None, Some("plink")),
             None,
             "setting GIT_SSH_COMMAND would silently replace the GIT_SSH program"
+        );
+    }
+
+    #[test]
+    fn test_has_configured_clean_filter() {
+        assert!(!has_configured_clean_filter(b"", b"unset"));
+        assert!(!has_configured_clean_filter(
+            b"filter.other.clean\ncat\0filter.unset.smudge\ncat\0",
+            b"unset"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.unset.clean\ncat\0",
+            b"unset"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.lfs.process\ngit-lfs filter-process\0",
+            b"lfs"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.req.required\ntrue\0",
+            b"req"
+        ));
+        assert!(!has_configured_clean_filter(
+            b"filter.req.required\ntrue\0filter.req.required\nfalse\0",
+            b"req"
+        ));
+        assert!(!has_configured_clean_filter(
+            b"filter.overridden.clean\ntr a-z A-Z\0filter.overridden.clean\n\0",
+            b"overridden"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.overridden.clean\n\0filter.overridden.clean\ntr a-z A-Z\0",
+            b"overridden"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.valueless.clean\0",
+            b"valueless"
+        ));
+        assert!(!has_configured_clean_filter(
+            b"filter.foo.bar.clean\ncat\0filter.Foo.clean\ncat\0",
+            b"foo"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.My.Filter+1.clean\ncat\0",
+            b"My.Filter+1"
+        ));
+        assert!(!has_configured_clean_filter(
+            b"filter.demo.clean\ntr a-z A-Z\0filter.demo.process\n\0",
+            b"demo"
+        ));
+        assert!(!has_configured_clean_filter(
+            b"filter.demo.process\n\0filter.demo.clean\ntr a-z A-Z\0",
+            b"demo"
+        ));
+        assert!(has_configured_clean_filter(
+            b"filter.demo.clean\ntr a-z A-Z\0filter.demo.process\n\0filter.demo.required\ntrue\0",
+            b"demo"
+        ));
+        for false_value in [
+            b"0".as_slice(),
+            b"00",
+            b" 0",
+            b" \t-0x0k",
+            b"\x0b0",
+            b"+0",
+            b"-0",
+            b"0x0",
+            b"0x0k",
+            b"0k",
+            b"0m",
+            b"0g",
+            b"FALSE",
+            b"No",
+            b"Off",
+            b"",
+        ] {
+            let entry = [b"filter.req.required\n".as_slice(), false_value, b"\0"].concat();
+            assert!(
+                !has_configured_clean_filter(&entry, b"req"),
+                "expected false for {:?}",
+                String::from_utf8_lossy(false_value)
+            );
+        }
+        for true_or_invalid_value in [
+            b"1".as_slice(),
+            b"-1",
+            b"true",
+            b" ",
+            b"0 ",
+            b" false",
+            b"0xk",
+            b"bogus",
+        ] {
+            let entry = [
+                b"filter.req.required\n".as_slice(),
+                true_or_invalid_value,
+                b"\0",
+            ]
+            .concat();
+            assert!(
+                has_configured_clean_filter(&entry, b"req"),
+                "expected true for {:?}",
+                String::from_utf8_lossy(true_or_invalid_value)
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_has_filter_or_ident_attribute(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        fs::write(
+            repo_dir.path().join(".gitattributes"),
+            concat!(
+                "disabled_filter.py -filter\n",
+                "bare_filter.py filter\n",
+                "rot13.txt filter=rot13\n",
+                "unconfigured.txt filter=unconfigured\n",
+                "driver_named_unset.txt filter=unset\n",
+                "driver_named_set.txt filter=set\n",
+                "ident.txt ident\n",
+                "ident_unset.txt -ident\n",
+            ),
+        )
+        .unwrap();
+        git_command(
+            repo_dir.path(),
+            ["config", "filter.rot13.clean", "tr A-Za-z N-ZA-Mn-za-m"],
+        );
+
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        assert!(
+            !repo
+                .has_filter_or_ident_attribute(repo_path("plain.txt"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .has_filter_or_ident_attribute(repo_path("disabled_filter.py"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .has_filter_or_ident_attribute(repo_path("bare_filter.py"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .has_filter_or_ident_attribute(repo_path("unconfigured.txt"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.has_filter_or_ident_attribute(repo_path("rot13.txt"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.has_filter_or_ident_attribute(repo_path("ident.txt"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .has_filter_or_ident_attribute(repo_path("ident_unset.txt"))
+                .await
+                .unwrap()
+        );
+
+        let empty_config = repo_dir.path().join("empty_config");
+        fs::write(&empty_config, "").unwrap();
+        let git_with_env = repo.git_binary_in_worktree().unwrap().envs(
+            [(
+                String::from("GIT_CONFIG"),
+                empty_config.to_string_lossy().into_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert!(
+            has_filter_or_ident_attribute_in_git(&git_with_env, &repo_path("rot13.txt"))
+                .await
+                .unwrap()
+        );
+
+        for driver in ["unset", "set"] {
+            git_command(
+                repo_dir.path(),
+                [
+                    "config",
+                    &format!("filter.{driver}.clean"),
+                    "tr A-Za-z N-ZA-Mn-za-m",
+                ],
+            );
+        }
+        assert!(
+            repo.has_filter_or_ident_attribute(repo_path("driver_named_unset.txt"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.has_filter_or_ident_attribute(repo_path("driver_named_set.txt"))
+                .await
+                .unwrap()
+        );
+
+        git_command(repo_dir.path(), ["add", ".gitattributes"]);
+        fs::remove_file(repo_dir.path().join(".gitattributes")).unwrap();
+        assert!(
+            repo.has_filter_or_ident_attribute(repo_path("driver_named_set.txt"))
+                .await
+                .unwrap()
         );
     }
 }

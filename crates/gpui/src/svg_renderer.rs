@@ -2,7 +2,7 @@ use crate::{
     AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size,
     swap_rgba_pa_to_bgra,
 };
-use collections::HashMap;
+use gpui_util::collections::FxHashMap;
 use image::Frame;
 use parking_lot::Mutex;
 use resvg::tiny_skia::Pixmap;
@@ -161,9 +161,9 @@ impl SvgRenderer {
                     fix_generic_font_families(&mut db);
                     Mutex::new(FontDatabase {
                         database: Arc::new(db),
-                        owned_faces: HashMap::default(),
+                        owned_faces: FxHashMap::default(),
                         remaining_owned_bytes: MAX_OWNED_FONT_BYTES,
-                        fallback_faces: HashMap::default(),
+                        fallback_faces: FxHashMap::default(),
                     })
                 });
                 if db.is_empty() {
@@ -368,9 +368,9 @@ const MAX_OWNED_FONT_BYTES: u64 = 64 * 1024 * 1024;
 
 struct FontDatabase {
     database: Arc<usvg::fontdb::Database>,
-    owned_faces: HashMap<usvg::fontdb::ID, usvg::fontdb::ID>,
+    owned_faces: FxHashMap<usvg::fontdb::ID, usvg::fontdb::ID>,
     remaining_owned_bytes: u64,
-    fallback_faces: HashMap<(usvg::fontdb::ID, char), Option<usvg::fontdb::ID>>,
+    fallback_faces: FxHashMap<(usvg::fontdb::ID, char), Option<usvg::fontdb::ID>>,
 }
 
 impl FontDatabase {
@@ -660,9 +660,9 @@ mod tests {
         database.load_font_file(&lilex_path)?;
         let mut fonts = FontDatabase {
             database: Arc::new(database),
-            owned_faces: HashMap::default(),
+            owned_faces: FxHashMap::default(),
             remaining_owned_bytes: IBM_PLEX_REGULAR.len() as u64,
-            fallback_faces: HashMap::default(),
+            fallback_faces: FxHashMap::default(),
         };
         let mut db = fonts.database.clone();
         let face_ids = db.faces().map(|face| face.id).collect::<Vec<_>>();
@@ -690,9 +690,9 @@ mod tests {
         let (base, fallback) = (face_ids[0], face_ids[1]);
         let fontdb = Mutex::new(FontDatabase {
             database: Arc::new(database),
-            owned_faces: HashMap::default(),
+            owned_faces: FxHashMap::default(),
             remaining_owned_bytes: 0,
-            fallback_faces: HashMap::default(),
+            fallback_faces: FxHashMap::default(),
         });
         let selections = Cell::new(0);
         let fallback_face = |ch, fonts: &[usvg::fontdb::ID]| {

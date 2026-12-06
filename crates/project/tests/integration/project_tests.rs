@@ -1786,6 +1786,141 @@ async fn test_single_file_worktree_is_not_an_lsp_workspace_folder(cx: &mut gpui:
 }
 
 #[gpui::test]
+async fn test_moving_single_file_worktree_reopens_buffer_in_language_server(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "old": { "main.rs": "fn main() {}" },
+            "new": {},
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir/old/main.rs").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/old/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    fake_server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
+        let notifications = notifications.clone();
+        move |params, _| {
+            notifications
+                .lock()
+                .push(format!("open {}", params.text_document.uri.as_str()))
+        }
+    });
+    fake_server.handle_notification::<lsp::notification::DidCloseTextDocument, _>({
+        let notifications = notifications.clone();
+        move |params, _| {
+            notifications
+                .lock()
+                .push(format!("close {}", params.text_document.uri.as_str()))
+        }
+    });
+
+    fs.rename(
+        Path::new(path!("/dir/old/main.rs")),
+        Path::new(path!("/dir/new/main.rs")),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.executor()
+        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    cx.executor().run_until_parked();
+
+    let uri = |path: &str| lsp::Uri::from_file_path(path).unwrap();
+    assert_eq!(
+        *notifications.lock(),
+        vec![
+            format!("close {}", uri(path!("/dir/old/main.rs")).as_str()),
+            format!("open {}", uri(path!("/dir/new/main.rs")).as_str()),
+        ],
+    );
+}
+
+#[gpui::test]
+async fn test_moving_directory_worktree_reopens_buffers_in_language_server(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "old": { "src": { "main.rs": "fn main() {}" } },
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir/old").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/old/src/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    fake_server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
+        let notifications = notifications.clone();
+        move |params, _| {
+            notifications
+                .lock()
+                .push(format!("open {}", params.text_document.uri.as_str()))
+        }
+    });
+    fake_server.handle_notification::<lsp::notification::DidCloseTextDocument, _>({
+        let notifications = notifications.clone();
+        move |params, _| {
+            notifications
+                .lock()
+                .push(format!("close {}", params.text_document.uri.as_str()))
+        }
+    });
+
+    fs.rename(
+        Path::new(path!("/dir/old")),
+        Path::new(path!("/dir/new")),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.executor()
+        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    cx.executor().run_until_parked();
+
+    let uri = |path: &str| lsp::Uri::from_file_path(path).unwrap();
+    assert_eq!(
+        *notifications.lock(),
+        vec![
+            format!("close {}", uri(path!("/dir/old/src/main.rs")).as_str()),
+            format!("open {}", uri(path!("/dir/new/src/main.rs")).as_str()),
+        ],
+    );
+}
+
+#[gpui::test]
 async fn test_running_multiple_instances_of_a_single_server_in_one_worktree(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -7648,6 +7783,83 @@ async fn test_lsp_server_document_matches_buffer_line_endings(cx: &mut gpui::Tes
     );
 }
 
+#[gpui::test]
+async fn test_references_status_keeps_numeric_server_progress(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.rs": "fn a() {}" }))
+        .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let server_tokens = (0..16).collect::<Vec<i32>>();
+    for token in &server_tokens {
+        fake_server
+            .request::<lsp::request::WorkDoneProgressCreate>(
+                lsp::WorkDoneProgressCreateParams {
+                    token: lsp::ProgressToken::Number(*token),
+                },
+                DEFAULT_LSP_REQUEST_TIMEOUT,
+            )
+            .await
+            .into_response()
+            .unwrap();
+        fake_server.notify::<lsp::notification::Progress>(lsp::ProgressParams {
+            token: lsp::ProgressToken::Number(*token),
+            value: lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::Begin(
+                lsp::WorkDoneProgressBegin::default(),
+            )),
+        });
+    }
+    cx.executor().run_until_parked();
+
+    fake_server.set_request_handler::<lsp::request::References, _, _>(|_, _| async move {
+        Ok(Some(Vec::new()))
+    });
+    project
+        .update(cx, |project, cx| project.references(&buffer, 0, cx))
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+
+    let pending_work = project.read_with(cx, |project, cx| {
+        project
+            .lsp_store()
+            .read(cx)
+            .language_server_statuses()
+            .flat_map(|(_, status)| status.pending_work.keys().cloned())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        pending_work,
+        server_tokens
+            .into_iter()
+            .map(ProgressToken::Number)
+            .collect::<Vec<_>>(),
+        "finishing a references request should keep the server's own progress"
+    );
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_definition(cx: &mut gpui::TestAppContext) {
     init_test(cx);
@@ -13279,6 +13491,47 @@ async fn test_search_multiline_crlf(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_search_reports_limit_when_only_file_is_truncated(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({ "one.txt": "x\n".repeat(Search::MAX_SEARCH_RESULT_RANGES + 2) }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let query = SearchQuery::text(
+        "x",
+        false,
+        false,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let search_results = project.update(cx, |project, cx| project.search(query, cx));
+    let mut reported_matches = 0;
+    let mut limit_reached = false;
+    while let Ok(result) = search_results.rx.recv().await {
+        match result {
+            SearchResult::Buffer { ranges, .. } => reported_matches += ranges.len(),
+            SearchResult::LimitReached => limit_reached = true,
+            SearchResult::WaitingForScan | SearchResult::Searching => {}
+        }
+    }
+
+    assert_eq!(reported_matches, Search::MAX_SEARCH_RESULT_RANGES + 1);
+    assert!(
+        limit_reached,
+        "Truncating the only matching file should report that the limit was reached"
+    );
+}
+
+#[gpui::test]
 async fn test_search_with_inclusions(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
@@ -17633,6 +17886,682 @@ async fn test_staging_non_utf8_hunk_preserves_index_encoding(cx: &mut gpui::Test
             .unwrap(),
         file_bytes
     );
+}
+
+#[gpui::test]
+async fn test_blame_buffer_at_head(cx: &mut gpui::TestAppContext) {
+    disable_git_global_config();
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    struct Case {
+        file_name: &'static str,
+        renamed_from: Option<&'static str>,
+        first: Vec<u8>,
+        second: Vec<u8>,
+        working_copy: Option<Vec<u8>>,
+        edited_row: u32,
+        mapped_from_head: bool,
+        row_commits: &'static [u8],
+    }
+
+    let encode = |text: &str, encoding, has_bom| {
+        file_content::encode_text(text.to_owned(), encoding, has_bom)
+    };
+    let latin_first = "x = \"café\"\ny = \"crème brûlée\"\nz = \"déjà vu\"\n";
+    let latin_second = "x = \"café\"\ny = \"crème brûlée\"\nz = \"déjà vu!\"\n";
+    let utf_8 = |file_name, working_copy| Case {
+        file_name,
+        renamed_from: None,
+        first: latin_first.as_bytes().to_vec(),
+        second: latin_second.as_bytes().to_vec(),
+        working_copy,
+        edited_row: 1,
+        mapped_from_head: true,
+        row_commits: &[1, 0, 2],
+    };
+    let iso_2022_jp_first = b"head\n\\\n\x1b$BF|K\\8l\x1b(B\ntail\nanchor\n".to_vec();
+    let iso_2022_jp_second = [b"\x1b(J".as_slice(), &iso_2022_jp_first].concat();
+    let hungarian_first = "név = \"Béla\"\nár = \"drága\"\n";
+    let hungarian_second = format!(
+        "{hungarian_first}főnök = \"Győző\"\nszöveg = \"gyönyörű tűzőgép, őrült űrhajó\"\n"
+    );
+    let windows_1250_first = encode(hungarian_first, encoding_rs::WINDOWS_1250, false);
+    let windows_1250_second = encode(&hungarian_second, encoding_rs::WINDOWS_1250, false);
+    for (contents, encoding, second_row) in [
+        (&iso_2022_jp_first, encoding_rs::ISO_2022_JP, "\\"),
+        (&iso_2022_jp_second, encoding_rs::ISO_2022_JP, "¥"),
+        (
+            &windows_1250_first,
+            encoding_rs::WINDOWS_1250,
+            "ár = \"drága\"",
+        ),
+        (
+            &windows_1250_second,
+            encoding_rs::WINDOWS_1252,
+            "ár = \"drága\"",
+        ),
+    ] {
+        let decoded = file_content::decode_text(contents.clone()).unwrap();
+        assert_eq!(decoded.encoding, encoding);
+        assert_eq!(decoded.text.lines().nth(1), Some(second_row));
+    }
+    let cases = [
+        Case {
+            mapped_from_head: false,
+            ..utf_8("plain_utf8.py", None)
+        },
+        Case {
+            first: encode(latin_first, encoding_rs::WINDOWS_1252, false),
+            second: encode(latin_second, encoding_rs::WINDOWS_1252, false),
+            ..utf_8("latin.py", None)
+        },
+        utf_8(
+            "reencoded.py",
+            Some(encode(latin_second, encoding_rs::WINDOWS_1252, false)),
+        ),
+        utf_8(
+            "bom_added.py",
+            Some(encode(latin_second, encoding_rs::UTF_8, true)),
+        ),
+        Case {
+            first: encode("a\nb\nc\nd\n", encoding_rs::UTF_8, true),
+            second: encode("a\nb\nC\nd\n", encoding_rs::UTF_8, true),
+            row_commits: &[1, 0, 2, 1],
+            ..utf_8("bom_committed.py", None)
+        },
+        Case {
+            first: encode("a\r\nb\r\nc\nd\r\n", encoding_rs::UTF_8, true),
+            second: encode("a\r\nb\r\nc\nD\r\n", encoding_rs::UTF_8, true),
+            row_commits: &[1, 0, 1, 2],
+            ..utf_8("mixed_line_endings.txt", None)
+        },
+        Case {
+            first: encode("keep\nP上Q\nnext\n", encoding_rs::UTF_16LE, true),
+            second: encode("keep\nQ\nnext\n", encoding_rs::UTF_16LE, true),
+            edited_row: 2,
+            row_commits: &[1, 2],
+            ..utf_8("working_tree_encoding.txt", None)
+        },
+        Case {
+            first: encode("keep\nP上Q\nnext\n", encoding_rs::UTF_16BE, true),
+            second: encode("keep\nQ\nnext\n", encoding_rs::UTF_16BE, true),
+            edited_row: 2,
+            mapped_from_head: false,
+            row_commits: &[],
+            ..utf_8("utf_16be.txt", None)
+        },
+        Case {
+            first: encode("keep\nP上Q\nnext", encoding_rs::UTF_16LE, true),
+            second: encode("keep\nP\nnext", encoding_rs::UTF_16LE, true),
+            edited_row: 2,
+            mapped_from_head: false,
+            row_commits: &[],
+            ..utf_8("utf_16le.txt", None)
+        },
+        Case {
+            first: iso_2022_jp_first,
+            second: iso_2022_jp_second,
+            edited_row: 3,
+            mapped_from_head: false,
+            row_commits: &[0, 0, 0, 0, 1],
+            ..utf_8("iso_2022_jp.txt", None)
+        },
+        Case {
+            first: [
+                b"\xfe\xff\x00\n".as_slice(),
+                &encode("café?\ndéjà\n", encoding_rs::WINDOWS_1252, false),
+            ]
+            .concat(),
+            second: encode("café?\ndéjà\n", encoding_rs::WINDOWS_1252, false),
+            row_commits: &[1],
+            ..utf_8("utf_16be_history.txt", None)
+        },
+        Case {
+            first: windows_1250_first,
+            second: windows_1250_second,
+            edited_row: 2,
+            row_commits: &[1, 1, 0, 2],
+            ..utf_8("detected_encoding_changed.txt", None)
+        },
+        Case {
+            first: encode("a\n上の行\nb\nc\nd\n", encoding_rs::UTF_16LE, true),
+            second: encode("a\n上の行\nB\nc\nd\n", encoding_rs::UTF_16LE, true),
+            edited_row: 3,
+            row_commits: &[1, 1, 2, 0, 1],
+            ..utf_8("utf_16le_textconv.txt", None)
+        },
+        Case {
+            first: encode("keep\ncafé\nold\nlast\n", encoding_rs::UTF_16LE, true),
+            second: encode("keep\ncafé\nold\nlast!\n", encoding_rs::UTF_16LE, true),
+            edited_row: 2,
+            row_commits: &[1, 1, 0, 2],
+            ..utf_8("windows_1252_textconv.txt", None)
+        },
+        Case {
+            first: encode("a\nb\nc\nd\n", encoding_rs::UTF_8, true),
+            second: encode("a\nb\nc\nD\n", encoding_rs::UTF_8, true),
+            row_commits: &[0, 0, 1, 2],
+            ..utf_8("drop_first_line.txt", None)
+        },
+        Case {
+            first: encode("a\nb\nc\nd\ne\n", encoding_rs::UTF_8, true),
+            second: encode("a\nB\nc\nd\ne\n", encoding_rs::UTF_8, true),
+            edited_row: 3,
+            row_commits: &[0, 2, 1, 0, 1],
+            ..utf_8("first_line_last.txt", None)
+        },
+        Case {
+            first: encode(latin_first, encoding_rs::WINDOWS_1252, false),
+            second: encode(latin_second, encoding_rs::WINDOWS_1252, false),
+            ..utf_8("identity_textconv.py", None)
+        },
+        Case {
+            first: encode(latin_first, encoding_rs::WINDOWS_1252, false),
+            second: encode(latin_second, encoding_rs::WINDOWS_1252, false),
+            ..utf_8("disabled_filter.py", None)
+        },
+        Case {
+            renamed_from: Some("old.py"),
+            working_copy: Some(encode(latin_second, encoding_rs::UTF_8, true)),
+            mapped_from_head: false,
+            ..utf_8("renamed.py", None)
+        },
+        Case {
+            first: b"%PDF-1.4\nkeep\nold\nlast\n".to_vec(),
+            second: b"%PDF-1.4\nkeep\nold\nlast!\n".to_vec(),
+            working_copy: Some(encode("text\nkeep\nold\nlast!\n", encoding_rs::UTF_8, true)),
+            edited_row: 2,
+            mapped_from_head: false,
+            row_commits: &[0, 1, 0, 2],
+            ..utf_8("binary_header.txt", None)
+        },
+        Case {
+            first: encode("", encoding_rs::UTF_8, true),
+            second: encode("", encoding_rs::UTF_8, true),
+            edited_row: 0,
+            row_commits: &[],
+            ..utf_8("empty.txt", None)
+        },
+    ];
+
+    let root = TempTree::new(json!({
+        "project": {
+            ".gitattributes":
+                "disabled_filter.py -filter\ndrop_first_line.txt diff=drop_first_line\nfirst_line_last.txt diff=first_line_last\nidentity_textconv.py diff=identity\nutf_16le_textconv.txt diff=utf_16\nwindows_1252_textconv.txt diff=windows_1252\nworking_tree_encoding.txt working-tree-encoding=UTF-16LE-BOM\n"
+        }
+    }));
+    let work_dir = root.path().join("project");
+    git_init(&work_dir);
+    git_config("diff.drop_first_line.textconv", "sed 1d", &work_dir);
+    git_config(
+        "diff.first_line_last.textconv",
+        "sed -n '1{h;d;};p;${x;p;}'",
+        &work_dir,
+    );
+    git_config("diff.identity.textconv", "cat", &work_dir);
+    git_config(
+        "diff.utf_16.textconv",
+        "iconv -f UTF-16 -t UTF-8",
+        &work_dir,
+    );
+    git_config(
+        "diff.windows_1252.textconv",
+        "iconv -f UTF-16 -t CP1252",
+        &work_dir,
+    );
+    git_add(".gitattributes", &work_dir);
+    let mut commits = Vec::new();
+    for is_first in [true, false] {
+        for case in &cases {
+            let committed_name = case.renamed_from.unwrap_or(case.file_name);
+            let contents = if is_first { &case.first } else { &case.second };
+            std::fs::write(work_dir.join(committed_name), contents).unwrap();
+            git_add(committed_name, &work_dir);
+        }
+        git_commit("commit", &work_dir);
+        commits.push(git_rev_parse("HEAD", &work_dir));
+    }
+    for case in &cases {
+        if let Some(renamed_from) = case.renamed_from {
+            git_mv(renamed_from, case.file_name, &work_dir);
+        }
+        if let Some(working_copy) = &case.working_copy {
+            std::fs::write(work_dir.join(case.file_name), working_copy).unwrap();
+        }
+    }
+
+    let project = Project::test(RealFs::new(None, cx.executor()), [root.path()], cx).await;
+    let tree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    tree.flush_fs_events(cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+
+    for case in cases {
+        let file_name = case.file_name;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(work_dir.join(file_name), cx)
+            })
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| {
+            let row = case.edited_row;
+            let edited_line = Point::new(row, 0)..Point::new(row, buffer.line_len(row));
+            buffer.edit([(edited_line, "changed")], None, cx);
+        });
+
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let head_blame = git_store
+            .update(cx, |git_store, cx| {
+                git_store.blame_buffer_at_head(&buffer, cx)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            head_blame.is_some(),
+            case.mapped_from_head,
+            "source of the blame of {file_name}"
+        );
+        let blame = project
+            .update(cx, |project, cx| project.blame_buffer(&buffer, None, cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            blame_row_commits(&blame, &commits),
+            case.row_commits,
+            "blame of {file_name}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_blame_buffer_at_head_ignores_stale_diff_base(cx: &mut gpui::TestAppContext) {
+    disable_git_global_config();
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let old_text = "a\nb\nc\nd\ne\n";
+    let new_text = "a\nX\nb\nc\ne\n";
+    let root = TempTree::new(json!({ "project": { "file.txt": format!("\u{feff}{old_text}") } }));
+    let work_dir = root.path().join("project");
+    git_init(&work_dir);
+    git_add("file.txt", &work_dir);
+    git_commit("first", &work_dir);
+    let old_sha = git_rev_parse("HEAD", &work_dir);
+
+    let project = Project::test(RealFs::new(None, cx.executor()), [root.path()], cx).await;
+    let tree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    tree.flush_fs_events(cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(work_dir.join("file.txt"), cx)
+        })
+        .await
+        .unwrap();
+    let diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    let repository = project.read_with(cx, |project, cx| {
+        project.repositories(cx).values().next().unwrap().clone()
+    });
+    let head_sha = |repository: &Entity<Repository>, cx: &App| {
+        repository
+            .read(cx)
+            .head_commit
+            .as_ref()
+            .map(|commit| commit.sha.to_string())
+    };
+    cx.update(|cx| {
+        assert_eq!(head_sha(&repository, cx), Some(old_sha.clone()));
+        assert_eq!(
+            diff.read(cx).base_text_string(cx).as_deref(),
+            Some(old_text)
+        );
+    });
+
+    let (head_changed_tx, head_changed_rx) = oneshot::channel::<()>();
+    let mut head_changed_tx = Some(head_changed_tx);
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&repository, move |_, event, _| {
+            if matches!(event, RepositoryEvent::HeadChanged)
+                && let Some(tx) = head_changed_tx.take()
+            {
+                tx.send(()).ok();
+            }
+        })
+    });
+
+    std::fs::write(work_dir.join("file.txt"), format!("\u{feff}{new_text}")).unwrap();
+    git_add("file.txt", &work_dir);
+    git_commit("second", &work_dir);
+    let new_sha = git_rev_parse("HEAD", &work_dir);
+
+    head_changed_rx.await.unwrap();
+    let (snapshot_head, diff_base, head_blame) = cx.update(|cx| {
+        (
+            head_sha(&repository, cx),
+            diff.read(cx).base_text_string(cx),
+            project
+                .read(cx)
+                .git_store()
+                .clone()
+                .update(cx, |git_store, cx| {
+                    git_store.blame_buffer_at_head(&buffer, cx)
+                }),
+        )
+    });
+    assert_eq!(snapshot_head, Some(new_sha.clone()));
+    assert_eq!(diff_base.as_deref(), Some(old_text));
+
+    let head_blame = head_blame.await.unwrap().unwrap();
+    assert_eq!(
+        blame_row_commits(&head_blame, &[old_sha, new_sha]),
+        [1, 2, 1, 1, 1]
+    );
+}
+
+#[gpui::test]
+async fn test_blame_buffer_at_head_with_filter_or_ident(cx: &mut gpui::TestAppContext) {
+    disable_git_global_config();
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    struct Case {
+        file_name: &'static str,
+        first: &'static str,
+        second: &'static str,
+        edited_row: Option<u32>,
+        row_commits: &'static [u8],
+    }
+
+    let ident = |edited_row, row_commits| Case {
+        file_name: "ident.txt",
+        first: "\u{feff}000\n$Id$\nkeep\nlast\n",
+        second: "\u{feff}000\n$Id$\nkeep\nlast\n",
+        edited_row,
+        row_commits,
+    };
+    let rot13 = |file_name| Case {
+        file_name,
+        first: "\u{feff}000\nnycun\nbyq\n123\n",
+        second: "\u{feff}000\nnycun\nalpha\n123\n",
+        edited_row: Some(2),
+        row_commits: &[0, 1, 0, 1],
+    };
+    let cases = [
+        rot13("rot13.txt"),
+        rot13("driver_named_unset.txt"),
+        rot13("driver_named_unspecified.txt"),
+        Case {
+            file_name: "upper.txt",
+            first: "\u{feff}000\nalpha\n123\n",
+            second: "\u{feff}000\nalpha\n123\n",
+            edited_row: None,
+            row_commits: &[0, 0, 1],
+        },
+        Case {
+            file_name: "bom_only.txt",
+            first: "\u{feff}# original\n",
+            second: "\u{feff}# original\n",
+            edited_row: Some(0),
+            row_commits: &[1],
+        },
+        ident(None, &[0, 1, 1, 1]),
+        ident(Some(2), &[0, 1, 0, 1]),
+    ];
+
+    let root = TempTree::new(json!({
+        "project": {
+            ".gitattributes":
+                "rot13.txt filter=rot13\ndriver_named_unset.txt filter=unset\ndriver_named_unspecified.txt filter=unspecified\nupper.txt filter=upper\nbom_only.txt filter=bom_only\nident.txt ident\n"
+        }
+    }));
+    let work_dir = root.path().join("project");
+    git_init(&work_dir);
+    let rot13_command = "tr A-Za-z N-ZA-Mn-za-m";
+    for driver in ["rot13", "unset", "unspecified"] {
+        git_config(&format!("filter.{driver}.clean"), rot13_command, &work_dir);
+        git_config(&format!("filter.{driver}.smudge"), rot13_command, &work_dir);
+    }
+    git_config(
+        "filter.bom_only.clean",
+        "printf '\\357\\273\\277'",
+        &work_dir,
+    );
+    git_add(".gitattributes", &work_dir);
+    let mut commits = Vec::new();
+    for is_first in [true, false] {
+        for case in &cases {
+            let contents = if is_first { case.first } else { case.second };
+            std::fs::write(work_dir.join(case.file_name), contents).unwrap();
+            git_add(case.file_name, &work_dir);
+        }
+        git_commit("commit", &work_dir);
+        commits.push(git_rev_parse("HEAD", &work_dir));
+    }
+    for case in &cases {
+        if work_dir.join(case.file_name).exists() {
+            std::fs::remove_file(work_dir.join(case.file_name)).unwrap();
+        }
+    }
+    git_output(&["checkout", "--", "."], &work_dir);
+    assert_eq!(git_output(&["status", "--porcelain"], &work_dir), "");
+    git_config("filter.upper.clean", "tr a-z A-Z", &work_dir);
+    assert_eq!(
+        std::fs::read_to_string(work_dir.join("rot13.txt")).unwrap(),
+        "\u{feff}000\nnycun\nalpha\n123\n"
+    );
+    assert_eq!(
+        git_output(&["cat-file", "blob", "HEAD:rot13.txt"], &work_dir),
+        "\u{feff}000\nalpha\nnycun\n123\n"
+    );
+    assert!(
+        std::fs::read_to_string(work_dir.join("ident.txt"))
+            .unwrap()
+            .starts_with("\u{feff}000\n$Id: ")
+    );
+
+    let project = Project::test(RealFs::new(None, cx.executor()), [root.path()], cx).await;
+    let tree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    tree.flush_fs_events(cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+
+    for case in cases {
+        let file_name = case.file_name;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(work_dir.join(file_name), cx)
+            })
+            .await
+            .unwrap();
+        if let Some(row) = case.edited_row {
+            buffer.update(cx, |buffer, cx| {
+                let edited_line = Point::new(row, 0)..Point::new(row, buffer.line_len(row));
+                buffer.edit([(edited_line, "changed")], None, cx);
+            });
+        }
+
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let head_blame = git_store
+            .update(cx, |git_store, cx| {
+                git_store.blame_buffer_at_head(&buffer, cx)
+            })
+            .await
+            .unwrap();
+        assert!(head_blame.is_none(), "source of the blame of {file_name}");
+        let blame = project
+            .update(cx, |project, cx| project.blame_buffer(&buffer, None, cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            blame_row_commits(&blame, &commits),
+            case.row_commits,
+            "blame of {file_name} edited at {:?}",
+            case.edited_row
+        );
+    }
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(work_dir.join("rot13.txt"), cx)
+        })
+        .await
+        .unwrap();
+    let blame = project.update(cx, |project, cx| {
+        let blame = project.blame_buffer(&buffer, None, cx);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::zero()..Point::zero(), "later\n")], None, cx);
+        });
+        blame
+    });
+    assert_eq!(
+        blame_row_commits(&blame.await.unwrap().unwrap(), &commits),
+        [0, 1, 2, 1]
+    );
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("000\nalpha\nnycun\n123\n", cx);
+    });
+    let blame = project
+        .update(cx, |project, cx| project.blame_buffer(&buffer, None, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(blame_row_commits(&blame, &commits), [0, 2, 0, 1]);
+}
+
+#[gpui::test]
+async fn test_blame_buffer_falls_back_when_head_blame_fails(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    let file_bytes = b"\xef\xbb\xbfone\ntwo\n".to_vec();
+    fs.insert_tree(path!("/project"), json!({ ".git": {} }))
+        .await;
+    fs.insert_file(path!("/project/file.txt"), file_bytes.clone())
+        .await;
+    let dot_git = Path::new(path!("/project/.git"));
+    let head_sha = "a".repeat(40);
+    let fallback_sha = "b".repeat(40).parse::<git::Oid>().unwrap();
+    fs.with_git_state(dot_git, true, |state| {
+        state
+            .head_contents
+            .insert(RepoPath::from_rel_path(rel_path("file.txt")), file_bytes);
+        state.index_contents = state.head_contents.clone();
+        state.refs.insert("HEAD".into(), head_sha.clone());
+    })
+    .unwrap();
+    fs.set_blame_for_repo(
+        dot_git,
+        vec![(
+            RepoPath::from_rel_path(rel_path("file.txt")),
+            git::blame::Blame {
+                entries: vec![git::blame::BlameEntry {
+                    sha: fallback_sha,
+                    range: 0..2,
+                    original_line_number: 1,
+                    author: None,
+                    author_mail: None,
+                    author_time: None,
+                    author_tz: None,
+                    committer_name: None,
+                    committer_email: None,
+                    committer_time: None,
+                    committer_tz: None,
+                    summary: None,
+                    previous: None,
+                    filename: String::from("file.txt"),
+                    boundary: false,
+                }],
+                ..git::blame::Blame::default()
+            },
+        )],
+    );
+
+    let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+    let loaded_head_sha = project.read_with(cx, |project, cx| {
+        project
+            .repositories(cx)
+            .values()
+            .next()
+            .unwrap()
+            .read(cx)
+            .head_commit
+            .as_ref()
+            .map(|commit| commit.sha.to_string())
+    });
+    assert_eq!(loaded_head_sha.as_deref(), Some(head_sha.as_str()));
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/project/file.txt"), cx)
+        })
+        .await
+        .unwrap();
+    assert!(buffer.read_with(cx, |buffer, _| buffer.has_bom()));
+
+    let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+    let head_blame = git_store
+        .update(cx, |git_store, cx| {
+            git_store.blame_buffer_at_head(&buffer, cx)
+        })
+        .await
+        .unwrap();
+    assert!(head_blame.is_none());
+
+    let blame = project
+        .update(cx, |project, cx| project.blame_buffer(&buffer, None, cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        blame
+            .entries
+            .into_iter()
+            .map(|entry| (entry.sha, entry.range))
+            .collect::<Vec<_>>(),
+        [(fallback_sha, 0..2)]
+    );
+}
+
+fn blame_row_commits(blame: &git::blame::Blame, commits: &[String]) -> Vec<u8> {
+    let mut row_commits = Vec::new();
+    for entry in &blame.entries {
+        let commit = commits
+            .iter()
+            .position(|commit| *commit == entry.sha.to_string())
+            .unwrap();
+        row_commits.resize(entry.range.end as usize, 0);
+        row_commits[entry.range.start as usize..].fill(commit as u8 + 1);
+    }
+    row_commits
+}
+
+fn disable_git_global_config() {
+    unsafe {
+        env::set_var("GIT_CONFIG_GLOBAL", "");
+        env::set_var("GIT_CONFIG_SYSTEM", "");
+    }
 }
 
 #[gpui::test(iterations = 25)]
@@ -22188,6 +23117,34 @@ fn git_init(path: &Path) -> PathBuf {
 
 #[allow(clippy::disallowed_methods)]
 #[track_caller]
+fn git_config(key: &str, value: &str, work_dir: &Path) {
+    let output = git_cmd(work_dir)
+        .args(["config", key, value])
+        .output()
+        .expect("Failed to run git config");
+    assert!(
+        output.status.success(),
+        "git config failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[allow(clippy::disallowed_methods)]
+#[track_caller]
+fn git_mv(from: &str, to: &str, work_dir: &Path) {
+    let output = git_cmd(work_dir)
+        .args(["mv", from, to])
+        .output()
+        .expect("Failed to run git mv");
+    assert!(
+        output.status.success(),
+        "git mv failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[allow(clippy::disallowed_methods)]
+#[track_caller]
 fn git_add<P: AsRef<Path>>(path: P, work_dir: &Path) {
     let output = git_cmd(work_dir)
         .args(["add"])
@@ -22289,7 +23246,21 @@ fn git_checkout(name: &str, work_dir: &Path) {
     );
 }
 
-#[cfg(any())]
+#[allow(clippy::disallowed_methods)]
+#[track_caller]
+fn git_output(args: &[&str], work_dir: &Path) -> String {
+    let output = git_cmd(work_dir)
+        .args(args)
+        .output()
+        .expect("Failed to run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
 #[allow(clippy::disallowed_methods)]
 #[track_caller]
 fn git_rev_parse(rev: &str, work_dir: &Path) -> String {

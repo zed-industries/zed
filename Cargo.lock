@@ -1176,7 +1176,6 @@ dependencies = [
  "async-global-executor",
  "async-io",
  "async-lock",
- "async-process",
  "crossbeam-utils",
  "futures-channel",
  "futures-core",
@@ -1217,15 +1216,18 @@ dependencies = [
 
 [[package]]
 name = "async-tar"
-version = "0.6.1"
-source = "git+https://github.com/zed-industries/async-tar?rev=bd3ad6f89df9a9da7a8535958756d6bf465936a0#bd3ad6f89df9a9da7a8535958756d6bf465936a0"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "943595197b025ff19fadcca5d6db0ba3d0be059a8de984baa1d52125090e4fe9"
 dependencies = [
- "async-std",
- "filetime",
+ "async-fs",
+ "blocking",
  "futures-core",
+ "futures-lite 2.6.1",
  "libc",
- "redox_syscall 0.7.5",
+ "redox_syscall 0.9.5",
  "xattr",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1404,6 +1406,7 @@ dependencies = [
  "util",
  "which",
  "workspace",
+ "zed_actions",
  "zlog",
 ]
 
@@ -2347,6 +2350,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -3298,7 +3302,6 @@ dependencies = [
  "menu",
  "multi_buffer",
  "nanoid",
- "node_runtime",
  "notifications",
  "parking_lot",
  "pretty_assertions",
@@ -3511,7 +3514,6 @@ dependencies = [
  "gpui_platform",
  "language",
  "log",
- "node_runtime",
  "notifications",
  "project",
  "release_channel",
@@ -3694,6 +3696,7 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "node_runtime",
  "parking_lot",
  "paths",
@@ -4315,6 +4318,7 @@ dependencies = [
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
+ "serdect",
  "subtle",
  "zeroize",
 ]
@@ -4337,6 +4341,16 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "getrandom 0.4.1",
  "hybrid-array",
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "crypto-primes"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
+dependencies = [
+ "crypto-bigint",
  "rand_core 0.10.1",
 ]
 
@@ -4492,7 +4506,7 @@ dependencies = [
  "http_client",
  "language",
  "log",
- "node_runtime",
+ "managed_resources",
  "parking_lot",
  "paths",
  "proto",
@@ -4533,6 +4547,7 @@ dependencies = [
  "http_client",
  "language",
  "log",
+ "managed_resources",
  "node_runtime",
  "paths",
  "serde_json",
@@ -5024,6 +5039,7 @@ dependencies = [
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -5323,8 +5339,8 @@ dependencies = [
  "languages",
  "log",
  "lsp",
+ "managed_resources",
  "menu",
- "node_runtime",
  "ollama",
  "open_ai",
  "parking_lot",
@@ -5391,7 +5407,7 @@ dependencies = [
  "languages",
  "libc",
  "log",
- "node_runtime",
+ "managed_resources",
  "open_ai",
  "paths",
  "pretty_assertions",
@@ -5403,7 +5419,6 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
- "shellexpand",
  "similar",
  "smol",
  "sqlez",
@@ -5415,7 +5430,6 @@ dependencies = [
  "toml 0.9.8",
  "util",
  "wasmtime",
- "watch",
  "workspace",
  "zeta_prompt",
 ]
@@ -5973,7 +5987,7 @@ dependencies = [
  "language_model",
  "language_models",
  "languages",
- "node_runtime",
+ "managed_resources",
  "paths",
  "project",
  "prompt_store",
@@ -5982,12 +5996,10 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
- "shellexpand",
  "terminal_view",
  "theme",
  "theme_settings",
  "util",
- "watch",
 ]
 
 [[package]]
@@ -6154,6 +6166,7 @@ dependencies = [
  "language_extension",
  "log",
  "lsp",
+ "managed_resources",
  "moka",
  "node_runtime",
  "parking_lot",
@@ -6420,16 +6433,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "filetime"
-version = "0.2.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
-dependencies = [
- "cfg-if",
- "libc",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6666,7 +6669,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
- "async-std",
  "async-tar",
  "async-trait",
  "collections",
@@ -7476,8 +7478,6 @@ dependencies = [
  "backtrace",
  "bench_metrics",
  "bitflags 2.13.1",
- "chrono",
- "collections",
  "criterion",
  "derive_more",
  "dioxus-cli-config",
@@ -7500,6 +7500,7 @@ dependencies = [
  "image",
  "inventory",
  "itertools 0.14.0",
+ "jiff",
  "libc",
  "log",
  "lyon_extra",
@@ -7520,7 +7521,6 @@ dependencies = [
  "raw-window-handle",
  "refineable",
  "regex",
- "reqwest_client",
  "resvg",
  "scheduler",
  "schemars 1.0.4",
@@ -7542,7 +7542,6 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "usvg",
- "util_macros",
  "uuid",
  "waker-fn",
  "wasm-bindgen",
@@ -7560,7 +7559,6 @@ dependencies = [
  "async-task",
  "block2 0.6.2",
  "cbindgen",
- "collections",
  "core-foundation 0.10.0",
  "core-foundation-sys",
  "core-graphics",
@@ -7588,6 +7586,22 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
  "zed-font-kit",
+]
+
+[[package]]
+name = "gpui_d3d11"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "etagere",
+ "gpui",
+ "gpui_util",
+ "image",
+ "itertools 0.14.0",
+ "log",
+ "parking_lot",
+ "windows 0.62.2",
+ "windows-registry 0.6.1",
 ]
 
 [[package]]
@@ -7624,7 +7638,6 @@ dependencies = [
  "bytemuck",
  "calloop",
  "calloop-wayland-source",
- "collections",
  "filedescriptor",
  "futures 0.3.34",
  "gpui",
@@ -7663,7 +7676,6 @@ dependencies = [
  "accesskit_macos",
  "anyhow",
  "block2 0.6.2",
- "collections",
  "core-foundation 0.10.0",
  "core-foundation-sys",
  "core-graphics",
@@ -7683,7 +7695,6 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
  "objc2-screen-capture-kit",
  "objc2-uniform-type-identifiers",
  "objc2-user-notifications",
@@ -7750,6 +7761,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "log",
+ "rustc-hash 2.1.3",
  "which",
 ]
 
@@ -7762,6 +7774,7 @@ dependencies = [
  "console_error_panic_hook",
  "futures 0.3.34",
  "gpui",
+ "gpui_util",
  "gpui_wgpu",
  "http_client",
  "js-sys",
@@ -7787,7 +7800,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
- "collections",
  "cosmic-text",
  "criterion",
  "etagere",
@@ -7803,6 +7815,7 @@ dependencies = [
  "raw-window-handle",
  "smallvec",
  "swash",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-segmentation",
  "web-sys",
@@ -7817,11 +7830,10 @@ dependencies = [
  "accesskit",
  "accesskit_windows",
  "anyhow",
- "collections",
  "dunce",
- "etagere",
  "futures 0.3.34",
  "gpui",
+ "gpui_d3d11",
  "gpui_util",
  "image",
  "itertools 0.14.0",
@@ -8556,7 +8568,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tokio",
  "tower-service",
  "tracing",
@@ -9046,7 +9058,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20fd6de4ccfcc187e38bc21cfa543cb5a302cb86a8b114eb7f0bf0dc9f8ac00f"
 dependencies = [
  "io-lifetimes 3.0.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9190,10 +9202,12 @@ checksum = "be1f93b8b1eb69c77f24bbb0afdf66f54b632ee39af40ca21c4365a1d7347e49"
 dependencies = [
  "jiff-static",
  "jiff-tzdb-platform",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde",
+ "wasm-bindgen",
  "windows-sys 0.59.0",
 ]
 
@@ -9350,6 +9364,7 @@ dependencies = [
  "feature_flags",
  "fs",
  "gpui",
+ "jsonschema",
  "language",
  "parking_lot",
  "paths",
@@ -9938,14 +9953,17 @@ dependencies = [
  "globset",
  "gpui",
  "grammars",
+ "http_client",
  "indoc",
  "itertools 0.14.0",
  "json_schema_store",
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "node_runtime",
  "parking_lot",
+ "paths",
  "pet",
  "pet-conda",
  "pet-core",
@@ -10665,6 +10683,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
+name = "managed_resources"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures 0.3.34",
+ "gpui",
+ "semver",
+ "serde",
+ "serde_json",
+ "settings",
+ "settings_content",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "manatee"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10701,9 +10734,9 @@ dependencies = [
  "languages",
  "linkify",
  "log",
+ "managed_resources",
  "markup5ever_rcdom",
  "mermaid_render",
- "node_runtime",
  "pulldown-cmark 0.13.6",
  "settings",
  "smallvec",
@@ -11324,7 +11357,7 @@ checksum = "e5ce46fe64a9d73be07dcbe690a38ce1b293be448fd8ce1e6c1b8062c9f72c6a"
 [[package]]
 name = "naga"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "arrayvec",
  "bit-set 0.11.1",
@@ -11349,7 +11382,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
@@ -11489,17 +11522,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-compression",
- "async-std",
  "async-tar",
  "async-trait",
  "chrono",
  "futures 0.3.34",
+ "gpui",
  "http_client",
  "log",
+ "managed_resources",
  "paths",
  "semver",
  "serde",
  "serde_json",
+ "settings",
+ "shellexpand",
  "smol",
  "tempfile",
  "thiserror 2.0.21",
@@ -11883,6 +11919,7 @@ dependencies = [
  "objc2 0.6.3",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "objc2-uniform-type-identifiers",
 ]
 
@@ -12811,7 +12848,6 @@ dependencies = [
 name = "paths"
 version = "0.1.0"
 dependencies = [
- "const_format",
  "dirs",
  "ignore",
  "util",
@@ -13717,6 +13753,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkcs1"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
+dependencies = [
+ "der 0.8.3",
+ "spki 0.8.1",
+]
+
+[[package]]
 name = "pkcs8"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13954,6 +14000,7 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "node_runtime",
  "parking_lot",
  "paths",
@@ -14177,6 +14224,7 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "markdown",
  "node_runtime",
  "parking_lot",
@@ -14238,14 +14286,13 @@ dependencies = [
  "gpui_platform",
  "http_client",
  "language",
- "node_runtime",
+ "managed_resources",
  "project",
  "release_channel",
  "remote",
  "rpassword",
  "semver",
  "settings",
- "watch",
 ]
 
 [[package]]
@@ -14723,7 +14770,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.3",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -14761,9 +14808,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -15092,7 +15139,6 @@ dependencies = [
  "language",
  "log",
  "menu",
- "node_runtime",
  "open_path_prompt",
  "ordered-float 5.5.0",
  "paths",
@@ -15126,9 +15172,9 @@ dependencies = [
 
 [[package]]
 name = "redox_syscall"
-version = "0.7.5"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4666a1a60d8412eab19d94f6d13dcc9cea0a5ef4fdf6a5db306537413c661b1b"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.1",
 ]
@@ -15341,8 +15387,8 @@ dependencies = [
  "libc",
  "log",
  "lsp",
+ "managed_resources",
  "net",
- "node_runtime",
  "paths",
  "pretty_assertions",
  "project",
@@ -15370,7 +15416,6 @@ dependencies = [
  "unindent",
  "util",
  "uuid",
- "watch",
  "workspace",
  "worktree",
  "zlog",
@@ -15694,15 +15739,15 @@ dependencies = [
  "base64 0.22.1",
  "collections",
  "futures 0.3.34",
+ "getrandom 0.4.1",
  "gpui",
  "gpui_util",
  "parking_lot",
  "proto",
  "rand 0.9.4",
- "rsa",
+ "rsa 0.10.0",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "strum 0.28.0",
  "tracing",
  "zlog",
@@ -15720,12 +15765,33 @@ dependencies = [
  "num-bigint-dig 0.8.6",
  "num-integer",
  "num-traits",
- "pkcs1",
+ "pkcs1 0.7.5",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "signature 2.2.0",
  "spki 0.7.3",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rsa"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
+dependencies = [
+ "const-oid 0.10.3",
+ "crypto-bigint",
+ "crypto-common 0.2.2",
+ "crypto-primes",
+ "digest 0.11.3",
+ "hmac 0.13.0",
+ "pkcs1 0.8.0",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha2 0.11.1",
+ "signature 3.0.0",
+ "spki 0.8.1",
  "zeroize",
 ]
 
@@ -16022,6 +16088,7 @@ dependencies = [
  "libc",
  "log",
  "nix 0.30.1",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",
@@ -16052,7 +16119,6 @@ version = "0.1.0"
 dependencies = [
  "async-task",
  "backtrace",
- "chrono",
  "flume 0.12.0",
  "futures 0.3.34",
  "parking_lot",
@@ -16896,7 +16962,6 @@ dependencies = [
  "language_model",
  "log",
  "menu",
- "node_runtime",
  "notifications",
  "platform_title_bar",
  "pretty_assertions",
@@ -17280,6 +17345,7 @@ dependencies = [
  "path",
  "pollster 0.4.0",
  "sqlformat",
+ "thiserror 2.0.21",
  "thread_local",
  "uuid",
 ]
@@ -17424,7 +17490,7 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "rand 0.8.6",
- "rsa",
+ "rsa 0.9.10",
  "serde",
  "sha1 0.10.6",
  "sha2 0.10.9",
@@ -17720,15 +17786,12 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "sum_tree"
 version = "0.1.0"
 dependencies = [
- "ctor",
+ "env_logger 0.11.8",
  "heapless",
  "log",
  "proptest",
  "rand 0.9.4",
  "rayon",
- "tracing",
- "zlog",
- "ztracing",
 ]
 
 [[package]]
@@ -17845,7 +17908,7 @@ version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
 dependencies = [
- "skrifa 0.40.0",
+ "skrifa 0.44.0",
  "yazi",
  "zeno",
 ]
@@ -18141,10 +18204,11 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.15.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c8480887e8803986d96a7173729565520d4bbb721ad6b7ad6941a22897207aa"
+checksum = "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b"
 dependencies = [
+ "rustc-hash 2.1.3",
  "serde",
  "slotmap",
  "smallvec",
@@ -18207,8 +18271,8 @@ dependencies = [
  "itertools 0.14.0",
  "language",
  "languages",
+ "managed_resources",
  "menu",
- "node_runtime",
  "picker",
  "project",
  "serde_json",
@@ -19155,7 +19219,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2fb391ac70462b3097a755618fbf9c8f95ecc1eb379a414f7b46f202ed10db1f"
 dependencies = [
  "cc",
- "windows-targets 0.48.5",
+ "windows-targets 0.52.6",
 ]
 
 [[package]]
@@ -19788,7 +19852,6 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "serde_json",
- "serde_json_lenient",
  "shlex 2.0.1",
  "smol",
  "tempfile",
@@ -20839,7 +20902,7 @@ checksum = "a751b3277700db47d3e574514de2eced5e54dc8a5436a3bf7a0b248b2cee16f3"
 [[package]]
 name = "wgpu"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
@@ -20867,7 +20930,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "arrayvec",
  "bit-set 0.11.1",
@@ -20902,7 +20965,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "wgpu-hal",
 ]
@@ -20910,7 +20973,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-emscripten"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "wgpu-hal",
 ]
@@ -20918,7 +20981,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-linux-android-bsd"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "wgpu-hal",
 ]
@@ -20926,7 +20989,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-wasm"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "wgpu-hal",
 ]
@@ -20934,7 +20997,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "wgpu-hal",
 ]
@@ -20942,7 +21005,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -20994,7 +21057,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -21003,7 +21066,7 @@ dependencies = [
 [[package]]
 name = "wgpu-sync"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "cfg-if",
  "lock_api",
@@ -21016,7 +21079,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "30.0.0"
-source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
+source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
@@ -22254,10 +22317,11 @@ dependencies = [
  "language",
  "log",
  "lsp",
+ "managed_resources",
  "markdown",
  "menu",
- "node_runtime",
  "parking_lot",
+ "paths",
  "postage",
  "pretty_assertions",
  "project",
@@ -22526,6 +22590,7 @@ dependencies = [
  "itertools 0.14.0",
  "regex",
  "reqwest_client",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -22740,7 +22805,7 @@ dependencies = [
 
 [[package]]
 name = "zed"
-version = "1.32.0"
+version = "1.33.0"
 dependencies = [
  "acp_thread",
  "acp_tools",
@@ -22829,6 +22894,7 @@ dependencies = [
  "log",
  "lsp_command_selector",
  "lsp_locations",
+ "managed_resources",
  "markdown",
  "markdown_preview",
  "menu",
@@ -22836,7 +22902,6 @@ dependencies = [
  "mimalloc",
  "miniprofiler_ui",
  "nix 0.30.1",
- "node_runtime",
  "notifications",
  "onboarding",
  "outline",
@@ -22871,7 +22936,6 @@ dependencies = [
  "settings",
  "settings_profile_selector",
  "settings_ui",
- "shellexpand",
  "sidebar",
  "smol",
  "snippet_provider",
@@ -22903,7 +22967,6 @@ dependencies = [
  "uuid",
  "vim",
  "vim_mode_setting",
- "watch",
  "web_search",
  "web_search_providers",
  "which_key",

@@ -13,8 +13,10 @@ path = "src/gpui_windows.rs"
 doctest = false
 
 [features]
-default = ["gpui/default"]
-test-support = ["gpui/test-support"]
+default = ["gpui/default", "d3d11"]
+# Without a renderer, the Windows platform can run headless but cannot open windows.
+d3d11 = ["dep:gpui_d3d11"]
+test-support = ["gpui/test-support", "gpui_d3d11?/test-support"]
 screen-capture = ["gpui/screen-capture", "scap"]
 
 
@@ -22,11 +24,10 @@ screen-capture = ["gpui/screen-capture", "scap"]
 accesskit.workspace = true
 accesskit_windows.workspace = true
 anyhow.workspace = true
-collections.workspace = true
 dunce.workspace = true
-etagere.workspace = true
 futures.workspace = true
 gpui.workspace = true
+gpui_d3d11 = { workspace = true, optional = true }
 gpui_util.workspace = true
 image.workspace = true
 itertools.workspace = true
@@ -42,14 +43,9 @@ windows = { workspace = true, features = [
     "UI_Notifications",
     "UI_ViewManagement",
     "Wdk_System_SystemServices",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D_Fxc",
-    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_DirectManipulation",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Hlsl",
     "Win32_Media",
     "Win32_Security_Credentials",
     "Win32_Storage_Packaging_Appx",
@@ -72,9 +68,6 @@ windows-registry.workspace = true
 [target.'cfg(target_os = "windows")'.dependencies.scap]
 workspace = true
 optional = true
-
-[target.'cfg(target_os = "windows")'.build-dependencies]
-windows-registry.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]

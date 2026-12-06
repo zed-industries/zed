@@ -77,7 +77,6 @@ pub struct BlockSnapshot {
     transforms: SumTree<Transform>,
     custom_blocks_by_id: TreeMap<CustomBlockId, Arc<CustomBlock>>,
     pub(super) buffer_header_height: u32,
-    pub(super) excerpt_header_height: u32,
     pub(super) buffers_with_disabled_headers: HashSet<BufferId>,
 }
 
@@ -697,7 +696,6 @@ impl BlockMap {
                 transforms: self.transforms.borrow().clone(),
                 custom_blocks_by_id: self.custom_blocks_by_id.clone(),
                 buffer_header_height: self.buffer_header_height,
-                excerpt_header_height: self.excerpt_header_height,
                 buffers_with_disabled_headers: self.buffers_with_disabled_headers.clone(),
             },
         }
@@ -2109,12 +2107,14 @@ impl BlockMapWriter<'_> {
         let mut ranges = Vec::new();
         let mut companion_buffer_ids = HashSet::default();
         for buffer_id in buffer_ids {
-            if fold {
-                self.block_map.folded_buffers.insert(buffer_id);
+            let changed = if fold {
+                self.block_map.folded_buffers.insert(buffer_id)
             } else {
-                self.block_map.folded_buffers.remove(&buffer_id);
+                self.block_map.folded_buffers.remove(&buffer_id)
+            };
+            if changed {
+                ranges.extend(multi_buffer_snapshot.range_for_buffer(buffer_id));
             }
-            ranges.extend(multi_buffer_snapshot.range_for_buffer(buffer_id));
             if let Some(companion) = &self.companion
                 && companion.inverse.is_some()
             {
@@ -4024,6 +4024,19 @@ mod tests {
         let blocks_snapshot = block_map.read(wrap_snapshot.clone(), Patch::default(), None);
 
         assert_eq!(blocks_snapshot.text(), "\n\n111");
+
+        let transforms = block_map.transforms.borrow().clone();
+        let mut writer = block_map.write(wrap_snapshot.clone(), Patch::default(), None);
+        buffer.read_with(cx, |buffer, cx| {
+            writer.unfold_buffers([buffer_id], buffer, cx);
+        });
+        assert!(
+            std::ptr::eq(
+                transforms.first().unwrap(),
+                block_map.transforms.borrow().first().unwrap()
+            ),
+            "Unfolding a buffer that isn't folded should not rebuild its transforms"
+        );
 
         let mut writer = block_map.write(wrap_snapshot.clone(), Patch::default(), None);
         buffer.read_with(cx, |buffer, cx| {
