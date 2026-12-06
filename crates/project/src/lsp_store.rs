@@ -10595,14 +10595,11 @@ impl LspStore {
             })
         } else if let Some(local) = self.as_local() {
             let is_valid = local.language_server_ids.iter().any(|(seed, state)| {
-                seed.worktree_id == symbol.source_worktree_id
-                    && state.id == symbol.source_language_server_id
+                state.id == symbol.source_language_server_id
                     && symbol.language_server_name == seed.name
             });
             if !is_valid {
-                return Task::ready(Err(anyhow!(
-                    "language server for worktree and language not found"
-                )));
+                return Task::ready(Err(anyhow!("language server for symbol not found")));
             };
 
             let symbol_abs_path = match &symbol.path {
