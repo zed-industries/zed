@@ -1581,6 +1581,12 @@ pub trait RemoteConnection: Send + Sync {
     fn remote_os_version(&self) -> Option<String>;
     fn shell(&self) -> String;
     fn default_system_shell(&self) -> String;
+
+    /// Path of the already authenticated SSH control socket, if this connection has one.
+    /// Other local processes can multiplex over it without authenticating again.
+    fn control_socket_path(&self) -> Option<PathBuf> {
+        None
+    }
     fn has_wsl_interop(&self) -> bool;
 
     #[cfg(any(test, feature = "test-support"))]

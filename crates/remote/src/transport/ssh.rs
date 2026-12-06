@@ -444,6 +444,17 @@ impl RemoteConnection for SshRemoteConnection {
         RemoteConnectionOptions::Ssh(self.socket.connection_options.clone())
     }
 
+    fn control_socket_path(&self) -> Option<std::path::PathBuf> {
+        #[cfg(not(windows))]
+        {
+            Some(self.socket.socket_path.clone())
+        }
+        #[cfg(windows)]
+        {
+            None
+        }
+    }
+
     fn shell(&self) -> String {
         self.ssh_shell.clone()
     }

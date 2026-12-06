@@ -1,0 +1,19 @@
+[package]
+name = "remote_mount"
+description = "Mounts an SSH host folder as a local folder through a built-in NFS server (Zed Bridge)"
+edition.workspace = true
+version = "0.1.0"
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/remote_mount.rs"
+doctest = false
+
+[dependencies]
+async-trait.workspace = true
+nfsserve.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "process", "net", "io-util", "time", "signal", "macros", "sync"] }
