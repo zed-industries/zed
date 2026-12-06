@@ -5341,7 +5341,7 @@ impl ThreadView {
                                     div()
                                         .id(("compaction-error", entry_ix))
                                         .p_2()
-                                        .child(self.render_markdown(error, style, cx)),
+                                        .child(self.render_markdown(error, style)),
                                 )
                             })
                             .child(
@@ -9582,13 +9582,13 @@ impl ThreadView {
         // Suppress the code block's built-in copy button so we don't stack two
         // copy buttons on top of each other; the outer button below is the one
         // we want, because it copies the unfenced command text.
-        let markdown_element = self
-            .render_markdown(command, style, cx)
-            .code_block_renderer(CodeBlockRenderer::Default {
-                copy_button_visibility: CopyButtonVisibility::Hidden,
-                wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
-                border: false,
-            });
+        let markdown_element =
+            self.render_markdown(command, style)
+                .code_block_renderer(CodeBlockRenderer::Default {
+                    copy_button_visibility: CopyButtonVisibility::Hidden,
+                    wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
+                    border: false,
+                });
         let copy_button_id = SharedString::from(format!("{group}-copy-command"));
         let copy_button = CopyButton::new(copy_button_id, command_text)
             .tooltip_label("Copy Command")
@@ -10165,7 +10165,6 @@ impl ThreadView {
                                                         window,
                                                         cx,
                                                     ),
-                                                    cx,
                                                 )
                                             },
                                         ))
@@ -10203,7 +10202,6 @@ impl ThreadView {
                                         self.render_markdown(
                                             input,
                                             MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                                            cx,
                                         ),
                                     )
                                 }))
@@ -11868,7 +11866,6 @@ impl ThreadView {
                                 ..MarkdownStyle::themed(MarkdownFont::Agent, window, cx)
                                     .with_muted_text(cx)
                             },
-                            cx,
                         ),
                     )
                     .tooltip(Tooltip::text("Go to File"))
@@ -11882,7 +11879,6 @@ impl ThreadView {
                     .child(self.render_markdown(
                         tool_call.label.clone(),
                         MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx),
-                        cx,
                     ))
                     .into_any()
             })
@@ -12163,7 +12159,6 @@ impl ThreadView {
                 self.render_markdown(
                     markdown.clone(),
                     MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                    cx,
                 )
                 .into_any()
             }
@@ -12359,10 +12354,7 @@ impl ThreadView {
                 markdown_style.clone(),
                 cx,
             )
-            .unwrap_or_else(|| {
-                self.render_markdown(markdown, markdown_style, cx)
-                    .into_any()
-            });
+            .unwrap_or_else(|| self.render_markdown(markdown, markdown_style).into_any());
 
         v_flex()
             .gap_2()
@@ -13461,7 +13453,7 @@ impl ThreadView {
         let markdown_style =
             MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx);
         let description = self
-            .render_markdown(markdown, markdown_style, cx)
+            .render_markdown(markdown, markdown_style)
             .into_any_element();
 
         Callout::new()
@@ -13487,26 +13479,15 @@ impl ThreadView {
             .dismiss_action(self.dismiss_error_button(cx))
     }
 
-    fn render_markdown(
-        &self,
-        markdown: Entity<Markdown>,
-        style: MarkdownStyle,
-        cx: &App,
-    ) -> MarkdownElement {
+    fn render_markdown(&self, markdown: Entity<Markdown>, style: MarkdownStyle) -> MarkdownElement {
         let list_state = self.list_state.clone();
-        render_agent_markdown(
-            markdown,
-            style,
-            &self.workspace,
-            &self.code_span_resolver,
-            cx,
-        )
-        // Zooming a diagram grows/shrinks its block; pause tail-following so the
-        // viewport stays put instead of snapping back to the bottom. The list
-        // resumes following on its own once the content returns to the bottom.
-        .on_mermaid_zoom(move |_window, _cx| {
-            list_state.pause_following_tail();
-        })
+        render_agent_markdown(markdown, style, &self.workspace, &self.code_span_resolver)
+            // Zooming a diagram grows/shrinks its block; pause tail-following so the
+            // viewport stays put instead of snapping back to the bottom. The list
+            // resumes following on its own once the content returns to the bottom.
+            .on_mermaid_zoom(move |_window, _cx| {
+                list_state.pause_following_tail();
+            })
     }
 
     fn create_copy_button(&self, message: impl Into<String>) -> impl IntoElement {
