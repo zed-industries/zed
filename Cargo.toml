@@ -83,6 +83,7 @@ members = [
     "crates/file_content",
     "crates/file_finder",
     "crates/file_icons",
+    "crates/file_preview",
     "crates/fs",
     "crates/fs_benchmarks",
     "crates/fuzzy",

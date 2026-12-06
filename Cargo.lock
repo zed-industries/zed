@@ -6422,6 +6422,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "file_preview"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor",
+ "gpui",
+ "language",
+ "multi_buffer",
+ "project",
+ "ui",
+ "workspace",
+]
+
+[[package]]
 name = "filedescriptor"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
