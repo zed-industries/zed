@@ -1177,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn test_merging_runs_at_spaces_keeps_every_glyph() {
+    fn test_coalescing_runs_preserves_glyphs_across_opentype_and_aat_fonts() {
         let platform = Arc::new(AppleTextSystem::new());
         platform
             .add_fonts(vec![
@@ -1202,16 +1202,22 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // Helvetica kerns a space with its neighbors (and uses AAT `morx`), Menlo uses AAT `morx`
-        // with inert spaces, while Lilex and IBM Plex Sans use exact OpenType table analysis.
-        for family in ["Lilex", "IBM Plex Sans", "Menlo", "Helvetica"] {
+
+        // Lilex and IBM Plex Sans use OpenType GSUB; Menlo and Helvetica use Apple AAT morx.
+        // Proportional fonts intentionally allow kerning (GPOS/kern/kerx) across color changes,
+        // so we assert identical glyph IDs/indices on all fonts and exact positions on monospace.
+        for (family, is_monospace) in [
+            ("Lilex", true),
+            ("Menlo", true),
+            ("IBM Plex Sans", false),
+            ("Helvetica", false),
+        ] {
             let font_id = platform.font_id(&font(family)).unwrap();
             for line in [
                 "    let mut result = Vec::with_capacity(items.len()); // -> collect",
                 "fn main() -> Result<(), Error> { x != y && a >= b || c <= d }",
                 "Tea Time: AV To Yo, \"quoted\" <!-- comment --> www 0xFF 10:20 1/2 fi fl",
             ] {
-                // Every character in its own color, so every boundary is a candidate.
                 let runs = line
                     .chars()
                     .enumerate()
@@ -1235,10 +1241,142 @@ mod tests {
                 for (merged, split) in merged.into_iter().zip(split) {
                     assert_eq!(merged.0, split.0, "{family}: {line}");
                     assert_eq!((merged.1, merged.2), (split.1, split.2), "{family}: {line}");
-                    assert!((merged.3 - split.3).abs() <= px(0.01), "{family}: {line}");
+                    if is_monospace {
+                        assert!((merged.3 - split.3).abs() <= px(0.01), "{family}: {line}");
+                    }
                 }
             }
         }
+
+        // Verify proportional kerning applies across color changes while ligatures stay split,
+        // and confirm that Apple AAT `morx` fonts (Menlo, Helvetica) actively coalesce runs
+        // instead of falling back to `RunMergePolicy::None`.
+        use gpui::{
+            Bounds, DevicePixels, Font, FontMetrics, LineLayout, Pixels, RenderGlyphParams, Result,
+            Size, TextRenderingMode,
+        };
+        struct RecordingPlatform {
+            inner: Arc<AppleTextSystem>,
+            last_runs: parking_lot::Mutex<Vec<FontRun>>,
+        }
+        impl PlatformTextSystem for RecordingPlatform {
+            fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> Result<()> {
+                self.inner.add_fonts(fonts)
+            }
+            fn all_font_names(&self) -> Vec<String> {
+                self.inner.all_font_names()
+            }
+            fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+                self.inner.font_id(descriptor)
+            }
+            fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+                self.inner.font_metrics(font_id)
+            }
+            fn typographic_bounds(
+                &self,
+                font_id: FontId,
+                glyph_id: GlyphId,
+            ) -> Result<Bounds<f32>> {
+                self.inner.typographic_bounds(font_id, glyph_id)
+            }
+            fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+                self.inner.advance(font_id, glyph_id)
+            }
+            fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+                self.inner.glyph_for_char(font_id, ch)
+            }
+            fn font_table(&self, font_id: FontId, tag: &[u8; 4]) -> Option<Vec<u8>> {
+                self.inner.font_table(font_id, tag)
+            }
+            fn glyph_raster_bounds(
+                &self,
+                params: &RenderGlyphParams,
+            ) -> Result<Bounds<DevicePixels>> {
+                self.inner.glyph_raster_bounds(params)
+            }
+            fn rasterize_glyph(
+                &self,
+                params: &RenderGlyphParams,
+                raster_bounds: Bounds<DevicePixels>,
+            ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+                self.inner.rasterize_glyph(params, raster_bounds)
+            }
+            fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+                *self.last_runs.lock() = runs.to_vec();
+                self.inner.layout_line(text, font_size, runs)
+            }
+            fn recommended_rendering_mode(
+                &self,
+                font_id: FontId,
+                font_size: Pixels,
+            ) -> TextRenderingMode {
+                self.inner.recommended_rendering_mode(font_id, font_size)
+            }
+        }
+
+        let recording = Arc::new(RecordingPlatform {
+            inner: platform.clone(),
+            last_runs: parking_lot::Mutex::default(),
+        });
+        let recording_text_system =
+            gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(recording.clone())));
+        let per_char_runs = |family: &str, text: &str| {
+            text.chars()
+                .enumerate()
+                .map(|(ix, character)| gpui::TextRun {
+                    len: character.len_utf8(),
+                    font: font(family),
+                    color: gpui::hsla(ix as f32 / 128., 1., 0.5, 1.),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let recorded_lens = |recording: &RecordingPlatform| {
+            recording
+                .last_runs
+                .lock()
+                .iter()
+                .map(|run| run.len)
+                .collect::<Vec<_>>()
+        };
+
+        // Menlo (AAT morx): no ASCII substitution rules -> entire line coalesces into 1 run.
+        let menlo_line = "let x = y.z;";
+        recording_text_system.layout_line(
+            menlo_line,
+            px(14.),
+            &per_char_runs("Menlo", menlo_line),
+            None,
+        );
+        assert_eq!(recorded_lens(&recording), vec![menlo_line.len()]);
+
+        // Helvetica (AAT morx): kerning pair "AV" merges into 1 run, ligature "fi" stays split.
+        recording_text_system.layout_line("AV", px(14.), &per_char_runs("Helvetica", "AV"), None);
+        assert_eq!(recorded_lens(&recording), vec![2]);
+        recording_text_system.layout_line("fi", px(14.), &per_char_runs("Helvetica", "fi"), None);
+        assert_eq!(recorded_lens(&recording), vec![1, 1]);
+
+        // IBM Plex Sans (OpenType GSUB): kerning applies across colors while ligatures stay split.
+        let av_runs = per_char_runs("IBM Plex Sans", "AV");
+        let plex_id = platform.font_id(&font("IBM Plex Sans")).unwrap();
+        let av_coalesced = recording_text_system.layout_line("AV", px(24.), &av_runs, None);
+        assert_eq!(recorded_lens(&recording), vec![2]);
+        let av_single = platform.layout_line(
+            "AV",
+            px(24.),
+            &[FontRun {
+                font_id: plex_id,
+                len: 2,
+            }],
+        );
+        assert!((av_coalesced.width - av_single.width).abs() <= px(0.01));
+        recording_text_system.layout_line(
+            "fi",
+            px(14.),
+            &per_char_runs("IBM Plex Sans", "fi"),
+            None,
+        );
+        assert_eq!(recorded_lens(&recording), vec![1, 1]);
     }
 
     #[test]

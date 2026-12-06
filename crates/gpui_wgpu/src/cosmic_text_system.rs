@@ -1596,7 +1596,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        for family in ["Lilex", "IBM Plex Sans"] {
+        for (family, is_monospace) in [("Lilex", true), ("IBM Plex Sans", false)] {
             let font_id = platform.font_id(&gpui::font(family))?;
             assert!(platform.font_table(font_id, b"GSUB").is_some());
             for line in [
@@ -1628,10 +1628,12 @@ mod tests {
                 for (merged, split) in merged.into_iter().zip(split) {
                     assert_eq!(merged.0, split.0, "{family}: {line}");
                     assert_eq!((merged.1, merged.2), (split.1, split.2), "{family}: {line}");
-                    assert!(
-                        (merged.3 - split.3).abs() <= gpui::px(0.01),
-                        "{family}: {line}"
-                    );
+                    if is_monospace {
+                        assert!(
+                            (merged.3 - split.3).abs() <= gpui::px(0.01),
+                            "{family}: {line}"
+                        );
+                    }
                 }
             }
         }
