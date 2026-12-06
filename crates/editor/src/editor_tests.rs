@@ -18831,6 +18831,11 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_tsx(cx: &m
         const e = "x'ˇ'y";
         // 'ˇ'
         /*ˇ */
+        const g = `"ˇ"`;
+        const h = `'ˇ'`;
+        const i = `${a}"ˇ"`;
+        const j = `\n"ˇ"`;
+        const k = `${"ˇ"}`;
     "#});
     cx.update_editor(|editor, window, cx| {
         editor.backspace(&Default::default(), window, cx);
@@ -18843,6 +18848,11 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_tsx(cx: &m
         const e = "xˇ'y";
         // ˇ'
         /ˇ */
+        const g = `ˇ"`;
+        const h = `ˇ'`;
+        const i = `${a}ˇ"`;
+        const j = `\nˇ"`;
+        const k = `${ˇ}`;
     "#});
 
     cx.set_state(indoc! {r#"

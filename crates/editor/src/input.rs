@@ -2127,7 +2127,21 @@ impl Editor {
                             .unwrap_or(false);
 
                         if enabled_at_start {
-                            fallback_range = Some((pair_start, pair.end.len()));
+                            let close_end = selection.start + pair.end.len();
+                            // A quote at the start of a string fragment (e.g. in a TSX template)
+                            // sits outside `@string` as content, so require actual delimiter tokens.
+                            let is_delimiter_pair = buffer
+                                .bracket_ranges(pair_start..close_end)
+                                .into_iter()
+                                .flatten()
+                                .any(|(open, close)| {
+                                    open == (pair_start..selection.start)
+                                        && close == (selection.start..close_end)
+                                });
+
+                            if is_delimiter_pair {
+                                fallback_range = Some((pair_start, pair.end.len()));
+                            }
                         }
                     }
 
