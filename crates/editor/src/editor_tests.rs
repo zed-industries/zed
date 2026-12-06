@@ -18888,6 +18888,8 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_python(
     cx.set_state(indoc! {r#"
         if"ˇ": pass
         x = f"ˇ"
+        y = f'{"ˇ"}'
+        z = rb"ˇ"
         x = """ˇ"""
         x = "ˇ"
     "#});
@@ -18896,7 +18898,9 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_python(
     });
     cx.assert_editor_state(indoc! {r#"
         ifˇ: pass
-        x = fˇ"
+        x = ˇ
+        y = f'{ˇ}'
+        z = ˇ
         x = ˇ
         x = ˇ
     "#});
@@ -18917,6 +18921,26 @@ async fn test_always_treat_brackets_as_autoclosed_delete_at_offset_zero(cx: &mut
         editor.backspace(&Default::default(), window, cx);
     });
     cx.assert_editor_state("ˇ\"\"");
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_long_line(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let tsx_language = languages::language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(tsx_language), cx));
+
+    let padding = " ".repeat(40_000);
+    cx.set_state(&format!("const s = \"ˇ\";{padding}0;"));
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&format!("const s = ˇ;{padding}0;"));
 }
 
 #[gpui::test]

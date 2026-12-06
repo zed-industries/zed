@@ -2086,10 +2086,7 @@ impl Editor {
                             continue;
                         }
 
-                        // Restrict the `pair_start` fallback to symmetric pairs so asymmetric
-                        // prefix pairs (e.g. Python's `f"`) do not match trailing letters of
-                        // adjacent identifiers or keywords like `if""`.
-                        if !enabled && (fallback_range.is_some() || pair.start != pair.end) {
+                        if !enabled && fallback_range.is_some() {
                             continue;
                         }
 
@@ -2112,36 +2109,16 @@ impl Editor {
                             return selection;
                         }
 
-                        let enabled_at_start = buffer
-                            .language_scope_at(pair_start)
-                            .and_then(|start_scope| {
-                                start_scope
-                                    .brackets()
-                                    .find(|(candidate, _)| {
-                                        candidate.close
-                                            && candidate.start == pair.start
-                                            && candidate.end == pair.end
-                                    })
-                                    .map(|(_, start_enabled)| start_enabled)
-                            })
-                            .unwrap_or(false);
-
-                        if enabled_at_start {
-                            let close_end = selection.start + pair.end.len();
-                            // A quote at the start of a string fragment (e.g. in a TSX template)
-                            // sits outside `@string` as content, so require actual delimiter tokens.
-                            let is_delimiter_pair = buffer
-                                .bracket_ranges(pair_start..close_end)
-                                .into_iter()
-                                .flatten()
-                                .any(|(open, close)| {
-                                    open == (pair_start..selection.start)
-                                        && close == (selection.start..close_end)
-                                });
-
-                            if is_delimiter_pair {
-                                fallback_range = Some((pair_start, pair.end.len()));
-                            }
+                        let close_end = selection.start + pair.end.len();
+                        // Disabled pairs at the caret (e.g. quotes inside `@string`) only qualify
+                        // when the surrounding characters match actual syntax delimiter tokens.
+                        if is_autoclose_delimiter_pair(
+                            &buffer,
+                            pair_start,
+                            selection.start,
+                            close_end,
+                        ) {
+                            fallback_range = Some((pair_start, pair.end.len()));
                         }
                     }
 
@@ -3185,4 +3162,67 @@ impl EntityInputHandler for Editor {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         self.expects_character_input
     }
+}
+
+fn is_autoclose_delimiter_pair(
+    buffer: &MultiBufferSnapshot,
+    pair_start: MultiBufferOffset,
+    caret: MultiBufferOffset,
+    close_end: MultiBufferOffset,
+) -> bool {
+    let buffer_ranges = buffer.range_to_buffer_ranges(pair_start..close_end);
+    let [(buffer_snapshot, buffer_range, _)] = buffer_ranges.as_slice() else {
+        return false;
+    };
+
+    let pair_start_offset = buffer_range.start.0;
+    let close_end_offset = buffer_range.end.0;
+    if close_end_offset - pair_start_offset != close_end - pair_start {
+        return false;
+    }
+    let caret_offset = pair_start_offset + (caret - pair_start);
+
+    let mut matches = buffer_snapshot.matches(pair_start_offset..close_end_offset, |grammar| {
+        grammar.brackets_config.as_ref().map(|config| &config.query)
+    });
+    let configs: Vec<_> = matches
+        .grammars()
+        .iter()
+        .map(|grammar| grammar.brackets_config.as_ref())
+        .collect();
+
+    while let Some(mat) = matches.peek() {
+        let Some(Some(config)) = configs.get(mat.grammar_index) else {
+            matches.advance();
+            continue;
+        };
+        if config
+            .patterns
+            .get(mat.pattern_index)
+            .is_some_and(|pattern| pattern.newline_only)
+        {
+            matches.advance();
+            continue;
+        }
+
+        let mut open = None;
+        let mut close = None;
+        for capture in mat.captures {
+            if capture.index == config.open_capture_ix {
+                open = Some(capture.node.byte_range());
+            } else if capture.index == config.close_capture_ix {
+                close = Some(capture.node.byte_range());
+            }
+        }
+
+        if open == Some(pair_start_offset..caret_offset)
+            && close == Some(caret_offset..close_end_offset)
+        {
+            return true;
+        }
+
+        matches.advance();
+    }
+
+    false
 }
