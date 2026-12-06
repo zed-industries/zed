@@ -1444,7 +1444,7 @@ enum InputModality {
     Touch,
 }
 
-const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
 
 #[derive(Clone, Copy)]
 struct CachedGlyph {
@@ -1455,7 +1455,8 @@ struct CachedGlyph {
 /// Foreground-only cache for glyph raster bounds and atlas tiles.
 ///
 /// Every entry in the cache is valid; the window clears it on scale-factor
-/// changes or when [`PlatformAtlas::take_was_cleared`] reports an atlas reset.
+/// changes or when [`PlatformAtlas::take_glyphs_invalidated`] reports that the
+/// atlas was cleared or glyph tiles were removed.
 struct WindowGlyphCache {
     entries: FxHashMap<RenderGlyphParams, CachedGlyph>,
 }
@@ -4225,9 +4226,6 @@ impl Window {
                 .as_mut()
                 .unwrap()
                 .clear_if_scale_factor_changed(self.scale_factor);
-            if self.sprite_atlas.take_was_cleared() {
-                self.glyph_cache.clear();
-            }
             if self.scale_factor != self.last_atlas_scale_factor && self.refreshing {
                 let scale_factor = self.scale_factor;
                 self.sprite_atlas.remove_where(&mut |key| match key {
@@ -4235,8 +4233,11 @@ impl Window {
                     AtlasKey::Svg(_) => true,
                     AtlasKey::Image(_) => false,
                 });
+                self.sprite_atlas.take_glyphs_invalidated();
                 self.glyph_cache.clear();
                 self.last_atlas_scale_factor = scale_factor;
+            } else if self.sprite_atlas.take_glyphs_invalidated() {
+                self.glyph_cache.clear();
             }
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
@@ -9729,20 +9730,18 @@ mod tests {
             borrow::Cow,
             sync::{
                 Arc,
-                atomic::{AtomicBool, AtomicUsize, Ordering},
+                atomic::{AtomicUsize, Ordering},
             },
         };
 
         struct CountingAtlas {
             inner: HeadlessAtlas,
             lookup_calls: AtomicUsize,
-            was_cleared: AtomicBool,
         }
 
         impl CountingAtlas {
             fn clear(&self) {
                 self.inner.remove_where(&mut |_| true);
-                self.was_cleared.store(true, Ordering::Release);
             }
         }
 
@@ -9768,9 +9767,8 @@ mod tests {
                 self.inner.texture_bytes(texture_id)
             }
 
-            fn take_was_cleared(&self) -> bool {
-                self.was_cleared.load(Ordering::Acquire)
-                    && self.was_cleared.swap(false, Ordering::AcqRel)
+            fn take_glyphs_invalidated(&self) -> bool {
+                self.inner.take_glyphs_invalidated()
             }
         }
 
@@ -9779,7 +9777,6 @@ mod tests {
         let counting_atlas = Arc::new(CountingAtlas {
             inner: HeadlessAtlas::default(),
             lookup_calls: AtomicUsize::new(0),
-            was_cleared: AtomicBool::new(false),
         });
         let atlas: Arc<dyn PlatformAtlas> = counting_atlas.clone();
         let mut cache = super::WindowGlyphCache::new();
@@ -9814,7 +9811,7 @@ mod tests {
         assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 1);
         assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 1);
         assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 1);
-        assert!(!atlas.take_was_cleared());
+        assert!(!atlas.take_glyphs_invalidated());
 
         for _ in 0..3 {
             let (empty_bounds, empty_tile) = cache
@@ -9827,8 +9824,8 @@ mod tests {
         assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 1);
 
         counting_atlas.clear();
-        assert!(atlas.take_was_cleared());
-        assert!(!atlas.take_was_cleared());
+        assert!(atlas.take_glyphs_invalidated());
+        assert!(!atlas.take_glyphs_invalidated());
         cache.clear();
         let (rechecked_bounds, rechecked_tile) = cache
             .resolve_glyph(visible_glyph.clone(), &text_system, &atlas)
@@ -12191,6 +12188,10 @@ mod tests {
                 .values()
                 .any(|tile| tile.texture_id == texture_id);
             if has_tile { self.texture_bytes } else { 0 }
+        }
+
+        fn take_glyphs_invalidated(&self) -> bool {
+            false
         }
 
         fn contains(&self, key: &AtlasKey) -> bool {

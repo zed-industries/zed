@@ -494,10 +494,9 @@ impl TextSystem {
         font_size: Pixels,
         line_height: Pixels,
     ) -> Pixels {
-        let ascent = self.ascent(font_id, font_size);
-        let descent = self.descent(font_id, font_size);
-        let padding_top = (line_height - ascent - descent) / 2.;
-        padding_top + ascent
+        self.read_metrics(font_id, |metrics| {
+            metrics.baseline_offset(font_size, line_height)
+        })
     }
 
     fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
@@ -750,11 +749,8 @@ impl WindowTextSystem {
         font_size: Pixels,
         line_height: Pixels,
     ) -> Pixels {
-        let metrics = self.font_metrics(font_id);
-        let ascent = metrics.ascent(font_size);
-        let descent = metrics.descent(font_size);
-        let padding_top = (line_height - ascent - descent) / 2.;
-        padding_top + ascent
+        self.font_metrics(font_id)
+            .baseline_offset(font_size, line_height)
     }
 
     /// Changes whenever fonts are added, which can change how any text is shaped.
@@ -1374,6 +1370,14 @@ impl FontMetrics {
     /// Returns the outer limits of the area that the font covers in pixels.
     pub fn bounding_box(&self, font_size: Pixels) -> Bounds<Pixels> {
         (self.bounding_box / self.units_per_em as f32 * font_size.0).map(px)
+    }
+
+    /// Returns the recommended baseline offset for the given font size and line height.
+    pub fn baseline_offset(&self, font_size: Pixels, line_height: Pixels) -> Pixels {
+        let ascent = self.ascent(font_size);
+        let descent = self.descent(font_size);
+        let padding_top = (line_height - ascent - descent) / 2.;
+        padding_top + ascent
     }
 }
 

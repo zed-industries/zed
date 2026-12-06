@@ -1,6 +1,5 @@
 use etagere::AtlasAllocator;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -13,8 +12,8 @@ use windows::Win32::Graphics::{
 };
 
 use gpui::{
-    AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
+    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
@@ -36,7 +35,7 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
 
 pub(crate) struct DirectXAtlas {
     state: Mutex<AtlasState<DirectXAtlasTextures>>,
-    was_cleared: AtomicBool,
+    glyphs_invalidated: AtlasInvalidationFlag,
 }
 
 struct DirectXAtlasTextures {
@@ -61,15 +60,17 @@ struct DirectXAtlasTexture {
 
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
+        let state = AtlasState::new(DirectXAtlasTextures {
+            device: device.clone(),
+            device_context: device_context.clone(),
+            monochrome_textures: Default::default(),
+            polychrome_textures: Default::default(),
+            subpixel_textures: Default::default(),
+        });
+        let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
-            state: Mutex::new(AtlasState::new(DirectXAtlasTextures {
-                device: device.clone(),
-                device_context: device_context.clone(),
-                monochrome_textures: Default::default(),
-                polychrome_textures: Default::default(),
-                subpixel_textures: Default::default(),
-            })),
-            was_cleared: AtomicBool::new(false),
+            state: Mutex::new(state),
+            glyphs_invalidated,
         }
     }
 
@@ -91,15 +92,13 @@ impl DirectXAtlas {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
-        let mut lock = self.state.lock();
-        lock.clear(|textures| {
+        self.state.lock().clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
         });
-        self.was_cleared.store(true, Ordering::Release);
     }
 }
 
@@ -126,8 +125,8 @@ impl PlatformAtlas for DirectXAtlas {
         self.state.lock().texture_bytes(texture_id)
     }
 
-    fn take_was_cleared(&self) -> bool {
-        self.was_cleared.load(Ordering::Acquire) && self.was_cleared.swap(false, Ordering::AcqRel)
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.glyphs_invalidated.take()
     }
 }
 

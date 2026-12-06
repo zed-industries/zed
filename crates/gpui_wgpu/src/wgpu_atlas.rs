@@ -1,20 +1,16 @@
 use anyhow::{Context as _, Result};
 use etagere::{AtlasAllocator, size2};
 use gpui::{
-    AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
+    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
+    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
 };
 use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
+use std::{borrow::Cow, ops, sync::Arc};
 #[cfg(not(target_family = "wasm"))]
-use std::time::Duration;
 use std::{
-    borrow::Cow,
-    ops,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
 use crate::WgpuContext;
@@ -52,7 +48,7 @@ struct ReclaimPollState {
 
 pub struct WgpuAtlas {
     state: Mutex<AtlasState<WgpuAtlasTextures>>,
-    was_cleared: AtomicBool,
+    glyphs_invalidated: AtlasInvalidationFlag,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -94,21 +90,23 @@ impl WgpuAtlas {
         color_texture_format: wgpu::TextureFormat,
     ) -> Self {
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        let state = AtlasState::new(WgpuAtlasTextures {
+            device,
+            queue,
+            max_texture_size,
+            color_texture_format,
+            storage: WgpuAtlasStorage::default(),
+            pending_uploads: FxHashMap::default(),
+            next_texture_generation: 0,
+            dropped_textures: false,
+            dropped_texture_count: 0,
+            #[cfg(not(target_family = "wasm"))]
+            reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
+        });
+        let glyphs_invalidated = state.glyphs_invalidated_flag();
         WgpuAtlas {
-            state: Mutex::new(AtlasState::new(WgpuAtlasTextures {
-                device,
-                queue,
-                max_texture_size,
-                color_texture_format,
-                storage: WgpuAtlasStorage::default(),
-                pending_uploads: FxHashMap::default(),
-                next_texture_generation: 0,
-                dropped_textures: false,
-                dropped_texture_count: 0,
-                #[cfg(not(target_family = "wasm"))]
-                reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
-            })),
-            was_cleared: AtomicBool::new(false),
+            state: Mutex::new(state),
+            glyphs_invalidated,
         }
     }
 
@@ -247,20 +245,17 @@ impl WgpuAtlas {
     /// Clears all cached textures and tiles, forcing them to be recreated.
     /// Use this for incremental recovery when the device is still valid.
     pub fn clear(&self) {
-        let mut lock = self.state.lock();
-        lock.clear(|textures| {
+        self.state.lock().clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
         });
-        self.was_cleared.store(true, Ordering::Release);
     }
 
     /// Handles device lost by clearing all textures and cached tiles.
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
-        let mut lock = self.state.lock();
-        lock.clear(|textures| {
+        self.state.lock().clear(|textures| {
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
@@ -273,7 +268,6 @@ impl WgpuAtlas {
                 textures.reclaim_poll = Arc::new(Mutex::new(ReclaimPollState::default()));
             }
         });
-        self.was_cleared.store(true, Ordering::Release);
     }
 }
 
@@ -342,8 +336,8 @@ impl PlatformAtlas for WgpuAtlas {
         self.state.lock().texture_bytes(texture_id)
     }
 
-    fn take_was_cleared(&self) -> bool {
-        self.was_cleared.load(Ordering::Acquire) && self.was_cleared.swap(false, Ordering::AcqRel)
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.glyphs_invalidated.take()
     }
 }
 
@@ -1081,6 +1075,18 @@ mod tests {
         if mono_replacement.texture_id == mono_keeper.texture_id {
             assert_ne!(mono_replacement.bounds.origin, mono_keeper.bounds.origin);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn clear_reports_glyphs_invalidated_once() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        assert!(!atlas.take_glyphs_invalidated());
+        atlas.clear();
+        assert!(atlas.take_glyphs_invalidated());
+        assert!(!atlas.take_glyphs_invalidated());
         Ok(())
     }
 }
