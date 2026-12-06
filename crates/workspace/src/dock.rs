@@ -1355,7 +1355,9 @@ impl Render for Dock {
             div()
                 .id("dock-panel")
                 .key_context(dispatch_context)
-                .track_focus(&self.focus_handle(cx))
+                // An open empty dock can receive focus. A closed dock must let
+                // focus recovery continue past it when its panel disappears.
+                .when(self.is_open, |dock| dock.track_focus(&self.focus_handle))
         }
     }
 }
@@ -1419,7 +1421,11 @@ impl Render for PanelButtons {
                     (action, icon_tooltip.into())
                 };
 
-                let focus_handle = dock.focus_handle(cx);
+                let focus_handle = if is_open {
+                    dock.focus_handle(cx)
+                } else {
+                    workspace.upgrade()?.read(cx).status_bar().focus_handle(cx)
+                };
                 let icon_label = entry.panel.icon_label(window, cx);
 
                 Some(
