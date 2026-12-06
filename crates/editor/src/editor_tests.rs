@@ -18954,6 +18954,53 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_tsx(cx: &m
 }
 
 #[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_pairs_tsx(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(
+            Some(languages::language(
+                "tsx",
+                tree_sitter_typescript::LANGUAGE_TSX.into(),
+            )),
+            cx,
+        );
+    });
+    cx.executor().run_until_parked();
+
+    // Empty string as a call argument: both quotes are removed.
+    cx.set_state(&r#"f("ˇ");"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"f(ˇ);"#);
+
+    // Empty block comment with a space-padded end: the whole comment is removed.
+    cx.set_state(&r#"/*ˇ */"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"ˇ"#);
+
+    // Empty string as JSX text content: both quotes are removed.
+    cx.set_state(&r#"<div>"ˇ"</div>"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"<div>ˇ</div>"#);
+
+    // Empty quotes inside a regex literal: both quotes are removed.
+    cx.set_state(&r#"/"ˇ"/"#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&r#"/ˇ/"#);
+}
+
+#[gpui::test]
 async fn test_auto_replace_emoji_shortcode(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
