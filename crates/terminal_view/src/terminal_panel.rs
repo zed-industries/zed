@@ -2668,7 +2668,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_pane_dimming_with_a_single_terminal_in_the_dock(cx: &mut TestAppContext) {
+    async fn test_pane_highlights_inside_the_terminal_dock(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         init_test(cx);
         cx.update_global::<SettingsStore, _>(|store, cx| {
@@ -2708,6 +2708,86 @@ mod tests {
                     .count();
                 assert_eq!(dimmed, usize::from(!focus_center));
             });
+        }
+
+        let terminal_focus =
+            terminal_panel.read_with(cx, |panel, cx| panel.active_pane.focus_handle(cx));
+        cx.update(|window, cx| terminal_focus.focus(window, cx));
+        cx.dispatch_action(SplitRight::default());
+        cx.condition(&terminal_panel, |panel, _| panel.center.panes().len() == 2)
+            .await;
+
+        for (border, opacity) in [(0., 1.), (3., 0.37), (3., 1.), (0., 0.37)] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                let settings = serde_json::json!({
+                    "active_panel_modifiers": { "border_size": border, "inactive_opacity": opacity },
+                    "active_pane_modifiers": { "border_size": 3, "inactive_opacity": 0.37 },
+                    "experimental.theme_overrides": {
+                        "editor.background": "#112233",
+                        "panel.background": "#776655",
+                        "border.selected": "#cc1122",
+                        "panel.focused_border": "#11cc22"
+                    }
+                });
+                store.set_user_settings(&settings.to_string(), cx).expect("valid modifier settings");
+            });
+            for focus_center in [false, true] {
+                let focus = if focus_center {
+                    &center
+                } else {
+                    &terminal_focus
+                };
+                cx.update(|window, cx| focus.focus(window, cx));
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert!(focus.contains_focused(window, cx));
+                    let panel = terminal_panel.read(cx);
+                    let point = panel
+                        .center
+                        .bounding_box_for_pane(&panel.center.first_pane())
+                        .expect("terminal split bounds")
+                        .center()
+                        .scale(window.scale_factor());
+                    let colors = cx.theme().colors();
+                    let pane_dim = colors.editor_background.opacity(1. - 0.37);
+                    let panel_dim = colors.panel_background_for_overlay().alpha(1. - opacity);
+                    let quads = window.painted_quads();
+                    let in_dock = quads.iter().filter(|quad| quad.bounds.contains(&point));
+                    let inner = border == 0. && opacity == 1.;
+                    assert_eq!(
+                        in_dock
+                            .clone()
+                            .any(|quad| quad.background.as_solid() == Some(pane_dim)),
+                        inner && focus_center
+                    );
+                    assert_eq!(
+                        in_dock
+                            .clone()
+                            .any(|quad| quad.border_color == colors.border_selected
+                                && quad.content_mask.bounds.size.height
+                                    == px(3.).scale(window.scale_factor())),
+                        inner && !focus_center
+                    );
+                    if opacity < 1. {
+                        assert_eq!(
+                            in_dock
+                                .clone()
+                                .filter(|quad| quad.background.as_solid() == Some(panel_dim))
+                                .count(),
+                            usize::from(focus_center)
+                        );
+                    }
+                    if border > 0. {
+                        assert_eq!(
+                            in_dock
+                                .clone()
+                                .any(|quad| quad.border_color == colors.panel_focused_border),
+                            !focus_center
+                        );
+                    }
+                });
+            }
         }
     }
 
