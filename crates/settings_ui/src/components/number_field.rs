@@ -620,7 +620,8 @@ impl<T: NumberFieldType> RenderOnce for NumberField<T> {
                     .child({
                         h_flex()
                             .min_w_16()
-                            .size_full()
+                            .w_full()
+                            .self_stretch()
                             .border_y_1()
                             .border_color(border_color)
                             .bg(bg_color)

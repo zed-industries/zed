@@ -69,7 +69,7 @@ fn run_example() {
                 })
             },
         )
-        .unwrap();
+        .detach_and_log_err(cx);
 
         bounds.origin.x += bounds.size.width;
 
@@ -86,12 +86,13 @@ fn run_example() {
                 })
             },
         )
-        .unwrap();
+        .detach_and_log_err(cx);
     });
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn main() {
+    env_logger::init();
     run_example();
 }
 

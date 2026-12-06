@@ -63,7 +63,7 @@ impl Render for SystemNotificationExample {
                     )))
                     .child(
                         button("dismiss", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                            cx.dismiss_system_notification(NOTIFICATION_TAG);
+                            cx.dismiss_system_notification(NOTIFICATION_TAG).detach();
                             this.status = "Dismissed the notification".into();
                             cx.notify();
                         })),
@@ -137,7 +137,7 @@ fn run_example() {
             },
             move |_, _| view,
         )
-        .expect("failed to open system notifications example window");
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

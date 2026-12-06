@@ -23,6 +23,11 @@ use settings::{
 };
 use util::ResultExt as _;
 
+/// Default size in bytes of a terminal tool command's output sent to the agent
+/// when no head/tail line selection was requested. Overridable via the
+/// `terminal_output_limit_bytes` agent setting.
+pub const DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES: u64 = 16 * 1024;
+
 pub use crate::agent_profile::*;
 pub use crate::user_agents_md::{UserAgentsMd, UserAgentsMdState, init as init_user_agents_md};
 
@@ -248,8 +253,10 @@ pub struct AgentSettings {
     pub message_editor_min_lines: usize,
     pub show_turn_stats: bool,
     pub show_merge_conflict_indicator: bool,
+    pub auto_generate_thread_titles: bool,
     pub tool_permissions: ToolPermissions,
     pub sandbox_permissions: SandboxPermissions,
+    pub terminal_output_limit_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -326,7 +333,7 @@ pub fn language_model_to_selection(
                         .default_effort_level()
                         .map(|effort| effort.value.to_string())
                 }),
-            speed: current.speed.filter(|_| model.supports_fast_mode()),
+            speed: current.speed.filter(|speed| model.supports_speed(*speed)),
         },
         None => LanguageModelSelection {
             provider,
@@ -442,10 +449,9 @@ pub struct SandboxPermissions {
     /// Persistently run agent terminal commands outside the OS sandbox. This is
     /// the model-facing "off switch": when set, the sandboxed terminal tool is
     /// not exposed and the system prompt omits the sandbox section, so the
-    /// model uses the plain `terminal` tool (on Windows, WSL sandbox setup is
-    /// skipped). Distinct from the model-requested `unsandboxed: true` escape
-    /// approved "once" or "for this thread", which keeps the sandboxed
-    /// tool/prompt in place — see `agent::sandboxing`.
+    /// model uses the plain `terminal` tool. Distinct from the model-requested
+    /// `unsandboxed: true` escape approved "once" or "for this thread", which
+    /// keeps the sandboxed tool/prompt in place — see `agent::sandboxing`.
     pub allow_unsandboxed: bool,
     /// Directory subtree grants, each paired with the canonical
     /// (symlink-resolved) target established when the grant was approved.
@@ -454,10 +460,6 @@ pub struct SandboxPermissions {
     /// that contain potentially confusable Unicode characters (homoglyphs,
     /// invisible characters, or bidirectional overrides). Enabled by default.
     pub warn_confusable_unicode: bool,
-    /// Whether to warn (Windows/WSL only) when a sandbox grant targets a file on
-    /// a Windows-hosted (DrvFs) filesystem, whose sandbox-integrity guarantees
-    /// are weaker than a distro-native filesystem. Enabled by default.
-    pub warn_ntfs_grants: bool,
 }
 
 impl Default for SandboxPermissions {
@@ -470,8 +472,6 @@ impl Default for SandboxPermissions {
             write_paths: Vec::new(),
             // The confusable-Unicode warning is a safety net, so it defaults on.
             warn_confusable_unicode: true,
-            // The weaker-guarantee warning for Windows-hosted grants defaults on.
-            warn_ntfs_grants: true,
         }
     }
 }
@@ -844,8 +844,12 @@ impl Settings for AgentSettings {
             message_editor_min_lines: agent.message_editor_min_lines.unwrap(),
             show_turn_stats: agent.show_turn_stats.unwrap(),
             show_merge_conflict_indicator: agent.show_merge_conflict_indicator.unwrap(),
+            auto_generate_thread_titles: agent.auto_generate_thread_titles.unwrap(),
             tool_permissions: compile_tool_permissions(agent.tool_permissions),
             sandbox_permissions: compile_sandbox_permissions(agent.sandbox_permissions),
+            terminal_output_limit_bytes: agent
+                .terminal_output_limit_bytes
+                .unwrap_or(DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         }
     }
 }
@@ -870,7 +874,7 @@ fn compile_sandbox_permissions(
                 let Ok(resolved) = util::paths::normalize_lexically(&resolved) else {
                     continue;
                 };
-                settings::GrantedWritePath::resolved_on_fs(requested, resolved, entry.on_windows_fs)
+                settings::GrantedWritePath::resolved(requested, resolved)
             }
             None => settings::GrantedWritePath::from_requested(requested),
         };
@@ -889,7 +893,6 @@ fn compile_sandbox_permissions(
         allow_unsandboxed: content.allow_unsandboxed.unwrap_or(false),
         write_paths,
         warn_confusable_unicode: content.warn_confusable_unicode.unwrap_or(true),
-        warn_ntfs_grants: content.warn_ntfs_grants.unwrap_or(true),
     }
 }
 
@@ -1021,6 +1024,33 @@ mod tests {
     use serde_json::json;
     use settings::{ToolPermissionMode, ToolPermissionsContent};
     use std::path::PathBuf;
+
+    #[gpui::test]
+    fn test_terminal_output_limit_bytes_defaults(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            let settings = AgentSettings::get_global(cx);
+            assert_eq!(
+                settings.terminal_output_limit_bytes,
+                DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_terminal_output_limit_bytes_user_override(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut store = SettingsStore::test(cx);
+            store.update_user_settings(cx, |content| {
+                let agent = content.agent.get_or_insert_with(Default::default);
+                agent.terminal_output_limit_bytes = Some(4096);
+            });
+            cx.set_global(store);
+            let settings = AgentSettings::get_global(cx);
+            assert_eq!(settings.terminal_output_limit_bytes, 4096);
+        });
+    }
 
     #[test]
     fn test_parse_auto_compact_threshold() {

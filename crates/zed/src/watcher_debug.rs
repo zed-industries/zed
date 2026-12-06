@@ -9,7 +9,9 @@ use language::{LineEnding, language_settings::SoftWrap};
 use release_channel::AppVersion;
 use serde::Serialize;
 use std::{
+    cell::Cell,
     collections::{HashSet, VecDeque},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -26,6 +28,7 @@ actions!(
 );
 
 pub fn init(app_state: Arc<AppState>, cx: &mut App) {
+    let opening = Rc::new(Cell::new(false));
     cx.on_action(move |_: &DebugFilesystemWatching, cx| {
         if let Some(existing) = cx
             .windows()
@@ -41,22 +44,39 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
             return;
         }
 
+        // The window isn't listed in `cx.windows()` until the open task runs.
+        if opening.replace(true) {
+            return;
+        }
+
         let app_state = app_state.clone();
-        cx.open_window(
+        let display_id = cx.active_display().map(|display| display.id());
+        let open_window = cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions::default()),
-                window_bounds: Some(WindowBounds::centered(size(px(1000.), px(700.)), cx)),
+                window_bounds: Some(WindowBounds::centered(
+                    display_id,
+                    size(px(1000.), px(700.)),
+                    cx,
+                )),
+                display_id,
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title("Debug Filesystem Watching");
                 let view = cx.new(|cx| WatcherDebug::new(app_state, window, cx));
                 window.activate_window();
                 view.focus_handle(cx).focus(window, cx);
                 view
             },
-        )
-        .log_err();
+        );
+        let opening = opening.clone();
+        cx.spawn(async move |_| {
+            let result = open_window.await;
+            opening.set(false);
+            result.log_err();
+        })
+        .detach();
     });
 }
 
@@ -401,7 +421,7 @@ impl WatcherDebug {
         let watcher = recording.snapshot();
         let worktree_scan_exclusions = worktree_exclusions(&self.app_state, cx);
         let zed_version = AppVersion::global(cx).to_string();
-        let os_name = client::telemetry::os_name();
+        let os_name = client::telemetry::os_name(cx);
         let directory = std::env::home_dir().unwrap_or_default();
         let path = cx.prompt_for_new_path(&directory, Some("filesystem-watcher.json"));
         let fs = self.app_state.fs.clone();
@@ -518,6 +538,22 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Timelike};
     use fs::fs_watcher::OsWatcherKind;
+
+    fn only_watcher_debug_window(cx: &gpui::TestAppContext) -> gpui::WindowHandle<WatcherDebug> {
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let mut windows = cx
+                .windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<WatcherDebug>());
+            let window = windows.next().expect("diagnostics window should open");
+            assert!(
+                windows.next().is_none(),
+                "only one diagnostics window should open"
+            );
+            window
+        })
+    }
 
     #[test]
     fn formats_local_times_event_names_and_plain_paths() {
@@ -749,12 +785,7 @@ mod tests {
             init(app_state, cx);
             cx.dispatch_action(&DebugFilesystemWatching);
         });
-        let window = cx.update(|cx| {
-            cx.windows()
-                .into_iter()
-                .find_map(|window| window.downcast::<WatcherDebug>())
-                .unwrap()
-        });
+        let window = only_watcher_debug_window(cx);
         fs.write(&root.join("event.txt"), b"first").await.unwrap();
         cx.executor().advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
@@ -822,35 +853,34 @@ mod tests {
         cx.update(|cx| {
             let app_state = AppState::test(cx);
             init(app_state, cx);
-            cx.dispatch_action(&DebugFilesystemWatching);
         });
-        let window = cx.update(|cx| {
-            cx.windows()
-                .into_iter()
-                .find_map(|window| window.downcast::<WatcherDebug>())
-                .expect("diagnostics window should open")
-        });
+        let host = cx.add_window(|_, _| gpui::Empty);
+        host.update(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(DebugFilesystemWatching), cx);
+            window.dispatch_action(Box::new(DebugFilesystemWatching), cx);
+        })
+        .expect("host window should exist");
+        let window = only_watcher_debug_window(cx);
         let view = window
             .update(cx, |view, _, cx| {
                 assert!(view.recording.is_some());
                 cx.weak_entity()
             })
             .expect("diagnostics window should exist");
-        cx.update(|cx| cx.dispatch_action(&DebugFilesystemWatching));
-        cx.update(|cx| {
-            assert_eq!(
-                cx.windows()
-                    .into_iter()
-                    .filter(|window| window.downcast::<WatcherDebug>().is_some())
-                    .count(),
-                1
-            );
-        });
+        cx.dispatch_action(host.into(), DebugFilesystemWatching);
+        assert_eq!(only_watcher_debug_window(cx), window);
         window
             .update(cx, |_, window, _| window.remove_window())
             .expect("diagnostics window should close");
         cx.run_until_parked();
         assert!(view.upgrade().is_none());
+
+        cx.dispatch_action(host.into(), DebugFilesystemWatching);
+        let reopened = only_watcher_debug_window(cx);
+        assert_ne!(reopened, window);
+        reopened
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("reopened diagnostics window should close");
     }
 
     #[gpui::test]
@@ -865,12 +895,7 @@ mod tests {
             init(app_state, cx);
             cx.dispatch_action(&DebugFilesystemWatching);
         });
-        let window = cx.update(|cx| {
-            cx.windows()
-                .into_iter()
-                .find_map(|window| window.downcast::<WatcherDebug>())
-                .unwrap()
-        });
+        let window = only_watcher_debug_window(cx);
 
         window.update(cx, |view, _, cx| view.save(cx)).unwrap();
         assert!(cx.did_prompt_for_new_path());
@@ -889,7 +914,10 @@ mod tests {
         cx.run_until_parked();
         let json: serde_json::Value = serde_json::from_str(&fs.load(&path).await.unwrap()).unwrap();
         assert_eq!(json["zed_version"], "1.2.3+dev.test");
-        assert_eq!(json["os_name"], client::telemetry::os_name());
+        assert_eq!(
+            json["os_name"],
+            cx.update(|cx| client::telemetry::os_name(cx))
+        );
         let os_version = cx
             .background_executor
             .spawn(async { client::telemetry::os_version() })
