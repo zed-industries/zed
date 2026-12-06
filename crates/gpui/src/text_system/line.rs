@@ -525,6 +525,32 @@ impl WrappedLine {
     }
 }
 
+#[derive(Default)]
+struct DecorationCursor {
+    index: usize,
+    bytes: Range<usize>,
+}
+
+impl DecorationCursor {
+    // Glyphs can visit successive style runs in either direction on a mixed-script line.
+    fn seek<'a>(&mut self, runs: &'a [DecorationRun], byte: usize) -> Option<&'a DecorationRun> {
+        while byte < self.bytes.start {
+            self.index -= 1;
+            self.bytes.start -= runs[self.index].len as usize;
+        }
+        while let Some(run) = runs.get(self.index) {
+            self.bytes.end = self.bytes.start + run.len as usize;
+            if byte < self.bytes.end {
+                return Some(run);
+            }
+            self.bytes.start = self.bytes.end;
+            self.index += 1;
+        }
+        self.bytes.end = usize::MAX;
+        None
+    }
+}
+
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -547,9 +573,8 @@ fn paint_line(
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
-        let mut decoration_runs = decoration_runs.iter();
+        let mut style = DecorationCursor::default();
         let mut wraps = wrap_boundaries.iter().peekable();
-        let mut run_end = 0;
         let mut color = black();
         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
@@ -595,7 +620,7 @@ fn paint_line(
                             underline_style,
                             window,
                         );
-                        if glyph.index < run_end {
+                        if style.bytes.contains(&glyph.index) {
                             underline_origin.x = origin.x;
                             underline_origin.y += line_height;
                         } else {
@@ -613,7 +638,7 @@ fn paint_line(
                             glyph_origin.x - strikethrough_origin.x,
                             strikethrough_style,
                         );
-                        if glyph.index < run_end {
+                        if style.bytes.contains(&glyph.index) {
                             strikethrough_origin.x = origin.x;
                             strikethrough_origin.y += line_height;
                         } else {
@@ -637,26 +662,16 @@ fn paint_line(
                 let mut finished_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> =
                     None;
                 let mut finished_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
-                if glyph.index >= run_end {
-                    let mut style_run = decoration_runs.next();
-
-                    // ignore style runs that apply to a partial glyph
-                    while let Some(run) = style_run {
-                        if glyph.index < run_end + (run.len as usize) {
-                            break;
-                        }
-                        run_end += run.len as usize;
-                        style_run = decoration_runs.next();
-                    }
-
-                    if let Some(style_run) = style_run {
-                        let style_run_start = run_end;
+                if !style.bytes.contains(&glyph.index) {
+                    if let Some(style_run) = style.seek(decoration_runs, glyph.index) {
                         if let Some((_, underline_style, underline_range)) = &mut current_underline
                         {
                             if style_run.underline.as_ref() != Some(underline_style) {
                                 finished_underline = current_underline.take();
                             } else {
-                                underline_range.end = style_run_start + style_run.len as usize;
+                                underline_range.start =
+                                    underline_range.start.min(style.bytes.start);
+                                underline_range.end = underline_range.end.max(style.bytes.end);
                             }
                         }
                         if let Some(run_underline) = style_run.underline.as_ref() {
@@ -667,7 +682,7 @@ fn paint_line(
                                     thickness: run_underline.thickness,
                                     wavy: run_underline.wavy,
                                 },
-                                style_run_start..style_run_start + style_run.len as usize,
+                                style.bytes.clone(),
                             ));
                         }
                         if let Some((_, strikethrough_style)) = &mut current_strikethrough
@@ -689,10 +704,8 @@ fn paint_line(
                             ));
                         }
 
-                        run_end += style_run.len as usize;
                         color = style_run.color;
                     } else {
-                        run_end = layout.len;
                         finished_underline = current_underline.take();
                         finished_strikethrough = current_strikethrough.take();
                     }
@@ -811,9 +824,8 @@ fn paint_line_background(
     cx: &mut App,
 ) -> Result<()> {
     window.paint_layer(|window| {
-        let mut decoration_runs = decoration_runs.iter();
+        let mut style = DecorationCursor::default();
         let mut wraps = wrap_boundaries.iter().peekable();
-        let mut run_end = 0;
         let mut current_background: Option<(Point<Pixels>, Hsla)> = None;
         let text_system = cx.text_system().clone();
         let mut glyph_origin = point(
@@ -852,7 +864,7 @@ fn paint_line_background(
                             },
                             *background_color,
                         ));
-                        if glyph.index < run_end {
+                        if style.bytes.contains(&glyph.index) {
                             background_origin.x = origin.x;
                             background_origin.y += line_height;
                         } else {
@@ -874,19 +886,8 @@ fn paint_line_background(
                 }
 
                 let mut finished_background: Option<(Point<Pixels>, Hsla)> = None;
-                if glyph.index >= run_end {
-                    let mut style_run = decoration_runs.next();
-
-                    // ignore style runs that apply to a partial glyph
-                    while let Some(run) = style_run {
-                        if glyph.index < run_end + (run.len as usize) {
-                            break;
-                        }
-                        run_end += run.len as usize;
-                        style_run = decoration_runs.next();
-                    }
-
-                    if let Some(style_run) = style_run {
+                if !style.bytes.contains(&glyph.index) {
+                    if let Some(style_run) = style.seek(decoration_runs, glyph.index) {
                         if let Some((_, background_color)) = &mut current_background
                             && style_run.background_color.as_ref() != Some(background_color)
                         {
@@ -898,9 +899,7 @@ fn paint_line_background(
                                 run_background,
                             ));
                         }
-                        run_end += style_run.len as usize;
                     } else {
-                        run_end = layout.len;
                         finished_background = current_background.take();
                     }
                 }
@@ -976,6 +975,28 @@ mod tests {
         ShapedRun, Styled, TestAppContext, TextRun, Underline, canvas, font, hsla,
     };
     use std::rc::Rc;
+
+    #[test]
+    fn test_decoration_in_visual_order() {
+        let runs = [2, 0, 4, 1].map(|len| DecorationRun {
+            len,
+            color: black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        let mut cursor = DecorationCursor::default();
+        for (byte, expected) in [
+            (6, Some(1)),
+            (3, Some(4)),
+            (0, Some(2)),
+            (7, None),
+            (2, Some(4)),
+        ] {
+            assert_eq!(cursor.seek(&runs, byte).map(|run| run.len), expected);
+            assert!(cursor.bytes.contains(&byte));
+        }
+    }
 
     /// Helper: build a ShapedLine from glyph descriptors without the platform text system.
     /// Each glyph is described as (byte_index, x_position).
