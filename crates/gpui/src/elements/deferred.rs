@@ -351,4 +351,146 @@ mod tests {
         cx.simulate_click(point(px(150.), px(50.)), Modifiers::none());
         assert_eq!(clicks.get(), 1, "the clipped area should not block clicks");
     }
+
+    struct DeferredCachedChild {
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for DeferredCachedChild {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size(px(100.)).child("child")
+        }
+    }
+
+    /// A cached view that draws `child`, itself cached, in a popover.
+    struct DeferredCachedParent {
+        child: Entity<DeferredCachedChild>,
+    }
+
+    impl Render for DeferredCachedParent {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(deferred(
+                anchored().child(
+                    div().size(px(100.)).child(
+                        self.child
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    ),
+                ),
+            ))
+        }
+    }
+
+    struct DeferredCachedRoot {
+        parent: Entity<DeferredCachedParent>,
+        child: Entity<DeferredCachedChild>,
+        parent_cached: bool,
+        ticks: usize,
+    }
+
+    impl Render for DeferredCachedRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let content = if self.parent_cached {
+                self.parent
+                    .clone()
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .child(deferred(
+                        anchored().child(
+                            div().size(px(100.)).child(
+                                self.child
+                                    .clone()
+                                    .cached(StyleRefinement::default().size_full()),
+                            ),
+                        ),
+                    ))
+                    .into_any_element()
+            };
+            div()
+                .size_full()
+                .child(format!("tick {}", self.ticks))
+                .child(content)
+        }
+    }
+
+    /// A cached view drawn in a deferred element of a cached parent is built
+    /// again with its parent, as it would be outside a deferred draw. Its
+    /// recorded ranges went stale on the frames its parent was reused, and
+    /// replaying them panicked in `LineLayoutCache::reuse_layouts` or
+    /// `Scene::replay`.
+    #[gpui::test]
+    fn test_cached_view_in_deferred_draw_rebuilds_with_reused_parent(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            let child = cx.new(|_| DeferredCachedChild {
+                renders: renders.clone(),
+            });
+            let parent = cx.new(|_| DeferredCachedParent {
+                child: child.clone(),
+            });
+            DeferredCachedRoot {
+                parent,
+                child,
+                parent_cached: true,
+                ticks: 0,
+            }
+        });
+        let (parent, child) = cx.update(|_, cx| {
+            let root = root.read(cx);
+            (root.parent.clone(), root.child.clone())
+        });
+        let draw =
+            |cx: &mut crate::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        let tick = |cx: &mut crate::VisualTestContext| {
+            cx.update(|_, cx| {
+                root.update(cx, |root, cx| {
+                    root.ticks += 1;
+                    cx.notify();
+                })
+            });
+            draw(cx);
+        };
+        draw(cx);
+
+        for round in 0..3 {
+            // The parent, and with it its deferred draw, is reused.
+            tick(cx);
+            let before = renders.get();
+            cx.update(|_, cx| parent.update(cx, |_, cx| cx.notify()));
+            draw(cx);
+            assert_eq!(
+                renders.get(),
+                before + 1,
+                "round {round}: the child is built again with its parent"
+            );
+
+            tick(cx);
+            let before = renders.get();
+            cx.update(|_, cx| child.update(cx, |_, cx| cx.notify()));
+            draw(cx);
+            assert_eq!(
+                renders.get(),
+                before + 1,
+                "round {round}: the child changed"
+            );
+        }
+
+        // Deferred under a view that is not cached, the child keeps its cache.
+        cx.update(|_, cx| {
+            root.update(cx, |root, cx| {
+                root.parent_cached = false;
+                cx.notify();
+            })
+        });
+        draw(cx);
+        let before = renders.get();
+        for _ in 0..3 {
+            tick(cx);
+        }
+        assert_eq!(renders.get(), before, "an unchanged child reuses its cache");
+    }
 }
