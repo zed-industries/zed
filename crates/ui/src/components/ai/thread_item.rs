@@ -348,6 +348,8 @@ impl RenderOnce for ThreadItem {
         };
 
         let title = self.title;
+        let tooltip_title = title.clone();
+        let has_title_slot = self.title_slot.is_some();
         let highlight_positions = self.highlight_positions;
 
         let title_label = if let Some(title_slot) = self.title_slot {
@@ -400,10 +402,7 @@ impl RenderOnce for ThreadItem {
         let has_timestamp = !self.timestamp.is_empty();
         let timestamp = self.timestamp;
 
-        let show_tooltip = matches!(
-            self.status,
-            AgentThreadStatus::Error | AgentThreadStatus::WaitingForConfirmation
-        );
+        let show_tooltip = !has_title_slot;
 
         let linked_worktrees: Vec<ThreadItemWorktreeInfo> = self
             .worktrees
@@ -609,26 +608,32 @@ impl RenderOnce for ThreadItem {
             })
             .when(show_tooltip, |this| {
                 let status = self.status;
-                this.tooltip(Tooltip::element(move |_, _| match status {
-                    AgentThreadStatus::Error => h_flex()
+                this.tooltip(Tooltip::element(move |_, _| {
+                    v_flex()
                         .gap_1()
-                        .child(
-                            Icon::new(IconName::Close)
-                                .size(IconSize::Small)
-                                .color(Color::Error),
-                        )
-                        .child(Label::new("Thread has an Error"))
-                        .into_any_element(),
-                    AgentThreadStatus::WaitingForConfirmation => h_flex()
-                        .gap_1()
-                        .child(
-                            Icon::new(IconName::Warning)
-                                .size(IconSize::Small)
-                                .color(Color::Warning),
-                        )
-                        .child(Label::new("Waiting for Confirmation"))
-                        .into_any_element(),
-                    _ => gpui::Empty.into_any_element(),
+                        .child(Label::new(tooltip_title.clone()))
+                        .child(match status {
+                            AgentThreadStatus::Error => h_flex()
+                                .gap_1()
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .size(IconSize::Small)
+                                        .color(Color::Error),
+                                )
+                                .child(Label::new("Thread has an Error"))
+                                .into_any_element(),
+                            AgentThreadStatus::WaitingForConfirmation => h_flex()
+                                .gap_1()
+                                .child(
+                                    Icon::new(IconName::Warning)
+                                        .size(IconSize::Small)
+                                        .color(Color::Warning),
+                                )
+                                .child(Label::new("Waiting for Confirmation"))
+                                .into_any_element(),
+                            _ => gpui::Empty.into_any_element(),
+                        })
+                        .into_any_element()
                 }))
             })
             .when_some(self.on_click, |this, on_click| this.on_click(on_click))
