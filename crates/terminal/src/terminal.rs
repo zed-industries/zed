@@ -36,6 +36,7 @@ use util::{ResultExt as _, paths::PathStyle, truncate_and_trailoff};
 use std::os::unix::process::ExitStatusExt;
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     cmp::{self, min},
     fmt::{self, Display, Formatter},
     ops::{BitOr, BitOrAssign, Deref, Range as StdRange},
@@ -494,7 +495,7 @@ pub struct Content {
     pub display_offset: usize,
     pub columns: usize,
     pub screen_lines: usize,
-    pub selection_text: Option<String>,
+    selection_text: OnceCell<Option<String>>,
     pub selection: Option<SelectionRange>,
     pub cursor: Cursor,
     pub cursor_char: char,
@@ -1971,6 +1972,15 @@ impl Terminal {
 
     pub fn last_content(&self) -> &Content {
         &self.last_content
+    }
+
+    /// The selected text as of the first call after the latest sync, which locks the terminal.
+    /// Sync doesn't build it, since copying a large selection on every frame is slow.
+    pub fn selection_text(&self) -> Option<&str> {
+        self.last_content
+            .selection_text
+            .get_or_init(|| selection_text(&self.term.lock_unfair()))
+            .as_deref()
     }
 
     pub fn set_cursor_shape(&mut self, cursor_shape: SettingsCursorShape) {
@@ -5024,7 +5034,7 @@ mod tests {
                 );
                 terminal.last_content = make_content(&term, &terminal.last_content);
             }
-            assert_eq!(terminal.last_content.selection_text.as_deref(), Some("old"));
+            assert_eq!(terminal.selection_text(), Some("old"));
             terminal.events.push_back(InternalEvent::Copy(None));
             terminal
                 .events
@@ -5042,7 +5052,7 @@ mod tests {
             assert_eq!(terminal.last_content.terminal_bounds, bounds);
             assert_eq!(terminal.viewport_lines(), bounds.num_lines());
             assert!(terminal.matches.is_empty());
-            assert!(terminal.last_content.selection_text.is_none());
+            assert!(terminal.selection_text().is_none());
             assert!(terminal.events.is_empty());
             assert!(
                 !terminal
@@ -5053,6 +5063,24 @@ mod tests {
             );
         });
         assert_eq!(terminal.entity_id(), entity_id);
+    }
+
+    #[gpui::test]
+    async fn test_selection_text_is_built_on_demand(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"one two");
+        terminal.update_in(cx, |terminal, window, cx| {
+            assert_eq!(terminal.selection_text(), None);
+            let range = Range::new(Point::new(0, 0), Point::new(0, 2));
+            terminal.set_selection(Some(Selection::simple_range(range)));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            assert!(terminal.last_content.selection_text.get().is_none());
+            terminal.write_output(b"\rten", cx);
+            assert_eq!(terminal.selection_text(), Some("ten"));
+            terminal.write_output(b"\rsix", cx);
+            assert_eq!(terminal.selection_text(), Some("ten"));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            assert_eq!(terminal.selection_text(), Some("six"));
+        });
     }
 
     #[gpui::test]
