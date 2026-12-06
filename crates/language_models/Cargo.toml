@@ -73,6 +73,7 @@ x_ai = { workspace = true, features = ["schemars"] }
 x_ai_subscribed.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 client = { workspace = true, features = ["test-support"] }
 clock = { workspace = true, features = ["test-support"] }
 cloud_llm_client.workspace = true
