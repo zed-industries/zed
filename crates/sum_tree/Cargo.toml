@@ -23,6 +23,7 @@ log.workspace = true
 env_logger.workspace = true
 rand.workspace = true
 proptest.workspace = true
+proptest-derive.workspace = true
 
 [features]
 test-support = ["proptest"]
