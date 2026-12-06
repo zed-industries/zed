@@ -9,6 +9,14 @@ Welcome to Zed, a high-performance, multiplayer code editor from the creators of
 
 ### Installation
 
+#### Windows (Scoop — YOLO Mode Build)
+
+Install this Windows build directly with [Scoop](https://scoop.sh/) using the [Scoop manifest](./scoop/zed-yolo.json):
+
+```powershell
+scoop install https://raw.githubusercontent.com/MANICX100/zed/yolo-mode/scoop/zed-yolo.json
+```
+
 On macOS, Linux, and Windows you can [download Zed directly](https://zed.dev/download) or install Zed via your local package manager ([macOS](https://zed.dev/docs/installation#macos)/[Linux](https://zed.dev/docs/linux#installing-via-a-package-manager)/[Windows](https://zed.dev/docs/windows#package-managers)).
 
 Other platforms are not yet available:
