@@ -494,8 +494,7 @@ pub fn theme_colors_refinement(
             .and_then(|color| try_parse_color(color).ok())
             .or(panel_background
                 .zip(element_hover)
-                .map(|(panel_bg, hover_bg)| panel_bg.blend(hover_bg))
-                .map(ensure_opaque)),
+                .map(|(background, hover)| ensure_opaque(background).blend(hover))),
         pane_focused_border: this
             .pane_focused_border
             .as_ref()
