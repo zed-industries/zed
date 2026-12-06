@@ -490,6 +490,8 @@ struct ModelEntry {
     max_context_length: Option<u64>,
     #[serde(default)]
     capabilities: Option<ModelCapabilities>,
+    #[serde(default)]
+    internal: Option<bool>,
 }
 
 #[derive(Default, Debug, Clone, Deserialize)]
@@ -530,13 +532,15 @@ pub async fn list_models(
             .data
             .into_iter()
             // Skip models that cannot be used with the chat completions API,
-            // such as embeddings, moderation and OCR models.
+            // such as embeddings, moderation and OCR models, and models that
+            // aren't meant for public use.
             .filter(|entry| {
-                entry
-                    .capabilities
-                    .as_ref()
-                    .and_then(|capabilities| capabilities.completion_chat)
-                    .unwrap_or(true)
+                !entry.internal.unwrap_or(false)
+                    && entry
+                        .capabilities
+                        .as_ref()
+                        .and_then(|capabilities| capabilities.completion_chat)
+                        .unwrap_or(true)
             })
             .map(|entry| {
                 // For models that are known, the curated configuration is
