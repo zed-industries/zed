@@ -808,6 +808,11 @@ impl MarkdownPreviewView {
         self.scroll_handle.offset()
     }
 
+    #[cfg(test)]
+    pub(crate) fn scroll_bounds(&self) -> gpui::Bounds<Pixels> {
+        self.scroll_handle.bounds()
+    }
+
     /// Scrolls so the line at the top of `editor` is at the top of the preview.
     pub fn sync_to_editor_scroll_position(
         &mut self,

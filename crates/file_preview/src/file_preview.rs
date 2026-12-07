@@ -499,9 +499,12 @@ impl<P: FilePreview> Render for FilePreviewView<P> {
             .size_full()
             .children(self.preview.clone());
 
+        // `min_h_0` lets the tab shrink to the room the pane's toolbar leaves: by default a
+        // flex item can't get shorter than its content, which the halves of Split make tall.
         h_flex()
             .key_context("FilePreviewView")
             .size_full()
+            .min_h_0()
             .on_action(cx.listener(|this, _: &ShowText, window, cx| {
                 this.set_mode(ViewMode::Text, window, cx)
             }))

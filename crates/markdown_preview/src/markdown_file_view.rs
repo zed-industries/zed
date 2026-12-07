@@ -100,7 +100,8 @@ mod tests {
     use file_preview::ViewMode;
     use fs::FakeFs;
     use gpui::{
-        App, BorrowAppContext as _, Entity, Focusable as _, TestAppContext, WindowHandle, point, px,
+        App, AppContext as _, BorrowAppContext as _, Context, Entity, EventEmitter, Focusable as _,
+        IntoElement, Render, Styled as _, TestAppContext, Window, WindowHandle, div, point, px,
     };
     use language::Point;
     use project::{Project, ProjectPath};
@@ -109,7 +110,10 @@ mod tests {
     use util::path;
     use util::rel_path::rel_path;
     use workspace::item::{Item as _, ItemHandle, SerializableItem as _};
-    use workspace::{AppState, MultiWorkspace, Workspace, WorkspaceId};
+    use workspace::{
+        AppState, MultiWorkspace, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
+        Workspace, WorkspaceId,
+    };
 
     use super::MarkdownFileView;
 
@@ -386,6 +390,64 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(cx.read(|cx| preview.read(cx).scroll_offset().y) < px(0.));
+    }
+
+    /// A toolbar row as tall as the ones the pane shows above an item in the app.
+    struct ToolbarRow;
+
+    impl EventEmitter<ToolbarItemEvent> for ToolbarRow {}
+
+    impl Render for ToolbarRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().h(px(40.))
+        }
+    }
+
+    impl ToolbarItemView for ToolbarRow {
+        fn set_active_pane_item(
+            &mut self,
+            _: Option<&dyn ItemHandle>,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> ToolbarItemLocation {
+            ToolbarItemLocation::PrimaryLeft
+        }
+    }
+
+    #[gpui::test]
+    async fn test_rendering_fits_below_the_toolbar(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) = markdown_workspace(cx).await;
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                let row = cx.new(|_| ToolbarRow);
+                let toolbar = workspace.read(cx).active_pane().read(cx).toolbar().clone();
+                toolbar.update(cx, |toolbar, cx| toolbar.add_item(row, window, cx));
+            })
+            .unwrap();
+        let view = open_view(cx, &project, &multi_workspace, "a.md").await;
+        let editor_bottom = cx.read(|cx| {
+            let editor = view.read(cx).editor().read(cx);
+            editor.last_bounds().unwrap().bottom()
+        });
+
+        for mode in [ViewMode::Split, ViewMode::Rendered] {
+            multi_workspace
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| view.set_mode(mode, window, cx))
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let preview = cx.read(|cx| view.read(cx).preview().unwrap().clone());
+            let preview_bottom = cx.read(|cx| preview.read(cx).scroll_bounds().bottom());
+            assert_eq!(preview_bottom, editor_bottom, "{mode:?}");
+            if mode == ViewMode::Split {
+                let split_editor_bottom = cx.read(|cx| {
+                    let editor = view.read(cx).editor().read(cx);
+                    editor.last_bounds().unwrap().bottom()
+                });
+                assert_eq!(split_editor_bottom, editor_bottom, "the editor's half");
+            }
+        }
     }
 
     #[gpui::test]
