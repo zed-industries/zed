@@ -1,8 +1,8 @@
-((comment) @content
+((comment) @injection.content
   (#set! injection.language "comment"))
 
-((scissors) @content
-  (#set! "language" "diff"))
+((diff) @injection.content
+  (#set! injection.language "diff"))
 
-((rebase_command) @content
-  (#set! "language" "git_rebase"))
+((rebase_command) @injection.content
+  (#set! injection.language "git_rebase"))

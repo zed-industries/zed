@@ -1,36 +1,46 @@
 (subject) @markup.heading
 
-(path) @string.special.path
+[
+  (comment)
+  (generated_comment)
+] @comment
 
-(branch) @string.special.symbol
+(title) @tag
 
-(commit) @constant
+(filepath) @string.special.path
 
-(item) @markup.link.url
+((branch) @string.special.symbol
+  (#not-match? @string.special.symbol "^[0-9a-f]{7,40}$"))
 
-(header) @tag
+((branch) @constant
+  (#match? @constant "^[0-9a-f]{7,40}$"))
 
-(comment) @comment
+(new) @diff.plus
 
-(change
-  kind: "new file" @diff.plus)
+(deleted) @diff.minus
 
-(change
-  kind: "deleted" @diff.minus)
+[
+  (modified)
+  (typechange)
+] @diff.delta
 
-(change
-  kind: "modified" @diff.delta)
+(renamed) @diff.delta.moved
 
-(change
-  kind: "renamed" @diff.delta.moved)
+(token) @variable.other.member
 
-(trailer
-  key: (trailer_key) @variable.other.member
-  value: (trailer_value) @string)
+((trailer
+  (value) @markup.link.url)
+  (#match? @markup.link.url "^#[0-9]+$"))
+
+((trailer
+  (value) @string)
+  (#not-match? @string "^#[0-9]+$"))
+
+(breaking_change
+  (value) @string)
 
 [
   ":"
-  "="
-  "->"
-  (scissors)
+  (arrow)
+  (scissor)
 ] @punctuation.delimiter

@@ -396,6 +396,49 @@ mod tests {
     use std::sync::Arc;
     use util::rel_path::rel_path;
 
+    #[test]
+    fn test_git_commit_diff_injection_below_scissors() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use tree_sitter::StreamingIterator as _;
+
+        let grammar = tree_sitter_gitcommit::LANGUAGE.into();
+        let query = tree_sitter::Query::new(
+            &grammar,
+            include_str!("../../grammars/src/gitcommit/injections.scm"),
+        )?;
+        let patch = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
+        let message = format!(
+            "Rename file\n\n# ------------------------ >8 ------------------------\n{patch}"
+        );
+
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&grammar)?;
+        let tree = parser
+            .parse(&message, None)
+            .context("parsing commit message")?;
+        let mut cursor = tree_sitter::QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), message.as_bytes());
+        let mut injected_diffs = Vec::new();
+        while let Some(matched) = matches.next() {
+            if query
+                .property_settings(matched.pattern_index)
+                .iter()
+                .any(|property| {
+                    property.key.as_ref() == "injection.language"
+                        && property.value.as_deref() == Some("diff")
+                })
+            {
+                for capture in matched.captures() {
+                    if query.capture_names()[capture.index as usize] == "injection.content" {
+                        injected_diffs.push(capture.node.utf8_text(message.as_bytes())?);
+                    }
+                }
+            }
+        }
+        assert_eq!(injected_diffs, [patch]);
+        Ok(())
+    }
+
     #[gpui::test]
     fn test_env_files_are_not_shell_scripts(cx: &mut App) {
         let settings_store = SettingsStore::test(cx);
