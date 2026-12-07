@@ -36,7 +36,7 @@ use gpui::{
 use http_client::{BlockedHttpClient, FakeHttpClient};
 use language::{
     Buffer, FakeLspAdapter, LanguageConfig, LanguageMatcher, LanguageRegistry, LineEnding,
-    OffsetRangeExt, Point, PointUtf16,
+    OffsetRangeExt, Point, PointUtf16, json_lang,
     language_settings::{AllLanguageSettings, ConfiguredLanguageServer, LanguageSettings},
 };
 use lsp::{
@@ -1564,6 +1564,108 @@ async fn test_remote_lsp_data_dropped_with_buffer(
     cx.executor().run_until_parked();
     lsp_store.update(cx, |lsp_store, _| {
         assert!(lsp_store.current_lsp_data(buffer_id).is_none());
+    });
+}
+
+#[gpui::test]
+async fn test_remote_set_language_for_buffer_moves_buffer_to_new_language_servers(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code"), json!({ "main.rs": "fn main() {}" }))
+        .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+
+    cx.update_entity(&project, |project, _| {
+        project.languages().add(rust_lang());
+        project.languages().add(json_lang());
+    });
+    let (mut rust_servers, mut json_servers) = server_cx.update(|cx| {
+        let languages = headless.read(cx).languages.clone();
+        languages.add(rust_lang());
+        languages.add(json_lang());
+        (
+            languages.register_fake_lsp(
+                "Rust",
+                FakeLspAdapter {
+                    name: "rust-analyzer",
+                    ..FakeLspAdapter::default()
+                },
+            ),
+            languages.register_fake_lsp(
+                "JSON",
+                FakeLspAdapter {
+                    name: "json-language-server",
+                    ..FakeLspAdapter::default()
+                },
+            ),
+        )
+    });
+    cx.run_until_parked();
+
+    let worktree_id = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code"), true, cx)
+        })
+        .await
+        .unwrap()
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    cx.run_until_parked();
+
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("main.rs")), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let mut rust_server = rust_servers.next().await.unwrap();
+    let uri = lsp::Uri::from_file_path(path!("/code/main.rs")).unwrap();
+    let opened = rust_server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .await;
+    assert_eq!(opened.text_document.uri, uri);
+
+    let json = project
+        .read_with(cx, |project, _| {
+            project.languages().language_for_name("JSON")
+        })
+        .await
+        .unwrap();
+    project.update(cx, |project, cx| {
+        project.set_language_for_buffer(&buffer, json, cx);
+    });
+    cx.run_until_parked();
+
+    let closed = rust_server
+        .receive_notification::<lsp::notification::DidCloseTextDocument>()
+        .now_or_never()
+        .expect("the old language's server should close the buffer");
+    assert_eq!(closed.text_document.uri, uri);
+
+    let mut json_server = json_servers
+        .next()
+        .now_or_never()
+        .flatten()
+        .expect("the new language's server should start");
+    let opened = json_server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .now_or_never()
+        .expect("the new language's server should open the buffer");
+    assert_eq!(opened.text_document.uri, uri);
+
+    let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+    server_cx.read(|cx| {
+        let buffer = headless
+            .read(cx)
+            .buffer_store
+            .read(cx)
+            .get(buffer_id)
+            .unwrap();
+        assert_eq!(buffer.read(cx).language().unwrap().name(), "JSON");
     });
 }
 

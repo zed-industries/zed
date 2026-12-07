@@ -256,6 +256,7 @@ messages!(
     (RefreshFoldingRanges, Background),
     (RefreshDocumentSymbols, Background),
     (RegisterBufferWithLanguageServers, Background),
+    (SetLanguageForBuffer, Background),
     (RejoinChannelBuffers, Foreground),
     (RejoinChannelBuffersResponse, Foreground),
     (RejoinRemoteProjects, Foreground),
@@ -617,6 +618,7 @@ request_messages!(
     (SyncExtensions, SyncExtensionsResponse),
     (InstallExtension, Ack),
     (RegisterBufferWithLanguageServers, Ack),
+    (SetLanguageForBuffer, Ack),
     (GitShow, GitCommitDetails),
     (
         GitCreateArchiveCheckpoint,
@@ -851,6 +853,7 @@ entity_messages!(
     GetProcesses,
     CancelLanguageServerWork,
     RegisterBufferWithLanguageServers,
+    SetLanguageForBuffer,
     GitShow,
     GitReset,
     GitDeleteBranch,

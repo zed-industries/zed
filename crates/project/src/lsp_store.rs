@@ -5224,6 +5224,7 @@ impl LspStore {
         client.add_entity_request_handler(Self::handle_on_type_formatting);
         client.add_entity_request_handler(Self::handle_apply_additional_edits_for_completion);
         client.add_entity_request_handler(Self::handle_register_buffer_with_language_servers);
+        client.add_entity_request_handler(Self::handle_set_language_for_buffer);
         client.add_entity_request_handler(Self::handle_rename_project_entry);
         client.add_entity_request_handler(Self::handle_pull_workspace_diagnostics);
         client.add_entity_request_handler(Self::handle_lsp_get_completions);
@@ -6104,6 +6105,28 @@ impl LspStore {
                 buffer: buffer_handle.clone(),
                 new_language: None,
             });
+        }
+    }
+
+    pub(crate) fn select_language_for_buffer(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        new_language: Arc<Language>,
+        cx: &mut Context<Self>,
+    ) {
+        buffer.update(cx, |buffer, _| {
+            buffer.set_content_language_detection_enabled(false);
+        });
+        let language_name = new_language.name();
+        self.set_language_for_buffer(buffer, new_language, cx);
+
+        if let Some((upstream_client, project_id)) = self.upstream_client() {
+            let request = upstream_client.request(proto::SetLanguageForBuffer {
+                project_id,
+                buffer_id: buffer.read(cx).remote_id().to_proto(),
+                language_name: language_name.to_proto(),
+            });
+            cx.background_spawn(request).detach_and_log_err(cx);
         }
     }
 
@@ -11751,6 +11774,27 @@ impl LspStore {
         Ok(proto::ApplyCodeActionResponse {
             transaction: Some(project_transaction),
         })
+    }
+
+    async fn handle_set_language_for_buffer(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::SetLanguageForBuffer>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        let buffer_id = BufferId::new(envelope.payload.buffer_id)?;
+        let (buffer, language) = this.read_with(&cx, |this, cx| {
+            let buffer = this.buffer_store().read(cx).get_existing(buffer_id)?;
+            anyhow::Ok((
+                buffer,
+                this.languages
+                    .language_for_name(&envelope.payload.language_name),
+            ))
+        })?;
+        let language = language.await?;
+        this.update(&mut cx, |this, cx| {
+            this.select_language_for_buffer(&buffer, language, cx);
+        });
+        Ok(proto::Ack {})
     }
 
     async fn handle_register_buffer_with_language_servers(

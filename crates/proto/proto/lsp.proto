@@ -900,6 +900,12 @@ message RegisterBufferWithLanguageServers {
   repeated LanguageServerSelector only_servers = 3;
 }
 
+message SetLanguageForBuffer {
+  uint64 project_id = 1;
+  uint64 buffer_id = 2;
+  string language_name = 3;
+}
+
 enum FormatTrigger {
   Save = 0;
   Manual = 1;
