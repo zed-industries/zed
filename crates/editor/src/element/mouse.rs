@@ -21,9 +21,12 @@ use crate::{
     CURSORS_VISIBLE_FOR, ColumnarMode, DisplayDiffHunk, DisplayPoint, DisplayRow, Editor,
     EditorSettings, EditorSnapshot, GutterHoverButton, HoveredCursor, JumpData,
     PhantomDiffReviewIndicator, SelectPhase, Selection, SelectionDragState,
-    display_map::ToDisplayPoint, editor_settings::DoubleClickInMultibuffer,
-    hover_popover::hover_at, inlays::inlay_hints::HintTarget, mouse_context_menu,
-    scroll::ScrollPixelOffset,
+    display_map::ToDisplayPoint,
+    editor_settings::DoubleClickInMultibuffer,
+    hover_popover::hover_at,
+    inlays::inlay_hints::HintTarget,
+    mouse_context_menu,
+    scroll::{ScrollAmount, ScrollPixelOffset},
 };
 
 impl EditorElement {
@@ -536,6 +539,19 @@ impl EditorElement {
                                 gpui::ScrollDelta::Lines(lines) => {
                                     //Not trackpad
                                     point(lines.x * glyph_width, lines.y * line_height)
+                                }
+
+                                gpui::ScrollDelta::Pages(pages) => {
+                                    let text_size = position_map.text_hitbox.size;
+                                    let visible_line_count =
+                                        (text_size.height / line_height) as f64;
+                                    let visible_column_count =
+                                        (text_size.width / glyph_width) as f64;
+                                    let lines =
+                                        ScrollAmount::Page(pages.y).lines(visible_line_count);
+                                    let columns = ScrollAmount::PageWidth(pages.x)
+                                        .columns(visible_column_count);
+                                    point(columns as f32 * glyph_width, lines as f32 * line_height)
                                 }
                             };
 
@@ -1237,6 +1253,42 @@ mod tests {
         test::editor_test_context::EditorTestContext,
     };
     use gpui::{Modifiers, TestAppContext};
+
+    #[gpui::test]
+    async fn test_page_scroll_delta_scrolls_by_visible_lines(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        cx.set_state(&format!("ˇ{}", "line\n".repeat(500)));
+        cx.run_until_parked();
+
+        let (text_bounds, line_height) = cx.update_editor(|editor, _, _| {
+            let position_map = editor
+                .last_position_map
+                .as_ref()
+                .expect("editor should have been laid out");
+            (position_map.text_hitbox.bounds, position_map.line_height)
+        });
+        let visible_line_count = (text_bounds.size.height / line_height) as f64;
+        assert!(visible_line_count > 2.0);
+
+        let scroll_pages = |pages: f32, cx: &mut EditorTestContext| {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: text_bounds.center(),
+                delta: ScrollDelta::Pages(point(0., pages)),
+                modifiers: Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+            cx.run_until_parked();
+            cx.update_editor(|editor, window, cx| editor.snapshot(window, cx).scroll_position().y)
+        };
+
+        // A full page keeps one line of the previous page visible, like `PageDown`.
+        let page = (visible_line_count - 1.0).trunc();
+        assert_eq!(scroll_pages(-1., &mut cx), page);
+        assert_eq!(scroll_pages(-1., &mut cx), page * 2.0);
+        assert_eq!(scroll_pages(1., &mut cx), page);
+    }
 
     #[gpui::test]
     async fn test_mouse_drag_preserves_pending_sticky_header_autoscroll(cx: &mut TestAppContext) {

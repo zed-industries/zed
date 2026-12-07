@@ -2963,7 +2963,11 @@ impl Terminal {
             TouchPhase::Moved => {
                 let old_offset = (self.scroll_px / line_height) as i32;
 
-                self.scroll_px += e.delta.pixel_delta(line_height).y * scroll_multiplier;
+                self.scroll_px += e
+                    .delta
+                    .pixel_delta(line_height, self.last_content.terminal_bounds.bounds.size)
+                    .y
+                    * scroll_multiplier;
 
                 let new_offset = (self.scroll_px / line_height) as i32;
 

@@ -659,8 +659,10 @@ impl WebWindowInner {
             let modifiers = modifiers_from_wheel_event(mouse_event, this.is_mac);
 
             let delta_mode = event.delta_mode();
-            let delta = if delta_mode == 1 {
+            let delta = if delta_mode == web_sys::WheelEvent::DOM_DELTA_LINE {
                 ScrollDelta::Lines(point(-event.delta_x() as f32, -event.delta_y() as f32))
+            } else if delta_mode == web_sys::WheelEvent::DOM_DELTA_PAGE {
+                ScrollDelta::Pages(point(-event.delta_x() as f32, -event.delta_y() as f32))
             } else {
                 ScrollDelta::Pixels(point(
                     px(-event.delta_x() as f32),

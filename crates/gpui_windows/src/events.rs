@@ -578,11 +578,10 @@ impl WindowsWindowInner {
         } else {
             match mouse_wheel_settings.wheel_scroll_lines.get() {
                 // "Scroll one screen at a time" reports WHEEL_PAGESCROLL (u32::MAX) instead of a
-                // line count. GPUI has no page-based scroll delta, so approximate a page with the
-                // window's height.
-                WHEEL_PAGESCROLL => ScrollDelta::Pixels(Point {
-                    x: px(0.0),
-                    y: self.state.logical_size.get().height * wheel_notches,
+                // line count.
+                WHEEL_PAGESCROLL => ScrollDelta::Pages(Point {
+                    x: 0.0,
+                    y: wheel_notches,
                 }),
                 wheel_scroll_lines => ScrollDelta::Lines(Point {
                     x: 0.0,

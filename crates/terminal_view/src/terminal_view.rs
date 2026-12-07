@@ -773,8 +773,11 @@ impl TerminalView {
         let terminal_content = self.terminal.read(cx).last_content();
 
         if self.block_below_cursor.is_some() && terminal_content.display_offset == 0 {
-            let line_height = terminal_content.terminal_bounds.line_height;
-            let y_delta = event.delta.pixel_delta(line_height).y;
+            let terminal_bounds = &terminal_content.terminal_bounds;
+            let y_delta = event
+                .delta
+                .pixel_delta(terminal_bounds.line_height, terminal_bounds.bounds.size)
+                .y;
             if y_delta < Pixels::ZERO || self.scroll_top > Pixels::ZERO {
                 self.scroll_top = cmp::max(
                     Pixels::ZERO,

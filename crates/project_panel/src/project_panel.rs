@@ -8028,7 +8028,10 @@ impl Render for ProjectPanel {
                                         let base_handle = &state.base_handle;
                                         let current_offset = base_handle.offset();
                                         let max_offset = base_handle.max_offset();
-                                        let delta = event.delta.pixel_delta(window.line_height());
+                                        let delta = event.delta.pixel_delta(
+                                            window.line_height(),
+                                            base_handle.bounds().size,
+                                        );
                                         let new_offset = (current_offset + delta)
                                             .clamp(&max_offset.neg(), &Point::default());
 

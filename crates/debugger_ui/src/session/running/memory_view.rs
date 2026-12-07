@@ -233,7 +233,14 @@ impl MemoryView {
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .on_scroll(cx.listener(|this, evt: &ScrollEvent, window, _| {
             let mut view_state = this.view_state();
-            let delta = evt.delta.pixel_delta(window.line_height());
+            let viewport_size = view_state
+                .scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .size;
+            let delta = evt.delta.pixel_delta(window.line_height(), viewport_size);
             let current_offset = view_state.scroll_handle.offset();
             view_state
                 .set_offset(current_offset.apply_along(Axis::Vertical, |offset| offset + delta.y));
