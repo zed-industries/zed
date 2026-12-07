@@ -353,7 +353,12 @@ craneLib.buildPackage (
           runHook preInstall
 
           pushd crates/zed
-          sed -i "s/package.metadata.bundle-nightly/package.metadata.bundle/" Cargo.toml
+          bundle_table='^[[:blank:]]*\[package\.metadata\.bundle-nightly\]'
+          if ! grep -q "$bundle_table" Cargo.toml; then
+            echo "Missing [package.metadata.bundle-nightly] in crates/zed/Cargo.toml" >&2
+            exit 1
+          fi
+          sed -i "s/$bundle_table/[package.metadata.bundle]/" Cargo.toml
           export CARGO_BUNDLE_SKIP_BUILD=true
           app_path="$(cargo bundle --package zed --format osx --profile $CARGO_PROFILE | xargs)"
           popd

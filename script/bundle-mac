@@ -69,6 +69,11 @@ echo "Using macOS SDK $sdk_version at $SDKROOT (deployment target 12.0)"
 # Get release channel
 pushd crates/zed
 channel=$(<RELEASE_CHANNEL)
+bundle_table="^[[:blank:]]*\[package\.metadata\.bundle-${channel}\]"
+if [[ "$channel" == *[!a-zA-Z0-9_-]* ]] || ! grep -q "$bundle_table" Cargo.toml; then
+    echo "Missing [package.metadata.bundle-${channel}] in crates/zed/Cargo.toml" >&2
+    exit 1
+fi
 export ZED_RELEASE_CHANNEL="${channel}"
 popd
 
@@ -117,17 +122,14 @@ fi
 cargo --config .cargo/bundle-config.toml build ${build_flag} ${remote_server_features} --package remote_server --target $target_triple
 
 echo "Creating application bundle"
-pushd crates/zed
-cp Cargo.toml Cargo.toml.backup
-sed \
-    -i.backup \
-    "s/package.metadata.bundle-${channel}/package.metadata.bundle/" \
-    Cargo.toml
-
-app_path=$(cargo bundle ${build_flag} --target $target_triple --package zed --format osx | xargs)
-
-mv Cargo.toml.backup Cargo.toml
-popd
+app_path=$(
+    set -e
+    cd crates/zed
+    cp Cargo.toml Cargo.toml.backup
+    trap 'mv Cargo.toml.backup Cargo.toml' EXIT
+    sed "s/$bundle_table/[package.metadata.bundle]/" Cargo.toml.backup > Cargo.toml
+    cargo bundle ${build_flag} --target "$target_triple" --package zed --format osx | xargs
+)
 echo "Bundled ${app_path}"
 
 # DocumentTypes.plist references CFBundleTypeIconFile "Document", so the bundle must contain Document.icns.
