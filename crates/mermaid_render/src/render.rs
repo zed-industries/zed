@@ -184,6 +184,7 @@ fn to_merman_config(theme: &MermaidTheme) -> Result<merman::SourcePresentationCo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::parse_svg;
     use assets::Assets;
 
     use super::render_to_svg as render_mermaid;
@@ -247,9 +248,7 @@ mod tests {
         "#;
         let theme = MermaidTheme::default();
         let svg = render_mermaid(source, &theme, &svg_renderer()).expect("render failed");
-        let mut options = usvg::Options::default();
-        options.fontdb_mut().load_system_fonts();
-        let tree = usvg::Tree::from_str(&svg, &options).expect("SVG parsing failed");
+        let tree = parse_svg(&svg);
 
         assert_eq!(text_font_size(tree.root(), "User"), Some(16.0));
         assert_eq!(text_font_size(tree.root(), "+String name"), Some(16.0));
@@ -277,9 +276,7 @@ mod tests {
         "#;
         let theme = MermaidTheme::default();
         let svg = render_mermaid(source, &theme, &svg_renderer()).expect("render failed");
-        let mut options = usvg::Options::default();
-        options.fontdb_mut().load_system_fonts();
-        let tree = usvg::Tree::from_str(&svg, &options).expect("SVG parsing failed");
+        let tree = parse_svg(&svg);
 
         assert!(tree.root().has_children(), "got: {svg}");
         assert!(
@@ -394,9 +391,7 @@ mod tests {
         let source = "stateDiagram-v2\n    [*] --> Teardown\n    Teardown : members kicked\n    Teardown : group deleted";
         let theme = MermaidTheme::default();
         let svg = render_mermaid(source, &theme, &svg_renderer()).expect("render failed");
-        let mut options = usvg::Options::default();
-        options.fontdb_mut().load_system_fonts();
-        let tree = usvg::Tree::from_str(&svg, &options).expect("SVG parsing failed");
+        let tree = parse_svg(&svg);
         let bounds = |expected_text| text_node(tree.root(), expected_text).abs_bounding_box();
 
         let first = bounds("members kicked");
@@ -417,9 +412,7 @@ mod tests {
             ..MermaidTheme::default()
         };
         let svg = render_mermaid(source, &theme, &svg_renderer()).expect("render failed");
-        let mut options = usvg::Options::default();
-        options.fontdb_mut().load_system_fonts();
-        let tree = usvg::Tree::from_str(&svg, &options).expect("SVG parsing failed");
+        let tree = parse_svg(&svg);
 
         for (label, light_ink) in [("First", true), ("A", false), ("B", false)] {
             let span = &text_node(tree.root(), label).chunks()[0].spans()[0];
@@ -442,11 +435,9 @@ mod tests {
     #[test]
     fn native_titles_are_bold_and_authored_label_spacing_is_preserved() {
         let theme = MermaidTheme::default();
-        let mut options = usvg::Options::default();
-        options.fontdb_mut().load_system_fonts();
         let render = |source| {
             let svg = render_mermaid(source, &theme, &svg_renderer()).expect("render failed");
-            usvg::Tree::from_str(&svg, &options).expect("SVG parsing failed")
+            parse_svg(&svg)
         };
 
         let class_diagram = render("classDiagram\n    class User");
@@ -497,9 +488,7 @@ mod tests {
         let source = "classDiagram\n    class A {\n        +e\u{301}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{30a}\n    }";
         let theme = MermaidTheme::default();
         let svg = render_mermaid(source, &theme, &svg_renderer()).expect("render failed");
-        let mut options = usvg::Options::default();
-        options.fontdb_mut().load_system_fonts();
-        let tree = usvg::Tree::from_str(&svg, &options).expect("SVG parsing failed");
+        let tree = parse_svg(&svg);
 
         assert_eq!(text_nodes(tree.root()).len(), 2);
         assert_eq!(clipped_group_count(tree.root()), 0);
