@@ -625,12 +625,9 @@ impl RenderOnce for ThreadItem {
             .when(show_tooltip, |this| {
                 this.tooltip(Tooltip::element(move |_, cx| {
                     let state = state.read(cx);
-
-                    v_flex()
-                        .gap_1()
-                        .child(Label::new(state.title.clone()))
-                        .child(match state.status {
-                            AgentThreadStatus::Error => h_flex()
+                    let status = match state.status {
+                        AgentThreadStatus::Error => Some(
+                            h_flex()
                                 .gap_1()
                                 .child(
                                     Icon::new(IconName::Close)
@@ -639,7 +636,9 @@ impl RenderOnce for ThreadItem {
                                 )
                                 .child(Label::new("Thread has an Error"))
                                 .into_any_element(),
-                            AgentThreadStatus::WaitingForConfirmation => h_flex()
+                        ),
+                        AgentThreadStatus::WaitingForConfirmation => Some(
+                            h_flex()
                                 .gap_1()
                                 .child(
                                     Icon::new(IconName::Warning)
@@ -648,8 +647,14 @@ impl RenderOnce for ThreadItem {
                                 )
                                 .child(Label::new("Waiting for Confirmation"))
                                 .into_any_element(),
-                            _ => gpui::Empty.into_any_element(),
-                        })
+                        ),
+                        _ => None,
+                    };
+
+                    v_flex()
+                        .gap_1()
+                        .children(status)
+                        .child(Label::new(state.title.clone()))
                         .into_any_element()
                 }))
             })
