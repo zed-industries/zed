@@ -1,8 +1,8 @@
 use anyhow::{Context as _, Result, ensure};
 use etagere::AtlasAllocator;
 use gpui::{
-    AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
+    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
+    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
@@ -40,14 +40,17 @@ impl Drop for MetalAtlasFrameGuard {
     }
 }
 
-pub struct MetalAtlas(Mutex<AtlasState<MetalAtlasTextures>>);
+pub struct MetalAtlas {
+    state: Mutex<AtlasState<MetalAtlasTextures>>,
+    glyphs_invalidated: AtlasInvalidationFlag,
+}
 
 impl MetalAtlas {
     pub(crate) fn new(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         supports_shared_storage: bool,
     ) -> Self {
-        MetalAtlas(Mutex::new(AtlasState::new(MetalAtlasTextures {
+        let state = AtlasState::new(MetalAtlasTextures {
             device,
             supports_shared_storage,
             monochrome_textures: AtlasTextureList::default(),
@@ -56,12 +59,17 @@ impl MetalAtlas {
             next_frame_id: 0,
             in_flight_frames: Vec::new(),
             pending_deallocations: Vec::new(),
-        })))
+        });
+        let glyphs_invalidated = state.glyphs_invalidated_flag();
+        MetalAtlas {
+            state: Mutex::new(state),
+            glyphs_invalidated,
+        }
     }
 
     pub(crate) fn begin_frame(self: &Arc<Self>) -> MetalAtlasFrameGuard {
         let frame = {
-            let mut lock = self.0.lock();
+            let mut lock = self.state.lock();
             lock.backend.next_frame_id = lock.backend.next_frame_id.saturating_add(1);
             let frame = lock.backend.next_frame_id;
             lock.backend.in_flight_frames.push(frame);
@@ -74,7 +82,7 @@ impl MetalAtlas {
     }
 
     pub(crate) fn finish_frame(&self, frame: u64) {
-        self.0.lock().backend.finish_frame(frame);
+        self.state.lock().backend.finish_frame(frame);
     }
 
     /// Returns the GPU texture backing `id`, or `None` once every tile in it
@@ -85,7 +93,7 @@ impl MetalAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
-        Some(self.0.lock().backend.texture(id)?.metal_texture.clone())
+        Some(self.state.lock().backend.texture(id)?.metal_texture.clone())
     }
 }
 
@@ -113,19 +121,23 @@ impl PlatformAtlas for MetalAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        self.state.lock().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.0.lock().remove(key);
+        self.state.lock().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.0.lock().remove_where(predicate);
+        self.state.lock().remove_where(predicate);
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.0.lock().texture_bytes(texture_id)
+        self.state.lock().texture_bytes(texture_id)
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.glyphs_invalidated.take()
     }
 }
 
@@ -625,7 +637,7 @@ mod tests {
         let Some(atlas) = create_atlas() else {
             return;
         };
-        let mut state = atlas.0.lock();
+        let mut state = atlas.state.lock();
         for (kind, short_bytes, short_error) in [
             (
                 AtlasTextureKind::Monochrome,
@@ -673,7 +685,7 @@ mod tests {
         let Some(atlas) = create_atlas() else {
             return Ok(());
         };
-        let mut state = atlas.0.lock();
+        let mut state = atlas.state.lock();
         for (kind, bytes_per_pixel) in [
             (AtlasTextureKind::Monochrome, 1),
             (AtlasTextureKind::Polychrome, 4),
@@ -904,7 +916,7 @@ mod tests {
         }
 
         let live_polychrome_textures = atlas
-            .0
+            .state
             .lock()
             .backend
             .polychrome_textures
