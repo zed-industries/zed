@@ -25,7 +25,7 @@ use crate::{
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, black, point, prelude::*, px, rems, size, transparent_black,
+    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1444,49 +1444,16 @@ enum InputModality {
     Touch,
 }
 
-/// What painting a glyph needs from the window, computed once per line by `paint_line`.
+/// What painting a glyph needs from the window, resolved lazily on the first visible
+/// non-emoji glyph and cached across the rest of a `paint_line` call.
 pub(crate) struct GlyphPaintState {
     content_mask: ContentMask<ScaledPixels>,
     can_use_subpixel_rendering: Option<bool>,
+    resolved_font: Option<(FontId, Pixels)>,
     subpixel_rendering: bool,
     raw_color: Option<Hsla>,
     color: Hsla,
     dilation: u8,
-}
-
-impl GlyphPaintState {
-    pub(crate) fn set_font(&mut self, font_id: FontId, font_size: Pixels, window: &Window) {
-        // Some platforms lock the window to read its background appearance, so it's read at
-        // most once per state, and only when the platform supports subpixel rendering.
-        let can_use_subpixel_rendering =
-            *self.can_use_subpixel_rendering.get_or_insert_with(|| {
-                window.platform_window.is_subpixel_rendering_supported()
-                    && window.platform_window.background_appearance()
-                        == WindowBackgroundAppearance::Opaque
-            });
-        self.subpixel_rendering = can_use_subpixel_rendering
-            && match window.text_rendering_mode.get() {
-                TextRenderingMode::PlatformDefault => window
-                    .text_system()
-                    .recommended_rendering_mode(font_id, font_size),
-                mode => mode,
-            } == TextRenderingMode::Subpixel;
-    }
-
-    pub(crate) fn set_color(&mut self, color: Hsla, window: &Window) {
-        if self.raw_color == Some(color) {
-            return;
-        }
-        self.raw_color = Some(color);
-        self.dilation = window.text_system().glyph_dilation_for_color(color);
-        self.color = color.opacity(window.element_opacity);
-    }
-
-    pub(crate) fn ensure_color(&mut self, default: Hsla, window: &Window) {
-        if self.raw_color.is_none() {
-            self.set_color(default, window);
-        }
-    }
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
@@ -5725,9 +5692,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let mut state = self.glyph_paint_state();
-        state.set_font(font_id, font_size, self);
-        state.set_color(color, self);
-        self.paint_glyph_with_state(&state, origin, font_id, glyph_id, font_size)
+        self.paint_glyph_with_state(&mut state, origin, font_id, glyph_id, font_size, color)
     }
 
     /// Captures what painting glyphs needs from the window, so that painting a line computes
@@ -5736,21 +5701,46 @@ impl Window {
         GlyphPaintState {
             content_mask: self.snapped_content_mask(),
             can_use_subpixel_rendering: None,
+            resolved_font: None,
             subpixel_rendering: false,
             raw_color: None,
-            color: black(),
+            color: Hsla::default(),
             dilation: 0,
         }
     }
 
     pub(crate) fn paint_glyph_with_state(
         &mut self,
-        state: &GlyphPaintState,
+        state: &mut GlyphPaintState,
         origin: Point<Pixels>,
         font_id: FontId,
         glyph_id: GlyphId,
         font_size: Pixels,
+        color: Hsla,
     ) -> Result<()> {
+        if state.resolved_font != Some((font_id, font_size)) {
+            state.resolved_font = Some((font_id, font_size));
+            // Some platforms lock the window to read its background appearance, so it's read at
+            // most once per state, and only when the platform supports subpixel rendering.
+            let can_use_subpixel_rendering =
+                *state.can_use_subpixel_rendering.get_or_insert_with(|| {
+                    self.platform_window.is_subpixel_rendering_supported()
+                        && self.platform_window.background_appearance()
+                            == WindowBackgroundAppearance::Opaque
+                });
+            state.subpixel_rendering = can_use_subpixel_rendering
+                && match self.text_rendering_mode.get() {
+                    TextRenderingMode::PlatformDefault => self
+                        .text_system()
+                        .recommended_rendering_mode(font_id, font_size),
+                    mode => mode,
+                } == TextRenderingMode::Subpixel;
+        }
+        if state.raw_color != Some(color) {
+            state.raw_color = Some(color);
+            state.dilation = self.text_system().glyph_dilation_for_color(color);
+            state.color = color.opacity(self.element_opacity);
+        }
         let scale_factor = self.scale_factor;
         let glyph_origin = origin.scale(scale_factor);
 

@@ -557,6 +557,7 @@ fn paint_line(
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
         let mut run_end = 0;
+        let mut color = black();
         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
         let mut glyph_state = window.glyph_paint_state();
@@ -586,7 +587,6 @@ fn paint_line(
                 .text_system()
                 .bounding_box(run.font_id, layout.font_size)
                 .size;
-            glyph_state.set_font(run.font_id, layout.font_size, window);
 
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x = anchor_x + (glyph.position.x - anchor_position);
@@ -606,6 +606,7 @@ fn paint_line(
                             underline_style,
                             window,
                         );
+                        glyph_state = window.glyph_paint_state();
                         if glyph.index < run_end {
                             underline_origin.x = origin.x;
                             underline_origin.y += line_height;
@@ -700,10 +701,9 @@ fn paint_line(
                         }
 
                         run_end += style_run.len as usize;
-                        glyph_state.set_color(style_run.color, window);
+                        color = style_run.color;
                     } else {
                         run_end = layout.len;
-                        glyph_state.ensure_color(black(), window);
                         finished_underline = current_underline.take();
                         finished_strikethrough = current_strikethrough.take();
                     }
@@ -721,6 +721,7 @@ fn paint_line(
                             &underline_style,
                             window,
                         );
+                        glyph_state = window.glyph_paint_state();
                     }
 
                     if let Some((mut strikethrough_origin, strikethrough_style)) =
@@ -754,11 +755,12 @@ fn paint_line(
                         )?;
                     } else {
                         window.paint_glyph_with_state(
-                            &glyph_state,
+                            &mut glyph_state,
                             glyph_origin + baseline_offset + vertical_offset,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
+                            color,
                         )?;
                     }
                 }
@@ -821,12 +823,15 @@ fn is_outside_content_mask(
     }
     if origin.y < mask.bottom() {
         let mut last_row_y = origin.y;
+        if last_row_y >= mask.top() {
+            return false;
+        }
         // Match paint_line's repeated += rounding instead of multiplying by len.
         for _ in wrap_boundaries {
             last_row_y += line_height;
-        }
-        if last_row_y >= mask.top() {
-            return false;
+            if last_row_y >= mask.top() {
+                return false;
+            }
         }
         let text_system = window.text_system();
         if !layout.runs.iter().all(|run| {
@@ -1813,6 +1818,12 @@ mod tests {
                         &mask,
                         window
                     ));
+                    assert_eq!(paint(origin, &plain, window), "[]");
+                    assert_eq!(
+                        window.next_frame.scene.len(),
+                        0,
+                        "culled line at {origin:?} must not open a paint layer"
+                    );
                 }
                 let mut painted_lines = 0;
                 for step in -40..=40 {
@@ -1827,6 +1838,92 @@ mod tests {
                 }
                 assert!(painted_lines > 0);
             });
+        });
+    }
+
+    #[test]
+    fn test_underline_handler_background_change_updates_subpixel_rendering() {
+        let mut cx = TestAppContext::build_with_text_system(
+            crate::TestDispatcher::new(0),
+            None,
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
+        );
+        test_underline_handler_at_scales(&mut cx, |window, cx| {
+            window
+                .platform_window
+                .as_test()
+                .unwrap()
+                .set_subpixel_rendering_supported(true);
+            window.set_background_appearance(crate::WindowBackgroundAppearance::Opaque);
+            cx.set_text_rendering_mode(crate::TextRenderingMode::Subpixel);
+
+            let line = ShapedLine {
+                layout: Arc::new(LineLayout {
+                    font_size: px(16.),
+                    width: px(16.),
+                    ascent: px(12.),
+                    descent: px(4.),
+                    runs: vec![ShapedRun {
+                        font_id: FontId(1),
+                        glyphs: [
+                            ShapedGlyph {
+                                id: GlyphId(1),
+                                position: point(px(0.), px(0.)),
+                                index: 0,
+                                is_emoji: false,
+                            },
+                            ShapedGlyph {
+                                id: GlyphId(2),
+                                position: point(px(8.), px(0.)),
+                                index: 1,
+                                is_emoji: false,
+                            },
+                        ]
+                        .into_iter()
+                        .collect(),
+                    }],
+                    len: 2,
+                }),
+                text: "AB".into(),
+                decoration_runs: smallvec::smallvec![
+                    DecorationRun {
+                        len: 1,
+                        color: black(),
+                        background_color: None,
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(black()),
+                            wavy: false,
+                        }),
+                        strikethrough: None,
+                    },
+                    DecorationRun {
+                        len: 1,
+                        color: black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    },
+                ],
+            };
+
+            window.next_frame.scene.clear();
+            line.paint_with_underline_handler(
+                point(px(4.), px(4.)),
+                px(20.),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+                |_, _, _, _, window| {
+                    window
+                        .set_background_appearance(crate::WindowBackgroundAppearance::Transparent);
+                },
+            )
+            .unwrap();
+
+            assert_eq!(window.next_frame.scene.subpixel_sprites.len(), 1);
+            assert_eq!(window.next_frame.scene.monochrome_sprites.len(), 1);
         });
     }
 
