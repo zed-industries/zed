@@ -10456,6 +10456,44 @@ outline: struct OutlineEntryExcerpt
         .await;
     }
 
+    fn select_outline(
+        outline_panel: &Entity<OutlinePanel>,
+        name: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        outline_panel.update_in(cx, |panel, window, cx| {
+            let entry = panel
+                .cached_entries
+                .iter()
+                .find(|entry| {
+                    matches!(
+                        &entry.entry,
+                        PanelEntry::Outline(OutlineEntry::Outline(outline))
+                            if outline.text == name
+                    )
+                })
+                .map(|entry| entry.entry.clone())
+                .expect("outline row should be visible");
+            panel.select_entry(entry, true, window, cx);
+        });
+    }
+
+    fn display_panel(
+        project: &Entity<Project>,
+        outline_panel: &Entity<OutlinePanel>,
+        cx: &mut VisualTestContext,
+    ) -> String {
+        outline_panel.update(cx, |panel, cx| {
+            display_entries(
+                project,
+                &snapshot(panel, cx),
+                &panel.cached_entries,
+                panel.selected_entry_index(),
+                cx,
+            )
+        })
+    }
+
     fn snapshot(outline_panel: &OutlinePanel, cx: &App) -> MultiBufferSnapshot {
         outline_panel
             .active_editor()
@@ -10834,23 +10872,6 @@ outline: fn main"
             );
         });
 
-        let select_outline = |name: &str, cx: &mut VisualTestContext| {
-            outline_panel.update_in(cx, |panel, window, cx| {
-                let entry = panel
-                    .cached_entries
-                    .iter()
-                    .find(|entry| {
-                        matches!(
-                            &entry.entry,
-                            PanelEntry::Outline(OutlineEntry::Outline(outline))
-                                if outline.text == name
-                        )
-                    })
-                    .map(|entry| entry.entry.clone())
-                    .expect("outline row should be visible");
-                panel.select_entry(entry, true, window, cx);
-            });
-        };
         let press = |action: fn(&mut OutlinePanel, &mut Window, &mut Context<OutlinePanel>),
                      cx: &mut VisualTestContext| {
             outline_panel.update_in(cx, |panel, window, cx| action(panel, window, cx));
@@ -10872,23 +10893,12 @@ outline: fn main"
                 cx,
             )
         };
-        let display = |cx: &mut VisualTestContext| {
-            outline_panel.update(cx, |panel, cx| {
-                display_entries(
-                    &project,
-                    &snapshot(panel, cx),
-                    &panel.cached_entries,
-                    panel.selected_entry_index(),
-                    cx,
-                )
-            })
-        };
 
         // Left on a leaf collapses its parent and selects it.
-        select_outline("value", cx);
+        select_outline(&outline_panel, "value", cx);
         press_left(cx);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 outline: mod outer
@@ -10907,7 +10917,7 @@ outline: fn main"
         // Left on a collapsed symbol collapses its parent and selects it.
         press_left(cx);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 outline: mod outer
@@ -10924,7 +10934,7 @@ outline: fn main"
         // Right expands a collapsed symbol and keeps it selected.
         press_right(cx);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 outline: mod outer
@@ -10955,11 +10965,17 @@ outline: mod outer
     outline: pub struct InnerStruct
 outline: fn main"
         );
-        assert_eq!(display(cx), inner_function_selected);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            inner_function_selected
+        );
 
         // Right on a leaf stays put instead of moving to its next sibling.
         press_right(cx);
-        assert_eq!(display(cx), inner_function_selected);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            inner_function_selected
+        );
 
         // `SelectParent` only moves to the parent, without collapsing it.
         press(
@@ -10967,7 +10983,7 @@ outline: fn main"
             cx,
         );
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 outline: mod outer
@@ -10984,11 +11000,11 @@ outline: fn main"
         );
 
         // With nowhere to go, Left and Right on a top-level leaf stay put.
-        select_outline("fn main", cx);
+        select_outline(&outline_panel, "fn main", cx);
         press_left(cx);
         press_right(cx);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 outline: mod outer
@@ -11106,34 +11122,6 @@ outline: fn main"
             outline_panel.set_active(true, window, cx)
         });
         let buffer = open_buffer(&project, path!("/test/lib.rs"), cx).await;
-        let select_outline = |name: &str, cx: &mut VisualTestContext| {
-            outline_panel.update_in(cx, |panel, window, cx| {
-                let entry = panel
-                    .cached_entries
-                    .iter()
-                    .find(|entry| {
-                        matches!(
-                            &entry.entry,
-                            PanelEntry::Outline(OutlineEntry::Outline(outline))
-                                if outline.text == name
-                        )
-                    })
-                    .map(|entry| entry.entry.clone())
-                    .expect("outline row should be visible");
-                panel.select_entry(entry, true, window, cx);
-            });
-        };
-        let display = |cx: &mut VisualTestContext| {
-            outline_panel.update(cx, |panel, cx| {
-                display_entries(
-                    &project,
-                    &snapshot(panel, cx),
-                    &panel.cached_entries,
-                    panel.selected_entry_index(),
-                    cx,
-                )
-            })
-        };
         // Runs an action handler and reads the selection and requested scroll before a draw can
         // consume the scroll request.
         let act = |action: fn(&mut OutlinePanel, &mut Window, &mut Context<OutlinePanel>),
@@ -11208,9 +11196,9 @@ outline: fn main"
             cx,
         );
         wait_for_outline_tasks(&outline_panel, cx).await;
-        select_outline("fn needle_child", cx);
+        select_outline(&outline_panel, "fn needle_child", cx);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 test/
@@ -11253,7 +11241,10 @@ test/
             PanelEntry::Outline(OutlineEntry::Outline(outline)) if outline.text == "mod hidden"
         ));
         assert_eq!((selected_index, scroll_target), (6, Some(6)));
-        assert_eq!(display(cx), middle_copy_selected);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            middle_copy_selected
+        );
 
         // Moving and scrolling continue from the selected copy, not the first equal one.
         let next = act(
@@ -11266,7 +11257,10 @@ test/
             cx,
         );
         assert_eq!((previous.1, previous.2), (6, Some(6)));
-        assert_eq!(display(cx), middle_copy_selected);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            middle_copy_selected
+        );
         let center = act(
             |panel, window, cx| panel.scroll_cursor_center(&ScrollCursorCenter, window, cx),
             cx,
@@ -11306,7 +11300,7 @@ test/
         wait_for_outline_tasks(&outline_panel, cx).await;
         assert_eq!(current_index(cx), 8);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 test/
@@ -11322,7 +11316,10 @@ test/
         let expand = press_right(cx);
         assert_eq!((expand.1, expand.2), (8, Some(8)));
         wait_for_outline_tasks(&outline_panel, cx).await;
-        assert_eq!(display(cx), all_copies_expanded);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            all_copies_expanded
+        );
         let into_child = press_right(cx);
         assert_eq!((into_child.1, into_child.2), (9, Some(9)));
         let stay = press_right(cx);
@@ -11336,7 +11333,7 @@ test/
         wait_for_outline_tasks(&outline_panel, cx).await;
         assert_eq!(current_index(cx), 5);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 test/
@@ -11354,7 +11351,7 @@ test/
         assert_eq!((stay.1, stay.2), (7, None));
         wait_for_outline_tasks(&outline_panel, cx).await;
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 test/
@@ -11370,7 +11367,10 @@ test/
         assert_eq!((expand.1, expand.2), (5, Some(5)));
         wait_for_outline_tasks(&outline_panel, cx).await;
         assert_eq!(current_index(cx), 6);
-        assert_eq!(display(cx), middle_copy_selected);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            middle_copy_selected
+        );
 
         let last = select_last(cx);
         assert_eq!((last.1, last.2), (9, Some(9)));
@@ -11397,7 +11397,10 @@ test/
             ..MouseUpEvent::default()
         });
         assert_eq!(current_index(cx), 6);
-        assert_eq!(display(cx), middle_copy_selected);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            middle_copy_selected
+        );
         let cursor = editor.update(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             let (anchor, buffer_snapshot) = snapshot
@@ -11427,11 +11430,17 @@ test/
             "      outline: mod hidden\n",
             "      outline: mod hidden  <==== selected",
         );
-        assert_eq!(display(cx), third_copy_selected);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            third_copy_selected
+        );
         set_filter("hidden", cx);
         wait_for_outline_tasks(&outline_panel, cx).await;
         assert_eq!(current_index(cx), 2);
-        assert_eq!(display(cx), third_copy_selected);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            third_copy_selected
+        );
         set_filter("", cx);
         wait_for_outline_tasks(&outline_panel, cx).await;
 
@@ -11448,9 +11457,9 @@ test/
             cx,
         );
         wait_for_outline_tasks(&outline_panel, cx).await;
-        select_outline("fn long_function", cx);
+        select_outline(&outline_panel, "fn long_function", cx);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 test/
@@ -11470,13 +11479,16 @@ test/
         add_multi_buffer_editor(&workspace, &project, &[(&buffer, Vec::new())], cx);
         set_filter("needle", cx);
         wait_for_outline_tasks(&outline_panel, cx).await;
-        select_outline("fn needle_child", cx);
+        select_outline(&outline_panel, "fn needle_child", cx);
         let needle_child_selected = concat!(
             "      outline: fn needle_first\n",
             "      outline: mod needle_other\n",
             "        outline: fn needle_child  <==== selected",
         );
-        assert_eq!(display(cx), needle_child_selected);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            needle_child_selected
+        );
         let stay = press_left(cx);
         assert_eq!((stay.1, stay.2), (2, None));
         let stay = act(
@@ -11485,7 +11497,10 @@ test/
         );
         assert_eq!((stay.1, stay.2), (2, None));
         wait_for_outline_tasks(&outline_panel, cx).await;
-        assert_eq!(display(cx), needle_child_selected);
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            needle_child_selected
+        );
     }
 
     #[gpui::test]
@@ -11616,39 +11631,10 @@ test/
         cx.executor()
             .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         wait_for_outline_tasks(&outline_panel, cx).await;
-        let display = |cx: &mut VisualTestContext| {
-            outline_panel.update(cx, |panel, cx| {
-                display_entries(
-                    &project,
-                    &snapshot(panel, cx),
-                    &panel.cached_entries,
-                    panel.selected_entry_index(),
-                    cx,
-                )
-            })
-        };
 
-        let select_outline = |name: &str, cx: &mut VisualTestContext| {
-            outline_panel.update_in(cx, |panel, window, cx| {
-                let entry = panel
-                    .cached_entries
-                    .iter()
-                    .find(|entry| {
-                        matches!(
-                            &entry.entry,
-                            PanelEntry::Outline(OutlineEntry::Outline(outline))
-                                if outline.text == name
-                        )
-                    })
-                    .map(|entry| entry.entry.clone())
-                    .expect("outline row should be visible");
-                panel.select_entry(entry, true, window, cx);
-            });
-        };
-
-        select_outline("parent", cx);
+        select_outline(&outline_panel, "parent", cx);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 outline: parent  <==== selected
@@ -11664,7 +11650,7 @@ outline: outer_x
         });
         wait_for_outline_tasks(&outline_panel, cx).await;
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 outline: parent  <==== selected
@@ -11685,9 +11671,9 @@ outline: outer_x
         cx.executor()
             .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         wait_for_outline_tasks(&outline_panel, cx).await;
-        select_outline("child_x", cx);
+        select_outline(&outline_panel, "child_x", cx);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 outline: outer_x
@@ -11699,7 +11685,7 @@ outline: outer_x
             panel.select_parent(&SelectParent, window, cx);
         });
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 outline: outer_x  <==== selected
@@ -11707,12 +11693,15 @@ outline: outer_x  <==== selected
     outline: child_x"
             )
         );
-        select_outline("child_x", cx);
+        select_outline(&outline_panel, "child_x", cx);
         outline_panel.update_in(cx, |panel, window, cx| {
             panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
         wait_for_outline_tasks(&outline_panel, cx).await;
-        assert_eq!(display(cx), "outline: outer_x  <==== selected");
+        assert_eq!(
+            display_panel(&project, &outline_panel, cx),
+            "outline: outer_x  <==== selected"
+        );
 
         // An excerpt of the line past `sibling` lists `outer_x`, `leaf_x` and `child_x` but not
         // `sibling`, so `child_x`'s nearest listed ancestor is again `outer_x`.
@@ -11735,9 +11724,9 @@ outline: outer_x  <==== selected
         cx.executor()
             .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         wait_for_outline_tasks(&outline_panel, cx).await;
-        select_outline("child_x", cx);
+        select_outline(&outline_panel, "child_x", cx);
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 root/
@@ -11751,7 +11740,7 @@ root/
             panel.select_parent(&SelectParent, window, cx);
         });
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 root/
@@ -11761,13 +11750,13 @@ root/
           outline: child_x"
             )
         );
-        select_outline("child_x", cx);
+        select_outline(&outline_panel, "child_x", cx);
         outline_panel.update_in(cx, |panel, window, cx| {
             panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
         wait_for_outline_tasks(&outline_panel, cx).await;
         assert_eq!(
-            display(cx),
+            display_panel(&project, &outline_panel, cx),
             indoc!(
                 "
 root/
