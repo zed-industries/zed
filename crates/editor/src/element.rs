@@ -8827,13 +8827,7 @@ impl Element for EditorElement {
 
                     let right_margin = minimap_width + vertical_scrollbar_width;
 
-                    let extended_right = if snapshot.mode.is_single_line()
-                        && style.text.text_align == TextAlign::Center
-                    {
-                        BAR_CURSOR_WIDTH + right_margin
-                    } else {
-                        2 * em_width + right_margin
-                    };
+                    let extended_right = 2 * em_width + right_margin;
                     let editor_width = text_width - gutter_dimensions.margin - extended_right;
                     let editor_margins = EditorMargins {
                         gutter: gutter_dimensions,
@@ -11232,7 +11226,6 @@ struct NavigationOverlayLayoutContext<'a> {
 }
 
 const LABEL_LINE_HEIGHT_PADDING_PX: f32 = 2.0;
-const BAR_CURSOR_WIDTH: Pixels = px(2.0);
 
 pub struct CursorLayout {
     origin: gpui::Point<Pixels>,
@@ -11277,7 +11270,7 @@ impl CursorLayout {
         match self.shape {
             CursorShape::Bar => Bounds {
                 origin: self.origin + origin,
-                size: size(BAR_CURSOR_WIDTH, self.line_height),
+                size: size(px(2.0), self.line_height),
             },
             CursorShape::Block | CursorShape::Hollow => Bounds {
                 origin: self.origin + origin,
@@ -12351,7 +12344,6 @@ mod tests {
             .bounds(end_layout.content_origin);
         assert!(end_cursor_bounds.left() >= text_bounds.left());
         assert!(end_cursor_bounds.right() <= text_bounds.right());
-        assert!(f32::from(text_bounds.right() - end_cursor_bounds.right()).abs() < 0.01);
         let painted_line_right = end_layout.content_origin.x + long_line.width
             - Pixels::from(end_layout.position_map.scroll_pixel_position.x);
         assert!(f32::from(end_cursor_bounds.left() - painted_line_right).abs() < 0.01);
