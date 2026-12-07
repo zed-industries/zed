@@ -1327,13 +1327,14 @@ impl<'a> SyntaxMapCaptures<'a> {
 pub struct TreeSitterOptions {
     pub max_start_depth: Option<u32>,
     pub max_bytes_to_query: Option<usize>,
+    pub containing_byte_range: Option<Range<usize>>,
 }
 
 impl TreeSitterOptions {
     pub fn max_start_depth(max_start_depth: u32) -> Self {
         Self {
             max_start_depth: Some(max_start_depth),
-            max_bytes_to_query: None,
+            ..Default::default()
         }
     }
 }
@@ -1367,7 +1368,9 @@ impl<'a> SyntaxMapMatches<'a> {
             };
             cursor.set_max_start_depth(options.max_start_depth);
 
-            if let Some(max_bytes_to_query) = options.max_bytes_to_query {
+            if let Some(containing_byte_range) = &options.containing_byte_range {
+                cursor.set_containing_byte_range(containing_byte_range.clone());
+            } else if let Some(max_bytes_to_query) = options.max_bytes_to_query {
                 let midpoint = (range.start + range.end) / 2;
                 let containing_range_start = midpoint.saturating_sub(max_bytes_to_query / 2);
                 let containing_range_end =

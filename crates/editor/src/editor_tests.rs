@@ -18836,6 +18836,7 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_tsx(cx: &m
         const i = `${a}"ˇ"`;
         const j = `\n"ˇ"`;
         const k = `${"ˇ"}`;
+        const l = `/*ˇ */`;
     "#});
     cx.update_editor(|editor, window, cx| {
         editor.backspace(&Default::default(), window, cx);
@@ -18853,6 +18854,7 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_tsx(cx: &m
         const i = `${a}ˇ"`;
         const j = `\nˇ"`;
         const k = `${ˇ}`;
+        const l = `/ˇ */`;
     "#});
 
     cx.set_state(indoc! {r#"
@@ -18890,7 +18892,10 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_python(
         x = f"ˇ"
         y = f'{"ˇ"}'
         z = rb"ˇ"
+        z = rb'ˇ'
         x = """ˇ"""
+        x = f"""ˇ"""
+        x = rb"""ˇ"""
         x = "ˇ"
     "#});
     cx.update_editor(|editor, window, cx| {
@@ -18901,8 +18906,197 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_python(
         x = ˇ
         y = f'{ˇ}'
         z = ˇ
+        z = ˇ
         x = ˇ
+        x = fˇ
+        x = rbˇ
         x = ˇ
+    "#});
+
+    for (prefix, typed, expected) in [
+        ("z = ˇ", "rb\"", "z = ˇ"),
+        ("z = ˇ", "rb'", "z = ˇ"),
+        ("z = ˇ", "b\"", "z = ˇ"),
+        ("x = ˇ", "f\"\"\"", "x = fˇ"),
+        ("x = ˇ", "f\"", "x = ˇ"),
+    ] {
+        cx.set_state(prefix);
+        for character in typed.chars() {
+            let input = character.to_string();
+            cx.update_editor(|editor, window, cx| {
+                editor.handle_input(&input, window, cx);
+            });
+            cx.run_until_parked();
+        }
+        cx.update_editor(|editor, window, cx| {
+            editor.backspace(&Default::default(), window, cx);
+        });
+        cx.assert_editor_state(expected);
+    }
+}
+
+#[gpui::test]
+async fn test_autoclose_longest_opener_precedence(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(false);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let python_language = languages::language("python", tree_sitter_python::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(python_language), cx));
+
+    for (prefix, typed, expected) in [
+        ("z = ˇ", "rb\"", "z = ˇ"),
+        ("z = ˇ", "rb'", "z = ˇ"),
+        ("z = ˇ", "b\"", "z = ˇ"),
+    ] {
+        cx.set_state(prefix);
+        for character in typed.chars() {
+            let input = character.to_string();
+            cx.update_editor(|editor, window, cx| {
+                editor.handle_input(&input, window, cx);
+            });
+            cx.run_until_parked();
+        }
+        cx.update_editor(|editor, window, cx| {
+            editor.backspace(&Default::default(), window, cx);
+        });
+        cx.assert_editor_state(expected);
+    }
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_rust(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let rust_language = languages::language("rust", tree_sitter_rust::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(rust_language), cx));
+
+    cx.set_state(indoc! {r#####"
+        let a = r#"ˇ"#;
+        let b = r##"ˇ"##;
+        let c = r###"ˇ"###;
+        let d = br#"ˇ"#;
+        let e = "ˇ";
+        let f = r#"a"ˇ"b"#;
+        let g = r#""ˇ""#;
+        let h = r####"ˇ"####;
+        let i = b"ˇ";
+        let j = c"ˇ";
+        // r#"ˇ"#
+    "#####});
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#####"
+        let a = ˇ;
+        let b = ˇ;
+        let c = ˇ;
+        let d = bˇ;
+        let e = ˇ;
+        let f = r#"aˇ"b"#;
+        let g = r#"ˇ""#;
+        let h = r####ˇ"####;
+        let i = bˇ;
+        let j = cˇ;
+        // r#ˇ#
+    "#####});
+
+    for (prefix, typed, expected) in [
+        ("let a = ˇ", "r#\"", "let a = ˇ"),
+        ("let b = ˇ", "r##\"", "let b = ˇ"),
+        ("let c = ˇ", "r###\"", "let c = ˇ"),
+    ] {
+        cx.set_state(prefix);
+        for character in typed.chars() {
+            let input = character.to_string();
+            cx.update_editor(|editor, window, cx| {
+                editor.handle_input(&input, window, cx);
+            });
+            cx.run_until_parked();
+        }
+        cx.update_editor(|editor, window, cx| {
+            editor.backspace(&Default::default(), window, cx);
+        });
+        cx.assert_editor_state(expected);
+    }
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_other_languages(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    let go_language = languages::language("go", tree_sitter_go::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(go_language), cx));
+    cx.set_state(indoc! {r#"
+        a := "ˇ"
+        b := 'ˇ'
+        c := `ˇ`
+    "#});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#"
+        a := ˇ
+        b := ˇ
+        c := ˇ
+    "#});
+
+    let bash_language = languages::language("bash", tree_sitter_bash::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(bash_language), cx));
+    cx.set_state(indoc! {r#"
+        a="ˇ"
+        b='ˇ'
+    "#});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#"
+        a=ˇ
+        b=ˇ
+    "#});
+
+    let yaml_language = languages::language("yaml", tree_sitter_yaml::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(yaml_language), cx));
+    cx.set_state(indoc! {r#"
+        a: "ˇ"
+        b: 'ˇ'
+    "#});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#"
+        a: ˇ
+        b: ˇ
+    "#});
+
+    let c_language = languages::language("c", tree_sitter_c::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(c_language), cx));
+    cx.set_state(indoc! {r#"
+        const char *a = "ˇ";
+        char b = 'ˇ';
+    "#});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#"
+        const char *a = ˇ;
+        char b = ˇ;
     "#});
 }
 
@@ -18937,10 +19131,19 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_long_line(
 
     let padding = " ".repeat(40_000);
     cx.set_state(&format!("const s = \"ˇ\";{padding}0;"));
+    cx.run_until_parked();
     cx.update_editor(|editor, window, cx| {
         editor.backspace(&Default::default(), window, cx);
     });
     cx.assert_editor_state(&format!("const s = ˇ;{padding}0;"));
+
+    let trailing = ", 0".repeat(5_000);
+    cx.set_state(&format!("const a = [\"a'ˇ'b\"{trailing}];"));
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&format!("const a = [\"aˇ'b\"{trailing}];"));
 }
 
 #[gpui::test]

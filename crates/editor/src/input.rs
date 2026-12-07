@@ -137,10 +137,13 @@ impl Editor {
                                         ),
                                         &pair.start[..prefix_len],
                                     ));
-                            if preceding_text_matches_prefix {
+                            if preceding_text_matches_prefix
+                                && bracket_pair.as_ref().is_none_or(|existing: &BracketPair| {
+                                    pair.start.len() > existing.start.len()
+                                })
+                            {
                                 bracket_pair = Some(pair.clone());
                                 is_bracket_pair_start = true;
-                                break;
                             }
                         }
                         if pair.end.as_str() == text.as_ref() && bracket_pair_matching_end.is_none()
@@ -2079,14 +2082,11 @@ impl Editor {
                 }
 
                 if let Some(scope) = buffer.language_scope_at(selection.start) {
-                    let mut fallback_range = None;
+                    let mut matched_enabled: Option<(MultiBufferOffset, usize, usize)> = None;
+                    let mut matched_disabled: Option<(MultiBufferOffset, usize, usize)> = None;
 
                     for (pair, enabled) in scope.brackets() {
                         if !pair.close {
-                            continue;
-                        }
-
-                        if !enabled && fallback_range.is_some() {
                             continue;
                         }
 
@@ -2103,10 +2103,20 @@ impl Editor {
                         }
 
                         if enabled {
-                            selection.start = pair_start;
-                            selection.end += pair.end.len();
+                            if matched_enabled
+                                .is_none_or(|(_, _, existing_len)| pair_start_len > existing_len)
+                            {
+                                matched_enabled =
+                                    Some((pair_start, pair.end.len(), pair_start_len));
+                            }
+                            continue;
+                        }
 
-                            return selection;
+                        if matched_enabled.is_some()
+                            || matched_disabled
+                                .is_some_and(|(_, _, existing_len)| pair_start_len <= existing_len)
+                        {
+                            continue;
                         }
 
                         let close_end = selection.start + pair.end.len();
@@ -2118,11 +2128,11 @@ impl Editor {
                             selection.start,
                             close_end,
                         ) {
-                            fallback_range = Some((pair_start, pair.end.len()));
+                            matched_disabled = Some((pair_start, pair.end.len(), pair_start_len));
                         }
                     }
 
-                    if let Some((start, end_len)) = fallback_range {
+                    if let Some((start, end_len, _)) = matched_enabled.or(matched_disabled) {
                         selection.start = start;
                         selection.end += end_len;
 
@@ -3182,9 +3192,45 @@ fn is_autoclose_delimiter_pair(
     }
     let caret_offset = pair_start_offset + (caret - pair_start);
 
-    let mut matches = buffer_snapshot.matches(pair_start_offset..close_end_offset, |grammar| {
-        grammar.brackets_config.as_ref().map(|config| &config.query)
-    });
+    let mut containing_start = pair_start_offset;
+    for layer in buffer_snapshot.syntax_layers_for_range(pair_start_offset..close_end_offset, true)
+    {
+        let root = layer.node();
+
+        // Recognize empty literals whose delimiters are hidden external tokens (e.g. Rust raw
+        // strings), which have only a single zero-length content child at the caret.
+        if let Some(enclosing) = root.descendant_for_byte_range(pair_start_offset, close_end_offset)
+            && !enclosing.is_error()
+            && !enclosing.has_error()
+            && enclosing.start_byte() <= pair_start_offset
+            && enclosing.end_byte() == close_end_offset
+            && enclosing.child_count() == 1
+            && enclosing
+                .child(0)
+                .is_some_and(|child| child.byte_range() == (caret_offset..caret_offset))
+        {
+            return true;
+        }
+
+        // Widen the containing start only to the leaf token ending at the caret so prefixed
+        // openers (e.g. Python `f"""`, Rust `b"`) stay inside the bounded query window without
+        // climbing into enclosing expressions or containers.
+        if let Some(open_node) =
+            root.descendant_for_byte_range(caret_offset.saturating_sub(1), caret_offset)
+            && open_node.end_byte() == caret_offset
+        {
+            containing_start = containing_start.min(open_node.start_byte());
+        }
+    }
+
+    let mut matches = buffer_snapshot.matches_with_options(
+        pair_start_offset..close_end_offset,
+        TreeSitterOptions {
+            containing_byte_range: Some(containing_start..close_end_offset),
+            ..Default::default()
+        },
+        |grammar| grammar.brackets_config.as_ref().map(|config| &config.query),
+    );
     let configs: Vec<_> = matches
         .grammars()
         .iter()
@@ -3215,8 +3261,10 @@ fn is_autoclose_delimiter_pair(
             }
         }
 
-        if open == Some(pair_start_offset..caret_offset)
-            && close == Some(caret_offset..close_end_offset)
+        if let (Some(open), Some(close)) = (open, close)
+            && open.start <= pair_start_offset
+            && open.end == caret_offset
+            && close == (caret_offset..close_end_offset)
         {
             return true;
         }

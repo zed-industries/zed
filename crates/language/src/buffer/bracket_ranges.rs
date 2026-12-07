@@ -263,7 +263,7 @@ impl<'a> ChunkBrackets<'a> {
             self.chunk_range.clone(),
             TreeSitterOptions {
                 max_bytes_to_query: Some(MAX_BYTES_TO_QUERY),
-                max_start_depth: None,
+                ..Default::default()
             },
         );
         // The bounded query drops any pair spanning more than `MAX_BYTES_TO_QUERY`

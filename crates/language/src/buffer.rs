@@ -3784,7 +3784,7 @@ impl BufferSnapshot {
             &self.text,
             TreeSitterOptions {
                 max_bytes_to_query: Some(MAX_BYTES_TO_QUERY),
-                max_start_depth: None,
+                ..Default::default()
             },
             |grammar| Some(&grammar.indents_config.as_ref()?.query),
         );
@@ -5014,6 +5014,16 @@ impl BufferSnapshot {
         query: fn(&Grammar) -> Option<&tree_sitter::Query>,
     ) -> SyntaxMapMatches<'_> {
         self.syntax.matches(range, self, query)
+    }
+
+    pub fn matches_with_options(
+        &self,
+        range: Range<usize>,
+        options: TreeSitterOptions,
+        query: fn(&Grammar) -> Option<&tree_sitter::Query>,
+    ) -> SyntaxMapMatches<'_> {
+        self.syntax
+            .matches_with_options(range, self, options, query)
     }
 
     pub fn debug_variables_query<T: ToOffset>(
