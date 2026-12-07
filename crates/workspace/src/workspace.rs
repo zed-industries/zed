@@ -6024,30 +6024,31 @@ impl Workspace {
         use FocusedSurface as Origin;
         use SplitDirection::{Down, Left, Right, Up};
 
+        let try_dock = |dock: &Entity<Dock>| {
+            let dock = dock.read(cx);
+            dock.visible_panel().map(|_| dock.focus_handle(cx))
+        };
+        let pane_target = |pane: &Pane, other_docks: &[&Entity<Dock>]| {
+            pane.active_item()
+                .map(|item| item.item_focus_handle(cx))
+                .or_else(|| other_docks.iter().find_map(|dock| try_dock(dock)))
+                .unwrap_or_else(|| pane.focus_handle(cx))
+        };
         let origin = self.focused_panel(window, cx).unwrap_or(Origin::Center);
         if origin == Origin::Center
             && let Some(pane) = self.find_pane_in_direction(direction, cx)
         {
-            pane.focus_handle(cx).focus(window, cx);
+            pane_target(pane.read(cx), &[]).focus(window, cx);
             return;
         }
 
-        let try_dock = |dock: &Entity<Dock>| {
-            let dock = dock.read(cx);
-            dock.is_open().then(|| dock.focus_handle(cx))
-        };
         let center_target = |other_docks: &[&Entity<Dock>]| {
             let pane = self
                 .last_active_center_pane
                 .as_ref()
                 .and_then(WeakEntity::upgrade)
                 .unwrap_or_else(|| self.center.first_pane());
-            if pane.read(cx).items_len() == 0
-                && let Some(target) = other_docks.iter().find_map(|dock| try_dock(dock))
-            {
-                return target;
-            }
-            pane.focus_handle(cx)
+            pane_target(pane.read(cx), other_docks)
         };
         let sidebar_on_right = self
             .multi_workspace
@@ -9736,7 +9737,7 @@ pub(crate) fn panel_highlight_overlay(
         WorkspaceSettings::get_global(cx).active_panel_modifiers,
         focused_surface? == surface,
         colors.panel_focused_border,
-        colors.panel_background_for_overlay().alpha(1.),
+        colors.panel_background_for_overlay(),
     )
 }
 
@@ -9744,19 +9745,25 @@ fn highlight_overlay(
     modifiers: settings::ActivePaneModifiers,
     focused: bool,
     border_color: Hsla,
-    mut background: Hsla,
+    background: Hsla,
 ) -> Option<Div> {
     let overlay = div().absolute().inset_0();
     if focused {
         let border = modifiers.border_size.filter(|size| size.0 > 0.)?;
         Some(overlay.border(px(border.0)).border_color(border_color))
     } else {
-        let opacity = modifiers
-            .inactive_opacity
-            .filter(|opacity| opacity.0 < 1.)?;
-        background.fade_out(opacity.0);
-        Some(overlay.bg(background))
+        Some(overlay.bg(inactive_overlay_color(modifiers, background)?))
     }
+}
+
+fn inactive_overlay_color(
+    modifiers: settings::ActivePaneModifiers,
+    background: Hsla,
+) -> Option<Hsla> {
+    let opacity = modifiers
+        .inactive_opacity
+        .filter(|opacity| opacity.0 < 1.)?;
+    Some(background.alpha(1. - opacity.0))
 }
 
 fn leader_border_for_pane(
@@ -17106,7 +17113,13 @@ mod tests {
         init_test(cx);
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store
-                .set_user_settings(r#"{"active_pane_modifiers":{"inactive_opacity":0.37}}"#, cx)
+                .set_user_settings(
+                    r##"{
+                        "active_pane_modifiers": { "inactive_opacity": 0 },
+                        "experimental.theme_overrides": { "editor.background": "#11223300" }
+                    }"##,
+                    cx,
+                )
                 .expect("valid pane modifiers");
         });
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
@@ -17114,6 +17127,10 @@ mod tests {
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
         add_an_item_to_active_pane(cx, &workspace, 1);
         cx.simulate_accessibility_activation();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel, window, cx);
+        });
 
         for split in [false, true] {
             if split {
@@ -17122,15 +17139,28 @@ mod tests {
             }
             cx.run_until_parked();
             workspace.update_in(cx, |workspace, window, cx| {
-                workspace.status_bar().focus_handle(cx).focus(window, cx);
-                workspace.move_part_focus(false, window, cx);
+                workspace.focus_panel::<TestPanel>(window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let background = cx.theme().colors().editor_background;
+                assert_eq!(background.a, 0.);
+                let overlays = window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background.as_solid() == Some(background.alpha(1.)))
+                    .count();
+                assert_eq!(overlays, if split { 2 } else { 1 });
+            });
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.move_part_focus(true, window, cx);
             });
             cx.run_until_parked();
             cx.update(|window, cx| window.draw(cx).clear(cx));
             workspace.update_in(cx, |workspace, window, cx| {
                 assert!(workspace.region_focus_handles.editor.is_focused(window));
-                let mut dim_color = cx.theme().colors().editor_background;
-                dim_color.fade_out(0.37);
+                let dim_color = cx.theme().colors().editor_background.alpha(1.);
                 let quads = window.painted_quads();
                 let mut overlays = quads
                     .iter()
@@ -17156,6 +17186,51 @@ mod tests {
                     overlays.next().is_none(),
                     "the active pane should stay visible"
                 );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_focused_pane_keeps_the_following_border_visible(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r##"{
+                        "active_pane_modifiers": { "border_size": 2 },
+                        "experimental.theme_overrides": { "border.selected": "#cc1122" }
+                    }"##,
+                    cx,
+                )
+                .expect("valid pane settings");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        workspace.update_in(cx, |workspace, window, cx| {
+            item.focus_handle(cx).focus(window, cx);
+            workspace.follow(CollaboratorId::Agent, window, cx);
+        });
+        for split in [false, true] {
+            if split {
+                split_pane(cx, &workspace);
+                cx.update(|window, cx| item.focus_handle(cx).focus(window, cx));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let quads = window.painted_quads();
+                let bounds = |color| {
+                    quads
+                        .iter()
+                        .find(|quad| quad.border_color == color)
+                        .expect("pane border should be painted")
+                        .bounds
+                };
+                let following = bounds(cx.theme().players().agent().cursor.opacity(0.7));
+                let focus = bounds(cx.theme().colors().border_selected);
+                assert_eq!(focus, following.inset(px(2.).scale(window.scale_factor())));
             });
         }
     }
@@ -17196,8 +17271,11 @@ mod tests {
             cx.update(|window, cx| window.draw(cx).clear(cx));
 
             workspace.update_in(cx, |workspace, window, cx| {
-                let mut overlay_color = cx.theme().colors().editor_background;
-                overlay_color.fade_out(inactive_opacity);
+                let overlay_color = cx
+                    .theme()
+                    .colors()
+                    .editor_background
+                    .alpha(1. - inactive_opacity);
                 let quads = window.painted_quads();
                 for pane in [&first_pane, &second_pane, &third_pane] {
                     let center = workspace
@@ -17225,6 +17303,17 @@ mod tests {
     #[gpui::test]
     async fn test_centered_layout_with_zoomed_pane(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r##"{
+                        "active_pane_modifiers": { "border_size": 3 },
+                        "experimental.theme_overrides": { "border.selected": "#cc1122" }
+                    }"##,
+                    cx,
+                )
+                .expect("valid pane settings");
+        });
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
         let (workspace, cx) =
@@ -17262,6 +17351,24 @@ mod tests {
         });
 
         assert_zoomed_pane_is_padded(cx);
+
+        let content = cx
+            .debug_bounds("zoomed_centered_layout_content")
+            .expect("zoomed pane bounds");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let quads = window.painted_quads();
+            let mut focus_borders = quads
+                .iter()
+                .filter(|quad| quad.border_color == cx.theme().colors().border_selected)
+                .map(|quad| quad.bounds);
+            let expected = content.scale(window.scale_factor());
+            assert_eq!(focus_borders.next(), Some(expected));
+            assert!(
+                focus_borders.all(|bounds| bounds == expected),
+                "the zoom placeholder should have no border"
+            );
+        });
 
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_centered_layout(&ToggleCenteredLayout, window, cx);
@@ -17494,6 +17601,29 @@ mod tests {
                 assert!(!dock.focus_handle(cx).is_rendered(window));
             });
         }
+    }
+
+    #[gpui::test]
+    async fn test_directional_navigation_skips_a_dock_with_no_panels(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        cx.update(|window, cx| item.focus_handle(cx).focus(window, cx));
+        cx.dispatch_action(ToggleBottomDock);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let dock = workspace.read(cx).bottom_dock().read(cx);
+            assert!(dock.is_open());
+            assert!(dock.visible_panel().is_none());
+            assert!(item.focus_handle(cx).is_focused(window));
+        });
+
+        cx.dispatch_action(ActivatePaneDown);
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(item.focus_handle(cx).is_focused(window)));
     }
 
     #[gpui::test]
