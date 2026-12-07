@@ -17,7 +17,7 @@
 
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
-    DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
+    DispatchPhase, Display, Edges, Element, ElementId, Entity, EntityId, ExternalDragPayload,
     ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
     HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
@@ -3459,12 +3459,23 @@ impl Interactivity {
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
+            let tracked_scroll_handle = self.tracked_scroll_handle.clone();
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height, hitbox.size);
+                    let page_size = match &tracked_scroll_handle {
+                        Some(scroll_handle) => {
+                            let insets = scroll_handle.obscured_insets();
+                            size(
+                                (hitbox.size.width - insets.left - insets.right).max(Pixels::ZERO),
+                                (hitbox.size.height - insets.top - insets.bottom).max(Pixels::ZERO),
+                            )
+                        }
+                        None => hitbox.size,
+                    };
+                    let mut delta = event.delta.pixel_delta(line_height, page_size);
 
                     if restrict_scroll_to_axis
                         && event.delta.precise()
@@ -3480,7 +3491,7 @@ impl Interactivity {
                     let cross_axis_delta = match event.delta {
                         ScrollDelta::Pages(_) => event
                             .delta
-                            .pixel_delta(line_height, size(hitbox.size.height, hitbox.size.width)),
+                            .pixel_delta(line_height, size(page_size.height, page_size.width)),
                         ScrollDelta::Pixels(_) | ScrollDelta::Lines(_) => delta,
                     };
 
@@ -4364,6 +4375,7 @@ struct ScrollHandleState {
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
+    obscured_insets: Edges<Pixels>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -4448,6 +4460,18 @@ impl ScrollHandle {
     /// Return the bounds into which this child is painted
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.0.borrow().bounds
+    }
+
+    /// Sets how much of each edge of the viewport is covered by content drawn on
+    /// top of the scrolled content, such as sticky headers. Page scrolls move by
+    /// the uncovered size, so that no content is skipped.
+    pub fn set_obscured_insets(&self, insets: Edges<Pixels>) {
+        self.0.borrow_mut().obscured_insets = insets;
+    }
+
+    /// The insets set with [`Self::set_obscured_insets`].
+    pub fn obscured_insets(&self) -> Edges<Pixels> {
+        self.0.borrow().obscured_insets
     }
 
     /// Get the bounds for a specific child.
@@ -5059,6 +5083,44 @@ mod tests {
         draw(cx);
 
         assert_eq!(handle.offset(), point(px(-800.), px(0.)));
+    }
+
+    #[gpui::test]
+    fn page_scroll_excludes_obscured_insets(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        handle.set_obscured_insets(Edges {
+            top: px(40.),
+            ..Edges::default()
+        });
+
+        struct ColumnView(ScrollHandle);
+        impl Render for ColumnView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("column")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .child(div().w_full().h(px(4000.)))
+            }
+        }
+
+        let draw = |cx: &mut crate::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, cx| {
+                cx.new(|_| ColumnView(handle.clone())).into_any_element()
+            });
+        };
+
+        draw(cx);
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(100.)),
+            delta: ScrollDelta::Pages(point(0., -1.)),
+            ..Default::default()
+        });
+        draw(cx);
+
+        assert_eq!(handle.offset(), point(px(0.), px(-160.)));
     }
 
     #[test]
