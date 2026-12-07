@@ -3055,7 +3055,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_return_to_editor_after_dismissing_find(cx: &mut TestAppContext) {
+    async fn test_return_to_editor_with_find_open_or_dismissed(cx: &mut TestAppContext) {
         init_globals(cx);
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (root, cx) =
@@ -3078,29 +3078,45 @@ mod tests {
             (search, editor, panel)
         });
 
-        search.update_in(cx, |search, window, cx| {
-            search.deploy(&Deploy::replace(), None, window, cx)
-        });
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.focus_panel::<TestPanel>(window, cx)
-        });
-        cx.run_until_parked();
         let query = search.read_with(cx, |search, cx| search.query_editor.focus_handle(cx));
-        cx.update(|window, cx| query.focus(window, cx));
-        cx.run_until_parked();
-        search.update_in(cx, |search, window, cx| {
-            search.dismiss(&Dismiss, window, cx)
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            assert!(!query.is_rendered(window));
-            assert!(editor.focus_handle(cx).is_focused(window));
-            panel.focus_handle(cx).focus(window, cx);
-        });
-        cx.run_until_parked();
-        cx.dispatch_action(workspace::ActivatePaneLeft);
-        cx.run_until_parked();
-        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        for dismiss in [true, false] {
+            search.update_in(cx, |search, window, cx| {
+                search.deploy(&Deploy::find(), None, window, cx)
+            });
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.focus_panel::<TestPanel>(window, cx)
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| query.focus(window, cx));
+            cx.run_until_parked();
+            if dismiss {
+                cx.dispatch_action(Dismiss);
+            } else {
+                cx.dispatch_action(Tab);
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(query.is_rendered(window), !dismiss);
+                assert!(editor.focus_handle(cx).is_focused(window));
+                panel.focus_handle(cx).focus(window, cx);
+            });
+            cx.run_until_parked();
+            if dismiss {
+                cx.update(|window, cx| {
+                    workspace
+                        .read(cx)
+                        .active_pane()
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                });
+            } else {
+                cx.dispatch_action(workspace::ActivatePaneLeft);
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        }
+        cx.simulate_input("x");
+        assert_eq!(editor.read_with(cx, |editor, cx| editor.text(cx)), "x");
     }
 
     #[gpui::test]
