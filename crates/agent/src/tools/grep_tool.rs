@@ -34,6 +34,9 @@ pub const fn default_context_lines() -> u32 {
 /// - Results are paginated with 20 matches per page. Use the optional 'offset' parameter to request subsequent pages.
 /// - DO NOT use HTML entities solely to escape characters in the tool parameters.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+// Reject unknown fields so that a mistyped scoping parameter (e.g. `path`) fails loudly instead
+// of being silently dropped, which would widen the search to the whole project.
+#[serde(deny_unknown_fields)]
 pub struct GrepToolInput {
     /// A regex pattern to search for in the entire project. Note that the regex will be parsed by the Rust `regex` crate.
     ///
@@ -199,6 +202,7 @@ impl AgentTool for GrepTool {
             let mut skips_remaining = input.offset;
             let mut matches_found = 0;
             let mut has_more_matches = false;
+            let mut limit_reached = false;
 
             'outer: loop {
                 let search_result = futures::select! {
@@ -211,7 +215,7 @@ impl AgentTool for GrepTool {
                 let (buffer, ranges) = match search_result {
                     Some(SearchResult::Buffer { buffer, ranges }) => (buffer, ranges),
                     Some(SearchResult::LimitReached) => {
-                        has_more_matches = true;
+                        limit_reached = true;
                         break;
                     }
                     Some(SearchResult::WaitingForScan | SearchResult::Searching) => continue,
@@ -391,7 +395,11 @@ impl AgentTool for GrepTool {
                 );
             }
 
-            if matches_found == 0 {
+            if limit_reached {
+                Ok(format!(
+                    "Found {matches_found} matches, but the search limit was reached and later matches may be missing. Use a narrower regex or include_pattern to find them:\n{output}"
+                ))
+            } else if matches_found == 0 {
                 Ok("No matches found".into())
             } else if has_more_matches {
                 Ok(format!(
@@ -590,6 +598,41 @@ mod tests {
         assert!(
             result.contains("lowercase"),
             "Case-sensitive search should match lowercase text"
+        );
+    }
+
+    // An unknown input field must not be dropped silently: a mistyped scoping parameter
+    // (here `path`) would otherwise turn a scoped search into a project-wide one.
+    #[gpui::test]
+    async fn test_grep_tool_rejects_unknown_input_fields(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.executor().allow_parking();
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "notes.md": "section 1.11\n" }))
+            .await;
+
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+
+        let tool = Arc::new(GrepTool { project });
+        let task = cx.update(|cx| {
+            tool.run(
+                ToolInput::ready(json!({
+                    "regex": "1\\.11",
+                    "path": "/root/notes.md",
+                    "context_lines": 4,
+                })),
+                ToolCallEventStream::test().0,
+                cx,
+            )
+        });
+
+        let error = task
+            .await
+            .expect_err("grep input with unknown fields should be rejected");
+        assert!(
+            error.contains("unknown field `path`") && error.contains("include_pattern"),
+            "unexpected error message: {error}"
         );
     }
 
@@ -1109,6 +1152,37 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn test_grep_reports_truncated_search(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.executor().allow_parking();
+
+        let fs = FakeFs::new(cx.executor());
+        let text = "x".repeat(10_001) + &"\n".repeat(6) + "TAIL x";
+        fs.insert_tree(path!("/root"), json!({ "file.txt": text }))
+            .await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+
+        for (offset, expected_matches) in [(0, 1), (10_001, 0)] {
+            let input = GrepToolInput {
+                regex: "x".to_string(),
+                include_pattern: None,
+                offset,
+                case_sensitive: false,
+                max_ancestor_lines: default_max_ancestor_lines(),
+                context_lines: default_context_lines(),
+            };
+            let result = run_grep_tool(input, project.clone(), cx).await;
+            assert!(
+                result.starts_with(&format!(
+                    "Found {expected_matches} matches, but the search limit was reached"
+                )),
+                "offset {offset}: {}",
+                result.lines().next().unwrap_or_default()
+            );
+        }
+    }
+
     async fn run_grep_tool(
         input: GrepToolInput,
         project: Entity<Project>,
@@ -1545,13 +1619,8 @@ mod tests {
     fn extract_paths_from_results(results: &str) -> Vec<String> {
         results
             .lines()
-            .filter(|line| line.starts_with("## Matches in "))
-            .map(|line| {
-                line.strip_prefix("## Matches in ")
-                    .unwrap()
-                    .trim()
-                    .to_string()
-            })
+            .filter_map(|line| line.strip_prefix("## Matches in "))
+            .map(|path| path.trim().to_string())
             .collect()
     }
 }

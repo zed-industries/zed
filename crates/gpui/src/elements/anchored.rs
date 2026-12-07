@@ -4,8 +4,8 @@ use smallvec::SmallVec;
 
 use crate::{
     Anchor, AnyElement, App, Axis, Bounds, Display, Edges, Element, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Point, Position, Size, Style,
-    Window, point, px,
+    InspectorElementId, LayoutId, ParentElement, Pixels, Point, Position, Size, Style, Window,
+    point, px,
 };
 
 /// The state that the anchored element element uses to track its children.
@@ -307,14 +307,6 @@ impl Element for Anchored {
     }
 }
 
-impl IntoElement for Anchored {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// Which side of a box `anchor` is on along `axis`. `Less` is left or top, `Equal` is the
 /// center, and `Greater` is right or bottom.
 fn side_along(anchor: Anchor, axis: Axis) -> Ordering {
@@ -370,12 +362,8 @@ impl AnchoredPositionMode {
                 (anchor_position, bounds)
             }
             AnchoredPositionMode::Local => {
-                let anchor_position = anchor_position.unwrap_or_default();
-                let bounds = Bounds::from_anchor_and_size(
-                    anchor,
-                    bounds.origin + anchor_position + offset,
-                    size,
-                );
+                let anchor_position = bounds.origin + anchor_position.unwrap_or_default();
+                let bounds = Bounds::from_anchor_and_size(anchor, anchor_position + offset, size);
                 (anchor_position, bounds)
             }
         }
@@ -488,6 +476,61 @@ mod tests {
 
         assert_eq!(menu_bounds.origin, point(px(100.), px(300.)));
         assert_eq!(menu_bounds.size, size(px(200.), px(300.)));
+    }
+
+    struct LocalTestView {
+        parent_origin: Point<Pixels>,
+    }
+
+    impl Render for LocalTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .absolute()
+                    .left(self.parent_origin.x)
+                    .top(self.parent_origin.y)
+                    .child(deferred(
+                        super::anchored()
+                            .position_mode(super::AnchoredPositionMode::Local)
+                            .position(point(px(20.), px(20.)))
+                            .anchor(Anchor::TopRight)
+                            .child(
+                                div()
+                                    .debug_selector(|| "MENU".into())
+                                    .w(px(200.))
+                                    .h(px(100.)),
+                            ),
+                    )),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_anchored_local_position_switches_anchor_in_place(cx: &mut TestAppContext) {
+        for (parent_origin, expected_origin) in [
+            (point(px(500.), px(100.)), point(px(320.), px(120.))),
+            // The menu would stick out past the left edge, so it opens to the right of the
+            // same point instead.
+            (point(px(100.), px(100.)), point(px(120.), px(120.))),
+        ] {
+            let window = cx.open_window(size(px(800.), px(600.)), |_, _| LocalTestView {
+                parent_origin,
+            });
+
+            cx.run_until_parked();
+
+            let menu_bounds = window
+                .update(cx, |_, window, _| {
+                    window.rendered_frame.debug_bounds.get("MENU").copied()
+                })
+                .unwrap()
+                .expect("MENU debug bounds not found");
+
+            assert_eq!(
+                menu_bounds.origin, expected_origin,
+                "parent_origin: {parent_origin:?}"
+            );
+        }
     }
 
     struct AttachedTestView {

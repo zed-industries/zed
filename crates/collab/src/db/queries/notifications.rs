@@ -152,17 +152,6 @@ impl Database {
             .await
     }
 
-    /// Marks the given notification as read.
-    pub async fn mark_notification_as_read(
-        &self,
-        recipient_id: UserId,
-        notification: &Notification,
-        tx: &DatabaseTransaction,
-    ) -> Result<Option<(UserId, proto::Notification)>> {
-        self.mark_notification_as_read_internal(recipient_id, notification, None, tx)
-            .await
-    }
-
     /// Marks the notification with the given ID as read.
     pub async fn mark_notification_as_read_by_id(
         &self,
