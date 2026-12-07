@@ -19325,8 +19325,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-gitcommit"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38b051221607cfde94e2d0132ad99ef50a9f78a990c068380717ea0a4ce61899"
+source = "git+https://github.com/gbprod/tree-sitter-gitcommit?rev=d8a18a6f04b94e1f2d3a1088974ab4000e294e39#d8a18a6f04b94e1f2d3a1088974ab4000e294e39"
 dependencies = [
  "cc",
  "tree-sitter-language",
