@@ -37,7 +37,7 @@ extend-exclude = [
     "extensions/proto/extension.toml",
     "extensions/proto/src/language_servers/protols.rs",
     # Windows likes its abbreviations.
-    "crates/gpui_windows/src/directx_renderer.rs",
+    "crates/gpui_d3d11/src/directx_renderer.rs",
     "crates/gpui_windows/src/events.rs",
     "crates/gpui_windows/src/direct_write.rs",
     "crates/gpui_windows/src/window.rs",
@@ -87,6 +87,8 @@ extend-ignore-re = [
     "numer",
     # Abbreviation for foreignObject in mermaid SVG processing
     "fo",
+    # fxc.exe's output file flag
+    '"/Fo"',
     # Mermaid CSS class name for state diagram composites
     "composit",
     # Used in truncating tests to ensure byte-length vs char like in café

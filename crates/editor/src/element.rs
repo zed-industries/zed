@@ -4814,6 +4814,10 @@ impl EditorElement {
         highlighted_ranges: &mut Vec<(Range<DisplayPoint>, Hsla)>,
         cx: &mut App,
     ) {
+        if display_hunks.is_empty() {
+            return;
+        }
+
         let colors = cx.theme().colors();
 
         let visible_start =
@@ -8537,7 +8541,7 @@ impl LineWithInvisibles {
         let line_width = self.width;
         match text_align {
             TextAlign::Left => px(0.0),
-            TextAlign::Center => (content_width - line_width) / 2.0,
+            TextAlign::Center => ((content_width - line_width) / 2.0).max(Pixels::ZERO),
             TextAlign::Right => content_width - line_width,
         }
     }
@@ -9483,7 +9487,6 @@ impl Element for EditorElement {
                         window,
                         cx,
                     );
-                    let indent_guides_for_spacers = indent_guides.clone();
 
                     let blocks = (!is_minimap)
                         .then(|| {
@@ -9505,7 +9508,7 @@ impl Element for EditorElement {
                                     &latest_selection_anchors,
                                     is_row_soft_wrapped,
                                     sticky_header_excerpt_id,
-                                    &indent_guides_for_spacers,
+                                    &indent_guides,
                                     window,
                                     cx,
                                 )
@@ -12205,6 +12208,165 @@ mod tests {
             display_point(10)..display_point(11)
         );
         assert_eq!(vim_reversed_at_right_anchored_inlay.head, display_point(10));
+    }
+
+    #[test]
+    fn test_centered_alignment_does_not_overflow_to_the_left() {
+        let short_line = LineWithInvisibles {
+            fragments: SmallVec::new(),
+            invisibles: Vec::new(),
+            len: 0,
+            width: px(40.0),
+            font_size: px(16.0),
+            diagnostic_underline_severity_ranges: Vec::new(),
+            point_diagnostics: Vec::new(),
+        };
+        let long_line = LineWithInvisibles {
+            fragments: SmallVec::new(),
+            invisibles: Vec::new(),
+            len: 0,
+            width: px(120.0),
+            font_size: px(16.0),
+            diagnostic_underline_severity_ranges: Vec::new(),
+            point_diagnostics: Vec::new(),
+        };
+
+        assert_eq!(
+            short_line.alignment_offset(TextAlign::Center, px(100.0)),
+            px(30.0)
+        );
+        assert_eq!(
+            long_line.alignment_offset(TextAlign::Center, px(100.0)),
+            Pixels::ZERO
+        );
+    }
+
+    #[gpui::test]
+    fn test_centered_single_line_editor_scrolls_overflowing_text(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+
+        let editor_origin = point(Pixels::ZERO, Pixels::ZERO);
+        let editor_size = size(px(100.0), px(30.0));
+        let short_text = "1234";
+        let short_window = cx.open_window(editor_size, |window, cx| {
+            let buffer = MultiBuffer::build_simple(short_text, cx);
+            Editor::new(EditorMode::SingleLine, buffer, None, window, cx)
+        });
+        let long_text = "12345678901234567890";
+        let long_window = cx.open_window(editor_size, |window, cx| {
+            let buffer = MultiBuffer::build_simple(long_text, cx);
+            Editor::new(EditorMode::SingleLine, buffer, None, window, cx)
+        });
+
+        {
+            let cx = &mut VisualTestContext::from_window(*short_window, cx);
+            let editor = short_window
+                .root(cx)
+                .expect("editor window should have a root view");
+            let mut style = editor.update(cx, |editor, cx| editor.style(cx).clone());
+            style.text.text_align = TextAlign::Center;
+
+            let (_, layout) = cx.draw(editor_origin, editor_size, |_, _| {
+                EditorElement::new(&editor, style)
+            });
+            let line = layout
+                .position_map
+                .line_layouts
+                .first()
+                .expect("single-line editor should have a line layout");
+            assert!(line.alignment_offset(TextAlign::Center, layout.content_width) > Pixels::ZERO);
+
+            let hit_index = 2;
+            let hit_position = layout.position_map.text_hitbox.origin
+                + point(
+                    line.alignment_offset(TextAlign::Center, layout.content_width)
+                        + line.x_for_index(hit_index),
+                    layout.position_map.line_height / 2.0,
+                );
+            assert_eq!(
+                layout
+                    .position_map
+                    .point_for_position(hit_position)
+                    .nearest_valid,
+                DisplayPoint::new(DisplayRow(0), hit_index as u32)
+            );
+        }
+
+        let cx = &mut VisualTestContext::from_window(*long_window, cx);
+        let editor = long_window
+            .root(cx)
+            .expect("editor window should have a root view");
+        let mut style = long_window
+            .update(cx, |editor, window, cx| {
+                window.focus(&editor.focus_handle(cx), cx);
+                let style = editor.style(cx).clone();
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                    let start = Point::new(0, 0);
+                    selections.select_ranges([start..start]);
+                });
+                style
+            })
+            .expect("editor window should exist");
+        style.text.text_align = TextAlign::Center;
+
+        cx.draw(editor_origin, editor_size, |_, _| {
+            EditorElement::new(&editor, style.clone())
+        });
+        long_window
+            .update(cx, |editor, window, cx| {
+                editor.change_selections(SelectionEffects::default(), window, cx, |selections| {
+                    let end = Point::new(0, long_text.len() as u32);
+                    selections.select_ranges([end..end]);
+                });
+            })
+            .expect("editor window should exist");
+
+        let (_, end_layout) = cx.draw(editor_origin, editor_size, |_, _| {
+            EditorElement::new(&editor, style.clone())
+        });
+        let long_line = end_layout
+            .position_map
+            .line_layouts
+            .first()
+            .expect("single-line editor should have a line layout");
+        assert!(long_line.width > end_layout.content_width);
+        assert_eq!(
+            long_line.alignment_offset(TextAlign::Center, end_layout.content_width),
+            Pixels::ZERO
+        );
+        assert!(end_layout.position_map.scroll_pixel_position.x > 0.0);
+
+        let text_bounds = end_layout.position_map.text_hitbox.bounds;
+        let end_cursor_bounds = end_layout
+            .visible_cursors
+            .first()
+            .expect("focused editor should show its cursor")
+            .bounds(end_layout.content_origin);
+        assert!(end_cursor_bounds.left() >= text_bounds.left());
+        assert!(end_cursor_bounds.right() <= text_bounds.right());
+        let painted_line_right = end_layout.content_origin.x + long_line.width
+            - Pixels::from(end_layout.position_map.scroll_pixel_position.x);
+        assert!(f32::from(end_cursor_bounds.left() - painted_line_right).abs() < 0.01);
+
+        long_window
+            .update(cx, |editor, window, cx| {
+                editor.change_selections(SelectionEffects::default(), window, cx, |selections| {
+                    let start = Point::new(0, 0);
+                    selections.select_ranges([start..start]);
+                });
+            })
+            .expect("editor window should exist");
+
+        let (_, start_layout) = cx.draw(editor_origin, editor_size, |_, _| {
+            EditorElement::new(&editor, style)
+        });
+        assert_eq!(start_layout.position_map.scroll_pixel_position.x, 0.0);
+        let start_cursor_bounds = start_layout
+            .visible_cursors
+            .first()
+            .expect("focused editor should show its cursor")
+            .bounds(start_layout.content_origin);
+        assert!(start_cursor_bounds.left() >= start_layout.position_map.text_hitbox.left());
     }
 
     #[gpui::test]

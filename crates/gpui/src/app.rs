@@ -60,8 +60,8 @@ use crate::{
     PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
     Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
     SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
-    ThermalState, Window, WindowAppearance, WindowBounds, WindowButtonLayout, WindowHandle,
-    WindowId, WindowInvalidator, WindowingRequest,
+    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
+    WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
 };
@@ -1077,7 +1077,6 @@ pub struct App {
 #[derive(Clone)]
 pub(crate) struct WindowUpdateEntry {
     window_id: WindowId,
-    bounds: WindowBounds,
     display_id: Option<DisplayId>,
     pending_image_drops: Vec<Arc<RenderImage>>,
 }
@@ -1735,34 +1734,27 @@ impl App {
 
     /// Returns the display containing the window that is currently focused at the platform level.
     pub fn active_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        let (display_id, _) = self.active_window_placement()?;
-        self.find_display(display_id?)
-    }
-
-    pub(crate) fn active_window_placement(&self) -> Option<(Option<DisplayId>, WindowBounds)> {
         let window_id = self.active_window()?.window_id();
-
-        if let Some(state) = self
+        let display_id = if let Some(state) = self
             .window_update_stack
             .iter()
             .rev()
             .find(|state| state.window_id == window_id)
         {
-            return Some((state.display_id, state.bounds));
-        }
-
-        let window = self.windows.get(window_id)?.as_ref()?;
-        Some((window.display_id(), window.last_window_bounds()))
+            state.display_id
+        } else {
+            self.windows.get(window_id)?.as_ref()?.display_id()
+        };
+        self.find_display(display_id?)
     }
 
-    pub(crate) fn sync_window_update_entry(&mut self, window: &Window) {
+    pub(crate) fn sync_window_update_display(&mut self, window: &Window) {
         if let Some(state) = self
             .window_update_stack
             .iter_mut()
             .rev()
             .find(|state| state.window_id == window.handle.id)
         {
-            state.bounds = window.last_window_bounds();
             state.display_id = window.display_id();
         }
     }
@@ -1770,7 +1762,28 @@ impl App {
     /// Opens a new window with the given option and the root view returned by the given function.
     /// The function is invoked with a `Window`, which can be used to interact with window-specific
     /// functionality.
+    ///
+    /// Dropping a pending task cancels the request; dropping it after completion does not close
+    /// the window.
     pub fn open_window<V: 'static + Render>(
+        &mut self,
+        options: crate::WindowOptions,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Task<anyhow::Result<WindowHandle<V>>> {
+        if self.quitting {
+            return Task::ready(Err(anyhow::anyhow!("app is quitting")));
+        }
+        self.spawn(async move |cx: &mut AsyncApp| {
+            cx.update(|cx| {
+                if cx.quitting {
+                    anyhow::bail!("app is quitting");
+                }
+                cx.open_window_sync(options, build_root_view)
+            })
+        })
+    }
+
+    pub(crate) fn open_window_sync<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
@@ -1782,7 +1795,6 @@ impl App {
                 Ok(mut window) => {
                     cx.window_update_stack.push(WindowUpdateEntry {
                         window_id: id,
-                        bounds: window.last_window_bounds(),
                         display_id: window.display_id(),
                         pending_image_drops: Vec::new(),
                     });
@@ -3137,18 +3149,15 @@ impl App {
     /// Checks if the given action is bound in the current context, as defined by the app's current focus,
     /// the bindings in the element tree, and any global action listeners.
     pub fn is_action_available(&mut self, action: &dyn Action) -> bool {
-        let mut action_available = false;
         if let Some(window) = self.active_window()
             && let Ok(window_action_available) =
                 window.update(self, |_, window, cx| window.is_action_available(action, cx))
         {
-            action_available = window_action_available;
+            return window_action_available;
         }
 
-        action_available
-            || self
-                .global_action_listeners
-                .contains_key(&action.as_any().type_id())
+        self.global_action_listeners
+            .contains_key(&action.as_any().type_id())
     }
 
     /// Sets the menu bar for this application. This will replace any existing menu bar.
@@ -3374,9 +3383,25 @@ impl App {
     }
 
     /// Remove an asset from GPUI's cache
+    ///
+    /// Views waiting for a pending load are notified, so they request the asset again.
     pub fn remove_asset<A: Asset>(&mut self, source: &A::Source) {
         let asset_id = (TypeId::of::<A>(), hash(source));
-        self.loading_assets.remove(&asset_id);
+        let Some(entry) = self.loading_assets.remove(&asset_id) else {
+            return;
+        };
+        let views = entry
+            .downcast_ref::<CachedLoad<A::Output>>()
+            .map(CachedLoad::take_waiting_views)
+            .unwrap_or_default();
+        if !views.is_empty() {
+            // Deferred, because a notification during a draw does not schedule a frame.
+            self.defer(move |cx| {
+                for view in views {
+                    cx.notify(view);
+                }
+            });
+        }
     }
 
     /// Check whether an asset is present in GPUI's cache (loading or loaded),
@@ -3524,7 +3549,6 @@ impl App {
 
             cx.window_update_stack.push(WindowUpdateEntry {
                 window_id: window.handle.id,
-                bounds: window.last_window_bounds(),
                 display_id: window.display_id(),
                 pending_image_drops: Vec::new(),
             });
@@ -3954,6 +3978,7 @@ mod test {
     use crate::{
         AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
         SystemWindowTab, SystemWindowTabController, TestAppContext, Window, WindowId,
+        WindowOptions,
     };
 
     #[gpui::test]
@@ -4085,6 +4110,58 @@ mod test {
             assert_eq!(tab_ids(controller, ids[2]), vec![ids[2]]);
             assert_eq!(tab_ids(controller, ids[3]), vec![ids[3]]);
         });
+    }
+
+    #[gpui::test]
+    fn active_display_is_available_during_window_update(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                let display = cx.active_display().expect("active window has a display");
+                assert_eq!(Some(display.id()), window.display_id());
+            })
+            .expect("window exists");
+    }
+
+    #[gpui::test]
+    async fn open_window_rejects_requests_while_quitting(cx: &mut TestAppContext) {
+        let async_app = cx.update(|cx| cx.to_async());
+        cx.update(|cx| cx.quitting = true);
+        let app_request =
+            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
+        let async_request =
+            async_app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
+        assert_eq!(
+            app_request.await.unwrap_err().to_string(),
+            "app is quitting"
+        );
+        assert_eq!(
+            async_request.await.unwrap_err().to_string(),
+            "app is quitting"
+        );
+        assert!(cx.windows().is_empty());
+        cx.update(|cx| cx.quitting = false);
+    }
+
+    #[gpui::test]
+    async fn open_window_rechecks_quitting_when_request_executes(cx: &mut TestAppContext) {
+        let async_app = cx.update(|cx| cx.to_async());
+        let app_request =
+            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
+        let async_request =
+            async_app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
+        cx.update(|cx| cx.quitting = true);
+        assert_eq!(
+            app_request.await.unwrap_err().to_string(),
+            "app is quitting"
+        );
+        assert_eq!(
+            async_request.await.unwrap_err().to_string(),
+            "app is quitting"
+        );
+        assert!(cx.windows().is_empty());
+        cx.update(|cx| cx.quitting = false);
     }
 
     #[gpui::test]

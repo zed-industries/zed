@@ -19,21 +19,40 @@ jobs:
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
       with:
         clean: false
+        path: zed
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
+        path: gpui
+        repository: zed-industries/gpui
+        ref: main
     - name: steps::cache_rust_dependencies_namespace
       uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
       with:
         cache: rust
         path: ~/.rustup
+    - id: generate-token
+      name: steps::authenticate_as_zippy
+      uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859
+      with:
+        app-id: ${{ secrets.ZED_ZIPPY_APP_ID }}
+        private-key: ${{ secrets.ZED_ZIPPY_APP_PRIVATE_KEY }}
+        owner: zed-industries
+        repositories: ''
+        permission-metadata: read
     - id: plan
       name: publish_gpui::plan
       run: |
-        cargo xtask gpui plan --sha "$GITHUB_SHA" --bump "$BUMP" \
-            --workflow-output "$GITHUB_OUTPUT"
-        sed -n 's/^release_plan=//p' "$GITHUB_OUTPUT" > release.json
-        test -s release.json
+        gpui_sha=$(git -C ../gpui rev-parse HEAD)
+        cargo xtask gpui plan --sha "$gpui_sha" --bump "$BUMP" --workflow-output "$GITHUB_OUTPUT"
+        sed -n 's/^release_plan=//p' "$GITHUB_OUTPUT" > ../release.json
+        test -s ../release.json
       env:
         BUMP: ${{ inputs.bump }}
+        GH_TOKEN: ${{ steps.generate-token.outputs.token }}
         CARGO_REGISTRY_TOKEN: ${{ secrets.GPUI_CRATES_IO_TOKEN }}
+      working-directory: zed
     - name: publish_gpui::plan
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
@@ -67,10 +86,22 @@ jobs:
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
       with:
         clean: false
+        fetch-depth: ${{ matrix.release.upstream && '0' || '1' }}
         path: source
         repository: ${{ matrix.release.repository }}
-        ref: ${{ matrix.release.revision }}
+        ref: ${{ !matrix.release.upstream && matrix.release.revision || '' }}
         token: ${{ steps.generate-token.outputs.token }}
+    - name: publish_gpui::fetch_upstream
+      if: matrix.release.upstream != null
+      run: |
+        if ! git cat-file -e "$REVISION^{commit}"; then
+            git fetch --no-tags "https://github.com/$UPSTREAM.git" "$REVISION"
+        fi
+        git checkout --detach "$REVISION"
+      env:
+        UPSTREAM: ${{ matrix.release.upstream }}
+        REVISION: ${{ matrix.release.revision }}
+      working-directory: source
     - name: steps::cache_rust_dependencies_namespace
       uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
       with:
@@ -134,9 +165,10 @@ jobs:
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
       with:
         clean: false
+        fetch-depth: ${{ matrix.release.prepare_ref && matrix.release.upstream && '0' || '1' }}
         path: source
         repository: ${{ matrix.release.repository }}
-        ref: ${{ matrix.release.prepare_ref && matrix.release.revision || format('refs/tags/{0}', matrix.release.tag) }}
+        ref: ${{ !matrix.release.prepare_ref && format('refs/tags/{0}', matrix.release.tag) || (!matrix.release.upstream && matrix.release.revision || '') }}
         token: ${{ matrix.release.prepare_ref && steps.generate-token.outputs.token || github.token }}
     - name: steps::setup_linux
       if: runner.os == 'Linux'
@@ -148,6 +180,17 @@ jobs:
         toolchain=$(rustup show active-toolchain)
         echo "RUSTUP_TOOLCHAIN=${toolchain%% *}" >> "$GITHUB_ENV"
       working-directory: zed
+    - name: publish_gpui::fetch_upstream
+      if: matrix.release.prepare_ref && matrix.release.upstream != null
+      run: |
+        if ! git cat-file -e "$REVISION^{commit}"; then
+            git fetch --no-tags "https://github.com/$UPSTREAM.git" "$REVISION"
+        fi
+        git checkout --detach "$REVISION"
+      env:
+        UPSTREAM: ${{ matrix.release.upstream }}
+        REVISION: ${{ matrix.release.revision }}
+      working-directory: source
     - name: publish_gpui::publish
       if: matrix.release.prepare_ref
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c

@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
     mem::ManuallyDrop,
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result};
@@ -20,8 +21,52 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
-use crate::*;
 use gpui::*;
+
+pub(crate) struct FontRenderingParams {
+    gamma_ratios: [f32; 4],
+    grayscale_enhanced_contrast: f32,
+    #[cfg(feature = "d3d11")]
+    subpixel_enhanced_contrast: f32,
+    #[cfg(feature = "d3d11")]
+    is_bgr: bool,
+}
+
+#[cfg(feature = "d3d11")]
+impl From<&FontRenderingParams> for gpui_d3d11::FontRenderingParams {
+    fn from(params: &FontRenderingParams) -> Self {
+        let FontRenderingParams {
+            gamma_ratios,
+            grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast,
+            is_bgr,
+        } = *params;
+        Self {
+            gamma_ratios,
+            grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast,
+            is_bgr,
+        }
+    }
+}
+
+/// Returns the process-wide snapshot of DirectWrite's default rendering parameters.
+pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
+    static PARAMS: OnceLock<FontRenderingParams> = OnceLock::new();
+    PARAMS.get_or_init(|| unsafe {
+        let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let params: IDWriteRenderingParams1 =
+            factory.CreateRenderingParams().unwrap().cast().unwrap();
+        FontRenderingParams {
+            gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
+            grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
+            #[cfg(feature = "d3d11")]
+            subpixel_enhanced_contrast: params.GetEnhancedContrast(),
+            #[cfg(feature = "d3d11")]
+            is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
+        }
+    })
+}
 
 #[derive(Debug)]
 struct FontInfo {
@@ -962,7 +1007,7 @@ impl DirectWriteState {
         let layers = self.color_layers(components, params)?;
         anyhow::ensure!(!layers.is_empty(), "the glyph has no color layers");
         let mut bitmap = ColorGlyphBitmap::new(glyph_bounds.size);
-        let font_info = DirectXRenderer::get_font_info();
+        let rendering_params = system_font_rendering_params();
         let mut coverage = Vec::new();
         for layer in layers {
             let layer_bounds = unsafe {
@@ -996,7 +1041,7 @@ impl DirectWriteState {
                     layer_size,
                 ),
                 &coverage,
-                font_info,
+                rendering_params,
             );
         }
         Ok(bitmap.into_straight_bgra())
@@ -1096,8 +1141,13 @@ impl ColorGlyphBitmap {
         color: Rgba,
         bounds: Bounds<i32>,
         coverage: &[u8],
-        font_info: &crate::FontInfo,
+        rendering_params: &FontRenderingParams,
     ) {
+        let FontRenderingParams {
+            gamma_ratios,
+            grayscale_enhanced_contrast,
+            ..
+        } = *rendering_params;
         let Rgba {
             r: red,
             g: green,
@@ -1105,7 +1155,7 @@ impl ColorGlyphBitmap {
             a: color_alpha,
         } = color;
         let brightness = color_brightness([red, green, blue]);
-        let contrast = light_on_dark_contrast(font_info.grayscale_enhanced_contrast, brightness);
+        let contrast = light_on_dark_contrast(grayscale_enhanced_contrast, brightness);
 
         let width = self.width as i32;
         let height = self.height as i32;
@@ -1142,7 +1192,7 @@ impl ColorGlyphBitmap {
                 let corrected = apply_alpha_correction(
                     enhance_contrast(coverage_row[index] as f32 / 255.0, contrast),
                     brightness,
-                    font_info.gamma_ratios,
+                    gamma_ratios,
                 );
                 let alpha = (corrected * color_alpha).clamp(0.0, 1.0);
                 let remaining = 1.0 - alpha;
@@ -1184,7 +1234,7 @@ fn to_unorm8(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-// These mirror the functions of the same names in `alpha_correction.hlsl`.
+// These mirror the functions of the same names in `gpui_d3d11`'s `shaders.hlsl`.
 
 fn color_brightness([red, green, blue]: [f32; 3]) -> f32 {
     red * 0.30 + green * 0.59 + blue * 0.11
@@ -2286,6 +2336,54 @@ mod tests {
             let x = (glyphs[2].position.x + glyphs[3].position.x) * 0.5;
             assert_eq!(layout.index_for_x(x), Some(1));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn current_arabic_combining_mark_offset() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&Font {
+            family: "Times New Roman".into(),
+            ..Default::default()
+        })?;
+        let shape = |text: &str| {
+            system.layout_line(
+                text,
+                px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                }],
+            )
+        };
+        let base = shape("\u{0621}");
+        let base_id = base
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing hamza glyph"))?
+            .id;
+        let cluster = shape("\u{0621}\u{0654}");
+        let mut glyphs = cluster.runs.iter().flat_map(|run| &run.glyphs);
+        let (Some(first), Some(second), None) = (glyphs.next(), glyphs.next(), glyphs.next())
+        else {
+            anyhow::bail!("expected a base glyph and a combining mark");
+        };
+        let (base, mark) = if first.id == base_id {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(base.id, base_id);
+        assert_ne!(mark.id, base_id);
+        let offset = mark.position.x - base.position.x;
+        // This records the current, incorrect placement. Once fixed, expect
+        // 1.0625 DIPs, the offset DirectWrite's ComputeGlyphOrigins reports.
+        assert!(
+            (offset - px(4.375)).abs() < px(0.1),
+            "mark offset: {offset:?}"
+        );
         Ok(())
     }
 

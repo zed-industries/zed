@@ -1238,10 +1238,9 @@ impl TerminalPanel {
                         .read(cx)
                         .terminal()
                         .read(cx)
-                        .last_content
-                        .selection_text
-                        .clone()
+                        .selection_text()
                         .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
                 })
             })
             .collect()
