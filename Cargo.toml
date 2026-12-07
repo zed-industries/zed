@@ -851,13 +851,13 @@ partial-json-fixer = "0.5.3"
 pathfinder_geometry = "0.5"
 pciid-parser = "0.8.0"
 percent-encoding = "2.3.2"
-pet = { git = "https://github.com/zed-industries/python-environment-tools.git", rev = "5aad7164bfc2a58977b103c8ef8fdd7302ed2e9f" }
-pet-conda = { git = "https://github.com/zed-industries/python-environment-tools.git", rev = "5aad7164bfc2a58977b103c8ef8fdd7302ed2e9f" }
-pet-core = { git = "https://github.com/zed-industries/python-environment-tools.git", rev = "5aad7164bfc2a58977b103c8ef8fdd7302ed2e9f" }
-pet-fs = { git = "https://github.com/zed-industries/python-environment-tools.git", rev = "5aad7164bfc2a58977b103c8ef8fdd7302ed2e9f" }
-pet-poetry = { git = "https://github.com/zed-industries/python-environment-tools.git", rev = "5aad7164bfc2a58977b103c8ef8fdd7302ed2e9f" }
-pet-reporter = { git = "https://github.com/zed-industries/python-environment-tools.git", rev = "5aad7164bfc2a58977b103c8ef8fdd7302ed2e9f" }
-pet-virtualenv = { git = "https://github.com/zed-industries/python-environment-tools.git", rev = "5aad7164bfc2a58977b103c8ef8fdd7302ed2e9f" }
+pet = { git = "https://github.com/microsoft/python-environment-tools.git", rev = "ecd5ad65a8bc397fcb9181036eb800fbfc9d6a7f" }
+pet-conda = { git = "https://github.com/microsoft/python-environment-tools.git", rev = "ecd5ad65a8bc397fcb9181036eb800fbfc9d6a7f" }
+pet-core = { git = "https://github.com/microsoft/python-environment-tools.git", rev = "ecd5ad65a8bc397fcb9181036eb800fbfc9d6a7f" }
+pet-fs = { git = "https://github.com/microsoft/python-environment-tools.git", rev = "ecd5ad65a8bc397fcb9181036eb800fbfc9d6a7f" }
+pet-poetry = { git = "https://github.com/microsoft/python-environment-tools.git", rev = "ecd5ad65a8bc397fcb9181036eb800fbfc9d6a7f" }
+pet-reporter = { git = "https://github.com/microsoft/python-environment-tools.git", rev = "ecd5ad65a8bc397fcb9181036eb800fbfc9d6a7f" }
+pet-virtualenv = { git = "https://github.com/microsoft/python-environment-tools.git", rev = "ecd5ad65a8bc397fcb9181036eb800fbfc9d6a7f" }
 piper = "0.2"
 plist = "1.3"
 postage = { version = "0.5", default-features = false }
