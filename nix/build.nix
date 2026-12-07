@@ -352,8 +352,8 @@ craneLib.buildPackage (
         ''
           runHook preInstall
 
-          pushd crates/zed
-          bundle_table='^[[:blank:]]*\[package\.metadata\.bundle-nightly\]'
+          pushd ./crates/zed
+          bundle_table='^[[:blank:]]*\[[[:blank:]]*package\.metadata\.bundle-nightly[[:blank:]]*\]'
           if ! grep -q "$bundle_table" Cargo.toml; then
             echo "Missing [package.metadata.bundle-nightly] in crates/zed/Cargo.toml" >&2
             exit 1
