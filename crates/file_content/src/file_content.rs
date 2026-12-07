@@ -241,13 +241,12 @@ pub fn analyze_byte_content(bytes: &[u8]) -> ByteContent {
         return ByteContent::Unknown;
     }
 
-    let limit = bytes.len().min(FILE_ANALYSIS_BYTES);
-
     // Before the UTF-16 checks, as zstd stores incompressible data verbatim, NUL pattern included.
-    if has_binary_header(bytes, KNOWN_BINARY_HEADERS) || is_zstd_header(&bytes[..limit]) {
+    if has_binary_header(bytes, KNOWN_BINARY_HEADERS) || is_zstd_header(bytes) {
         return ByteContent::Binary;
     }
 
+    let limit = bytes.len().min(FILE_ANALYSIS_BYTES);
     let mut even_null_count = 0usize;
     let mut odd_null_count = 0usize;
     let mut non_text_like_count = 0usize;
@@ -419,14 +418,14 @@ fn is_safetensors_header(bytes: &[u8]) -> bool {
     bytes.get(3..8) == Some(&[0, 0, 0, 0, 0]) && bytes.get(8) == Some(&b'{')
 }
 
-// The magic number alone can occur in legacy-encoded text, so the headers must be valid too.
-fn is_zstd_header(mut bytes: &[u8]) -> bool {
-    while let [0x50..=0x5F, 0x2A, 0x4D, 0x18, rest @ ..] = bytes
-        && let Some((skippable_frame_size, rest)) = rest.split_first_chunk()
-        && let Some(after_skippable_frame) =
-            rest.get(u32::from_le_bytes(*skippable_frame_size) as usize..)
-    {
-        bytes = after_skippable_frame;
+// The frame magic number alone can occur in legacy-encoded text, so the headers must be valid too.
+// Text outside UTF-16 has no NUL bytes either, so where a size field could hold text, its high
+// byte must be zero.
+fn is_zstd_header(bytes: &[u8]) -> bool {
+    // Skippable frames can extend past the sample, so their own header has to suffice, and only
+    // sizes below 16 MiB are trusted.
+    if matches!(bytes, [0x50..=0x5F, 0x2A, 0x4D, 0x18, _, _, _, 0, ..]) {
+        return true;
     }
 
     let [0x28, 0xB5, 0x2F, 0xFD, descriptor, rest @ ..] = bytes else {
@@ -453,26 +452,42 @@ fn is_zstd_header(mut bytes: &[u8]) -> bool {
         return false;
     };
 
+    let content_size = frame_header
+        .iter()
+        .rev()
+        .take(content_size_field_size)
+        .fold(0u64, |size, byte| size << 8 | u64::from(*byte));
+    let content_size = if content_size_field_size == 2 {
+        content_size + 256
+    } else {
+        content_size
+    };
+    // An 8-byte content size only gets a non-zero high byte from 64 PiB on.
+    let content_size_is_plausible = content_size_field_size < 8 || content_size < 1 << 56;
     let window_size = match frame_header {
-        // Known encoders always write a zero mantissa.
-        &[window_descriptor, ..] if !single_segment => 1u64 << (10 + (window_descriptor >> 3)),
-        _ => {
-            let content_size = frame_header
-                .iter()
-                .rev()
-                .take(content_size_field_size)
-                .fold(0u64, |size, byte| size << 8 | u64::from(*byte));
-            if content_size_field_size == 2 {
-                content_size + 256
-            } else {
-                content_size
-            }
+        &[window_descriptor, ..] if !single_segment => {
+            let window_base = 1u64 << (10 + (window_descriptor >> 3));
+            window_base + window_base / 8 * u64::from(window_descriptor & 0x07)
         }
+        _ => content_size,
     };
     let block_header = u32::from_le_bytes([low, middle, high, 0]);
+    let is_last_block = block_header & 1 != 0;
     let block_type = (block_header >> 1) & 0b11;
     let block_size = u64::from(block_header >> 3);
-    !reserved_bit && block_type != 3 && block_size <= window_size.min(128 * 1024)
+    // Raw and RLE block sizes count decompressed bytes, and compressed blocks are smaller than what
+    // they decompress to, so the first block holds at most the content, and all of it when it is
+    // a raw or RLE block that is also the last.
+    let block_fits_content = content_size_field_size == 0
+        || match block_type {
+            0 | 1 if is_last_block => block_size == content_size,
+            _ => block_size <= content_size,
+        };
+    !reserved_bit
+        && content_size_is_plausible
+        && block_type != 3
+        && block_size <= window_size.min(128 * 1024)
+        && block_fits_content
 }
 
 // Null byte skew alone is not enough to identify UTF-16 -- binary formats with
@@ -656,8 +671,24 @@ mod tests {
             (b"\x1F\x8B\x08\x00", "gzip"),
             (b"\x28\xB5\x2F\xFD\x04\x68\x94\x5B\x0F", "zstd"),
             (
+                b"\x28\xB5\x2F\xFD\x24\x20\x01\x01\x00",
+                "zstd with a 1-byte content size",
+            ),
+            (
                 b"\x28\xB5\x2F\xFD\x64\x2C\x00\x61\x09\x00",
                 "zstd with a 2-byte content size",
+            ),
+            (
+                b"\x28\xB5\x2F\xFD\xA4\x40\x0D\x03\x00\x00\x00\x10",
+                "zstd with a first block holding part of the content",
+            ),
+            (
+                b"\x28\xB5\x2F\xFD\xC4\x58\x00\x00\x00\x40\x01\x00\x00\x00\x54\x00\x00",
+                "zstd with an 8-byte content size",
+            ),
+            (
+                b"\x28\xB5\x2F\xFD\xA7\x61\x3C\x7D\x3E\x1B\xE0\x06\x00\x3C\xE1\x03",
+                "zstd with a dictionary ID",
             ),
             (b"SQLite format 3\x00", "SQLite"),
             (b"\x93NUMPY\x01\x00\x76\x00{'descr': '|u1'", "NumPy 1"),
@@ -717,11 +748,37 @@ mod tests {
             ByteContent::Binary,
             "zstd frame after a skippable frame"
         );
+        let mut skippable_frame_filling_sample = b"\x50\x2A\x4D\x18\xF8\x03\x00\x00".to_vec();
+        skippable_frame_filling_sample.resize(FILE_ANALYSIS_BYTES, b'A');
+        skippable_frame_filling_sample.extend_from_slice(b"\x28\xB5\x2F\xFD\x20\x00\x01\x00\x00");
+        assert_eq!(
+            analyze_byte_content(&skippable_frame_filling_sample),
+            ByteContent::Binary,
+            "skippable frame filling the sample"
+        );
+        let mut raw_block_within_window_mantissa = b"\x28\xB5\x2F\xFD\x00\x01\x09\x20\x00".to_vec();
+        raw_block_within_window_mantissa.resize(9 + 1025, b'A');
+        assert_eq!(
+            analyze_byte_content(&raw_block_within_window_mantissa),
+            ByteContent::Binary,
+            "raw block larger than the window exponent alone allows"
+        );
+        assert!(
+            !is_zstd_header(b"\x28\xB5\x2F\xFD\x00\x01\x09\x24\x00"),
+            "raw block larger than the window"
+        );
         for text in [
             "(ľ/ýHG-jÚÍ\n",
             "(ľ/ýTbýwnč\n",
             "(ľ/ý fňy\n",
             "(ľ/ýÁno, toto nie je archív)",
+            "(ľ/ýÁno, toto nie\nje archív)",
+            "(ľ/ýÁno, toto než\nje archív)",
+            "(ľ/ýAno, to\nje archív)",
+            "(ľ/ýĽudia sa\nsmejú)",
+            "(ľ/ýĽavá ruka)",
+            "(ľ/ýĽúbostná\nbáseň o žltom koni)",
+            "(ľ/ýŠkola je\nzatvorená)",
         ] {
             let (bytes, _, _) = encoding_rs::ISO_8859_2.encode(text);
             assert_eq!(
@@ -733,6 +790,7 @@ mod tests {
         for text in [
             "FLV\x01video/x-flv\x01Flash video\n",
             "v/1\x01api/users\x01version one route\n",
+            "R*M\x18api/users\x18version one route\n",
             "!<arch>\nThis documents the archive identifier.\n",
             "glTF Sample Models\n",
             "OTTO GmbH\n",
