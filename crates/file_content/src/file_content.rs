@@ -371,6 +371,7 @@ const ADDITIONAL_BINARY_HEADERS: &[&[u8]] = &[
     b"\x04\x22\x4D\x18",               // LZ4 frame
     b"\x1A\x45\xDF\xA3",               // Matroska, WebM
     b"\x1F\x8B\x08",                   // gzip
+    b"\x28\xB5\x2F\xFD",               // Zstandard
     b"7z\xBC\xAF\x27\x1C",             // 7-Zip
     b"8BPS\x00",                       // Photoshop PSD
     b"DDS |\x00\x00\x00",              // DirectDraw Surface
@@ -592,6 +593,7 @@ mod tests {
             (b"glTF\x02\x00\x00\x00\x10\x00\x00\x00", "glTF binary"),
             (b"\x7FELF\x02\x01\x01\x00", "ELF"),
             (b"\x1F\x8B\x08\x00", "gzip"),
+            (b"\x28\xB5\x2F\xFD\x04\x68\x94\x5B", "zstd"),
             (b"SQLite format 3\x00", "SQLite"),
             (b"\x93NUMPY\x01\x00\x76\x00{'descr': '|u1'", "NumPy 1"),
             (b"\x93NUMPY\x02\x00\x74\x00\x00\x00{'descr': '|u1'", "NumPy 2"),
