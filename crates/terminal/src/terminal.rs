@@ -927,12 +927,26 @@ pub const MAX_SCROLL_HISTORY_LINES: usize = 100_000;
 /// keeps a task terminal's retained scrollback bounded regardless of width.
 const SCROLLBACK_CELL_BUDGET: usize = 32 * 1024 * 1024;
 
+/// The grid keeps one row beyond the reported scrollback cap. The raw history
+/// size saturates at the grid limit, so without this extra row a history filled
+/// to exactly the cap is indistinguishable from one that evicted a row; the
+/// probe row is what makes real eviction observable at all.
+const EVICTION_PROBE_ROWS: usize = 1;
+
 fn max_history_lines_for_budget(columns: usize) -> usize {
-    (SCROLLBACK_CELL_BUDGET / (columns.max(1) * std::mem::size_of::<AlacrittyCell>())).max(1)
+    let rows = SCROLLBACK_CELL_BUDGET / (columns.max(1) * std::mem::size_of::<AlacrittyCell>());
+    rows.saturating_sub(EVICTION_PROBE_ROWS).max(1)
 }
 
+/// Scrollback rows the grid may retain without reporting truncation.
 fn budgeted_history_lines(configured: usize, columns: usize) -> usize {
     configured.min(max_history_lines_for_budget(columns))
+}
+
+/// Scrollback limit actually passed to the grid: the reported cap plus the
+/// eviction probe row.
+fn grid_history_lines(configured: usize, columns: usize) -> usize {
+    budgeted_history_lines(configured, columns) + EVICTION_PROBE_ROWS
 }
 static NEXT_INIT_COMMAND_STARTUP_MARKER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1107,7 +1121,7 @@ impl TerminalBuilder {
         let scrolling_history = if unbounded_scrollback {
             configured_scrollback_lines
         } else {
-            budgeted_history_lines(configured_scrollback_lines, terminal_bounds.num_columns())
+            grid_history_lines(configured_scrollback_lines, terminal_bounds.num_columns())
         };
         let config = display_only_term_config(scrolling_history, cursor_shape);
 
@@ -1133,6 +1147,7 @@ impl TerminalBuilder {
             capture: None,
             configured_scrollback_lines,
             unbounded_scrollback,
+            history_evicted: false,
             title_override: None,
             events: VecDeque::with_capacity(10),
             last_content: Content {
@@ -1318,7 +1333,7 @@ impl TerminalBuilder {
             // Task terminals are created before any view sizes them, so bound the
             // grid for their default width up front; `set_size` re-derives it.
             let scrolling_history = if task.is_some() {
-                budgeted_history_lines(
+                grid_history_lines(
                     configured_scrollback_lines,
                     TerminalBounds::default().num_columns(),
                 )
@@ -1442,6 +1457,7 @@ impl TerminalBuilder {
                 capture,
                 configured_scrollback_lines,
                 unbounded_scrollback: false,
+                history_evicted: false,
                 title_override: terminal_title_override,
                 events: VecDeque::with_capacity(10), //Should never get this high.
                 last_content: Default::default(),
@@ -1655,6 +1671,10 @@ pub struct Terminal {
     /// When true the grid scrollback is not bounded by the logical-cell budget
     /// (used by the notebook, where the grid is the authoritative store).
     unbounded_scrollback: bool,
+    /// Latched once rows have actually been evicted from a budgeted grid. Sticky
+    /// until a reset or `replace_display_output`, so narrowing the window (which
+    /// raises the cap) cannot un-report lost rows.
+    history_evicted: bool,
     events: VecDeque<InternalEvent>,
     /// This is only used for mouse mode cell change detection
     last_mouse: Option<(Point, SelectionSide)>,
@@ -1823,6 +1843,16 @@ impl Terminal {
                 //NOOP, Handled in render
             }
             TerminalBackendEvent::Wakeup => {
+                // PTY bytes reach the grid on a background thread, so this is the
+                // foreground point where the resulting history is observable.
+                let (history, grid_limit) = {
+                    let term = self.term.lock_unfair();
+                    (
+                        alacritty::history_size(&term),
+                        self.term_config.scrolling_history,
+                    )
+                };
+                self.record_scrollback_eviction(history, grid_limit);
                 self.detect_init_command_startup_marker();
                 cx.emit(Event::Wakeup);
 
@@ -1887,7 +1917,7 @@ impl Terminal {
                 }
 
                 if self.scrollback_is_budgeted() && columns_changed {
-                    let new_lines = budgeted_history_lines(
+                    let new_lines = grid_history_lines(
                         self.configured_scrollback_lines,
                         new_bounds.num_columns(),
                     );
@@ -1917,6 +1947,7 @@ impl Terminal {
             InternalEvent::Clear => {
                 trace!("Clearing");
                 clear_saved_screen(term);
+                self.history_evicted = false;
                 self.reset_cwd_history();
                 cx.emit(Event::Wakeup);
             }
@@ -2145,6 +2176,15 @@ impl Terminal {
         (snapshot.total_bytes > 0).then_some(snapshot)
     }
 
+    /// Full retained output for exports ("open in editor", markdown). Prefers the
+    /// raw byte capture so the export is neither clipped to the grid nor to the
+    /// model's byte budget; falls back to the grid for display-only terminals.
+    pub fn export_content(&self) -> String {
+        self.captured_output()
+            .map(|captured| captured.full_text())
+            .unwrap_or_else(|| self.get_content())
+    }
+
     /// Whether the grid's scrollback is capped by the memory budget rather than
     /// only by the configured line count. Interactive terminals keep their
     /// configured scrollback; task and display-only terminals are bounded.
@@ -2153,13 +2193,27 @@ impl Terminal {
             && (self.task.is_some() || matches!(self.terminal_type, TerminalType::DisplayOnly))
     }
 
-    /// True when a display grid reached its scrollback cap, meaning older rows
-    /// may have been dropped. The history never grows past the cap, so a full
-    /// history is the only observable signal of eviction.
+    /// True when rows have actually been evicted from a budgeted grid, so older
+    /// output may be gone. The flag is latched on real eviction (see
+    /// [`Self::record_scrollback_eviction`]) rather than inferred from the history
+    /// size, which saturates at the cap and cannot distinguish a full history
+    /// from one that dropped rows.
     pub fn scrollback_saturated(&self) -> bool {
-        self.scrollback_is_budgeted()
-            && alacritty::history_size(&self.term.lock_unfair())
-                >= self.term_config.scrolling_history
+        self.scrollback_is_budgeted() && self.history_evicted
+    }
+
+    /// Updates the eviction flag after the grid has processed a write. The grid
+    /// retains one row past the reported cap, so a history equal to the grid
+    /// limit means a row was evicted; a cleared history (e.g. `ESC c`) means none.
+    fn record_scrollback_eviction(&mut self, history: usize, grid_limit: usize) {
+        if !self.scrollback_is_budgeted() {
+            return;
+        }
+        if history == 0 {
+            self.history_evicted = false;
+        } else if history == grid_limit {
+            self.history_evicted = true;
+        }
     }
 
     pub fn set_cursor_shape(&mut self, cursor_shape: SettingsCursorShape) {
@@ -2173,11 +2227,17 @@ impl Terminal {
     pub fn write_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let mut previous_byte_was_cr = false;
         let converted = convert_lf_to_crlf(bytes, &mut previous_byte_was_cr);
-        let mut term = self.term.lock();
-        self.output_processor
-            .get_or_insert_with(OutputParser::new)
-            .advance(&mut term, &converted);
-        drop(term);
+        let (history, grid_limit) = {
+            let mut term = self.term.lock();
+            self.output_processor
+                .get_or_insert_with(OutputParser::new)
+                .advance(&mut term, &converted);
+            (
+                alacritty::history_size(&term),
+                self.term_config.scrolling_history,
+            )
+        };
+        self.record_scrollback_eviction(history, grid_limit);
         self.detect_init_command_startup_marker();
         cx.emit(Event::Wakeup);
     }
@@ -2198,7 +2258,7 @@ impl Terminal {
         // Re-derive the grid scrollback for the size the new emulator will have.
         if self.scrollback_is_budgeted() {
             self.term_config.scrolling_history =
-                budgeted_history_lines(self.configured_scrollback_lines, bounds.num_columns());
+                grid_history_lines(self.configured_scrollback_lines, bounds.num_columns());
         }
         let term = new_term(
             &self.term_config,
@@ -2210,6 +2270,7 @@ impl Terminal {
         self.output_generation = generation;
         self.term = term;
         self.output_processor = None;
+        self.history_evicted = false;
         if let Some(capture) = &mut self.capture {
             capture.reset();
         }
@@ -5524,6 +5585,106 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    async fn test_scrollback_eviction_reported_only_past_cap(cx: &mut TestAppContext) {
+        let bounds = bounds_of(100, 50);
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                Some(MAX_SCROLL_HISTORY_LINES),
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                bounds,
+            )
+            .subscribe(cx)
+        });
+
+        terminal.update(cx, |terminal, cx| {
+            let cap = budgeted_history_lines(MAX_SCROLL_HISTORY_LINES, 100);
+            let mut guard = cap + 1_000;
+            terminal.write_output(b"first\n", cx);
+            while alacritty::history_size(&terminal.term.lock_unfair()) < cap {
+                assert!(guard > 0, "history never reached the cap");
+                guard -= 1;
+                terminal.write_output(b"c\n", cx);
+            }
+            assert!(
+                !terminal.scrollback_saturated(),
+                "filling exactly up to the cap evicts nothing and must not report truncation"
+            );
+            assert!(
+                terminal.get_content().contains("first"),
+                "the first line must still be in the grid at exactly the cap"
+            );
+
+            terminal.write_output(b"c\n", cx);
+            assert!(
+                terminal.scrollback_saturated(),
+                "writing past the cap must report eviction"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_eviction_stays_reported_after_narrowing(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.set_size(bounds_of(250, 50));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            write_lines(terminal, cx, "w", 100_000);
+        });
+        terminal.read_with(cx, |terminal, _| {
+            assert!(
+                terminal.scrollback_saturated(),
+                "100k lines at 250 cols evicts"
+            )
+        });
+
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.set_size(bounds_of(80, 50));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+        });
+        terminal.read_with(cx, |terminal, _| {
+            let history = alacritty::history_size(&terminal.term.lock_unfair());
+            assert!(
+                history < terminal.term_config.scrolling_history,
+                "narrowing must raise the limit above the retained history ({history})"
+            );
+            assert!(
+                terminal.scrollback_saturated(),
+                "rows evicted at 250 cols stay gone after narrowing"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_terminal_reset_clears_eviction_flag(cx: &mut TestAppContext) {
+        let bounds = bounds_of(200, 32);
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                bounds,
+            )
+            .subscribe(cx)
+        });
+        terminal.update(cx, |terminal, cx| {
+            write_lines(terminal, cx, "c", 9_000);
+            assert!(terminal.scrollback_saturated());
+            terminal.write_output(b"\x1bc", cx);
+            assert!(
+                !terminal.scrollback_saturated(),
+                "a terminal reset discards the evicted rows, so eviction no longer applies"
+            );
+        });
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
     async fn test_task_terminal_grid_capped_from_creation(cx: &mut TestAppContext) {
@@ -5534,7 +5695,7 @@ mod tests {
             let columns = TerminalBounds::default().num_columns();
             assert_eq!(
                 terminal.term_config.scrolling_history,
-                budgeted_history_lines(MAX_SCROLL_HISTORY_LINES, columns),
+                grid_history_lines(MAX_SCROLL_HISTORY_LINES, columns),
                 "task terminal must start already capped, not at the configured maximum"
             );
             assert!(terminal.term_config.scrolling_history < MAX_SCROLL_HISTORY_LINES);
@@ -5550,6 +5711,10 @@ mod tests {
         assert!(exit_status.is_some(), "task should finish");
 
         terminal.read_with(cx, |terminal, _| {
+            assert!(
+                terminal.scrollback_saturated(),
+                "a 100k-line PTY burst must report grid eviction through the real event path"
+            );
             let captured = terminal
                 .captured_output()
                 .expect("task terminals capture output from the byte stream");
@@ -5564,6 +5729,19 @@ mod tests {
                 cells <= 32 * 1024 * 1024,
                 "task grid must stay under the byte budget: {cells} > 32 MiB"
             );
+
+            // The grid drops the oldest lines, the export must not.
+            let grid = terminal.get_content();
+            assert!(
+                !grid.contains("START"),
+                "the grid is expected to have evicted the first line"
+            );
+            let export = terminal.export_content();
+            assert!(
+                export.contains("START") && export.contains("100000"),
+                "export must use the full capture, not the trimmed grid"
+            );
+            assert_eq!(export.lines().count(), text.lines().count());
         });
     }
 

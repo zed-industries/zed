@@ -979,10 +979,14 @@ fn process_content(
     let is_empty = selected.is_empty();
 
     let truncation_note = match output.reason {
-        TruncationReason::OmittedMiddle => Some(
-            "Command output was very large: the beginning and the end are shown, with the middle omitted."
-                .to_string(),
-        ),
+        TruncationReason::OmittedMiddle => {
+            let shown = match (selection.head_lines.is_some(), selection.tail_lines.is_some()) {
+                (false, true) => "only the end is shown, with earlier output omitted",
+                (true, false) => "only the beginning is shown, with later output omitted",
+                _ => "the beginning and the end are shown, with the middle omitted",
+            };
+            Some(format!("Command output was very large: {shown}."))
+        }
         TruncationReason::DisplayEvicted => Some(
             "Command output exceeded the terminal's retained scrollback, so older lines were dropped."
                 .to_string(),
@@ -1437,6 +1441,39 @@ mod tests {
         assert!(
             !result.contains("re-run the command with tail_lines"),
             "must not recommend tail_lines when it was already requested, got: {result}"
+        );
+    }
+
+    #[test]
+    fn test_omitted_middle_with_tail_only_does_not_claim_beginning() {
+        let head = "1\n2\n3".to_string();
+        let tail = "20001\n20002".to_string();
+        let output = ProcessOutput {
+            output: format!("{head}\n{tail}"),
+            truncated: true,
+            exit_status: None,
+            head: Some(head),
+            tail: Some(tail),
+            reason: TruncationReason::OmittedMiddle,
+        };
+        let result = process_content(
+            output,
+            "seq",
+            false,
+            false,
+            TerminalOutputSelection {
+                head_lines: None,
+                tail_lines: Some(1),
+            },
+            None,
+        );
+        assert!(
+            result.contains("only the end is shown"),
+            "tail-only selection must say only the end is shown, got: {result}"
+        );
+        assert!(
+            !result.contains("the beginning and the end are shown"),
+            "must not claim the beginning was shown, got: {result}"
         );
     }
 
