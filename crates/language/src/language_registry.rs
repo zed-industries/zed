@@ -653,6 +653,8 @@ impl LanguageRegistry {
             .and_then(|state| state.available_languages.find_name_by_extension(extension))
     }
 
+    /// Look up a language by name, path suffix, or modeline alias, performing a
+    /// case-insensitive match against all three.
     pub fn language_for_name_or_extension(
         self: &Arc<Self>,
         string: &str,
@@ -1328,5 +1330,34 @@ mod tests {
         assert!(update.removed().is_empty() && update.registrations().is_empty());
         assert_eq!(registry.version(), version);
         assert_eq!(registry.reload_count(), reload_count + 1);
+    }
+
+    #[gpui::test]
+    async fn test_language_for_name_or_extension_matches_modeline_aliases(
+        cx: &mut TestAppContext,
+    ) {
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        registry.register_test_language(LanguageConfig {
+            name: LanguageName::new_static("TheLanguage"),
+            matcher: Arc::new(LanguageMatcher {
+                path_suffixes: vec!["tl".into()],
+                modeline_aliases: vec!["alias".into()],
+                ..LanguageMatcher::default()
+            }),
+            ..LanguageConfig::default()
+        });
+
+        for queried_name in ["TheLanguage", "tl", "alias", "ALIAS"] {
+            let language = registry
+                .language_for_name_or_extension(queried_name)
+                .await
+                .unwrap();
+            assert_eq!(language.name(), LanguageName::new_static("TheLanguage"));
+        }
+
+        assert!(registry
+            .language_for_name_or_extension("Unknown")
+            .await
+            .is_err());
     }
 }

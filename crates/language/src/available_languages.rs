@@ -215,6 +215,9 @@ impl AvailableLanguages {
         )
     }
 
+    /// Matches against the language name, its path suffixes, and its modeline
+    /// aliases so that human-written identifiers like Markdown code fence
+    /// info strings resolve even when they aren't a path suffix.
     pub(super) fn find_by_name_or_extension(&self, string: &str) -> Option<LanguageId> {
         let string = UniCase::new(string);
         self.find_best_match(|name, matcher, current_best_match| {
@@ -224,6 +227,10 @@ impl AvailableLanguages {
                         .path_suffixes
                         .iter()
                         .any(|suffix| UniCase::new(suffix) == string)
+                    || matcher
+                        .modeline_aliases
+                        .iter()
+                        .any(|alias| UniCase::new(alias) == string)
             };
 
             match current_best_match {

@@ -6159,6 +6159,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_code_block_language_resolves_modeline_aliases(cx: &mut TestAppContext) {
+        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        language_registry.add(Arc::new(Language::new(
+            LanguageConfig {
+                name: "Shell Script".into(),
+                matcher: LanguageMatcher {
+                    path_suffixes: vec!["bash".into()],
+                    modeline_aliases: vec!["shell".into(), "shell-script".into()],
+                    ..LanguageMatcher::default()
+                },
+                ..LanguageConfig::default()
+            },
+            None,
+        )));
+
+        let source = "```shell\necho \"$HOME\"\n```\n\n```shell-script\necho \"$HOME\"\n```";
+        let markdown = cx.new(|cx| Markdown::new(source.into(), Some(language_registry), None, cx));
+        cx.run_until_parked();
+
+        markdown.read_with(cx, |markdown, _| {
+            let languages_by_name = &markdown.parsed_markdown().languages_by_name;
+            let resolved_name = |info: &str| {
+                languages_by_name
+                    .get(&SharedString::from(info))
+                    .map(|language| language.name())
+            };
+            assert_eq!(resolved_name("shell"), Some("Shell Script".into()));
+            assert_eq!(resolved_name("shell-script"), Some("Shell Script".into()));
+        });
+    }
+
+    #[gpui::test]
     fn test_code_block_highlights_reused_when_streaming(cx: &mut TestAppContext) {
         let source = "```rust\nfn main() {}\n```\n\nSome trailing text";
         let (language, markdown) = markdown_with_rust_language(source, cx);
