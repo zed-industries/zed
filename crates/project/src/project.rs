@@ -2966,6 +2966,7 @@ impl Project {
         self.worktree_store.update(cx, |worktree_store, cx| {
             worktree_store.send_project_updates(cx);
         });
+        self.lsp_store.read(cx).publish_all_workspace_folders();
         if let Some(remote_id) = self.remote_id() {
             self.git_store.update(cx, |git_store, cx| {
                 git_store.shared(remote_id, self.collab_client.clone().into(), cx)
@@ -3050,6 +3051,8 @@ impl Project {
             self.git_store.update(cx, |git_store, cx| {
                 git_store.unshared(cx);
             });
+            self.lsp_store
+                .update(cx, |lsp_store, _| lsp_store.disconnected_from_host());
 
             self.collab_client
                 .send(proto::UnshareProject {
@@ -3927,10 +3930,10 @@ impl Project {
                                     });
                                 }
 
-                                language_server_status.configuration = update
-                                    .configuration
-                                    .as_ref()
-                                    .and_then(|config_str| serde_json::from_str(config_str).ok());
+                                if let Some(configuration) = update.configuration.as_ref() {
+                                    language_server_status.configuration =
+                                        serde_json::from_str(configuration).ok();
+                                }
 
                                 language_server_status.workspace_folders = update
                                     .workspace_folders
@@ -5724,6 +5727,7 @@ impl Project {
                 buffer_store.forget_shared_buffers_for(&collaborator.peer_id);
             });
             this.breakpoint_store.read(cx).broadcast();
+            this.lsp_store.read(cx).publish_all_workspace_folders();
             cx.emit(Event::CollaboratorJoined(collaborator.peer_id));
             this.collaborators
                 .insert(collaborator.peer_id, collaborator);
@@ -5757,6 +5761,7 @@ impl Project {
             this.buffer_store.update(cx, |buffer_store, _| {
                 buffer_store.update_peer_id(&old_peer_id, new_peer_id)
             });
+            this.lsp_store.read(cx).publish_all_workspace_folders();
 
             if is_host {
                 if let ProjectClientState::Collab {

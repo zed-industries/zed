@@ -126,7 +126,7 @@ use std::{
     collections::{VecDeque, hash_map},
     convert::TryInto,
     ffi::OsStr,
-    iter, mem,
+    io, iter, mem,
     ops::{ControlFlow, Range},
     path::{self, Path, PathBuf},
     pin::pin,
@@ -400,21 +400,86 @@ pub struct LocalLspStore {
     buffers_to_refresh_hash_set: HashSet<BufferId>,
     buffers_to_refresh_queue: VecDeque<BufferId>,
     _background_diagnostics_worker: Shared<Task<()>>,
+    workspace_folder_roots: HashMap<LanguageServerId, WorkspaceFolderRoots>,
+    workspace_folder_rechecks: HashMap<WorktreeId, Task<()>>,
+    workspace_folder_removals: HashMap<WorktreeId, HashSet<ProjectPath>>,
+    workspace_folder_publications: HashSet<LanguageServerId>,
+    workspace_folder_checks: HashMap<WorktreeId, WorkspaceFolderChecks>,
+    workspace_folder_holds: HashMap<WorktreeId, BTreeSet<Arc<RelPath>>>,
+}
+
+struct WorkspaceFolderRoots {
+    server_name: LanguageServerName,
+    roots: BTreeMap<ProjectPath, Uri>,
+}
+
+#[derive(Default)]
+struct WorkspaceFolderChecks {
+    queued: BTreeSet<Arc<RelPath>>,
+    in_flight: Option<Task<()>>,
+    moves: usize,
+}
+
+async fn directory_exists(
+    fs: &dyn Fs,
+    worktree_root: &Path,
+    relative_path: &RelPath,
+) -> Result<bool> {
+    let abs_path = worktree_root.join(relative_path.as_std_path());
+    let Some(metadata) = fs.metadata(&abs_path).await? else {
+        return Ok(false);
+    };
+    if metadata.is_symlink {
+        match fs.canonicalize(&abs_path).await {
+            Ok(target) => {
+                if !fs
+                    .metadata(&target)
+                    .await?
+                    .is_some_and(|metadata| metadata.is_dir)
+                {
+                    return Ok(false);
+                }
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
+    } else if !metadata.is_dir {
+        return Ok(false);
+    }
+    let mut directory = worktree_root.to_path_buf();
+    for component in relative_path.components() {
+        let mut entries = fs.read_dir(&directory).await?;
+        let mut is_listed = false;
+        while let Some(entry) = entries.next().await {
+            if entry?.file_name().is_some_and(|name| name == component) {
+                is_listed = true;
+                break;
+            }
+        }
+        if !is_listed {
+            return Ok(false);
+        }
+        directory.push(component);
+    }
+    Ok(true)
+}
+
+fn workspace_folders_metadata(folders: &BTreeSet<Uri>) -> proto::update_language_server::Variant {
+    proto::update_language_server::Variant::MetadataUpdated(proto::ServerMetadataUpdated {
+        capabilities: None,
+        binary: None,
+        configuration: None,
+        workspace_folders: folders.iter().map(|uri| uri.to_string()).collect(),
+    })
 }
 
 fn workspace_folder_uri(worktree: &Worktree, path: &RelPath) -> Option<Uri> {
-    let is_directory = worktree
-        .entry_for_path(path)
-        .is_some_and(|entry| entry.is_dir());
-    let is_hidden_by_unloaded_ancestor = path
-        .ancestors()
-        .skip(1)
-        .find_map(|ancestor| worktree.entry_for_path(ancestor))
-        .is_some_and(|entry| entry.kind.is_unloaded());
-    if !is_directory && !is_hidden_by_unloaded_ancestor {
-        return None;
-    }
-
     let absolute_path = worktree.absolutize(path);
     match Uri::from_file_path(&absolute_path) {
         Ok(uri) => Some(uri),
@@ -423,6 +488,58 @@ fn workspace_folder_uri(worktree: &Worktree, path: &RelPath) -> Option<Uri> {
             None
         }
     }
+}
+
+fn workspace_root_exists(
+    worktree: &Worktree,
+    root: &RelPath,
+    is_removal_observed: bool,
+    cx: &App,
+) -> Option<bool> {
+    Some(proven_entry(worktree, root, is_removal_observed, cx)?.is_some_and(|entry| entry.is_dir()))
+}
+
+fn proven_entry<'a>(
+    worktree: &'a Worktree,
+    path: &RelPath,
+    is_removal_observed: bool,
+    cx: &App,
+) -> Option<Option<&'a Entry>> {
+    if let Some(entry) = worktree.entry_for_path(path) {
+        return Some(Some(entry));
+    }
+    if worktree.completed_scan_id() < worktree.scan_id() {
+        return None;
+    }
+    let mut topmost_missing_path = path;
+    for ancestor in path.ancestors().skip(1) {
+        let Some(entry) = worktree.entry_for_path(ancestor) else {
+            topmost_missing_path = ancestor;
+            continue;
+        };
+        if entry.kind == EntryKind::File {
+            return Some(None);
+        }
+        let is_excluded = WorktreeSettings::get(
+            Some(SettingsLocation {
+                worktree_id: worktree.id(),
+                path: RelPath::empty(),
+            }),
+            cx,
+        )
+        .is_path_excluded(topmost_missing_path);
+        let is_loaded = if is_removal_observed {
+            entry.kind == EntryKind::Dir
+        } else {
+            ancestor.ancestors().all(|ancestor| {
+                worktree
+                    .entry_for_path(ancestor)
+                    .is_some_and(|entry| entry.kind == EntryKind::Dir)
+            })
+        };
+        return (is_loaded && !is_excluded).then_some(None);
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -588,14 +705,8 @@ impl LocalLspStore {
             let stderr_capture = stderr_capture.clone();
             #[cfg(any(test, feature = "test-support"))]
             let lsp_store = self.weak.clone();
-            let pending_workspace_folders = pending_workspace_folders.clone();
             async move |cx| {
                 let binary = binary.await?;
-                // Snapshot the roots already registered during startup.
-                // Sharing the pending set would make later additions appear
-                // already communicated to the server, suppressing their
-                // post-initialization notifications.
-                let workspace_folders = pending_workspace_folders.lock().clone();
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(server) = lsp_store
                     .update(&mut cx.clone(), |this, cx| {
@@ -603,7 +714,6 @@ impl LocalLspStore {
                             server_id,
                             &server_name,
                             binary.clone(),
-                            workspace_folders.clone(),
                             &mut cx.to_async(),
                         )
                     })
@@ -621,7 +731,7 @@ impl LocalLspStore {
                     binary,
                     &worktree_abs_path,
                     code_action_kinds,
-                    Some(Arc::new(Mutex::new(workspace_folders))),
+                    Some(Arc::default()),
                     cx,
                 )
             }
@@ -675,6 +785,12 @@ impl LocalLspStore {
                     }
 
                     let initialization_params = cx.update(|cx| {
+                        // Snapshot the roots already registered during startup.
+                        // Sharing the pending set would make later additions appear
+                        // already communicated to the server, suppressing their
+                        // post-initialization notifications.
+                        language_server
+                            .set_workspace_folders(pending_workspace_folders.lock().clone());
                         let mut params = language_server.default_initialize_params(
                             pull_diagnostics,
                             augments_syntax_tokens,
@@ -1080,7 +1196,7 @@ impl LocalLspStore {
                         else {
                             return Ok(None);
                         };
-                        let root = server.workspace_folders();
+                        let root = server.report_workspace_folders();
                         Ok(Some(
                             root.into_iter()
                                 .map(lsp::workspace_folder_for_uri)
@@ -3283,27 +3399,21 @@ impl LocalLspStore {
                 }
 
                 let server_id = server_node.server_id_or_init(|disposition| {
-                    let path = &disposition.path;
-
-                    {
-                        let workspace_folder = workspace_folder_uri(worktree.read(cx), &path.path);
-
-                        let server_id = self.get_or_insert_language_server(
-                            &worktree,
-                            delegate.clone(),
-                            disposition,
-                            &language_name,
-                            start_mode,
-                            cx,
-                        )?;
-
-                        if let Some(state) = self.language_servers.get(&server_id)
-                            && let Some(workspace_folder) = workspace_folder
-                        {
-                            state.add_workspace_folder(workspace_folder);
-                        };
-                        Some(server_id)
-                    }
+                    let server_id = self.get_or_insert_language_server(
+                        &worktree,
+                        delegate.clone(),
+                        disposition,
+                        &language_name,
+                        start_mode,
+                        cx,
+                    )?;
+                    self.register_workspace_root(
+                        server_id,
+                        &disposition.server_name,
+                        &disposition.path,
+                        cx,
+                    );
+                    Some(server_id)
                 })?;
                 let server_state = self.language_servers.get(&server_id)?;
                 if let LanguageServerState::Running {
@@ -3463,17 +3573,17 @@ impl LocalLspStore {
         let abs_path = file_url.to_file_path().ok();
         buffer.update(cx, |buffer, cx| {
             let buffer_id = buffer.remote_id();
-            let mut snapshots = self.buffer_snapshots.remove(&buffer_id);
-
-            let mut detached_servers = Vec::new();
-            for (_, language_server) in self.language_servers_for_buffer(buffer, cx) {
-                let server_id = language_server.server_id();
-                if snapshots
-                    .as_mut()
-                    .is_some_and(|map| map.remove(&server_id).is_some())
+            let detached_servers = self
+                .buffer_snapshots
+                .remove(&buffer_id)
+                .unwrap_or_default()
+                .into_keys()
+                .collect::<Vec<_>>();
+            for server_id in &detached_servers {
+                if let Some(LanguageServerState::Running { server, .. }) =
+                    self.language_servers.get(server_id)
                 {
-                    language_server.unregister_buffer(file_url.clone());
-                    detached_servers.push(server_id);
+                    server.unregister_buffer(file_url.clone());
                 }
             }
 
@@ -4097,48 +4207,509 @@ impl LocalLspStore {
         })
     }
 
-    // A shared server can have multiple project roots across multiple
-    // worktrees.
-    // Derive its folders from the remaining registrations and existing entries,
-    // knowing that `set_workspace_folders` sends only the resulting additions
-    // and removals.
-    fn refresh_workspace_folders(&self, server_ids: &[LanguageServerId], cx: &App) {
-        let worktree_store = self.worktree_store.read(cx);
-        for server_id in server_ids {
-            let current_workspace_folders = self
-                .language_servers
-                .get(server_id)
-                .map(|server| match server {
-                    LanguageServerState::Starting {
-                        pending_workspace_folders,
-                        ..
-                    } => pending_workspace_folders.lock().clone(),
-                    LanguageServerState::Running { server, .. } => server.workspace_folders(),
-                })
-                .unwrap_or_default();
-            let mut workspace_folders = BTreeSet::new();
-            for (seed, server) in &self.language_server_ids {
-                if server.id != *server_id {
-                    continue;
-                }
-                let Some(worktree) = worktree_store.worktree_for_id(seed.worktree_id, cx) else {
-                    continue;
-                };
-                let worktree = worktree.read(cx);
-                workspace_folders.extend(server.project_roots.iter().filter_map(|path| {
-                    let workspace_folder = workspace_folder_uri(worktree, path)?;
-                    if worktree.entry_for_path(path).is_none()
-                        && !current_workspace_folders.contains(&workspace_folder)
-                    {
-                        return None;
-                    }
-                    Some(workspace_folder)
-                }));
-            }
-            if let Some(server) = self.language_servers.get(server_id) {
-                server.set_workspace_folders(workspace_folders);
+    fn register_workspace_root(
+        &mut self,
+        server_id: LanguageServerId,
+        server_name: &LanguageServerName,
+        root: &ProjectPath,
+        cx: &mut Context<LspStore>,
+    ) {
+        let Some(state) = self.language_servers.get(&server_id) else {
+            return;
+        };
+        let Some(worktree) = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(root.worktree_id, cx)
+        else {
+            return;
+        };
+        let worktree = worktree.read(cx);
+        if !worktree
+            .entry_for_path(&root.path)
+            .is_some_and(|entry| entry.is_dir())
+        {
+            return;
+        }
+        let Some(uri) = workspace_folder_uri(worktree, &root.path) else {
+            return;
+        };
+        let previous_uri = self
+            .workspace_folder_roots
+            .entry(server_id)
+            .or_insert_with(|| WorkspaceFolderRoots {
+                server_name: server_name.clone(),
+                roots: BTreeMap::new(),
+            })
+            .roots
+            .insert(root.clone(), uri.clone());
+        if previous_uri.as_ref() == Some(&uri) {
+            return;
+        }
+        state.update_workspace_folders(vec![uri], previous_uri.into_iter().collect());
+        let mut updated_servers = vec![server_id];
+        for (other_server_id, other_roots) in &mut self.workspace_folder_roots {
+            if *other_server_id != server_id
+                && other_roots.server_name == *server_name
+                && let Some(other_uri) = other_roots.roots.remove(root)
+                && let Some(other_state) = self.language_servers.get(other_server_id)
+            {
+                other_state.update_workspace_folders(Vec::new(), vec![other_uri]);
+                updated_servers.push(*other_server_id);
             }
         }
+        for server_id in updated_servers {
+            self.publish_workspace_folders(server_id, cx);
+        }
+    }
+
+    fn update_workspace_roots(
+        &mut self,
+        worktree: &Entity<Worktree>,
+        changes: &[(Arc<RelPath>, ProjectEntryId, PathChange)],
+        cx: &mut Context<LspStore>,
+    ) {
+        let worktree_id = worktree.read(cx).id();
+        let worktree_start = ProjectPath {
+            worktree_id,
+            path: RelPath::empty_arc(),
+        };
+        let servers = self
+            .workspace_folder_roots
+            .values()
+            .filter(|roots| {
+                roots
+                    .roots
+                    .range(&worktree_start..)
+                    .next()
+                    .is_some_and(|(root, _)| root.worktree_id == worktree_id)
+            })
+            .collect::<Vec<_>>();
+        let root_count = servers.iter().map(|roots| roots.roots.len()).sum::<usize>();
+        let mut affected_roots = HashSet::default();
+        let mut removed_roots = HashSet::default();
+        let mut mark_root = |root: &ProjectPath, kind: &PathChange| {
+            affected_roots.insert(root.clone());
+            if *kind == PathChange::Removed {
+                removed_roots.insert(root.clone());
+            }
+        };
+        let is_under = |root: &ProjectPath, path: &RelPath| {
+            root.worktree_id == worktree_id && root.path.starts_with(path)
+        };
+        if changes.len().saturating_mul(servers.len()) <= root_count {
+            for roots in &servers {
+                for (path, _, kind) in changes {
+                    let changed_path = ProjectPath {
+                        worktree_id,
+                        path: path.clone(),
+                    };
+                    for (root, _) in roots
+                        .roots
+                        .range(changed_path..)
+                        .take_while(|(root, _)| is_under(root, path))
+                    {
+                        mark_root(root, kind);
+                    }
+                }
+            }
+        } else {
+            let worktree_roots = servers
+                .iter()
+                .flat_map(|roots| {
+                    roots
+                        .roots
+                        .range(&worktree_start..)
+                        .map(|(root, _)| root)
+                        .take_while(|root| root.worktree_id == worktree_id)
+                })
+                .collect::<BTreeSet<_>>();
+            for (path, _, kind) in changes {
+                let changed_path = ProjectPath {
+                    worktree_id,
+                    path: path.clone(),
+                };
+                for root in worktree_roots
+                    .range::<ProjectPath, _>(&changed_path..)
+                    .take_while(|root| is_under(root, path))
+                {
+                    mark_root(root, kind);
+                }
+            }
+        }
+        if !affected_roots.is_empty() {
+            self.recheck_workspace_roots(
+                worktree_id,
+                |root| affected_roots.contains(root),
+                |root| removed_roots.contains(root),
+                cx,
+            );
+        }
+    }
+
+    fn recheck_workspace_roots(
+        &mut self,
+        worktree_id: WorktreeId,
+        is_affected: impl Fn(&ProjectPath) -> bool,
+        is_removal_observed: impl Fn(&ProjectPath) -> bool,
+        cx: &mut Context<LspStore>,
+    ) {
+        let Some(worktree) = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+        else {
+            return;
+        };
+        let worktree = worktree.read(cx);
+        let worktree_start = ProjectPath {
+            worktree_id,
+            path: RelPath::empty_arc(),
+        };
+        let mut is_scanning = false;
+        let mut absent_roots = BTreeSet::new();
+        let mut updated_servers = Vec::new();
+        for (server_id, roots) in &mut self.workspace_folder_roots {
+            let Some(state) = self.language_servers.get(server_id) else {
+                continue;
+            };
+            let mut added = Vec::new();
+            let mut removed = Vec::new();
+            for (root, uri) in roots
+                .roots
+                .range_mut(worktree_start.clone()..)
+                .take_while(|(root, _)| root.worktree_id == worktree_id)
+                .filter(|(root, _)| is_affected(root))
+            {
+                let is_removal_observed = is_removal_observed(root);
+                match workspace_root_exists(worktree, &root.path, is_removal_observed, cx) {
+                    Some(true) => {
+                        if let Some(current_uri) = workspace_folder_uri(worktree, &root.path)
+                            .filter(|current_uri| current_uri != uri)
+                        {
+                            removed.push(mem::replace(uri, current_uri.clone()));
+                            added.push(current_uri);
+                        }
+                    }
+                    Some(false) => {
+                        if !root.path.is_empty() {
+                            absent_roots.insert(root.path.clone());
+                        }
+                    }
+                    None => {
+                        if worktree.completed_scan_id() < worktree.scan_id() {
+                            is_scanning = true;
+                            if is_removal_observed {
+                                self.workspace_folder_removals
+                                    .entry(worktree_id)
+                                    .or_default()
+                                    .insert(root.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if !added.is_empty() || !removed.is_empty() {
+                state.update_workspace_folders(added, removed);
+                updated_servers.push(*server_id);
+            }
+        }
+        if is_scanning {
+            self.schedule_workspace_root_recheck(worktree_id, cx);
+        }
+        self.queue_workspace_root_checks(worktree_id, absent_roots, cx);
+        for server_id in updated_servers {
+            self.publish_workspace_folders(server_id, cx);
+        }
+    }
+
+    fn move_workspace_roots(&mut self, worktree_id: WorktreeId, cx: &mut Context<LspStore>) {
+        let Some(worktree) = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+        else {
+            return;
+        };
+        let worktree = worktree.read(cx);
+        self.workspace_folder_checks
+            .entry(worktree_id)
+            .or_default()
+            .moves += 1;
+        let worktree_start = ProjectPath {
+            worktree_id,
+            path: RelPath::empty_arc(),
+        };
+        let mut updated_servers = Vec::new();
+        for (server_id, roots) in &mut self.workspace_folder_roots {
+            let Some(state) = self.language_servers.get(server_id) else {
+                continue;
+            };
+            let mut added = Vec::new();
+            let mut removed = Vec::new();
+            for (root, uri) in roots
+                .roots
+                .range_mut(worktree_start.clone()..)
+                .take_while(|(root, _)| root.worktree_id == worktree_id)
+            {
+                if let Some(current_uri) = workspace_folder_uri(worktree, &root.path)
+                    .filter(|current_uri| current_uri != uri)
+                {
+                    removed.push(mem::replace(uri, current_uri.clone()));
+                    added.push(current_uri);
+                }
+            }
+            if !added.is_empty() || !removed.is_empty() {
+                state.update_workspace_folders(added, removed);
+                updated_servers.push(*server_id);
+            }
+        }
+        for server_id in updated_servers {
+            self.publish_workspace_folders(server_id, cx);
+        }
+    }
+
+    fn queue_workspace_root_checks(
+        &mut self,
+        worktree_id: WorktreeId,
+        paths: BTreeSet<Arc<RelPath>>,
+        cx: &mut Context<LspStore>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let checks = self.workspace_folder_checks.entry(worktree_id).or_default();
+        checks.queued.extend(paths);
+        if checks.in_flight.is_none() {
+            self.start_workspace_root_checks(worktree_id, cx);
+        }
+    }
+
+    fn start_workspace_root_checks(&mut self, worktree_id: WorktreeId, cx: &mut Context<LspStore>) {
+        let Some(worktree) = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+        else {
+            return;
+        };
+        let Some(checks) = self.workspace_folder_checks.get_mut(&worktree_id) else {
+            return;
+        };
+        let roots = mem::take(&mut checks.queued);
+        let checked_moves = checks.moves;
+        let worktree_root = worktree.read(cx).abs_path();
+        let fs = self.fs.clone();
+        checks.in_flight = Some(cx.spawn(async move |lsp_store, cx| {
+            let mut results = Vec::with_capacity(roots.len());
+            for path in roots {
+                let is_dir = directory_exists(fs.as_ref(), &worktree_root, &path).await;
+                results.push((path, is_dir));
+            }
+            lsp_store
+                .update(cx, |lsp_store, cx| {
+                    lsp_store.finish_workspace_root_checks(worktree_id, checked_moves, results, cx);
+                })
+                .ok();
+        }));
+    }
+
+    fn apply_workspace_root_checks(
+        &mut self,
+        worktree_id: WorktreeId,
+        checked_moves: usize,
+        results: Vec<(Arc<RelPath>, Result<bool>)>,
+        open_documents: Vec<(BufferId, Arc<RelPath>, Option<LanguageName>)>,
+        cx: &mut Context<LspStore>,
+    ) {
+        let Some(worktree) = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+        else {
+            return;
+        };
+        let worktree = worktree.read(cx);
+        if self
+            .workspace_folder_checks
+            .get(&worktree_id)
+            .is_some_and(|checks| checks.moves != checked_moves)
+        {
+            let paths = results.into_iter().map(|(path, _)| path).collect();
+            self.queue_workspace_root_checks(worktree_id, paths, cx);
+            return;
+        }
+        let mut absent_roots = BTreeSet::new();
+        for (path, is_dir) in results {
+            match is_dir {
+                Ok(false)
+                    if !worktree
+                        .entry_for_path(&path)
+                        .is_some_and(|entry| entry.is_dir()) =>
+                {
+                    absent_roots.insert(path);
+                }
+                Ok(_) => {
+                    if let Some(holds) = self.workspace_folder_holds.get_mut(&worktree_id) {
+                        holds.remove(&path);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        let mut held_roots = BTreeSet::new();
+        let mut updated_servers = Vec::new();
+        for (server_id, roots) in &mut self.workspace_folder_roots {
+            let Some(state) = self.language_servers.get(server_id) else {
+                continue;
+            };
+            let is_starting = matches!(state, LanguageServerState::Starting { .. });
+            let mut removed = Vec::new();
+            roots.roots.retain(|root, uri| {
+                if root.worktree_id != worktree_id || !absent_roots.contains(&root.path) {
+                    return true;
+                }
+                let is_held = open_documents.iter().any(|(buffer_id, path, language)| {
+                    path.starts_with(&root.path)
+                        && (self
+                            .buffers_opened_in_servers
+                            .get(buffer_id)
+                            .is_some_and(|servers| servers.contains(server_id))
+                            || is_starting
+                                && language.as_ref().is_some_and(|language| {
+                                    self.languages
+                                        .lsp_adapters(language)
+                                        .iter()
+                                        .any(|adapter| adapter.name == roots.server_name)
+                                }))
+                });
+                if is_held {
+                    held_roots.insert(root.path.clone());
+                } else {
+                    removed.push(uri.clone());
+                }
+                is_held
+            });
+            if !removed.is_empty() {
+                state.update_workspace_folders(Vec::new(), removed);
+                updated_servers.push(*server_id);
+            }
+        }
+        let holds = self.workspace_folder_holds.entry(worktree_id).or_default();
+        for path in absent_roots {
+            if held_roots.contains(&path) {
+                holds.insert(path);
+            } else {
+                holds.remove(&path);
+            }
+        }
+        for server_id in updated_servers {
+            self.publish_workspace_folders(server_id, cx);
+        }
+    }
+
+    fn release_workspace_root_holds(
+        &mut self,
+        worktree_id: WorktreeId,
+        path: &RelPath,
+        cx: &mut Context<LspStore>,
+    ) {
+        let Some(holds) = self.workspace_folder_holds.get(&worktree_id) else {
+            return;
+        };
+        let roots = holds
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .cloned()
+            .collect();
+        self.queue_workspace_root_checks(worktree_id, roots, cx);
+    }
+
+    fn schedule_workspace_root_rechecks(&mut self, cx: &mut Context<LspStore>) {
+        let worktree_ids = self
+            .workspace_folder_roots
+            .values()
+            .flat_map(|roots| roots.roots.keys())
+            .map(|root| root.worktree_id)
+            .collect::<BTreeSet<_>>();
+        for worktree_id in worktree_ids {
+            self.schedule_workspace_root_recheck(worktree_id, cx);
+        }
+    }
+
+    fn schedule_workspace_root_recheck(
+        &mut self,
+        worktree_id: WorktreeId,
+        cx: &mut Context<LspStore>,
+    ) {
+        let Some(scan_complete) = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+            .and_then(|worktree| Some(worktree.read(cx).as_local()?.scan_complete()))
+        else {
+            return;
+        };
+        let recheck = cx.spawn(async move |lsp_store, cx| {
+            scan_complete.await;
+            lsp_store
+                .update(cx, |lsp_store, cx| {
+                    if let Some(local) = lsp_store.as_local_mut() {
+                        let removals = local
+                            .workspace_folder_removals
+                            .remove(&worktree_id)
+                            .unwrap_or_default();
+                        local.recheck_workspace_roots(
+                            worktree_id,
+                            |_| true,
+                            |root| removals.contains(root),
+                            cx,
+                        );
+                    }
+                })
+                .ok();
+        });
+        self.workspace_folder_rechecks.insert(worktree_id, recheck);
+    }
+
+    fn sync_workspace_folders(&mut self, server_id: LanguageServerId, cx: &mut Context<LspStore>) {
+        let Some(state) = self.language_servers.get(&server_id) else {
+            return;
+        };
+        state.set_workspace_folders(
+            self.workspace_folder_roots
+                .get(&server_id)
+                .into_iter()
+                .flat_map(|roots| roots.roots.values().cloned())
+                .collect(),
+        );
+        self.publish_workspace_folders(server_id, cx);
+    }
+
+    fn publish_workspace_folders(
+        &mut self,
+        server_id: LanguageServerId,
+        cx: &mut Context<LspStore>,
+    ) {
+        let is_scheduled = !self.workspace_folder_publications.is_empty();
+        self.workspace_folder_publications.insert(server_id);
+        if is_scheduled {
+            return;
+        }
+        let lsp_store = self.weak.clone();
+        cx.defer(move |cx| {
+            lsp_store
+                .update(cx, |lsp_store, cx| {
+                    let server_ids = lsp_store
+                        .as_local_mut()
+                        .map(|local| mem::take(&mut local.workspace_folder_publications))
+                        .unwrap_or_default();
+                    for server_id in server_ids {
+                        lsp_store.notify_workspace_folders_updated(server_id, cx);
+                    }
+                })
+                .ok();
+        });
     }
 
     fn remove_worktree(
@@ -4161,18 +4732,32 @@ impl LocalLspStore {
                 servers_to_preserve.insert(state.id);
             }
         }
-        let servers_to_update = servers_to_remove
-            .iter()
-            .filter(|server_id| servers_to_preserve.contains(server_id))
-            .copied()
-            .collect::<Vec<_>>();
+        let mut servers_with_removed_roots = Vec::new();
+        for (server_id, roots) in &mut self.workspace_folder_roots {
+            let root_count = roots.roots.len();
+            roots
+                .roots
+                .retain(|root, _| root.worktree_id != id_to_remove);
+            if roots.roots.len() != root_count {
+                servers_with_removed_roots.push(*server_id);
+            }
+        }
         servers_to_remove.retain(|server_id| !servers_to_preserve.contains(server_id));
         self.language_server_ids.retain(|seed, state| {
             seed.worktree_id != id_to_remove && !servers_to_remove.contains(&state.id)
         });
         self.lsp_tree.instances.remove(&id_to_remove);
-        self.refresh_workspace_folders(&servers_to_update, cx);
+        self.workspace_folder_rechecks.remove(&id_to_remove);
+        self.workspace_folder_removals.remove(&id_to_remove);
+        self.workspace_folder_checks.remove(&id_to_remove);
+        self.workspace_folder_holds.remove(&id_to_remove);
+        for server_id in servers_with_removed_roots {
+            if !servers_to_remove.contains(&server_id) {
+                self.sync_workspace_folders(server_id, cx);
+            }
+        }
         for server_id_to_remove in &servers_to_remove {
+            self.workspace_folder_roots.remove(server_id_to_remove);
             self.language_server_watched_paths
                 .remove(server_id_to_remove);
             self.language_server_paths_watched_for_rename
@@ -5042,6 +5627,12 @@ impl LspStore {
                 buffers_to_refresh_hash_set: HashSet::default(),
                 buffers_to_refresh_queue: VecDeque::new(),
                 _background_diagnostics_worker: Task::ready(()).shared(),
+                workspace_folder_roots: HashMap::default(),
+                workspace_folder_rechecks: HashMap::default(),
+                workspace_folder_removals: HashMap::default(),
+                workspace_folder_publications: HashSet::default(),
+                workspace_folder_checks: HashMap::default(),
+                workspace_folder_holds: HashMap::default(),
                 buffer_snapshots: Default::default(),
                 prettier_store,
                 environment,
@@ -5182,6 +5773,11 @@ impl LspStore {
                     if local.registered_buffers.contains_key(&buffer_id) {
                         local.unregister_old_buffer_from_language_servers(buffer, old_file, cx);
                     }
+                    local.release_workspace_root_holds(
+                        old_file.worktree_id(cx),
+                        &old_file.path,
+                        cx,
+                    );
                 }
 
                 self.detect_language_for_buffer(buffer, cx);
@@ -5220,6 +5816,9 @@ impl LspStore {
                         this.update_local_worktree_language_servers(&worktree, changes, cx);
                     }
                     worktree::Event::UpdatedRootAbsPath { old } => {
+                        if let Some(local) = this.as_local_mut() {
+                            local.move_workspace_roots(worktree.read(cx).id(), cx);
+                        }
                         this.reopen_buffers_after_root_move(&worktree, old, cx);
                     }
                     worktree::Event::UpdatedGitRepositories(_)
@@ -5522,6 +6121,7 @@ impl LspStore {
                     local.buffers_opened_in_servers.remove(&buffer_id);
                     if let Some(file) = File::from_dyn(buffer.0.read(cx).file()).cloned() {
                         local.unregister_old_buffer_from_language_servers(&buffer.0, &file, cx);
+                        local.release_workspace_root_holds(file.worktree_id(cx), &file.path, cx);
 
                         let buffer_abs_path = file.abs_path(cx);
                         for (_, buffer_pull_diagnostics_result_ids) in
@@ -5855,6 +6455,9 @@ impl LspStore {
                     cx,
                 );
             }
+            if let Some(local) = self.as_local_mut() {
+                local.release_workspace_root_holds(worktree.read(cx).id(), &file.path, cx);
+            }
             Some(worktree.read(cx).id())
         } else {
             None
@@ -6033,6 +6636,90 @@ impl LspStore {
         server: &LanguageServer,
     ) -> serde_json::Result<String> {
         serde_json::to_string(&self.synced_server_capabilities(server))
+    }
+
+    pub(crate) fn publish_all_workspace_folders(&self) {
+        let Some((downstream_client, project_id)) = self.downstream_client.as_ref() else {
+            return;
+        };
+        for (server_id, status) in &self.language_server_statuses {
+            downstream_client
+                .send(proto::UpdateLanguageServer {
+                    project_id: *project_id,
+                    server_name: Some(status.name.to_string()),
+                    language_server_id: server_id.to_proto(),
+                    variant: Some(workspace_folders_metadata(&status.workspace_folders)),
+                })
+                .context("sending workspace folders downstream")
+                .log_err();
+        }
+    }
+
+    fn finish_workspace_root_checks(
+        &mut self,
+        worktree_id: WorktreeId,
+        checked_moves: usize,
+        results: Vec<(Arc<RelPath>, Result<bool>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let open_documents = self
+            .buffer_store
+            .read(cx)
+            .buffers()
+            .filter_map(|buffer| {
+                let buffer = buffer.read(cx);
+                let file = File::from_dyn(buffer.file())?;
+                (file.worktree_id(cx) == worktree_id).then(|| {
+                    (
+                        buffer.remote_id(),
+                        file.path.clone(),
+                        buffer.language().map(|language| language.name()),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let Some(local) = self.as_local_mut() else {
+            return;
+        };
+        let open_documents = open_documents
+            .into_iter()
+            .filter(|(buffer_id, _, _)| local.registered_buffers.contains_key(buffer_id))
+            .collect();
+        local.apply_workspace_root_checks(worktree_id, checked_moves, results, open_documents, cx);
+        let Some(pending_checks) = local.workspace_folder_checks.get_mut(&worktree_id) else {
+            return;
+        };
+        pending_checks.in_flight = None;
+        if !pending_checks.queued.is_empty() {
+            local.start_workspace_root_checks(worktree_id, cx);
+        }
+    }
+
+    fn notify_workspace_folders_updated(
+        &self,
+        server_id: LanguageServerId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.language_server_for_id(server_id) else {
+            return;
+        };
+        let message = workspace_folders_metadata(&server.workspace_folders());
+        if let Some((downstream_client, project_id)) = self.downstream_client.as_ref() {
+            downstream_client
+                .send(proto::UpdateLanguageServer {
+                    project_id: *project_id,
+                    server_name: Some(server.name().to_string()),
+                    language_server_id: server_id.to_proto(),
+                    variant: Some(message.clone()),
+                })
+                .context("sending workspace folders downstream")
+                .log_err();
+        }
+        cx.emit(LspStoreEvent::LanguageServerUpdate {
+            language_server_id: server_id,
+            name: Some(server.name()),
+            message,
+        });
     }
 
     fn notify_server_capabilities_updated(&self, server: &LanguageServer, cx: &mut Context<Self>) {
@@ -6510,6 +7197,9 @@ impl LspStore {
 
     fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
         self.request_workspace_config_refresh();
+        if let Some(local) = self.as_local_mut() {
+            local.schedule_workspace_root_rechecks(cx);
+        }
 
         let new_semantic_token_rules = crate::project_settings::ProjectSettings::get_global(cx)
             .global_lsp_settings
@@ -6629,8 +7319,6 @@ impl LspStore {
                     for node in nodes {
                         let server_id = node.server_id_or_init(|disposition| {
                             let path = &disposition.path;
-                            let workspace_folder =
-                                workspace_folder_uri(worktree.read(cx), &path.path);
                             let key = LanguageServerSeed {
                                 worktree_id,
                                 name: disposition.server_name.clone(),
@@ -6659,11 +7347,12 @@ impl LspStore {
                                 LanguageServerStartMode::Automatic,
                                 cx,
                             )?;
-                            if let Some(state) = local.language_servers.get(&server_id)
-                                && let Some(workspace_folder) = workspace_folder
-                            {
-                                state.add_workspace_folder(workspace_folder);
-                            };
+                            local.register_workspace_root(
+                                server_id,
+                                &disposition.server_name,
+                                &disposition.path,
+                                cx,
+                            );
                             Some(server_id)
                         });
 
@@ -13191,6 +13880,7 @@ impl LspStore {
         local.initial_server_capabilities.remove(&server_id);
 
         let server_state = local.language_servers.remove(&server_id);
+        local.workspace_folder_roots.remove(&server_id);
         self.cleanup_lsp_data(server_id);
         let name = self
             .language_server_statuses
@@ -13840,6 +14530,9 @@ impl LspStore {
                 })
                 .log_err();
         }
+        if let Some(local) = self.as_local_mut() {
+            local.publish_workspace_folders(server_id, cx);
+        }
         self.lsp_server_capabilities
             .insert(server_id, server_capabilities);
 
@@ -14200,9 +14893,7 @@ impl LspStore {
             }
         }
 
-        // A registered project root can disappear or reappear within a worktree
-        // without the worktree itself being removed.
-        local.refresh_workspace_folders(&language_server_ids, cx);
+        local.update_workspace_roots(worktree_handle, changes, cx);
 
         for (path, _, _) in changes {
             if let Some(file_name) = path.file_name()
@@ -16885,16 +17576,20 @@ pub enum LanguageServerState {
 }
 
 impl LanguageServerState {
-    fn add_workspace_folder(&self, uri: Uri) {
+    fn update_workspace_folders(&self, added: Vec<Uri>, removed: Vec<Uri>) {
         match self {
             LanguageServerState::Starting {
                 pending_workspace_folders,
                 ..
             } => {
-                pending_workspace_folders.lock().insert(uri);
+                let mut pending_workspace_folders = pending_workspace_folders.lock();
+                pending_workspace_folders.extend(added);
+                for uri in &removed {
+                    pending_workspace_folders.remove(uri);
+                }
             }
             LanguageServerState::Running { server, .. } => {
-                server.add_workspace_folder(uri);
+                server.update_workspace_folders(added, removed);
             }
         }
     }
