@@ -342,6 +342,10 @@ struct CachedEntry {
     depth: usize,
     string_match: Option<StringMatch>,
     entry: PanelEntry,
+    /// The nearest ancestor row that is still listed after filtering.
+    parent: Option<usize>,
+    /// The excerpt that lists this outline row: a symbol is listed once per excerpt that shows it.
+    excerpt: Option<ExcerptRange<Anchor>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -368,7 +372,8 @@ struct ExcerptOutlines<'a> {
     excerpt: &'a ExcerptRange<Anchor>,
     ranked_range: Range<usize>,
     expanded: bool,
-    visible: Vec<&'a Outline>,
+    /// Indices into the buffer's outlines.
+    visible: Vec<usize>,
     children_to_cache: Vec<usize>,
 }
 
@@ -517,11 +522,9 @@ impl BufferOutlines {
             }
             let limit = outlines
                 .partition_point(|outline| outline.ranked_range.start <= excerpt.ranked_range.end);
-            excerpt.visible.extend(
-                unfolded_active
-                    .range(..limit)
-                    .map(|&index| outlines[index].outline),
-            );
+            excerpt
+                .visible
+                .extend(unfolded_active.range(..limit).copied());
             for &index in &excerpt.children_to_cache {
                 let next = active
                     .range(index + 1..limit)
@@ -596,7 +599,7 @@ impl BufferOutlines {
                         .is_some_and(|(_, &depth)| depth <= ancestor.outline.depth)
             }) {
                 let outline = &outlines[index];
-                excerpt.visible.push(outline.outline);
+                excerpt.visible.push(index);
                 collapsed_ancestor = outline.collapsed.then_some(outline);
                 first = index + 1;
             }
@@ -949,22 +952,6 @@ fn directory_element_id(
         SharedString::from(format!("directory-{first_buffer_id}-{path}")),
         worktree_id.to_proto() as usize,
     ))
-}
-
-fn is_parent_row(entry: &PanelEntry, worktree_id: WorktreeId, parent_path: &RelPath) -> bool {
-    match entry {
-        PanelEntry::Fs(FsEntry::Directory(directory)) => {
-            directory.worktree_id == worktree_id && directory.entry.path.as_ref() == parent_path
-        }
-        PanelEntry::FoldedDirs(folded_dirs) => {
-            folded_dirs.worktree_id == worktree_id
-                && folded_dirs
-                    .entries
-                    .last()
-                    .is_some_and(|dir| dir.path.as_ref() == parent_path)
-        }
-        _ => false,
-    }
 }
 
 fn outline_is_hidden_by(outline: &Outline, ancestor: &Outline, snapshot: &BufferSnapshot) -> bool {
@@ -1416,8 +1403,8 @@ impl OutlinePanel {
     ) {
         if self.filter_editor.focus_handle(cx).is_focused(window) {
             cx.propagate()
-        } else if let Some(selected_entry) = self.selected_entry().cloned() {
-            self.scroll_editor_to_entry(&selected_entry, true, true, window, cx);
+        } else {
+            self.scroll_editor_to_selected_entry(true, true, window, cx);
         }
     }
 
@@ -1442,10 +1429,10 @@ impl OutlinePanel {
     ) {
         if self.filter_editor.focus_handle(cx).is_focused(window) {
             cx.propagate()
-        } else if let Some((active_editor, selected_entry)) =
-            self.active_editor().zip(self.selected_entry().cloned())
+        } else if let Some(active_editor) = self.active_editor()
+            && self.selected_entry().is_some()
         {
-            self.scroll_editor_to_entry(&selected_entry, true, true, window, cx);
+            self.scroll_editor_to_selected_entry(true, true, window, cx);
             active_editor.update(cx, |editor, cx| editor.open_excerpts(action, window, cx));
         }
     }
@@ -1458,19 +1445,18 @@ impl OutlinePanel {
     ) {
         if self.filter_editor.focus_handle(cx).is_focused(window) {
             cx.propagate()
-        } else if let Some((active_editor, selected_entry)) =
-            self.active_editor().zip(self.selected_entry().cloned())
+        } else if let Some(active_editor) = self.active_editor()
+            && self.selected_entry().is_some()
         {
-            self.scroll_editor_to_entry(&selected_entry, true, true, window, cx);
+            self.scroll_editor_to_selected_entry(true, true, window, cx);
             active_editor.update(cx, |editor, cx| {
                 editor.open_excerpts_in_split(action, window, cx)
             });
         }
     }
 
-    fn scroll_editor_to_entry(
+    fn scroll_editor_to_selected_entry(
         &mut self,
-        entry: &PanelEntry,
         prefer_selection_change: bool,
         prefer_focus_change: bool,
         window: &mut Window,
@@ -1479,12 +1465,18 @@ impl OutlinePanel {
         let Some(active_editor) = self.active_editor() else {
             return;
         };
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let selected_index = self.selected_entry_index();
+        let selected_excerpt =
+            selected_index.and_then(|index| self.cached_entries.get(index)?.excerpt.clone());
         let active_multi_buffer = active_editor.read(cx).buffer().clone();
         let multi_buffer_snapshot = active_multi_buffer.read(cx).snapshot(cx);
         let mut change_selection = prefer_selection_change;
         let mut change_focus = prefer_focus_change;
         let mut scroll_to_buffer = None;
-        let scroll_target = match entry {
+        let scroll_target = match &entry {
             PanelEntry::FoldedDirs(FoldedDirsEntry {
                 first_buffer_id, ..
             })
@@ -1523,8 +1515,25 @@ impl OutlinePanel {
                         multi_buffer_snapshot.anchor_in_excerpt(excerpt_range.context.start)
                     })
             }
-            PanelEntry::Outline(OutlineEntry::Outline(outline)) => multi_buffer_snapshot
-                .anchor_in_excerpt(outline.range.start)
+            PanelEntry::Outline(OutlineEntry::Outline(outline)) => selected_excerpt
+                .and_then(|excerpt| {
+                    let buffer_snapshot =
+                        multi_buffer_snapshot.buffer_for_id(excerpt.context.start.buffer_id)?;
+                    // A symbol listed in several excerpts scrolls to the part of it that the
+                    // selected row's excerpt shows.
+                    let start = if outline
+                        .range
+                        .start
+                        .cmp(&excerpt.context.start, buffer_snapshot)
+                        .is_lt()
+                    {
+                        excerpt.context.start
+                    } else {
+                        outline.range.start
+                    };
+                    multi_buffer_snapshot.anchor_in_excerpt(start)
+                })
+                .or_else(|| multi_buffer_snapshot.anchor_in_excerpt(outline.range.start))
                 .or_else(|| multi_buffer_snapshot.anchor_in_excerpt(outline.range.end)),
             PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) => {
                 change_selection = false;
@@ -1549,8 +1558,7 @@ impl OutlinePanel {
                 });
 
             if activate.is_ok() {
-                let selected_index = self.selected_entry_index().unwrap_or_default();
-                self.select_entry_at(entry.clone(), selected_index, true, window, cx);
+                self.select_entry_at(entry, selected_index.unwrap_or_default(), true, window, cx);
                 if change_selection {
                     active_editor.update(cx, |editor, cx| {
                         editor.change_selections(
@@ -1640,9 +1648,7 @@ impl OutlinePanel {
         } else {
             self.select_first(&SelectFirst {}, window, cx)
         }
-        if let Some(selected_entry) = self.selected_entry().cloned() {
-            self.scroll_editor_to_entry(&selected_entry, true, false, window, cx);
-        }
+        self.scroll_editor_to_selected_entry(true, false, window, cx);
     }
 
     fn select_previous(&mut self, _: &SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
@@ -1656,83 +1662,29 @@ impl OutlinePanel {
         } else {
             self.select_last(&SelectLast, window, cx)
         }
-        if let Some(selected_entry) = self.selected_entry().cloned() {
-            self.scroll_editor_to_entry(&selected_entry, true, false, window, cx);
-        }
+        self.scroll_editor_to_selected_entry(true, false, window, cx);
     }
 
     fn select_parent(&mut self, _: &SelectParent, window: &mut Window, cx: &mut Context<Self>) {
-        let parent_row = self.selected_entry_index().and_then(|selected_index| {
-            let selected_entry = &self.cached_entries.get(selected_index)?.entry;
-            let mut previous_entries = self
-                .cached_entries
-                .get(..selected_index)?
-                .iter()
-                .map(|cached_entry| &cached_entry.entry)
-                .enumerate()
-                .rev();
-            match selected_entry {
-                PanelEntry::Fs(fs_entry) => match fs_entry {
-                    FsEntry::ExternalFile(..) => None,
-                    FsEntry::File(FsEntryFile {
-                        worktree_id, entry, ..
-                    })
-                    | FsEntry::Directory(FsEntryDirectory {
-                        worktree_id, entry, ..
-                    }) => entry.path.parent().and_then(|parent_path| {
-                        previous_entries
-                            .find(|(_, entry)| is_parent_row(entry, *worktree_id, parent_path))
-                    }),
-                },
-                PanelEntry::FoldedDirs(folded_dirs) => folded_dirs
-                    .entries
-                    .first()
-                    .and_then(|entry| entry.path.parent())
-                    .and_then(|parent_path| {
-                        previous_entries.find(|(_, entry)| {
-                            is_parent_row(entry, folded_dirs.worktree_id, parent_path)
-                        })
-                    }),
-                PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) => {
-                    previous_entries.find(|(_, entry)| match entry {
-                        PanelEntry::Fs(FsEntry::File(file)) => {
-                            file.buffer_id == excerpt.context.start.buffer_id
-                                && file.excerpts.contains(&excerpt)
-                        }
-                        PanelEntry::Fs(FsEntry::ExternalFile(external_file)) => {
-                            external_file.buffer_id == excerpt.context.start.buffer_id
-                                && external_file.excerpts.contains(&excerpt)
-                        }
-                        _ => false,
-                    })
-                }
-                PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
-                    let buffer_snapshot =
-                        self.buffer_snapshot_for_id(outline.range.start.buffer_id, cx);
-                    previous_entries.find(|(_, entry)| match entry {
-                        PanelEntry::Outline(OutlineEntry::Outline(parent)) => {
-                            buffer_snapshot.as_ref().is_some_and(|snapshot| {
-                                outline_is_hidden_by(outline, parent, snapshot)
-                            })
-                        }
-                        // Outline rows are listed right after the excerpt that shows them, and
-                        // excerpt rows never survive filtering, so the nearest excerpt row above
-                        // owns this outline even when the outline spans past both of its ends.
-                        PanelEntry::Outline(OutlineEntry::Excerpt(_)) => true,
-                        _ => false,
-                    })
-                }
-                PanelEntry::Search(_) => {
-                    previous_entries.find(|(_, entry)| !matches!(entry, PanelEntry::Search(_)))
-                }
-            }
-            .map(|(parent_index, parent_entry)| (parent_index, parent_entry.clone()))
-        });
-        if let Some((parent_index, parent_entry)) = parent_row {
-            self.select_entry_at(parent_entry, parent_index, true, window, cx);
-        } else {
+        let Some(selected_index) = self.selected_entry_index() else {
             self.select_first(&SelectFirst {}, window, cx);
+            return;
+        };
+        if let Some((parent_index, parent_entry)) = self.parent_row(selected_index) {
+            self.select_entry_at(parent_entry, parent_index, true, window, cx);
         }
+    }
+
+    fn parent_row(&self, index: usize) -> Option<(usize, PanelEntry)> {
+        let parent_index = self.cached_entries.get(index)?.parent?;
+        let parent_entry = self.cached_entries.get(parent_index)?.entry.clone();
+        Some((parent_index, parent_entry))
+    }
+
+    fn has_child_row(&self, index: usize) -> bool {
+        self.cached_entries
+            .get(index + 1)
+            .is_some_and(|next| next.parent == Some(index))
     }
 
     fn select_first(&mut self, _: &SelectFirst, window: &mut Window, cx: &mut Context<Self>) {
@@ -1766,10 +1718,11 @@ impl OutlinePanel {
         &mut self,
         position: Point<Pixels>,
         entry: PanelEntry,
+        index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_entry(entry.clone(), true, window, cx);
+        self.select_entry_at(entry.clone(), index, true, window, cx);
         let is_root = match &entry {
             PanelEntry::Fs(FsEntry::File(FsEntryFile { entry, .. }))
             | PanelEntry::Fs(FsEntry::Directory(FsEntryDirectory { entry, .. })) => {
@@ -1859,9 +1812,13 @@ impl OutlinePanel {
         let Some(active_editor) = self.active_editor() else {
             return;
         };
-        let Some(selected_entry) = self.selected_entry().cloned() else {
+        let Some(selected_index) = self.selected_entry_index() else {
             return;
         };
+        let Some(selected_row) = self.cached_entries.get(selected_index) else {
+            return;
+        };
+        let selected_entry = selected_row.entry.clone();
         let mut buffers_to_unfold = HashSet::default();
         let entry_to_expand = match &selected_entry {
             PanelEntry::FoldedDirs(FoldedDirsEntry {
@@ -1894,19 +1851,25 @@ impl OutlinePanel {
                 Some(CollapsedEntry::Excerpt(excerpt.clone()))
             }
             PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
-                Some(CollapsedEntry::Outline(outline.range.clone()))
+                let collapsed_entry = CollapsedEntry::Outline(outline.range.clone());
+                // Every excerpt that lists the symbol shares its collapsed state, so the row only
+                // expands when its own excerpt has children to show.
+                (self.collapsed_entries.contains(&collapsed_entry)
+                    && self.outline_has_children_in_excerpt(
+                        outline,
+                        selected_row.excerpt.as_ref(),
+                        cx,
+                    ))
+                .then_some(collapsed_entry)
             }
-            PanelEntry::Search(_) => return,
+            PanelEntry::Search(_) => None,
         };
-        let Some(collapsed_entry) = entry_to_expand else {
-            return;
-        };
-        let expanded = self.collapsed_entries.remove(&collapsed_entry);
-        if expanded {
+        if let Some(collapsed_entry) = entry_to_expand
+            && self.collapsed_entries.remove(&collapsed_entry)
+        {
             active_editor.update(cx, |editor, cx| {
                 buffers_to_unfold.retain(|buffer_id| editor.is_buffer_folded(*buffer_id, cx));
             });
-            let selected_index = self.selected_entry_index().unwrap_or_default();
             self.select_entry_at(selected_entry, selected_index, true, window, cx);
             if buffers_to_unfold.is_empty() {
                 self.update_cached_entries(None, window, cx);
@@ -1914,9 +1877,38 @@ impl OutlinePanel {
                 self.toggle_buffers_fold(buffers_to_unfold, false, true, window, cx)
                     .detach();
             }
-        } else {
-            self.select_next(&SelectNext, window, cx)
+        } else if self.has_child_row(selected_index) {
+            self.select_next(&SelectNext, window, cx);
         }
+    }
+
+    fn outline_has_children_in_excerpt(
+        &self,
+        outline: &Outline,
+        excerpt: Option<&ExcerptRange<Anchor>>,
+        cx: &App,
+    ) -> bool {
+        let buffer_id = outline.range.start.buffer_id;
+        let Some(snapshot) = self.buffer_snapshot_for_id(buffer_id, cx) else {
+            return false;
+        };
+        self.buffers.get(&buffer_id).is_some_and(|buffer| {
+            buffer.iter_outlines().any(|child| {
+                outline_is_hidden_by(child, outline, &snapshot)
+                    && excerpt.is_none_or(|excerpt| {
+                        child
+                            .range
+                            .start
+                            .cmp(&excerpt.context.end, &snapshot)
+                            .is_le()
+                            && child
+                                .range
+                                .end
+                                .cmp(&excerpt.context.start, &snapshot)
+                                .is_ge()
+                    })
+            })
+        })
     }
 
     fn collapse_selected_entry(
@@ -1925,15 +1917,42 @@ impl OutlinePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active_editor) = self.active_editor() else {
+        let Some(selected_index) = self.selected_entry_index() else {
             return;
         };
-        let Some(selected_entry) = self.selected_entry().cloned() else {
+        let Some(selected_entry) = self
+            .cached_entries
+            .get(selected_index)
+            .map(|cached_entry| cached_entry.entry.clone())
+        else {
             return;
+        };
+        // Every excerpt that lists the symbol shares its collapsed state, so the row only
+        // collapses when children are listed under it.
+        let collapses_itself = !matches!(
+            selected_entry,
+            PanelEntry::Outline(OutlineEntry::Outline(_))
+        ) || self.has_child_row(selected_index);
+        if collapses_itself && self.collapse_entry(&selected_entry, window, cx) {
+            self.select_entry_at(selected_entry, selected_index, true, window, cx);
+        } else if let Some((parent_index, parent_entry)) = self.parent_row(selected_index) {
+            self.collapse_entry(&parent_entry, window, cx);
+            self.select_entry_at(parent_entry, parent_index, true, window, cx);
+        }
+    }
+
+    fn collapse_entry(
+        &mut self,
+        entry: &PanelEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(active_editor) = self.active_editor() else {
+            return false;
         };
 
         let mut buffers_to_fold = HashSet::default();
-        let collapsed = match &selected_entry {
+        let collapsed = match entry {
             PanelEntry::Fs(FsEntry::Directory(FsEntryDirectory {
                 worktree_id, entry, ..
             })) => {
@@ -1990,21 +2009,9 @@ impl OutlinePanel {
             PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) => self
                 .collapsed_entries
                 .insert(CollapsedEntry::Excerpt(excerpt.clone())),
-            PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
-                self.buffer_snapshot_for_id(outline.range.start.buffer_id, cx)
-                    .is_some_and(|snapshot| {
-                        self.cached_entries.iter().any(|cached_entry| {
-                            matches!(
-                                &cached_entry.entry,
-                                PanelEntry::Outline(OutlineEntry::Outline(child))
-                                    if outline_is_hidden_by(child, outline, &snapshot)
-                            )
-                        })
-                    })
-                    && self
-                        .collapsed_entries
-                        .insert(CollapsedEntry::Outline(outline.range.clone()))
-            }
+            PanelEntry::Outline(OutlineEntry::Outline(outline)) => self
+                .collapsed_entries
+                .insert(CollapsedEntry::Outline(outline.range.clone())),
             PanelEntry::Search(_) => false,
         };
 
@@ -2012,17 +2019,14 @@ impl OutlinePanel {
             active_editor.update(cx, |editor, cx| {
                 buffers_to_fold.retain(|buffer_id| !editor.is_buffer_folded(*buffer_id, cx));
             });
-            let selected_index = self.selected_entry_index().unwrap_or_default();
-            self.select_entry_at(selected_entry, selected_index, true, window, cx);
             if buffers_to_fold.is_empty() {
                 self.update_cached_entries(None, window, cx);
             } else {
                 self.toggle_buffers_fold(buffers_to_fold, true, true, window, cx)
                     .detach();
             }
-        } else {
-            self.select_parent(&SelectParent, window, cx);
         }
+        collapsed
     }
 
     pub fn expand_all_entries(
@@ -2169,7 +2173,13 @@ impl OutlinePanel {
         }
     }
 
-    fn toggle_expanded(&mut self, entry: &PanelEntry, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_expanded(
+        &mut self,
+        entry: &PanelEntry,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(active_editor) = self.active_editor() else {
             return;
         };
@@ -2247,7 +2257,7 @@ impl OutlinePanel {
             });
         });
 
-        self.select_entry(entry.clone(), true, window, cx);
+        self.select_entry_at(entry.clone(), index, true, window, cx);
         if buffers_to_toggle.is_empty() {
             self.update_cached_entries(None, window, cx);
         } else {
@@ -2282,10 +2292,8 @@ impl OutlinePanel {
                             }
                         }
                     });
-                    if scroll_to_selection
-                        && let Some(selection) = outline_panel.selected_entry().cloned()
-                    {
-                        outline_panel.scroll_editor_to_entry(&selection, false, false, window, cx);
+                    if scroll_to_selection {
+                        outline_panel.scroll_editor_to_selected_entry(false, false, window, cx);
                     }
                 })
                 .ok();
@@ -2491,6 +2499,7 @@ impl OutlinePanel {
         let icon = if has_outlines {
             self.chevron_toggle(
                 PanelEntry::Outline(OutlineEntry::Excerpt(excerpt.clone())),
+                index,
                 is_expanded,
                 color,
                 cx,
@@ -2572,6 +2581,7 @@ impl OutlinePanel {
         let icon = if has_children {
             self.chevron_toggle(
                 PanelEntry::Outline(OutlineEntry::Outline(outline.clone())),
+                index,
                 is_expanded,
                 entry_label_color(is_active),
                 cx,
@@ -2635,6 +2645,7 @@ impl OutlinePanel {
                     .into_any_element(),
                     self.file_expand_collapse_icon(
                         rendered_entry,
+                        index,
                         !self
                             .collapsed_entries
                             .contains(&CollapsedEntry::File(*worktree_id, *buffer_id)),
@@ -2658,6 +2669,7 @@ impl OutlinePanel {
                 );
                 let icon = self.folder_expand_collapse_icon(
                     PanelEntry::Fs(rendered_entry.clone()),
+                    index,
                     is_expanded,
                     directory.entry.path.as_std_path(),
                     color,
@@ -2711,6 +2723,7 @@ impl OutlinePanel {
                     .into_any_element(),
                     self.file_expand_collapse_icon(
                         rendered_entry,
+                        index,
                         !self
                             .collapsed_entries
                             .contains(&CollapsedEntry::ExternalFile(external_file.buffer_id)),
@@ -2766,6 +2779,7 @@ impl OutlinePanel {
             let color = entry_git_aware_label_color(git_status, is_ignored, is_active);
             let icon = self.folder_expand_collapse_icon(
                 PanelEntry::FoldedDirs(folded_dir.clone()),
+                index,
                 is_expanded,
                 Path::new(&name),
                 color,
@@ -2908,6 +2922,7 @@ impl OutlinePanel {
     fn chevron_toggle(
         &self,
         entry: PanelEntry,
+        index: usize,
         is_expanded: bool,
         color: Color,
         cx: &mut Context<Self>,
@@ -2915,12 +2930,13 @@ impl OutlinePanel {
         let chevron = FileIcons::get_chevron_icon(is_expanded, cx)
             .map(|path| Icon::from_path(path).color(color).into_any_element())
             .unwrap_or_else(empty_icon);
-        self.expand_collapse_icon(entry, is_expanded, chevron, cx)
+        self.expand_collapse_icon(entry, index, is_expanded, chevron, cx)
     }
 
     fn expand_collapse_icon(
         &self,
         entry: PanelEntry,
+        index: usize,
         is_expanded: bool,
         icon: AnyElement,
         cx: &mut Context<Self>,
@@ -2945,7 +2961,7 @@ impl OutlinePanel {
                         return;
                     }
                     cx.stop_propagation();
-                    panel.toggle_expanded(&entry, window, cx);
+                    panel.toggle_expanded(&entry, index, window, cx);
                 }),
             )
             .child(icon)
@@ -2955,6 +2971,7 @@ impl OutlinePanel {
     fn folder_expand_collapse_icon(
         &self,
         entry: PanelEntry,
+        index: usize,
         is_expanded: bool,
         path: &Path,
         color: Color,
@@ -2967,6 +2984,7 @@ impl OutlinePanel {
         let chevron = indicators.chevron.map(|path| {
             self.expand_collapse_icon(
                 entry,
+                index,
                 is_expanded,
                 Icon::from_path(path).color(color).into_any_element(),
                 cx,
@@ -2999,6 +3017,7 @@ impl OutlinePanel {
     fn file_expand_collapse_icon(
         &self,
         entry: &FsEntry,
+        index: usize,
         is_expanded: bool,
         icon: Option<AnyElement>,
         color: Color,
@@ -3013,7 +3032,7 @@ impl OutlinePanel {
                 .then(empty_icon)
         });
         let expand_collapse_icon = if !self.hide_symbols_active(cx) {
-            Some(self.chevron_toggle(PanelEntry::Fs(entry.clone()), is_expanded, color, cx))
+            Some(self.chevron_toggle(PanelEntry::Fs(entry.clone()), index, is_expanded, color, cx))
         } else {
             (settings.folder_indicator == FolderIndicator::Both).then(empty_icon)
         };
@@ -3062,13 +3081,7 @@ impl OutlinePanel {
 
                     let change_focus = event.click_count() > 1;
                     outline_panel.select_entry_at(clicked_entry.clone(), index, true, window, cx);
-                    outline_panel.scroll_editor_to_entry(
-                        &clicked_entry,
-                        true,
-                        change_focus,
-                        window,
-                        cx,
-                    );
+                    outline_panel.scroll_editor_to_selected_entry(true, change_focus, window, cx);
                 })
             })
             .cursor_pointer()
@@ -3103,6 +3116,7 @@ impl OutlinePanel {
                             outline_panel.deploy_context_menu(
                                 event.position,
                                 rendered_entry.clone(),
+                                index,
                                 window,
                                 cx,
                             )
@@ -4132,10 +4146,10 @@ impl OutlinePanel {
                 let (new_cached_entries, max_width_item_index) = new_cached_entries.await;
                 outline_panel
                     .update_in(cx, |outline_panel, window, cx| {
-                        let selected_excerpt = outline_panel
-                            .selected_entry_index()
-                            .and_then(|index| outline_panel.excerpt_owning_row(index))
-                            .cloned();
+                        let selected_excerpt =
+                            outline_panel.selected_entry_index().and_then(|index| {
+                                outline_panel.cached_entries.get(index)?.excerpt.clone()
+                            });
                         outline_panel.cached_entries = new_cached_entries;
                         outline_panel.max_width_item_index = max_width_item_index;
                         if let SelectedEntry::Valid(selected, _) = &outline_panel.selected_entry
@@ -4183,48 +4197,14 @@ impl OutlinePanel {
         });
     }
 
-    // A symbol is listed once per excerpt that shows it, and rows before the selected one can
-    // appear or disappear on refresh, so the selected occurrence is identified by its excerpt.
-    fn excerpt_owning_row(&self, index: usize) -> Option<&ExcerptRange<Anchor>> {
-        if !matches!(
-            self.cached_entries.get(index)?.entry,
-            PanelEntry::Outline(OutlineEntry::Outline(_))
-        ) {
-            return None;
-        }
-        self.cached_entries
-            .get(..index)?
-            .iter()
-            .rev()
-            .find_map(|cached| match &cached.entry {
-                PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) => Some(excerpt),
-                _ => None,
-            })
-    }
-
     fn cached_entry_for_selection(
         &self,
         selected: &PanelEntry,
         selected_excerpt: Option<&ExcerptRange<Anchor>>,
     ) -> Option<(usize, &CachedEntry)> {
-        if let Some(selected_excerpt) = selected_excerpt
-            && let Some(entry) = self
-                .cached_entries
-                .iter()
-                .enumerate()
-                .skip_while(|(_, cached)| {
-                    !matches!(
-                        &cached.entry,
-                        PanelEntry::Outline(OutlineEntry::Excerpt(excerpt))
-                            if excerpt == selected_excerpt
-                    )
-                })
-                .skip(1)
-                .take_while(|(_, cached)| {
-                    !matches!(cached.entry, PanelEntry::Outline(OutlineEntry::Excerpt(_)))
-                })
-                .find(|(_, cached)| &cached.entry == selected)
-        {
+        if let Some(entry) = self.cached_entries.iter().enumerate().find(|(_, cached)| {
+            &cached.entry == selected && cached.excerpt.as_ref() == selected_excerpt
+        }) {
             return Some(entry);
         }
         if let Some(entry) = self
@@ -4720,18 +4700,37 @@ impl OutlinePanel {
             .map(|string_match| (string_match.candidate_id, string_match))
             .collect::<HashMap<_, _>>();
 
-            let mut id = 0;
-            generation_state.entries.retain_mut(|cached_entry| {
-                let retain = match matched_ids.remove(&id) {
-                    Some(string_match) => {
-                        cached_entry.string_match = Some(string_match);
-                        true
+            let mut filtered_indices = Vec::with_capacity(generation_state.entries.len());
+            let mut filtered_len = 0;
+            for (id, cached_entry) in generation_state.entries.iter_mut().enumerate() {
+                cached_entry.string_match = matched_ids.remove(&id);
+                filtered_indices.push(cached_entry.string_match.is_some().then(|| {
+                    filtered_len += 1;
+                    filtered_len - 1
+                }));
+            }
+            // Filtering can drop a row's parent, so each row follows the unfiltered tree up to its
+            // nearest ancestor that is still listed.
+            let unfiltered_parents = generation_state
+                .entries
+                .iter()
+                .map(|cached_entry| cached_entry.parent)
+                .collect::<Vec<_>>();
+            for cached_entry in &mut generation_state.entries {
+                let mut ancestor = cached_entry.parent;
+                cached_entry.parent = loop {
+                    let Some(index) = ancestor else {
+                        break None;
+                    };
+                    if let Some(filtered_index) = filtered_indices.get(index).copied().flatten() {
+                        break Some(filtered_index);
                     }
-                    None => false,
+                    ancestor = unfiltered_parents.get(index).copied().flatten();
                 };
-                id += 1;
-                retain
-            });
+            }
+            generation_state
+                .entries
+                .retain(|cached_entry| cached_entry.string_match.is_some());
 
             (
                 generation_state.entries,
@@ -4817,10 +4816,35 @@ impl OutlinePanel {
         {
             state.max_width_estimate_and_index = Some((width_estimate, state.entries.len()));
         }
+        while state
+            .ancestors
+            .last()
+            .and_then(|&ancestor| state.entries.get(ancestor))
+            .is_some_and(|ancestor| ancestor.depth >= depth)
+        {
+            state.ancestors.pop();
+        }
+        let excerpt = match &entry {
+            PanelEntry::Outline(OutlineEntry::Outline(_)) => {
+                state.ancestors.iter().rev().find_map(|&ancestor| {
+                    match &state.entries.get(ancestor)?.entry {
+                        PanelEntry::Outline(OutlineEntry::Excerpt(excerpt)) => {
+                            Some(excerpt.clone())
+                        }
+                        _ => None,
+                    }
+                })
+            }
+            _ => None,
+        };
+        let parent = state.ancestors.last().copied();
+        state.ancestors.push(state.entries.len());
         state.entries.push(CachedEntry {
             depth,
             entry,
             string_match: None,
+            parent,
+            excerpt,
         });
     }
 
@@ -5010,9 +5034,9 @@ impl OutlinePanel {
             })
             .collect::<Vec<_>>();
         let expanded_excerpts = excerpts.iter().filter(|excerpt| excerpt.expanded).count();
+        let outlines = buffer.iter_outlines().collect::<Vec<_>>();
         if expanded_excerpts > 0 {
             let children = self.outline_children_cache.entry(buffer_id).or_default();
-            let outlines = buffer.iter_outlines().collect::<Vec<_>>();
             if let Some(snapshot) = snapshot
                 && expanded_excerpts > 1
                 && !outlines.is_empty()
@@ -5060,7 +5084,8 @@ impl OutlinePanel {
                     let mut matches = outlines
                         .iter()
                         .copied()
-                        .filter(|outline| {
+                        .enumerate()
+                        .filter(|(_, outline)| {
                             snapshot.is_none_or(|snapshot| {
                                 outline
                                     .range
@@ -5076,12 +5101,12 @@ impl OutlinePanel {
                         })
                         .peekable();
                     let mut collapsed_ancestor: Option<&Outline> = None;
-                    while let Some(outline) = matches.next() {
+                    while let Some((index, outline)) = matches.next() {
                         children.insert(
                             (outline.range.clone(), outline.depth),
                             matches
                                 .peek()
-                                .is_some_and(|next| next.depth > outline.depth),
+                                .is_some_and(|(_, next)| next.depth > outline.depth),
                         );
                         if let Some(ancestor) = collapsed_ancestor
                             && let Some(snapshot) = snapshot
@@ -5089,7 +5114,7 @@ impl OutlinePanel {
                         {
                             continue;
                         }
-                        excerpt.visible.push(outline);
+                        excerpt.visible.push(index);
                         collapsed_ancestor = self
                             .collapsed_entries
                             .contains(&CollapsedEntry::Outline(outline.range.clone()))
@@ -5097,6 +5122,18 @@ impl OutlinePanel {
                     }
                 }
             }
+        }
+        let mut outline_parents = Vec::with_capacity(outlines.len());
+        let mut outline_ancestors: Vec<usize> = Vec::new();
+        for (index, outline) in outlines.iter().enumerate() {
+            while outline_ancestors
+                .last()
+                .is_some_and(|&ancestor| outlines[ancestor].depth >= outline.depth)
+            {
+                outline_ancestors.pop();
+            }
+            outline_parents.push(outline_ancestors.last().copied());
+            outline_ancestors.push(index);
         }
         for excerpt in excerpts {
             let excerpt_depth = parent_depth + 1;
@@ -5113,7 +5150,31 @@ impl OutlinePanel {
             } else {
                 excerpt_depth + 1
             };
-            for outline in excerpt.visible {
+            let mut rows_by_outline = HashMap::default();
+            for index in excerpt.visible {
+                let Some(&outline) = outlines.get(index) else {
+                    continue;
+                };
+                // An excerpt can omit a symbol between a row and its tree parent, which leaves
+                // unrelated rows on the depth-based ancestry stack, so the stack is unwound to the
+                // nearest ancestor listed in this excerpt according to the buffer's full outline.
+                let parent_row = std::iter::successors(outline_parents[index], |&ancestor| {
+                    outline_parents[ancestor]
+                })
+                .find_map(|ancestor| rows_by_outline.get(&ancestor).copied());
+                while let Some(&row) = state.ancestors.last()
+                    && Some(row) != parent_row
+                    && matches!(
+                        state
+                            .entries
+                            .get(row)
+                            .map(|cached_entry| &cached_entry.entry),
+                        Some(PanelEntry::Outline(OutlineEntry::Outline(_)))
+                    )
+                {
+                    state.ancestors.pop();
+                }
+                rows_by_outline.insert(index, state.entries.len());
                 self.push_entry(
                     state,
                     track_matches,
@@ -5854,15 +5915,19 @@ impl Render for OutlinePanel {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |outline_panel, event: &MouseDownEvent, window, cx| {
-                    if let Some(entry) = outline_panel.selected_entry().cloned() {
-                        outline_panel.deploy_context_menu(event.position, entry, window, cx)
+                    if let Some(index) = outline_panel.selected_entry_index()
+                        && let Some(selected) = outline_panel.cached_entries.get(index)
+                    {
+                        let entry = selected.entry.clone();
+                        outline_panel.deploy_context_menu(event.position, entry, index, window, cx)
                     } else if let Some(entry) = outline_panel.fs_entries.first().cloned() {
-                        outline_panel.deploy_context_menu(
-                            event.position,
-                            PanelEntry::Fs(entry),
-                            window,
-                            cx,
-                        )
+                        let entry = PanelEntry::Fs(entry);
+                        let index = outline_panel
+                            .cached_entries
+                            .iter()
+                            .position(|cached_entry| cached_entry.entry == entry)
+                            .unwrap_or_default();
+                        outline_panel.deploy_context_menu(event.position, entry, index, window, cx)
                     }
                 }),
             )
@@ -6071,6 +6136,8 @@ struct GenerationState {
     entries: Vec<CachedEntry>,
     match_candidates: Vec<StringMatchCandidate>,
     max_width_estimate_and_index: Option<(u64, usize)>,
+    /// Rows that enclose the next pushed row, innermost last.
+    ancestors: Vec<usize>,
 }
 
 impl GenerationState {
@@ -6078,6 +6145,7 @@ impl GenerationState {
         self.entries.clear();
         self.match_candidates.clear();
         self.max_width_estimate_and_index = None;
+        self.ancestors.clear();
     }
 }
 
@@ -7650,7 +7718,8 @@ two/  <==== selected
                         panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
                     } else {
                         let entry = panel.selected_entry().unwrap().clone();
-                        panel.toggle_expanded(&entry, window, cx);
+                        let index = panel.selected_entry_index().unwrap();
+                        panel.toggle_expanded(&entry, index, window, cx);
                     }
                 });
                 wait_for_outline_tasks(&outline_panel, cx).await;
@@ -7662,7 +7731,8 @@ two/  <==== selected
                         panel.expand_selected_entry(&ExpandSelectedEntry, window, cx);
                     } else {
                         let entry = panel.selected_entry().unwrap().clone();
-                        panel.toggle_expanded(&entry, window, cx);
+                        let index = panel.selected_entry_index().unwrap();
+                        panel.toggle_expanded(&entry, index, window, cx);
                     }
                 });
                 wait_for_outline_tasks(&outline_panel, cx).await;
@@ -8889,7 +8959,8 @@ two/  <==== selected
                     .selected_entry()
                     .expect("folded directory should be selected")
                     .clone();
-                panel.toggle_expanded(&entry, window, cx);
+                let index = panel.selected_entry_index().unwrap();
+                panel.toggle_expanded(&entry, index, window, cx);
             });
             flush_outline_tasks(cx);
             assert_tree(&outline_panel, &project, expected, cx);
@@ -10763,74 +10834,63 @@ outline: fn main"
             );
         });
 
-        let value_outline = outline_panel.read_with(cx, |panel, _| {
-            panel
-                .cached_entries
-                .iter()
-                .find(|entry| {
-                    matches!(
-                        &entry.entry,
-                        PanelEntry::Outline(OutlineEntry::Outline(outline)) if outline.text == "value"
-                    )
-                })
-                .map(|entry| entry.entry.clone())
-                .expect("Should find the value outline")
-        });
-        outline_panel.update_in(cx, |panel, window, cx| {
-            panel.select_entry(value_outline, true, window, cx);
-        });
-
-        // Collapsing a leaf moves to its parent symbol instead of the first row.
-        outline_panel.update_in(cx, |panel, window, cx| {
-            panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
-        });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
-        cx.run_until_parked();
-        outline_panel.update(cx, |outline_panel, cx| {
-            assert_eq!(
+        let select_outline = |name: &str, cx: &mut VisualTestContext| {
+            outline_panel.update_in(cx, |panel, window, cx| {
+                let entry = panel
+                    .cached_entries
+                    .iter()
+                    .find(|entry| {
+                        matches!(
+                            &entry.entry,
+                            PanelEntry::Outline(OutlineEntry::Outline(outline))
+                                if outline.text == name
+                        )
+                    })
+                    .map(|entry| entry.entry.clone())
+                    .expect("outline row should be visible");
+                panel.select_entry(entry, true, window, cx);
+            });
+        };
+        let press = |action: fn(&mut OutlinePanel, &mut Window, &mut Context<OutlinePanel>),
+                     cx: &mut VisualTestContext| {
+            outline_panel.update_in(cx, |panel, window, cx| action(panel, window, cx));
+            cx.executor()
+                .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+            cx.run_until_parked();
+        };
+        let press_left = |cx: &mut VisualTestContext| {
+            press(
+                |panel, window, cx| {
+                    panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx)
+                },
+                cx,
+            )
+        };
+        let press_right = |cx: &mut VisualTestContext| {
+            press(
+                |panel, window, cx| panel.expand_selected_entry(&ExpandSelectedEntry, window, cx),
+                cx,
+            )
+        };
+        let display = |cx: &mut VisualTestContext| {
+            outline_panel.update(cx, |panel, cx| {
                 display_entries(
                     &project,
-                    &snapshot(outline_panel, cx),
-                    &outline_panel.cached_entries,
-                    outline_panel.selected_entry_index(),
+                    &snapshot(panel, cx),
+                    &panel.cached_entries,
+                    panel.selected_entry_index(),
                     cx,
-                ),
-                indoc!(
-                    "
-outline: mod outer
-  outline: pub struct OuterStruct
-    outline: field
-  outline: impl OuterStruct
-    outline: pub fn new
-    outline: pub fn method
-  outline: mod inner
-    outline: pub fn inner_function
-    outline: pub struct InnerStruct  <==== selected
-      outline: value
-outline: fn main"
                 )
-            );
-        });
+            })
+        };
 
-        // The parent collapses on the next press, then the press after selects its parent.
-        outline_panel.update_in(cx, |panel, window, cx| {
-            panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
-        });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
-        cx.run_until_parked();
-        outline_panel.update(cx, |outline_panel, cx| {
-            assert_eq!(
-                display_entries(
-                    &project,
-                    &snapshot(outline_panel, cx),
-                    &outline_panel.cached_entries,
-                    outline_panel.selected_entry_index(),
-                    cx,
-                ),
-                indoc!(
-                    "
+        // Left on a leaf collapses its parent and selects it.
+        select_outline("value", cx);
+        press_left(cx);
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
 outline: mod outer
   outline: pub struct OuterStruct
     outline: field
@@ -10841,27 +10901,32 @@ outline: mod outer
     outline: pub fn inner_function
     outline: pub struct InnerStruct  <==== selected
 outline: fn main"
-                )
-            );
-        });
+            )
+        );
 
-        outline_panel.update_in(cx, |panel, window, cx| {
-            panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
-        });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
-        cx.run_until_parked();
-        outline_panel.update(cx, |outline_panel, cx| {
-            assert_eq!(
-                display_entries(
-                    &project,
-                    &snapshot(outline_panel, cx),
-                    &outline_panel.cached_entries,
-                    outline_panel.selected_entry_index(),
-                    cx,
-                ),
-                indoc!(
-                    "
+        // Left on a collapsed symbol collapses its parent and selects it.
+        press_left(cx);
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+outline: mod outer
+  outline: pub struct OuterStruct
+    outline: field
+  outline: impl OuterStruct
+    outline: pub fn new
+    outline: pub fn method
+  outline: mod inner  <==== selected
+outline: fn main"
+            )
+        );
+
+        // Right expands a collapsed symbol and keeps it selected.
+        press_right(cx);
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
 outline: mod outer
   outline: pub struct OuterStruct
     outline: field
@@ -10872,9 +10937,72 @@ outline: mod outer
     outline: pub fn inner_function
     outline: pub struct InnerStruct
 outline: fn main"
-                )
-            );
-        });
+            )
+        );
+
+        // Right on an expanded symbol selects its first child.
+        press_right(cx);
+        let inner_function_selected = indoc!(
+            "
+outline: mod outer
+  outline: pub struct OuterStruct
+    outline: field
+  outline: impl OuterStruct
+    outline: pub fn new
+    outline: pub fn method
+  outline: mod inner
+    outline: pub fn inner_function  <==== selected
+    outline: pub struct InnerStruct
+outline: fn main"
+        );
+        assert_eq!(display(cx), inner_function_selected);
+
+        // Right on a leaf stays put instead of moving to its next sibling.
+        press_right(cx);
+        assert_eq!(display(cx), inner_function_selected);
+
+        // `SelectParent` only moves to the parent, without collapsing it.
+        press(
+            |panel, window, cx| panel.select_parent(&SelectParent, window, cx),
+            cx,
+        );
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+outline: mod outer
+  outline: pub struct OuterStruct
+    outline: field
+  outline: impl OuterStruct
+    outline: pub fn new
+    outline: pub fn method
+  outline: mod inner  <==== selected
+    outline: pub fn inner_function
+    outline: pub struct InnerStruct
+outline: fn main"
+            )
+        );
+
+        // With nowhere to go, Left and Right on a top-level leaf stay put.
+        select_outline("fn main", cx);
+        press_left(cx);
+        press_right(cx);
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+outline: mod outer
+  outline: pub struct OuterStruct
+    outline: field
+  outline: impl OuterStruct
+    outline: pub fn new
+    outline: pub fn method
+  outline: mod inner
+    outline: pub fn inner_function
+    outline: pub struct InnerStruct
+outline: fn main  <==== selected"
+            )
+        );
 
         outline_panel.update_in(cx, |panel, window, cx| {
             panel.collapsed_entries.clear();
@@ -11035,11 +11163,38 @@ outline: fn main"
                 cx,
             )
         };
+        let press_right = |cx: &mut VisualTestContext| {
+            act(
+                |panel, window, cx| panel.expand_selected_entry(&ExpandSelectedEntry, window, cx),
+                cx,
+            )
+        };
+        let select_last = |cx: &mut VisualTestContext| {
+            act(
+                |panel, window, cx| panel.select_last(&SelectLast, window, cx),
+                cx,
+            )
+        };
+        let select_row = |index: usize, cx: &mut VisualTestContext| {
+            outline_panel.update_in(cx, |panel, window, cx| {
+                let entry = panel.cached_entries[index].entry.clone();
+                panel.select_entry_at(entry, index, true, window, cx);
+            });
+        };
+        let set_filter = |text: &'static str, cx: &mut VisualTestContext| {
+            outline_panel.update_in(cx, |panel, window, cx| {
+                panel.filter_editor.update(cx, |filter_editor, cx| {
+                    filter_editor.set_text(text, window, cx);
+                });
+            });
+            cx.executor()
+                .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        };
 
         // `mod hidden` is listed once per excerpt: the first excerpt shows `fn early`, the middle
         // one `fn needle_child`, and the last one no child. Rows: test/, lib.rs, then an excerpt row
         // before each copy, so the copies are rows 3, 6 and 9.
-        add_multi_buffer_editor(
+        let editor = add_multi_buffer_editor(
             &workspace,
             &project,
             &[(
@@ -11077,8 +11232,22 @@ test/
         outline: fn needle_child
       outline: mod hidden"
         );
+        let all_copies_expanded = indoc!(
+            "
+test/
+  lib.rs
+      outline: mod hidden
+        outline: fn early
+      outline: mod hidden
+        outline: fn needle_child
+      outline: mod hidden"
+        );
 
-        let (selected_entry, selected_index, scroll_target) = press_left(cx);
+        // `SelectParent` moves to the copy that lists the child, without collapsing it.
+        let (selected_entry, selected_index, scroll_target) = act(
+            |panel, window, cx| panel.select_parent(&SelectParent, window, cx),
+            cx,
+        );
         assert!(matches!(
             selected_entry,
             PanelEntry::Outline(OutlineEntry::Outline(outline)) if outline.text == "mod hidden"
@@ -11124,7 +11293,44 @@ test/
         );
         assert_eq!((next.1, next.2), (6, Some(6)));
 
-        // Collapsing hides `fn early` above the selected copy, which moves up to row 5.
+        // The last copy has no child in its excerpt, so Left collapses that excerpt rather than
+        // `mod hidden`, which would hide the children of the other copies.
+        let last = select_last(cx);
+        assert_eq!((last.1, last.2), (9, Some(9)));
+        let (selected_entry, selected_index, scroll_target) = press_left(cx);
+        assert!(matches!(
+            selected_entry,
+            PanelEntry::Outline(OutlineEntry::Excerpt(_))
+        ));
+        assert_eq!((selected_index, scroll_target), (8, Some(8)));
+        wait_for_outline_tasks(&outline_panel, cx).await;
+        assert_eq!(current_index(cx), 8);
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+test/
+  lib.rs
+      outline: mod hidden
+        outline: fn early
+      outline: mod hidden
+        outline: fn needle_child"
+            )
+        );
+
+        // Right expands the excerpt, moves into the copy it lists, then stays on that childless copy.
+        let expand = press_right(cx);
+        assert_eq!((expand.1, expand.2), (8, Some(8)));
+        wait_for_outline_tasks(&outline_panel, cx).await;
+        assert_eq!(display(cx), all_copies_expanded);
+        let into_child = press_right(cx);
+        assert_eq!((into_child.1, into_child.2), (9, Some(9)));
+        let stay = press_right(cx);
+        assert_eq!((stay.1, stay.2), (9, None));
+
+        // Left on a child collapses the copy listing it and selects that copy. The collapsed state is
+        // shared by every copy, so `fn early` above it is hidden too.
+        select_row(7, cx);
         let (_, selected_index, scroll_target) = press_left(cx);
         assert_eq!((selected_index, scroll_target), (6, Some(6)));
         wait_for_outline_tasks(&outline_panel, cx).await;
@@ -11141,22 +11347,36 @@ test/
             )
         );
 
-        let expand = act(
-            |panel, window, cx| panel.expand_selected_entry(&ExpandSelectedEntry, window, cx),
-            cx,
+        // The last copy has no child in its excerpt to show, so Right leaves the shared state alone.
+        let last = select_last(cx);
+        assert_eq!((last.1, last.2), (7, Some(7)));
+        let stay = press_right(cx);
+        assert_eq!((stay.1, stay.2), (7, None));
+        wait_for_outline_tasks(&outline_panel, cx).await;
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+test/
+  lib.rs
+      outline: mod hidden
+      outline: mod hidden
+      outline: mod hidden  <==== selected"
+            )
         );
+
+        select_row(5, cx);
+        let expand = press_right(cx);
         assert_eq!((expand.1, expand.2), (5, Some(5)));
         wait_for_outline_tasks(&outline_panel, cx).await;
         assert_eq!(current_index(cx), 6);
         assert_eq!(display(cx), middle_copy_selected);
 
-        let last = act(
-            |panel, window, cx| panel.select_last(&SelectLast, window, cx),
-            cx,
-        );
+        let last = select_last(cx);
         assert_eq!((last.1, last.2), (9, Some(9)));
 
-        // Clicking the drawn middle copy selects that copy, not another one with the same symbol.
+        // Clicking the drawn middle copy selects that copy, not another one with the same symbol,
+        // and puts the editor cursor in the excerpt that lists it.
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.focus_panel::<OutlinePanel>(window, cx);
         });
@@ -11178,6 +11398,42 @@ test/
         });
         assert_eq!(current_index(cx), 6);
         assert_eq!(display(cx), middle_copy_selected);
+        let cursor = editor.update(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let (anchor, buffer_snapshot) = snapshot
+                .anchor_to_buffer_anchor(editor.selections.newest_anchor().head())
+                .expect("the cursor should be in lib.rs");
+            language::ToPoint::to_point(&anchor, buffer_snapshot)
+        });
+        assert_eq!(cursor, language::Point::new(4, 0));
+
+        // Right-clicking a copy selects that copy too.
+        select_last(cx);
+        cx.run_until_parked();
+        cx.simulate_event(MouseDownEvent {
+            position: middle_copy.center(),
+            button: MouseButton::Right,
+            click_count: 1,
+            ..MouseDownEvent::default()
+        });
+        assert_eq!(current_index(cx), 6);
+
+        // Filtering drops the excerpt rows, but a selected copy still survives a filter change.
+        set_filter("hidde", cx);
+        wait_for_outline_tasks(&outline_panel, cx).await;
+        select_row(2, cx);
+        let third_copy_selected = concat!(
+            "      outline: mod hidden\n",
+            "      outline: mod hidden\n",
+            "      outline: mod hidden  <==== selected",
+        );
+        assert_eq!(display(cx), third_copy_selected);
+        set_filter("hidden", cx);
+        wait_for_outline_tasks(&outline_panel, cx).await;
+        assert_eq!(current_index(cx), 2);
+        assert_eq!(display(cx), third_copy_selected);
+        set_filter("", cx);
+        wait_for_outline_tasks(&outline_panel, cx).await;
 
         // The excerpt shows only the middle of `long_function`, so neither end of the function is
         // inside it, but its `Lines` row (row 2, after test/ and long.rs) still owns the symbol.
@@ -11209,44 +11465,31 @@ test/
         ));
         assert_eq!(selected_index, 2);
 
-        // Filtering hides `mod hidden`, so `needle_child` has no visible parent symbol.
+        // Filtering hides `mod hidden`, so `needle_child` has no visible ancestor and neither Left
+        // nor `SelectParent` moves to a row that isn't one.
         add_multi_buffer_editor(&workspace, &project, &[(&buffer, Vec::new())], cx);
-        outline_panel.update_in(cx, |panel, window, cx| {
-            panel.filter_editor.update(cx, |filter_editor, cx| {
-                filter_editor.set_text("needle", window, cx);
-            });
-        });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        set_filter("needle", cx);
         wait_for_outline_tasks(&outline_panel, cx).await;
         select_outline("fn needle_child", cx);
-        assert_eq!(
-            display(cx),
-            concat!(
-                "      outline: fn needle_first
-",
-                "      outline: mod needle_other
-",
-                "        outline: fn needle_child  <==== selected",
-            )
+        let needle_child_selected = concat!(
+            "      outline: fn needle_first\n",
+            "      outline: mod needle_other\n",
+            "        outline: fn needle_child  <==== selected",
         );
-        outline_panel.update_in(cx, |panel, window, cx| {
-            panel.select_parent(&SelectParent, window, cx);
-        });
-        assert_eq!(
-            display(cx),
-            concat!(
-                "      outline: fn needle_first  <==== selected
-",
-                "      outline: mod needle_other
-",
-                "        outline: fn needle_child",
-            )
+        assert_eq!(display(cx), needle_child_selected);
+        let stay = press_left(cx);
+        assert_eq!((stay.1, stay.2), (2, None));
+        let stay = act(
+            |panel, window, cx| panel.select_parent(&SelectParent, window, cx),
+            cx,
         );
+        assert_eq!((stay.1, stay.2), (2, None));
+        wait_for_outline_tasks(&outline_panel, cx).await;
+        assert_eq!(display(cx), needle_child_selected);
     }
 
     #[gpui::test]
-    async fn test_left_collapses_lsp_child_ending_past_parent(cx: &mut TestAppContext) {
+    async fn test_left_follows_lsp_symbol_tree(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.background_executor.clone());
@@ -11258,6 +11501,12 @@ test/
                         fn child() {}
                     }
                     fn after() {}
+                    mod outer_x {
+                        fn leaf_x() {}
+                        mod sibling {
+                            fn child_x() {}
+                        }
+                    }
                 "),
             }),
         )
@@ -11292,23 +11541,39 @@ test/
                                         children,
                                     }
                                 };
-                                // `child` starts inside `parent` but its range ends on the line
-                                // after `parent` closes.
-                                Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![symbol(
-                                    "parent",
+                                let range = |start_row, start_column, end_row, end_column| {
                                     lsp::Range::new(
-                                        lsp::Position::new(0, 0),
-                                        lsp::Position::new(2, 1),
+                                        lsp::Position::new(start_row, start_column),
+                                        lsp::Position::new(end_row, end_column),
+                                    )
+                                };
+                                Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![
+                                    // `child` starts inside `parent` but its range ends on the
+                                    // line after `parent` closes.
+                                    symbol(
+                                        "parent",
+                                        range(0, 0, 2, 1),
+                                        Some(vec![symbol("child", range(1, 4, 3, 13), None)]),
                                     ),
-                                    Some(vec![symbol(
-                                        "child",
-                                        lsp::Range::new(
-                                            lsp::Position::new(1, 4),
-                                            lsp::Position::new(3, 13),
-                                        ),
-                                        None,
-                                    )]),
-                                )])))
+                                    // `leaf_x`'s range overlaps `child_x`, which is nested in
+                                    // `sibling` instead, and `child_x` ends past `sibling`.
+                                    symbol(
+                                        "outer_x",
+                                        range(4, 0, 9, 1),
+                                        Some(vec![
+                                            symbol("leaf_x", range(5, 4, 8, 5), None),
+                                            symbol(
+                                                "sibling",
+                                                range(6, 4, 7, 10),
+                                                Some(vec![symbol(
+                                                    "child_x",
+                                                    range(7, 8, 8, 5),
+                                                    None,
+                                                )]),
+                                            ),
+                                        ]),
+                                    ),
+                                ])))
                             },
                         );
                 })),
@@ -11363,37 +11628,153 @@ test/
             })
         };
 
-        let parent = outline_panel.read_with(cx, |panel, _| {
-            panel
-                .cached_entries
-                .iter()
-                .find(|entry| {
-                    matches!(
-                        &entry.entry,
-                        PanelEntry::Outline(OutlineEntry::Outline(outline))
-                            if outline.text == "parent"
-                    )
-                })
-                .map(|entry| entry.entry.clone())
-                .expect("parent symbol should be listed")
-        });
-        outline_panel.update_in(cx, |panel, window, cx| {
-            panel.select_entry(parent, true, window, cx);
-        });
+        let select_outline = |name: &str, cx: &mut VisualTestContext| {
+            outline_panel.update_in(cx, |panel, window, cx| {
+                let entry = panel
+                    .cached_entries
+                    .iter()
+                    .find(|entry| {
+                        matches!(
+                            &entry.entry,
+                            PanelEntry::Outline(OutlineEntry::Outline(outline))
+                                if outline.text == name
+                        )
+                    })
+                    .map(|entry| entry.entry.clone())
+                    .expect("outline row should be visible");
+                panel.select_entry(entry, true, window, cx);
+            });
+        };
+
+        select_outline("parent", cx);
         assert_eq!(
             display(cx),
             indoc!(
                 "
 outline: parent  <==== selected
-  outline: child"
+  outline: child
+outline: outer_x
+  outline: leaf_x
+  outline: sibling
+    outline: child_x"
             )
         );
-
         outline_panel.update_in(cx, |panel, window, cx| {
             panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
         wait_for_outline_tasks(&outline_panel, cx).await;
-        assert_eq!(display(cx), "outline: parent  <==== selected");
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+outline: parent  <==== selected
+outline: outer_x
+  outline: leaf_x
+  outline: sibling
+    outline: child_x"
+            )
+        );
+
+        // With `sibling` filtered out, `child_x`'s nearest listed ancestor is `outer_x`, even though
+        // `leaf_x` is listed above it and its range covers `child_x`.
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.filter_editor.update(cx, |filter_editor, cx| {
+                filter_editor.set_text("x", window, cx);
+            });
+        });
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        wait_for_outline_tasks(&outline_panel, cx).await;
+        select_outline("child_x", cx);
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+outline: outer_x
+  outline: leaf_x
+    outline: child_x  <==== selected"
+            )
+        );
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.select_parent(&SelectParent, window, cx);
+        });
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+outline: outer_x  <==== selected
+  outline: leaf_x
+    outline: child_x"
+            )
+        );
+        select_outline("child_x", cx);
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
+        });
+        wait_for_outline_tasks(&outline_panel, cx).await;
+        assert_eq!(display(cx), "outline: outer_x  <==== selected");
+
+        // An excerpt of the line past `sibling` lists `outer_x`, `leaf_x` and `child_x` but not
+        // `sibling`, so `child_x`'s nearest listed ancestor is again `outer_x`.
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.filter_editor.update(cx, |filter_editor, cx| {
+                filter_editor.set_text("", window, cx);
+            });
+            panel.collapsed_entries.clear();
+        });
+        let buffer = open_buffer(&project, path!("/root/lib.rs"), cx).await;
+        add_multi_buffer_editor(
+            &workspace,
+            &project,
+            &[(
+                &buffer,
+                vec![language::Point::new(8, 0)..language::Point::new(8, 5)],
+            )],
+            cx,
+        );
+        cx.executor()
+            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        wait_for_outline_tasks(&outline_panel, cx).await;
+        select_outline("child_x", cx);
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+root/
+  lib.rs
+      outline: outer_x
+        outline: leaf_x
+          outline: child_x  <==== selected"
+            )
+        );
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.select_parent(&SelectParent, window, cx);
+        });
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+root/
+  lib.rs
+      outline: outer_x  <==== selected
+        outline: leaf_x
+          outline: child_x"
+            )
+        );
+        select_outline("child_x", cx);
+        outline_panel.update_in(cx, |panel, window, cx| {
+            panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
+        });
+        wait_for_outline_tasks(&outline_panel, cx).await;
+        assert_eq!(
+            display(cx),
+            indoc!(
+                "
+root/
+  lib.rs
+      outline: outer_x  <==== selected"
+            )
+        );
     }
 
     #[gpui::test]
@@ -12279,8 +12660,9 @@ search: | Field          | Meaning              «  »|"
                 .expect("second search result")
                 .entry
                 .clone();
-            panel.toggle_expanded(&entry, window, cx);
-            panel.scroll_editor_to_entry(&entry, true, false, window, cx);
+            panel.toggle_expanded(&entry, 1, window, cx);
+            panel.select_entry_at(entry, 1, true, window, cx);
+            panel.scroll_editor_to_selected_entry(true, false, window, cx);
             panel.cached_entries.capacity()
         });
         wait_for_outline_tasks(&outline_panel, cx).await;
@@ -13855,18 +14237,19 @@ test/
         wait_for_outline_tasks(&outline_panel, cx).await;
 
         outline_panel.update_in(cx, |panel, window, cx| {
-            let doc_entry = panel
+            let (doc_index, doc_entry) = panel
                 .cached_entries
                 .iter()
                 .map(|entry| entry.entry.clone())
-                .find(|entry| {
+                .enumerate()
+                .find(|(_, entry)| {
                     matches!(
                         entry,
                         PanelEntry::Outline(OutlineEntry::Outline(outline)) if outline.text == "# Doc"
                     )
                 })
                 .expect("the Doc outline should be listed");
-            panel.toggle_expanded(&doc_entry, window, cx);
+            panel.toggle_expanded(&doc_entry, doc_index, window, cx);
         });
         wait_for_outline_tasks(&outline_panel, cx).await;
 
