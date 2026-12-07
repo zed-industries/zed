@@ -1,5 +1,12 @@
 {
   "$schema": "zed://schemas/settings",
+  "experimental": {
+    "permissions": {
+      "default": "allowed",
+      "management": "automatic",
+      "resources": [],
+    },
+  },
   // The name of the Zed theme to use for the UI.
   //
   // `mode` is one of:
@@ -618,6 +625,8 @@
   "fullscreen_mode": "native",
   // Titlebar related settings
   "title_bar": {
+    // When to show the title bar: "always" | "never" | "hide_in_full_screen".
+    "show": "always",
     // Whether to show git status indicators on the branch icon in the titlebar.
     "show_branch_status_icon": false,
     // Whether to show the branch name button in the titlebar.
@@ -898,7 +907,7 @@
     //   "icon"
     // 2. A disclosure chevron:
     //   "chevron"
-    // 3. A disclosure chevron followed by a folder icon:
+    // 3. A disclosure chevron followed by a folder icon, with no chevron on empty folders in local projects:
     //   "both"
     "folder_indicator": "icon",
     // Whether to show the git status in the project panel.
@@ -1260,7 +1269,9 @@
       // Global default permission when no tool-specific rules match.
       // "allow" - Auto-approve without prompting
       // "deny" - Auto-reject
-      // "confirm" - Always prompt (default)
+      // "confirm" - Prompt for approval (default). The edit_file and
+      //   write_file tools don't prompt for files inside the project unless
+      //   an "always_confirm" pattern matches.
       "default": "confirm",
       // Per-tool permission rules. Regex patterns match against tool input text.
       // The per-tool "default" also applies to MCP tools.
@@ -1366,13 +1377,12 @@
         "tools": {},
       },
     },
-    // Where to show notifications when the agent has either completed
+    // Whether to show operating system notifications when a hidden agent has completed
     // its response, or else needs confirmation before it can run a
     // tool action.
-    // "primary_screen" - Show the notification only on your primary screen (default)
-    // "all_screens" - Show these notifications on all screens
+    // "always" - Show notifications using the operating system (default)
     // "never" - Never show these notifications
-    "notify_when_agent_waiting": "primary_screen",
+    "notify_when_agent_waiting": "always",
     // When to play a sound when the agent has either completed
     // its response, or needs user input.
     // "never" - Never play the sound
@@ -1400,6 +1410,14 @@
     //
     // Example: "terminal_init_command": "claude"
     "terminal_init_command": "",
+    // Maximum size in bytes of a terminal tool command's output that is sent
+    // to the agent, when the command didn't request specific head/tail lines.
+    // Output beyond this limit is truncated; a value of 0 discards all
+    // command output. Larger values give the agent more context from verbose
+    // commands, but use more of the model's context window per tool call.
+    //
+    // Default: 16384
+    "terminal_output_limit_bytes": 16384,
     // How thinking blocks should be displayed by default in the agent panel.
     //
     // Default: auto
@@ -1621,8 +1639,8 @@
     // Whether to pre-fill the file finder's query with the text selected in the
     // focused item (e.g. an editor or a terminal) when it is opened.
     //
-    // Default: true
-    "prefill_query_from_selection": true,
+    // Default: false
+    "prefill_query_from_selection": false,
   },
   // Whether or not to remove any trailing whitespace from lines of a buffer
   // before saving it.
@@ -1894,6 +1912,12 @@
     "stash_picker": {
       // Show "relative" or "absolute" dates in the stash picker.
       "date_style": "relative",
+    },
+    "commit_view": {
+      // Whether newly opened commit views show the full commit description.
+      "expand_description": false,
+      // Whether newly opened commit views expand every changed file.
+      "expand_files": true,
     },
     "file_diff": {
       // Whether newly opened file diffs show the full file instead of changes only.
@@ -2884,9 +2908,6 @@
     // Maximum number of lines of output to display before scrolling.
     // Set to 0 to disable output height limits.
     "output_max_height_lines": 0,
-    // Maximum number of columns of output to display before scaling images.
-    // Set to 0 to disable output width limits.
-    "output_max_width_columns": 0,
   },
   // Vim settings
   "vim": {

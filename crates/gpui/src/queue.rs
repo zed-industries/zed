@@ -467,7 +467,7 @@ impl<T> FusedIterator for TryIter<T> {}
 
 #[cfg(test)]
 mod tests {
-    use collections::HashSet;
+    use gpui_util::collections::FxHashSet;
 
     use super::*;
 
@@ -521,8 +521,8 @@ mod tests {
         drop(tx);
 
         assert_eq!(
-            rx.iter().collect::<HashSet<_>>(),
-            [30, 31, 20, 21, 10].into_iter().collect::<HashSet<_>>()
+            rx.iter().collect::<FxHashSet<_>>(),
+            [30, 31, 20, 21, 10].into_iter().collect::<FxHashSet<_>>()
         )
     }
 

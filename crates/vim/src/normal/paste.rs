@@ -207,8 +207,7 @@ impl Vim {
                 let paste_text_last_character_offsets: Vec<_> = edits
                     .iter()
                     .map(|(_, text)| {
-                        text.strip_suffix('\n')
-                            .unwrap_or(text.as_str())
+                        text.trim_suffix('\n')
                             .char_indices()
                             .next_back()
                             .map_or(0, |(offset, _)| offset)
@@ -801,6 +800,34 @@ mod test {
                     fn main() {
                     ˇfn main() {
                     }
+                }
+                "},
+            Mode::Normal,
+        );
+    }
+
+    #[gpui::test]
+    async fn test_paste_auto_indent_blank_first_line(cx: &mut gpui::TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+
+        cx.set_state(
+            indoc! {"
+                fn main() {
+                ˇ
+                    a();
+                }
+                "},
+            Mode::Normal,
+        );
+        // See https://github.com/zed-industries/zed/issues/55881
+        cx.simulate_keystrokes("shift-v j y p");
+        cx.assert_state(
+            indoc! {"
+                fn main() {
+
+                ˇ
+                    a();
+                    a();
                 }
                 "},
             Mode::Normal,

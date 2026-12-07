@@ -68,6 +68,7 @@ language.workspace = true
 log.workspace = true
 lsp.workspace = true
 markdown.workspace = true
+managed_resources.workspace = true
 node_runtime.workspace = true
 parking_lot.workspace = true
 path.workspace = true

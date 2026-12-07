@@ -357,8 +357,6 @@ pub mod git {
             Switch,
             /// Selects a different repository.
             SelectRepo,
-            /// Filter remotes.
-            FilterRemotes,
             /// Create a git remote.
             CreateRemote,
             /// Opens the git branch selector.
@@ -429,6 +427,19 @@ pub mod project_panel {
         ]
     );
 }
+
+pub mod auto_update {
+    use gpui::actions;
+
+    actions!(
+        auto_update,
+        [
+            /// Checks for available updates.
+            Check,
+        ]
+    );
+}
+
 pub mod feedback {
     use gpui::actions;
 
@@ -582,8 +593,6 @@ pub mod agent {
             /// Opens the agent settings UI.
             #[action(deprecated_aliases = ["agent::OpenConfiguration"])]
             OpenSettings,
-            /// Opens the agent onboarding modal.
-            OpenOnboardingModal,
             /// Resets the agent onboarding state.
             ResetOnboarding,
             /// Starts a chat conversation with the agent.
@@ -591,6 +600,8 @@ pub mod agent {
             /// Toggles the language model selector dropdown.
             #[action(deprecated_aliases = ["assistant::ToggleModelSelector", "assistant2::ToggleModelSelector"])]
             ToggleModelSelector,
+            /// Cycles through favorited models in the ACP model selector.
+            CycleFavoriteModels,
             /// Triggers re-authentication on Gemini
             ReauthenticateAgent,
             /// Logs out of the current external agent
@@ -812,13 +823,6 @@ actions!(
     ]
 );
 actions!(
-    git_onboarding,
-    [
-        /// Opens the git integration onboarding modal.
-        OpenGitIntegrationOnboarding
-    ]
-);
-actions!(
     call_hierarchy,
     [ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection]
 );
@@ -941,6 +945,8 @@ pub mod agents_sidebar {
         [
             /// Moves focus to the sidebar's search/filter editor.
             FocusSidebarFilter,
+            /// Opens the modal that imports threads from external agents.
+            ImportThreads,
         ]
     );
 }

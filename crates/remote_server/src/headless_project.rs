@@ -1,3 +1,4 @@
+use crate::global_skills::GlobalSkills;
 use anyhow::{Context as _, Result, anyhow};
 use client::ProjectId;
 use collections::HashMap;
@@ -13,7 +14,9 @@ use futures::{channel::oneshot, stream::StreamExt as _};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, PromptLevel, Task, TaskExt};
 use http_client::HttpClient;
 use language::{Buffer, BufferEvent, LanguageRegistry, proto::serialize_operation};
-use node_runtime::NodeRuntime;
+use managed_resources::{
+    ManagedResourceStore, ResourcePermission, ResourcePermissions, StateUpdated,
+};
 use project::{
     AgentRegistryStore, LspStore, LspStoreEvent, ManifestTree, PrettierStore, ProjectEnvironment,
     ProjectPath, ToolchainStore, WorktreeId,
@@ -29,7 +32,7 @@ use project::{
     project_settings::SettingsObserver,
     search::SearchQuery,
     task_store::TaskStore,
-    trusted_worktrees::{PathTrust, RemoteHostLocation, TrustedWorktrees},
+    trusted_worktrees::{PathTrust, TrustedWorktrees},
     worktree_store::{WorktreeIdCounter, WorktreeStore},
 };
 use rpc::{
@@ -38,7 +41,7 @@ use rpc::{
 };
 use smol::process::Child;
 
-use settings::{Settings as _, SettingsLocation, initial_server_settings_content};
+use settings::{Settings as _, SettingsLocation, SettingsStore, initial_server_settings_content};
 use std::{
     mem,
     num::NonZeroU64,
@@ -56,6 +59,7 @@ use worktree::Worktree;
 
 pub struct HeadlessProject {
     pub fs: Arc<dyn Fs>,
+    pub managed_resources: Entity<ManagedResourceStore>,
     pub session: AnyProtoClient,
     pub worktree_store: Entity<WorktreeStore>,
     pub buffer_store: Entity<BufferStore>,
@@ -76,15 +80,33 @@ pub struct HeadlessProject {
     // Local variant is used within LSP store, but that's a separate entity.
     pub _toolchain_store: Entity<ToolchainStore>,
     pub kernels: HashMap<String, Child>,
+    _global_skills: Entity<GlobalSkills>,
     search_buffer_batches: async_channel::Sender<SearchBufferBatch>,
     _search_buffer_sender: Task<()>,
+    _resource_settings_subscriptions: [gpui::Subscription; 2],
+}
+
+#[derive(settings::RegisterSetting)]
+struct ManagedResourceSettings(ResourcePermissions);
+
+impl settings::Settings for ManagedResourceSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self(
+            content
+                .experimental
+                .permissions
+                .clone()
+                .expect("default resource permissions")
+                .into(),
+        )
+    }
 }
 
 pub struct HeadlessAppState {
     pub session: AnyProtoClient,
     pub fs: Arc<dyn Fs>,
     pub http_client: Arc<dyn HttpClient>,
-    pub node_runtime: NodeRuntime,
+    pub managed_resources: Entity<ManagedResourceStore>,
     pub languages: Arc<LanguageRegistry>,
     pub extension_host_proxy: Arc<ExtensionHostProxy>,
     pub startup_time: Instant,
@@ -107,12 +129,43 @@ impl HeadlessProject {
         log_store::init(true, cx);
     }
 
+    pub fn create_managed_resources(
+        session: AnyProtoClient,
+        cx: &mut App,
+    ) -> Entity<ManagedResourceStore> {
+        cx.new(|cx| {
+            ManagedResourceStore::new(
+                ManagedResourceSettings::get_global(cx).0.clone(),
+                move |request, cx| {
+                    let Some(request_json) = serde_json::to_string(&request).log_err() else {
+                        return Task::ready(ResourcePermission::Denied);
+                    };
+                    let response = session.request(proto::ResourceApprovalRequest {
+                        project_id: REMOTE_SERVER_PROJECT_ID,
+                        request_json,
+                    });
+                    cx.spawn(async move |_| {
+                        if response
+                            .await
+                            .log_err()
+                            .is_some_and(|response| response.allowed)
+                        {
+                            ResourcePermission::Allowed
+                        } else {
+                            ResourcePermission::Denied
+                        }
+                    })
+                },
+            )
+        })
+    }
+
     pub fn new(
         HeadlessAppState {
             session,
             fs,
             http_client,
-            node_runtime,
+            managed_resources,
             languages,
             extension_host_proxy: proxy,
             startup_time,
@@ -121,7 +174,24 @@ impl HeadlessProject {
         cx: &mut Context<Self>,
     ) -> Self {
         debug_adapter_extension::init(proxy.clone(), cx);
-        languages::init(languages.clone(), fs.clone(), node_runtime.clone(), cx);
+
+        languages::init(languages.clone(), fs.clone(), managed_resources.clone(), cx);
+        let outgoing = cx.subscribe(&managed_resources, |this, _, event: &StateUpdated, cx| {
+            let snapshot = event.0.clone().into_content();
+            let written = cx.global::<SettingsStore>().update_server_settings_file(
+                this.fs.clone(),
+                move |settings| {
+                    settings.experimental.permissions = Some(snapshot);
+                },
+            );
+            cx.spawn(async move |_, _| written.await?)
+                .detach_and_log_err(cx);
+        });
+        let incoming = cx.observe_global::<SettingsStore>(|this, cx| {
+            let snapshot = ManagedResourceSettings::get_global(cx).0.clone();
+            this.managed_resources
+                .update(cx, |store, cx| store.replace_state(snapshot, cx));
+        });
 
         let worktree_store = cx.new(|cx| {
             let mut store = WorktreeStore::local(true, fs.clone(), WorktreeIdCounter::get(cx));
@@ -132,7 +202,7 @@ impl HeadlessProject {
         if init_worktree_trust {
             project::trusted_worktrees::track_worktree_trust(
                 worktree_store.clone(),
-                None::<RemoteHostLocation>,
+                None,
                 Some((session.clone(), ProjectId(REMOTE_SERVER_PROJECT_ID))),
                 None,
                 cx,
@@ -169,7 +239,7 @@ impl HeadlessProject {
         let dap_store = cx.new(|cx| {
             let mut dap_store = DapStore::new_local(
                 http_client.clone(),
-                node_runtime.clone(),
+                managed_resources.clone(),
                 fs.clone(),
                 environment.clone(),
                 toolchain_store.read(cx).as_language_toolchain_store(),
@@ -196,7 +266,7 @@ impl HeadlessProject {
 
         let prettier_store = cx.new(|cx| {
             PrettierStore::new(
-                node_runtime.clone(),
+                managed_resources.clone(),
                 fs.clone(),
                 languages.clone(),
                 worktree_store.clone(),
@@ -253,7 +323,7 @@ impl HeadlessProject {
 
         let agent_server_store = cx.new(|cx| {
             let mut agent_server_store = AgentServerStore::local(
-                node_runtime.clone(),
+                managed_resources.clone(),
                 fs.clone(),
                 environment.clone(),
                 http_client.clone(),
@@ -289,9 +359,11 @@ impl HeadlessProject {
             http_client.clone(),
             paths::remote_extensions_dir().to_path_buf(),
             proxy,
-            node_runtime,
+            managed_resources.clone(),
             cx,
         );
+
+        let global_skills = cx.new(|cx| GlobalSkills::new(fs.clone(), session.clone(), cx));
 
         // local_machine -> ssh handlers
         session.subscribe_to_entity(REMOTE_SERVER_PROJECT_ID, &worktree_store);
@@ -413,6 +485,8 @@ impl HeadlessProject {
 
         HeadlessProject {
             next_entry_id: Default::default(),
+            managed_resources,
+            _resource_settings_subscriptions: [incoming, outgoing],
             session,
             settings_observer,
             fs,
@@ -431,6 +505,7 @@ impl HeadlessProject {
             profiling_collector: gpui::ProfilingCollector::new(startup_time),
             _toolchain_store: toolchain_store,
             kernels: Default::default(),
+            _global_skills: global_skills,
             search_buffer_batches,
             _search_buffer_sender: search_buffer_sender,
         }

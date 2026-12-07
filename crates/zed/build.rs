@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -88,119 +89,11 @@ fn main() {
             println!("cargo:rustc-link-lib=delayimp");
         }
 
-        if cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64") {
-            let out_dir = std::env::var("OUT_DIR").unwrap();
-            let out_dir: &std::path::Path = out_dir.as_ref();
-            let target_dir = std::path::Path::new(&out_dir)
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .expect("Failed to find target directory");
-
-            let conpty_dll_target = target_dir.join("conpty.dll");
-            let open_console_target = target_dir.join("OpenConsole.exe");
-
-            // TODO: Switch back to the stable channel once Microsoft finally decides to publish v1.26
-            let conpty_url = "https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg";
-            let nupkg_path = out_dir.join("conpty.nupkg.zip");
-            let extract_dir = out_dir.join("conpty");
-
-            let download_script = format!(
-                "$ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '{}' -OutFile '{}'",
-                conpty_url,
-                nupkg_path.display()
-            );
-
-            let download_result = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &download_script,
-                ])
-                .output();
-
-            match download_result {
-                Ok(output) if output.status.success() => {
-                    println!("Downloaded conpty nupkg successfully");
-
-                    let extract_script = format!(
-                        "$ProgressPreference = 'SilentlyContinue'; Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                        nupkg_path.display(),
-                        extract_dir.display()
-                    );
-
-                    let extract_result = Command::new("powershell")
-                        .args(["-NoProfile", "-NonInteractive", "-Command", &extract_script])
-                        .output();
-
-                    match extract_result {
-                        Ok(output) if output.status.success() => {
-                            let (conpty_dll_source, open_console_source) =
-                                if cfg!(target_arch = "x86_64") {
-                                    (
-                                        extract_dir.join("runtimes/win-x64/native/conpty.dll"),
-                                        extract_dir
-                                            .join("build/native/runtimes/x64/OpenConsole.exe"),
-                                    )
-                                } else {
-                                    (
-                                        extract_dir.join("runtimes/win-arm64/native/conpty.dll"),
-                                        extract_dir
-                                            .join("build/native/runtimes/arm64/OpenConsole.exe"),
-                                    )
-                                };
-
-                            match std::fs::copy(&conpty_dll_source, &conpty_dll_target) {
-                                Ok(_) => {
-                                    println!("Copied conpty.dll to {}", conpty_dll_target.display())
-                                }
-                                Err(e) => println!(
-                                    "cargo::warning=Failed to copy conpty.dll from {}: {}",
-                                    conpty_dll_source.display(),
-                                    e
-                                ),
-                            }
-
-                            match std::fs::copy(&open_console_source, &open_console_target) {
-                                Ok(_) => println!(
-                                    "Copied OpenConsole.exe to {}",
-                                    open_console_target.display()
-                                ),
-                                Err(e) => println!(
-                                    "cargo::warning=Failed to copy OpenConsole.exe from {}: {}",
-                                    open_console_source.display(),
-                                    e
-                                ),
-                            }
-                        }
-                        Ok(output) => {
-                            println!(
-                                "cargo::warning=Failed to extract conpty nupkg: {}",
-                                String::from_utf8_lossy(&output.stderr)
-                            );
-                        }
-                        Err(e) => {
-                            println!(
-                                "cargo::warning=Failed to run PowerShell for extraction: {}",
-                                e
-                            );
-                        }
-                    }
-                }
-                Ok(output) => {
-                    println!(
-                        "cargo::warning=Failed to download conpty nupkg: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-                Err(e) => {
-                    println!(
-                        "cargo::warning=Failed to run PowerShell for download: {}",
-                        e
-                    );
-                }
-            }
+        let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        if matches!(target_arch.as_str(), "x86_64" | "aarch64")
+            && let Err(error) = install_conpty(&target_arch)
+        {
+            println!("cargo::warning=Failed to install ConPTY: {error}");
         }
 
         println!("cargo:rerun-if-env-changed=RELEASE_CHANNEL");
@@ -257,4 +150,103 @@ fn prepare_app_icon_x11() {
 
     println!("cargo:rerun-if-env-changed=RELEASE_CHANNEL");
     println!("cargo:rerun-if-changed={}", icon_path().to_string_lossy());
+}
+
+const CONPTY_URL: &str = "https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg";
+
+/// Places the ConPTY package's `conpty.dll` and `OpenConsole.exe` hosts beside the binaries.
+fn install_conpty(target_arch: &str) -> Result<(), String> {
+    let out_dir =
+        PathBuf::from(std::env::var("OUT_DIR").map_err(|error| format!("OUT_DIR: {error}"))?);
+
+    let target_dir = out_dir
+        .ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(|build_dir| build_dir.parent())
+        .ok_or_else(|| {
+            format!(
+                "cannot find the target directory above {}",
+                out_dir.display()
+            )
+        })?;
+    let nupkg_path = out_dir.join("conpty.nupkg.zip");
+    let extract_dir = out_dir.join("conpty");
+
+    let system32 = Path::new(&std::env::var("SystemRoot").unwrap()).join("System32");
+
+    run(Command::new(system32.join("curl.exe"))
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--output",
+        ])
+        .arg(&nupkg_path)
+        .arg(CONPTY_URL))?;
+
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|error| format!("cannot create {}: {error}", extract_dir.display()))?;
+    run(Command::new(system32.join("tar.exe"))
+        .arg("-xf")
+        .arg(&nupkg_path)
+        .arg("-C")
+        .arg(&extract_dir))?;
+
+    let conpty_runtime = if target_arch == "x86_64" {
+        "win-x64"
+    } else {
+        "win-arm64"
+    };
+    copy_file(
+        &extract_dir
+            .join("runtimes")
+            .join(conpty_runtime)
+            .join("native")
+            .join("conpty.dll"),
+        &target_dir.join("conpty.dll"),
+    )?;
+
+    for arch in ["x64", "arm64"] {
+        let destination_dir = target_dir.join(arch);
+        std::fs::create_dir_all(&destination_dir)
+            .map_err(|error| format!("cannot create {}: {error}", destination_dir.display()))?;
+        copy_file(
+            &extract_dir
+                .join("build")
+                .join("native")
+                .join("runtimes")
+                .join(arch)
+                .join("OpenConsole.exe"),
+            &destination_dir.join("OpenConsole.exe"),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn run(command: &mut Command) -> Result<(), String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    // A cargo warning ends at the first newline, so keep all of stderr on one line.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    Err(format!("{program} failed ({}): {stderr}", output.status))
+}
+
+fn copy_file(source: &Path, destination: &Path) -> Result<(), String> {
+    std::fs::copy(source, destination)
+        .map(|_| ())
+        .map_err(|error| {
+            format!(
+                "cannot copy {} to {}: {error}",
+                source.display(),
+                destination.display()
+            )
+        })
 }
