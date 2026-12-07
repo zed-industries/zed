@@ -39,7 +39,19 @@ pub struct RenderImageParams {
     pub frame_index: usize,
 }
 
-/// A cached and processed image, in BGRA format
+/// A decoded image in BGRA pixel order, ready to be painted.
+///
+/// An image can own multiple frames. Constructing a `RenderImage` assigns it
+/// a fresh [`ImageId`], so two images compare equal only when they are the same
+/// image, even if their pixels match.
+///
+/// Painting an image uploads its frames into the current window's sprite
+/// atlas, where they are cached: inactive tiles are LRU-evicted beyond a
+/// per-window budget, and entries become reclaimable once the last
+/// `Arc<RenderImage>` is dropped (they are reaped on a following update). Use
+/// [`crate::Window::drop_image`] or [`crate::App::drop_image`] to evict eagerly.
+/// This matters when streaming frames: replace the previous frame's `Arc`
+/// instead of retaining it, or the atlas cannot reclaim its textures promptly.
 pub struct RenderImage {
     /// The ID associated with this image
     pub id: ImageId,
@@ -68,14 +80,16 @@ impl RenderImage {
         }
     }
 
-    /// Convert this image into a byte slice.
+    /// Returns the pixels of `frame_index` as BGRA bytes, or `None` if the
+    /// frame does not exist.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
         self.data
             .get(frame_index)
             .map(|frame| frame.buffer().as_raw().as_slice())
     }
 
-    /// Get the size of this image, in pixels.
+    /// Returns the size of `frame_index` in device pixels, or zero if the
+    /// frame does not exist.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
         self.data
             .get(frame_index)
@@ -92,7 +106,9 @@ impl RenderImage {
             .map(|v| (v.0 as f32 / self.scale_factor).into())
     }
 
-    /// Get the delay of this frame from the previous
+    /// Returns how long `frame_index` should be shown before the next frame.
+    ///
+    /// Missing frames report 100 ms.
     pub fn delay(&self, frame_index: usize) -> Delay {
         self.data
             .get(frame_index)
@@ -100,7 +116,7 @@ impl RenderImage {
             .unwrap_or(Delay::from_numer_denom_ms(100, 1))
     }
 
-    /// Get the number of frames for this image.
+    /// Returns the number of frames in this image.
     pub fn frame_count(&self) -> usize {
         self.data.len()
     }

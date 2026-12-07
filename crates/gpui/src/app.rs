@@ -3492,6 +3492,10 @@ impl App {
     ///
     /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
     /// This is a no-op if the image is not in the sprite atlas.
+    ///
+    /// Images are reclaimed automatically when the last `Arc<RenderImage>` is
+    /// dropped, so this is only needed to evict eagerly. See
+    /// [`Window::drop_image`] for details.
     pub fn drop_image(&mut self, image: Arc<RenderImage>, current_window: Option<&mut Window>) {
         for window in self.windows.values_mut().flatten() {
             window.drop_image(image.clone()).log_err();

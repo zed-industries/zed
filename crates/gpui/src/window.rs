@@ -5990,7 +5990,13 @@ impl Window {
         });
     }
 
-    /// Removes an image from the sprite atlas.
+    /// Removes an image from this window's sprite atlas.
+    ///
+    /// The atlas entry is released immediately unless the image is still being
+    /// painted in the current or next frame, in which case it is released once
+    /// that frame is done with it. Images are also reclaimed automatically when
+    /// the last `Arc<RenderImage>` is dropped, so this is only needed to evict
+    /// eagerly, for example when replacing the frames of a video stream.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(
             &data,
