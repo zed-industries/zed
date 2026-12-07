@@ -148,29 +148,7 @@ let
       ++ lib.optionals stdenv'.hostPlatform.isDarwin [
         # Provides `ld64.lld` for clang's `-fuse-ld=lld`.
         lld
-        (cargo-bundle.overrideAttrs (
-          new: old: {
-            version = "0.6.1-zed";
-            src = fetchFromGitHub {
-              owner = "zed-industries";
-              repo = "cargo-bundle";
-              rev = "2be2669972dff3ddd4daf89a2cb29d2d06cad7c7";
-              hash = "sha256-cSvW0ND148AGdIGWg/ku0yIacVgW+9f1Nsi+kAQxVrI=";
-            };
-            cargoHash = "sha256-urn+A3yuw2uAO4HGmvQnKvWtHqvG9KHxNCCWTiytE4k=";
-
-            # NOTE: can drop once upstream uses `finalAttrs` here:
-            # https://github.com/NixOS/nixpkgs/blob/10214747f5e6e7cb5b9bdf9e018a3c7b3032f5af/pkgs/build-support/rust/build-rust-package/default.nix#L104
-            #
-            # See (for context): https://github.com/NixOS/nixpkgs/pull/382550
-            cargoDeps = rustPlatform.fetchCargoVendor {
-              inherit (new) src;
-              hash = new.cargoHash;
-              patches = new.cargoPatches or [ ];
-              name = new.cargoDepsName or new.finalPackage.name;
-            };
-          }
-        ))
+        cargo-bundle
       ];
 
       buildInputs = [
@@ -365,7 +343,7 @@ craneLib.buildPackage (
           pushd crates/zed
           sed -i "s/package.metadata.bundle-nightly/package.metadata.bundle/" Cargo.toml
           export CARGO_BUNDLE_SKIP_BUILD=true
-          app_path="$(cargo bundle --profile $CARGO_PROFILE | xargs)"
+          app_path="$(cargo bundle --package zed --format osx --profile $CARGO_PROFILE | xargs)"
           popd
 
           mkdir -p $out/Applications $out/bin
