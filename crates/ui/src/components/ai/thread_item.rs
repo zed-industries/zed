@@ -623,7 +623,7 @@ impl RenderOnce for ThreadItem {
                 )
             })
             .when(show_tooltip, |this| {
-                this.tooltip(Tooltip::element(move |_, cx| {
+                this.hoverable_tooltip(Tooltip::element(move |window, cx| {
                     let state = state.read(cx);
                     let status = match state.status {
                         AgentThreadStatus::Error => Some(
@@ -654,7 +654,13 @@ impl RenderOnce for ThreadItem {
                     v_flex()
                         .gap_1()
                         .children(status)
-                        .child(Label::new(state.title.clone()))
+                        .child(
+                            div()
+                                .id((self.id.clone(), "tooltip-title"))
+                                .max_h(vh(0.6, window))
+                                .overflow_y_scroll()
+                                .child(Label::new(state.title.clone())),
+                        )
                         .into_any_element()
                 }))
             })
