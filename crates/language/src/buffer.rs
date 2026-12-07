@@ -4339,10 +4339,13 @@ impl BufferSnapshot {
         CharClassifier::new(self.language_scope_at(point))
     }
 
-    /// Returns the [`LanguageScope`] at the given location.
-    pub fn language_scope_at<D: ToOffset>(&self, position: D) -> Option<LanguageScope> {
+    /// Returns the [`SyntaxLayer`] used to determine the [`LanguageScope`] at the given location.
+    pub fn syntax_layer_for_language_scope_at<D: ToOffset>(
+        &self,
+        position: D,
+    ) -> Option<SyntaxLayer<'_>> {
         let offset = position.to_offset(self);
-        let mut scope = None;
+        let mut selected_layer = None;
         let mut smallest_range_and_depth: Option<(Range<usize>, usize)> = None;
         let text: &TextBufferSnapshot = self;
 
@@ -4391,19 +4394,27 @@ impl BufferSnapshot {
                 )
             {
                 smallest_range_and_depth = Some((range, layer.depth));
-                scope = Some(LanguageScope {
-                    language: layer.language.clone(),
-                    override_id: layer.override_id(offset, &self.text),
-                });
+                selected_layer = Some(layer);
             }
         }
 
-        scope.or_else(|| {
-            self.language.clone().map(|language| LanguageScope {
-                language,
-                override_id: None,
+        selected_layer
+    }
+
+    /// Returns the [`LanguageScope`] at the given location.
+    pub fn language_scope_at<D: ToOffset>(&self, position: D) -> Option<LanguageScope> {
+        let offset = position.to_offset(self);
+        self.syntax_layer_for_language_scope_at(offset)
+            .map(|layer| LanguageScope {
+                language: layer.language.clone(),
+                override_id: layer.override_id(offset, &self.text),
             })
-        })
+            .or_else(|| {
+                self.language.clone().map(|language| LanguageScope {
+                    language,
+                    override_id: None,
+                })
+            })
     }
 
     /// Returns a tuple of the range and character kind of the word
@@ -5016,14 +5027,15 @@ impl BufferSnapshot {
         self.syntax.matches(range, self, query)
     }
 
-    pub fn matches_with_options(
-        &self,
+    pub fn matches_in_layer_with_options<'a>(
+        &'a self,
+        layer: SyntaxLayer<'a>,
         range: Range<usize>,
         options: TreeSitterOptions,
         query: fn(&Grammar) -> Option<&tree_sitter::Query>,
-    ) -> SyntaxMapMatches<'_> {
+    ) -> SyntaxMapMatches<'a> {
         self.syntax
-            .matches_with_options(range, self, options, query)
+            .matches_in_layer_with_options(layer, range, self, options, query)
     }
 
     pub fn debug_variables_query<T: ToOffset>(

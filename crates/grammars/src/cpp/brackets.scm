@@ -10,7 +10,7 @@
 ("<" @open
   ">" @close)
 
-(("\"" @open
+((["\"" "L\"" "u\"" "U\"" "u8\""] @open
   "\"" @close)
   (#set! rainbow.exclude))
 

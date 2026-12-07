@@ -1104,6 +1104,17 @@ impl SyntaxSnapshot {
         )
     }
 
+    pub fn matches_in_layer_with_options<'a>(
+        &'a self,
+        layer: SyntaxLayer<'a>,
+        range: Range<usize>,
+        buffer: &'a BufferSnapshot,
+        options: TreeSitterOptions,
+        query: fn(&Grammar) -> Option<&Query>,
+    ) -> SyntaxMapMatches<'a> {
+        SyntaxMapMatches::new(range, buffer.as_rope(), iter::once(layer), query, options)
+    }
+
     pub fn languages<'a>(
         &'a self,
         buffer: &'a BufferSnapshot,

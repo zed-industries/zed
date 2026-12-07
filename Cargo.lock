@@ -5589,6 +5589,7 @@ dependencies = [
  "theme_settings",
  "tree-sitter-bash",
  "tree-sitter-c",
+ "tree-sitter-cpp",
  "tree-sitter-go",
  "tree-sitter-html",
  "tree-sitter-md",

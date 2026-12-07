@@ -18897,6 +18897,7 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_python(
         x = f"""ˇ"""
         x = rb"""ˇ"""
         x = "ˇ"
+        # rb"ˇ"
     "#});
     cx.update_editor(|editor, window, cx| {
         editor.backspace(&Default::default(), window, cx);
@@ -18911,6 +18912,7 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_python(
         x = fˇ
         x = rbˇ
         x = ˇ
+        # rbˇ
     "#});
 
     for (prefix, typed, expected) in [
@@ -18936,7 +18938,7 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_python(
 }
 
 #[gpui::test]
-async fn test_autoclose_longest_opener_precedence(cx: &mut TestAppContext) {
+async fn test_autoclose_prefixed_python_openers(cx: &mut TestAppContext) {
     init_test(cx, |settings| {
         settings.defaults.always_treat_brackets_as_autoclosed = Some(false);
     });
@@ -18963,6 +18965,150 @@ async fn test_autoclose_longest_opener_precedence(cx: &mut TestAppContext) {
         });
         cx.assert_editor_state(expected);
     }
+}
+
+#[gpui::test]
+async fn test_autoclose_preserves_configured_opener_order(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let language = Arc::new(Language::new(
+        LanguageConfig {
+            brackets: BracketPairConfig {
+                pairs: vec![
+                    BracketPair {
+                        start: "{".to_string(),
+                        end: "}".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: true,
+                    },
+                    BracketPair {
+                        start: "${".to_string(),
+                        end: "}".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    },
+                    BracketPair {
+                        start: "[".to_string(),
+                        end: "]".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    },
+                    BracketPair {
+                        start: "[[".to_string(),
+                        end: "]]".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    },
+                ],
+                ..Default::default()
+            },
+            autoclose_before: "})]".to_string(),
+            ..Default::default()
+        },
+        None,
+    ));
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(language), cx));
+
+    cx.set_state("\"$«nameˇ»\"");
+    cx.update_editor(|editor, window, cx| {
+        editor.handle_input("{", window, cx);
+    });
+    cx.assert_editor_state("\"${«nameˇ»}\"");
+
+    cx.set_state("return ˇ");
+    cx.update_editor(|editor, window, cx| {
+        editor.handle_input("[", window, cx);
+        editor.handle_input("[", window, cx);
+    });
+    cx.assert_editor_state("return [[ˇ]]");
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_preserves_configured_opener_order(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let language = Arc::new(Language::new(
+        LanguageConfig {
+            brackets: BracketPairConfig {
+                pairs: vec![
+                    BracketPair {
+                        start: "{".to_string(),
+                        end: "}".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: true,
+                    },
+                    BracketPair {
+                        start: "${".to_string(),
+                        end: "}".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    ));
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(language), cx));
+
+    cx.set_state(r#""\${ˇ}""#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(r#""\$ˇ""#);
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_in_markdown_fences(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let language_registry = Arc::new(language::LanguageRegistry::test(cx.executor()));
+    let typescript_language = languages::language(
+        "typescript",
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+    );
+    language_registry.add(markdown_lang());
+    language_registry.add(typescript_language);
+
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language_registry(language_registry);
+        buffer.set_language(Some(markdown_lang()), cx);
+    });
+
+    cx.set_state(indoc! {r#"
+        ```typescript
+        const x = "a'ˇ'b";
+        const y = "ˇ";
+        ```
+    "#});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#"
+        ```typescript
+        const x = "aˇ'b";
+        const y = ˇ;
+        ```
+    "#});
 }
 
 #[gpui::test]
@@ -19054,21 +19200,6 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_other_lang
         c := ˇ
     "#});
 
-    let bash_language = languages::language("bash", tree_sitter_bash::LANGUAGE.into());
-    cx.update_buffer(|buffer, cx| buffer.set_language(Some(bash_language), cx));
-    cx.set_state(indoc! {r#"
-        a="ˇ"
-        b='ˇ'
-    "#});
-    cx.run_until_parked();
-    cx.update_editor(|editor, window, cx| {
-        editor.backspace(&Default::default(), window, cx);
-    });
-    cx.assert_editor_state(indoc! {r#"
-        a=ˇ
-        b=ˇ
-    "#});
-
     let yaml_language = languages::language("yaml", tree_sitter_yaml::LANGUAGE.into());
     cx.update_buffer(|buffer, cx| buffer.set_language(Some(yaml_language), cx));
     cx.set_state(indoc! {r#"
@@ -19084,11 +19215,60 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_other_lang
         b: ˇ
     "#});
 
+    let bash_language = languages::language("bash", tree_sitter_bash::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(bash_language), cx));
+    cx.set_state(indoc! {r#"
+        a="ˇ"
+        b='ˇ'
+        c="$(echo 'ˇ')"
+        d="`echo 'ˇ'`"
+        e="$(echo "ˇ")"
+        f=$"ˇ"
+        g=$'ˇ'
+        h="'ˇ'"
+        i="$(echo "'ˇ'")"
+        j="${x:-'ˇ'}"
+    "#});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#"
+        a=ˇ
+        b=ˇ
+        c="$(echo ˇ)"
+        d="`echo ˇ`"
+        e="$(echo ˇ)"
+        f=$ˇ
+        g=$ˇ
+        h="ˇ'"
+        i="$(echo "ˇ'")"
+        j="${x:-ˇ'}"
+    "#});
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_c(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
     let c_language = languages::language("c", tree_sitter_c::LANGUAGE.into());
     cx.update_buffer(|buffer, cx| buffer.set_language(Some(c_language), cx));
     cx.set_state(indoc! {r#"
         const char *a = "ˇ";
         char b = 'ˇ';
+        const wchar_t *c = L"ˇ";
+        const char16_t *d = u"ˇ";
+        const char32_t *e = U"ˇ";
+        const char *f = u8"ˇ";
+        const wchar_t *g = L"x'ˇ'y";
+        const char *h = u8"x'ˇ'y";
+        wchar_t i = L'ˇ';
+        char16_t j = u'ˇ';
+        char32_t k = U'ˇ';
+        char l = u8'ˇ';
     "#});
     cx.run_until_parked();
     cx.update_editor(|editor, window, cx| {
@@ -19097,6 +19277,59 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_other_lang
     cx.assert_editor_state(indoc! {r#"
         const char *a = ˇ;
         char b = ˇ;
+        const wchar_t *c = Lˇ;
+        const char16_t *d = uˇ;
+        const char32_t *e = Uˇ;
+        const char *f = u8ˇ;
+        const wchar_t *g = L"xˇ'y";
+        const char *h = u8"xˇ'y";
+        wchar_t i = Lˇ;
+        char16_t j = uˇ;
+        char32_t k = Uˇ;
+        char l = u8ˇ;
+    "#});
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_cpp(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let cpp_language = languages::language("cpp", tree_sitter_cpp::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(cpp_language), cx));
+    cx.set_state(indoc! {r#"
+        auto a = "ˇ";
+        auto b = L"ˇ";
+        auto c = u"ˇ";
+        auto d = U"ˇ";
+        auto e = u8"ˇ";
+        auto f = L"x'ˇ'y";
+        auto g = u8"x'ˇ'y";
+        auto h = L'ˇ';
+        auto i = u'ˇ';
+        auto j = U'ˇ';
+        auto k = u8'ˇ';
+        auto l = R"(ˇ)";
+    "#});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#"
+        auto a = ˇ;
+        auto b = Lˇ;
+        auto c = uˇ;
+        auto d = Uˇ;
+        auto e = u8ˇ;
+        auto f = L"xˇ'y";
+        auto g = u8"xˇ'y";
+        auto h = Lˇ;
+        auto i = uˇ;
+        auto j = Uˇ;
+        auto k = u8ˇ;
+        auto l = R"ˇ";
     "#});
 }
 
@@ -19144,6 +19377,16 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_long_line(
         editor.backspace(&Default::default(), window, cx);
     });
     cx.assert_editor_state(&format!("const a = [\"aˇ'b\"{trailing}];"));
+
+    // 8,190 bytes of padding plus the opening quote and apostrophe stay within
+    // `SyntaxLayer::override_id`'s 8,192-byte half-window.
+    let in_string_padding = "a".repeat(8_190);
+    cx.set_state(&format!("const s = \"{in_string_padding}'ˇ'b\";"));
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&format!("const s = \"{in_string_padding}ˇ'b\";"));
 }
 
 #[gpui::test]
