@@ -135,7 +135,7 @@ impl TerminalOutput {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let terminal_bounds = terminal_size(window, cx);
         let background_executor = cx.background_executor().clone();
-        let terminal_builder = TerminalBuilder::new_display_only_with_bounds(
+        let terminal_builder = TerminalBuilder::new_display_only_with_bounds_unbounded(
             TerminalSettings::get_global(cx).cursor_shape,
             TerminalSettings::get_global(cx).alternate_scroll,
             None,

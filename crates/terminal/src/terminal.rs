@@ -62,16 +62,16 @@ use gpui::{
 use crate::alacritty::current_child_signal_mask;
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
-    AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, OutputParser, PtySender, RegexSearches,
-    append_text_to_term, apply_config, clear_saved_screen, content_text, cursor_blinking,
-    cursor_line, display_offset, display_only_term_config, find_from_terminal_point,
-    full_content_range, history_size, last_non_empty_lines, make_content, new_term, open_pty,
-    palette_color, pty_options, pty_term_config, renderable_cells, resize, screen_lines,
-    scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
-    set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
-    toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
-    update_selection_to_vi_cursor, update_vi_cursor_for_scroll, used_lines, vi_goto_point,
-    vi_motion,
+    AlacrittyTermConfig, AlacrittyTermLock, ByteCapture, HyperlinkMatch, OutputParser, PtySender,
+    RegexSearches, append_text_to_term, apply_config, clear_saved_screen, content_text,
+    cursor_blinking, cursor_line, display_offset, display_only_term_config,
+    find_from_terminal_point, full_content_range, history_size, last_non_empty_lines, make_content,
+    new_term, open_pty, palette_color, pty_options, pty_term_config, renderable_cells, resize,
+    screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
+    set_default_cursor_style, set_scrolling_history, set_selection as set_term_selection,
+    shrink_to_used, spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode, total_lines,
+    update_selection as update_term_selection, update_selection_to_vi_cursor,
+    update_vi_cursor_for_scroll, used_lines, vi_goto_point, vi_motion,
 };
 use crate::mappings::colors::to_vte_rgb;
 use crate::mappings::keys::to_esc_str;
@@ -692,6 +692,39 @@ pub enum MaybeNavigationTarget {
     PathLike(PathLikeTarget),
 }
 
+/// Width-independent plain-text capture of a terminal's output, used for
+/// agent-facing text instead of reading the width-dependent 2D grid back out.
+///
+/// When `middle_omitted` is set, `head` holds the beginning and `tail` the most
+/// recent end of the stream; otherwise `head` followed by `tail` is the whole
+/// output.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapturedOutput {
+    pub head: String,
+    pub tail: String,
+    pub middle_omitted: bool,
+    /// Bytes of text appended to the capture, including any dropped middle.
+    pub total_bytes: usize,
+}
+
+impl CapturedOutput {
+    /// Complete text when nothing was dropped, or `head` + `tail` otherwise.
+    pub fn full_text(&self) -> String {
+        let mut text = self.head.clone();
+        if self.middle_omitted
+            && !text.is_empty()
+            && !self.tail.is_empty()
+            && !text.ends_with('\n')
+            && !self.tail.starts_with('\n')
+        {
+            // The dropped middle cut mid-line; keep the joined parts on separate lines.
+            text.push('\n');
+        }
+        text.push_str(&self.tail);
+        text
+    }
+}
+
 #[derive(Clone)]
 enum InternalEvent {
     Resize(TerminalBounds),
@@ -730,6 +763,9 @@ pub(crate) enum TerminalBackendEvent {
     Bell,
     Exit,
     ChildExit(ExitStatus),
+    /// Raw bytes read from the PTY, forwarded before the grid parser applies
+    /// them so they can be captured width-independently.
+    RawOutput(Vec<u8>),
 }
 
 impl fmt::Debug for TerminalBackendEvent {
@@ -748,6 +784,7 @@ impl fmt::Debug for TerminalBackendEvent {
             Self::Bell => f.write_str("Bell"),
             Self::Exit => f.write_str("Exit"),
             Self::ChildExit(status) => write!(f, "ChildExit({status})"),
+            Self::RawOutput(bytes) => write!(f, "RawOutput({} bytes)", bytes.len()),
         }
     }
 }
@@ -884,6 +921,19 @@ impl Display for TerminalError {
 // https://github.com/alacritty/alacritty/blob/cb3a79dbf6472740daca8440d5166c1d4af5029e/extra/man/alacritty.5.scd?plain=1#L207-L213
 const DEFAULT_SCROLL_HISTORY_LINES: usize = 10_000;
 pub const MAX_SCROLL_HISTORY_LINES: usize = 100_000;
+
+/// Upper bound on grid scrollback memory, as logical cells. The grid stores
+/// `columns` cells per row, so the line cap shrinks as the window widens; this
+/// keeps a task terminal's retained scrollback bounded regardless of width.
+const SCROLLBACK_CELL_BUDGET: usize = 32 * 1024 * 1024;
+
+fn max_history_lines_for_budget(columns: usize) -> usize {
+    (SCROLLBACK_CELL_BUDGET / (columns.max(1) * std::mem::size_of::<AlacrittyCell>())).max(1)
+}
+
+fn budgeted_history_lines(configured: usize, columns: usize) -> usize {
+    configured.min(max_history_lines_for_budget(columns))
+}
 static NEXT_INIT_COMMAND_STARTUP_MARKER_ID: AtomicU64 = AtomicU64::new(1);
 
 const INIT_COMMAND_STARTUP_MARKER_PREFIX: &str = "__zed_init_command_ready_";
@@ -1003,11 +1053,62 @@ impl TerminalBuilder {
         path_style: PathStyle,
         terminal_bounds: TerminalBounds,
     ) -> TerminalBuilder {
+        Self::new_display_only_impl(
+            cursor_shape,
+            alternate_scroll,
+            max_scroll_history_lines,
+            window_id,
+            background_executor,
+            path_style,
+            terminal_bounds,
+            false,
+        )
+    }
+
+    /// Like [`Self::new_display_only_with_bounds`], but the grid keeps the full
+    /// configured scrollback instead of the memory budget. Used where the grid
+    /// is the authoritative store (the notebook).
+    pub fn new_display_only_with_bounds_unbounded(
+        cursor_shape: SettingsCursorShape,
+        alternate_scroll: AlternateScroll,
+        max_scroll_history_lines: Option<usize>,
+        window_id: u64,
+        background_executor: &BackgroundExecutor,
+        path_style: PathStyle,
+        terminal_bounds: TerminalBounds,
+    ) -> TerminalBuilder {
+        Self::new_display_only_impl(
+            cursor_shape,
+            alternate_scroll,
+            max_scroll_history_lines,
+            window_id,
+            background_executor,
+            path_style,
+            terminal_bounds,
+            true,
+        )
+    }
+
+    fn new_display_only_impl(
+        cursor_shape: SettingsCursorShape,
+        alternate_scroll: AlternateScroll,
+        max_scroll_history_lines: Option<usize>,
+        window_id: u64,
+        background_executor: &BackgroundExecutor,
+        path_style: PathStyle,
+        terminal_bounds: TerminalBounds,
+        unbounded_scrollback: bool,
+    ) -> TerminalBuilder {
         let terminal_bounds = normalize_terminal_bounds(terminal_bounds);
 
-        let scrolling_history = max_scroll_history_lines
+        let configured_scrollback_lines = max_scroll_history_lines
             .unwrap_or(DEFAULT_SCROLL_HISTORY_LINES)
             .min(MAX_SCROLL_HISTORY_LINES);
+        let scrolling_history = if unbounded_scrollback {
+            configured_scrollback_lines
+        } else {
+            budgeted_history_lines(configured_scrollback_lines, terminal_bounds.num_columns())
+        };
         let config = display_only_term_config(scrolling_history, cursor_shape);
 
         let (events_tx, events_rx) = unbounded();
@@ -1029,6 +1130,9 @@ impl TerminalBuilder {
             output_processor: None,
             output_events_tx: Some(events_tx),
             output_generation: 0,
+            capture: None,
+            configured_scrollback_lines,
+            unbounded_scrollback,
             title_override: None,
             events: VecDeque::with_capacity(10),
             last_content: Content {
@@ -1202,15 +1306,24 @@ impl TerminalBuilder {
             // supported remoting into windows.
             let shell_kind = shell.shell_kind(cfg!(windows));
 
-            let scrolling_history = if task.is_some() {
-                // Tasks like `cargo build --all` may produce a lot of output, ergo allow maximum scrolling.
-                // After the task finishes, we do not allow appending to that terminal, so small tasks output should not
-                // cause excessive memory usage over time.
+            let configured_scrollback_lines = if task.is_some() {
+                // Tasks like `cargo build --all` may produce a lot of output, so allow the
+                // maximum configured scrollback; the byte budget below still bounds the grid.
                 MAX_SCROLL_HISTORY_LINES
             } else {
                 max_scroll_history_lines
                     .unwrap_or(DEFAULT_SCROLL_HISTORY_LINES)
                     .min(MAX_SCROLL_HISTORY_LINES)
+            };
+            // Task terminals are created before any view sizes them, so bound the
+            // grid for their default width up front; `set_size` re-derives it.
+            let scrolling_history = if task.is_some() {
+                budgeted_history_lines(
+                    configured_scrollback_lines,
+                    TerminalBounds::default().num_columns(),
+                )
+            } else {
+                configured_scrollback_lines
             };
             let config = pty_term_config(scrolling_history, cursor_shape);
 
@@ -1296,8 +1409,13 @@ impl TerminalBuilder {
                 let pty_info = PtyProcessInfo::new(ProcessIdGetter::from(&pty));
 
                 //And connect them together
-                let pty_tx =
-                    spawn_event_loop(term.clone(), events_tx, pty, pty_options.drain_on_exit)?;
+                let pty_tx = spawn_event_loop(
+                    term.clone(),
+                    events_tx,
+                    pty,
+                    pty_options.drain_on_exit,
+                    task.is_some(),
+                )?;
 
                 (
                     TerminalType::Pty {
@@ -1309,6 +1427,8 @@ impl TerminalBuilder {
             };
 
             let no_task = task.is_none();
+            // Capture the raw byte stream so agent text never depends on the grid width.
+            let capture = task.is_some().then(ByteCapture::new);
             let terminal = Terminal {
                 task,
                 terminal_type,
@@ -1319,6 +1439,9 @@ impl TerminalBuilder {
                 output_processor: None,
                 output_events_tx: None,
                 output_generation: 0,
+                capture,
+                configured_scrollback_lines,
+                unbounded_scrollback: false,
                 title_override: terminal_title_override,
                 events: VecDeque::with_capacity(10), //Should never get this high.
                 last_content: Default::default(),
@@ -1524,6 +1647,14 @@ pub struct Terminal {
     output_processor: Option<OutputParser>,
     output_events_tx: Option<futures::channel::mpsc::UnboundedSender<PtyEvent>>,
     output_generation: u64,
+    /// Width-independent text capture of task output, from the raw byte stream.
+    capture: Option<ByteCapture>,
+    /// Scrollback limit requested by the user/settings, independent of the
+    /// memory-budgeted limit actually applied to the grid.
+    configured_scrollback_lines: usize,
+    /// When true the grid scrollback is not bounded by the logical-cell budget
+    /// (used by the notebook, where the grid is the authoritative store).
+    unbounded_scrollback: bool,
     events: VecDeque<InternalEvent>,
     /// This is only used for mouse mode cell change detection
     last_mouse: Option<(Point, SelectionSide)>,
@@ -1699,6 +1830,11 @@ impl Terminal {
                     info.emit_title_changed_if_changed(cx);
                 }
             }
+            TerminalBackendEvent::RawOutput(bytes) => {
+                if let Some(capture) = &mut self.capture {
+                    capture.advance(&bytes);
+                }
+            }
             TerminalBackendEvent::ColorRequest(index, format) => {
                 // It's important that the color request is processed here to retain relative order
                 // with other PTY writes. Otherwise applications might witness out-of-order
@@ -1736,8 +1872,10 @@ impl Terminal {
                 let new_bounds = normalize_terminal_bounds(new_bounds);
                 trace!("Resizing: new_bounds={new_bounds:?}");
 
-                let columns_changed =
-                    self.last_content.terminal_bounds.num_columns() != new_bounds.num_columns();
+                // `set_size` already stores the requested bounds, so the previous
+                // geometry must come from the live grid rather than `last_content`.
+                let old_columns = alacritty::columns(term);
+                let columns_changed = old_columns != new_bounds.num_columns();
                 self.last_content.terminal_bounds = new_bounds;
 
                 if let TerminalType::Pty {
@@ -1748,7 +1886,24 @@ impl Terminal {
                     pty_tx.resize(new_bounds);
                 }
 
-                resize(term, new_bounds);
+                if self.scrollback_is_budgeted() && columns_changed {
+                    let new_lines = budgeted_history_lines(
+                        self.configured_scrollback_lines,
+                        new_bounds.num_columns(),
+                    );
+                    if new_bounds.num_columns() < old_columns {
+                        // Narrowing reflows into more rows; raise the limit before so
+                        // the reflow does not evict still-wanted history.
+                        set_scrolling_history(term, &mut self.term_config, new_lines);
+                        resize(term, new_bounds);
+                    } else {
+                        // Widening reflows into fewer rows; lower the limit afterwards.
+                        resize(term, new_bounds);
+                        set_scrolling_history(term, &mut self.term_config, new_lines);
+                    }
+                } else {
+                    resize(term, new_bounds);
+                }
                 if columns_changed {
                     self.reset_cwd_history();
                 }
@@ -1983,6 +2138,30 @@ impl Terminal {
             .as_deref()
     }
 
+    /// Width-independent text of this terminal's output, for agent-facing
+    /// consumers. `None` for terminals that do not capture raw bytes.
+    pub fn captured_output(&self) -> Option<CapturedOutput> {
+        let snapshot = self.capture.as_ref()?.snapshot();
+        (snapshot.total_bytes > 0).then_some(snapshot)
+    }
+
+    /// Whether the grid's scrollback is capped by the memory budget rather than
+    /// only by the configured line count. Interactive terminals keep their
+    /// configured scrollback; task and display-only terminals are bounded.
+    fn scrollback_is_budgeted(&self) -> bool {
+        !self.unbounded_scrollback
+            && (self.task.is_some() || matches!(self.terminal_type, TerminalType::DisplayOnly))
+    }
+
+    /// True when a display grid reached its scrollback cap, meaning older rows
+    /// may have been dropped. The history never grows past the cap, so a full
+    /// history is the only observable signal of eviction.
+    pub fn scrollback_saturated(&self) -> bool {
+        self.scrollback_is_budgeted()
+            && alacritty::history_size(&self.term.lock_unfair())
+                >= self.term_config.scrolling_history
+    }
+
     pub fn set_cursor_shape(&mut self, cursor_shape: SettingsCursorShape) {
         set_default_cursor_style(&mut self.term_config, cursor_shape);
         apply_config(&self.term, &self.term_config);
@@ -2014,7 +2193,13 @@ impl Terminal {
         let Some(generation) = self.output_generation.checked_add(1) else {
             bail!("display output generation exhausted");
         };
+        // `set_size` records the requested bounds, so this includes any queued resize.
         let bounds = self.last_content.terminal_bounds;
+        // Re-derive the grid scrollback for the size the new emulator will have.
+        if self.scrollback_is_budgeted() {
+            self.term_config.scrolling_history =
+                budgeted_history_lines(self.configured_scrollback_lines, bounds.num_columns());
+        }
         let term = new_term(
             &self.term_config,
             bounds,
@@ -2025,6 +2210,9 @@ impl Terminal {
         self.output_generation = generation;
         self.term = term;
         self.output_processor = None;
+        if let Some(capture) = &mut self.capture {
+            capture.reset();
+        }
         // The new emulator already has the latest requested size; older resizes can truncate it.
         self.events.clear();
         self.last_content = Content {
@@ -3447,6 +3635,14 @@ fn spawn_task_subprocess(
                                 return;
                             }
                             Ok(count) => {
+                                // Capture the raw bytes width-independently before they are
+                                // reflowed into the grid.
+                                events_tx
+                                    .unbounded_send(PtyEvent::Event(
+                                        TerminalBackendEvent::RawOutput(buffer[..count].to_vec()),
+                                        0,
+                                    ))
+                                    .log_err();
                                 let converted =
                                     convert_lf_to_crlf(&buffer[..count], &mut previous_byte_was_cr);
                                 {
@@ -5112,6 +5308,265 @@ mod tests {
         });
     }
 
+    fn bounds_of(columns: usize, rows: usize) -> TerminalBounds {
+        TerminalBounds::new(
+            px(20.),
+            px(20.),
+            bounds(
+                point(px(0.), px(0.)),
+                size(px(20. * columns as f32), px(20. * rows as f32)),
+            ),
+        )
+    }
+
+    fn grid_bytes(terminal: &Terminal) -> (usize, usize, usize) {
+        let term = terminal.term.lock_unfair();
+        let history = alacritty::history_size(&term);
+        let columns = alacritty::columns(&term);
+        drop(term);
+        (
+            history,
+            columns,
+            history * columns * std::mem::size_of::<AlacrittyCell>(),
+        )
+    }
+
+    fn write_lines(
+        terminal: &mut Terminal,
+        cx: &mut Context<Terminal>,
+        prefix: &str,
+        count: usize,
+    ) {
+        let mut output = String::new();
+        for index in 0..count {
+            output.push_str(prefix);
+            output.push_str(&index.to_string());
+            output.push('\n');
+        }
+        terminal.write_output(output.as_bytes(), cx);
+    }
+
+    #[gpui::test]
+    async fn test_display_only_scrollback_capped_by_byte_budget(cx: &mut TestAppContext) {
+        let bounds = bounds_of(250, 50);
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                Some(MAX_SCROLL_HISTORY_LINES),
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                bounds,
+            )
+            .subscribe(cx)
+        });
+        terminal.update(cx, |terminal, cx| write_lines(terminal, cx, "l", 100_000));
+
+        terminal.read_with(cx, |terminal, _| {
+            let (history, columns, cells) = grid_bytes(terminal);
+            assert_eq!(columns, 250);
+            assert!(
+                cells <= 32 * 1024 * 1024,
+                "retained {cells} bytes ({history} lines x {columns} cols) exceeds 32 MiB byte budget"
+            );
+            // Unbounded, the grid would retain the full configured 100k lines.
+            assert!(history < MAX_SCROLL_HISTORY_LINES);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_display_only_narrowing_restores_scrollback_capacity(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.set_size(bounds_of(250, 50));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            write_lines(terminal, cx, "w", 100_000);
+        });
+        let (wide_history, _, wide_cells) =
+            terminal.read_with(cx, |terminal, _| grid_bytes(terminal));
+
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.set_size(bounds_of(80, 50));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            write_lines(terminal, cx, "n", 100_000);
+        });
+        terminal.read_with(cx, |terminal, _| {
+            let (narrow_history, columns, narrow_cells) = grid_bytes(terminal);
+            assert_eq!(columns, 80);
+            assert!(narrow_cells <= 32 * 1024 * 1024);
+            assert!(
+                narrow_history > wide_history,
+                "narrowing must restore capacity: wide={wide_history} lines ({wide_cells} bytes), narrow={narrow_history} lines ({narrow_cells} bytes)"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_display_only_reflow_widening_preserves_wrapped_lines(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.set_size(bounds_of(80, 50));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            let mut output = String::new();
+            for index in 0..4_000 {
+                output.push_str(&format!("LINE{index:04} {}\n", "x".repeat(140)));
+            }
+            terminal.write_output(output.as_bytes(), cx);
+        });
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.set_size(bounds_of(240, 50));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+        });
+        terminal.read_with(cx, |terminal, _| {
+            let content = terminal.get_content();
+            // Every logical line must survive: widening reflows wrapped rows back
+            // into the single row each line came from, which is where scrollback
+            // truncation used to lose them.
+            assert_eq!(
+                content.matches("LINE").count(),
+                4_000,
+                "reflow must keep all 4000 lines"
+            );
+            assert!(content.contains("LINE0000"), "first line lost on reflow");
+            assert!(content.contains("LINE3999"), "last line lost on reflow");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_notebook_display_terminal_keeps_full_scrollback(cx: &mut TestAppContext) {
+        let bounds = bounds_of(512, 50);
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds_unbounded(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                Some(MAX_SCROLL_HISTORY_LINES),
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                bounds,
+            )
+            .subscribe(cx)
+        });
+        terminal.update(cx, |terminal, cx| write_lines(terminal, cx, "n", 9_000));
+        terminal.read_with(cx, |terminal, _| {
+            let (_, columns, _) = grid_bytes(terminal);
+            let total = alacritty::total_lines(&terminal.term.lock_unfair());
+            assert_eq!(columns, 512);
+            assert!(
+                total >= 9_000,
+                "notebook must keep all lines, retained {total}"
+            );
+            assert!(!terminal.scrollback_saturated());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_replace_display_output_reapplies_budget_after_queued_resize(
+        cx: &mut TestAppContext,
+    ) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.set_size(bounds_of(100, 50));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            // Queue a widening resize, then replace the snapshot before it is applied.
+            terminal.set_size(bounds_of(250, 50));
+            let mut output = String::new();
+            for index in 0..9_000 {
+                output.push_str(&format!("r{index}\n"));
+            }
+            terminal
+                .replace_display_output(output.as_bytes(), cx)
+                .expect("replace");
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+        });
+        terminal.read_with(cx, |terminal, _| {
+            let (history, columns, cells) = grid_bytes(terminal);
+            assert_eq!(columns, 250);
+            assert!(
+                cells <= 32 * 1024 * 1024,
+                "replace_display_output ignored the budget: {cells} bytes ({history} lines x {columns} cols)"
+            );
+            let content = terminal.get_content();
+            assert!(content.contains('r'));
+            assert!(content.contains("8999"), "newest line lost");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_provider_display_eviction_is_tracked_and_reset(cx: &mut TestAppContext) {
+        let bounds = bounds_of(200, 32);
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                bounds,
+            )
+            .subscribe(cx)
+        });
+        terminal.update(cx, |terminal, cx| write_lines(terminal, cx, "c", 9_000));
+        terminal.update(cx, |terminal, cx| {
+            assert!(
+                terminal.scrollback_saturated(),
+                "a 200-col display grid must report eviction after 9000 lines"
+            );
+            terminal
+                .replace_display_output(b"short\noutput", cx)
+                .expect("replace");
+            assert!(
+                !terminal.scrollback_saturated(),
+                "eviction must reset after replace_display_output"
+            );
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_task_terminal_grid_capped_from_creation(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let terminal = build_test_terminal(cx, "sh", &["-c", "echo START; seq 1 100000"]).await;
+
+        terminal.update(cx, |terminal, _| {
+            let columns = TerminalBounds::default().num_columns();
+            assert_eq!(
+                terminal.term_config.scrolling_history,
+                budgeted_history_lines(MAX_SCROLL_HISTORY_LINES, columns),
+                "task terminal must start already capped, not at the configured maximum"
+            );
+            assert!(terminal.term_config.scrolling_history < MAX_SCROLL_HISTORY_LINES);
+            assert_eq!(
+                terminal.configured_scrollback_lines,
+                MAX_SCROLL_HISTORY_LINES
+            );
+        });
+
+        let exit_status = terminal
+            .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+            .await;
+        assert!(exit_status.is_some(), "task should finish");
+
+        terminal.read_with(cx, |terminal, _| {
+            let captured = terminal
+                .captured_output()
+                .expect("task terminals capture output from the byte stream");
+            let text = captured.full_text();
+            assert!(
+                text.contains("START") && text.contains("100000"),
+                "capture must span the whole run regardless of grid eviction: {text:?}"
+            );
+
+            let (_, _, cells) = grid_bytes(terminal);
+            assert!(
+                cells <= 32 * 1024 * 1024,
+                "task grid must stay under the byte budget: {cells} > 32 MiB"
+            );
+        });
+    }
+
     #[gpui::test]
     async fn test_replace_display_output_resets_parser_and_queued_title(cx: &mut TestAppContext) {
         let terminal = display_only_terminal(cx);
@@ -6534,5 +6989,76 @@ mod tests {
 
         assert!(terminal.cwd_history.is_empty());
         assert_eq!(terminal.pending_cwd_boundary, None);
+    }
+
+    async fn window_task_terminal(
+        window: &mut VisualTestContext,
+        script: &str,
+    ) -> Entity<Terminal> {
+        let args = vec!["-c".to_string(), script.to_string()];
+        let (program, args) =
+            ShellBuilder::new(&Shell::System, false).build(Some("sh".to_string()), &args);
+        let mode = TerminalMode::task(SpawnInTerminal {
+            command: Some(program.clone()),
+            args: args.clone(),
+            ..Default::default()
+        });
+        let builder = window
+            .update(|window, cx| {
+                TerminalBuilder::new(
+                    None,
+                    mode,
+                    task::Shell::WithArguments {
+                        program,
+                        args,
+                        title_override: None,
+                    },
+                    HashMap::default(),
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    vec![],
+                    Duration::ZERO,
+                    false,
+                    window.window_handle().window_id().as_u64(),
+                    cx,
+                    vec![],
+                    PathStyle::local(),
+                )
+            })
+            .await
+            .expect("task terminal builder");
+        window.new(|cx| builder.subscribe(cx))
+    }
+
+    #[gpui::test]
+    async fn test_task_terminal_capture_is_width_independent(cx: &mut TestAppContext) {
+        let script = "seq 1 10000; echo marker; seq 10002 16000";
+        let mut outputs = Vec::new();
+        for columns in [100, 250] {
+            let (_, cx) = init_terminal_test_with_window(cx, b"");
+            let terminal = window_task_terminal(cx, script).await;
+            terminal.update_in(cx, |terminal, window, cx| {
+                terminal.set_size(bounds_of(columns, 50));
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            });
+            terminal
+                .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+                .await;
+            terminal.read_with(cx, |terminal, _| {
+                let text = terminal
+                    .captured_output()
+                    .expect("task terminals capture output")
+                    .full_text();
+                let lines: Vec<&str> = text.lines().collect();
+                assert_eq!(lines.len(), 16_000, "width {columns}");
+                assert_eq!(lines[10_000], "marker", "width {columns}");
+                outputs.push(text);
+            });
+        }
+        assert_eq!(
+            outputs[0], outputs[1],
+            "capture must not depend on the window width"
+        );
     }
 }

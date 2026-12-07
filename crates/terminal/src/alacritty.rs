@@ -31,15 +31,15 @@ use alacritty_terminal::{
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::UnboundedSender;
 use util::paths::PathStyle;
-use vte::ansi::{Handler, Processor, Rgb, StdSyncHandler};
+use vte::ansi::{Handler, LineClearMode, Processor, Rgb, StdSyncHandler};
 #[cfg(target_os = "windows")]
 use windows::Win32::{Foundation::HANDLE, System::Threading::GetProcessId};
 
 use crate::{
-    Cell, Color, Content, Cursor, CursorShape, GridLinesChange, HoveredWord, Hyperlink,
-    HyperlinkData, IndexedCell, Modes, Point, PtyEvent, Range, RenderableCells, Scroll, Search,
-    Selection, SelectionRange, SelectionSide, SelectionType, TerminalBackendEvent, TerminalBounds,
-    ViMotion,
+    CapturedOutput, Cell, Color, Content, Cursor, CursorShape, GridLinesChange, HoveredWord,
+    Hyperlink, HyperlinkData, IndexedCell, Modes, Point, PtyEvent, Range, RenderableCells, Scroll,
+    Search, Selection, SelectionRange, SelectionSide, SelectionType, TerminalBackendEvent,
+    TerminalBounds, ViMotion,
     pty_info::ProcessIdGetter,
     terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape},
 };
@@ -86,31 +86,269 @@ impl From<&AlacrittyPty> for ProcessIdGetter {
 }
 
 pub(super) struct PtySender {
-    notifier: Notifier,
+    inner: PtySenderInner,
+}
+
+enum PtySenderInner {
+    EventLoop(Notifier),
+    #[cfg(unix)]
+    Pump(pump::PumpSender),
 }
 
 impl PtySender {
     pub(super) fn notify(&self, input: impl Into<Cow<'static, [u8]>>) {
-        self.notifier.notify(input);
+        match &self.inner {
+            PtySenderInner::EventLoop(notifier) => notifier.notify(input),
+            #[cfg(unix)]
+            PtySenderInner::Pump(pump) => {
+                pump.send(pump::Message::Input(input.into().into_owned()))
+            }
+        }
     }
 
     pub(super) fn resize(&self, bounds: TerminalBounds) {
-        if let Err(error) = self
-            .notifier
-            .0
-            .send(Msg::Resize(window_size_from_terminal_bounds(bounds)))
-        {
-            log::error!("failed to resize alacritty pty: {error}");
+        match &self.inner {
+            PtySenderInner::EventLoop(notifier) => {
+                if let Err(error) = notifier
+                    .0
+                    .send(Msg::Resize(window_size_from_terminal_bounds(bounds)))
+                {
+                    log::error!("failed to resize alacritty pty: {error}");
+                }
+            }
+            #[cfg(unix)]
+            PtySenderInner::Pump(pump) => pump.send(pump::Message::Resize(bounds)),
         }
     }
 
     pub(super) fn shutdown(&self) {
-        if let Err(error) = self.notifier.0.send(Msg::Shutdown) {
-            log::debug!("failed to shut down alacritty pty loop: {error}");
+        match &self.inner {
+            PtySenderInner::EventLoop(notifier) => {
+                if let Err(error) = notifier.0.send(Msg::Shutdown) {
+                    log::debug!("failed to shut down alacritty pty loop: {error}");
+                }
+            }
+            #[cfg(unix)]
+            PtySenderInner::Pump(pump) => pump.send(pump::Message::Shutdown),
         }
     }
 }
 
+/// Reads the pty for terminals whose raw output must be captured: alacritty's
+/// event loop does not expose the bytes it reads, so this loop owns the read
+/// side, forwarding bytes for capture and feeding the same emulator.
+#[cfg(unix)]
+mod pump {
+    use std::{
+        collections::VecDeque,
+        fs::File,
+        io::{self, ErrorKind, Read as _, Write as _},
+        os::fd::AsRawFd as _,
+        os::unix::net::UnixStream,
+        process::ExitStatus,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use alacritty_terminal::{
+        event::OnResize as _,
+        tty::{ChildEvent, EventedPty as _},
+    };
+    use anyhow::{Context as _, Result};
+    use futures::channel::mpsc::UnboundedSender;
+    use parking_lot::Mutex;
+    use util::ResultExt as _;
+
+    use super::{
+        AlacrittyPty, AlacrittyTermLock, OutputParser, PtyEvent, TerminalBackendEvent,
+        TerminalBounds, window_size_from_terminal_bounds,
+    };
+
+    const READ_BUFFER_BYTES: usize = 64 * 1024;
+    const CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    pub(super) enum Message {
+        Input(Vec<u8>),
+        Resize(TerminalBounds),
+        Shutdown,
+    }
+
+    pub(super) struct PumpSender {
+        messages: Arc<Mutex<VecDeque<Message>>>,
+        wake: UnixStream,
+    }
+
+    impl PumpSender {
+        pub(super) fn send(&self, message: Message) {
+            self.messages.lock().push_back(message);
+            let mut wake = [0u8];
+            match (&self.wake).write(&mut wake) {
+                // A full socket already holds a pending wakeup.
+                Err(error) if error.kind() != ErrorKind::WouldBlock => {
+                    log::debug!("failed to wake pty read loop: {error}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn spawn(
+        term: Arc<AlacrittyTermLock>,
+        events_tx: UnboundedSender<PtyEvent>,
+        pty: AlacrittyPty,
+    ) -> Result<PumpSender> {
+        let (wake_rx, wake) = UnixStream::pair().context("failed to create pty wake socket")?;
+        wake_rx
+            .set_nonblocking(true)
+            .context("failed to configure pty wake socket")?;
+        wake.set_nonblocking(true)
+            .context("failed to configure pty wake socket")?;
+        let reader = pty.file().try_clone().context("failed to clone pty file")?;
+        let messages = Arc::new(Mutex::new(VecDeque::new()));
+
+        std::thread::Builder::new()
+            .name("pty reader".to_string())
+            .spawn({
+                let messages = messages.clone();
+                move || run(term, events_tx, pty, reader, messages, wake_rx)
+            })
+            .context("failed to spawn pty reader")?;
+
+        Ok(PumpSender { messages, wake })
+    }
+
+    fn run(
+        term: Arc<AlacrittyTermLock>,
+        events_tx: UnboundedSender<PtyEvent>,
+        mut pty: AlacrittyPty,
+        reader: File,
+        messages: Arc<Mutex<VecDeque<Message>>>,
+        wake: UnixStream,
+    ) {
+        let mut parser = OutputParser::new();
+        let mut buffer = [0u8; READ_BUFFER_BYTES];
+        let mut input: Vec<u8> = Vec::new();
+
+        loop {
+            // Only wait for writability while input is pending, otherwise the
+            // pty is writable on every iteration and the loop spins.
+            let pty_events = libc::POLLIN | if input.is_empty() { 0 } else { libc::POLLOUT };
+            let mut fds = [
+                libc::pollfd {
+                    fd: reader.as_raw_fd(),
+                    events: pty_events,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            if let Err(error) = poll(&mut fds) {
+                log::error!("pty read loop failed to wait for events: {error}");
+                break;
+            }
+
+            if fds[1].revents != 0 {
+                drain(&wake);
+                while let Some(message) = messages.lock().pop_front() {
+                    match message {
+                        Message::Input(bytes) => input.extend_from_slice(&bytes),
+                        Message::Resize(bounds) => {
+                            pty.on_resize(window_size_from_terminal_bounds(bounds));
+                        }
+                        Message::Shutdown => return,
+                    }
+                }
+            }
+
+            if !input.is_empty() {
+                match (&reader).write(&input) {
+                    Ok(written) => {
+                        input.drain(..written);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    Err(error) => {
+                        log::debug!("failed to write to pty: {error}");
+                        input.clear();
+                    }
+                }
+            }
+
+            if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                match (&reader).read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => forward(&events_tx, &term, &mut parser, &buffer[..count]),
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    // On Linux a read only fails with EIO once the child hung up
+                    // and everything it wrote has been read.
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                    Err(error) => {
+                        log::warn!("failed to read from pty: {error}");
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(status) = child_exit_status(&mut pty) {
+            send_event(&events_tx, TerminalBackendEvent::ChildExit(status));
+        }
+        // Emits `Event::Exit` through the term listener.
+        term.lock().exit();
+        send_event(&events_tx, TerminalBackendEvent::Wakeup);
+    }
+
+    fn forward(
+        events_tx: &UnboundedSender<PtyEvent>,
+        term: &Arc<AlacrittyTermLock>,
+        parser: &mut OutputParser,
+        bytes: &[u8],
+    ) {
+        send_event(events_tx, TerminalBackendEvent::RawOutput(bytes.to_vec()));
+        // Keep the grid lock out of the event channel: the foreground drains it.
+        parser.advance(&mut term.lock(), bytes);
+        send_event(events_tx, TerminalBackendEvent::Wakeup);
+    }
+
+    fn child_exit_status(pty: &mut AlacrittyPty) -> Option<ExitStatus> {
+        let deadline = Instant::now() + CHILD_EXIT_TIMEOUT;
+        loop {
+            match pty.next_child_event() {
+                Some(ChildEvent::Exited(status)) => return status,
+                _ if Instant::now() >= deadline => return None,
+                // `SIGCHLD` may not have been handled yet.
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    fn send_event(events_tx: &UnboundedSender<PtyEvent>, event: TerminalBackendEvent) {
+        events_tx
+            .unbounded_send(PtyEvent::Event(event, 0))
+            .log_err();
+    }
+
+    fn poll(fds: &mut [libc::pollfd; 2]) -> io::Result<()> {
+        // SAFETY: `fds` is a valid array of `pollfd` of the given length.
+        let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn drain(mut socket: &UnixStream) {
+        let mut buffer = [0u8; 256];
+        // A full socket already holds a pending wakeup, so keep reading until it
+        // would block.
+        while matches!(socket.read(&mut buffer), Ok(count) if count > 0) {}
+    }
+}
 fn window_size_from_terminal_bounds(bounds: TerminalBounds) -> WindowSize {
     WindowSize {
         num_lines: bounds.num_lines() as u16,
@@ -216,7 +454,16 @@ pub(super) fn spawn_event_loop(
     events_tx: UnboundedSender<PtyEvent>,
     pty: AlacrittyPty,
     drain_on_exit: bool,
+    capture: bool,
 ) -> Result<PtySender> {
+    #[cfg(unix)]
+    if capture {
+        let pump = pump::spawn(term, events_tx, pty)?;
+        return Ok(PtySender {
+            inner: PtySenderInner::Pump(pump),
+        });
+    }
+
     let event_loop = EventLoop::new(
         term,
         ZedListener {
@@ -232,7 +479,7 @@ pub(super) fn spawn_event_loop(
     let _io_thread = event_loop.spawn();
 
     Ok(PtySender {
-        notifier: Notifier(pty_tx),
+        inner: PtySenderInner::EventLoop(Notifier(pty_tx)),
     })
 }
 
@@ -246,6 +493,11 @@ pub(super) fn display_offset(term: &AlacrittyTerm) -> usize {
 
 pub(super) fn history_size(term: &AlacrittyTerm) -> usize {
     term.history_size()
+}
+
+pub(super) fn columns(term: &AlacrittyTerm) -> usize {
+    use alacritty_terminal::grid::Dimensions as _;
+    term.columns()
 }
 
 pub(super) fn cursor_line(term: &AlacrittyTerm) -> i32 {
@@ -275,6 +527,157 @@ impl OutputParser {
 
     pub(super) fn advance(&mut self, term: &mut AlacrittyTerm, bytes: &[u8]) {
         self.0.advance(term, bytes);
+    }
+}
+
+const CAPTURE_HEAD_BYTES: usize = 256 * 1024;
+const CAPTURE_TAIL_BYTES: usize = 256 * 1024;
+const CAPTURE_TAIL_SLACK_BYTES: usize = 64 * 1024;
+/// Bounds a single unterminated line (a program writing one endless line).
+const CAPTURE_LINE_CHARS: usize = 64 * 1024;
+
+/// Width-independent plain-text capture of a terminal's byte stream.
+///
+/// The 2D grid pads and wraps text to the window width, so reading it back
+/// would make agent-facing text depend on the window size.
+pub(super) struct ByteCapture {
+    parser: Processor<StdSyncHandler>,
+    buffer: CaptureBuffer,
+}
+
+impl ByteCapture {
+    pub(super) fn new() -> Self {
+        Self {
+            parser: Processor::new(),
+            buffer: CaptureBuffer::default(),
+        }
+    }
+
+    pub(super) fn advance(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.buffer, bytes);
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.buffer = CaptureBuffer::default();
+    }
+
+    pub(super) fn snapshot(&self) -> CapturedOutput {
+        self.buffer.snapshot()
+    }
+}
+
+#[derive(Clone, Default)]
+struct CaptureBuffer {
+    head: String,
+    tail: String,
+    middle_omitted: bool,
+    total_bytes: usize,
+    /// Characters of the line being written, so a carriage return can overwrite
+    /// them before the line is committed on line feed.
+    line: Vec<char>,
+    column: usize,
+}
+
+impl CaptureBuffer {
+    fn append(&mut self, text: &str) {
+        self.total_bytes += text.len();
+        let mut rest = text;
+        if self.head.len() < CAPTURE_HEAD_BYTES {
+            let mut take = (CAPTURE_HEAD_BYTES - self.head.len()).min(rest.len());
+            while take > 0 && !rest.is_char_boundary(take) {
+                take -= 1;
+            }
+            self.head.push_str(&rest[..take]);
+            rest = &rest[take..];
+        }
+        if rest.is_empty() {
+            return;
+        }
+        self.tail.push_str(rest);
+        self.trim_tail();
+    }
+
+    fn trim_tail(&mut self) {
+        if self.tail.len() <= CAPTURE_TAIL_BYTES + CAPTURE_TAIL_SLACK_BYTES {
+            return;
+        }
+        let mut drop = self.tail.len() - CAPTURE_TAIL_BYTES;
+        while drop < self.tail.len() && !self.tail.is_char_boundary(drop) {
+            drop += 1;
+        }
+        self.tail.drain(..drop);
+        self.middle_omitted = true;
+    }
+
+    fn snapshot(&self) -> CapturedOutput {
+        let mut copy = self.clone();
+        let line: String = copy.line.iter().collect();
+        copy.line.clear();
+        copy.append(&line);
+        CapturedOutput {
+            head: copy.head,
+            tail: copy.tail,
+            middle_omitted: copy.middle_omitted,
+            total_bytes: copy.total_bytes,
+        }
+    }
+}
+
+impl Handler for CaptureBuffer {
+    fn input(&mut self, c: char) {
+        if self.column < self.line.len() {
+            self.line[self.column] = c;
+        } else {
+            self.line.push(c);
+        }
+        self.column += 1;
+        if self.line.len() >= CAPTURE_LINE_CHARS {
+            let line: String = self.line.drain(..).collect();
+            self.column = 0;
+            self.append(&line);
+        }
+    }
+
+    fn linefeed(&mut self) {
+        let line: String = self.line.drain(..).collect();
+        self.column = 0;
+        self.append(&line);
+        self.append("\n");
+    }
+
+    fn carriage_return(&mut self) {
+        self.column = 0;
+    }
+
+    fn backspace(&mut self) {
+        if self.column > 0 {
+            self.column -= 1;
+            if self.column < self.line.len() {
+                self.line.remove(self.column);
+            }
+        }
+    }
+
+    fn clear_line(&mut self, _mode: LineClearMode) {
+        self.line.clear();
+        self.column = 0;
+    }
+
+    fn reset_state(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Updates the grid's scrollback capacity, applying alacritty options only when
+/// the limit actually changes (full damage is otherwise unnecessary).
+pub(super) fn set_scrolling_history(
+    term: &mut AlacrittyTerm,
+    config: &mut AlacrittyTermConfig,
+    lines: usize,
+) {
+    if config.scrolling_history != lines {
+        config.scrolling_history = lines;
+        term.set_options(config.clone());
     }
 }
 
@@ -1232,6 +1635,85 @@ mod tests {
                 is_block: true,
             }
         );
+    }
+
+    fn capture_of(chunks: &[&[u8]]) -> CapturedOutput {
+        let mut capture = ByteCapture::new();
+        for chunk in chunks {
+            capture.advance(chunk);
+        }
+        capture.snapshot()
+    }
+
+    #[test]
+    fn capture_preserves_unicode_and_blank_lines() {
+        let captured = capture_of(&["A\u{00a0}\n\nB".as_bytes()]);
+        assert_eq!(captured.full_text(), "A\u{00a0}\n\nB");
+        assert!(!captured.middle_omitted);
+    }
+
+    #[test]
+    fn capture_preserves_cjk_split_across_chunks() {
+        // The old grid path picked up a stray preceding cell when a wide
+        // character landed on a wrap boundary; replaying bytes cannot.
+        let captured = capture_of(&[b"a", "\u{754c}".as_bytes(), b"rest"]);
+        assert_eq!(captured.full_text(), "a\u{754c}rest");
+    }
+
+    #[test]
+    fn capture_reset_drops_previous_output() {
+        let captured = capture_of(&[b"A", b"\x1bc", b"AFTER"]);
+        assert_eq!(captured.full_text(), "AFTER");
+        assert!(!captured.middle_omitted);
+    }
+
+    #[test]
+    fn capture_retains_early_line_in_long_stream() {
+        let mut stream = String::new();
+        for index in 1..=16_000 {
+            if index == 10_001 {
+                stream.push_str("marker\n");
+            } else {
+                stream.push_str(&format!("x{index}\n"));
+            }
+        }
+        let captured = capture_of(&[stream.as_bytes()]);
+        assert!(
+            captured.full_text().lines().any(|line| line == "marker"),
+            "a line near the start must survive far more output than the grid keeps"
+        );
+    }
+
+    #[test]
+    fn capture_keeps_valid_prefix_of_oversized_first_line() {
+        let line = "x".repeat(300 * 1024);
+        let captured = capture_of(&[line.as_bytes()]);
+        assert!(
+            !captured.head.is_empty(),
+            "a 300 KiB first line must still expose a head prefix"
+        );
+        assert!(captured.head.len() <= CAPTURE_HEAD_BYTES);
+        assert!(captured.head.chars().all(|character| character == 'x'));
+        assert!(!captured.middle_omitted, "300 KiB fits in head plus tail");
+    }
+
+    #[test]
+    fn capture_keeps_enough_tail_for_large_tail_lines_selection() {
+        let mut stream = String::new();
+        for index in 1..=200_000 {
+            stream.push_str(&format!("{index}\n"));
+        }
+        let captured = capture_of(&[stream.as_bytes()]);
+
+        assert!(captured.middle_omitted, "100k lines exceed head and tail");
+        let tail_lines: Vec<&str> = captured.tail.lines().collect();
+        assert!(
+            tail_lines.len() >= 20_000,
+            "tail_lines: 20000 must be servable from the retained tail, got {} lines",
+            tail_lines.len()
+        );
+        assert_eq!(tail_lines.last(), Some(&"200000"));
+        assert!(!captured.full_text().contains('\u{2026}'));
     }
 
     #[test]
