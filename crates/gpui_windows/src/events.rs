@@ -32,6 +32,8 @@ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+// Not exposed by the `windows` crate.
+const WHEEL_PAGESCROLL: u32 = u32::MAX;
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -565,21 +567,30 @@ impl WindowsWindowInner {
             return Some(1);
         };
         let scale_factor = self.state.scale_factor.get();
-        let wheel_scroll_amount = match modifiers.shift {
-            true => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_chars
-                .get(),
-            false => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_lines
-                .get(),
+        let wheel_notches = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let mouse_wheel_settings = &self.system_settings().mouse_wheel_settings;
+        let delta = if modifiers.shift {
+            let wheel_scroll_chars = mouse_wheel_settings.wheel_scroll_chars.get();
+            ScrollDelta::Lines(Point {
+                x: wheel_notches * wheel_scroll_chars as f32,
+                y: 0.0,
+            })
+        } else {
+            match mouse_wheel_settings.wheel_scroll_lines.get() {
+                // "Scroll one screen at a time" reports WHEEL_PAGESCROLL (u32::MAX) instead of a
+                // line count. GPUI has no page-based scroll delta, so approximate a page with the
+                // window's height.
+                WHEEL_PAGESCROLL => ScrollDelta::Pixels(Point {
+                    x: px(0.0),
+                    y: self.state.logical_size.get().height * wheel_notches,
+                }),
+                wheel_scroll_lines => ScrollDelta::Lines(Point {
+                    x: 0.0,
+                    y: wheel_notches * wheel_scroll_lines as f32,
+                }),
+            }
         };
 
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -587,16 +598,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
