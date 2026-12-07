@@ -12,8 +12,9 @@
 //! preceding each boundary into a [`FrameSnapshot`]. The sealer does not infer
 //! boundaries from elapsed time or from incidental event kinds such as draws.
 
+use gpui_util::collections::FxHashMap;
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::sync::{
     Arc,
@@ -165,6 +166,10 @@ pub enum FrameSkipReason {
     InactiveFrameRateLimit,
     /// Thermal throttling deferred drawing.
     ThermalFrameRateLimit,
+    /// Low power mode deferred drawing.
+    LowPowerFrameRateLimit,
+    /// A scene animation's frame rate cap deferred presenting.
+    AnimationFrameRateLimit,
 }
 
 /// A completed frame request that returned without drawing a new frame.
@@ -440,7 +445,7 @@ impl ForegroundRunnableCounter {
     fn finished(&self) {
         let _ = self
             .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 count.checked_sub(1)
             });
     }
@@ -472,7 +477,7 @@ struct ForegroundJournalWriter {
     foreground_runnables: ForegroundRunnableCounter,
     publisher: JournalPublisher,
     turn_depth: usize,
-    windows: HashMap<WindowId, WindowFrameState>,
+    windows: FxHashMap<WindowId, WindowFrameState>,
     power: PowerState,
     power_changed_at: Option<Instant>,
     read_suspended_time: fn() -> Option<Duration>,
@@ -487,7 +492,7 @@ impl ForegroundJournalWriter {
             foreground_runnables,
             publisher,
             turn_depth: 0,
-            windows: HashMap::new(),
+            windows: FxHashMap::default(),
             power: PowerState::Awake,
             power_changed_at: None,
             read_suspended_time: system_suspended_time,
@@ -1712,7 +1717,7 @@ mod tests {
         cx.update(|cx| {
             cx.system_wake_observers
                 .clone()
-                .retain(&(), |callback| callback(cx))
+                .retain(|callback| callback(cx))
         });
         cx.run_until_parked();
         handle
@@ -2962,7 +2967,7 @@ mod tests {
     struct ModelWriter {
         turn_depth: usize,
         runnables: usize,
-        pending_frames: HashMap<u64, u64>,
+        pending_frames: FxHashMap<u64, u64>,
         retained_since_boundary: bool,
         small_polls: Option<ModelSmallPolls>,
         entries: Vec<WriterEntry>,

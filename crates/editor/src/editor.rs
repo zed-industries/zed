@@ -17,6 +17,7 @@ mod bracket_colorization;
 mod clangd_ext;
 pub mod code_context_menus;
 mod code_lens;
+mod debugger_hover;
 pub mod display_map;
 mod document_colors;
 mod document_links;
@@ -110,7 +111,7 @@ pub use element::{
     CursorLayout, EditorElement, HighlightedRange, HighlightedRangeLine, PointForPosition,
     file_status_label_color, render_breadcrumb_text,
 };
-pub use git::blame::{BlameRenderer, GitBlame};
+pub use git::blame::{BlameRenderer, GitBlame, MAX_RELATIVE_TIMESTAMP};
 pub use git::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, HiddenDiffHunkRenderer,
     HiddenUnstagedDiffHunkRenderer, render_diff_hunk_controls, set_blame_renderer,
@@ -264,7 +265,10 @@ use theme::{
 use theme_settings::{ThemeSettings, observe_buffer_font_size_adjustment};
 use ui::{
     Avatar, ContextMenu, Disclosure, IconButtonShape, Indicator, Key, KeyBinding, Tooltip,
-    prelude::*, scrollbars::ScrollbarAutoHide, tooltip_container, utils::WithRemSize,
+    prelude::*,
+    scrollbars::ScrollbarAutoHide,
+    tooltip_container,
+    utils::{RetainedFocusExt as _, WithRemSize},
 };
 use ui_input::ErasedEditor;
 use util::{RangeExt, ResultExt, TryFutureExt, maybe, post_inc};
@@ -334,16 +338,12 @@ impl ReportEditorEvent {
 }
 
 pub enum ActiveDebugLine {}
-pub enum DebugStackFrameLine {}
 
 pub enum ConflictsOuter {}
 pub enum ConflictsOurs {}
 pub enum ConflictsTheirs {}
 pub enum ConflictsOursMarker {}
 pub enum ConflictsTheirsMarker {}
-
-pub struct HunkAddedColor;
-pub struct HunkRemovedColor;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Navigated {
@@ -420,8 +420,6 @@ pub fn init(cx: &mut App) {
     });
     _ = multi_buffer::EXCERPT_CONTEXT_LINES.set(multibuffer_context_lines);
 }
-
-pub struct SearchWithinRange;
 
 trait InvalidationRegion {
     fn ranges(&self) -> &[Range<Anchor>];
@@ -525,7 +523,7 @@ impl EditorMode {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum SoftWrap {
     /// Prefer not to wrap at all.
     ///
@@ -926,6 +924,16 @@ struct GutterHoverButton {
     is_active: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LspDataKind {
+    PullDiagnostics,
+    DocumentColors,
+    DocumentLinks,
+    FoldingRanges,
+    CodeLens,
+    DocumentSymbols,
+}
+
 enum CodeActionsForSelection {
     None,
     Fetching(Shared<Task<Option<ActionFetchReady>>>),
@@ -1036,7 +1044,6 @@ pub struct Editor {
     show_diff_review_button: bool,
     show_wrap_guides: Option<bool>,
     show_indent_guides: Option<bool>,
-    buffers_with_disabled_indent_guides: HashSet<BufferId>,
     highlight_order: usize,
     highlighted_rows: TypeIdHashMap<Vec<RowHighlight>>,
     background_highlights: HashMap<HighlightKey, BackgroundHighlight>,
@@ -1117,7 +1124,7 @@ pub struct Editor {
     use_auto_surround: bool,
     use_selection_highlight: bool,
     auto_replace_emoji_shortcode: bool,
-    jsx_tag_auto_close_enabled_in_any_buffer: bool,
+    jsx_tag_auto_close_enabled_buffers: HashSet<BufferId>,
     show_git_blame_gutter: bool,
     show_git_blame_inline: bool,
     show_git_blame_inline_delay_task: Option<Task<()>>,
@@ -1169,7 +1176,8 @@ pub struct Editor {
     /// Counter for generating unique comment IDs.
     next_review_comment_id: usize,
     hovered_diff_hunk_row: Option<DisplayRow>,
-    pull_diagnostics_task: Task<()>,
+    lsp_data_tasks: HashMap<BufferId, HashMap<LspDataKind, Shared<Task<()>>>>,
+    offscreen_lsp_data_tasks: HashMap<LspDataKind, (BufferId, Task<()>)>,
     in_project_search: bool,
     previous_search_ranges: Option<Arc<[Range<Anchor>]>>,
     breadcrumb_header: Option<String>,
@@ -1195,10 +1203,7 @@ pub struct Editor {
     colors: Option<LspColorData>,
     code_lens: Option<CodeLensState>,
     post_scroll_update: Task<()>,
-    refresh_colors_task: Task<()>,
-    refresh_code_lens_task: Task<()>,
     use_document_folding_ranges: bool,
-    refresh_folding_ranges_task: Task<()>,
     inlay_hints: Option<LspInlayHintData>,
     folding_newlines: Task<()>,
     select_next_options: Option<SelectSearchOptions>,
@@ -1211,7 +1216,6 @@ pub struct Editor {
     bracket_fetched_tree_sitter_chunks: HashMap<Range<text::Anchor>, HashSet<Range<BufferRow>>>,
     semantic_token_state: SemanticTokenState,
     pub(crate) refresh_matching_bracket_highlights_task: Task<()>,
-    refresh_document_symbols_task: Shared<Task<()>>,
     lsp_document_links: LspDocumentLinks,
     lsp_document_symbols: HashMap<BufferId, Vec<OutlineItem<text::Anchor>>>,
     refresh_outline_symbols_at_cursor_at_cursor_task: Task<()>,
@@ -1291,7 +1295,7 @@ pub struct NavigationOverlayLabel {
     pub scale_factor: f32,
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct GutterDimensions {
     pub left_padding: Pixels,
     pub right_padding: Pixels,
@@ -1752,37 +1756,40 @@ struct GutterButtonTooltip {
 }
 
 impl GutterButtonTooltip {
-    fn active_intent(&self, modifiers: Modifiers) -> GutterButtonIntent {
-        if modifiers.secondary() {
+    fn active_intent(&self, modifiers: Modifiers, cx: &App) -> GutterButtonIntent {
+        if modifiers.secondary(cx) {
             self.secondary
         } else {
             self.primary
         }
     }
 
-    fn meta_text(&self) -> String {
+    fn meta_text(&self, cx: &App) -> String {
         const RIGHT_CLICK_HINT: &str = "right-click for more options";
 
         if self.primary == self.secondary {
             return RIGHT_CLICK_HINT.to_string();
         }
         let modifier_as_text = gpui::Keystroke {
-            modifiers: Modifiers::secondary_key(),
+            modifiers: Modifiers::secondary_key(cx),
             ..Default::default()
         };
         let secondary = match self.secondary {
             GutterButtonIntent::SetBookmark => "bookmark",
             GutterButtonIntent::SetBreakpoint => "breakpoint",
         };
-        format!("{modifier_as_text}-click to add a {secondary}\n{RIGHT_CLICK_HINT}")
+        format!(
+            "{}-click to add a {secondary}\n{RIGHT_CLICK_HINT}",
+            modifier_as_text.display(cx.platform_info().os)
+        )
     }
 }
 
 impl Render for GutterButtonTooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let intent = self.active_intent(window.modifiers());
+        let intent = self.active_intent(window.modifiers(), cx);
         let key_binding = KeyBinding::for_action_in(intent.action(), &self.focus_handle, cx);
-        let meta_text = self.meta_text();
+        let meta_text = self.meta_text(cx);
 
         #[cfg(test)]
         if let Some(on_render) = &self.on_render {
@@ -1907,8 +1914,6 @@ impl Editor {
             .clone_state(&self.scroll_manager, &my_snapshot, &clone_snapshot, cx);
         clone.searchable = self.searchable;
         clone.read_only = self.read_only;
-        clone.buffers_with_disabled_indent_guides =
-            self.buffers_with_disabled_indent_guides.clone();
         clone.enable_mouse_wheel_zoom = self.enable_mouse_wheel_zoom;
         clone.enable_lsp_data = self.enable_lsp_data;
         clone.needs_initial_data_update = self.enable_lsp_data;
@@ -2323,7 +2328,11 @@ impl Editor {
 
         let inlay_hint_settings =
             inlay_hint_settings(selections.newest_anchor().head(), &buffer_snapshot, cx);
-        let focus_handle = cx.focus_handle();
+        let focus_handle = if mode.is_single_line() {
+            cx.retained_focus_handle()
+        } else {
+            cx.focus_handle()
+        };
         if !is_minimap {
             cx.on_focus(&focus_handle, window, Self::handle_focus)
                 .detach();
@@ -2422,7 +2431,6 @@ impl Editor {
             show_diff_review_button: false,
             show_wrap_guides: None,
             show_indent_guides,
-            buffers_with_disabled_indent_guides: HashSet::default(),
             highlight_order: 0,
             highlighted_rows: Default::default(),
             background_highlights: HashMap::default(),
@@ -2471,7 +2479,7 @@ impl Editor {
             use_auto_surround: true,
             use_selection_highlight: true,
             auto_replace_emoji_shortcode: false,
-            jsx_tag_auto_close_enabled_in_any_buffer: false,
+            jsx_tag_auto_close_enabled_buffers: HashSet::default(),
             leader_id: None,
             remote_id: None,
             hover_state: HoverState::default(),
@@ -2550,13 +2558,11 @@ impl Editor {
                 })
                 .unwrap_or_default(),
             runnables: RunnableData::new(),
-            pull_diagnostics_task: Task::ready(()),
+            lsp_data_tasks: HashMap::default(),
+            offscreen_lsp_data_tasks: HashMap::default(),
             colors: None,
             code_lens: None,
-            refresh_colors_task: Task::ready(()),
-            refresh_code_lens_task: Task::ready(()),
             use_document_folding_ranges: false,
-            refresh_folding_ranges_task: Task::ready(()),
             inlay_hints: None,
             next_color_inlay_id: 0,
             post_scroll_update: Task::ready(()),
@@ -2593,7 +2599,6 @@ impl Editor {
             bracket_fetched_tree_sitter_chunks: HashMap::default(),
             number_deleted_lines: false,
             refresh_matching_bracket_highlights_task: Task::ready(()),
-            refresh_document_symbols_task: Task::ready(()).shared(),
             lsp_document_links: LspDocumentLinks::new(cx),
             lsp_document_symbols: HashMap::default(),
             refresh_outline_symbols_at_cursor_at_cursor_task: Task::ready(()),
@@ -2649,9 +2654,8 @@ impl Editor {
                                 new_anchor.offset,
                             );
                         });
-
-                        editor.update_data_on_scroll(true, window, cx);
                     }
+                    editor.update_data_on_scroll(true, window, cx);
                     editor.refresh_sticky_headers(&editor.snapshot(window, cx), cx);
                 }
                 EditorEvent::Edited { .. } => {
@@ -2786,7 +2790,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut App,
     ) -> KeyContext {
-        let mut key_context = KeyContext::new_with_defaults();
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("Editor");
         let mode = match self.mode {
             EditorMode::SingleLine => "single_line",
@@ -2837,6 +2841,10 @@ impl Editor {
 
         if self.signature_help_state.has_multiple_signatures() {
             key_context.add("showing_signature_help");
+        }
+
+        if self.hover_state.keyboard_debugger_hover_active() {
+            key_context.add("DebuggerHover");
         }
 
         // Disable vim contexts when a sub-editor (e.g. rename/inline assistant) is focused.
@@ -3834,7 +3842,6 @@ impl Editor {
                         |_, theme| theme.colors().editor_document_highlight_write_background,
                         cx,
                     );
-                    cx.notify();
                 })
                 .log_err();
             }
@@ -4186,7 +4193,7 @@ impl Editor {
 
     fn is_cmd_or_ctrl_pressed(modifiers: &Modifiers, cx: &mut Context<Self>) -> bool {
         match EditorSettings::get_global(cx).multi_cursor_modifier {
-            MultiCursorModifier::Alt => modifiers.secondary(),
+            MultiCursorModifier::Alt => modifiers.secondary(cx),
             MultiCursorModifier::CmdOrCtrl => modifiers.alt,
         }
     }
@@ -4194,7 +4201,7 @@ impl Editor {
     fn is_alt_pressed(modifiers: &Modifiers, cx: &mut Context<Self>) -> bool {
         match EditorSettings::get_global(cx).multi_cursor_modifier {
             MultiCursorModifier::Alt => modifiers.alt,
-            MultiCursorModifier::CmdOrCtrl => modifiers.secondary(),
+            MultiCursorModifier::CmdOrCtrl => modifiers.secondary(cx),
         }
     }
 
@@ -4246,24 +4253,25 @@ impl Editor {
     }
 
     fn active_run_indicators(
-        &mut self,
-        range: Range<DisplayRow>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        &self,
+        range: Range<Point>,
+        snapshot: &EditorSnapshot,
+        cx: &App,
     ) -> HashSet<DisplayRow> {
-        let snapshot = self.snapshot(window, cx);
-
-        let offset_range_start =
-            snapshot.display_point_to_point(DisplayPoint::new(range.start, 0), Bias::Left);
-
-        let offset_range_end =
-            snapshot.display_point_to_point(DisplayPoint::new(range.end, 0), Bias::Right);
-
-        self.runnables
-            .all_runnables()
+        let mut scanned_buffers = HashSet::default();
+        snapshot
+            .buffer_snapshot()
+            .range_to_buffer_ranges(range.start..range.end)
+            .into_iter()
+            .flat_map(|(buffer, buffer_range, _)| {
+                let rows = buffer.offset_to_point(buffer_range.start.0).row
+                    ..=buffer.offset_to_point(buffer_range.end.0).row;
+                self.runnables
+                    .runnables_in_rows(buffer, rows, &mut scanned_buffers)
+            })
             .filter_map(|tasks| {
                 let multibuffer_point = tasks.offset.to_point(&snapshot.buffer_snapshot());
-                if multibuffer_point < offset_range_start || multibuffer_point > offset_range_end {
+                if multibuffer_point < range.start || multibuffer_point > range.end {
                     return None;
                 }
                 let multibuffer_row = MultiBufferRow(multibuffer_point.row);
@@ -4299,7 +4307,7 @@ impl Editor {
     fn active_bookmarks(
         &self,
         range: Range<DisplayRow>,
-        window: &mut Window,
+        snapshot: &EditorSnapshot,
         cx: &mut Context<Self>,
     ) -> HashSet<DisplayRow> {
         let mut bookmark_display_points = HashSet::default();
@@ -4308,7 +4316,9 @@ impl Editor {
             return bookmark_display_points;
         };
 
-        let snapshot = self.snapshot(window, cx);
+        if bookmark_store.read(cx).is_empty() {
+            return bookmark_display_points;
+        }
 
         let multi_buffer_snapshot = snapshot.buffer_snapshot();
         let Some(project) = self.project() else {
@@ -4384,29 +4394,30 @@ impl Editor {
     /// TODO debugger: Use this function to color toggle symbols that house nested breakpoints
     fn active_breakpoints(
         &self,
-        range: Range<DisplayRow>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        range: Range<Point>,
+        snapshot: &EditorSnapshot,
+        cx: &App,
     ) -> HashMap<DisplayRow, (Anchor, Breakpoint, Option<BreakpointSessionState>)> {
         let mut breakpoint_display_points = HashMap::default();
 
-        let Some(breakpoint_store) = self.breakpoint_store.clone() else {
+        let Some(breakpoint_store) = &self.breakpoint_store else {
             return breakpoint_display_points;
         };
 
-        let snapshot = self.snapshot(window, cx);
+        if breakpoint_store.read(cx).is_empty() {
+            return breakpoint_display_points;
+        }
 
         let multi_buffer_snapshot = snapshot.buffer_snapshot();
 
-        let range = snapshot.display_point_to_point(DisplayPoint::new(range.start, 0), Bias::Left)
-            ..snapshot.display_point_to_point(DisplayPoint::new(range.end, 0), Bias::Right);
-
-        for (buffer_snapshot, range, _) in
-            multi_buffer_snapshot.range_to_buffer_ranges(range.start..range.end)
+        for (buffer_snapshot, range, _) in snapshot
+            .buffer
+            .range_to_buffer_ranges(range.start..range.end)
         {
             let Some(buffer) = self.buffer().read(cx).buffer(buffer_snapshot.remote_id()) else {
                 continue;
             };
+
             let breakpoints = breakpoint_store.read(cx).breakpoints(
                 &buffer,
                 Some(
@@ -4440,21 +4451,17 @@ impl Editor {
         &self,
         anchor: Anchor,
         display_row: DisplayRow,
+        snapshot: &EditorSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ContextMenu> {
         let weak_editor = cx.weak_entity();
         let focus_handle = self.focus_handle(cx);
 
-        let row = self
-            .buffer
-            .read(cx)
-            .snapshot(cx)
-            .summary_for_anchor::<Point>(&anchor)
-            .row;
+        let row = snapshot.buffer.summary_for_anchor::<Point>(&anchor).row;
 
         let breakpoint = self
-            .breakpoint_at_row(row, window, cx)
+            .breakpoint_at_row(row, &snapshot, cx)
             .map(|(anchor, bp)| (anchor, Arc::from(bp)));
 
         let log_breakpoint_msg = if breakpoint.as_ref().is_some_and(|bp| bp.1.message.is_some()) {
@@ -4493,7 +4500,7 @@ impl Editor {
             "Open Git Blame"
         };
 
-        let bookmark = self.bookmark_at_row(row, window, cx);
+        let bookmark = self.bookmark_at_row(row, &snapshot, cx);
 
         let set_bookmark_msg = if bookmark.as_ref().is_some() {
             "Remove Bookmark"
@@ -4503,7 +4510,7 @@ impl Editor {
         let has_bookmark = bookmark.as_ref().is_some();
 
         let clear_runnable_task_status = self
-            .runnable_task_key_for_display_row(display_row, window, cx)
+            .runnable_task_key_for_display_row(display_row, &snapshot)
             .filter(|(buffer_id, buffer_row)| {
                 matches!(
                     self.runnable_task_status(*buffer_id, *buffer_row),
@@ -4732,7 +4739,7 @@ impl Editor {
         let breakpoint = Arc::from(breakpoint.clone());
 
         let alt_as_text = gpui::Keystroke {
-            modifiers: Modifiers::secondary_key(),
+            modifiers: Modifiers::secondary_key(cx),
             ..Default::default()
         };
         let primary_action_text = "Unset breakpoint";
@@ -4743,7 +4750,8 @@ impl Editor {
             SharedString::from("No executable code is associated with this line.")
         } else if !breakpoint.is_disabled() {
             SharedString::from(format!(
-                "{alt_as_text}-click to disable\nright-click for more options"
+                "{}-click to disable\nright-click for more options",
+                alt_as_text.display(cx.platform_info().os)
             ))
         } else {
             SharedString::from("Right-click for more options")
@@ -4813,7 +4821,7 @@ impl Editor {
             }
         };
 
-        let intent = if window.modifiers().secondary() {
+        let intent = if window.modifiers().secondary(cx) {
             secondary
         } else {
             primary
@@ -4829,7 +4837,7 @@ impl Editor {
             .on_click(cx.listener({
                 move |editor, _: &ClickEvent, window, cx| {
                     window.focus(&editor.focus_handle(cx), cx);
-                    let intent = if window.modifiers().secondary() {
+                    let intent = if window.modifiers().secondary(cx) {
                         secondary
                     } else {
                         primary
@@ -4879,10 +4887,7 @@ impl Editor {
         // Fill in the environmental variables from the tree-sitter captures
         let mut captured_task_variables = TaskVariables::default();
         for (capture_name, value) in tasks.extra_variables.clone() {
-            captured_task_variables.insert(
-                task::VariableName::Custom(capture_name.into()),
-                value.clone(),
-            );
+            captured_task_variables.insert(task::VariableName::Custom(capture_name.into()), value);
         }
         project.update(cx, |project, cx| {
             project.task_store().update(cx, |task_store, cx| {
@@ -5113,8 +5118,8 @@ impl Editor {
 
             // Check whether the just-entered snippet ends with an auto-closable bracket.
             if self.autoclose_regions.is_empty() {
-                let snapshot = self.buffer.read(cx).snapshot(cx);
-                for selection in &mut self.selections.all::<Point>(&self.display_snapshot(cx)) {
+                let snapshot = self.display_snapshot(cx);
+                for selection in &mut self.selections.all::<Point>(&snapshot) {
                     let selection_head = selection.head();
                     let Some(scope) = snapshot.language_scope_at(selection_head) else {
                         continue;
@@ -5133,6 +5138,7 @@ impl Editor {
                         .max();
                     if let Some(max_lookup_length) = max_lookup_length {
                         let next_text = snapshot
+                            .buffer
                             .chars_at(selection_head)
                             .take(max_lookup_length)
                             .collect::<String>();
@@ -5158,11 +5164,10 @@ impl Editor {
                         let autoclose_enabled =
                             self.use_autoclose && snapshot_settings.use_autoclose;
                         if autoclose_enabled {
-                            let start = snapshot.anchor_after(selection_head);
-                            let end = snapshot.anchor_after(selection_head);
+                            let anchor = snapshot.anchor_after(selection_head);
                             self.autoclose_regions.push(AutocloseRegion {
                                 selection_id: selection.id,
-                                range: start..end,
+                                range: anchor..anchor,
                                 pair,
                             });
                         }
@@ -5390,9 +5395,10 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
-        let mut selections = self.selections.all_adjusted(&self.display_snapshot(cx));
+        let snapshot = self.display_snapshot(cx);
+        let mut selections = self.selections.all_adjusted(&snapshot);
         let buffer = self.buffer.read(cx);
-        let snapshot = buffer.snapshot(cx);
+        let snapshot = &snapshot.buffer;
         let rows_iter = selections.iter().map(|s| s.head().row);
         let suggested_indents = snapshot.suggested_indents(rows_iter, cx);
 
@@ -5531,12 +5537,13 @@ impl Editor {
             return;
         }
 
-        let mut selections = self.selections.all::<Point>(&self.display_snapshot(cx));
+        let snapshot = self.display_snapshot(cx);
+        let mut selections = self.selections.all::<Point>(&snapshot);
         let mut prev_edited_row = 0;
         let mut row_delta = 0;
         let mut edits = Vec::new();
         let buffer = self.buffer.read(cx);
-        let snapshot = buffer.snapshot(cx);
+        let snapshot = &snapshot.buffer;
         for selection in &mut selections {
             if selection.start.row != prev_edited_row {
                 row_delta = 0;
@@ -5827,8 +5834,9 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
+        let snapshot = self.display_snapshot(cx);
         let mut row_ranges = Vec::<Range<MultiBufferRow>>::new();
-        for selection in self.selections.all::<Point>(&self.display_snapshot(cx)) {
+        for selection in self.selections.all::<Point>(&snapshot) {
             let start = MultiBufferRow(selection.start.row);
             // Treat single line selections as if they include the next line. Otherwise this action
             // would do nothing for single line selections individual cursors.
@@ -5856,17 +5864,17 @@ impl Editor {
             row_ranges.push(start..end);
         }
 
-        let snapshot = self.buffer.read(cx).snapshot(cx);
         let mut cursor_positions = Vec::new();
         for row_range in &row_ranges {
-            let anchor = snapshot.anchor_before(Point::new(
+            let anchor = snapshot.buffer.anchor_before(Point::new(
                 row_range.end.previous_row().0,
-                snapshot.line_len(row_range.end.previous_row()),
+                snapshot.buffer.line_len(row_range.end.previous_row()),
             ));
             cursor_positions.push(anchor..anchor);
         }
 
         self.transact(window, cx, |this, window, cx| {
+            let snapshot = this.buffer.read(cx).snapshot(cx);
             for row_range in row_ranges.into_iter().rev() {
                 for row in row_range.iter_rows().rev() {
                     let end_of_line = Point::new(row.0, snapshot.line_len(row));
@@ -5978,7 +5986,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.manipulate_immutable_lines(window, cx, |lines| {
-            lines.sort_by_key(|&line| line.chars().count())
+            lines.sort_by_cached_key(|&line| line.chars().count())
         })
     }
 
@@ -5989,7 +5997,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.manipulate_immutable_lines(window, cx, |lines| {
-            lines.sort_by_key(|line| line.to_lowercase())
+            lines.sort_by_cached_key(|line| line.to_lowercase())
         })
     }
 
@@ -6019,6 +6027,18 @@ impl Editor {
 
     fn enable_wrap_selections_in_tag(&self, cx: &App) -> bool {
         let snapshot = self.buffer.read(cx).snapshot(cx);
+
+        // No selection can be in a language with wrap characters when neither the buffer nor the
+        // diff base text shown in its expanded deleted hunks has one.
+        if let Some(buffer) = snapshot.as_singleton()
+            && !buffer.has_language_with_wrap_characters()
+            && snapshot
+                .diff_for_buffer_id(buffer.remote_id())
+                .is_none_or(|diff| !diff.base_text().has_language_with_wrap_characters())
+        {
+            return false;
+        }
+
         for selection in self.selections.disjoint_anchors_arc().iter() {
             if snapshot
                 .language_at(selection.start)
@@ -6041,17 +6061,13 @@ impl Editor {
             return;
         }
 
-        let snapshot = self.buffer.read(cx).snapshot(cx);
-
         let mut edits = Vec::new();
         let mut boundaries = Vec::new();
 
-        for selection in self
-            .selections
-            .all_adjusted(&self.display_snapshot(cx))
-            .iter()
-        {
+        let snapshot = self.display_snapshot(cx);
+        for selection in self.selections.all_adjusted(&snapshot).iter() {
             let Some(wrap_config) = snapshot
+                .buffer
                 .language_at(selection.start)
                 .and_then(|lang| lang.config().wrap_characters.clone())
             else {
@@ -6170,7 +6186,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let display_snapshot = self.display_snapshot(cx);
+        let display_snapshot = self.snapshot(window, cx);
         let display_point = display_row.as_display_point();
         let source = display_snapshot.display_point_to_anchor(display_point, Bias::Left);
         let anchor = position.unwrap_or(source);
@@ -6188,7 +6204,8 @@ impl Editor {
             return;
         }
 
-        let context_menu = self.gutter_context_menu(anchor, display_row, window, cx);
+        let context_menu =
+            self.gutter_context_menu(anchor, display_row, &display_snapshot, window, cx);
 
         self.mouse_context_menu = MouseContextMenu::pinned_to_editor(
             self,
@@ -6308,13 +6325,14 @@ impl Editor {
     pub(crate) fn breakpoint_at_row(
         &self,
         row: u32,
-        window: &mut Window,
+        snapshot: &EditorSnapshot,
         cx: &mut Context<Self>,
     ) -> Option<(Anchor, Breakpoint)> {
-        let snapshot = self.snapshot(window, cx);
-        let breakpoint_position = snapshot.buffer_snapshot().anchor_before(Point::new(row, 0));
-
-        self.breakpoint_at_anchor(breakpoint_position, &snapshot, cx)
+        self.breakpoint_at_anchor(
+            snapshot.buffer_snapshot().anchor_before(Point::new(row, 0)),
+            &snapshot,
+            cx,
+        )
     }
 
     pub(crate) fn breakpoint_at_anchor(
@@ -6368,13 +6386,14 @@ impl Editor {
     pub(crate) fn bookmark_at_row(
         &self,
         row: u32,
-        window: &mut Window,
+        snapshot: &EditorSnapshot,
         cx: &mut Context<Self>,
     ) -> Option<Anchor> {
-        let snapshot = self.snapshot(window, cx);
-        let bookmark_position = snapshot.buffer_snapshot().anchor_before(Point::new(row, 0));
-
-        self.bookmark_at_anchor(bookmark_position, &snapshot, cx)
+        self.bookmark_at_anchor(
+            snapshot.buffer_snapshot().anchor_before(Point::new(row, 0)),
+            &snapshot,
+            cx,
+        )
     }
 
     pub(crate) fn bookmark_at_anchor(
@@ -6466,7 +6485,7 @@ impl Editor {
                 let cursor_position: Point = selection.head().to_point(&snapshot.buffer_snapshot());
 
                 let breakpoint_position = self
-                    .breakpoint_at_row(cursor_position.row, window, cx)
+                    .breakpoint_at_row(cursor_position.row, &snapshot, cx)
                     .map(|bp| bp.0)
                     .unwrap_or_else(|| {
                         snapshot
@@ -7427,10 +7446,12 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
-        let buffer = self.buffer.read(cx).snapshot(cx);
+
+        let snapshot = self.display_snapshot(cx);
+        let buffer = &snapshot.buffer;
 
         let mut selections = Vec::new();
-        for selection in self.selections.all_adjusted(&self.display_snapshot(cx)) {
+        for selection in self.selections.all_adjusted(&snapshot) {
             let (start, end) = if selection.is_empty() {
                 let (word_range, _) = buffer.surrounding_word(selection.start, None);
                 (word_range.start, word_range.end)
@@ -8454,13 +8475,30 @@ impl Editor {
 
         let project = project.read(cx);
         let multi_buffer = self.buffer.read(cx);
-        let snapshot = multi_buffer.snapshot(cx);
 
+        if let Some(buffer) = multi_buffer.as_singleton() {
+            // A pending selection alone does not count, as in the general case below.
+            return !self.selections.disjoint_anchors().is_empty()
+                && project.supports_range_formatting(&buffer, cx);
+        }
+
+        let snapshot = multi_buffer.read(cx);
+        let mut previous_buffer_id = None;
         self.selections
             .disjoint_anchor_ranges()
             .flat_map(|range| [range.start, range.end])
-            .filter_map(|anchor| snapshot.anchor_to_buffer_anchor(anchor))
-            .filter_map(|(_, buffer_snapshot)| multi_buffer.buffer(buffer_snapshot.remote_id()))
+            .filter_map(|anchor| {
+                anchor.buffer_id().or_else(|| {
+                    snapshot
+                        .anchor_to_buffer_anchor(anchor)
+                        .map(|(_, buffer_snapshot)| buffer_snapshot.remote_id())
+                })
+            })
+            // Selections are ordered, so this collapses each run of selections in the same buffer
+            // into a single range formatting check. `Itertools::dedup` would read a whole run
+            // before yielding its buffer.
+            .filter(|buffer_id| previous_buffer_id.replace(*buffer_id) != Some(*buffer_id))
+            .filter_map(|buffer_id| multi_buffer.buffer(buffer_id))
             .any(|buffer| project.supports_range_formatting(&buffer, cx))
     }
 
@@ -8960,17 +8998,6 @@ impl Editor {
         self.buffer.read(cx).read(cx).is_empty()
     }
 
-    pub fn text_option(&self, cx: &App) -> Option<String> {
-        let text = self.text(cx);
-        let text = text.trim();
-
-        if text.is_empty() {
-            return None;
-        }
-
-        Some(text.to_string())
-    }
-
     pub fn set_text(
         &mut self,
         text: impl Into<Arc<str>>,
@@ -9143,8 +9170,9 @@ impl Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selection = self.selections.newest::<Point>(&self.display_snapshot(cx));
-        let multi_buffer_snapshot = self.buffer.read(cx).snapshot(cx);
+        let snapshot = self.display_snapshot(cx);
+        let selection = self.selections.newest::<Point>(&snapshot);
+        let multi_buffer_snapshot = &snapshot.buffer;
 
         if let Some(file_location) = maybe!({
             let (buffer, range) = multi_buffer_snapshot
@@ -10145,11 +10173,13 @@ impl Editor {
                 ranges,
                 path_key,
             } => {
+                jsx_tag_auto_close::refresh_enabled_for_buffer(self, buffer, cx);
                 if let Some(hovered_link_state) = self.hovered_link_state.as_mut() {
                     hovered_link_state.symbol_range = None;
                 }
                 self.refresh_document_highlights(cx);
                 let buffer_id = buffer.read(cx).remote_id();
+                self.remove_invalid_lsp_data(&[buffer_id], false, cx);
                 if self.buffer.read(cx).diff_for(buffer_id).is_none()
                     && let Some(project) = self.project.clone()
                 {
@@ -10173,6 +10203,7 @@ impl Editor {
                 });
             }
             multi_buffer::Event::BuffersRemoved { removed_buffer_ids } => {
+                self.remove_invalid_lsp_data(removed_buffer_ids, true, cx);
                 if let Some(inlay_hints) = &mut self.inlay_hints {
                     inlay_hints.remove_inlay_chunk_data(removed_buffer_ids);
                 }
@@ -10181,6 +10212,7 @@ impl Editor {
                     cx,
                 );
                 for buffer_id in removed_buffer_ids {
+                    self.jsx_tag_auto_close_enabled_buffers.remove(buffer_id);
                     self.registered_buffers.remove(buffer_id);
                     self.clear_runnables(Some(*buffer_id));
                     self.semantic_token_state.invalidate_buffer(buffer_id);
@@ -10197,7 +10229,6 @@ impl Editor {
                 });
                 self.inlay_hint_visibility_changed(cx);
 
-                jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, multibuffer, cx);
                 cx.emit(EditorEvent::BuffersRemoved {
                     removed_buffer_ids: removed_buffer_ids.clone(),
                 });
@@ -10215,7 +10246,9 @@ impl Editor {
                 self.refresh_runnables(Some(*buffer_id), window, cx);
                 self.refresh_selected_text_highlights(&self.display_snapshot(cx), true, window, cx);
                 self.colorize_brackets(true, cx);
-                jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, multibuffer, cx);
+                if let Some(buffer) = multibuffer.read(cx).buffer(*buffer_id) {
+                    jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
+                }
 
                 cx.emit(EditorEvent::Reparsed(*buffer_id));
             }
@@ -10238,12 +10271,17 @@ impl Editor {
                     self.refresh_inlay_hints(InlayHintRefreshReason::ServerRemoved, cx);
                     self.refresh_document_highlights(cx);
                 }
-                jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, multibuffer, cx);
+                if let Some(buffer) = multibuffer.read(cx).buffer(*buffer_id) {
+                    jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
+                }
                 cx.emit(EditorEvent::Reparsed(*buffer_id));
                 self.update_edit_prediction_settings(cx);
                 cx.notify();
             }
-            multi_buffer::Event::SettingsChanged => {
+            multi_buffer::Event::SettingsChanged(buffer_id) => {
+                if let Some(buffer) = multibuffer.read(cx).buffer(*buffer_id) {
+                    jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
+                }
                 let new_language_settings = self.fetch_applicable_language_settings(cx);
                 if new_language_settings != self.applicable_language_settings {
                     self.applicable_language_settings = new_language_settings;
@@ -10252,7 +10290,11 @@ impl Editor {
             }
             multi_buffer::Event::DirtyChanged => cx.emit(EditorEvent::DirtyChanged),
             multi_buffer::Event::Saved => cx.emit(EditorEvent::Saved),
-            multi_buffer::Event::FileHandleChanged => {
+            multi_buffer::Event::FileHandleChanged(buffer_id) => {
+                if let Some(buffer) = self.buffer.read(cx).buffer(*buffer_id) {
+                    jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
+                }
+
                 cx.emit(EditorEvent::TitleChanged);
                 cx.emit(EditorEvent::FileHandleChanged);
             }
@@ -10342,6 +10384,7 @@ impl Editor {
     }
 
     fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, &self.buffer.clone(), cx);
         let new_language_settings = self.fetch_applicable_language_settings(cx);
         let language_settings_changed = new_language_settings != self.applicable_language_settings;
         self.applicable_language_settings = new_language_settings;
@@ -10462,7 +10505,7 @@ impl Editor {
                     self.refresh_document_links(None, cx);
                 } else {
                     self.lsp_document_links.per_buffer.clear();
-                    self.lsp_document_links.refresh_task = Task::ready(());
+                    self.clear_lsp_data_tasks(LspDataKind::DocumentLinks);
                 }
             }
 
@@ -10581,11 +10624,10 @@ impl Editor {
                 }
             }
             None => {
-                let selections = self
-                    .selections
-                    .all::<MultiBufferOffset>(&self.display_snapshot(cx));
+                let snapshot = self.display_snapshot(cx);
+                let selections = self.selections.all::<MultiBufferOffset>(&snapshot);
                 let multi_buffer = self.buffer.read(cx);
-                let multi_buffer_snapshot = multi_buffer.snapshot(cx);
+                let multi_buffer_snapshot = &snapshot.buffer;
                 for selection in selections {
                     for (snapshot, range, anchor) in multi_buffer_snapshot
                         .range_to_buffer_ranges_with_deleted_hunks(selection.range())
@@ -10777,16 +10819,14 @@ impl Editor {
         range: Range<MultiBufferOffsetUtf16>,
         cx: &mut App,
     ) -> Vec<Range<MultiBufferOffsetUtf16>> {
-        let selections = self
-            .selections
-            .all::<MultiBufferOffsetUtf16>(&self.display_snapshot(cx));
+        let snapshot = self.display_snapshot(cx);
+        let selections = self.selections.all::<MultiBufferOffsetUtf16>(&snapshot);
         let newest_selection = selections
             .iter()
             .max_by_key(|selection| selection.id)
             .unwrap();
         let start_delta = range.start.0.0 as isize - newest_selection.start.0.0 as isize;
         let end_delta = range.end.0.0 as isize - newest_selection.end.0.0 as isize;
-        let snapshot = self.buffer.read(cx).read(cx);
         selections
             .into_iter()
             .map(|mut selection| {
@@ -10877,9 +10917,10 @@ impl Editor {
             highlight: Option<&'a str>,
         }
 
-        let snapshot = self.buffer.read(cx).snapshot(cx);
-        let mut selection = self.selections.newest::<Point>(&self.display_snapshot(cx));
-        let max_point = snapshot.max_point();
+        let snapshot = self.display_snapshot(cx);
+        let buffer_snapshot = &snapshot.buffer;
+        let mut selection = self.selections.newest::<Point>(&snapshot);
+        let max_point = buffer_snapshot.max_point();
 
         let range = if self.selections.line_mode() {
             selection.start = Point::new(selection.start.row, 0);
@@ -10892,7 +10933,7 @@ impl Editor {
             selection.range()
         };
 
-        let chunks = snapshot.chunks(
+        let chunks = buffer_snapshot.chunks(
             range,
             LanguageAwareStyling {
                 tree_sitter: true,
@@ -11222,10 +11263,6 @@ impl Editor {
         }
     }
 
-    pub fn wait_for_diff_to_load(&self) -> Option<Shared<Task<()>>> {
-        self.load_diff_task.clone()
-    }
-
     fn read_metadata_from_db(
         &mut self,
         item_id: u64,
@@ -11419,6 +11456,110 @@ impl Editor {
         self.refresh_document_symbols(for_buffer, cx);
     }
 
+    fn lsp_data_buffers(
+        &self,
+        for_buffer: Option<BufferId>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Entity<Buffer>> {
+        self.visible_buffers(cx)
+            .into_iter()
+            .filter(|buffer| self.is_lsp_relevant(buffer.read(cx).file(), cx))
+            .chain(for_buffer.and_then(|buffer_id| self.buffer.read(cx).buffer(buffer_id)))
+            .filter(|buffer| {
+                let buffer_id = buffer.read(cx).remote_id();
+                for_buffer.is_none_or(|for_buffer| for_buffer == buffer_id)
+                    && self.registered_buffers.contains_key(&buffer_id)
+            })
+            .unique_by(|buffer| buffer.read(cx).remote_id())
+            .collect()
+    }
+
+    fn is_buffer_visible(&self, buffer_id: BufferId, cx: &mut Context<Self>) -> bool {
+        self.buffer.read(cx).is_singleton()
+            || self
+                .visible_buffers(cx)
+                .iter()
+                .any(|buffer| buffer.read(cx).remote_id() == buffer_id)
+    }
+
+    fn spawn_lsp_data_tasks(
+        &mut self,
+        kind: LspDataKind,
+        for_buffer: Option<BufferId>,
+        buffers: Vec<Entity<Buffer>>,
+        cx: &mut Context<Self>,
+        spawn: impl Fn(Entity<Buffer>, &mut Context<Self>) -> Task<()>,
+    ) {
+        let Some(buffer_id) = for_buffer else {
+            self.clear_lsp_data_tasks(kind);
+            for buffer in buffers {
+                let buffer_id = buffer.read(cx).remote_id();
+                let task = spawn(buffer, cx).shared();
+                self.insert_lsp_data_task(kind, buffer_id, task);
+            }
+            return;
+        };
+
+        if let Some(tasks) = self.lsp_data_tasks.get_mut(&buffer_id) {
+            tasks.remove(&kind);
+        }
+        if self
+            .offscreen_lsp_data_tasks
+            .get(&kind)
+            .is_some_and(|(task_buffer_id, _)| *task_buffer_id == buffer_id)
+        {
+            self.offscreen_lsp_data_tasks.remove(&kind);
+        }
+        let is_visible = self.is_buffer_visible(buffer_id, cx);
+        for buffer in buffers {
+            let task = spawn(buffer, cx);
+            if is_visible {
+                self.insert_lsp_data_task(kind, buffer_id, task.shared());
+            } else {
+                self.offscreen_lsp_data_tasks
+                    .insert(kind, (buffer_id, task));
+            }
+        }
+    }
+
+    fn insert_lsp_data_task(
+        &mut self,
+        kind: LspDataKind,
+        buffer_id: BufferId,
+        task: Shared<Task<()>>,
+    ) {
+        self.lsp_data_tasks
+            .entry(buffer_id)
+            .or_default()
+            .insert(kind, task);
+    }
+
+    fn clear_lsp_data_tasks(&mut self, kind: LspDataKind) {
+        for tasks in self.lsp_data_tasks.values_mut() {
+            tasks.remove(&kind);
+        }
+        self.offscreen_lsp_data_tasks.remove(&kind);
+    }
+
+    fn remove_invalid_lsp_data(
+        &mut self,
+        buffer_ids: &[BufferId],
+        buffers_removed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        for buffer_id in buffer_ids {
+            if snapshot.buffer_for_id(*buffer_id).is_none() {
+                self.lsp_data_tasks.remove(buffer_id);
+                self.offscreen_lsp_data_tasks
+                    .retain(|_, (task_buffer_id, _)| task_buffer_id != buffer_id);
+            }
+        }
+        self.remove_invalid_code_lenses(buffer_ids, buffers_removed, &snapshot, cx);
+        self.remove_invalid_inline_diagnostics(buffer_ids, buffers_removed, &snapshot, cx);
+        self.remove_invalid_document_colors(buffer_ids, buffers_removed, &snapshot, cx);
+    }
+
     fn is_eligible_for_language_detection(buffer: &Buffer) -> bool {
         buffer.file().is_none()
             && buffer.content_language_detection_enabled()
@@ -11550,7 +11691,7 @@ impl Editor {
             inlay_hints_style: make_inlay_hints_style(cx),
             edit_prediction_styles: make_suggestion_styles(cx),
             unnecessary_code_fade: settings.unnecessary_code_fade,
-            show_underlines: self.diagnostics_enabled(),
+            show_underlines: !self.mode.is_minimap(),
         }
     }
 
@@ -11864,6 +12005,15 @@ pub trait SemanticsProvider {
         cx: &mut App,
     ) -> Option<Task<Option<Vec<project::Hover>>>>;
 
+    fn debugger_hover(
+        &self,
+        _buffer: &Entity<Buffer>,
+        _position: text::Anchor,
+        _cx: &mut App,
+    ) -> Option<Task<Option<project::DebuggerHover>>> {
+        None
+    }
+
     fn inline_values(
         &self,
         buffer_handle: Entity<Buffer>,
@@ -11940,6 +12090,18 @@ impl SemanticsProvider for WeakEntity<Project> {
     ) -> Option<Task<Option<Vec<project::Hover>>>> {
         self.update(cx, |project, cx| project.hover(buffer, position, cx))
             .ok()
+    }
+
+    fn debugger_hover(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: text::Anchor,
+        cx: &mut App,
+    ) -> Option<Task<Option<project::DebuggerHover>>> {
+        self.update(cx, |project, cx| {
+            project.debugger_hover(buffer, position, cx)
+        })
+        .ok()
     }
 
     fn document_highlights(
@@ -12401,11 +12563,10 @@ impl EditorSnapshot {
                 self.git_blame_gutter_max_author_length
                     .map(|max_author_length| {
                         let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
-                        const MAX_RELATIVE_TIMESTAMP: &str = "2 years, 11 months ago";
 
                         let max_char_count = max_author_length.min(renderer.max_author_length())
                             + ::git::SHORT_SHA_LENGTH
-                            + MAX_RELATIVE_TIMESTAMP.len();
+                            + renderer.max_timestamp_width(cx);
 
                         ch_advance * max_char_count
                             + renderer.blame_entry_non_text_width(window, cx)

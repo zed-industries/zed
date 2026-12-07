@@ -199,16 +199,13 @@ impl AsyncApp {
     pub fn open_window<V>(
         &self,
         options: crate::WindowOptions,
-        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
-    ) -> Result<WindowHandle<V>>
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Task<Result<WindowHandle<V>>>
     where
         V: 'static + Render,
     {
         let app = self.app();
         let mut lock = app.borrow_mut();
-        if lock.quitting {
-            bail!("app is quitting");
-        }
         lock.open_window(options, build_root_view)
     }
 
@@ -312,6 +309,7 @@ impl AsyncWindowContext {
 
     /// A convenience method for [`App::update_window`].
     #[inline(always)]
+    #[track_caller]
     pub fn update<R>(&mut self, update: impl FnOnce(&mut Window, &mut App) -> R) -> Result<R> {
         self.app
             .update_window(self.window, |_, window, cx| update(window, cx))
@@ -319,6 +317,7 @@ impl AsyncWindowContext {
 
     /// A convenience method for [`App::update_window`].
     #[inline(always)]
+    #[track_caller]
     pub fn update_root<R>(
         &mut self,
         update: impl FnOnce(AnyView, &mut Window, &mut App) -> R,

@@ -17,7 +17,7 @@ default = ["multithreaded"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_web builds on stable.
 multithreaded = ["gpui_web/multithreaded"]
-bench-support = ["gpui/bench-support", "gpui_macos/bench-support", "gpui_wgpu/bench-support"]
+bench-support = ["gpui/bench-support", "gpui_macos/bench-support", "gpui_wgpu/bench-support", "font-kit"]
 font-kit = ["gpui_macos/font-kit"]
 inspector = ["gpui/inspector"]
 test-support = ["gpui/test-support", "gpui_macos/test-support", "gpui_windows/test-support", "gpui_wgpu/test-support"]
@@ -25,6 +25,11 @@ screen-capture = ["gpui/screen-capture", "gpui_macos/screen-capture", "gpui_wind
 runtime_shaders = ["gpui_macos/runtime_shaders", "gpui_ios/runtime_shaders"]
 wayland = ["gpui_linux/wayland"]
 x11 = ["gpui_linux/x11"]
+
+[[bench]]
+name = "atlas_upload"
+harness = false
+required-features = ["bench-support"]
 
 [[bench]]
 name = "focus_cleanup"
@@ -39,6 +44,21 @@ required-features = ["bench-support"]
 
 [[bench]]
 name = "randomized_element_tree"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "primitives"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "dashboard_table"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "realistic_ui"
 harness = false
 required-features = ["bench-support"]
 
@@ -60,7 +80,7 @@ gpui_ios.workspace = true
 gpui_windows.workspace = true
 gpui = { workspace = true, features = ["windows-manifest"] }
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+[target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies]
 gpui_linux.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -1,19 +1,19 @@
-use std::{any::Any, fmt::Debug, ops::Not, time::Duration};
+use std::{any::Any, fmt::Debug, ops::Not, sync::Arc, time::Duration};
 use web_time::Instant;
 
 use gpui::{
-    Along, Anchor, AnyElement, App, AppContext as _, Axis as ScrollbarAxis, BorderStyle, Bounds,
-    ContentMask, Context, Corners, CursorStyle, DispatchPhase, Div, Edges, Element, ElementId,
-    Entity, EntityId, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InteractiveElement,
-    IntoElement, IsZero, LayoutId, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Position, Render, ScrollHandle, ScrollWheelEvent,
-    Size, Stateful, StatefulInteractiveElement, Style, StyleRefinement, Styled, Task,
+    Along, Anchor, App, AppContext as _, Axis as ScrollbarAxis, BorderStyle, Bounds, ContentMask,
+    Context, Corners, CursorStyle, DispatchPhase, Div, Edges, Element, ElementId, Entity, EntityId,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, IsZero,
+    LayoutId, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, Point, Position, Render, ScrollEvent, ScrollHandle, Size, Stateful,
+    StatefulInteractiveElement, Style, StyleRefinement, Styled, Subscription, Task,
     UniformListDecoration, UniformListScrollHandle, Window, ease_in_out, fill,
     prelude::FluentBuilder as _, px, quad, relative, size,
 };
 use gpui_util::ResultExt;
 use smallvec::SmallVec;
-use theme::ActiveTheme as _;
+use theme::{ActiveTheme as _, Theme};
 
 use std::ops::Range;
 
@@ -81,6 +81,7 @@ where
 {
     let element_id = config.id.take().unwrap_or_else(|| caller_location.into());
     let track_color = config.track_color;
+    let theme = config.theme.clone();
     let track_corner_radii = inner_corner_radii(parent_style, window.rem_size());
     let has_border = config.border;
     let reveal_policy = config.reveal_policy;
@@ -95,6 +96,7 @@ where
     state.update(cx, |state, cx| {
         state.0.update(cx, |state, _cx| {
             state.update_colors(track_color, has_border);
+            state.theme = theme;
             state.track_corner_radii = track_corner_radii;
             state.reveal_policy = reveal_policy;
         })
@@ -324,12 +326,15 @@ enum ShowBehavior {
 }
 
 impl ShowBehavior {
-    fn from_setting(setting: ShowScrollbar, cx: &mut App) -> Self {
+    fn from_setting(setting: ShowScrollbar, cx: &App) -> Self {
         match setting {
             ShowScrollbar::Never => Self::Never,
             ShowScrollbar::Auto => Self::Autohide,
             ShowScrollbar::System => {
-                if cx.default_global::<ScrollbarAutoHide>().should_hide() {
+                if cx
+                    .try_global::<ScrollbarAutoHide>()
+                    .is_some_and(ScrollbarAutoHide::should_hide)
+                {
                     Self::Autohide
                 } else {
                     Self::Always
@@ -352,8 +357,8 @@ impl ScrollAxes {
         T: Debug + Default + PartialEq + Clone,
     {
         match self {
-            Self::Horizontal => point.apply_along(ScrollbarAxis::Horizontal, |_| value),
-            Self::Vertical => point.apply_along(ScrollbarAxis::Vertical, |_| value),
+            Self::Horizontal => point.apply_along(ScrollbarAxis::Horizontal, |_| value.clone()),
+            Self::Vertical => point.apply_along(ScrollbarAxis::Vertical, |_| value.clone()),
             Self::Both => Point::new(value.clone(), value),
         }
     }
@@ -434,6 +439,7 @@ pub struct Scrollbars<T: ScrollableHandle = ScrollHandle> {
     style: Option<ScrollbarStyle>,
     reveal_policy: ScrollbarRevealPolicy,
     track_color: Option<Hsla>,
+    theme: Option<Arc<Theme>>,
     border: bool,
 }
 
@@ -462,6 +468,7 @@ impl Scrollbars {
             style: None,
             reveal_policy: ScrollbarRevealPolicy::default(),
             track_color: None,
+            theme: None,
             border: false,
         }
     }
@@ -502,6 +509,7 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
             visibility,
             get_visibility,
             track_color,
+            theme,
             border,
             style,
             reveal_policy,
@@ -514,6 +522,7 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
             tracked_entity: tracked_entity_id,
             visibility,
             track_color,
+            theme,
             border,
             get_visibility,
             style,
@@ -539,6 +548,11 @@ impl<ScrollHandle: ScrollableHandle> Scrollbars<ScrollHandle> {
     pub fn with_track_along(mut self, along: ScrollAxes, background_color: Hsla) -> Self {
         self.visibility = along.apply_to(self.visibility, ReservedSpace::Track);
         self.track_color = Some(background_color);
+        self
+    }
+
+    pub fn theme(mut self, theme: Arc<Theme>) -> Self {
+        self.theme = Some(theme);
         self
     }
 
@@ -671,14 +685,16 @@ struct TrackColors {
     has_border: bool,
 }
 
-pub fn on_new_scrollbars<T: gpui::Global>(cx: &mut App) {
-    cx.observe_new::<ScrollbarState>(|_, window, cx| {
-        if let Some(window) = window {
-            cx.observe_global_in::<T>(window, ScrollbarState::settings_changed)
-                .detach();
-        }
-    })
-    .detach();
+/// Lets scrollbars observe settings without `ui` depending on the settings crate.
+struct ScrollbarSettingsChanged;
+
+impl gpui::Global for ScrollbarSettingsChanged {}
+
+pub fn observe_scrollbar_settings<T: gpui::Global>(cx: &mut App) {
+    cx.observe_global::<T>(|cx| cx.set_global(ScrollbarSettingsChanged))
+        .detach();
+    cx.observe_global::<ScrollbarAutoHide>(|cx| cx.set_global(ScrollbarSettingsChanged))
+        .detach();
 }
 
 /// This is used to ensure notifies within the state do not notify the parent
@@ -695,6 +711,7 @@ struct ScrollbarState<T: ScrollableHandle = ScrollHandle> {
     get_visibility: fn(&App) -> ShowScrollbar,
     visibility: Point<ReservedSpace>,
     track_color: Option<TrackColors>,
+    theme: Option<Arc<Theme>>,
     track_corner_radii: Corners<Pixels>,
     reveal_policy: ScrollbarRevealPolicy,
     show_state: VisibilityState,
@@ -702,6 +719,7 @@ struct ScrollbarState<T: ScrollableHandle = ScrollHandle> {
     mouse_in_parent: bool,
     last_prepaint_state: Option<ScrollbarPrepaintState>,
     _auto_hide_task: Option<Task<()>>,
+    _settings_subscription: Subscription,
 }
 
 impl<T: ScrollableHandle> ScrollbarState<T> {
@@ -727,6 +745,7 @@ impl<T: ScrollableHandle> ScrollbarState<T> {
                 background: color,
                 has_border: config.border,
             }),
+            theme: config.theme,
             track_corner_radii,
             show_behavior,
             get_visibility: config.get_visibility,
@@ -736,23 +755,24 @@ impl<T: ScrollableHandle> ScrollbarState<T> {
             mouse_in_parent: true,
             last_prepaint_state: None,
             _auto_hide_task: None,
+            _settings_subscription: cx
+                .observe_global::<ScrollbarSettingsChanged>(Self::settings_changed),
         }
     }
 
-    fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn settings_changed(&mut self, cx: &mut Context<Self>) {
         self.set_show_behavior(
             ShowBehavior::from_setting((self.get_visibility)(cx), cx),
-            window,
             cx,
         );
     }
 
     /// Schedules a scrollbar auto hide if no auto hide is currently in progress yet.
-    fn schedule_auto_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn schedule_auto_hide(&mut self, cx: &mut Context<Self>) {
         if self._auto_hide_task.is_none() {
             self._auto_hide_task = (self.visible() && self.show_behavior == ShowBehavior::Autohide)
                 .then(|| {
-                    cx.spawn_in(window, async move |scrollbar_state, cx| {
+                    cx.spawn(async move |scrollbar_state, cx| {
                         cx.background_executor()
                             .timer(SCROLLBAR_HIDE_DELAY_INTERVAL)
                             .await;
@@ -769,23 +789,27 @@ impl<T: ScrollableHandle> ScrollbarState<T> {
         }
     }
 
-    fn show_scrollbars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let visibility = self.show_state.toggle_visible(self.show_behavior);
-        self.set_visibility(visibility, cx);
+    fn restart_auto_hide(&mut self, cx: &mut Context<Self>) {
         self._auto_hide_task.take();
-        self.schedule_auto_hide(window, cx);
+        self.schedule_auto_hide(cx);
     }
 
-    fn set_show_behavior(
-        &mut self,
-        behavior: ShowBehavior,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn show_scrollbars(&mut self, cx: &mut Context<Self>) {
+        let visibility = self.show_state.toggle_visible(self.show_behavior);
+        self.set_visibility(visibility, cx);
+        self.restart_auto_hide(cx);
+    }
+
+    fn set_show_behavior(&mut self, behavior: ShowBehavior, cx: &mut Context<Self>) {
         if self.show_behavior != behavior {
             self.show_behavior = behavior;
-            self.set_visibility(VisibilityState::from_behavior(behavior), cx);
-            self.schedule_auto_hide(window, cx);
+            let visibility = if behavior == ShowBehavior::Autohide && self.visible() {
+                self.show_state.clone()
+            } else {
+                VisibilityState::from_behavior(behavior)
+            };
+            self.set_visibility(visibility, cx);
+            self.restart_auto_hide(cx);
             cx.notify();
         }
     }
@@ -840,14 +864,8 @@ impl<T: ScrollableHandle> ScrollbarState<T> {
         self.thumb_state.is_dragging()
     }
 
-    fn set_dragging(
-        &mut self,
-        axis: ScrollbarAxis,
-        drag_offset: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_thumb_state(ThumbState::Dragging(axis, drag_offset), window, cx);
+    fn set_dragging(&mut self, axis: ScrollbarAxis, drag_offset: Pixels, cx: &mut Context<Self>) {
+        self.set_thumb_state(ThumbState::Dragging(axis, drag_offset), cx);
         self.scroll_handle().drag_started();
     }
 
@@ -869,15 +887,14 @@ impl<T: ScrollableHandle> ScrollbarState<T> {
             } else {
                 ThumbState::Inactive
             },
-            window,
             cx,
         );
     }
 
-    fn set_thumb_state(&mut self, state: ThumbState, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_thumb_state(&mut self, state: ThumbState, cx: &mut Context<Self>) {
         if self.thumb_state != state {
             if state == ThumbState::Inactive {
-                self.schedule_auto_hide(window, cx);
+                self.schedule_auto_hide(cx);
             } else {
                 self.set_visibility(self.show_state.toggle_visible(self.show_behavior), cx);
                 self._auto_hide_task.take();
@@ -1007,11 +1024,6 @@ impl ThumbState {
 }
 
 impl ScrollableHandle for UniformListScrollHandle {
-    #[inline(never)]
-    fn into_scrollbar_element(element: ScrollbarElement<Self>) -> AnyElement {
-        element.into_any()
-    }
-
     fn max_offset(&self) -> Point<Pixels> {
         self.0.borrow().base_handle.max_offset()
     }
@@ -1030,11 +1042,6 @@ impl ScrollableHandle for UniformListScrollHandle {
 }
 
 impl ScrollableHandle for ListState {
-    #[inline(never)]
-    fn into_scrollbar_element(element: ScrollbarElement<Self>) -> AnyElement {
-        element.into_any()
-    }
-
     fn max_offset(&self) -> Point<Pixels> {
         self.max_offset_for_scrollbar()
     }
@@ -1061,11 +1068,6 @@ impl ScrollableHandle for ListState {
 }
 
 impl ScrollableHandle for ScrollHandle {
-    #[inline(never)]
-    fn into_scrollbar_element(element: ScrollbarElement<Self>) -> AnyElement {
-        element.into_any()
-    }
-
     fn max_offset(&self) -> Point<Pixels> {
         self.max_offset()
     }
@@ -1084,10 +1086,6 @@ impl ScrollableHandle for ScrollHandle {
 }
 
 pub trait ScrollableHandle: 'static + Any + Sized + Clone {
-    fn into_scrollbar_element(element: ScrollbarElement<Self>) -> AnyElement {
-        element.into_any()
-    }
-
     fn max_offset(&self) -> Point<Pixels>;
     fn set_offset(&self, point: Point<Pixels>);
     fn offset(&self) -> Point<Pixels>;
@@ -1391,8 +1389,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                 scrollbar_state.reveal_policy,
             )
         }) {
-            self.state
-                .update(cx, |state, cx| state.show_scrollbars(window, cx));
+            self.state.update(cx, |state, cx| state.show_scrollbars(cx));
         }
 
         prepaint_state.map(|state| {
@@ -1466,12 +1463,11 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
 
         let bounds = Bounds::new(self.origin + origin, size);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            let colors = cx.theme().colors();
-
             let capture_phase;
 
             if self.state.read(cx).visible() {
                 let state = self.state.read(cx);
+                let colors = state.theme.as_ref().unwrap_or_else(|| cx.theme()).colors();
                 let thumb_state = &state.thumb_state;
                 let style = state.style;
                 let track_corner_radii = state.track_corner_radii;
@@ -1504,7 +1500,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
 
                     let blend_color = track_config
                         .as_ref()
-                        .map(|(_, colors)| colors.background)
+                        .map(|(_, track_colors)| track_colors.background)
                         .unwrap_or(colors.surface_background);
 
                     let blending_color = if hovered || reserved_space.needs_scroll_track() {
@@ -1519,10 +1515,10 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                         thumb_color.fade_out(fade);
                     }
 
-                    if let Some((track_bounds, colors)) = track_config {
-                        let has_border = colors.has_border;
+                    if let Some((track_bounds, track_colors)) = track_config {
+                        let has_border = track_colors.has_border;
 
-                        let mut track_color = colors.background;
+                        let mut track_color = track_colors.background;
                         if let Some(fade) = autohide_fade
                             && !has_border
                         {
@@ -1591,7 +1587,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                                         ..Default::default()
                                     },
                                 },
-                                cx.theme().colors().border_variant.opacity(0.6),
+                                colors.border_variant.opacity(0.6),
                                 BorderStyle::Solid,
                             ));
                         }
@@ -1627,7 +1623,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
             window.on_mouse_event({
                 let state = self.state.clone();
 
-                move |event: &MouseDownEvent, phase, window, cx| {
+                move |event: &MouseDownEvent, phase, _, cx| {
                     state.update(cx, |state, cx| {
                         let Some(scrollbar_layout) = (phase == capture_phase
                             && event.button == MouseButton::Left)
@@ -1644,7 +1640,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                         if thumb_bounds.contains(&event.position) {
                             let offset =
                                 event.position.along(*axis) - thumb_bounds.origin.along(*axis);
-                            state.set_dragging(*axis, offset, window, cx);
+                            state.set_dragging(*axis, offset, cx);
                         } else {
                             let scroll_handle = state.scroll_handle();
                             let click_offset = scrollbar_layout.compute_click_offset(
@@ -1666,7 +1662,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
             window.on_mouse_event({
                 let state = self.state.clone();
 
-                move |event: &ScrollWheelEvent, phase, window, cx| {
+                move |event: &ScrollEvent, phase, window, cx| {
                     state.update(cx, |state, cx| {
                         if phase.capture() && state.parent_hovered(window) {
                             state.update_hovered_thumb(&event.position, window, cx)
@@ -1706,7 +1702,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                                     if event.pressed_button.is_none() =>
                                 {
                                     if matches!(hover, ParentHoverEvent::Entered) {
-                                        state.show_scrollbars(window, cx);
+                                        state.show_scrollbars(cx);
                                     }
                                     state.update_hovered_thumb(&event.position, window, cx);
                                     if state.thumb_state != ThumbState::Inactive {
@@ -1714,7 +1710,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                                     }
                                 }
                                 ParentHoverEvent::Exited => {
-                                    state.set_thumb_state(ThumbState::Inactive, window, cx);
+                                    state.set_thumb_state(ThumbState::Inactive, cx);
                                 }
                                 _ => {}
                             }
@@ -1736,7 +1732,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                         }
 
                         if !state.parent_hovered(window) {
-                            state.schedule_auto_hide(window, cx);
+                            state.schedule_auto_hide(cx);
                             return;
                         }
 
@@ -1748,22 +1744,83 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
     }
 }
 
-impl<T: ScrollableHandle> IntoElement for ScrollbarElement<T> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-
-    fn into_any_element(self) -> AnyElement {
-        T::into_scrollbar_element(self)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::point;
+    use gpui::{TestAppContext, point};
+
+    struct TestScrollbarSetting(ShowScrollbar);
+
+    impl gpui::Global for TestScrollbarSetting {}
+
+    fn new_scrollbar_state(
+        setting: ShowScrollbar,
+        cx: &mut TestAppContext,
+    ) -> Entity<ScrollbarState<UniformListScrollHandle>> {
+        cx.update(|cx| {
+            cx.set_global(TestScrollbarSetting(setting));
+            observe_scrollbar_settings::<TestScrollbarSetting>(cx);
+        });
+        cx.new(|cx| {
+            ScrollbarState::new_from_config(
+                Scrollbars::new_with_setting(ScrollAxes::Both, |cx| {
+                    cx.global::<TestScrollbarSetting>().0
+                })
+                .tracked_scroll_handle(&UniformListScrollHandle::new()),
+                Corners::default(),
+                cx.entity_id(),
+                cx,
+            )
+        })
+    }
+
+    #[gpui::test]
+    fn test_settings_change_updates_scrollbar_with_custom_handle(cx: &mut TestAppContext) {
+        let state = new_scrollbar_state(ShowScrollbar::Always, cx);
+        cx.update(|cx| cx.set_global(TestScrollbarSetting(ShowScrollbar::Never)));
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.show_state, VisibilityState::Disabled);
+        });
+    }
+
+    #[gpui::test]
+    fn test_switching_to_auto_keeps_visible_scrollbar(cx: &mut TestAppContext) {
+        let state = new_scrollbar_state(ShowScrollbar::Always, cx);
+        cx.update(|cx| cx.set_global(TestScrollbarSetting(ShowScrollbar::Auto)));
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.show_state, VisibilityState::Visible);
+        });
+
+        cx.executor().advance_clock(SCROLLBAR_HIDE_DELAY_INTERVAL);
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.show_state, VisibilityState::for_autohide());
+        });
+    }
+
+    #[gpui::test]
+    fn test_settings_change_cancels_pending_auto_hide(cx: &mut TestAppContext) {
+        let state = new_scrollbar_state(ShowScrollbar::Auto, cx);
+        state.update(cx, |state, cx| state.schedule_auto_hide(cx));
+
+        cx.update(|cx| cx.set_global(TestScrollbarSetting(ShowScrollbar::Always)));
+        cx.executor().advance_clock(SCROLLBAR_HIDE_DELAY_INTERVAL);
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.show_state, VisibilityState::Visible);
+        });
+    }
+
+    #[gpui::test]
+    fn test_auto_hide_change_updates_system_scrollbar(cx: &mut TestAppContext) {
+        let state = new_scrollbar_state(ShowScrollbar::System, cx);
+        state.read_with(cx, |state, _| {
+            assert!(state.show_behavior == ShowBehavior::Always);
+        });
+
+        cx.update(|cx| cx.set_global(ScrollbarAutoHide(true)));
+        state.read_with(cx, |state, _| {
+            assert!(state.show_behavior == ShowBehavior::Autohide);
+        });
+    }
 
     #[test]
     fn default_reveal_policy_reveals_for_content_changes() {
@@ -1834,5 +1891,68 @@ mod tests {
         };
 
         assert!(current.changed_independently_of_content(previous, ScrollbarAxis::Vertical));
+    }
+
+    #[gpui::test]
+    fn test_custom_theme_applies_to_track_border(cx: &mut TestAppContext) {
+        let custom_border_variant = gpui::red();
+        let custom_theme = cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+
+            let mut custom_theme = cx.theme().as_ref().clone();
+            assert_ne!(custom_theme.colors().border_variant, custom_border_variant);
+            custom_theme.styles.colors.border_variant = custom_border_variant;
+            Arc::new(custom_theme)
+        });
+
+        struct BorderedScrollbarView {
+            scroll_handle: ScrollHandle,
+            theme: Arc<Theme>,
+        }
+
+        impl Render for BorderedScrollbarView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let track_bg = self.theme.colors().editor_background;
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .size(px(100.))
+                    .custom_scrollbars(
+                        Scrollbars::always_visible(ScrollAxes::Vertical)
+                            .tracked_scroll_handle(&self.scroll_handle)
+                            .theme(self.theme.clone())
+                            .with_stable_track_along(ScrollAxes::Vertical, track_bg),
+                        window,
+                        cx,
+                    )
+                    .child(
+                        gpui::div()
+                            .id("scroll-body")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .child(gpui::div().h(px(400.)).w_full()),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| BorderedScrollbarView {
+            scroll_handle: ScrollHandle::new(),
+            theme: custom_theme,
+        });
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        cx.update(|window, _| {
+            let border_colors = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| !quad.border_color.is_transparent())
+                .map(|quad| quad.border_color)
+                .collect::<Vec<_>>();
+            assert_eq!(border_colors, [custom_border_variant.opacity(0.6)]);
+        });
     }
 }

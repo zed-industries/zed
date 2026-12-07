@@ -44,13 +44,14 @@ use git::{Oid, blame::BlameEntry, commit::ParsedCommitMessage};
 use gpui::{
     Action, Along, AnyElement, App, AppContext, AvailableSpace, Axis as ScrollbarAxis, BorderStyle,
     Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Edges,
-    Element, ElementInputHandler, Entity, Focusable as _, Font, FontId, FontWeight,
+    Element, ElementInputHandler, Entity, EntityId, Focusable as _, Font, FontId, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, IsZero,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
     ParentElement, Pixels, ScaledPixels, ScrollHandle, ShapedLine, SharedString, Size,
     StatefulInteractiveElement, Style, Styled, StyledText, TaskExt, TextAlign, TextRun,
-    TextStyleRefinement, UnderlineStyle, WeakEntity, Window, div, fill, outline, pattern_slash,
-    point, px, quad, relative, size, solid_background, transparent_black, underline_y_offset,
+    TextStyleRefinement, UnderlineStyle, WeakEntity, Window, WindowBackgroundAppearance, div, fill,
+    outline, pattern_slash, point, px, quad, relative, size, solid_background, transparent_black,
+    underline_y_offset,
 };
 use itertools::Itertools;
 use language::{
@@ -409,6 +410,10 @@ impl EditorElement {
         register_action(editor, window, Editor::select_page_up);
         register_action(editor, window, Editor::cancel);
         register_action(editor, window, Editor::blame_hover);
+        register_action(editor, window, Editor::debugger_hover_expand_selected);
+        register_action(editor, window, Editor::debugger_hover_collapse_selected);
+        register_action(editor, window, Editor::debugger_hover_select_next);
+        register_action(editor, window, Editor::debugger_hover_select_previous);
         register_action(editor, window, Editor::next_snippet_tabstop);
         register_action(editor, window, Editor::previous_snippet_tabstop);
         register_action(editor, window, Editor::copy);
@@ -579,6 +584,7 @@ impl EditorElement {
         register_action(editor, window, Editor::fold_at_level_7);
         register_action(editor, window, Editor::fold_at_level_8);
         register_action(editor, window, Editor::fold_at_level_9);
+        register_action(editor, window, Editor::fold_at_current_indentation_level);
         register_action(editor, window, Editor::fold_all);
         register_action(editor, window, Editor::fold_function_bodies);
         register_action(editor, window, Editor::fold_recursive);
@@ -925,7 +931,7 @@ impl EditorElement {
         editor_with_selections.update(cx, |editor, cx| {
             if editor.show_local_selections {
                 let mut layouts = Vec::new();
-                let newest = editor.selections.newest(&editor.display_snapshot(cx));
+                let newest = editor.selections.newest(&snapshot.display_snapshot);
                 for selection in local_selections.iter().cloned() {
                     let is_empty = selection.start == selection.end;
                     let is_newest = selection == newest;
@@ -1089,48 +1095,71 @@ impl EditorElement {
         (selections, active_rows, newest_selection_head)
     }
 
-    fn collect_cursors(
+    fn collect_scrollbar_cursors(
         &self,
         snapshot: &EditorSnapshot,
-        cx: &mut App,
-    ) -> Vec<(DisplayPoint, Hsla)> {
+        visible_row_range: &Range<DisplayRow>,
+        cx: &App,
+    ) -> ScrollbarCursors {
+        const MARKER_LIMIT: usize = 100;
+
         let editor = self.editor.read(cx);
-        let mut cursors = Vec::new();
+        let mut remote_heads = Vec::new();
         let mut skip_local = false;
-        let mut add_cursor = |anchor: Anchor, color| {
-            cursors.push((anchor.to_display_point(&snapshot.display_snapshot), color));
-        };
-        // Remote cursors
         if let Some(collaboration_hub) = &editor.collaboration_hub {
             for remote_selection in snapshot.remote_selections_in_range(
                 &(Anchor::Min..Anchor::Max),
                 collaboration_hub.deref(),
                 cx,
             ) {
-                add_cursor(
+                remote_heads.push((
                     remote_selection.selection.head(),
                     remote_selection.color.cursor,
-                );
+                ));
                 if Some(remote_selection.collaborator_id) == editor.leader_id {
                     skip_local = true;
                 }
             }
         }
-        // Local cursors
-        if !skip_local {
-            let color = cx.theme().players().local().cursor;
-            editor
-                .selections
-                .disjoint_anchors()
-                .iter()
-                .for_each(|selection| {
-                    add_cursor(selection.head(), color);
-                });
-            if let Some(ref selection) = editor.selections.pending_anchor() {
-                add_cursor(selection.head(), color);
+
+        let local_color = cx.theme().players().local().cursor;
+        let (local_selections, pending_selection) = if skip_local {
+            (&[][..], None)
+        } else {
+            (
+                editor.selections.disjoint_anchors(),
+                editor.selections.pending_anchor(),
+            )
+        };
+        let cursor_count =
+            remote_heads.len() + local_selections.len() + usize::from(pending_selection.is_some());
+        let mut cursors = remote_heads
+            .into_iter()
+            .chain(
+                local_selections
+                    .iter()
+                    .chain(pending_selection)
+                    .map(|selection| (selection.head(), local_color)),
+            )
+            .map(|(head, color)| (head.to_display_point(&snapshot.display_snapshot), color));
+        let is_non_visible =
+            |(position, _): &(DisplayPoint, Hsla)| !visible_row_range.contains(&position.row());
+
+        if cursor_count > MARKER_LIMIT {
+            // No markers are drawn past the limit, so resolving a position per cursor would be
+            // wasted. Resolve only until one turns out to be out of sight.
+            ScrollbarCursors {
+                markers: Vec::new(),
+                any_non_visible: cursors.any(|cursor| is_non_visible(&cursor)),
+            }
+        } else {
+            let markers = cursors.collect::<Vec<_>>();
+            let any_non_visible = markers.iter().any(is_non_visible);
+            ScrollbarCursors {
+                markers,
+                any_non_visible,
             }
         }
-        cursors
     }
 
     fn layout_visible_cursors(
@@ -1151,14 +1180,16 @@ impl EditorElement {
         redacted_ranges: &[Range<DisplayPoint>],
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<CursorLayout> {
+    ) -> (Vec<CursorLayout>, Vec<(DisplayRow, Bounds<Pixels>)>) {
         let mut autoscroll_bounds = None;
+        let mut own_cursor_bounds = Vec::new();
         let cursor_layouts = self.editor.update(cx, |editor, cx| {
             let mut cursors = Vec::new();
             let mut handled_animation_cursors = HashSet::default();
             let mut request_animation_frame = false;
 
             let show_local_cursors = editor.show_local_cursors(window, cx);
+            let is_focused = editor.is_focused(window);
             let animation_settings = EditorSettings::get_global(cx).cursor_animation;
             let animation_enabled = animation_settings.enabled && !cx.reduce_motion();
             let animation_context = animation_enabled.then(|| {
@@ -1196,7 +1227,7 @@ impl EditorElement {
                     let cursor_position = selection.head;
 
                     let in_range = visible_display_row_range.contains(&cursor_position.row());
-                    if (selection.is_local && !show_local_cursors)
+                    if (selection.is_local && !is_focused)
                         || !in_range
                         || row_block_types.get(&cursor_position.row()) == Some(&true)
                     {
@@ -1286,6 +1317,26 @@ impl EditorElement {
                     let y = ((cursor_position.row().as_f64() - scroll_position.y)
                         * ScrollPixelOffset::from(line_height))
                     .into();
+                    let mut cursor = CursorLayout {
+                        color: player_color.cursor,
+                        block_width,
+                        origin: point(x, y),
+                        line_height,
+                        shape: selection.cursor_shape,
+                        block_text,
+                        cursor_name: None,
+                        animated_corners: None,
+                    };
+                    // While following, the editor's newest cursor mirrors the leader's and
+                    // isn't local. Cursors are recorded even while blinked off, so that
+                    // what avoids them doesn't flicker with the blink.
+                    if selection.is_local || selection.is_newest {
+                        own_cursor_bounds
+                            .push((cursor_position.row(), cursor.bounds(content_origin)));
+                    }
+                    if selection.is_local && !show_local_cursors {
+                        continue;
+                    }
                     if selection.is_newest {
                         editor.pixel_position_of_newest_cursor = Some(point(
                             text_hitbox.origin.x + x + block_width / 2.,
@@ -1321,16 +1372,6 @@ impl EditorElement {
                         }
                     }
 
-                    let mut cursor = CursorLayout {
-                        color: player_color.cursor,
-                        block_width,
-                        origin: point(x, y),
-                        line_height,
-                        shape: selection.cursor_shape,
-                        block_text,
-                        cursor_name: None,
-                        animated_corners: None,
-                    };
                     let cursor_name = selection.user_name.clone().map(|name| CursorName {
                         string: name,
                         color: self.style.background,
@@ -1380,7 +1421,7 @@ impl EditorElement {
             window.request_autoscroll(bounds);
         }
 
-        cursor_layouts
+        (cursor_layouts, own_cursor_bounds)
     }
 
     fn layout_navigation_overlays(
@@ -1489,7 +1530,7 @@ impl EditorElement {
         scrollbar_layout_information: &ScrollbarLayoutInformation,
         content_offset: gpui::Point<Pixels>,
         scroll_position: gpui::Point<ScrollOffset>,
-        non_visible_cursors: bool,
+        visible_row_range: &Range<DisplayRow>,
         right_margin: Pixels,
         editor_width: Pixels,
         window: &mut Window,
@@ -1512,6 +1553,10 @@ impl EditorElement {
 
         let editor_settings = EditorSettings::get_global(cx);
         let scrollbar_settings = editor_settings.scrollbar;
+        // Collected lazily and shared by the visibility check and the markers, since finding
+        // remote cursors walks every excerpt.
+        let mut scrollbar_cursors = None;
+        let collect_cursors = || self.collect_scrollbar_cursors(snapshot, visible_row_range, cx);
         let show_scrollbars = match scrollbar_settings.show {
             ShowScrollbar::Auto => {
                 let editor = self.editor.read(cx);
@@ -1533,11 +1578,11 @@ impl EditorElement {
                 // Diagnostics
                 (is_singleton && scrollbar_settings.diagnostics != ScrollbarDiagnostics::None && snapshot.buffer_snapshot().has_diagnostics())
                 ||
-                // Cursors out of sight
-                non_visible_cursors
-                ||
                 // Scrollmanager
                 editor.scroll_manager.scrollbars_visible()
+                ||
+                // Cursors out of sight. Kept last, as it is the only check that resolves cursor positions.
+                (scrollbar_settings.cursors && scrollbar_cursors.get_or_insert_with(collect_cursors).any_non_visible)
             }
             ShowScrollbar::System => self.editor.read(cx).scroll_manager.scrollbars_visible(),
             ShowScrollbar::Always => true,
@@ -1555,7 +1600,7 @@ impl EditorElement {
             .then_some(content_offset)
             .unwrap_or_default();
 
-        Some(EditorScrollbars::from_scrollbar_axes(
+        let mut scrollbars = EditorScrollbars::from_scrollbar_axes(
             ScrollbarAxes {
                 horizontal: scrollbar_settings.axes.horizontal
                     && self.editor.read(cx).show_scrollbars.horizontal,
@@ -1571,7 +1616,11 @@ impl EditorElement {
             show_scrollbars,
             self.editor.read(cx).scroll_manager.active_scrollbar_state(),
             window,
-        ))
+        );
+        if scrollbar_settings.cursors && scrollbars.visible && scrollbars.vertical.is_some() {
+            scrollbars.cursor_markers = scrollbar_cursors.unwrap_or_else(collect_cursors).markers;
+        }
+        Some(scrollbars)
     }
 
     fn layout_minimap(
@@ -3235,7 +3284,7 @@ impl EditorElement {
                 || snapshot.use_tree_sitter_for_syntax(rows.start, cx);
             let language_aware = LanguageAwareStyling {
                 tree_sitter: use_tree_sitter,
-                diagnostics: true,
+                diagnostics: snapshot.display_snapshot.diagnostics_visible(),
             };
             let chunks = snapshot.highlighted_chunks(rows.clone(), language_aware, style);
             LineWithInvisibles::from_chunks(
@@ -4455,7 +4504,7 @@ impl EditorElement {
             horizontal_offset: Pixels,
         }
 
-        let max_size = size(
+        let mut max_size = size(
             (120. * em_width) // Default size
                 .min(hitbox.size.width / 2.) // Shrink to half of the editor width
                 .max(MIN_POPOVER_CHARACTER_WIDTH * em_width), // Apply minimum width of 20 characters
@@ -4463,6 +4512,31 @@ impl EditorElement {
                 .min(hitbox.size.height / 2.) // Shrink to half of the editor height
                 .max(MIN_POPOVER_LINE_HEIGHT * line_height), // Apply minimum height of 4 lines
         );
+
+        let (is_single_debugger_hover, stable_debugger_hover_origin) = {
+            let editor = self.editor.read(cx);
+            (
+                editor.hover_state.is_single_debugger_hover(),
+                editor.hover_state.stable_debugger_hover_origin(),
+            )
+        };
+        if is_single_debugger_hover {
+            let available_height = stable_debugger_hover_origin
+                .map(|origin| {
+                    // Prefer scrolling below the existing origin to moving a row under the mouse.
+                    // After a resize, leave enough room for at least one row and its padding.
+                    (hitbox.bottom() - origin.y).max(line_height + px(10.))
+                })
+                .unwrap_or(hitbox.size.height)
+                .min(hitbox.size.height);
+            // The content container's limits exclude the popover's one-pixel border.
+            max_size.width = max_size
+                .width
+                .min((hitbox.size.width - px(2.)).max(Pixels::ZERO));
+            max_size.height = max_size
+                .height
+                .min((available_height - px(2.)).max(Pixels::ZERO));
+        }
 
         // Don't show hover popovers when context menu is open to avoid overlap
         let has_context_menu = self.editor.read(cx).mouse_context_menu.is_some();
@@ -4501,7 +4575,7 @@ impl EditorElement {
 
         let mut overall_height = Pixels::ZERO;
 
-        let measured_hover_popovers = hover_popovers
+        let mut measured_hover_popovers = hover_popovers
             .into_iter()
             .with_position()
             .map(|(position, mut hover_popover)| {
@@ -4605,9 +4679,9 @@ impl EditorElement {
             })
         };
 
-        let can_place_below = || {
+        let can_place_below = |popovers: &[MeasuredHoverPopover]| {
             let mut current_y = hovered_point.y + line_height;
-            measured_hover_popovers.iter().all(|popover| {
+            popovers.iter().all(|popover| {
                 let size = popover.size;
                 let popover_origin = point(hovered_point.x + popover.horizontal_offset, current_y);
                 let bounds = Bounds::new(popover_origin, size);
@@ -4616,10 +4690,45 @@ impl EditorElement {
             })
         };
 
+        if is_single_debugger_hover
+            && measured_hover_popovers.len() == 1
+            && let Some(popover) = measured_hover_popovers.pop()
+        {
+            let mut popover_origin = stable_debugger_hover_origin.unwrap_or_else(|| {
+                if can_place_below(std::slice::from_ref(&popover)) {
+                    point(
+                        hovered_point.x + popover.horizontal_offset,
+                        hovered_point.y + line_height,
+                    )
+                } else {
+                    point(
+                        hovered_point.x + popover.horizontal_offset,
+                        hovered_point.y - popover.size.height,
+                    )
+                }
+            });
+
+            // Preserve the origin while it fits, but keep expanded or resized hovers reachable.
+            popover_origin.x = popover_origin.x.clamp(
+                hitbox.left(),
+                (hitbox.right() - popover.size.width).max(hitbox.left()),
+            );
+            popover_origin.y = popover_origin.y.clamp(
+                hitbox.top(),
+                (hitbox.bottom() - popover.size.height).max(hitbox.top()),
+            );
+
+            window.defer_draw(popover.element, popover_origin, 2, None);
+            self.editor.update(cx, |editor, _| {
+                editor.hover_state.stable_debugger_hover_origin = Some(popover_origin);
+            });
+            return;
+        }
+
         if can_place_above {
             // try placing above hovered point
             place_popovers_above(hovered_point, measured_hover_popovers, window, cx);
-        } else if can_place_below() {
+        } else if can_place_below(&measured_hover_popovers) {
             // try placing below hovered point
             place_popovers_below(
                 hovered_point,
@@ -4705,6 +4814,10 @@ impl EditorElement {
         highlighted_ranges: &mut Vec<(Range<DisplayPoint>, Hsla)>,
         cx: &mut App,
     ) {
+        if display_hunks.is_empty() {
+            return;
+        }
+
         let colors = cx.theme().colors();
 
         let visible_start =
@@ -4761,14 +4874,17 @@ impl EditorElement {
 
     fn layout_diff_hunk_controls(
         &self,
+        snapshot: &EditorSnapshot,
         row_range: Range<DisplayRow>,
         row_infos: &[RowInfo],
         text_hitbox: &Hitbox,
         newest_cursor_row: Option<DisplayRow>,
+        own_cursor_bounds: &[(DisplayRow, Bounds<Pixels>)],
         line_height: Pixels,
         right_margin: Pixels,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
         sticky_header_height: Pixels,
+        horizontal_scrollbar_height: Pixels,
         display_hunks: &[(DisplayDiffHunk, Option<Hitbox>)],
         highlighted_rows: &BTreeMap<DisplayRow, LineHighlight>,
         editor: Entity<Editor>,
@@ -4777,12 +4893,22 @@ impl EditorElement {
     ) -> (Vec<AnyElement>, Vec<(DisplayRow, Bounds<Pixels>)>) {
         let diff_hunk_renderer = editor.read(cx).diff_hunk_renderer();
         let hovered_diff_hunk_row = editor.read(cx).hovered_diff_hunk_row;
-        let sticky_top = text_hitbox.bounds.top() + sticky_header_height;
+        let pixels_per_row = ScrollPixelOffset::from(line_height);
+        let scroll_top = scroll_pixel_position.y / pixels_per_row;
+        // The horizontal scrollbar is drawn over the bottom of the text.
+        let visible_height = text_hitbox.size.height - horizontal_scrollbar_height;
+        let visible_rows = scroll_top
+            + ScrollPixelOffset::from(sticky_header_height) / pixels_per_row
+            ..scroll_top + ScrollPixelOffset::from(visible_height) / pixels_per_row;
 
-        let mut controls = vec![];
-        let mut control_bounds = vec![];
+        let cursor_rows = own_cursor_bounds
+            .iter()
+            .map(|(row, _)| *row)
+            .collect::<Vec<_>>();
 
         let active_rows = [hovered_diff_hunk_row, newest_cursor_row];
+        let mut controls = vec![];
+        let mut control_bounds = vec![];
 
         for (hunk, _) in display_hunks {
             if let DisplayDiffHunk::Unfolded {
@@ -4801,11 +4927,17 @@ impl EditorElement {
                     // hunk is fully above the viewport
                     continue;
                 }
-                let row_ix = display_row_range.start.0.saturating_sub(row_range.start.0);
-                if row_infos
-                    .get(row_ix as usize)
-                    .and_then(|row_info| row_info.diff_status)
-                    .is_none()
+                // Only an expanded hunk has rows with a diff status, but a block inside it
+                // has none, so check every visible row.
+                let first_visible_row_ix =
+                    display_row_range.start.0.saturating_sub(row_range.start.0) as usize;
+                let visible_row_count = display_row_range.end.min(row_range.end).0
+                    - display_row_range.start.max(row_range.start).0;
+                if !row_infos
+                    .iter()
+                    .skip(first_visible_row_ix)
+                    .take(visible_row_count as usize)
+                    .any(|row_info| row_info.diff_status.is_some())
                 {
                     continue;
                 }
@@ -4830,31 +4962,47 @@ impl EditorElement {
                     .iter()
                     .any(|row| row.is_some_and(|row| display_row_range.contains(&row)))
                 {
-                    let hunk_start_y: Pixels = (display_row_range.start.as_f64()
-                        * ScrollPixelOffset::from(line_height)
-                        + ScrollPixelOffset::from(text_hitbox.bounds.top())
-                        - scroll_pixel_position.y)
-                        .into();
-
-                    let y: Pixels = if hunk_start_y >= sticky_top {
-                        hunk_start_y
-                    } else {
-                        let hunk_end_y: Pixels = hunk_start_y
-                            + (display_row_range.len() as f64
-                                * ScrollPixelOffset::from(line_height))
-                            .into();
-                        let max_y = hunk_end_y - line_height;
-                        sticky_top.min(max_y)
-                    };
-
-                    let mut element = diff_hunk_renderer.render_hunk_controls(
+                    let Some(hunk_controls) = diff_hunk_renderer.render_hunk_controls(
                         display_row_range.start.0,
                         status,
                         multi_buffer_range.clone(),
                         *is_created_file,
-                        line_height,
                         &editor,
                         window,
+                        cx,
+                    ) else {
+                        continue;
+                    };
+
+                    let previous_hunk_end = display_hunks
+                        .iter()
+                        .map(|(hunk, _)| hunk.end_row())
+                        .filter(|end_row| *end_row <= display_row_range.start)
+                        .max();
+                    let next_hunk_start = display_hunks
+                        .iter()
+                        .map(|(hunk, _)| hunk.start_row())
+                        .filter(|start_row| *start_row >= display_row_range.end)
+                        .min();
+                    let Some((top, attachment)) = diff_hunk_controls_placement(
+                        display_row_range.clone(),
+                        visible_rows.clone(),
+                        &cursor_rows,
+                        previous_hunk_end,
+                        next_hunk_start,
+                        |row| snapshot.is_block_line(row),
+                    ) else {
+                        continue;
+                    };
+                    let y: Pixels = (top * pixels_per_row
+                        + ScrollPixelOffset::from(text_hitbox.bounds.top())
+                        - scroll_pixel_position.y)
+                        .into();
+
+                    let mut element = render_diff_hunk_controls_container(
+                        hunk_controls,
+                        attachment,
+                        line_height,
                         cx,
                     );
                     let size =
@@ -4867,6 +5015,16 @@ impl EditorElement {
                     }
 
                     let bounds = Bounds::new(gpui::Point::new(x, y), size);
+
+                    // Hide the controls rather than cover the text being edited.
+                    if own_cursor_bounds.iter().any(|(row, cursor_bounds)| {
+                        diff_hunk_controls_overlap_row(top, *row)
+                            && cursor_bounds.left() < bounds.right()
+                            && bounds.left() < cursor_bounds.right()
+                    }) {
+                        continue;
+                    }
+
                     control_bounds.push((display_row_range.start, bounds));
 
                     window.with_absolute_element_offset(gpui::Point::new(x, y), |window| {
@@ -5019,7 +5177,7 @@ impl EditorElement {
     }
 
     fn paint_background(&self, layout: &EditorLayout, window: &mut Window, cx: &mut App) {
-        window.paint_layer(layout.hitbox.bounds, |window| {
+        window.paint_layer(|window| {
             let scroll_top = layout.position_map.scroll_position.y;
             let gutter_bg = cx.theme().colors().editor_gutter_background;
             window.paint_quad(fill(layout.gutter_hitbox.bounds, gutter_bg));
@@ -5342,7 +5500,7 @@ impl EditorElement {
         }
 
         let line_height = layout.position_map.line_height;
-        window.paint_layer(layout.gutter_hitbox.bounds, |window| {
+        window.paint_layer(|window| {
             for (hunk, hitbox) in &layout.display_hunks {
                 let hunk_to_paint = match hunk {
                     DisplayDiffHunk::Folded { .. } => {
@@ -5555,35 +5713,33 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.paint_layer(layout.gutter_hitbox.bounds, |window| {
-            window.with_element_namespace("crease_toggles", |window| {
-                for crease_toggle in layout.crease_toggles.iter_mut().flatten() {
-                    crease_toggle.paint(window, cx);
-                }
-            });
-
-            window.with_element_namespace("expand_toggles", |window| {
-                for (expand_toggle, _) in layout.expand_toggles.iter_mut().flatten() {
-                    expand_toggle.paint(window, cx);
-                }
-            });
-
-            for bookmark in layout.bookmarks.iter_mut() {
-                bookmark.paint(window, cx);
-            }
-
-            for breakpoint in layout.breakpoints.iter_mut() {
-                breakpoint.paint(window, cx);
-            }
-
-            for test_indicator in layout.test_indicators.iter_mut() {
-                test_indicator.paint(window, cx);
-            }
-
-            if let Some(diff_review_button) = layout.diff_review_button.as_mut() {
-                diff_review_button.paint(window, cx);
+        window.with_element_namespace("crease_toggles", |window| {
+            for crease_toggle in layout.crease_toggles.iter_mut().flatten() {
+                crease_toggle.paint(window, cx);
             }
         });
+
+        window.with_element_namespace("expand_toggles", |window| {
+            for (expand_toggle, _) in layout.expand_toggles.iter_mut().flatten() {
+                expand_toggle.paint(window, cx);
+            }
+        });
+
+        for bookmark in layout.bookmarks.iter_mut() {
+            bookmark.paint(window, cx);
+        }
+
+        for breakpoint in layout.breakpoints.iter_mut() {
+            breakpoint.paint(window, cx);
+        }
+
+        for test_indicator in layout.test_indicators.iter_mut() {
+            test_indicator.paint(window, cx);
+        }
+
+        if let Some(diff_review_button) = layout.diff_review_button.as_mut() {
+            diff_review_button.paint(window, cx);
+        }
     }
 
     fn paint_gutter_highlights(
@@ -5621,7 +5777,7 @@ impl EditorElement {
 
         let highlight_width = 0.275 * layout.position_map.line_height;
         let highlight_corner_radii = Corners::all(0.05 * layout.position_map.line_height);
-        window.paint_layer(layout.gutter_hitbox.bounds, |window| {
+        window.paint_layer(|window| {
             for (range, color) in &layout.highlighted_gutter_ranges {
                 let start_row = if range.start.row() < layout.visible_display_row_range.start {
                     layout.visible_display_row_range.start - DisplayRow(1)
@@ -5665,11 +5821,9 @@ impl EditorElement {
             return;
         };
 
-        window.paint_layer(layout.gutter_hitbox.bounds, |window| {
-            for mut blame_element in blamed_display_rows.into_iter() {
-                blame_element.paint(window, cx);
-            }
-        })
+        for mut blame_element in blamed_display_rows.into_iter() {
+            blame_element.paint(window, cx);
+        }
     }
 
     fn populate_point_diagnostics(
@@ -5678,7 +5832,7 @@ impl EditorElement {
         visible_rows: Range<DisplayRow>,
         line_layouts: &mut [LineWithInvisibles],
     ) {
-        if visible_rows.is_empty() {
+        if !snapshot.display_snapshot.diagnostics_visible() || visible_rows.is_empty() {
             return;
         }
 
@@ -5911,7 +6065,7 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> SmallVec<[Range<DisplayPoint>; 32]> {
-        window.paint_layer(layout.position_map.text_hitbox.bounds, |window| {
+        window.paint_layer(|window| {
             let mut invisible_display_ranges = SmallVec::<[Range<DisplayPoint>; 32]>::new();
             let line_end_overshoot = 0.15 * layout.position_map.line_height;
             for (range, color) in &layout.highlighted_ranges {
@@ -6008,7 +6162,7 @@ impl EditorElement {
         // A softer than perfect black
         let redaction_color = gpui::rgb(0x0e1111);
 
-        window.paint_layer(layout.position_map.text_hitbox.bounds, |window| {
+        window.paint_layer(|window| {
             for range in layout.redacted_ranges.iter() {
                 self.paint_highlighted_range(
                     range.clone(),
@@ -6086,9 +6240,11 @@ impl EditorElement {
     }
 
     fn paint_scrollbars(&mut self, layout: &mut EditorLayout, window: &mut Window, cx: &mut App) {
-        let Some(scrollbars_layout) = layout.scrollbars_layout.take() else {
+        let Some(mut scrollbars_layout) = layout.scrollbars_layout.take() else {
             return;
         };
+        // The mouse listeners below keep copies of the layout and never read the markers.
+        let cursor_markers = mem::take(&mut scrollbars_layout.cursor_markers);
         let any_scrollbar_dragged = self.editor.read(cx).scroll_manager.any_scrollbar_dragged();
 
         for (scrollbar_layout, axis) in scrollbars_layout.iter_scrollbars() {
@@ -6109,7 +6265,7 @@ impl EditorElement {
                     },
                 };
 
-                window.paint_layer(hitbox.bounds, |window| {
+                window.paint_layer(|window| {
                     window.paint_quad(quad(
                         hitbox.bounds,
                         Corners::default(),
@@ -6121,7 +6277,7 @@ impl EditorElement {
 
                     if axis == ScrollbarAxis::Vertical {
                         let fast_markers =
-                            self.collect_fast_scrollbar_markers(layout, scrollbar_layout, cx);
+                            self.collect_fast_scrollbar_markers(&cursor_markers, scrollbar_layout);
                         // Refresh slow scrollbar markers in the background. Below, we
                         // paint whatever markers have already been computed.
                         self.refresh_slow_scrollbar_markers(layout, scrollbar_layout, window, cx);
@@ -6310,16 +6466,10 @@ impl EditorElement {
 
     fn collect_fast_scrollbar_markers(
         &self,
-        layout: &EditorLayout,
+        cursor_markers: &[(DisplayPoint, Hsla)],
         scrollbar_layout: &ScrollbarLayout,
-        cx: &mut App,
     ) -> Vec<PaintQuad> {
-        const LIMIT: usize = 100;
-        if !EditorSettings::get_global(cx).scrollbar.cursors || layout.cursors.len() > LIMIT {
-            return vec![];
-        }
-        let cursor_ranges = layout
-            .cursors
+        let cursor_ranges = cursor_markers
             .iter()
             .map(|(point, color)| ColoredRange {
                 start: point.row(),
@@ -6612,9 +6762,7 @@ impl EditorElement {
 
     fn paint_inline_blame(&mut self, layout: &mut EditorLayout, window: &mut Window, cx: &mut App) {
         if let Some(mut blame_layout) = layout.inline_blame_layout.take() {
-            window.paint_layer(layout.position_map.text_hitbox.bounds, |window| {
-                blame_layout.element.paint(window, cx);
-            })
+            blame_layout.element.paint(window, cx);
         }
     }
 
@@ -6625,9 +6773,7 @@ impl EditorElement {
         cx: &mut App,
     ) {
         if let Some(mut inline_code_actions) = layout.inline_code_actions.take() {
-            window.paint_layer(layout.position_map.text_hitbox.bounds, |window| {
-                inline_code_actions.paint(window, cx);
-            })
+            inline_code_actions.paint(window, cx);
         }
     }
 
@@ -6647,54 +6793,48 @@ impl EditorElement {
             let minimap_hitbox = layout.thumb_layout.hitbox.clone();
             let dragging_minimap = self.editor.read(cx).scroll_manager.is_dragging_minimap();
 
-            window.paint_layer(layout.thumb_layout.hitbox.bounds, |window| {
-                window.with_element_namespace("minimap", |window| {
-                    layout.minimap.paint(window, cx);
-                    if let Some(thumb_bounds) = layout.thumb_layout.thumb_bounds {
-                        let minimap_thumb_color = match layout.thumb_layout.thumb_state {
-                            ScrollbarThumbState::Idle => {
-                                cx.theme().colors().minimap_thumb_background
-                            }
-                            ScrollbarThumbState::Hovered => {
-                                cx.theme().colors().minimap_thumb_hover_background
-                            }
-                            ScrollbarThumbState::Dragging => {
-                                cx.theme().colors().minimap_thumb_active_background
-                            }
-                        };
-                        let minimap_thumb_border = match layout.thumb_border_style {
-                            MinimapThumbBorder::Full => Edges::all(ScrollbarLayout::BORDER_WIDTH),
-                            MinimapThumbBorder::LeftOnly => Edges {
-                                left: ScrollbarLayout::BORDER_WIDTH,
-                                ..Default::default()
-                            },
-                            MinimapThumbBorder::LeftOpen => Edges {
-                                right: ScrollbarLayout::BORDER_WIDTH,
-                                top: ScrollbarLayout::BORDER_WIDTH,
-                                bottom: ScrollbarLayout::BORDER_WIDTH,
-                                ..Default::default()
-                            },
-                            MinimapThumbBorder::RightOpen => Edges {
-                                left: ScrollbarLayout::BORDER_WIDTH,
-                                top: ScrollbarLayout::BORDER_WIDTH,
-                                bottom: ScrollbarLayout::BORDER_WIDTH,
-                                ..Default::default()
-                            },
-                            MinimapThumbBorder::None => Default::default(),
-                        };
+            window.with_element_namespace("minimap", |window| {
+                layout.minimap.paint(window, cx);
+                if let Some(thumb_bounds) = layout.thumb_layout.thumb_bounds {
+                    let minimap_thumb_color = match layout.thumb_layout.thumb_state {
+                        ScrollbarThumbState::Idle => cx.theme().colors().minimap_thumb_background,
+                        ScrollbarThumbState::Hovered => {
+                            cx.theme().colors().minimap_thumb_hover_background
+                        }
+                        ScrollbarThumbState::Dragging => {
+                            cx.theme().colors().minimap_thumb_active_background
+                        }
+                    };
+                    let minimap_thumb_border = match layout.thumb_border_style {
+                        MinimapThumbBorder::Full => Edges::all(ScrollbarLayout::BORDER_WIDTH),
+                        MinimapThumbBorder::LeftOnly => Edges {
+                            left: ScrollbarLayout::BORDER_WIDTH,
+                            ..Default::default()
+                        },
+                        MinimapThumbBorder::LeftOpen => Edges {
+                            right: ScrollbarLayout::BORDER_WIDTH,
+                            top: ScrollbarLayout::BORDER_WIDTH,
+                            bottom: ScrollbarLayout::BORDER_WIDTH,
+                            ..Default::default()
+                        },
+                        MinimapThumbBorder::RightOpen => Edges {
+                            left: ScrollbarLayout::BORDER_WIDTH,
+                            top: ScrollbarLayout::BORDER_WIDTH,
+                            bottom: ScrollbarLayout::BORDER_WIDTH,
+                            ..Default::default()
+                        },
+                        MinimapThumbBorder::None => Default::default(),
+                    };
 
-                        window.paint_layer(minimap_hitbox.bounds, |window| {
-                            window.paint_quad(quad(
-                                thumb_bounds,
-                                Corners::default(),
-                                minimap_thumb_color,
-                                minimap_thumb_border,
-                                cx.theme().colors().minimap_thumb_border,
-                                BorderStyle::Solid,
-                            ));
-                        });
-                    }
-                });
+                    window.paint_quad(quad(
+                        thumb_bounds,
+                        Corners::default(),
+                        minimap_thumb_color,
+                        minimap_thumb_border,
+                        cx.theme().colors().minimap_thumb_border,
+                        BorderStyle::Solid,
+                    ));
+                }
             });
 
             if dragging_minimap {
@@ -7350,6 +7490,112 @@ fn render_blame_entry(
     )
 }
 
+/// Positions come from pixel arithmetic, so a smaller overlap with a row is a rounding error.
+const DIFF_HUNK_CONTROLS_ROW_TOLERANCE: f64 = 0.01;
+
+fn diff_hunk_controls_overlap_row(top: f64, row: DisplayRow) -> bool {
+    let row = row.as_f64();
+    top + DIFF_HUNK_CONTROLS_ROW_TOLERANCE < row + 1.
+        && row + DIFF_HUNK_CONTROLS_ROW_TOLERANCE < top + 1.
+}
+
+/// The edge of the hunk controls that sits flush against the hunk or viewport edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffHunkControlsAttachment {
+    Top,
+    Bottom,
+}
+
+fn render_diff_hunk_controls_container(
+    hunk_controls: AnyElement,
+    attachment: DiffHunkControlsAttachment,
+    line_height: Pixels,
+    cx: &App,
+) -> AnyElement {
+    // Drop shadows render as a dark halo on transparent windows.
+    let opaque_window =
+        cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque;
+
+    let mut container = h_flex()
+        .h(line_height)
+        .px_0p5()
+        .border_x_1()
+        .border_color(cx.theme().colors().border_variant)
+        .bg(cx.theme().colors().editor_background)
+        .block_mouse_except_scroll()
+        .map(|this| match attachment {
+            DiffHunkControlsAttachment::Top => this.border_b_1().rounded_b_lg(),
+            DiffHunkControlsAttachment::Bottom => this.border_t_1().rounded_t_lg(),
+        })
+        .when(opaque_window, |this| this.shadow_md())
+        .child(hunk_controls);
+    // Cast the shadow away from the attached edge.
+    if attachment == DiffHunkControlsAttachment::Bottom
+        && let Some(shadows) = &mut container.style().box_shadow
+    {
+        for shadow in shadows {
+            shadow.offset.y = -shadow.offset.y;
+        }
+    }
+    container.into_any_element()
+}
+
+/// Picks the display row for the top edge of a hunk's controls. It is fractional when
+/// the controls are pinned to an edge of `visible_rows`.
+fn diff_hunk_controls_placement(
+    hunk_rows: Range<DisplayRow>,
+    visible_rows: Range<f64>,
+    cursor_rows: &[DisplayRow],
+    previous_hunk_end: Option<DisplayRow>,
+    next_hunk_start: Option<DisplayRow>,
+    is_block_row: impl Fn(DisplayRow) -> bool,
+) -> Option<(f64, DiffHunkControlsAttachment)> {
+    use DiffHunkControlsAttachment::{Bottom, Top};
+
+    let hunk = hunk_rows.start.as_f64()..hunk_rows.end.as_f64();
+    let first_visible_row = hunk.start.max(visible_rows.start);
+    let last_visible_row = hunk.end.min(visible_rows.end) - 1.;
+    let has_visible_row = first_visible_row <= last_visible_row;
+    // A fold can hide the line between hunks, putting the previous hunk on the row above.
+    let row_above_is_free = previous_hunk_end.is_none_or(|row| row < hunk_rows.start);
+    // Controls below the hunk would look like they belong to a hunk starting right after.
+    let row_below_is_free = next_hunk_start.is_none_or(|row| row.0 >= hunk_rows.end.0 + 2);
+
+    let avoids_blocks = |top: f64| {
+        let mut rows = (top + DIFF_HUNK_CONTROLS_ROW_TOLERANCE).floor() as u32
+            ..(top + 1. - DIFF_HUNK_CONTROLS_ROW_TOLERANCE).ceil() as u32;
+        !rows.any(|row| is_block_row(DisplayRow(row)))
+    };
+    let fits = |top: f64| {
+        visible_rows.start <= top
+            && top + 1. <= visible_rows.end
+            && !cursor_rows
+                .iter()
+                .any(|row| diff_hunk_controls_overlap_row(top, *row))
+            && avoids_blocks(top)
+    };
+
+    // In order of preference.
+    let slots = [
+        Some((first_visible_row, Top)),
+        row_above_is_free.then_some((hunk.start - 1., Bottom)),
+        Some((last_visible_row, Bottom)),
+        row_below_is_free.then_some((hunk.end, Top)),
+    ];
+    // With less than a full row of the hunk on screen, the controls stay on that row
+    // rather than jump to a neighbor and back as it scrolls into view.
+    let slot = if has_visible_row {
+        slots.into_iter().flatten().find(|(top, _)| fits(*top))
+    } else {
+        None
+    };
+    slot.or_else(|| {
+        // The caller hides the controls if they would cover a cursor.
+        let top = first_visible_row.min(hunk.end - 1.);
+        avoids_blocks(top).then_some((top, Top))
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct LineWithInvisibles {
     fragments: SmallVec<[LineFragment; 1]>,
@@ -7541,7 +7787,7 @@ impl LineWithInvisibles {
                             &Self::split_runs_by_bg_segments(&styles, segments, min_contrast, len)
                         };
                         let shaped_line = window.text_system().shape_line(
-                            line.clone().into(),
+                            line.as_str().into(),
                             font_size,
                             text_runs,
                             None,
@@ -8138,6 +8384,7 @@ impl LineWithInvisibles {
         match whitespace_setting {
             ShowWhitespaceSetting::None => (),
             ShowWhitespaceSetting::All => invisible_iter.for_each(|(_, paint)| paint(window, cx)),
+            ShowWhitespaceSetting::Selection if selection_ranges.is_empty() => (),
             ShowWhitespaceSetting::Selection => invisible_iter.for_each(|([start, _], paint)| {
                 let invisible_point = DisplayPoint::new(row, start as u32);
                 if !selection_ranges
@@ -8450,8 +8697,17 @@ impl Element for EditorElement {
                         max_lines,
                     } => {
                         let editor_handle = cx.entity();
-                        window.request_measured_layout(
+                        let key = AutoHeightLayoutKey::new(
+                            editor,
+                            &self.style,
+                            min_lines,
+                            max_lines,
+                            window,
+                            cx,
+                        );
+                        window.request_keyed_measured_layout(
                             Style::default(),
+                            key,
                             move |known_dimensions, available_space, window, cx| {
                                 editor_handle
                                     .update(cx, |editor, cx| {
@@ -8974,33 +9230,45 @@ impl Element for EditorElement {
                         );
 
                     // relative rows are based on newest selection, even outside the visible area
-                    let current_selection_head = self.editor.update(cx, |editor, cx| {
-                        (editor.selections.count() != 0).then(|| {
-                            let newest = editor
-                                .selections
-                                .newest::<Point>(&editor.display_snapshot(cx));
+                    let editor = self.editor.read(cx);
+                    let current_selection_head = (editor.selections.count() != 0).then(|| {
+                        let newest = editor
+                            .selections
+                            .newest::<Point>(&snapshot.display_snapshot);
 
-                            SelectionLayout::new(
-                                newest,
-                                editor.selections.line_mode(),
-                                editor.cursor_offset_on_selection,
-                                editor.cursor_shape,
-                                &snapshot,
-                                true,
-                                true,
-                                None,
-                            )
-                            .head
-                            .row()
-                        })
+                        SelectionLayout::new(
+                            newest,
+                            editor.selections.line_mode(),
+                            editor.cursor_offset_on_selection,
+                            editor.cursor_shape,
+                            &snapshot,
+                            true,
+                            true,
+                            None,
+                        )
+                        .head
+                        .row()
                     });
 
-                    let run_indicator_rows = self.editor.update(cx, |editor, cx| {
-                        editor.active_run_indicators(start_row..end_row, window, cx)
+                    let offset_range_start = snapshot
+                        .display_point_to_point(DisplayPoint::new(start_row, 0), Bias::Left);
+                    let offset_range_end =
+                        snapshot.display_point_to_point(DisplayPoint::new(end_row, 0), Bias::Right);
+
+                    let run_indicator_rows = self.editor.read_with(cx, |editor, cx| {
+                        editor.active_run_indicators(
+                            offset_range_start..offset_range_end,
+                            &snapshot,
+                            cx,
+                        )
                     });
 
-                    let mut breakpoint_rows = self.editor.update(cx, |editor, cx| {
-                        editor.active_breakpoints(start_row..end_row, window, cx)
+                    let mut breakpoint_rows = self.editor.read_with(cx, |editor, cx| {
+                        editor.active_breakpoints(
+                            offset_range_start..offset_range_end,
+                            &snapshot,
+                            cx,
+                        )
                     });
 
                     for (display_row, (_, bp, state)) in &breakpoint_rows {
@@ -9219,7 +9487,6 @@ impl Element for EditorElement {
                         window,
                         cx,
                     );
-                    let indent_guides_for_spacers = indent_guides.clone();
 
                     let blocks = (!is_minimap)
                         .then(|| {
@@ -9241,7 +9508,7 @@ impl Element for EditorElement {
                                     &latest_selection_anchors,
                                     is_row_soft_wrapped,
                                     sticky_header_excerpt_id,
-                                    &indent_guides_for_spacers,
+                                    &indent_guides,
                                     window,
                                     cx,
                                 )
@@ -9540,13 +9807,7 @@ impl Element for EditorElement {
                         );
                     });
 
-                    let cursors = self.collect_cursors(&snapshot, cx);
-                    let visible_row_range = start_row..end_row;
-                    let non_visible_cursors = cursors
-                        .iter()
-                        .any(|c| !visible_row_range.contains(&c.0.row()));
-
-                    let visible_cursors = self.layout_visible_cursors(
+                    let (visible_cursors, own_cursor_bounds) = self.layout_visible_cursors(
                         &snapshot,
                         &selections,
                         &row_block_types,
@@ -9602,12 +9863,13 @@ impl Element for EditorElement {
                     let effective_editor_width =
                         frozen_scroll_state.map_or(editor_width, |settled| settled.editor_width);
 
+                    let visible_row_range = start_row..end_row;
                     let scrollbars_layout = self.layout_scrollbars(
                         &snapshot,
                         &effective_scrollbar_layout_information,
                         content_offset,
                         scroll_position,
-                        non_visible_cursors,
+                        &visible_row_range,
                         right_margin,
                         effective_editor_width,
                         window,
@@ -9669,7 +9931,7 @@ impl Element for EditorElement {
                         snapshot.show_bookmarks.unwrap_or(gutter_settings.bookmarks);
 
                     let bookmark_rows = self.editor.update(cx, |editor, cx| {
-                        let mut rows = editor.active_bookmarks(start_row..end_row, window, cx);
+                        let mut rows = editor.active_bookmarks(start_row..end_row, &snapshot, cx);
                         rows.retain(|k| !run_indicator_rows.contains(k));
                         rows.retain(|k| !breakpoint_rows.contains_key(k));
                         rows
@@ -9912,19 +10174,28 @@ impl Element for EditorElement {
                         sticky_scroll_header_height
                     };
 
+                    let horizontal_scrollbar_height = scrollbars_layout
+                        .as_ref()
+                        .filter(|scrollbars_layout| scrollbars_layout.visible)
+                        .and_then(|scrollbars_layout| scrollbars_layout.horizontal.as_ref())
+                        .map(|scrollbar| scrollbar.hitbox.size.height);
+
                     let (diff_hunk_controls, diff_hunk_control_bounds) =
                         if is_read_only && self.editor.read(cx).diff_hunk_renderer.is_none() {
                             (vec![], vec![])
                         } else {
                             self.layout_diff_hunk_controls(
+                                &snapshot,
                                 start_row..end_row,
                                 &row_infos,
                                 &text_hitbox,
                                 current_selection_head,
+                                &own_cursor_bounds,
                                 line_height,
                                 right_margin,
                                 scroll_pixel_position,
                                 sticky_header_height,
+                                horizontal_scrollbar_height.unwrap_or_default(),
                                 &display_hunks,
                                 &highlighted_rows,
                                 self.editor.clone(),
@@ -9962,15 +10233,11 @@ impl Element for EditorElement {
                         diff_hunk_control_bounds,
                     });
 
-                    let visible_horizontal_scrollbar =
-                        scrollbars_layout.as_ref().is_some_and(|scrollbars_layout| {
-                            scrollbars_layout.visible && scrollbars_layout.horizontal.is_some()
-                        });
-
                     self.editor.update(cx, |editor, _| {
                         editor.last_position_map = Some(position_map.clone());
                         editor.last_right_margin = right_margin;
-                        editor.last_horizontal_scrollbar_visible = visible_horizontal_scrollbar;
+                        editor.last_horizontal_scrollbar_visible =
+                            horizontal_scrollbar_height.is_some();
                     });
 
                     EditorLayout {
@@ -10000,7 +10267,6 @@ impl Element for EditorElement {
                         inline_code_actions,
                         blocks,
                         spacer_blocks,
-                        cursors,
                         visible_cursors,
                         navigation_overlay_paint_commands,
                         selections,
@@ -10186,14 +10452,6 @@ impl ScrollbarLayoutInformation {
     }
 }
 
-impl IntoElement for EditorElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 pub struct EditorLayout {
     position_map: Rc<PositionMap>,
     hitbox: Hitbox,
@@ -10220,7 +10478,6 @@ pub struct EditorLayout {
     highlighted_ranges: Vec<(Range<DisplayPoint>, Hsla)>,
     highlighted_gutter_ranges: Vec<(Range<DisplayPoint>, Hsla)>,
     redacted_ranges: Vec<Range<DisplayPoint>>,
-    cursors: Vec<(DisplayPoint, Hsla)>,
     visible_cursors: Vec<CursorLayout>,
     navigation_overlay_paint_commands: Vec<NavigationOverlayPaintCommand>,
     selections: Vec<(PlayerColor, Vec<SelectionLayout>)>,
@@ -10290,11 +10547,17 @@ impl Along for ScrollbarAxes {
     }
 }
 
+struct ScrollbarCursors {
+    markers: Vec<(DisplayPoint, Hsla)>,
+    any_non_visible: bool,
+}
+
 #[derive(Clone)]
 struct EditorScrollbars {
     pub vertical: Option<ScrollbarLayout>,
     pub horizontal: Option<ScrollbarLayout>,
     pub visible: bool,
+    pub cursor_markers: Vec<(DisplayPoint, Hsla)>,
 }
 
 impl EditorScrollbars {
@@ -10364,6 +10627,7 @@ impl EditorScrollbars {
             vertical: create_scrollbar_layout(ScrollbarAxis::Vertical),
             horizontal: create_scrollbar_layout(ScrollbarAxis::Horizontal),
             visible: show_scrollbars,
+            cursor_markers: Vec::new(),
         }
     }
 
@@ -10729,7 +10993,6 @@ pub struct PointForPosition {
     pub next_valid: DisplayPoint,
     pub nearest_valid: DisplayPoint,
     pub exact_unclipped: DisplayPoint,
-    pub column_overshoot_after_line_end: u32,
 }
 
 impl PointForPosition {
@@ -10835,7 +11098,6 @@ impl PositionMap {
             next_valid,
             nearest_valid,
             exact_unclipped,
-            column_overshoot_after_line_end,
         }
     }
 
@@ -10881,7 +11143,6 @@ impl PositionMap {
             next_valid,
             nearest_valid,
             exact_unclipped,
-            column_overshoot_after_line_end,
         }
     }
 }
@@ -10910,7 +11171,7 @@ pub fn layout_line(
         !snapshot.semantic_tokens_enabled || snapshot.use_tree_sitter_for_syntax(row, cx);
     let language_aware = LanguageAwareStyling {
         tree_sitter: use_tree_sitter,
-        diagnostics: true,
+        diagnostics: snapshot.display_snapshot.diagnostics_visible(),
     };
     let chunks = snapshot.highlighted_chunks(row..row + DisplayRow(1), language_aware, style);
     LineWithInvisibles::from_chunks(
@@ -11002,13 +11263,6 @@ impl CursorLayout {
             block_text,
             cursor_name: None,
             animated_corners: None,
-        }
-    }
-
-    pub fn bounding_rect(&self, origin: gpui::Point<Pixels>) -> Bounds<Pixels> {
-        Bounds {
-            origin: self.origin + origin,
-            size: size(self.block_width, self.line_height),
         }
     }
 
@@ -11323,6 +11577,50 @@ fn calculate_wrap_width(
     }
 }
 
+/// Everything an auto-height editor's measured size depends on besides the space it is
+/// given, so that it is only measured again when one of them changes.
+#[derive(PartialEq)]
+struct AutoHeightLayoutKey {
+    editor: EntityId,
+    min_lines: usize,
+    max_lines: Option<usize>,
+    font: Font,
+    font_size: Pixels,
+    line_height: Pixels,
+    soft_wrap: SoftWrap,
+    gutter_dimensions: GutterDimensions,
+    max_row: DisplayRow,
+    tab_version: usize,
+}
+
+impl AutoHeightLayoutKey {
+    fn new(
+        editor: &mut Editor,
+        style: &EditorStyle,
+        min_lines: usize,
+        max_lines: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) -> Self {
+        let font = style.text.font();
+        let font_id = window.text_system().resolve_font(&font);
+        let font_size = style.text.font_size.to_pixels(window.rem_size());
+        let snapshot = editor.snapshot(window, cx);
+        Self {
+            editor: cx.entity_id(),
+            min_lines,
+            max_lines,
+            font,
+            font_size,
+            line_height: style.text.line_height_in_pixels(window.rem_size()),
+            soft_wrap: editor.soft_wrap_mode(cx),
+            gutter_dimensions: snapshot.gutter_dimensions(font_id, font_size, style, window, cx),
+            max_row: snapshot.display_snapshot.max_point().row(),
+            tab_version: snapshot.display_snapshot.tab_snapshot().version,
+        }
+    }
+}
+
 fn compute_auto_height_layout(
     editor: &mut Editor,
     min_lines: usize,
@@ -11389,7 +11687,8 @@ mod tests {
     };
     use buffer_diff::BufferDiff;
     use gpui::{
-        Render, TestAppContext, Underline, UpdateGlobal, VisualTestContext, WindowHandle, font,
+        EntityInputHandler, Render, TestAppContext, Underline, UpdateGlobal, VisualTestContext,
+        WindowHandle, font,
     };
     use language::{
         Buffer, Capability, Diagnostic, DiagnosticEntry, DiagnosticSet, SelectionGoal,
@@ -11402,6 +11701,156 @@ mod tests {
     use std::num::NonZeroU32;
     use text::PointUtf16;
     use util::test::sample_text;
+
+    #[test]
+    fn test_diff_hunk_controls_placement() {
+        use DiffHunkControlsAttachment::{Bottom, Top};
+
+        let placement = |hunk_rows: Range<u32>,
+                         visible_rows: Range<f64>,
+                         cursor_rows: &[u32],
+                         block_rows: &[u32],
+                         neighbor_hunks: (Option<u32>, Option<u32>)| {
+            let (previous_hunk_end, next_hunk_start) = neighbor_hunks;
+            diff_hunk_controls_placement(
+                DisplayRow(hunk_rows.start)..DisplayRow(hunk_rows.end),
+                visible_rows,
+                &cursor_rows
+                    .iter()
+                    .copied()
+                    .map(DisplayRow)
+                    .collect::<Vec<_>>(),
+                previous_hunk_end.map(DisplayRow),
+                next_hunk_start.map(DisplayRow),
+                |row| block_rows.contains(&row.0),
+            )
+        };
+        let slot = |hunk_rows, visible_rows, cursor_rows: &[u32], block_rows: &[u32]| {
+            placement(
+                hunk_rows,
+                visible_rows,
+                cursor_rows,
+                block_rows,
+                (None, None),
+            )
+        };
+
+        // The cursor is elsewhere.
+        assert_eq!(slot(4..6, 0.0..10.0, &[], &[]), Some((4.0, Top)));
+        assert_eq!(slot(4..6, 0.0..10.0, &[8], &[]), Some((4.0, Top)));
+        assert_eq!(slot(4..6, 0.0..10.0, &[5], &[]), Some((4.0, Top)));
+
+        // The cursor is on the first row, without and with a block above.
+        assert_eq!(slot(4..6, 0.0..10.0, &[4], &[]), Some((3.0, Bottom)));
+        assert_eq!(slot(4..6, 0.0..10.0, &[4], &[3]), Some((5.0, Bottom)));
+
+        // A fold puts the previous hunk on the row above.
+        assert_eq!(
+            placement(4..6, 0.0..10.0, &[4], &[], (Some(3), None)),
+            Some((3.0, Bottom))
+        );
+        assert_eq!(
+            placement(4..6, 0.0..10.0, &[4], &[], (Some(4), None)),
+            Some((5.0, Bottom))
+        );
+
+        // Another cursor is on the row above.
+        assert_eq!(slot(4..6, 0.0..10.0, &[3, 4], &[]), Some((5.0, Bottom)));
+
+        // A one-line hunk with a block or the viewport edge above.
+        assert_eq!(slot(4..5, 0.0..10.0, &[4], &[3]), Some((5.0, Top)));
+        assert_eq!(slot(0..1, 0.0..10.0, &[0], &[]), Some((1.0, Top)));
+
+        // The row below is taken, or another hunk starts within two rows.
+        assert_eq!(slot(4..5, 0.0..10.0, &[4], &[3, 5]), Some((4.0, Top)));
+        assert_eq!(slot(4..5, 0.0..5.0, &[4], &[3]), Some((4.0, Top)));
+        assert_eq!(
+            placement(4..5, 0.0..10.0, &[4], &[3], (None, Some(5))),
+            Some((4.0, Top))
+        );
+        assert_eq!(
+            placement(4..5, 0.0..10.0, &[4], &[3], (None, Some(6))),
+            Some((4.0, Top))
+        );
+        assert_eq!(
+            placement(4..5, 0.0..10.0, &[4], &[3], (None, Some(7))),
+            Some((5.0, Top))
+        );
+
+        // A hunk taller than the viewport.
+        assert_eq!(slot(0..25, 7.0..15.0, &[], &[]), Some((7.0, Top)));
+        assert_eq!(slot(0..25, 7.0..15.0, &[7], &[]), Some((14.0, Bottom)));
+
+        // A block on the first visible row of a tall hunk.
+        assert_eq!(slot(0..25, 7.0..15.0, &[], &[7]), Some((14.0, Bottom)));
+
+        // A block on the last visible row, even partly.
+        assert_eq!(slot(0..20, 0.0..10.0, &[0], &[9]), Some((0.0, Top)));
+        assert_eq!(slot(0..20, 0.0..9.5, &[0], &[9]), Some((0.0, Top)));
+
+        // Blocks on every candidate row.
+        assert_eq!(slot(0..25, 7.0..15.0, &[], &[7, 14]), None);
+
+        // Pinned under a sticky header, the controls overlap part of the cursor row.
+        assert_eq!(slot(0..11, 5.5..13.0, &[5], &[]), Some((10.0, Bottom)));
+        // A rounding error into the cursor row doesn't count as overlapping it.
+        assert_eq!(
+            slot(0..11, 5.0000001..13.0, &[6], &[]),
+            Some((5.0000001, Top))
+        );
+
+        // Less than a full row of the hunk is on screen, at either edge.
+        assert_eq!(slot(1..3, 2.5..10.0, &[], &[]), Some((2.0, Top)));
+        assert_eq!(slot(9..12, 0.0..9.5, &[], &[]), Some((9.0, Top)));
+        assert_eq!(slot(9..12, 0.0..9.5, &[9], &[]), Some((9.0, Top)));
+    }
+
+    // Regression test for https://github.com/zed-industries/zed/issues/65453.
+    #[gpui::test]
+    fn test_highlight_underlines_are_only_hidden_in_minimap(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+
+        fn has_highlight_underline(editor: &Editor, style: &EditorStyle, cx: &mut App) -> bool {
+            editor
+                .display_snapshot(cx)
+                .highlighted_chunks(
+                    DisplayRow(0)..DisplayRow(1),
+                    LanguageAwareStyling {
+                        tree_sitter: false,
+                        diagnostics: false,
+                    },
+                    style,
+                )
+                .any(|chunk| chunk.style.is_some_and(|style| style.underline.is_some()))
+        }
+
+        let single_line = cx.add_window(|window, cx| Editor::single_line(window, cx));
+        single_line
+            .update(cx, |editor, window, cx| {
+                editor.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                let style = editor.create_style(cx);
+                assert!(has_highlight_underline(editor, &style, cx));
+            })
+            .expect("checked single line editor");
+
+        let full = cx.add_window(|window, cx| {
+            let buffer = MultiBuffer::build_simple("", cx);
+            let mut editor = Editor::new(EditorMode::full(), buffer, None, window, cx);
+            editor.disable_diagnostics(cx);
+            editor
+        });
+        full.update(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            let style = editor.create_style(cx);
+            assert!(has_highlight_underline(editor, &style, cx));
+
+            let minimap =
+                editor.initialize_new_minimap(EditorSettings::get_global(cx).minimap, window, cx);
+            let minimap_style = minimap.read(cx).create_style(cx);
+            assert!(!has_highlight_underline(editor, &minimap_style, cx));
+        })
+        .expect("checked full editor and minimap");
+    }
 
     struct MinimapGeometry {
         document_lines: f64,
@@ -12958,6 +13407,142 @@ mod tests {
                 assert!(!relative_rows.contains_key(&line_1_display_row));
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_scrollbar_cursors_past_marker_limit(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let window = cx.add_window(|window, cx| {
+            let buffer = MultiBuffer::build_simple(&"a\n".repeat(200), cx);
+            Editor::new(EditorMode::full(), buffer, None, window, cx)
+        });
+        let editor = window.root(cx).unwrap();
+        let style = editor.update(cx, |editor, cx| editor.style(cx).clone());
+        let element = EditorElement::new(&editor, style);
+
+        let mut scrollbar_cursors = |cursor_count: u32, visible_rows: Range<u32>| {
+            let snapshot = window
+                .update(cx, |editor, window, cx| {
+                    editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                        s.select_ranges(
+                            (0..cursor_count).map(|row| Point::new(row, 0)..Point::new(row, 0)),
+                        );
+                    });
+                    editor.snapshot(window, cx)
+                })
+                .unwrap();
+            let visible_rows = DisplayRow(visible_rows.start)..DisplayRow(visible_rows.end);
+            cx.update(|cx| element.collect_scrollbar_cursors(&snapshot, &visible_rows, cx))
+        };
+
+        let cursors = scrollbar_cursors(100, 0..10);
+        assert_eq!(cursors.markers.len(), 100);
+        assert!(cursors.any_non_visible);
+        assert!(!scrollbar_cursors(100, 0..200).any_non_visible);
+
+        let cursors = scrollbar_cursors(101, 0..10);
+        assert_eq!(cursors.markers.len(), 0);
+        assert!(cursors.any_non_visible);
+        assert!(!scrollbar_cursors(101, 0..200).any_non_visible);
+    }
+
+    #[gpui::test]
+    fn test_scrollbar_cursor_markers(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let window = cx.add_window(|window, cx| {
+            let buffer = MultiBuffer::build_simple(&"a\n".repeat(200), cx);
+            Editor::new(EditorMode::full(), buffer, None, window, cx)
+        });
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        let editor = window.root(cx).unwrap();
+        let style = cx.update(|_, cx| editor.update(cx, |editor, cx| editor.style(cx).clone()));
+        let element = EditorElement::new(&editor, style);
+
+        // Let the scrollbar auto-hide, so that only a cursor out of sight keeps it shown.
+        cx.set_global(ui::scrollbars::ScrollbarAutoHide(true));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.scroll_manager.show_scrollbars(window, cx)
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+
+        let layout_scrollbars = |cursor_row: u32, cx: &mut VisualTestContext| {
+            let snapshot = editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                    s.select_ranges([Point::new(cursor_row, 0)..Point::new(cursor_row, 0)]);
+                });
+                editor.snapshot(window, cx)
+            });
+            let editor_bounds = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(500.)));
+            let layout_information = ScrollbarLayoutInformation {
+                editor_bounds,
+                scroll_range: size(px(500.), px(4000.)),
+                glyph_grid_cell: size(px(10.), px(20.)),
+            };
+            let mut scrollbars = None;
+            // Laying out scrollbars inserts hitboxes, which is only allowed while drawing.
+            cx.draw(editor_bounds.origin, editor_bounds.size, |window, cx| {
+                scrollbars = element.layout_scrollbars(
+                    &snapshot,
+                    &layout_information,
+                    gpui::Point::default(),
+                    gpui::Point::default(),
+                    &(DisplayRow(0)..DisplayRow(10)),
+                    px(0.),
+                    editor_bounds.size.width,
+                    window,
+                    cx,
+                );
+                gpui::Empty
+            });
+            scrollbars.unwrap()
+        };
+
+        let scrollbars = layout_scrollbars(0, cx);
+        assert!(!scrollbars.visible);
+        assert!(scrollbars.cursor_markers.is_empty());
+
+        let scrollbars = layout_scrollbars(150, cx);
+        assert!(scrollbars.visible);
+        assert_eq!(
+            scrollbars
+                .cursor_markers
+                .iter()
+                .map(|(position, _)| position.row())
+                .collect::<Vec<_>>(),
+            [DisplayRow(150)]
+        );
+
+        cx.update(|_, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.scrollbar.get_or_insert_default().cursors = Some(false);
+                });
+            });
+        });
+        let scrollbars = layout_scrollbars(150, cx);
+        assert!(!scrollbars.visible);
+        assert!(scrollbars.cursor_markers.is_empty());
+
+        cx.update(|_, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let scrollbar = settings.editor.scrollbar.get_or_insert_default();
+                    scrollbar.cursors = Some(true);
+                    scrollbar.show = Some(settings::ShowScrollbar::Always);
+                });
+            });
+        });
+        let scrollbars = layout_scrollbars(0, cx);
+        assert!(scrollbars.visible);
+        assert_eq!(
+            scrollbars
+                .cursor_markers
+                .iter()
+                .map(|(position, _)| position.row())
+                .collect::<Vec<_>>(),
+            [DisplayRow(0)]
+        );
     }
 
     #[gpui::test]

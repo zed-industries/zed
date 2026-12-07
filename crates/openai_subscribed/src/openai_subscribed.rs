@@ -13,7 +13,7 @@ use language_model::{
     CompactionResult, LanguageModel, LanguageModelCompletionError, LanguageModelCompletionEvent,
     LanguageModelCompletionStream, LanguageModelEffortLevel, LanguageModelId, LanguageModelName,
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelRequest,
-    LanguageModelToolChoiceSupport, RateLimiter,
+    LanguageModelToolChoiceSupport, PromptCompactionStrategy, RateLimiter, Speed,
 };
 use open_ai::{
     ReasoningEffort,
@@ -51,6 +51,17 @@ const MODEL_CATALOG_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The authenticated catalog can take tens of seconds to respond, so the request
 /// keeps running in the background well past [`MODEL_CATALOG_WAIT_TIMEOUT`].
 const MODEL_CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MODEL_CATALOG_INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MODEL_CATALOG_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct RetryableModelCatalogError;
+
+impl std::fmt::Display for RetryableModelCatalogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("failed to request ChatGPT models")
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct CodexCredentials {
@@ -120,10 +131,16 @@ impl State {
             .spawn({
                 let credentials_provider = credentials_provider.clone();
                 async move |this, cx| {
-                    let result = credentials_provider
-                        .read_credentials(CREDENTIALS_KEY, cx)
-                        .await;
+                    let result = language_model::read_credentials(
+                        credentials_provider.as_ref(),
+                        CREDENTIALS_KEY,
+                        cx,
+                    )
+                    .await;
                     let refresh_models_task = this.update(cx, |state, cx| {
+                        if state.auth_generation != 0 {
+                            return None;
+                        }
                         match result {
                             Ok(Some((_, bytes))) => {
                                 match serde_json::from_slice::<CodexCredentials>(&bytes) {
@@ -244,47 +261,66 @@ impl State {
         let client_version = self.client_version.clone();
 
         cx.spawn(async move |this, cx| {
-            let result = async {
-                let credentials = get_fresh_credentials(&this, &http_client, cx)
-                    .await
-                    .map_err(|error| anyhow!("{error}"))?;
-                let request =
-                    list_models(http_client.as_ref(), &credentials, client_version.as_ref());
-                let timeout = cx
-                    .background_executor()
-                    .timer(MODEL_CATALOG_REQUEST_TIMEOUT);
-                futures::select! {
-                    result = request.fuse() => result,
-                    () = timeout.fuse() => Err(anyhow!(
-                        "ChatGPT models request timed out after {MODEL_CATALOG_REQUEST_TIMEOUT:?}"
-                    )),
+            let mut retry_delay = MODEL_CATALOG_INITIAL_RETRY_DELAY;
+            while this
+                .read_with(&*cx, |state, _| {
+                    state.model_catalog_generation == model_catalog_generation
+                })
+                .map_err(Arc::new)?
+            {
+                let result = async {
+                    let credentials = get_fresh_credentials(&this, &http_client, cx)
+                        .await
+                        .map_err(|error| anyhow!("{error}"))?;
+                    let request =
+                        list_models(http_client.as_ref(), &credentials, client_version.as_ref());
+                    let timeout = cx
+                        .background_executor()
+                        .timer(MODEL_CATALOG_REQUEST_TIMEOUT);
+                    futures::select! {
+                        result = request.fuse() => result,
+                        () = timeout.fuse() => Err(anyhow!(
+                            "ChatGPT models request timed out after {MODEL_CATALOG_REQUEST_TIMEOUT:?}"
+                        ).context(RetryableModelCatalogError)),
+                    }
                 }
-            }
-            .await;
+                .await;
 
-            match result {
-                Ok(models) => this
-                    .update(cx, |state, cx| {
-                        if state.model_catalog_generation == model_catalog_generation {
-                            state.available_models = models;
-                            state.last_model_catalog_error = None;
+                let error = match result {
+                    Ok(models) => {
+                        return this
+                            .update(cx, |state, cx| {
+                                if state.model_catalog_generation == model_catalog_generation {
+                                    state.available_models = models;
+                                    state.last_model_catalog_error = None;
+                                    cx.notify();
+                                }
+                            })
+                            .map_err(Arc::new);
+                    }
+                    Err(error) => error,
+                };
+
+                this.update(cx, |state, cx| {
+                    if state.model_catalog_generation == model_catalog_generation {
+                        let message = format!("Failed to load models: {error:#}");
+                        if state.last_model_catalog_error.as_deref() != Some(message.as_str()) {
+                            state.last_model_catalog_error = Some(message.into());
                             cx.notify();
                         }
-                    })
-                    .map_err(Arc::new),
-                Err(error) => {
-                    let error = Arc::new(error);
-                    this.update(cx, |state, cx| {
-                        if state.model_catalog_generation == model_catalog_generation {
-                            state.last_model_catalog_error =
-                                Some(format!("Failed to load models: {error:#}").into());
-                            cx.notify();
-                        }
-                    })
-                    .map_err(Arc::new)?;
-                    Err(error)
+                    }
+                })
+                .map_err(Arc::new)?;
+
+                if !error.is::<RetryableModelCatalogError>() {
+                    return Err(Arc::new(error));
                 }
+
+                cx.background_executor().timer(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(MODEL_CATALOG_MAX_RETRY_DELAY);
             }
+
+            Ok(())
         })
     }
 
@@ -416,6 +452,7 @@ pub struct DiscoveredChatGptModel {
     default_reasoning_effort: Option<ReasoningEffort>,
     supported_reasoning_efforts: Vec<ReasoningEffort>,
     supports_priority: bool,
+    supports_ultrafast: bool,
 }
 
 impl ChatGptModel {
@@ -519,16 +556,22 @@ impl ChatGptModel {
             Self::Discovered(model) => model.supports_priority,
         }
     }
+
+    pub fn supports_ultrafast(&self) -> bool {
+        matches!(self, Self::Discovered(model) if model.supports_ultrafast)
+    }
 }
 
 fn codex_responses_request(
     model: &ChatGptModel,
     mut request: LanguageModelRequest,
 ) -> Result<open_ai::responses::Request> {
-    if !model.supports_priority() {
-        request.speed = None;
-    }
-    let mut responses_request = into_open_ai_response(
+    request.speed = request.speed.filter(|speed| match speed {
+        Speed::Standard => true,
+        Speed::Fast => model.supports_priority(),
+        Speed::Ultrafast => model.supports_ultrafast(),
+    });
+    into_open_ai_response(
         request,
         model.id(),
         model.supports_parallel_tool_calls(),
@@ -539,10 +582,7 @@ fn codex_responses_request(
             .supported_reasoning_efforts()
             .contains(&ReasoningEffort::None),
         &PROVIDER_ID,
-    )?;
-    responses_request.store = Some(false);
-    responses_request.instructions.get_or_insert_default();
-    Ok(responses_request)
+    )
 }
 
 fn codex_extra_headers(
@@ -635,7 +675,14 @@ impl From<CatalogModel> for ChatGptModel {
             .additional_speed_tiers
             .iter()
             .any(|tier| tier == "fast")
-            || model.service_tiers.iter().any(|tier| tier.id == "priority");
+            || model
+                .service_tiers
+                .iter()
+                .any(|tier| matches!(tier.id.as_str(), "priority" | "fast"));
+        let supports_ultrafast = model
+            .service_tiers
+            .iter()
+            .any(|tier| tier.id == "ultrafast");
         let supports_images = model
             .input_modalities
             .as_ref()
@@ -652,6 +699,7 @@ impl From<CatalogModel> for ChatGptModel {
             default_reasoning_effort,
             supported_reasoning_efforts,
             supports_priority,
+            supports_ultrafast,
         }))
     }
 }
@@ -693,19 +741,22 @@ async fn list_models(
     let mut response = http_client
         .send(request)
         .await
-        .context("failed to request ChatGPT models")?;
+        .context(RetryableModelCatalogError)?;
     let status = response.status();
-    let mut body = String::new();
-    smol::io::AsyncReadExt::read_to_string(response.body_mut(), &mut body)
+    let mut body = Vec::new();
+    let read_result = smol::io::AsyncReadExt::read_to_end(response.body_mut(), &mut body)
         .await
-        .context("failed to read ChatGPT models response")?;
+        .context("failed to read ChatGPT models response");
     if !status.is_success() {
+        read_result?;
         return Err(anyhow!(
-            "ChatGPT models request failed (HTTP {status}): {body}"
+            "ChatGPT models request failed (HTTP {status}): {}",
+            String::from_utf8_lossy(&body)
         ));
     }
+    read_result.context(RetryableModelCatalogError)?;
 
-    let mut models = serde_json::from_str::<ModelsResponse>(&body)
+    let mut models = serde_json::from_slice::<ModelsResponse>(&body)
         .context("failed to parse ChatGPT models response")?
         .models;
     models.retain(|model| model.visibility == ModelVisibility::List);
@@ -740,6 +791,7 @@ pub fn language_model(model: &ChatGptModel) -> LanguageModel {
                 name: name.into(),
                 value: value.into(),
                 is_default: Some(effort) == default_effort,
+                supports_disabling_thinking: None,
             })
         })
         .collect();
@@ -747,9 +799,11 @@ pub fn language_model(model: &ChatGptModel) -> LanguageModel {
         supports_tools: true,
         supports_images: model.supports_images(),
         tool_choice_support: LanguageModelToolChoiceSupport::ALL,
+        prompt_compaction_strategy: PromptCompactionStrategy::PreserveRequestPrefix,
         supports_streaming_tools: true,
         supports_thinking: true,
         supports_fast_mode: model.supports_priority(),
+        supports_ultrafast_mode: model.supports_ultrafast(),
         supports_server_side_compaction: true,
         supports_explicit_compaction: true,
         supported_effort_levels,
@@ -1314,6 +1368,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::TryStreamExt as _;
     use gpui::{AppContext as _, TestAppContext};
     use http_client::FakeHttpClient;
     use language_model::DEFAULT_MODEL_CONCURRENCY;
@@ -1714,7 +1769,7 @@ mod tests {
                 ))?)
         });
 
-        let state = cx.new(|cx| State::new(http, creds_provider, cx));
+        let state = cx.new(|cx| State::new(http.clone(), creds_provider.clone(), cx));
 
         let load_task = cx
             .read(|cx| state.read(cx).load_task())
@@ -1732,6 +1787,49 @@ mod tests {
                 Some("gpt-account-default")
             );
         });
+
+        let state = cx.new(|cx| State::new(http, creds_provider, cx));
+        state.update(cx, |state, _| state.auth_generation += 1);
+        let load_task = cx
+            .read(|cx| state.read(cx).load_task())
+            .expect("constructor should start the credentials load");
+        cx.run_until_parked();
+        load_task.await.expect("stale load should complete");
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert_eq!(
+                state
+                    .credentials
+                    .as_ref()
+                    .map(|creds| creds.access_token.as_str()),
+                None
+            );
+            assert!(state.load_task().is_none());
+        });
+    }
+
+    #[test]
+    fn ultrafast_requests_require_catalog_support() -> Result<()> {
+        for (tier, expected) in [("priority", false), ("ultrafast", true)] {
+            let catalog: CatalogModel = serde_json::from_value(serde_json::json!({
+                "slug": "gpt-6.2-sol",
+                "display_name": "GPT-6.2 Sol",
+                "visibility": "list",
+                "priority": 0,
+                "service_tiers": [{"id": tier}],
+            }))?;
+            let model = ChatGptModel::from(catalog);
+            let request = LanguageModelRequest {
+                speed: Some(Speed::Ultrafast),
+                ..Default::default()
+            };
+            assert_eq!(model.supports_ultrafast(), expected);
+            assert_eq!(
+                codex_responses_request(&model, request)?.service_tier,
+                expected.then_some(open_ai::ServiceTier::Ultrafast),
+            );
+        }
+        Ok(())
     }
 
     #[gpui::test]
@@ -1866,6 +1964,119 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_startup_model_catalog_retries_after_transport_failures(cx: &mut TestAppContext) {
+        let credentials = make_fresh_credentials();
+        let credentials_json =
+            serde_json::to_vec(&credentials).expect("credentials should serialize");
+        let credentials_provider = Arc::new(FakeCredentialsProvider::new());
+        credentials_provider
+            .storage
+            .lock()
+            .replace(("Bearer".to_string(), credentials_json));
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let request_count = request_count.clone();
+            move |request| {
+                let attempt = request_count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(request.method(), Method::GET);
+                    assert_eq!(request.uri().path(), "/backend-api/codex/models");
+                    assert_eq!(
+                        request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("Bearer fresh_access")
+                    );
+                    if attempt == 0 {
+                        return Err(anyhow!("DNS resolution failed"));
+                    }
+
+                    if attempt == 1 {
+                        let disconnected_body = futures::stream::iter([Err::<Vec<u8>, _>(
+                            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+                        )])
+                        .into_async_read();
+                        return Ok(http_client::Response::builder()
+                            .status(200)
+                            .body(AsyncBody::from_reader(disconnected_body))?);
+                    }
+
+                    recovered_catalog_response()
+                }
+            }
+        });
+
+        let state = cx.new(|cx| State::new(http_client, credentials_provider, cx));
+        cx.run_until_parked();
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert!(state.is_authenticated());
+            assert_eq!(state.available_models(), ChatGptModel::all());
+            assert!(
+                state
+                    .model_catalog_error()
+                    .is_some_and(|error| error.contains("DNS resolution failed"))
+            );
+        });
+
+        cx.executor()
+            .advance_clock(MODEL_CATALOG_INITIAL_RETRY_DELAY);
+        cx.run_until_parked();
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        cx.read(|cx| {
+            assert!(
+                state.read(cx).model_catalog_error().is_some_and(|error| {
+                    error.contains("failed to read ChatGPT models response")
+                })
+            );
+        });
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(request_count.load(Ordering::SeqCst), 3);
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert!(state.is_authenticated());
+            assert!(state.model_catalog_error().is_none());
+            assert_eq!(
+                state.available_models().first().map(ChatGptModel::id),
+                Some("gpt-recovered-model")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_model_catalog_stops_retrying_after_sign_out(cx: &mut TestAppContext) {
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let request_count = request_count.clone();
+            move |_| {
+                request_count.fetch_add(1, Ordering::SeqCst);
+                async { Err(anyhow!("DNS resolution failed")) }
+            }
+        });
+        let state = make_state(http_client, Some(make_fresh_credentials()), cx);
+        let refresh_task = state.update(cx, |state, cx| state.refresh_model_catalog(cx));
+        cx.run_until_parked();
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+
+        state
+            .update(cx, |state, cx| state.sign_out(cx))
+            .await
+            .expect("sign-out should succeed");
+        cx.executor()
+            .advance_clock(MODEL_CATALOG_INITIAL_RETRY_DELAY);
+        cx.run_until_parked();
+        refresh_task.await.expect("obsolete refresh should stop");
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+        cx.read(|cx| assert!(state.read(cx).model_catalog_error().is_none()));
+    }
+
+    #[gpui::test]
     async fn test_model_catalog_failure_preserves_fallback_models(cx: &mut TestAppContext) {
         let http_client = FakeHttpClient::create(|_| async move {
             Ok(http_client::Response::builder()
@@ -1906,9 +2117,19 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_model_catalog_request_times_out(cx: &mut TestAppContext) {
-        let http_client = FakeHttpClient::create(|_| {
-            futures::future::pending::<Result<http_client::Response<AsyncBody>>>()
+    async fn test_model_catalog_recovers_after_request_timeout(cx: &mut TestAppContext) {
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let http_client = FakeHttpClient::create({
+            let request_count = request_count.clone();
+            move |_| {
+                let attempt = request_count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        return futures::future::pending().await;
+                    }
+                    recovered_catalog_response()
+                }
+            }
         });
         let state = make_state(http_client, Some(make_fresh_credentials()), cx);
 
@@ -1917,13 +2138,30 @@ mod tests {
         cx.executor().advance_clock(MODEL_CATALOG_REQUEST_TIMEOUT);
         cx.run_until_parked();
 
-        let error = refresh_task
-            .await
-            .expect_err("model discovery should time out");
-        assert!(
-            error.to_string().contains("timed out after 60s"),
-            "unexpected model discovery error: {error:#}"
-        );
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert_eq!(state.available_models(), ChatGptModel::all());
+            assert!(
+                state
+                    .model_catalog_error()
+                    .is_some_and(|error| error.contains("timed out after 60s"))
+            );
+        });
+
+        cx.executor()
+            .advance_clock(MODEL_CATALOG_INITIAL_RETRY_DELAY);
+        cx.run_until_parked();
+        refresh_task.await.expect("model discovery should recover");
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert!(state.model_catalog_error().is_none());
+            assert_eq!(
+                state.available_models().first().map(ChatGptModel::id),
+                Some("gpt-recovered-model")
+            );
+        });
     }
 
     #[gpui::test]
@@ -2427,5 +2665,21 @@ mod tests {
             "expires_in": 3600
         })
         .to_string()
+    }
+
+    fn recovered_catalog_response() -> Result<http_client::Response<AsyncBody>> {
+        Ok(http_client::Response::builder()
+            .status(200)
+            .body(AsyncBody::from(
+                serde_json::json!({
+                    "models": [{
+                        "slug": "gpt-recovered-model",
+                        "display_name": "Recovered Model",
+                        "visibility": "list",
+                        "priority": 0
+                    }]
+                })
+                .to_string(),
+            ))?)
     }
 }

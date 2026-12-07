@@ -10,7 +10,7 @@ use crate::context::load_context;
 use crate::mention_set::MentionSet;
 use crate::{
     AgentPanel,
-    buffer_codegen::{BufferCodegen, CodegenAlternative, CodegenEvent},
+    buffer_codegen::{BufferCodegen, CodegenEvent},
     inline_prompt_editor::{CodegenStatus, InlineAssistId, PromptEditor, PromptEditorEvent},
     terminal_inline_assistant::TerminalInlineAssistant,
 };
@@ -90,7 +90,6 @@ pub struct InlineAssistant {
     assists: HashMap<InlineAssistId, InlineAssist>,
     assists_by_editor: HashMap<WeakEntity<Editor>, EditorInlineAssists>,
     assist_groups: HashMap<InlineAssistGroupId, InlineAssistGroup>,
-    confirmed_assists: HashMap<InlineAssistId, Entity<CodegenAlternative>>,
     prompt_history: VecDeque<String>,
     prompt_builder: Arc<PromptBuilder>,
     fs: Arc<dyn Fs>,
@@ -107,7 +106,6 @@ impl InlineAssistant {
             assists: HashMap::default(),
             assists_by_editor: HashMap::default(),
             assist_groups: HashMap::default(),
-            confirmed_assists: HashMap::default(),
             prompt_history: VecDeque::default(),
             prompt_builder,
             fs,
@@ -1032,8 +1030,6 @@ impl InlineAssistant {
 
             if undo {
                 assist.codegen.update(cx, |codegen, cx| codegen.undo(cx));
-            } else {
-                self.confirmed_assists.insert(assist_id, active_alternative);
             }
         }
     }
@@ -1378,6 +1374,11 @@ impl InlineAssistant {
         let old_snapshot = codegen.snapshot(cx);
         let old_buffer = codegen.old_buffer(cx);
         let deleted_row_ranges = codegen.diff(cx).deleted_row_ranges.clone();
+        let removed_lines = Some((old_buffer.entity_id(), deleted_row_ranges.clone()));
+        if decorations.removed_lines == removed_lines {
+            return;
+        }
+        decorations.removed_lines = removed_lines;
 
         editor.update(cx, |editor, cx| {
             let old_blocks = mem::take(&mut decorations.removed_line_block_ids);
@@ -1507,7 +1508,7 @@ impl InlineAssistant {
         &mut self,
         assist_id: InlineAssistId,
         cx: &mut App,
-    ) -> Option<Entity<CodegenAlternative>> {
+    ) -> Option<Entity<crate::buffer_codegen::CodegenAlternative>> {
         self.assists.get(&assist_id).map(|inline_assist| {
             inline_assist
                 .codegen
@@ -1663,6 +1664,7 @@ impl InlineAssist {
                 prompt_block_id,
                 prompt_editor: prompt_editor.clone(),
                 removed_line_block_ids: Default::default(),
+                removed_lines: None,
                 model_explanation: Some(tool_description_block_id),
                 end_block_id,
             }),
@@ -1767,6 +1769,7 @@ struct InlineAssistDecorations {
     prompt_block_id: CustomBlockId,
     prompt_editor: Entity<PromptEditor<BufferCodegen>>,
     removed_line_block_ids: HashSet<CustomBlockId>,
+    removed_lines: Option<(gpui::EntityId, Vec<(Anchor, std::ops::RangeInclusive<u32>)>)>,
     model_explanation: Option<CustomBlockId>,
     end_block_id: CustomBlockId,
 }
@@ -2157,5 +2160,98 @@ pub mod evals {
                 o
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_test;
+    use fs::FakeFs;
+    use gpui::TestAppContext;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use util::path;
+    use workspace::{MultiWorkspace, OpenOptions, SERIALIZATION_THROTTLE_TIME, SaveIntent};
+
+    #[gpui::test]
+    async fn test_accepted_assist_releases_buffer(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "a.rs": "fn main() {}\n" }))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.update(|_, cx| {
+            let prompt_builder = Arc::new(PromptBuilder::new(None).unwrap());
+            cx.set_global(InlineAssistant::new(fs.clone(), prompt_builder));
+        });
+
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/a.rs")),
+                    OpenOptions::default(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        let buffer = editor.read_with(cx, |editor, cx| {
+            editor.buffer().read(cx).as_singleton().unwrap().downgrade()
+        });
+        let thread_store = cx.update(|_, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let assist_id = cx.update(|window, cx| {
+            InlineAssistant::update_global(cx, |assistant, cx| {
+                let assist_id = assistant
+                    .assist(
+                        &editor,
+                        workspace.downgrade(),
+                        project.downgrade(),
+                        thread_store,
+                        Some("delete".into()),
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                assistant.start_assist(assist_id, window, cx);
+                assist_id
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            InlineAssistant::update_global(cx, |assistant, cx| {
+                let decorations = assistant.assists[&assist_id].decorations.as_ref().unwrap();
+                let block_ids = decorations.removed_line_block_ids.clone();
+                assert_eq!(block_ids.len(), 1);
+                assistant.update_editor_blocks(&editor, assist_id, window, cx);
+                let decorations = assistant.assists[&assist_id].decorations.as_ref().unwrap();
+                assert_eq!(decorations.removed_line_block_ids, block_ids);
+                assistant.finish_assist(assist_id, false, window, cx);
+            })
+        });
+        drop(editor);
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.active_pane().update(cx, |pane, cx| {
+                    pane.close_items(window, cx, SaveIntent::Skip, &|_| true)
+                })
+            })
+            .await
+            .unwrap();
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+        cx.update(|_, _| {});
+
+        assert!(buffer.upgrade().is_none());
     }
 }

@@ -42,7 +42,6 @@ telemetry.workspace = true
 tempfile.workspace = true
 text.workspace = true
 util.workspace = true
-path.workspace = true
 notify = "9.0.0-rc.4"
 trash = { git = "https://github.com/zed-industries/trash-rs", rev = "41c6c800d884a89351f3b8856d12894cccee261d" }
 
@@ -53,13 +52,9 @@ rustix.workspace = true
 is_executable.workspace = true
 windows.workspace = true
 dunce.workspace = true
-async-std.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 unicode-normalization = "0.1"
-
-[package.metadata.cargo-shear]
-ignored = ["async-std"]
 
 [dev-dependencies]
 fs = { workspace = true, features = ["test-support"] }

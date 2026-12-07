@@ -1,8 +1,8 @@
 use documented::Documented;
 use gpui::{
-    AnyElement, AnyView, ClickEvent, CursorStyle, DefiniteLength, FocusHandle, Hsla, MouseButton,
-    MouseClickEvent, MouseDownEvent, MouseUpEvent, Rems, Role, StyleRefinement, Toggled, relative,
-    transparent_black,
+    AnyElement, AnyView, ClickEvent, CursorStyle, DefiniteLength, FocusHandle, Hsla, Length,
+    MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, Rems, Role, StyleRefinement,
+    Toggled, relative, transparent_black,
 };
 use smallvec::SmallVec;
 
@@ -189,7 +189,6 @@ impl ButtonLikeRounding {
 #[derive(Debug, Clone)]
 pub(crate) struct ButtonLikeStyles {
     pub background: Hsla,
-    #[allow(unused)]
     pub border_color: Hsla,
     #[allow(unused)]
     pub label_color: Hsla,
@@ -486,13 +485,14 @@ pub struct ButtonLike {
     pub(super) disabled: bool,
     pub(super) selected: bool,
     pub(super) selected_style: Option<ButtonStyle>,
+    pub(super) background: Option<Hsla>,
     pub(super) hover_background: Option<Hsla>,
     pub(super) active_background: Option<Hsla>,
     pub(super) width: Option<DefiniteLength>,
-    pub(super) height: Option<DefiniteLength>,
+    pub(super) height: Option<Length>,
     pub(super) layer: Option<ElevationIndex>,
     tab_index: Option<isize>,
-    size: ButtonSize,
+    pub(super) size: ButtonSize,
     rounding: Option<ButtonLikeRounding>,
     pub(super) aria_label: Option<SharedString>,
     aria_description: Option<SharedString>,
@@ -523,6 +523,7 @@ impl ButtonLike {
             disabled: false,
             selected: false,
             selected_style: None,
+            background: None,
             hover_background: None,
             active_background: None,
             width: None,
@@ -567,7 +568,12 @@ impl ButtonLike {
     }
 
     pub fn height(mut self, height: DefiniteLength) -> Self {
-        self.height = Some(height);
+        self.height = Some(height.into());
+        self
+    }
+
+    pub fn auto_height(mut self) -> Self {
+        self.height = Some(Length::Auto);
         self
     }
 
@@ -760,6 +766,7 @@ impl RenderOnce for ButtonLike {
             ButtonStyle::Outlined | ButtonStyle::OutlinedGhost | ButtonStyle::OutlinedCustom(_)
         );
 
+        let enabled_style = style.enabled(self.layer, cx);
         let active_background = self
             .active_background
             .unwrap_or_else(|| style.active(cx).background);
@@ -816,8 +823,8 @@ impl RenderOnce for ButtonLike {
                 }
                 ButtonSize::None => this.px_px(),
             })
-            .border_color(style.enabled(self.layer, cx).border_color)
-            .bg(style.enabled(self.layer, cx).background)
+            .border_color(enabled_style.border_color)
+            .bg(self.background.unwrap_or(enabled_style.background))
             .when(self.disabled, |this| {
                 if self.cursor_style == CursorStyle::PointingHand {
                     this.cursor_not_allowed()

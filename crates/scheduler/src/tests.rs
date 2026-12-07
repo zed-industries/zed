@@ -12,7 +12,10 @@ use std::{
     collections::{BTreeSet, HashSet},
     pin::Pin,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     task::{Context, Poll, Waker},
 };
 
@@ -23,6 +26,89 @@ fn test_foreground_executor_spawn() {
         task.await
     });
     assert_eq!(result, 42);
+}
+
+#[test]
+fn test_send_local_executor_worker_submission_and_wakeup() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let dispatch_thread = std::thread::current().id();
+    let (runnable_sender, runnable_receiver) = flume::unbounded();
+    let executor = LocalExecutor::new(SessionId::new(0), scheduler, move |runnable| {
+        runnable_sender
+            .send(runnable)
+            .expect("dispatch receiver dropped");
+    });
+    let executor = Arc::new(executor.to_send());
+    let (waker_sender, waker_receiver) = flume::bounded::<Waker>(1);
+    let (result_sender, result_receiver) = flume::bounded(1);
+    let timeout = Duration::from_secs(5);
+
+    let worker = std::thread::spawn({
+        move || {
+            assert_ne!(std::thread::current().id(), dispatch_thread);
+            let mut polls = 0;
+            let task = executor.spawn(future::poll_fn(move |cx| {
+                assert_eq!(std::thread::current().id(), dispatch_thread);
+                polls += 1;
+                if polls == 1 {
+                    waker_sender
+                        .send(cx.waker().clone())
+                        .expect("worker dropped");
+                    Poll::Pending
+                } else {
+                    assert_eq!(polls, 2);
+                    Poll::Ready(std::cell::Cell::new(42))
+                }
+            }));
+            waker_receiver
+                .recv_timeout(timeout)
+                .expect("task was not polled")
+                .wake();
+            result_sender
+                .send(block_on(task).get())
+                .expect("result receiver dropped");
+        }
+    });
+
+    for _ in 0..2 {
+        runnable_receiver
+            .recv_timeout(timeout)
+            .expect("task was not dispatched")
+            .run();
+    }
+    assert_eq!(
+        result_receiver
+            .recv_timeout(timeout)
+            .expect("task did not complete"),
+        42
+    );
+    worker.join().expect("worker panicked");
+}
+
+#[test]
+fn test_send_local_executor_retains_scheduler() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let weak_scheduler = Arc::downgrade(&scheduler);
+    let executor = scheduler.foreground();
+    let send_executor = executor.to_send();
+    let executor_clone = send_executor.clone();
+    drop(send_executor);
+    drop(executor);
+    drop(scheduler);
+
+    let task = std::thread::spawn(move || {
+        let task = executor_clone.spawn(async { 42 });
+        (executor_clone, task)
+    })
+    .join()
+    .expect("worker panicked");
+    let (executor, task) = task;
+    let scheduler = weak_scheduler.upgrade().expect("scheduler was dropped");
+    scheduler.run();
+    assert_eq!(block_on(task), 42);
+    drop(scheduler);
+    drop(executor);
+    assert!(weak_scheduler.upgrade().is_none());
 }
 
 #[test]
@@ -307,7 +393,7 @@ fn test_block() {
     let (tx, rx) = oneshot::channel();
 
     // Spawn background task to send value
-    let _ = scheduler
+    scheduler
         .background()
         .spawn(async move {
             tx.send(42).unwrap();
@@ -343,7 +429,7 @@ fn test_block_with_parking() {
     let (tx, rx) = oneshot::channel();
 
     // Spawn background task to send value
-    let _ = scheduler
+    scheduler
         .background()
         .spawn(async move {
             tx.send(42).unwrap();
@@ -480,6 +566,61 @@ fn test_block_with_timeout() {
         let output = scheduler.foreground().block_on(&mut task);
         assert_eq!(output, 123);
     });
+}
+
+// Regression test for https://github.com/zed-industries/zed/issues/66801.
+// A timed block on the test thread used to lock `rng` and then `state`, while scheduling from
+// another thread locks `state` and then `rng`, so the two could deadlock.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_block_with_timeout_does_not_deadlock_with_off_thread_scheduling() {
+    const SPAWN_COUNT: usize = 2_000;
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig {
+            allow_parking: true,
+            timeout_ticks: 0..=0,
+            ..Default::default()
+        }));
+        let foreground = scheduler.foreground();
+        let background = scheduler.background();
+
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let spawner_finished = Arc::new(AtomicBool::new(false));
+        let spawner = std::thread::spawn({
+            let start = start.clone();
+            let spawner_finished = spawner_finished.clone();
+            move || {
+                start.wait();
+                for _ in 0..SPAWN_COUNT {
+                    background.spawn(async {}).detach();
+                }
+                spawner_finished.store(true, SeqCst);
+            }
+        });
+
+        start.wait();
+        while !spawner_finished.load(SeqCst) {
+            let timed_out = foreground
+                .block_with_timeout(Duration::ZERO, future::pending::<()>())
+                .is_err();
+            assert!(timed_out);
+        }
+        spawner.join().expect("spawner thread panicked");
+        scheduler.run();
+        done_tx.send(()).ok();
+    });
+
+    match done_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("timed block on the test thread deadlocked with scheduling from another thread")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("test scheduler thread panicked")
+        }
+    }
 }
 
 // When calling block, we shouldn't make progress on foreground-spawned futures with the same session id.
