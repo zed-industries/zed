@@ -528,6 +528,18 @@ impl VsCodeSettings {
         skip_default(GitPanelSettingsContent {
             button: self.read_bool("git.enabled"),
             fallback_branch_name: self.read_string("git.defaultBranchName"),
+            auto_stage_on_commit: match self.read_bool("git.enableSmartCommit") {
+                Some(true) => Some(
+                    self.read_enum("git.smartCommitChanges", |value| match value {
+                        "tracked" => Some(GitPanelAutoStageOnCommit::Tracked),
+                        "all" => Some(GitPanelAutoStageOnCommit::All),
+                        _ => None,
+                    })
+                    // VS Code's default is to stage all changes, including untracked files.
+                    .unwrap_or(GitPanelAutoStageOnCommit::All),
+                ),
+                _ => None,
+            },
             ..Default::default()
         })
     }

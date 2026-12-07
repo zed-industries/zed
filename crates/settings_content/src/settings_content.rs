@@ -832,6 +832,41 @@ pub struct GitPanelSettingsContent {
     ///
     /// Default: expanded
     pub commit_editor: Option<GitPanelCommitEditor>,
+
+    /// What to stage automatically when committing with nothing staged.
+    ///
+    /// - `tracked`: stage modified/deleted tracked files (like `git commit -a`)
+    /// - `all`: stage all changes, including untracked files (like `git add .` followed by committing)
+    /// - `none`: never stage anything automatically (will prompt to stage changes)
+    ///
+    /// Default: tracked
+    pub auto_stage_on_commit: Option<GitPanelAutoStageOnCommit>,
+}
+
+/// What to stage automatically when committing with nothing staged.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GitPanelAutoStageOnCommit {
+    /// Stage modified and deleted tracked files, like `git commit -a`.
+    #[default]
+    Tracked,
+    /// Stage all changes, including untracked files, like `git add .` + commit.
+    All,
+    /// Never stage anything automatically.
+    None,
 }
 
 #[with_fallible_options]

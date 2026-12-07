@@ -81,8 +81,8 @@ use url::Url;
 
 use serde::{Deserialize, Serialize};
 use settings::{
-    GitPanelClickBehavior, GitPanelCommitEditor, GitPanelGroupBy, GitPanelSortBy, Settings,
-    SettingsStore, StatusStyle, update_settings_file,
+    GitPanelAutoStageOnCommit, GitPanelClickBehavior, GitPanelCommitEditor, GitPanelGroupBy,
+    GitPanelSortBy, Settings, SettingsStore, StatusStyle, update_settings_file,
 };
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -4422,11 +4422,18 @@ impl GitPanel {
                 repo.commit(message.into(), None, options, askpass, cx)
             });
             cx.background_spawn(async move { commit_task.await? })
+        } else if GitPanelSettings::get_global(cx).auto_stage_on_commit
+            == GitPanelAutoStageOnCommit::None
+        {
+            error_spawn("Stage changes before committing", window, cx);
+            return;
         } else {
+            let include_untracked = GitPanelSettings::get_global(cx).auto_stage_on_commit
+                == GitPanelAutoStageOnCommit::All;
             let changed_files = self
                 .change_entries
                 .iter()
-                .filter(|status_entry| !status_entry.status.is_created())
+                .filter(|status_entry| include_untracked || !status_entry.status.is_created())
                 .map(|status_entry| status_entry.repo_path.clone())
                 .collect::<Vec<_>>();
 
@@ -4799,7 +4806,7 @@ impl GitPanel {
 
     /// Generates a commit message using an LLM.
     pub fn generate_commit_message(&mut self, cx: &mut Context<Self>) {
-        if !self.can_commit() || !AgentSettings::get_global(cx).enabled(cx) {
+        if !self.can_commit(cx) || !AgentSettings::get_global(cx).enabled(cx) {
             return;
         }
 
@@ -6848,8 +6855,17 @@ impl GitPanel {
         });
     }
 
-    pub fn can_commit(&self) -> bool {
-        (self.has_staged_changes() || self.has_tracked_changes()) && !self.has_unstaged_conflicts()
+    pub fn can_commit(&self, cx: &App) -> bool {
+        let has_commitable_changes = match GitPanelSettings::get_global(cx).auto_stage_on_commit {
+            GitPanelAutoStageOnCommit::All => {
+                self.has_staged_changes() || self.has_tracked_changes() || self.new_count > 0
+            }
+            GitPanelAutoStageOnCommit::Tracked => {
+                self.has_staged_changes() || self.has_tracked_changes()
+            }
+            GitPanelAutoStageOnCommit::None => self.has_staged_changes(),
+        };
+        has_commitable_changes && !self.has_unstaged_conflicts()
     }
 
     pub fn can_stage_all(&self) -> bool {
@@ -6981,7 +6997,7 @@ impl GitPanel {
         let has_commit_model_configuration_error = model_registry
             .configuration_error(model_registry.commit_message_model(cx), cx)
             .is_some();
-        let can_commit = self.can_commit();
+        let can_commit = self.can_commit(cx);
 
         let editor_focus_handle = self.commit_editor.focus_handle(cx);
 
@@ -7157,7 +7173,16 @@ impl GitPanel {
             (false, "Generating commit message...")
         } else if self.has_unstaged_conflicts() {
             (false, "You must resolve conflicts before committing")
-        } else if !self.has_staged_changes() && !self.has_tracked_changes() && !self.amend_pending {
+        } else if GitPanelSettings::get_global(cx).auto_stage_on_commit
+            == GitPanelAutoStageOnCommit::None
+            && !self.has_staged_changes()
+        {
+            (false, "Stage changes before committing")
+        } else if !self.has_staged_changes()
+            && !self.has_tracked_changes()
+            && self.new_count == 0
+            && !self.amend_pending
+        {
             (false, "No changes to commit")
         } else if self.pending_commit.is_some() {
             (false, "Commit in progress")
@@ -7166,23 +7191,29 @@ impl GitPanel {
         } else if !self.has_write_access(cx) {
             (false, "You do not have write access to this project")
         } else {
-            (true, self.commit_button_title())
+            (true, self.commit_button_title(cx))
         }
     }
 
-    pub fn commit_button_title(&self) -> &'static str {
+    pub fn commit_button_title(&self, cx: &App) -> &'static str {
         if self.amend_pending {
             if self.has_staged_changes() {
                 "Amend"
-            } else if self.has_tracked_changes() {
-                "Amend Tracked"
             } else {
-                "Amend"
+                match GitPanelSettings::get_global(cx).auto_stage_on_commit {
+                    GitPanelAutoStageOnCommit::All => "Amend All",
+                    GitPanelAutoStageOnCommit::Tracked => "Amend Tracked",
+                    GitPanelAutoStageOnCommit::None => "Amend",
+                }
             }
         } else if self.has_staged_changes() {
             "Commit"
         } else {
-            "Commit Tracked"
+            match GitPanelSettings::get_global(cx).auto_stage_on_commit {
+                GitPanelAutoStageOnCommit::All => "Commit All",
+                GitPanelAutoStageOnCommit::Tracked => "Commit Tracked",
+                GitPanelAutoStageOnCommit::None => "Commit",
+            }
         }
     }
 
@@ -7652,7 +7683,7 @@ impl GitPanel {
 
     fn render_commit_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (can_commit, tooltip) = self.configure_commit_button(cx);
-        let title = self.commit_button_title();
+        let title = self.commit_button_title(cx);
         let commit_tooltip_focus_handle = self.commit_editor.focus_handle(cx);
         let options = self.commit_options();
         let amend = options.amend;
@@ -11323,6 +11354,195 @@ mod tests {
         panel.read_with(&cx, |panel, _| {
             assert!(panel.skip_hooks_enabled());
         });
+        let commit_count = fs
+            .with_git_state(path!("/project/.git").as_ref(), false, |state| {
+                state.commit_history.len()
+            })
+            .expect("fake repository should exist");
+        assert_eq!(commit_count, 0);
+    }
+
+    #[gpui::test]
+    async fn test_commit_all_includes_untracked_files(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{"git_panel":{"auto_stage_on_commit":"all"}}"#, cx)
+                    .unwrap();
+            });
+        });
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "file": "modified\n",
+                "new_file": "new\n",
+            }),
+            &[],
+        )
+        .await;
+
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("file", StatusCode::Modified.worktree()),
+                ("new_file", FileStatus::Untracked),
+            ],
+        );
+        cx.run_until_parked();
+        await_git_panel_entries(&panel, &mut cx).await;
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .commit_message_buffer(cx)
+                .update(cx, |buffer, cx| buffer.set_text("Test commit", cx));
+            let focus_handle = panel.commit_editor.focus_handle(cx);
+            focus_handle.focus(window, cx);
+            assert!(panel.commit(&focus_handle, window, cx));
+        });
+        cx.run_until_parked();
+
+        let (commit_count, index) = fs
+            .with_git_state(path!("/project/.git").as_ref(), false, |state| {
+                (
+                    state.commit_history.len(),
+                    state
+                        .index_contents
+                        .keys()
+                        .map(|path| path.as_unix_str().to_string())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .expect("fake repository should exist");
+        assert_eq!(commit_count, 1);
+        assert!(index.iter().any(|path| path == "file"));
+        assert!(index.iter().any(|path| path == "new_file"));
+    }
+
+    #[gpui::test]
+    async fn test_commit_tracked_excludes_untracked_files(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "file": "modified\n",
+                "new_file": "new\n",
+            }),
+            &[],
+        )
+        .await;
+
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("file", StatusCode::Modified.worktree()),
+                ("new_file", FileStatus::Untracked),
+            ],
+        );
+        cx.run_until_parked();
+        await_git_panel_entries(&panel, &mut cx).await;
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert!(panel.can_commit(cx));
+            assert_eq!(panel.commit_button_title(cx), "Commit Tracked");
+
+            panel
+                .commit_message_buffer(cx)
+                .update(cx, |buffer, cx| buffer.set_text("Test commit", cx));
+            let focus_handle = panel.commit_editor.focus_handle(cx);
+            focus_handle.focus(window, cx);
+            assert!(panel.commit(&focus_handle, window, cx));
+        });
+        cx.run_until_parked();
+
+        let (commit_count, index) = fs
+            .with_git_state(path!("/project/.git").as_ref(), false, |state| {
+                (
+                    state.commit_history.len(),
+                    state
+                        .index_contents
+                        .keys()
+                        .map(|path| path.as_unix_str().to_string())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .expect("fake repository should exist");
+        assert_eq!(commit_count, 1);
+        assert!(index.iter().any(|path| path == "file"));
+        assert!(!index.iter().any(|path| path == "new_file"));
+    }
+
+    #[gpui::test]
+    async fn test_commit_all_enables_committing_untracked_only_changes(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{"git_panel":{"auto_stage_on_commit":"all"}}"#, cx)
+                    .unwrap();
+            });
+        });
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "new_file": "new\n",
+            }),
+            &[],
+        )
+        .await;
+
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("new_file", FileStatus::Untracked)],
+        );
+        cx.run_until_parked();
+        await_git_panel_entries(&panel, &mut cx).await;
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            assert!(panel.can_commit(cx));
+            assert_eq!(panel.commit_button_title(cx), "Commit All");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_none_requires_explicit_staging(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{"git_panel":{"auto_stage_on_commit":"none"}}"#, cx)
+                    .unwrap();
+            });
+        });
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "file": "modified\n",
+            }),
+            &[("file", StatusCode::Modified)],
+        )
+        .await;
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            let (can_commit, tooltip) = panel.configure_commit_button(cx);
+            assert!(!can_commit);
+            assert_eq!(tooltip, "Stage changes before committing");
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .commit_message_buffer(cx)
+                .update(cx, |buffer, cx| buffer.set_text("Test commit", cx));
+            let focus_handle = panel.commit_editor.focus_handle(cx);
+            focus_handle.focus(window, cx);
+            assert!(panel.commit(&focus_handle, window, cx));
+        });
+        cx.run_until_parked();
+
         let commit_count = fs
             .with_git_state(path!("/project/.git").as_ref(), false, |state| {
                 state.commit_history.len()
