@@ -33,6 +33,7 @@ parking_lot.workspace = true
 paths.workspace = true
 rope.workspace = true
 proto.workspace = true
+scheduler.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

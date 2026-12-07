@@ -88,6 +88,155 @@ use util::{
 };
 
 #[gpui::test]
+async fn test_lsp_watching_does_not_load_remote_ignored_entries(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code/project"),
+        json!({
+            ".git": {},
+            ".gitignore": "node_modules\n",
+            "lib.rs": "",
+            "node_modules": {
+                "dependency.rs": "before",
+            },
+        }),
+    )
+    .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    project.update(cx, |project, _| {
+        project.languages().add(rust_lang());
+        project.languages().register_fake_lsp_adapter(
+            "Rust",
+            FakeLspAdapter {
+                name: "rust-analyzer",
+                ..Default::default()
+            },
+        );
+    });
+    let mut fake_servers = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName::new_static("rust-analyzer"),
+            Default::default(),
+            None,
+        )
+    });
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("open remote worktree");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
+        })
+        .await
+        .expect("open remote buffer with LSP");
+    let fake_server = fake_servers.next().await.expect("start remote LSP");
+    cx.run_until_parked();
+
+    let (changes_tx, changes_rx) = async_channel::unbounded();
+    fake_server.handle_notification::<lsp::notification::DidChangeWatchedFiles, _>(
+        move |params, _| {
+            changes_tx
+                .try_send(params.changes)
+                .expect("receive remote LSP file changes");
+        },
+    );
+    fake_server
+        .request::<lsp::request::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: "dependencies".into(),
+                    method: "workspace/didChangeWatchedFiles".into(),
+                    register_options: Some(
+                        serde_json::to_value(lsp::DidChangeWatchedFilesRegistrationOptions {
+                            watchers: vec![lsp::FileSystemWatcher {
+                                glob_pattern: lsp::GlobPattern::String(
+                                    path!("/code/project/node_modules/**/*.rs").into(),
+                                ),
+                                kind: None,
+                            }],
+                        })
+                        .expect("serialize watcher registration"),
+                    ),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("register remote dependency watcher");
+    cx.run_until_parked();
+    assert_eq!(
+        changes_rx.try_recv(),
+        Err(async_channel::TryRecvError::Empty)
+    );
+    let directory_id = worktree.read_with(cx, |worktree, _| {
+        assert!(
+            worktree
+                .entry_for_path(rel_path("node_modules/dependency.rs"))
+                .is_none()
+        );
+        worktree
+            .entry_for_path(rel_path("node_modules"))
+            .expect("ignored directory remains in client file tree")
+            .id
+    });
+
+    fs.write(
+        path!("/code/project/node_modules/dependency.rs").as_ref(),
+        b"after",
+    )
+    .await
+    .expect("modify ignored dependency");
+    cx.run_until_parked();
+    assert_eq!(
+        changes_rx.try_recv().expect("notify remote LSP"),
+        vec![lsp::FileEvent {
+            uri: lsp::Uri::from_file_path(path!("/code/project/node_modules/dependency.rs"))
+                .expect("dependency URI"),
+            typ: lsp::FileChangeType::CHANGED,
+        }]
+    );
+    assert_eq!(
+        changes_rx.try_recv(),
+        Err(async_channel::TryRecvError::Empty)
+    );
+    worktree.read_with(cx, |worktree, _| {
+        assert!(
+            worktree
+                .entry_for_path(rel_path("node_modules/dependency.rs"))
+                .is_none()
+        );
+    });
+
+    project
+        .update(cx, |project, cx| {
+            project.expand_entry(worktree_id, directory_id, cx)
+        })
+        .expect("find remote directory")
+        .await
+        .expect("expand remote ignored directory");
+    cx.run_until_parked();
+    worktree.read_with(cx, |worktree, _| {
+        assert!(
+            worktree
+                .entry_for_path(rel_path("node_modules/dependency.rs"))
+                .is_some()
+        );
+    });
+    assert_eq!(
+        changes_rx.try_recv(),
+        Err(async_channel::TryRecvError::Empty)
+    );
+}
+
+#[gpui::test]
 async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     use project::{
         project_settings::ProjectSettings,

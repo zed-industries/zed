@@ -275,11 +275,9 @@ mod tests {
     }
 
     fn watcher(kind: OsWatcherKind, cx: &TestAppContext) -> Arc<OsWatcher> {
-        OsWatcher::with_backend(
-            kind,
-            cx.background_executor.clone(),
-            Some(Box::new(Backend)),
-        )
+        let watcher = OsWatcher::new(kind, cx.background_executor.clone());
+        watcher.set_test_backend(Box::new(Backend));
+        watcher
     }
 
     #[gpui::test]

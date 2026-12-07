@@ -841,7 +841,7 @@ pub async fn watch_skills_dir(
     mut on_change: impl FnMut() -> bool,
 ) -> bool {
     let (mut events, watcher) = fs
-        .watch(&skills_dir, std::time::Duration::from_millis(500))
+        .watch_events(&skills_dir, std::time::Duration::from_millis(500))
         .await;
 
     // Linux's inotify backend is non-recursive, so a watch on

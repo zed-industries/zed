@@ -54,7 +54,7 @@ use lsp::{
     Uri, WillRenameFiles, notification::DidRenameFiles,
 };
 use parking_lot::Mutex;
-use paths::{config_dir, global_gitignore_path, tasks_file};
+use paths::tasks_file;
 use postage::stream::Stream as _;
 use pretty_assertions::{assert_eq, assert_matches};
 use project::{
@@ -3119,7 +3119,7 @@ async fn test_language_server_tilde_path(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_rescan_fs_change_is_reported_to_language_servers_as_changed(
+async fn test_language_server_receives_changed_events_for_exact_file_watches(
     cx: &mut gpui::TestAppContext,
 ) {
     init_test(cx);
@@ -3129,6 +3129,8 @@ async fn test_rescan_fs_change_is_reported_to_language_servers_as_changed(
         path!("/the-root"),
         json!({
             "Cargo.lock": "",
+            "relative.lock": "",
+            "config": { "relative.lock": "" },
             "src": {
                 "a.rs": "",
             }
@@ -3162,6 +3164,14 @@ async fn test_rescan_fs_change_is_reported_to_language_servers_as_changed(
     cx.executor().run_until_parked();
 
     let file_changes = Arc::new(Mutex::new(Vec::new()));
+    fake_server.handle_notification::<lsp::notification::DidChangeWatchedFiles, _>({
+        let file_changes = file_changes.clone();
+        move |params, _| {
+            let mut file_changes = file_changes.lock();
+            file_changes.extend(params.changes);
+            file_changes.sort_by(|a, b| a.uri.cmp(&b.uri));
+        }
+    });
     fake_server
         .request::<lsp::request::RegisterCapability>(
             lsp::RegistrationParams {
@@ -3170,12 +3180,26 @@ async fn test_rescan_fs_change_is_reported_to_language_servers_as_changed(
                     method: "workspace/didChangeWatchedFiles".to_string(),
                     register_options: serde_json::to_value(
                         lsp::DidChangeWatchedFilesRegistrationOptions {
-                            watchers: vec![lsp::FileSystemWatcher {
-                                glob_pattern: lsp::GlobPattern::String(
-                                    path!("/the-root/Cargo.lock").to_string(),
-                                ),
-                                kind: None,
-                            }],
+                            watchers: vec![
+                                lsp::FileSystemWatcher {
+                                    glob_pattern: lsp::GlobPattern::String(
+                                        path!("/the-root/Cargo.lock").to_string(),
+                                    ),
+                                    kind: None,
+                                },
+                                lsp::FileSystemWatcher {
+                                    glob_pattern: lsp::GlobPattern::Relative(
+                                        lsp::RelativePattern {
+                                            base_uri: lsp::OneOf::Right(
+                                                lsp::Uri::from_file_path(path!("/the-root/config"))
+                                                    .unwrap(),
+                                            ),
+                                            pattern: "relative.lock".to_string(),
+                                        },
+                                    ),
+                                    kind: None,
+                                },
+                            ],
                         },
                     )
                     .ok(),
@@ -3186,26 +3210,33 @@ async fn test_rescan_fs_change_is_reported_to_language_servers_as_changed(
         .await
         .into_response()
         .unwrap();
-    fake_server.handle_notification::<lsp::notification::DidChangeWatchedFiles, _>({
-        let file_changes = file_changes.clone();
-        move |params, _| {
-            let mut file_changes = file_changes.lock();
-            file_changes.extend(params.changes);
-        }
-    });
 
     cx.executor().run_until_parked();
-    assert_eq!(mem::take(&mut *file_changes.lock()), &[]);
+    assert!(file_changes.lock().is_empty());
 
-    fs.emit_fs_event(path!("/the-root/Cargo.lock"), Some(PathEventKind::Rescan));
+    for path in [
+        path!("/the-root/Cargo.lock"),
+        path!("/the-root/relative.lock"),
+        path!("/the-root/config/relative.lock"),
+    ] {
+        fs.save(path.as_ref(), &"changed".into(), Default::default())
+            .await
+            .unwrap();
+    }
     cx.executor().run_until_parked();
 
     assert_eq!(
         &*file_changes.lock(),
-        &[lsp::FileEvent {
-            uri: lsp::Uri::from_file_path(path!("/the-root/Cargo.lock")).unwrap(),
-            typ: lsp::FileChangeType::CHANGED,
-        }]
+        &[
+            lsp::FileEvent {
+                uri: lsp::Uri::from_file_path(path!("/the-root/Cargo.lock")).unwrap(),
+                typ: lsp::FileChangeType::CHANGED,
+            },
+            lsp::FileEvent {
+                uri: lsp::Uri::from_file_path(path!("/the-root/config/relative.lock")).unwrap(),
+                typ: lsp::FileChangeType::CHANGED,
+            },
+        ]
     );
 }
 
@@ -3293,30 +3324,6 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
         .await
         .unwrap();
 
-    // Initially, we don't load ignored files because the language server has not explicitly asked us to watch them.
-    project.update(cx, |project, cx| {
-        let worktree = project.worktrees(cx).next().unwrap();
-        assert_eq!(
-            worktree
-                .read(cx)
-                .snapshot()
-                .entries(true, 0)
-                .map(|entry| (entry.path.as_unix_str(), entry.is_ignored))
-                .collect::<Vec<_>>(),
-            &[
-                ("", false),
-                (".gitignore", false),
-                ("Cargo.lock", false),
-                ("src", false),
-                ("src/a.rs", false),
-                ("src/b.rs", false),
-                ("target", true),
-            ]
-        );
-    });
-
-    let prev_read_dir_count = fs.read_dir_call_count();
-
     let fake_server = fake_servers.next().await.unwrap();
     cx.executor().run_until_parked();
     let server_id = lsp_store.read_with(cx, |lsp_store, _| {
@@ -3338,6 +3345,14 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
 
     // Keep track of the FS events reported to the language server.
     let file_changes = Arc::new(Mutex::new(Vec::new()));
+    fake_server.handle_notification::<lsp::notification::DidChangeWatchedFiles, _>({
+        let file_changes = file_changes.clone();
+        move |params, _| {
+            let mut file_changes = file_changes.lock();
+            file_changes.extend(params.changes);
+            file_changes.sort_by(|a, b| a.uri.cmp(&b.uri));
+        }
+    });
     fake_server
         .request::<lsp::request::RegisterCapability>(
             lsp::RegistrationParams {
@@ -3388,62 +3403,22 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
         .await
         .into_response()
         .unwrap();
-    fake_server.handle_notification::<lsp::notification::DidChangeWatchedFiles, _>({
-        let file_changes = file_changes.clone();
-        move |params, _| {
-            let mut file_changes = file_changes.lock();
-            file_changes.extend(params.changes);
-            file_changes.sort_by(|a, b| a.uri.cmp(&b.uri));
-        }
-    });
 
     cx.executor().run_until_parked();
-    assert_eq!(mem::take(&mut *file_changes.lock()), &[]);
-    assert_eq!(fs.read_dir_call_count() - prev_read_dir_count, 4);
-
-    let mut new_watched_paths = fs.watched_paths();
-    new_watched_paths.retain(|path| {
-        !path.starts_with(config_dir()) && !path.starts_with(global_gitignore_path().unwrap())
-    });
-    assert_eq!(
-        &new_watched_paths,
-        &[
-            Path::new(path!("/the-root")),
-            Path::new(path!("/the-registry/dep1/src/dep1.rs")),
-            Path::new(path!("/the/stdlib/src"))
-        ]
-    );
-
-    // Now the language server has asked us to watch an ignored directory path,
-    // so we recursively load it.
-    project.update(cx, |project, cx| {
+    assert!(file_changes.lock().is_empty());
+    project.read_with(cx, |project, cx| {
         let worktree = project.visible_worktrees(cx).next().unwrap();
-        assert_eq!(
-            worktree
-                .read(cx)
-                .snapshot()
-                .entries(true, 0)
-                .map(|entry| (entry.path.as_unix_str(), entry.is_ignored))
-                .collect::<Vec<_>>(),
-            &[
-                ("", false),
-                (".gitignore", false),
-                ("Cargo.lock", false),
-                ("src", false),
-                ("src/a.rs", false),
-                ("src/b.rs", false),
-                ("target", true),
-                ("target/x", true),
-                ("target/y", true),
-                ("target/y/out", true),
-                ("target/y/out/y.rs", true),
-                ("target/z", true),
-            ]
+        let snapshot = worktree.read(cx).snapshot();
+        let target = rel_path("target");
+        assert!(
+            snapshot
+                .entry_for_path(target)
+                .expect("ignored directory remains in local file tree")
+                .is_ignored
         );
+        assert!(snapshot.child_entries(target).next().is_none());
     });
 
-    // Perform some file system mutations, two of which match the watched patterns,
-    // and one of which does not.
     fs.create_file(path!("/the-root/src/c.rs").as_ref(), Default::default())
         .await
         .unwrap();
@@ -3473,8 +3448,8 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
     .await
     .unwrap();
     fs.save(
-        path!("/the-stdlib/LICENSE").as_ref(),
-        &"".into(),
+        path!("/the/stdlib/LICENSE").as_ref(),
+        &"updated license".into(),
         Default::default(),
     )
     .await
@@ -3511,6 +3486,35 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
             lsp::FileEvent {
                 uri: lsp::Uri::from_file_path(path!("/the/stdlib/src/string.rs")).unwrap(),
                 typ: lsp::FileChangeType::CHANGED,
+            },
+        ]
+    );
+    file_changes.lock().clear();
+
+    fs.save(
+        path!("/the-root/target/y/out/y.rs").as_ref(),
+        &"changed".into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    fs.remove_file(
+        path!("/the-root/target/y/out/y2.rs").as_ref(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.executor().run_until_parked();
+    assert_eq!(
+        &*file_changes.lock(),
+        &[
+            lsp::FileEvent {
+                uri: lsp::Uri::from_file_path(path!("/the-root/target/y/out/y.rs")).unwrap(),
+                typ: lsp::FileChangeType::CHANGED,
+            },
+            lsp::FileEvent {
+                uri: lsp::Uri::from_file_path(path!("/the-root/target/y/out/y2.rs")).unwrap(),
+                typ: lsp::FileChangeType::DELETED,
             },
         ]
     );

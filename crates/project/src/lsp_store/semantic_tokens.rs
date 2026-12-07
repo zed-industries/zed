@@ -95,7 +95,7 @@ impl LspStore {
         let version_queried_for = buffer.read(cx).version();
         let capability_probe = SemanticTokensFull { for_server: None };
         let current_servers = self.language_server_ids_for_request(&buffer, &capability_probe, cx);
-        let empty_current_servers_are_authoritative = self.as_local().is_some();
+        let empty_current_servers_are_authoritative = self.mode.is_local();
         let latest_lsp_data = self.latest_lsp_data(&buffer, cx);
         let semantic_tokens_data = latest_lsp_data.semantic_tokens.get_or_insert_default();
         let pending_refreshes = std::mem::take(&mut semantic_tokens_data.pending_refreshes);

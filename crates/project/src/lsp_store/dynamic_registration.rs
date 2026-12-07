@@ -6,9 +6,9 @@
 //! (including the statically declared capability, if any) are kept to be restored when
 //! the active registration is unregistered.
 
-use anyhow::{Context as _, Result};
-use collections::{HashMap, HashSet, IndexMap};
-use gpui::{Context, SharedString};
+use anyhow::{Context as _, Result, anyhow};
+use collections::{HashMap, IndexMap};
+use gpui::{AsyncApp, Context, SharedString, WeakEntity};
 use lsp::{
     DiagnosticServerCapabilities, LanguageServer, LanguageServerId, OneOf,
     TextDocumentSyncSaveOptions,
@@ -16,7 +16,8 @@ use lsp::{
 
 use crate::lsp_store::{
     CompiledDocumentSelector, LanguageServerState, LspStore, RenamePathsWatchedForServer,
-    completion_trigger_characters_for_buffer, lsp_workspace_diagnostics_refresh,
+    WatchStartupReceiver, completion_trigger_characters_for_buffer,
+    lsp_workspace_diagnostics_refresh,
 };
 
 #[derive(Debug)]
@@ -64,7 +65,8 @@ pub(super) type TextDocumentRegistrations =
 
 #[derive(Default, Debug)]
 pub(super) struct DynamicRegistrations {
-    pub(super) did_change_watched_files: HashSet<String>,
+    pub(super) did_change_watched_files: HashMap<String, u64>,
+    pub(super) next_watch_generation: u64,
     pub(super) text_documents: TextDocumentRegistrations,
     workspace_folders: CapabilityRegistrations<lsp::WorkspaceFoldersServerCapabilities>,
     workspace_symbol: CapabilityRegistrations<OneOf<bool, lsp::WorkspaceSymbolOptions>>,
@@ -488,30 +490,29 @@ impl LspStore {
         }
     }
 
-    pub(super) fn register_server_capabilities(
+    fn register_server_capability(
         &mut self,
         server_id: LanguageServerId,
-        params: lsp::RegistrationParams,
+        reg: lsp::Registration,
         cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let server = self
-            .language_server_for_id(server_id)
-            .with_context(|| format!("no server {server_id} found"))?;
-        let mut register_capability = |reg: lsp::Registration| -> Result<()> {
+    ) -> anyhow::Result<Option<(String, WatchStartupReceiver)>> {
+        let method = reg.method.clone();
+        let id = reg.id.clone();
+        util::maybe!({
+            let local_lsp_store = self
+                .as_local_mut()
+                .context("capability registration requires a local LSP store")?;
+            let server = local_lsp_store
+                .language_server_for_id(server_id)
+                .with_context(|| format!("no server {server_id} found"))?;
             match reg.method.as_str() {
                 "workspace/didChangeWatchedFiles" => {
                     if let Some(options) = reg.register_options {
-                        let notify = if let Some(local_lsp_store) = self.as_local_mut() {
-                            let caps = serde_json::from_value(options)?;
-                            local_lsp_store
-                                .on_lsp_did_change_watched_files(server_id, &reg.id, caps, cx);
-                            true
-                        } else {
-                            false
-                        };
-                        if notify {
-                            self.notify_server_capabilities_updated(&server, cx);
-                        }
+                        let caps = serde_json::from_value(options)?;
+                        let response = local_lsp_store
+                            .on_lsp_did_change_watched_files(server_id, reg.id.clone(), caps, cx);
+                        self.notify_server_capabilities_updated(&server, cx);
+                        return Ok(Some((reg.id, response)));
                     }
                 }
                 "workspace/didChangeConfiguration" => {
@@ -1041,29 +1042,9 @@ impl LspStore {
                 }
                 _ => log::warn!("unhandled capability registration: {reg:?}"),
             }
-            Ok(())
-        };
-
-        // Keep valid siblings even when a batch is partially invalid, but report its failures
-        // to the server rather than acknowledging the whole batch as successful.
-        let mut registration_errors = Vec::new();
-        for registration in params.registrations {
-            let method = registration.method.clone();
-            let registration_id = registration.id.clone();
-            if let Err(error) = register_capability(registration) {
-                registration_errors.push(format!(
-                    "server {server_id}, method {method}, registration {registration_id:?}: {error:#}"
-                ));
-            }
-        }
-        if !registration_errors.is_empty() {
-            anyhow::bail!(
-                "Failed to register server capabilities:\n{}",
-                registration_errors.join("\n")
-            );
-        }
-
-        Ok(())
+            Ok::<_, anyhow::Error>(None)
+        })
+        .with_context(|| format!("server {server_id}, method {method}, registration {id:?}"))
     }
 
     pub(super) fn unregister_server_capabilities(
@@ -1407,5 +1388,56 @@ fn take_text_document_sync_options(
             sync_options
         }
         None => lsp::TextDocumentSyncOptions::default(),
+    }
+}
+
+pub(super) async fn register_server_capabilities(
+    lsp_store: WeakEntity<LspStore>,
+    server_id: LanguageServerId,
+    params: lsp::RegistrationParams,
+    mut cx: AsyncApp,
+) -> Result<()> {
+    let registrations = lsp_store.update(&mut cx, |lsp_store, cx| {
+        if lsp_store.mode.is_local() {
+            params
+                .registrations
+                .into_iter()
+                .filter_map(|registration| {
+                    lsp_store
+                        .register_server_capability(server_id, registration, cx)
+                        .transpose()
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+    })?;
+
+    let mut errors = Vec::new();
+    for result in registrations {
+        match result {
+            Ok((id, response)) => {
+                if let Err(error) = response
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("watch registration task stopped").into()))
+                {
+                    errors.push(format!(
+                        "server {server_id}, watcher registration {id:?}: {error:#}"
+                    ));
+                }
+            }
+            Err(error) => errors.push(format!("{error:#}")),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        let error = anyhow!(
+            "Failed to register server capabilities:\n{}",
+            errors.join("\n")
+        );
+        log::error!("{error:#}");
+        Err(error)
     }
 }
