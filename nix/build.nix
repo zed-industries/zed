@@ -9,7 +9,6 @@
   darwinMinVersionHook,
 
   cargo-about,
-  cargo-bundle,
   crane,
   rustPlatform,
   rustToolchain,
@@ -148,7 +147,20 @@ let
       ++ lib.optionals stdenv'.hostPlatform.isDarwin [
         # Provides `ld64.lld` for clang's `-fuse-ld=lld`.
         lld
-        cargo-bundle
+        # Keep the plist metadata format in sync with script/bundle-mac when this
+        # overlay is applied to nixpkgs with a different cargo-bundle release.
+        (rustPlatform.buildRustPackage rec {
+          pname = "cargo-bundle";
+          version = "0.9.0";
+          src = fetchFromGitHub {
+            owner = "burtonageo";
+            repo = pname;
+            tag = "v${version}";
+            hash = "sha256-8Ulah5NtjQh5dIB/nhTrDstnaub4LS9iH33E1iv1JpY=";
+          };
+          cargoHash = "sha256-qE0ZDq0UJHfsivvI1W44u/pVjKMDGrghSl7sfau/pIY=";
+          nativeBuildInputs = [ pkg-config ];
+        })
       ];
 
       buildInputs = [
