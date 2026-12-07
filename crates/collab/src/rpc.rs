@@ -2350,22 +2350,15 @@ async fn update_language_server(
     request: proto::UpdateLanguageServer,
     session: MessageContext,
 ) -> Result<()> {
-    let project_id = ProjectId::from_proto(request.project_id);
-    let db = session.db().await;
-
-    if let Some(proto::update_language_server::Variant::MetadataUpdated(update)) = &request.variant
-        && let Some(capabilities) = update.capabilities.clone()
-    {
-        db.update_server_capabilities(project_id, request.language_server_id, capabilities)
-            .await?;
-    }
-
-    let project_connection_ids = db
-        .project_connection_ids(project_id, session.connection_id, true)
+    let guest_connection_ids = session
+        .db()
+        .await
+        .update_language_server(&request, session.connection_id)
         .await?;
+
     broadcast(
         Some(session.connection_id),
-        project_connection_ids.iter().copied(),
+        guest_connection_ids.iter().copied(),
         |connection_id| {
             session
                 .peer

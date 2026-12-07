@@ -41,6 +41,37 @@ pub use util::{
     resolve_canonical,
 };
 
+/// Filesystem access set by a matching ordered rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderedPathAccess {
+    Hidden,
+    ReadOnly,
+    ReadWrite,
+}
+
+/// A rule in an ordered filesystem policy. The last matching rule wins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderedPathRule {
+    pub path: HostFilesystemLocation,
+    pub matching: OrderedPathMatch,
+    pub access: OrderedPathAccess,
+}
+
+/// How an ordered rule matches relative to its captured path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrderedPathMatch {
+    /// Matches the captured path and its descendants.
+    Subtree,
+    /// Matches a descendant name (ASCII case-insensitive) and its subtree.
+    DescendantName(ProtectedFileName),
+    /// Matches descendants with this prefix, except when followed by exactly
+    /// `excluded_suffix`, which must be a nonempty ASCII alphanumeric string.
+    DescendantNamePrefix {
+        prefix: ProtectedFileName,
+        excluded_suffix: String,
+    },
+}
+
 /// A path *inside the sandbox* — i.e. where a host location is exposed in the
 /// sandboxed process's view of the filesystem (for example, a bind-mount
 /// destination on Linux).
@@ -214,6 +245,21 @@ pub enum SandboxNetPolicy {
         /// is rejected. Only the macOS backend can enforce this; the Linux and
         /// Windows backends reject any policy that lists a port.
         allowed_tcp_ports: Vec<u16>,
+        /// Whether the command may also talk to the macOS system services that
+        /// programs use for network configuration and TLS trust evaluation
+        /// (`configd`, `networkd`, `SecurityServer`, `trustd`, and `ocspd`).
+        ///
+        /// Programs that verify certificates through the system's Security
+        /// framework need them. But these services run outside the sandbox
+        /// with unrestricted network access, and `trustd` fetches the URLs
+        /// named in a certificate it is asked to evaluate, so a command that
+        /// can reach it can send data to any host, whatever `allowed_domains`
+        /// says. Pass `false` when nothing the command does may leave the
+        /// allowlist, for example when the allowlist is empty and the proxy
+        /// exists only to report what the command attempted.
+        ///
+        /// Only macOS has these services; other platforms ignore this.
+        allow_system_network_services: bool,
     },
 }
 
@@ -576,14 +622,17 @@ impl SandboxNetPolicy {
                 SandboxNetPolicy::Restricted {
                     allowed_domains: domains_a,
                     allowed_tcp_ports: ports_a,
+                    allow_system_network_services: services_a,
                 },
                 SandboxNetPolicy::Restricted {
                     allowed_domains: domains_b,
                     allowed_tcp_ports: ports_b,
+                    allow_system_network_services: services_b,
                 },
             ) => SandboxNetPolicy::Restricted {
                 allowed_domains: merge_unique(domains_a, domains_b),
                 allowed_tcp_ports: merge_unique(ports_a, ports_b),
+                allow_system_network_services: services_a || services_b,
             },
         }
     }
@@ -698,6 +747,8 @@ enum NetSetup {
         /// a non-empty list in [`Sandbox::new`].
         #[cfg(target_os = "macos")]
         allowed_tcp_ports: Vec<u16>,
+        #[cfg(target_os = "macos")]
+        allow_system_network_services: bool,
     },
 }
 
@@ -729,6 +780,8 @@ pub struct Sandbox {
     validation_fd_sender: Option<linux_bubblewrap::ValidationFdSender>,
     #[cfg(target_os = "macos")]
     seatbelt_config: Option<macos_seatbelt::SeatbeltConfigFile>,
+    #[cfg(target_os = "macos")]
+    ordered_paths: Vec<OrderedPathRule>,
 }
 
 impl Sandbox {
@@ -859,7 +912,12 @@ impl Sandbox {
             SandboxNetPolicy::Restricted {
                 allowed_domains,
                 allowed_tcp_ports,
-            } => resolve_restricted_network(&allowed_domains, &allowed_tcp_ports)?,
+                allow_system_network_services,
+            } => resolve_restricted_network(
+                &allowed_domains,
+                &allowed_tcp_ports,
+                allow_system_network_services,
+            )?,
         };
 
         Ok(Self {
@@ -873,7 +931,52 @@ impl Sandbox {
             validation_fd_sender: None,
             #[cfg(target_os = "macos")]
             seatbelt_config: None,
+            #[cfg(target_os = "macos")]
+            ordered_paths: Vec::new(),
         })
+    }
+
+    /// Creates a macOS sandbox with an ordered filesystem policy.
+    ///
+    /// Unmatched paths use the platform's default of readable but not writable.
+    /// Pass a rule for `/` first to change that default. Each rule sets both read
+    /// and write access, so a read-only rule also revokes an earlier write allow.
+    /// The sandbox also denies moving ancestors of a still-restricted path.
+    /// Independent policies cannot be composed by concatenating their rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::UnsupportedPolicy`] on other platforms.
+    pub fn with_ordered_paths(
+        rules: Vec<OrderedPathRule>,
+        network: SandboxNetPolicy,
+        allowed_unix_sockets: Vec<HostFilesystemLocation>,
+        network_events: Option<UnboundedSender<ProxyEvent>>,
+    ) -> Result<Self, SandboxError> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut sandbox = Self::new(SandboxPolicy {
+                fs: SandboxFsPolicy::Restricted {
+                    writable_paths: Vec::new(),
+                    protected_paths: Vec::new(),
+                    protected_file_names: Vec::new(),
+                    paths_disallowing_reads: Vec::new(),
+                    paths_allowing_reads: Vec::new(),
+                },
+                network,
+                allowed_unix_sockets,
+            })?;
+            sandbox.ordered_paths = rules;
+            sandbox.network_events = network_events;
+            Ok(sandbox)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            drop((rules, network, allowed_unix_sockets, network_events));
+            Err(SandboxError::UnsupportedPolicy(
+                "ordered filesystem rules require the macOS sandbox".to_string(),
+            ))
+        }
     }
 
     /// Like [`Sandbox::new`], but also forward every event of the network
@@ -1142,21 +1245,26 @@ impl Sandbox {
         let mut env = command.env.clone();
         let proxy = self.ensure_restricted_proxy(&mut env)?;
 
-        let (network, allowed_tcp_ports): (_, &[u16]) = match &self.network {
-            NetSetup::Unrestricted => (macos_seatbelt::NetworkAccess::All, &[]),
-            NetSetup::Blocked => (macos_seatbelt::NetworkAccess::None, &[]),
-            NetSetup::Restricted {
-                allowed_tcp_ports, ..
-            } => (
-                macos_seatbelt::NetworkAccess::LocalhostPort(
-                    proxy.as_ref().map(|(port, _)| *port).unwrap_or(0),
+        let (network, allowed_tcp_ports, allow_system_network_services): (_, &[u16], _) =
+            match &self.network {
+                NetSetup::Unrestricted => (macos_seatbelt::NetworkAccess::All, &[], true),
+                NetSetup::Blocked => (macos_seatbelt::NetworkAccess::None, &[], false),
+                NetSetup::Restricted {
+                    allowed_tcp_ports,
+                    allow_system_network_services,
+                    ..
+                } => (
+                    macos_seatbelt::NetworkAccess::LocalhostPort(
+                        proxy.as_ref().map(|(port, _)| *port).unwrap_or(0),
+                    ),
+                    allowed_tcp_ports,
+                    *allow_system_network_services,
                 ),
-                allowed_tcp_ports,
-            ),
-        };
+            };
 
         let permissions = macos_seatbelt::SandboxPermissions {
             network,
+            allow_system_network_services,
             allow_fs_write: self.fs.allow_fs_write,
         };
         let protected_paths = self.protected_paths();
@@ -1192,7 +1300,7 @@ impl Sandbox {
             .map(HostFilesystemLocation::macos_canonical_path)
             .collect();
 
-        let (program, args, config) = macos_seatbelt::wrap_invocation(
+        let (program, args, config) = macos_seatbelt::wrap_invocation_with_paths(
             &command.program,
             &command.args,
             &writable,
@@ -1203,6 +1311,7 @@ impl Sandbox {
             &allowed_unix_sockets,
             allowed_tcp_ports,
             permissions,
+            &self.ordered_paths,
         )
         .map_err(map_anyhow_error)?;
         // Keep the temporary Seatbelt policy file alive for the command's life.
@@ -1278,6 +1387,8 @@ pub fn run_sandbox_launcher_if_invoked() {
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use windows_psec::run_launcher_if_invoked as run_windows_sandbox_launcher_if_invoked;
+#[cfg(target_os = "windows")]
+pub use windows_psec::set_launcher_path as set_windows_sandbox_launcher_path;
 
 // The createability probe only needs to know whether a sandbox *can* be built
 // (namespaces, `bwrap` availability); it does not enforce any grant, so it runs
@@ -1287,6 +1398,7 @@ pub use windows_psec::run_launcher_if_invoked as run_windows_sandbox_launcher_if
 fn resolve_restricted_network(
     allowed_domains: &[String],
     allowed_tcp_ports: &[u16],
+    allow_system_network_services: bool,
 ) -> Result<NetSetup, SandboxError> {
     let mut patterns = Vec::with_capacity(allowed_domains.len());
     for domain in allowed_domains {
@@ -1300,10 +1412,14 @@ fn resolve_restricted_network(
             "TCP port 0 is not a valid destination port".to_string(),
         ));
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = allow_system_network_services;
     Ok(NetSetup::Restricted {
         allowlist: Allowlist::from_patterns(patterns),
         #[cfg(target_os = "macos")]
         allowed_tcp_ports: allowed_tcp_ports.to_vec(),
+        #[cfg(target_os = "macos")]
+        allow_system_network_services,
     })
 }
 
@@ -1611,6 +1727,7 @@ mod tests {
         let hosts = |list: &[&str]| SandboxNetPolicy::Restricted {
             allowed_domains: list.iter().map(|s| s.to_string()).collect(),
             allowed_tcp_ports: Vec::new(),
+            allow_system_network_services: true,
         };
         assert_eq!(
             hosts(&["a.com", "b.com"]).merge(hosts(&["b.com", "c.com"])),
@@ -1619,6 +1736,7 @@ mod tests {
         let ports = |list: &[u16]| SandboxNetPolicy::Restricted {
             allowed_domains: Vec::new(),
             allowed_tcp_ports: list.to_vec(),
+            allow_system_network_services: true,
         };
         assert_eq!(ports(&[22]).merge(ports(&[5432, 22])), ports(&[22, 5432]));
         assert_eq!(
@@ -1691,6 +1809,7 @@ mod tests {
             network: SandboxNetPolicy::Restricted {
                 allowed_domains: Vec::new(),
                 allowed_tcp_ports: vec![0],
+                allow_system_network_services: true,
             },
             allowed_unix_sockets: Vec::new(),
         });
@@ -1702,45 +1821,52 @@ mod tests {
 
     #[test]
     fn network_events_report_denied_hosts() {
-        let policy = SandboxPolicy {
-            fs: unrestricted_fs(),
-            network: SandboxNetPolicy::Restricted {
-                allowed_domains: vec!["allowed.example".to_string()],
-                allowed_tcp_ports: Vec::new(),
-            },
-            allowed_unix_sockets: Vec::new(),
-        };
-        if !host_can_run_sandbox(&policy) {
-            return;
+        // The proxy reports what it refused with or without the system
+        // network services, so a caller can leave them out and still learn
+        // which hosts a command tried.
+        for allow_system_network_services in [true, false] {
+            let policy = SandboxPolicy {
+                fs: unrestricted_fs(),
+                network: SandboxNetPolicy::Restricted {
+                    allowed_domains: vec!["allowed.example".to_string()],
+                    allowed_tcp_ports: Vec::new(),
+                    allow_system_network_services,
+                },
+                allowed_unix_sockets: Vec::new(),
+            };
+            if !host_can_run_sandbox(&policy) {
+                return;
+            }
+            let (events_sender, events) = futures::channel::mpsc::unbounded();
+            let mut sandbox =
+                Sandbox::with_network_events(policy, events_sender).expect("create sandbox");
+
+            // The proxy denies the host before resolving it, so this needs no
+            // network access.
+            run_sandboxed(
+                &mut sandbox,
+                "/usr/bin/curl",
+                &["--silent", "--max-time", "10", "https://denied.example/"],
+            );
+            sandbox.drop_on_current_thread();
+
+            let events: Vec<ProxyEvent> = futures::executor::block_on(events.collect());
+            assert!(matches!(events.first(), Some(ProxyEvent::Ready { .. })));
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    ProxyEvent::RequestAttempt {
+                        host,
+                        outcome: RequestOutcome::Denied {
+                            reason: DenyReason::HostNotInAllowlist { .. }
+                        },
+                        ..
+                    } if host == "denied.example"
+                )),
+                "expected a denied attempt for denied.example with \
+                 allow_system_network_services: {allow_system_network_services}, got {events:?}"
+            );
         }
-        let (events_sender, events) = futures::channel::mpsc::unbounded();
-        let mut sandbox =
-            Sandbox::with_network_events(policy, events_sender).expect("create sandbox");
-
-        // The proxy denies the host before resolving it, so this needs no
-        // network access.
-        run_sandboxed(
-            &mut sandbox,
-            "/usr/bin/curl",
-            &["--silent", "--max-time", "10", "https://denied.example/"],
-        );
-        sandbox.drop_on_current_thread();
-
-        let events: Vec<ProxyEvent> = futures::executor::block_on(events.collect());
-        assert!(matches!(events.first(), Some(ProxyEvent::Ready { .. })));
-        assert!(
-            events.iter().any(|event| matches!(
-                event,
-                ProxyEvent::RequestAttempt {
-                    host,
-                    outcome: RequestOutcome::Denied {
-                        reason: DenyReason::HostNotInAllowlist { .. }
-                    },
-                    ..
-                } if host == "denied.example"
-            )),
-            "expected a denied attempt for denied.example, got {events:?}"
-        );
     }
 
     #[test]
@@ -1767,6 +1893,7 @@ mod tests {
                 network: SandboxNetPolicy::Restricted {
                     allowed_domains: vec!["example.com".to_string()],
                     allowed_tcp_ports: vec![granted_port],
+                    allow_system_network_services: true,
                 },
                 allowed_unix_sockets: Vec::new(),
             },
@@ -1828,6 +1955,7 @@ mod tests {
             SandboxNetPolicy::Restricted {
                 allowed_domains: Vec::new(),
                 allowed_tcp_ports: Vec::new(),
+                allow_system_network_services: true,
             },
         ] {
             let Some(mut sandbox) = enforced_or_refused(Sandbox::new(SandboxPolicy {
@@ -2136,6 +2264,65 @@ mod tests {
                 false
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ordered_paths_restore_read_without_restoring_write() {
+        let directory = tempfile::tempdir().expect("create root dir");
+        let root = directory.path();
+        let hidden = root.join("hidden");
+        let exception = hidden.join("exception");
+        std::fs::create_dir_all(&exception).expect("create exception directory");
+        for path in [
+            hidden.join("peer"),
+            exception.join("file"),
+            exception.join("hidden"),
+        ] {
+            std::fs::write(path, "data").expect("create test file");
+        }
+        let mut sandbox = Sandbox::with_ordered_paths(
+            [
+                (root.to_path_buf(), OrderedPathAccess::ReadWrite),
+                (hidden, OrderedPathAccess::Hidden),
+                (exception.clone(), OrderedPathAccess::ReadOnly),
+                (exception.join("hidden"), OrderedPathAccess::Hidden),
+            ]
+            .into_iter()
+            .map(|(path, access)| OrderedPathRule {
+                path: location(&path),
+                matching: OrderedPathMatch::Subtree,
+                access,
+            })
+            .collect(),
+            SandboxNetPolicy::Blocked,
+            Vec::new(),
+            None,
+        )
+        .expect("create sandbox");
+        let output = run_shell(
+            &mut sandbox,
+            &format!(
+                "cd '{}' &&
+                 cat hidden/exception/file &&
+                 ! cat hidden/peer &&
+                 ! cat hidden/exception/hidden &&
+                 ! (echo write >> hidden/exception/file) &&
+                 echo write > writable",
+                root.display(),
+            ),
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"data");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn ordered_paths_reject_unsupported_platforms() {
+        assert!(matches!(
+            Sandbox::with_ordered_paths(Vec::new(), SandboxNetPolicy::Blocked, Vec::new(), None),
+            Err(SandboxError::UnsupportedPolicy(_))
+        ));
     }
 
     fn location(path: &Path) -> HostFilesystemLocation {

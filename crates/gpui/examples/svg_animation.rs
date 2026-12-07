@@ -15,7 +15,7 @@ mod example_support;
 use std::{cell::Cell, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt as _, App, Bounds, Context, Easing, TimedTransformation,
+    Animation, AnimationExt as _, App, Bounds, Context, Easing, TaskExt as _, TimedTransformation,
     Transformation, Window, WindowBounds, WindowOptions, div, ease_out_quint, percentage,
     prelude::*, px, rgb, size, svg,
 };
@@ -205,7 +205,7 @@ fn run_example() {
                 render_count: Cell::new(0),
             })
         })
-        .expect("failed to open window");
+        .detach_and_log_err(cx);
     });
 }
 

@@ -36,6 +36,7 @@ icons.workspace = true
 language.workspace = true
 log.workspace = true
 lsp.workspace = true
+managed_resources.workspace = true
 node_runtime.workspace = true
 parking_lot.workspace = true
 paths.workspace = true

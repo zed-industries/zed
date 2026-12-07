@@ -10,7 +10,6 @@ use std::marker::PhantomData;
 use std::mem;
 use std::{cmp::Ordering, fmt, iter::FromIterator, sync::Arc};
 pub use tree_map::{MapSeekTarget, TreeMap, TreeSet};
-use ztracing::instrument;
 
 #[cfg(test)]
 pub const TREE_BASE: usize = 2;
@@ -395,7 +394,6 @@ impl<T: Item> SumTree<T> {
     /// A more efficient version of `Cursor::new()` + `Cursor::seek()` + `Cursor::item()`.
     ///
     /// Only returns the item that exactly has the target match.
-    #[instrument(skip_all)]
     pub fn find_exact<'a, 'slf, D, Target>(
         &'slf self,
         cx: <T::Summary as Summary>::Context<'a>,
@@ -421,7 +419,6 @@ impl<T: Item> SumTree<T> {
     }
 
     /// A more efficient version of `Cursor::new()` + `Cursor::seek()` + `Cursor::item()`
-    #[instrument(skip_all)]
     pub fn find<'a, 'slf, D, Target>(
         &'slf self,
         cx: <T::Summary as Summary>::Context<'a>,
@@ -506,7 +503,6 @@ impl<T: Item> SumTree<T> {
     }
 
     /// A more efficient version of `Cursor::new()` + `Cursor::seek()` + `Cursor::item()`
-    #[instrument(skip_all)]
     pub fn find_with_prev<'a, 'slf, D, Target>(
         &'slf self,
         cx: <T::Summary as Summary>::Context<'a>,
@@ -1182,6 +1178,17 @@ impl<T: KeyedItem> SumTree<T> {
         let mut removed = Vec::new();
         edits.sort_unstable_by_key(|item| item.key());
 
+        if self.is_empty() {
+            *self = Self::from_iter(
+                edits.into_iter().filter_map(|edit| match edit {
+                    Edit::Insert(item) => Some(item),
+                    Edit::Remove(_) => None,
+                }),
+                cx,
+            );
+            return Vec::new();
+        }
+
         // A repeated key can replace items in more than one leaf, which only the slicing below
         // handles.
         if edits.iter().all(|edit| matches!(edit, Edit::Insert(_)))
@@ -1549,11 +1556,6 @@ mod tests {
     use rand::{distr::StandardUniform, prelude::*};
     use std::cmp;
 
-    #[ctor::ctor(unsafe)]
-    fn init_logger() {
-        zlog::init_test();
-    }
-
     #[test]
     fn test_extend_and_push_tree() {
         let mut tree1 = SumTree::default();
@@ -1568,6 +1570,7 @@ mod tests {
 
     #[test]
     fn test_random() {
+        env_logger::builder().is_test(true).init();
         let mut starting_seed = 0;
         if let Ok(value) = std::env::var("SEED") {
             starting_seed = value.parse().expect("invalid SEED variable");
@@ -1952,6 +1955,12 @@ mod tests {
         assert_eq!(tree.get(&2, ()), Some(&2));
         assert_eq!(tree.get(&4, ()), Some(&4));
 
+        // An edit of an empty tree packs its leaves as `from_iter` does.
+        let mut tree = SumTree::<u8>::default();
+        tree.edit((0..5).map(Edit::Insert).collect(), ());
+        let packed = SumTree::<u8>::from_iter(0..5, ());
+        assert_eq!(tree.0.child_summaries(), packed.0.child_summaries());
+
         // Each insert of a repeated key replaces one item, here in two different leaves.
         let mut tree = SumTree::from_iter([1u8, 2, 3, 5, 5, 6, 7, 8], ());
         let removed = tree.edit(vec![Edit::Insert(5), Edit::Insert(5)], ());
@@ -1990,8 +1999,10 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(0);
         for _ in 0..1000 {
-            let mut tree = SumTree::<u8>::default();
-            let mut expected = BTreeSet::new();
+            // `edit` builds an empty tree with `from_iter`, so start with one item.
+            let first = rng.random::<u8>();
+            let mut tree = SumTree::from_item(first, ());
+            let mut expected = BTreeSet::from([first]);
             let mut snapshots = Vec::new();
             // Removals slice the tree, which leaves nodes that underflow.
             let with_removals = rng.random();

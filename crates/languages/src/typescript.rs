@@ -10,7 +10,8 @@ use language::{
     LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain,
 };
 use lsp::{CodeActionKind, LanguageServerBinary, LanguageServerName, Uri};
-use node_runtime::{NodeRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
 use project::{Fs, lsp_store::language_server_settings};
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
@@ -606,7 +607,7 @@ static TYPESCRIPT_VERSION_REQ: LazyLock<VersionReq> =
 
 pub struct TypeScriptLspAdapter {
     fs: Arc<dyn Fs>,
-    node: NodeRuntime,
+    node: Entity<ManagedResourceStore>,
 }
 
 impl TypeScriptLspAdapter {
@@ -619,7 +620,7 @@ impl TypeScriptLspAdapter {
     const SERVER_NAME: LanguageServerName =
         LanguageServerName::new_static(Self::SERVER_PACKAGE_NAME);
 
-    pub fn new(node: NodeRuntime, fs: Arc<dyn Fs>) -> Self {
+    pub fn new(node: Entity<ManagedResourceStore>, fs: Arc<dyn Fs>) -> Self {
         TypeScriptLspAdapter { fs, node }
     }
 
@@ -666,20 +667,24 @@ impl LspInstaller for TypeScriptLspAdapter {
 
     async fn fetch_latest_server_version(
         &self,
-        _: &Arc<dyn LspAdapterDelegate>,
+        delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
-        _: &mut AsyncApp,
+        cx: &mut AsyncApp,
     ) -> Result<Self::BinaryVersion> {
+        let node = crate::npm::NpmInstaller::new(
+            &self.node,
+            self,
+            delegate.status_source_id(),
+            cx.clone(),
+        );
         Ok(TypeScriptVersions {
-            typescript_version: self
-                .node
+            typescript_version: node
                 .npm_package_latest_version_with_requirement(
                     Self::PACKAGE_NAME,
                     Some(&TYPESCRIPT_VERSION_REQ),
                 )
                 .await?,
-            server_version: self
-                .node
+            server_version: node
                 .npm_package_latest_version(Self::SERVER_PACKAGE_NAME)
                 .await?,
         })
@@ -689,9 +694,10 @@ impl LspInstaller for TypeScriptLspAdapter {
         &self,
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<LanguageServerBinary>> + use<> {
-        let node = self.node.clone();
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let typescript_version = version.typescript_version.clone();
         let server_version = version.server_version.clone();
         let container_dir = container_dir.clone();
@@ -707,9 +713,9 @@ impl LspInstaller for TypeScriptLspAdapter {
                     &container_dir,
                     VersionStrategy::Pin(&typescript_version),
                 )
-                .await
+                .await?
             {
-                return None;
+                return Ok(None);
             }
 
             if node
@@ -719,16 +725,16 @@ impl LspInstaller for TypeScriptLspAdapter {
                     &container_dir,
                     VersionStrategy::Latest(&server_version),
                 )
-                .await
+                .await?
             {
-                return None;
+                return Ok(None);
             }
 
-            Some(LanguageServerBinary {
-                path: node.binary_path().await.ok()?,
+            Ok(Some(LanguageServerBinary {
+                path: node.binary_path().await?,
                 env: None,
                 arguments: typescript_server_binary_arguments(&server_path),
-            })
+            }))
         }
     }
 
@@ -736,9 +742,10 @@ impl LspInstaller for TypeScriptLspAdapter {
         &self,
         latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
-        let node = self.node.clone();
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
 
         async move {
             let server_path = container_dir.join(Self::NEW_SERVER_PATH);
@@ -764,9 +771,14 @@ impl LspInstaller for TypeScriptLspAdapter {
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
-        _: &dyn LspAdapterDelegate,
+        delegate: &dyn LspAdapterDelegate,
+        cx: AsyncApp,
     ) -> Option<LanguageServerBinary> {
-        get_cached_ts_server_binary(container_dir, &self.node).await
+        get_cached_ts_server_binary(
+            container_dir,
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
+        )
+        .await
     }
 }
 
@@ -883,7 +895,7 @@ impl LspAdapter for TypeScriptLspAdapter {
 
 async fn get_cached_ts_server_binary(
     container_dir: PathBuf,
-    node: &NodeRuntime,
+    node: &crate::npm::NpmInstaller,
 ) -> Option<LanguageServerBinary> {
     maybe!(async {
         let old_server_path = container_dir.join(TypeScriptLspAdapter::OLD_SERVER_PATH);
