@@ -2,7 +2,9 @@
 use std::num::NonZeroU32;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::{borrow::Cow, io, ops::RangeInclusive, path::PathBuf, sync::Arc};
+use std::{
+    borrow::Cow, io, ops::RangeInclusive, path::PathBuf, sync::Arc, sync::atomic::AtomicUsize,
+};
 
 mod hyperlinks;
 
@@ -147,6 +149,7 @@ mod pump {
         os::unix::net::UnixStream,
         process::ExitStatus,
         sync::Arc,
+        sync::atomic::{AtomicUsize, Ordering},
         time::{Duration, Instant},
     };
 
@@ -196,6 +199,7 @@ mod pump {
         term: Arc<AlacrittyTermLock>,
         events_tx: UnboundedSender<PtyEvent>,
         pty: AlacrittyPty,
+        fed_newlines_counter: Arc<AtomicUsize>,
     ) -> Result<PumpSender> {
         let (wake_rx, wake) = UnixStream::pair().context("failed to create pty wake socket")?;
         wake_rx
@@ -210,7 +214,17 @@ mod pump {
             .name("pty reader".to_string())
             .spawn({
                 let messages = messages.clone();
-                move || run(term, events_tx, pty, reader, messages, wake_rx)
+                move || {
+                    run(
+                        term,
+                        events_tx,
+                        pty,
+                        reader,
+                        messages,
+                        wake_rx,
+                        fed_newlines_counter,
+                    )
+                }
             })
             .context("failed to spawn pty reader")?;
 
@@ -224,6 +238,7 @@ mod pump {
         reader: File,
         messages: Arc<Mutex<VecDeque<Message>>>,
         wake: UnixStream,
+        fed_newlines_counter: Arc<AtomicUsize>,
     ) {
         let mut parser = OutputParser::new();
         let mut buffer = [0u8; READ_BUFFER_BYTES];
@@ -279,7 +294,13 @@ mod pump {
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 match (&reader).read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(count) => forward(&events_tx, &term, &mut parser, &buffer[..count]),
+                    Ok(count) => forward(
+                        &events_tx,
+                        &term,
+                        &mut parser,
+                        &buffer[..count],
+                        &fed_newlines_counter,
+                    ),
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                     // On Linux a read only fails with EIO once the child hung up
                     // and everything it wrote has been read.
@@ -305,10 +326,18 @@ mod pump {
         term: &Arc<AlacrittyTermLock>,
         parser: &mut OutputParser,
         bytes: &[u8],
+        fed_newlines_counter: &Arc<AtomicUsize>,
     ) {
         send_event(events_tx, TerminalBackendEvent::RawOutput(bytes.to_vec()));
         // Keep the grid lock out of the event channel: the foreground drains it.
         parser.advance(&mut term.lock(), bytes);
+        // Increment after the grid advance and before the Wakeup so the
+        // foreground, when it observes the Wakeup, always sees a count that
+        // already covers the grid state it can observe.
+        let fed_newlines = bytes.iter().filter(|&&byte| byte == b'\n').count();
+        if fed_newlines > 0 {
+            fed_newlines_counter.fetch_add(fed_newlines, Ordering::Relaxed);
+        }
         send_event(events_tx, TerminalBackendEvent::Wakeup);
     }
 
@@ -455,10 +484,11 @@ pub(super) fn spawn_event_loop(
     pty: AlacrittyPty,
     drain_on_exit: bool,
     capture: bool,
+    fed_newlines_counter: Arc<AtomicUsize>,
 ) -> Result<PtySender> {
     #[cfg(unix)]
     if capture {
-        let pump = pump::spawn(term, events_tx, pty)?;
+        let pump = pump::spawn(term, events_tx, pty, fed_newlines_counter)?;
         return Ok(PtySender {
             inner: PtySenderInner::Pump(pump),
         });
@@ -498,6 +528,27 @@ pub(super) fn history_size(term: &AlacrittyTerm) -> usize {
 pub(super) fn columns(term: &AlacrittyTerm) -> usize {
     use alacritty_terminal::grid::Dimensions as _;
     term.columns()
+}
+
+/// Text of the oldest retained history row, once the grid's history has
+/// reached `grid_limit`. While the history sits below the cap no row can be
+/// lost, so `None` is returned; a changing oldest row in a history at the cap
+/// is what a real scrollback eviction looks like.
+pub(super) fn oldest_history_row_text(term: &AlacrittyTerm, grid_limit: usize) -> Option<String> {
+    use alacritty_terminal::grid::Dimensions as _;
+    if grid_limit == 0 || history_size(term) != grid_limit {
+        return None;
+    }
+    let grid = term.grid();
+    let line = grid.topmost_line();
+    // A prefix is enough to tell rows apart; bounding it keeps the per-wakeup
+    // scan cheap on very wide grids.
+    let probe_columns = grid.columns().min(256);
+    let mut text = String::with_capacity(probe_columns);
+    for column in 0..probe_columns {
+        text.push(grid[line][Column(column)].c);
+    }
+    Some(text.trim_end().to_string())
 }
 
 pub(super) fn cursor_line(term: &AlacrittyTerm) -> i32 {
@@ -625,10 +676,14 @@ impl CaptureBuffer {
 
 impl Handler for CaptureBuffer {
     fn input(&mut self, c: char) {
-        if self.column < self.line.len() {
-            self.line[self.column] = c;
-        } else {
+        if self.line.len() <= self.column {
+            // The cursor sits past the written content (e.g. after `CSI 2 K`
+            // cleared the line without moving the cursor), so pad with the
+            // blanks the grid would show before writing at this column.
+            self.line.resize(self.column, ' ');
             self.line.push(c);
+        } else {
+            self.line[self.column] = c;
         }
         self.column += 1;
         if self.line.len() >= CAPTURE_LINE_CHARS {
@@ -650,17 +705,35 @@ impl Handler for CaptureBuffer {
     }
 
     fn backspace(&mut self) {
-        if self.column > 0 {
-            self.column -= 1;
-            if self.column < self.line.len() {
-                self.line.remove(self.column);
-            }
+        // Backspace only moves the cursor left; the next printable character
+        // overwrites the cell, matching the grid.
+        self.column = self.column.saturating_sub(1);
+    }
+
+    fn put_tab(&mut self, count: u16) {
+        for _ in 0..count {
+            self.input('\t');
         }
     }
 
-    fn clear_line(&mut self, _mode: LineClearMode) {
-        self.line.clear();
-        self.column = 0;
+    fn clear_line(&mut self, mode: LineClearMode) {
+        match mode {
+            LineClearMode::All => self.line.clear(),
+            LineClearMode::Right => {
+                self.line.truncate(self.column.min(self.line.len()));
+            }
+            LineClearMode::Left => {
+                // Erases through the cursor column, so pad the cursor region
+                // first when it sits past the written content.
+                if self.line.len() < self.column {
+                    self.line.resize(self.column, ' ');
+                }
+                let erased = (self.column + 1).min(self.line.len());
+                for cell in &mut self.line[..erased] {
+                    *cell = ' ';
+                }
+            }
+        }
     }
 
     fn reset_state(&mut self) {
@@ -1714,6 +1787,36 @@ mod tests {
         );
         assert_eq!(tail_lines.last(), Some(&"200000"));
         assert!(!captured.full_text().contains('\u{2026}'));
+    }
+
+    #[test]
+    fn capture_keeps_tab_characters() {
+        let captured = capture_of(&[&b"a\tb\n"[..]]);
+        assert_eq!(captured.full_text(), "a\tb\n");
+    }
+
+    #[test]
+    fn capture_overwrites_after_backspace() {
+        // Backspacing into `abc` and printing `B` must overwrite the cell,
+        // not delete it.
+        let captured = capture_of(&[&b"abc\x08\x08B\n"[..]]);
+        assert_eq!(captured.full_text(), "aBc\n");
+    }
+
+    #[test]
+    fn capture_clear_line_erases_from_the_cursor() {
+        // EL0 erases from the cursor to the end of the line.
+        let captured = capture_of(&[&b"hello\x08\x08\x1b[K\n"[..]]);
+        assert_eq!(captured.full_text(), "hel\n");
+
+        // EL1 erases from the start of the line through the cursor.
+        let captured = capture_of(&[&b"hello\x08\x08\x1b[1KZ\n"[..]]);
+        assert_eq!(captured.full_text(), "   Zo\n");
+
+        // EL2 erases the whole line while the cursor stays put, so later
+        // characters must land at their original columns.
+        let captured = capture_of(&[&b"hello\x1b[2Kworld\n"[..]]);
+        assert_eq!(captured.full_text(), "     world\n");
     }
 
     #[test]

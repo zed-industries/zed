@@ -21,6 +21,7 @@ use mappings::mouse::{
     scroll_report,
 };
 
+use alacritty_terminal::term::TermMode;
 use async_channel::{Receiver, Sender};
 use collections::{HashMap, VecDeque};
 use futures::StreamExt;
@@ -44,7 +45,7 @@ use std::{
     process::ExitStatus,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -927,26 +928,14 @@ pub const MAX_SCROLL_HISTORY_LINES: usize = 100_000;
 /// keeps a task terminal's retained scrollback bounded regardless of width.
 const SCROLLBACK_CELL_BUDGET: usize = 32 * 1024 * 1024;
 
-/// The grid keeps one row beyond the reported scrollback cap. The raw history
-/// size saturates at the grid limit, so without this extra row a history filled
-/// to exactly the cap is indistinguishable from one that evicted a row; the
-/// probe row is what makes real eviction observable at all.
-const EVICTION_PROBE_ROWS: usize = 1;
-
 fn max_history_lines_for_budget(columns: usize) -> usize {
     let rows = SCROLLBACK_CELL_BUDGET / (columns.max(1) * std::mem::size_of::<AlacrittyCell>());
-    rows.saturating_sub(EVICTION_PROBE_ROWS).max(1)
+    rows.max(1)
 }
 
 /// Scrollback rows the grid may retain without reporting truncation.
 fn budgeted_history_lines(configured: usize, columns: usize) -> usize {
     configured.min(max_history_lines_for_budget(columns))
-}
-
-/// Scrollback limit actually passed to the grid: the reported cap plus the
-/// eviction probe row.
-fn grid_history_lines(configured: usize, columns: usize) -> usize {
-    budgeted_history_lines(configured, columns) + EVICTION_PROBE_ROWS
 }
 static NEXT_INIT_COMMAND_STARTUP_MARKER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1121,7 +1110,7 @@ impl TerminalBuilder {
         let scrolling_history = if unbounded_scrollback {
             configured_scrollback_lines
         } else {
-            grid_history_lines(configured_scrollback_lines, terminal_bounds.num_columns())
+            budgeted_history_lines(configured_scrollback_lines, terminal_bounds.num_columns())
         };
         let config = display_only_term_config(scrolling_history, cursor_shape);
 
@@ -1148,6 +1137,8 @@ impl TerminalBuilder {
             configured_scrollback_lines,
             unbounded_scrollback,
             history_evicted: false,
+            oldest_history_marker: None,
+            fed_newlines_counter: Arc::new(AtomicUsize::new(0)),
             title_override: None,
             events: VecDeque::with_capacity(10),
             last_content: Content {
@@ -1333,7 +1324,7 @@ impl TerminalBuilder {
             // Task terminals are created before any view sizes them, so bound the
             // grid for their default width up front; `set_size` re-derives it.
             let scrolling_history = if task.is_some() {
-                grid_history_lines(
+                budgeted_history_lines(
                     configured_scrollback_lines,
                     TerminalBounds::default().num_columns(),
                 )
@@ -1357,6 +1348,9 @@ impl TerminalBuilder {
             // When `no_pty` is set (headless hosts), run the task as a plain
             // subprocess and pump its piped output into the same emulator the
             // PTY path would feed.
+            // Shared with the background feed paths so they can report how many
+            // lines they pushed into the grid; the foreground drains it on Wakeup.
+            let fed_newlines_counter = Arc::new(AtomicUsize::new(0));
             let (terminal_type, subprocess) = if no_pty {
                 let (program, args) = match &shell_params {
                     Some(params) => (
@@ -1373,6 +1367,7 @@ impl TerminalBuilder {
                     term.clone(),
                     events_tx,
                     &background_executor,
+                    fed_newlines_counter.clone(),
                 ) {
                     Ok(subprocess) => subprocess,
                     Err(error) => {
@@ -1430,6 +1425,7 @@ impl TerminalBuilder {
                     pty,
                     pty_options.drain_on_exit,
                     task.is_some(),
+                    fed_newlines_counter.clone(),
                 )?;
 
                 (
@@ -1458,6 +1454,8 @@ impl TerminalBuilder {
                 configured_scrollback_lines,
                 unbounded_scrollback: false,
                 history_evicted: false,
+                oldest_history_marker: None,
+                fed_newlines_counter,
                 title_override: terminal_title_override,
                 events: VecDeque::with_capacity(10), //Should never get this high.
                 last_content: Default::default(),
@@ -1675,6 +1673,15 @@ pub struct Terminal {
     /// until a reset or `replace_display_output`, so narrowing the window (which
     /// raises the cap) cannot un-report lost rows.
     history_evicted: bool,
+    /// Text of the oldest history row, as of the last time eviction was checked.
+    /// When history is exactly at the cap this row still sits in the grid; it
+    /// changing (or being pushed out entirely) is what proves a real eviction.
+    oldest_history_marker: Option<String>,
+    /// Newlines fed to the grid by the background feed paths (PTY pump, no-pty
+    /// subprocess reader) since the last eviction check. They advance the grid
+    /// off the foreground thread, so the count is accumulated here and drained
+    /// when the foreground observes a Wakeup.
+    fed_newlines_counter: Arc<AtomicUsize>,
     events: VecDeque<InternalEvent>,
     /// This is only used for mouse mode cell change detection
     last_mouse: Option<(Point, SelectionSide)>,
@@ -1844,15 +1851,12 @@ impl Terminal {
             }
             TerminalBackendEvent::Wakeup => {
                 // PTY bytes reach the grid on a background thread, so this is the
-                // foreground point where the resulting history is observable.
-                let (history, grid_limit) = {
-                    let term = self.term.lock_unfair();
-                    (
-                        alacritty::history_size(&term),
-                        self.term_config.scrolling_history,
-                    )
-                };
-                self.record_scrollback_eviction(history, grid_limit);
+                // foreground point where the resulting history is observable. The
+                // background feed increments the newline counter after advancing
+                // the grid and before sending Wakeup, so the count is a lower
+                // bound on the lines the grid has already absorbed.
+                let fed_newlines = self.fed_newlines_counter.swap(0, Ordering::Relaxed);
+                self.update_scrollback_eviction(fed_newlines);
                 self.detect_init_command_startup_marker();
                 cx.emit(Event::Wakeup);
 
@@ -1917,7 +1921,7 @@ impl Terminal {
                 }
 
                 if self.scrollback_is_budgeted() && columns_changed {
-                    let new_lines = grid_history_lines(
+                    let new_lines = budgeted_history_lines(
                         self.configured_scrollback_lines,
                         new_bounds.num_columns(),
                     );
@@ -1934,6 +1938,13 @@ impl Terminal {
                 } else {
                     resize(term, new_bounds);
                 }
+                // A column change reflows rows, so any remembered oldest-row text
+                // no longer matches the grid; drop it and let the next check
+                // re-seed. Widening can lower the cap and evict directly, but the
+                // next Wakeup/check re-seeds from the post-reflow grid anyway.
+                if self.scrollback_is_budgeted() && columns_changed {
+                    self.oldest_history_marker = None;
+                }
                 if columns_changed {
                     self.reset_cwd_history();
                 }
@@ -1948,6 +1959,7 @@ impl Terminal {
                 trace!("Clearing");
                 clear_saved_screen(term);
                 self.history_evicted = false;
+                self.oldest_history_marker = None;
                 self.reset_cwd_history();
                 cx.emit(Event::Wakeup);
             }
@@ -2195,25 +2207,120 @@ impl Terminal {
 
     /// True when rows have actually been evicted from a budgeted grid, so older
     /// output may be gone. The flag is latched on real eviction (see
-    /// [`Self::record_scrollback_eviction`]) rather than inferred from the history
+    /// [`Self::update_scrollback_eviction`]) rather than inferred from the history
     /// size, which saturates at the cap and cannot distinguish a full history
     /// from one that dropped rows.
     pub fn scrollback_saturated(&self) -> bool {
         self.scrollback_is_budgeted() && self.history_evicted
     }
 
-    /// Updates the eviction flag after the grid has processed a write. The grid
-    /// retains one row past the reported cap, so a history equal to the grid
-    /// limit means a row was evicted; a cleared history (e.g. `ESC c`) means none.
-    fn record_scrollback_eviction(&mut self, history: usize, grid_limit: usize) {
+    /// Updates the eviction flag after the grid has processed a write.
+    ///
+    /// The grid history saturates at the cap, so a saturated history alone does
+    /// not prove eviction: history equal to the limit means the cap row is still
+    /// in the grid, and only the next line push displaces it. Detection therefore
+    /// uses the oldest history row's text:
+    ///
+    /// * While history is below the cap, eviction cannot happen, so no marker is
+    ///   stored. The first check at the cap seeds the marker.
+    /// * With a marker present, any later line pushed into history displaces the
+    ///   old oldest row, so a fresh newline fed to a capped grid latches the
+    ///   flag.
+    /// * A marker that vanished from the grid means the row was evicted.
+    /// * More newlines fed than history rows exist means at least one was
+    ///   necessarily pushed out, covering bursts that would otherwise replace
+    ///   the oldest row with an identical one.
+    ///
+    /// `\r`-redraws and blank push-overs never change the marker nor exceed the
+    /// history depth, so they do not latch. A cleared history (e.g. `ESC c` or
+    /// `CSI 3J`) resets the flag. Alt-screen traffic never touches history and
+    /// preserves the flag across the alt-screen round-trip.
+    fn update_scrollback_eviction(&mut self, fed_newlines: usize) {
         if !self.scrollback_is_budgeted() {
+            return;
+        }
+        let term = self.term.lock_unfair();
+        let grid_limit = self.term_config.scrolling_history;
+        let history = alacritty::history_size(&term);
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        let marker_before = self.oldest_history_marker.take();
+        let marker_after = alacritty::oldest_history_row_text(&term, grid_limit);
+        drop(term);
+
+        self.apply_scrollback_eviction_rules(
+            marker_before,
+            marker_after,
+            fed_newlines,
+            history,
+            alt_screen,
+            grid_limit,
+        );
+    }
+
+    /// Eviction rules for a single check, shared by the foreground write path
+    /// (which brackets the write and passes markers directly) and the background
+    /// feed path (which snapshots around each Wakeup).
+    fn apply_scrollback_eviction_rules(
+        &mut self,
+        marker_before: Option<String>,
+        marker_after: Option<String>,
+        fed_newlines: usize,
+        history: usize,
+        alt_screen: bool,
+        grid_limit: usize,
+    ) {
+        if alt_screen {
+            // Alt-screen traffic bypasses history; keep the flag and the marker
+            // so returning to the normal screen resumes detection.
+            self.oldest_history_marker = marker_before;
             return;
         }
         if history == 0 {
             self.history_evicted = false;
-        } else if history == grid_limit {
+            self.oldest_history_marker = None;
+            return;
+        }
+        if marker_before.is_some() && fed_newlines > 0
+            || matches!((&marker_before, &marker_after), (Some(a), Some(b)) if a != b)
+            || fed_newlines > grid_limit
+        {
             self.history_evicted = true;
         }
+        self.oldest_history_marker = marker_after;
+    }
+
+    /// Same as [`Self::update_scrollback_eviction`] for the foreground write path,
+    /// where the grid has just been advanced under our lock and the before/after
+    /// markers were captured around the write. History and alt-screen state are
+    /// re-read from the grid.
+    fn update_scrollback_eviction_from_markers(
+        &mut self,
+        marker_before: Option<String>,
+        marker_after: Option<String>,
+        fed_newlines: usize,
+    ) {
+        if !self.scrollback_is_budgeted() {
+            return;
+        }
+        let term = self.term.lock_unfair();
+        let grid_limit = self.term_config.scrolling_history;
+        let history = alacritty::history_size(&term);
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        drop(term);
+
+        if alt_screen {
+            // The fresh captures are meaningless on the alt screen, where
+            // history is untouched; keep the stored marker as-is.
+            return;
+        }
+        self.apply_scrollback_eviction_rules(
+            marker_before,
+            marker_after,
+            fed_newlines,
+            history,
+            false,
+            grid_limit,
+        );
     }
 
     pub fn set_cursor_shape(&mut self, cursor_shape: SettingsCursorShape) {
@@ -2227,17 +2334,21 @@ impl Terminal {
     pub fn write_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let mut previous_byte_was_cr = false;
         let converted = convert_lf_to_crlf(bytes, &mut previous_byte_was_cr);
-        let (history, grid_limit) = {
-            let mut term = self.term.lock();
-            self.output_processor
-                .get_or_insert_with(OutputParser::new)
-                .advance(&mut term, &converted);
-            (
-                alacritty::history_size(&term),
-                self.term_config.scrolling_history,
-            )
-        };
-        self.record_scrollback_eviction(history, grid_limit);
+        let fed_newlines = converted.iter().filter(|&&byte| byte == b'\n').count();
+        {
+            let (marker_before, marker_after) = {
+                let mut term = self.term.lock();
+                let marker_before =
+                    alacritty::oldest_history_row_text(&term, self.term_config.scrolling_history);
+                self.output_processor
+                    .get_or_insert_with(OutputParser::new)
+                    .advance(&mut term, &converted);
+                let marker_after =
+                    alacritty::oldest_history_row_text(&term, self.term_config.scrolling_history);
+                (marker_before, marker_after)
+            };
+            self.update_scrollback_eviction_from_markers(marker_before, marker_after, fed_newlines);
+        }
         self.detect_init_command_startup_marker();
         cx.emit(Event::Wakeup);
     }
@@ -2258,7 +2369,7 @@ impl Terminal {
         // Re-derive the grid scrollback for the size the new emulator will have.
         if self.scrollback_is_budgeted() {
             self.term_config.scrolling_history =
-                grid_history_lines(self.configured_scrollback_lines, bounds.num_columns());
+                budgeted_history_lines(self.configured_scrollback_lines, bounds.num_columns());
         }
         let term = new_term(
             &self.term_config,
@@ -2271,6 +2382,8 @@ impl Terminal {
         self.term = term;
         self.output_processor = None;
         self.history_evicted = false;
+        self.oldest_history_marker = None;
+        self.fed_newlines_counter.store(0, Ordering::Relaxed);
         if let Some(capture) = &mut self.capture {
             capture.reset();
         }
@@ -3656,6 +3769,7 @@ fn spawn_task_subprocess(
     term: Arc<AlacrittyTermLock>,
     events_tx: futures::channel::mpsc::UnboundedSender<PtyEvent>,
     executor: &BackgroundExecutor,
+    fed_newlines_counter: Arc<AtomicUsize>,
 ) -> Result<SubprocessHandle> {
     use futures::io::AsyncReadExt as _;
     use std::process::Stdio;
@@ -3683,6 +3797,7 @@ fn spawn_task_subprocess(
             let pump = |reader: Option<BoxedReader>| {
                 let term = term.clone();
                 let events_tx = events_tx.clone();
+                let fed_newlines_counter = fed_newlines_counter.clone();
                 async move {
                     let Some(mut reader) = reader else { return };
                     let mut processor = OutputParser::new();
@@ -3709,6 +3824,14 @@ fn spawn_task_subprocess(
                                 {
                                     let mut term = term.lock();
                                     processor.advance(&mut term, &converted);
+                                }
+                                // Increment after the grid advance and before the Wakeup so
+                                // the foreground, when it observes the Wakeup, always sees a
+                                // count that already covers the grid state it can observe.
+                                let fed_newlines =
+                                    converted.iter().filter(|&&byte| byte == b'\n').count();
+                                if fed_newlines > 0 {
+                                    fed_newlines_counter.fetch_add(fed_newlines, Ordering::Relaxed);
                                 }
                                 events_tx
                                     .unbounded_send(PtyEvent::Event(
@@ -5628,6 +5751,57 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_scrollback_eviction_ignores_carriage_return_redraws(cx: &mut TestAppContext) {
+        let bounds = bounds_of(100, 50);
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                Some(MAX_SCROLL_HISTORY_LINES),
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                bounds,
+            )
+            .subscribe(cx)
+        });
+
+        terminal.update(cx, |terminal, cx| {
+            let cap = budgeted_history_lines(MAX_SCROLL_HISTORY_LINES, 100);
+            let mut guard = cap + 1_000;
+            terminal.write_output(b"anchor\n", cx);
+            while alacritty::history_size(&terminal.term.lock_unfair()) < cap {
+                assert!(guard > 0, "history never reached the cap");
+                guard -= 1;
+                terminal.write_output(b"c\n", cx);
+            }
+
+            // Progress bars sit below the fold and redraw the live line with
+            // CR; none of that feeds new rows, so the oldest history row must
+            // stay untouched and the flag must stay off.
+            let marker_before = alacritty::oldest_history_row_text(
+                &terminal.term.lock_unfair(),
+                terminal.term_config.scrolling_history,
+            );
+            for _ in 0..64 {
+                terminal.write_output(b"\rprogress 42%", cx);
+            }
+            let marker_after = alacritty::oldest_history_row_text(
+                &terminal.term.lock_unfair(),
+                terminal.term_config.scrolling_history,
+            );
+            assert_eq!(
+                marker_before, marker_after,
+                "CR redraws must not move the oldest row"
+            );
+            assert!(
+                !terminal.scrollback_saturated(),
+                "CR-only redraws at the cap must not report eviction"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_eviction_stays_reported_after_narrowing(cx: &mut TestAppContext) {
         let (terminal, cx) = init_terminal_test_with_window(cx, b"");
         terminal.update_in(cx, |terminal, window, cx| {
@@ -5695,7 +5869,7 @@ mod tests {
             let columns = TerminalBounds::default().num_columns();
             assert_eq!(
                 terminal.term_config.scrolling_history,
-                grid_history_lines(MAX_SCROLL_HISTORY_LINES, columns),
+                budgeted_history_lines(MAX_SCROLL_HISTORY_LINES, columns),
                 "task terminal must start already capped, not at the configured maximum"
             );
             assert!(terminal.term_config.scrolling_history < MAX_SCROLL_HISTORY_LINES);
