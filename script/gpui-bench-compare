@@ -11,13 +11,13 @@ samples and summary.json persist under target/gpui-bench-compare. Nothing
 switches the invoking checkout or publishes a branch.
 
 The default core suite keeps the mixed workload (plain and with cached views),
-five full-refresh tree shapes with and without paths, element style, cached
-element style, pointer hover, warm installed-font text, text first frame, three
-scrolling workloads, random and patterned primitive painting, and two inspector
-workloads. --full selects every variant; --slow restores the benchmarks' own
-Criterion settings (including inspector's five-second measurement).
---repetitions controls independent runs, not random seeds. Use --seed to
-compare another fixed tree.
+five full-refresh tree shapes with and without paths, ID churn, element style,
+cached element style, pointer hover, warm installed-font text, text first frame,
+three scrolling workloads, random and patterned primitive painting, and two
+inspector workloads. --full selects every variant; --slow restores the
+benchmarks' own Criterion settings (including inspector's five-second
+measurement). --repetitions controls independent runs, not random seeds. Use
+--seed to compare another fixed tree.
 
 Foreground retired instructions are primary. Linux needs perf access
 (CAP_PERFMON or perf_event_paranoid <= 2); macOS needs Apple Silicon. Frames run
@@ -47,7 +47,13 @@ import tarfile
 import time
 
 
-TARGETS = ("randomized_element_tree", "primitives", "inspector_render")
+TARGETS = (
+    "randomized_element_tree",
+    "realistic_ui",
+    "dashboard_table",
+    "primitives",
+    "inspector_render",
+)
 FIXTURE_FILES = tuple(
     Path("crates/gpui_platform/benches") / f"{target}.rs" for target in TARGETS
 ) + (
@@ -59,6 +65,7 @@ CORE = {
         r"^((Randomized|Cached)Tree/mixed/tree/mixed/|"
         r"RandomizedTree/full refresh/tree/|"
         r"PathlessTree/full refresh/tree/|"
+        r"(Randomized|Pathless)Tree/id churn/tree/mixed/|"
         r"RandomizedTree/element style/tree/mixed/|"
         r"CachedTree/element style/tree/mixed/|"
         r"RandomizedTree/hover/tree/mixed/|"
@@ -66,6 +73,8 @@ CORE = {
         r"TextPanels/installed font two updates/panels/32$|"
         r"TextPanels/first populated installed font/panels/32$)"
     ),
+    "realistic_ui": r"^RealisticUi/frame/",
+    "dashboard_table": r"^DashboardTable/frame/(refresh|hover|scroll)-(300|3000)$",
     # Overlapping paint cases, including the random ones with large paths and text,
     # primarily stress GPU overdraw, not draw ordering; GPU queue backpressure makes
     # their instruction counts vary by up to ~16% within a run.
@@ -234,15 +243,12 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("baseline")
     parser.add_argument("candidate")
-    parser.add_argument("--filter", help="Criterion regex, applied to all three binaries")
+    parser.add_argument("--filter", help="Criterion regex, applied to all benchmark binaries")
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--slow", action="store_true")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--seed", type=int, default=0)
-    # Text benchmarks need the platform's real text system: x11 on Linux, font-kit on macOS.
-    parser.add_argument("--features", default={"linux": "bench-support,x11",
-                                                "darwin": "bench-support,font-kit"}.get(
-                                                    sys.platform, "bench-support"))
+    parser.add_argument("--features", default="bench-support")
     parser.add_argument("--timeout", type=int, default=300,
                         help="hard timeout for EACH build/run, at most 300 seconds")
     parser.add_argument("--cache", type=Path)

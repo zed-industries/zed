@@ -121,8 +121,6 @@ impl gpui::Global for CrashHandler {}
 actions!(
     zed,
     [
-        /// Opens the element inspector for debugging UI.
-        DebugElements,
         /// Hides the application window.
         Hide,
         /// Hides all other application windows.
@@ -139,8 +137,6 @@ actions!(
         OpenDebugTasks,
         /// Shows the default semantic token rules (read-only).
         ShowDefaultSemanticTokenRules,
-        /// Resets the application database.
-        ResetDatabase,
         /// Shows all hidden windows.
         ShowAll,
         /// Toggles fullscreen mode.
@@ -1539,6 +1535,10 @@ fn initialize_pane(
     });
 }
 
+struct PendingAboutWindow;
+
+impl gpui::Global for PendingAboutWindow {}
+
 fn open_about_window(cx: &mut App) {
     fn about_window_icon(release_channel: ReleaseChannel) -> Arc<Image> {
         let bytes = match release_channel {
@@ -1722,6 +1722,10 @@ fn open_about_window(cx: &mut App) {
             .log_err();
         return;
     }
+    if cx.has_global::<PendingAboutWindow>() {
+        return;
+    }
+    cx.set_global(PendingAboutWindow);
 
     let window_size = Size {
         width: px(440.),
@@ -1729,7 +1733,7 @@ fn open_about_window(cx: &mut App) {
     };
     let display_id = cx.active_display().map(|display| display.id());
 
-    cx.open_window(
+    let open_window = cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("About Zed".into()),
@@ -1751,8 +1755,15 @@ fn open_about_window(cx: &mut App) {
             focus_handle.focus(window, cx);
             about_window
         },
-    )
-    .log_err();
+    );
+    cx.spawn(async move |cx| {
+        let result = open_window.await;
+        cx.update(|cx| {
+            cx.remove_global::<PendingAboutWindow>();
+        });
+        result.map(|_| ())
+    })
+    .detach_and_log_err(cx);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2245,7 +2256,7 @@ pub fn handle_keymap_file_changes(
                 match load_result {
                     KeymapFileLoadResult::Success { key_bindings } => {
                         reload_keymaps(cx, key_bindings);
-                        dismiss_app_notification(&notification_id.clone(), cx);
+                        dismiss_app_notification(&notification_id, cx);
                     }
                     KeymapFileLoadResult::SomeFailedToLoad {
                         key_bindings,
@@ -2903,7 +2914,6 @@ mod tests {
     use http_client::BlockedHttpClient;
     use language::LanguageRegistry;
     use languages::{markdown_lang, rust_lang};
-    use node_runtime::NodeRuntime;
     use pretty_assertions::{assert_eq, assert_ne};
     use project::{Project, ProjectPath};
     use prompt_store::PromptBuilder;
@@ -3099,16 +3109,18 @@ mod tests {
 
         server_cx.update(HeadlessProject::init);
         let http_client = Arc::new(BlockedHttpClient);
-        let node_runtime = NodeRuntime::unavailable();
         let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
         let extension_host_proxy = Arc::new(ExtensionHostProxy::new());
         let _headless = server_cx.new(|cx| {
             HeadlessProject::new(
                 HeadlessAppState {
-                    session: server_session,
+                    session: server_session.clone(),
                     fs: remote_fs,
                     http_client,
-                    node_runtime,
+                    managed_resources: HeadlessProject::create_managed_resources(
+                        server_session,
+                        cx,
+                    ),
                     languages,
                     extension_host_proxy,
                     startup_time: std::time::Instant::now(),
@@ -4042,10 +4054,13 @@ mod tests {
             let _headless = server_cx.new(|cx| {
                 HeadlessProject::new(
                     HeadlessAppState {
-                        session: server_session,
+                        session: server_session.clone(),
                         fs: remote_fs.clone(),
                         http_client: Arc::new(BlockedHttpClient),
-                        node_runtime: NodeRuntime::unavailable(),
+                        managed_resources: HeadlessProject::create_managed_resources(
+                            server_session,
+                            cx,
+                        ),
                         languages,
                         extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                         startup_time: std::time::Instant::now(),
@@ -5876,29 +5891,45 @@ mod tests {
 
     /// The actions the emacs keymap resolves for `keystroke` in `context`.
     fn emacs_bindings_for(keystroke: &str, context: &str, cx: &mut TestAppContext) -> Vec<String> {
+        base_keymap_bindings_for(
+            "keymaps/default-linux.json",
+            "keymaps/linux/emacs.json",
+            keystroke,
+            context,
+            cx,
+        )
+    }
+
+    /// The actions `base_keymap`, layered over `default_keymap`, resolves for `keystroke` in
+    /// `context_stack`, which lists contexts outermost first, separated by ` > `.
+    fn base_keymap_bindings_for(
+        default_keymap: &str,
+        base_keymap: &str,
+        keystroke: &str,
+        context_stack: &str,
+        cx: &mut TestAppContext,
+    ) -> Vec<String> {
         cx.update(|cx| {
-            let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(
-                "keymaps/default-linux.json",
-                cx,
-            )
-            .unwrap();
+            let mut bindings =
+                settings::KeymapFile::load_asset_allow_partial_failure(default_keymap, cx).unwrap();
             for binding in &mut bindings {
                 binding.set_meta(settings::KeybindSource::Default.meta());
             }
-            let mut emacs_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
-                "keymaps/linux/emacs.json",
-                cx,
-            )
-            .unwrap();
-            for binding in &mut emacs_bindings {
+            let mut base_bindings =
+                settings::KeymapFile::load_asset_allow_partial_failure(base_keymap, cx).unwrap();
+            for binding in &mut base_bindings {
                 binding.set_meta(settings::KeybindSource::Base.meta());
             }
-            bindings.extend(emacs_bindings);
+            bindings.extend(base_bindings);
 
+            let contexts = context_stack
+                .split(" > ")
+                .map(|context| gpui::KeyContext::parse(context).unwrap())
+                .collect::<Vec<_>>();
             gpui::Keymap::new(bindings)
                 .bindings_for_input(
                     &[gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()],
-                    &[gpui::KeyContext::parse(context).unwrap()],
+                    &contexts,
                 )
                 .0
                 .iter()
@@ -5960,6 +5991,40 @@ mod tests {
             emacs_bindings_for("ctrl-p", selection_mode, cx).first(),
             Some(&"editor::SelectUp".to_string())
         );
+    }
+
+    /// The jetbrains keymap's `"shift-escape": null` has no context, so it matches at the focused
+    /// element and hides any binding that only matches an ancestor, such as the panel around a
+    /// focused child.
+    #[gpui::test]
+    fn test_jetbrains_shift_escape_closes_active_dock(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default_keymap, jetbrains_keymap) in [
+            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json"),
+            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json"),
+        ] {
+            for context_stack in [
+                "Workspace > Dock > ProjectPanel",
+                "Workspace > Dock > GitPanel",
+                "Workspace > Dock > GitPanel CommitEditor > Editor",
+                "Workspace > Dock > DebugPanel > DebugSessionItem > Pane > DebugConsole > Editor",
+                "Workspace > Dock > DebugPanel > DebugSessionItem > Pane > VariableList",
+            ] {
+                let bindings = base_keymap_bindings_for(
+                    default_keymap,
+                    jetbrains_keymap,
+                    "shift-escape",
+                    context_stack,
+                    cx,
+                );
+                assert_eq!(
+                    bindings,
+                    ["workspace::CloseActiveDock"],
+                    "{jetbrains_keymap} in {context_stack}"
+                );
+            }
+        }
     }
 
     #[gpui::test]
@@ -6288,7 +6353,6 @@ mod tests {
                 "file_finder",
                 "git",
                 "git_graph",
-                "git_onboarding",
                 "git_panel",
                 "git_picker",
                 "go_to_line",
@@ -6486,7 +6550,7 @@ mod tests {
         cx.set_global(settings);
         let languages = LanguageRegistry::test(cx.executor());
         let languages = Arc::new(languages);
-        let node_runtime = node_runtime::NodeRuntime::unavailable();
+        let node_runtime = cx.new(|_| managed_resources::ManagedResourceStore::default());
         cx.update(|cx| {
             languages::init(languages.clone(), fs, node_runtime, cx);
         });
@@ -6501,6 +6565,7 @@ mod tests {
     }
 
     pub(crate) fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
         init_test_with_state(cx, cx.update(AppState::test))
     }
 
@@ -8715,7 +8780,6 @@ mod tests {
     }
 
     async fn init_startup_test(cx: &mut TestAppContext) -> Arc<AppState> {
-        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
         let app_state = init_test(cx);
         cx.update(|cx| db::kvp::KeyValueStore::global(cx))
             .write_kvp(onboarding::FIRST_OPEN.to_owned(), "false".to_owned())
@@ -10035,7 +10099,16 @@ mod tests {
         .await;
         let windows = cx.windows();
         assert_eq!(windows.len(), 1);
-        windows[0].downcast::<MultiWorkspace>().unwrap()
+        let window = windows[0].downcast::<MultiWorkspace>().unwrap();
+        assert!(
+            window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace.workspace().read(cx).is_restoring()
+                })
+                .unwrap(),
+            "the startup wait must end before the saved tabs are restored"
+        );
+        window
     }
 
     fn open_tab_with_text(
@@ -10467,10 +10540,13 @@ mod tests {
         let _headless = server_cx.new(|cx| {
             HeadlessProject::new(
                 HeadlessAppState {
-                    session: server_session,
+                    session: server_session.clone(),
                     fs: remote_fs,
                     http_client: Arc::new(BlockedHttpClient),
-                    node_runtime: NodeRuntime::unavailable(),
+                    managed_resources: HeadlessProject::create_managed_resources(
+                        server_session,
+                        cx,
+                    ),
                     languages: Arc::new(LanguageRegistry::new(cx.background_executor().clone())),
                     extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                     startup_time: std::time::Instant::now(),

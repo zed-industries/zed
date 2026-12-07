@@ -254,8 +254,8 @@ mod imp {
         FakeAddress,
         /// The name does not resolve (NXDOMAIN).
         NxDomain,
-        /// The name resolves, but has no record of the type asked.
-        EmptyRecord,
+        /// The name resolves to a synthetic IPv6 address.
+        FakeIpv6Address,
     }
 
     impl Expected {
@@ -393,11 +393,10 @@ mod imp {
                     let verdict = match expected {
                         Expected::FakeAddress => "fake",
                         Expected::NxDomain => "nxdomain",
-                        Expected::EmptyRecord => "empty",
                         _ => "fake",
                     };
                     let record = match expected {
-                        Expected::EmptyRecord => "28",
+                        Expected::FakeIpv6Address => "28",
                         _ => "1",
                     };
                     net(&format!("dns {name} {verdict} {record}"))
@@ -1107,6 +1106,20 @@ mod imp {
         t.expected_prompts(1);
         t.after(vec![HostCheck::Absent(PathBuf::from("ask/panic.txt"))]);
 
+        // `mkdir -p` calls `mkdir` on every directory above the new one,
+        // expecting `EEXIST`, which mustn't be asked about.
+        t.push(
+            "creating a directory beneath existing ones asks only for the new one",
+            vec![directory("ask/existing")],
+            allow.clone(),
+            Action::CreateDirectory {
+                path: PathBuf::from("ask/existing/new"),
+            },
+            Expected::Allowed,
+            ask_write,
+        );
+        t.expected_prompts(1);
+
         // -- Unix sockets --
 
         t.push(
@@ -1443,11 +1456,11 @@ mod imp {
             net_policy,
         );
         t.push(
-            "dns: AAAA answers are empty",
+            "dns: an allowed name resolves to a synthetic IPv6 address",
             vec![],
             allow.clone(),
             Action::Dns { name: "localhost" },
-            Expected::EmptyRecord,
+            Expected::FakeIpv6Address,
             net_policy,
         );
         t.push(
@@ -1457,6 +1470,14 @@ mod imp {
             Action::Resolve { name: "ask.test" },
             Expected::FakeAddress,
             net_policy,
+        );
+        t.push(
+            "an address outside loopback, though nothing is allowed",
+            vec![],
+            allow.clone(),
+            Action::Shell(net("outward-address")),
+            Expected::Allowed,
+            read_all,
         );
         t.push(
             "ping sockets fail",
@@ -1522,7 +1543,7 @@ mod imp {
             notes.push(format!(
                 "expected {}, got {} (stderr: {})",
                 match &scenario.expected {
-                    Expected::Allowed | Expected::FakeAddress | Expected::EmptyRecord => {
+                    Expected::Allowed | Expected::FakeAddress | Expected::FakeIpv6Address => {
                         "success".to_string()
                     }
                     other => format!("{other:?}"),
@@ -1619,6 +1640,7 @@ mod imp {
 import asyncio, errno, ipaddress, os, random, select, socket, struct, sys
 
 FAKE = ipaddress.ip_network("198.18.0.0/15")
+FAKE_V6 = ipaddress.ip_network("fd73:6564:646e:7300::/64")
 
 def echo(stream):
     stream.sendall(b"ping")
@@ -1644,11 +1666,11 @@ def dns(name, record_type=1):
     assert struct.unpack(">H", response[:2])[0] == query_id
     code = response[3] & 0xf
     answers = struct.unpack(">H", response[6:8])[0]
-    address = (
-        socket.inet_ntoa(response[-4:])
-        if answers and record_type == 1
-        else None
-    )
+    address = None
+    if answers and record_type == 1:
+        address = socket.inet_ntoa(response[-4:])
+    elif answers and record_type == 28:
+        address = socket.inet_ntop(socket.AF_INET6, response[-16:])
     return code, address
 
 def main(command, *args):
@@ -1723,12 +1745,36 @@ def main(command, *args):
         code, address = dns(name, record)
         if verdict == "nxdomain":
             return code == 3
-        if verdict == "empty":
-            return code == 0 and address is None
         return (
             code == 0
-            and ipaddress.ip_address(address) in FAKE
+            and ipaddress.ip_address(address) in (FAKE_V6 if record == 28 else FAKE)
         )
+    if command == "outward-address":
+        # getifaddrs finds an IPv4 address outside loopback, as programs that
+        # check whether they're online, such as Nix, require.
+        import ctypes
+        class Ifaddrs(ctypes.Structure):
+            pass
+        Ifaddrs._fields_ = [
+            ("next", ctypes.POINTER(Ifaddrs)),
+            ("name", ctypes.c_char_p),
+            ("flags", ctypes.c_uint),
+            ("address", ctypes.c_void_p),
+        ]
+        libc = ctypes.CDLL(None, use_errno=True)
+        head = ctypes.POINTER(Ifaddrs)()
+        assert libc.getifaddrs(ctypes.byref(head)) == 0, os.strerror(ctypes.get_errno())
+        addresses = []
+        entry = head
+        while entry:
+            address = entry.contents.address
+            if address and ctypes.c_ushort.from_address(address).value == socket.AF_INET:
+                # struct sockaddr_in: family, port, then the address.
+                octets = bytes((ctypes.c_ubyte * 4).from_address(address + 4))
+                addresses.append(ipaddress.ip_address(octets))
+            entry = entry.contents.next
+        libc.freeifaddrs(head)
+        return any(not address.is_loopback for address in addresses)
     if command == "resolve":
         # getaddrinfo: the sandbox's DNS answers.
         return ipaddress.ip_address(socket.gethostbyname(args[0])) in FAKE

@@ -2,7 +2,7 @@ use collections::HashMap;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, Entity, ImageSource,
     ParsedSvg, RenderImage, SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollEvent, ScrollHandle, Size,
-    Stateful, StyledText, Task, Window, img, pulsating_between, size,
+    Stateful, Task, Window, img, pulsating_between, size,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -473,8 +473,7 @@ pub(crate) fn extract_mermaid_diagrams(
         };
 
         let contents = source[metadata.content_range.clone()]
-            .strip_suffix('\n')
-            .unwrap_or(&source[metadata.content_range.clone()])
+            .trim_suffix('\n')
             .to_string();
         if !is_supported_diagram_type(&contents) {
             continue;
@@ -570,6 +569,7 @@ pub(crate) fn render_mermaid_diagram(
     zoom: f32,
     copy_button_visibility: CopyButtonVisibility,
     on_zoom: Option<MermaidZoomCallback>,
+    code_view: &mut dyn FnMut() -> AnyElement,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -585,7 +585,7 @@ pub(crate) fn render_mermaid_diagram(
     match render_result {
         Some(Ok(render_image)) => {
             let body = if showing_code {
-                render_mermaid_code_view(&parsed.contents.contents)
+                code_view()
             } else {
                 let rasterized_scale = cached.map_or(1.0, |cached| cached.rasterized_scale);
                 let image_element =
@@ -631,7 +631,7 @@ pub(crate) fn render_mermaid_diagram(
         Some(Err(_)) => {
             // Render failed — show the source code without tabs
             container
-                .child(render_mermaid_code_view(&parsed.contents.contents))
+                .child(code_view())
                 .when(show_interactive, |container| {
                     container.child(render_mermaid_overlay_controls(
                         source_offset,
@@ -703,7 +703,7 @@ pub(crate) fn render_mermaid_diagram(
             } else {
                 // No fallback — show the code so the user has something to look at
                 container
-                    .child(render_mermaid_code_view(&parsed.contents.contents))
+                    .child(code_view())
                     .child(
                         div().absolute().top_1().right_2().child(
                             Label::new("Rendering...")
@@ -939,13 +939,6 @@ fn render_mermaid_copy_button(
                 });
             }
         })
-}
-
-fn render_mermaid_code_view(contents: &SharedString) -> AnyElement {
-    div()
-        .w_full()
-        .child(StyledText::new(contents.clone()))
-        .into_any_element()
 }
 
 #[cfg(test)]
@@ -1920,5 +1913,67 @@ mod tests {
                 );
             });
         }
+    }
+    #[gpui::test]
+    fn test_mermaid_code_view_is_selectable(cx: &mut TestAppContext) {
+        struct TestWindow;
+        impl Render for TestWindow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        ensure_theme_initialized(cx);
+        let source = "é\n\n```mermaid\ngraph TD\nA --> B\nC --> D\n```\n\n😀";
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                source.into(),
+                None,
+                None,
+                MarkdownOptions {
+                    render_mermaid_diagrams: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let row = source.find("A --> B").unwrap();
+        let row = row..row + "A --> B".len();
+        let (rendered_text, _) = draw_markdown_element(markdown.clone(), cx);
+        assert_eq!(rendered_text.text_for_range(0..source.len()), "é\n😀");
+        let emoji = source.find('😀').unwrap();
+        let emoji_bounds = rendered_text.bounds_for_source_range(emoji..source.len());
+        let separator_and_emoji = rendered_text.source_range_for_utf16_range(1..4);
+        assert_eq!(
+            rendered_text
+                .bounds_for_source_range(separator_and_emoji)
+                .first(),
+            emoji_bounds.first()
+        );
+
+        markdown.update(cx, |markdown, _| {
+            markdown.toggle_mermaid_tab(source.find("```").unwrap())
+        });
+        let (rendered_text, _) = draw_markdown_element(markdown.clone(), cx);
+        assert_eq!(rendered_text.text_for_range(row.clone()), "A --> B");
+        let whole = rendered_text.text_for_range(0..source.len());
+        assert!(whole.starts_with("é\ngraph TD\nA --> B"), "{whole:?}");
+        assert!(whole.ends_with("😀"), "{whole:?}");
+
+        let code_line = rendered_text
+            .lines
+            .iter()
+            .find(|line| line.layout.text().starts_with("graph TD"))
+            .unwrap();
+        let bounds = code_line.layout.bounds();
+        let row_y = bounds.top() + code_line.layout.line_height() * 1.5;
+        let source_index_at = |x| {
+            rendered_text
+                .source_index_for_position(point(x, row_y))
+                .unwrap_or_else(|source_index| source_index)
+        };
+        assert_eq!(source_index_at(bounds.left() - px(10.)), row.start);
+        assert_eq!(source_index_at(bounds.right() + px(10.)), row.end);
     }
 }

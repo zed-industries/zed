@@ -160,25 +160,13 @@ impl DiffHunkRenderer for SplitLhsDiffHunkRenderer {
         status: &DiffHunkStatus,
         hunk_range: Range<Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
-        let Some(splittable) = self.splittable.upgrade() else {
-            return gpui::Empty.into_any_element();
-        };
+    ) -> Option<AnyElement> {
+        let splittable = self.splittable.upgrade()?;
         let renderer = splittable.read(cx).rhs_editor.read(cx).diff_hunk_renderer();
-        renderer.render_hunk_controls(
-            row,
-            status,
-            hunk_range,
-            is_created_file,
-            line_height,
-            editor,
-            window,
-            cx,
-        )
+        renderer.render_hunk_controls(row, status, hunk_range, is_created_file, editor, window, cx)
     }
 
     fn render_hunk_as_staged(&self, status: &DiffHunkStatus, cx: &App) -> bool {
