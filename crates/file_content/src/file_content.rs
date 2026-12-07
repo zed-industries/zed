@@ -241,11 +241,13 @@ pub fn analyze_byte_content(bytes: &[u8]) -> ByteContent {
         return ByteContent::Unknown;
     }
 
-    if has_binary_header(bytes, KNOWN_BINARY_HEADERS) {
+    let limit = bytes.len().min(FILE_ANALYSIS_BYTES);
+
+    // Before the UTF-16 checks, as zstd stores incompressible data verbatim, NUL pattern included.
+    if has_binary_header(bytes, KNOWN_BINARY_HEADERS) || is_zstd_header(&bytes[..limit]) {
         return ByteContent::Binary;
     }
 
-    let limit = bytes.len().min(FILE_ANALYSIS_BYTES);
     let mut even_null_count = 0usize;
     let mut odd_null_count = 0usize;
     let mut non_text_like_count = 0usize;
@@ -371,7 +373,6 @@ const ADDITIONAL_BINARY_HEADERS: &[&[u8]] = &[
     b"\x04\x22\x4D\x18",               // LZ4 frame
     b"\x1A\x45\xDF\xA3",               // Matroska, WebM
     b"\x1F\x8B\x08",                   // gzip
-    b"\x28\xB5\x2F\xFD",               // Zstandard
     b"7z\xBC\xAF\x27\x1C",             // 7-Zip
     b"8BPS\x00",                       // Photoshop PSD
     b"DDS |\x00\x00\x00",              // DirectDraw Surface
@@ -416,6 +417,62 @@ fn is_bitmap_header(bytes: &[u8]) -> bool {
 
 fn is_safetensors_header(bytes: &[u8]) -> bool {
     bytes.get(3..8) == Some(&[0, 0, 0, 0, 0]) && bytes.get(8) == Some(&b'{')
+}
+
+// The magic number alone can occur in legacy-encoded text, so the headers must be valid too.
+fn is_zstd_header(mut bytes: &[u8]) -> bool {
+    while let [0x50..=0x5F, 0x2A, 0x4D, 0x18, rest @ ..] = bytes
+        && let Some((skippable_frame_size, rest)) = rest.split_first_chunk()
+        && let Some(after_skippable_frame) =
+            rest.get(u32::from_le_bytes(*skippable_frame_size) as usize..)
+    {
+        bytes = after_skippable_frame;
+    }
+
+    let [0x28, 0xB5, 0x2F, 0xFD, descriptor, rest @ ..] = bytes else {
+        return false;
+    };
+    let reserved_bit = descriptor & 0x08 != 0;
+    let single_segment = descriptor & 0x20 != 0;
+    let window_descriptor_field_size = usize::from(!single_segment);
+    let dictionary_id_field_size = match descriptor & 0x03 {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let content_size_field_size = match descriptor >> 6 {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let Some((frame_header, &[low, middle, high, ..])) = rest.split_at_checked(
+        window_descriptor_field_size + dictionary_id_field_size + content_size_field_size,
+    ) else {
+        return false;
+    };
+
+    let window_size = match frame_header {
+        // Known encoders always write a zero mantissa.
+        &[window_descriptor, ..] if !single_segment => 1u64 << (10 + (window_descriptor >> 3)),
+        _ => {
+            let content_size = frame_header
+                .iter()
+                .rev()
+                .take(content_size_field_size)
+                .fold(0u64, |size, byte| size << 8 | u64::from(*byte));
+            if content_size_field_size == 2 {
+                content_size + 256
+            } else {
+                content_size
+            }
+        }
+    };
+    let block_header = u32::from_le_bytes([low, middle, high, 0]);
+    let block_type = (block_header >> 1) & 0b11;
+    let block_size = u64::from(block_header >> 3);
+    !reserved_bit && block_type != 3 && block_size <= window_size.min(128 * 1024)
 }
 
 // Null byte skew alone is not enough to identify UTF-16 -- binary formats with
@@ -515,6 +572,10 @@ mod tests {
                 encoding_rs::GBK,
             ),
             (
+                String::from("(ľ/ý) Ľúbostná báseň o žltom koni, ktorý ťahá voz cez šíre pole.\n"),
+                encoding_rs::ISO_8859_2,
+            ),
+            (
                 String::from(
                     "€\x02£\x02Symboles monétaires déjà utilisés à côté des factures françaises.\n",
                 ),
@@ -593,7 +654,11 @@ mod tests {
             (b"glTF\x02\x00\x00\x00\x10\x00\x00\x00", "glTF binary"),
             (b"\x7FELF\x02\x01\x01\x00", "ELF"),
             (b"\x1F\x8B\x08\x00", "gzip"),
-            (b"\x28\xB5\x2F\xFD\x04\x68\x94\x5B", "zstd"),
+            (b"\x28\xB5\x2F\xFD\x04\x68\x94\x5B\x0F", "zstd"),
+            (
+                b"\x28\xB5\x2F\xFD\x64\x2C\x00\x61\x09\x00",
+                "zstd with a 2-byte content size",
+            ),
             (b"SQLite format 3\x00", "SQLite"),
             (b"\x93NUMPY\x01\x00\x76\x00{'descr': '|u1'", "NumPy 1"),
             (b"\x93NUMPY\x02\x00\x74\x00\x00\x00{'descr': '|u1'", "NumPy 2"),
@@ -635,6 +700,36 @@ mod tests {
             ),
             ByteContent::Binary
         );
+        assert_eq!(
+            analyze_byte_content(
+                b"\x28\xB5\x2F\xFD\x04\x58\xD1\x00\x00H\x00e\x00l\x00l\x00o\x00,\x00 \x00w\x00o\x00r\x00l\x00d\x00!\x00\x6E\x2A\xF1\x3F"
+            ),
+            ByteContent::Binary,
+            "zstd frame of UTF-16 text"
+        );
+        let mut skippable_then_zstd_frame =
+            b"\x50\x2A\x4D\x18\x04\x00\x00\x00\xE2\x00\x00\x00\x28\xB5\x2F\xFD\x04\x58\xA9\x06\x00"
+                .to_vec();
+        skippable_then_zstd_frame.extend(32..245u8);
+        skippable_then_zstd_frame.extend_from_slice(b"\x01\xD9\xF1\x4C");
+        assert_eq!(
+            analyze_byte_content(&skippable_then_zstd_frame),
+            ByteContent::Binary,
+            "zstd frame after a skippable frame"
+        );
+        for text in [
+            "(ľ/ýHG-jÚÍ\n",
+            "(ľ/ýTbýwnč\n",
+            "(ľ/ý fňy\n",
+            "(ľ/ýÁno, toto nie je archív)",
+        ] {
+            let (bytes, _, _) = encoding_rs::ISO_8859_2.encode(text);
+            assert_eq!(
+                analyze_byte_content(&bytes),
+                ByteContent::Unknown,
+                "{text:?}"
+            );
+        }
         for text in [
             "FLV\x01video/x-flv\x01Flash video\n",
             "v/1\x01api/users\x01version one route\n",
