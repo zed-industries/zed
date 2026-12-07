@@ -571,7 +571,7 @@ impl Deref for ScrollEvent {
 }
 
 /// The scroll delta for a [`ScrollEvent`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScrollDelta {
     /// An exact scroll delta in pixels.
     Pixels(Point<Pixels>),
@@ -645,64 +645,25 @@ impl ScrollDelta {
             }
         }
     }
+}
 
-    /// Combines two scroll deltas into one.
-    /// If the signs of the deltas are the same (both positive or both negative),
-    /// the deltas are added together. If the signs are opposite, the second delta
-    /// (other) is used, effectively overriding the first delta.
-    pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
-        match (self, other) {
-            (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
-                    a.x + b.x
-                } else {
-                    b.x
-                };
-
-                let y = if a.y.signum() == b.y.signum() {
-                    a.y + b.y
-                } else {
-                    b.y
-                };
-
-                ScrollDelta::Pixels(point(x, y))
-            }
-
-            (ScrollDelta::Lines(a), ScrollDelta::Lines(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
-                    a.x + b.x
-                } else {
-                    b.x
-                };
-
-                let y = if a.y.signum() == b.y.signum() {
-                    a.y + b.y
-                } else {
-                    b.y
-                };
-
-                ScrollDelta::Lines(point(x, y))
-            }
-
-            (ScrollDelta::Pages(a), ScrollDelta::Pages(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
-                    a.x + b.x
-                } else {
-                    b.x
-                };
-
-                let y = if a.y.signum() == b.y.signum() {
-                    a.y + b.y
-                } else {
-                    b.y
-                };
-
-                ScrollDelta::Pages(point(x, y))
-            }
-
-            _ => other,
+/// Combines two scroll displacements that have already been resolved to pixels,
+/// for example with [`ScrollDelta::pixel_delta`].
+///
+/// On each axis, displacements in the same direction add up, while a change of
+/// direction replaces the previous displacement.
+pub fn coalesce_scroll_displacement(previous: Point<Pixels>, next: Point<Pixels>) -> Point<Pixels> {
+    let coalesce_axis = |previous: Pixels, next: Pixels| {
+        if previous.signum() == next.signum() {
+            previous + next
+        } else {
+            next
         }
-    }
+    };
+    point(
+        coalesce_axis(previous.x, next.x),
+        coalesce_axis(previous.y, next.y),
+    )
 }
 
 /// A mouse exit event from the platform, generated when the mouse leaves the window.

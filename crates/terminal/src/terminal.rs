@@ -55,7 +55,8 @@ pub use vte::ansi::{Color, NamedColor, Rgb};
 use gpui::{
     App, AppContext as _, BackgroundExecutor, Bounds, ClipboardItem, Context, EventEmitter, Hsla,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point as GpuiPoint, Rgba, ScrollEvent, Size, Task, TouchPhase, Window, actions, black, px,
+    Point as GpuiPoint, Rgba, ScrollDelta, ScrollEvent, Size, Task, TouchPhase, Window, actions,
+    black, px,
 };
 
 #[cfg(not(windows))]
@@ -1042,6 +1043,7 @@ impl TerminalBuilder {
             selection_head: None,
             breadcrumb_text: String::new(),
             scroll_px: px(0.),
+            page_scroll_lines: 0.,
             next_link_id: 0,
             selection_phase: SelectionPhase::Ended,
             hyperlink_regex_searches: RegexSearches::default(),
@@ -1329,6 +1331,7 @@ impl TerminalBuilder {
                 selection_head: None,
                 breadcrumb_text: String::new(),
                 scroll_px: px(0.),
+                page_scroll_lines: 0.,
                 next_link_id: 0,
                 selection_phase: SelectionPhase::Ended,
                 hyperlink_regex_searches: RegexSearches::new(
@@ -1537,6 +1540,8 @@ pub struct Terminal {
     pub breadcrumb_text: String,
     title_override: Option<String>,
     scroll_px: Pixels,
+    /// Fraction of a line left over from page-based scrolling.
+    page_scroll_lines: f32,
     next_link_id: usize,
     selection_phase: SelectionPhase,
     hyperlink_regex_searches: RegexSearches,
@@ -2037,6 +2042,7 @@ impl Terminal {
         self.selection_head = None;
         self.breadcrumb_text.clear();
         self.scroll_px = px(0.);
+        self.page_scroll_lines = 0.;
         self.next_link_id = 0;
         self.selection_phase = SelectionPhase::Ended;
         self.hyperlink_regex_searches = RegexSearches::new(
@@ -2910,8 +2916,16 @@ impl Terminal {
     pub fn scroll_wheel(&mut self, e: &ScrollEvent, scroll_multiplier: f32, mode: MouseInputMode) {
         let mouse_mode = self.mouse_mode(e.shift, mode);
         let scroll_multiplier = if mouse_mode { 1. } else { scroll_multiplier };
+        // Applications decide how far a wheel click scrolls, so a page is reported as
+        // a single click. Otherwise a page is the terminal's height in rows.
+        let lines_per_page = if mouse_mode {
+            1.
+        } else {
+            self.last_content.terminal_bounds.num_lines() as f32
+        };
 
-        if let Some(scroll_lines) = self.determine_scroll_lines(e, scroll_multiplier)
+        if let Some(scroll_lines) =
+            self.determine_scroll_lines(e, scroll_multiplier, lines_per_page)
             && scroll_lines != 0
         {
             if mouse_mode {
@@ -2951,16 +2965,32 @@ impl Terminal {
         self.schedule_find_hyperlink(window.modifiers(), window.mouse_position(), mode, cx);
     }
 
-    fn determine_scroll_lines(&mut self, e: &ScrollEvent, scroll_multiplier: f32) -> Option<i32> {
+    fn determine_scroll_lines(
+        &mut self,
+        e: &ScrollEvent,
+        scroll_multiplier: f32,
+        lines_per_page: f32,
+    ) -> Option<i32> {
         let line_height = self.last_content.terminal_bounds.line_height;
         match e.touch_phase {
             /* Reset scroll state on started */
             TouchPhase::Started => {
                 self.scroll_px = px(0.);
+                self.page_scroll_lines = 0.;
                 None
             }
             /* Calculate the appropriate scroll lines */
             TouchPhase::Moved => {
+                // Pages are counted in rows directly, as converting the terminal height
+                // to pixels and back can lose a row to rounding.
+                if let ScrollDelta::Pages(pages) = e.delta {
+                    let lines =
+                        self.page_scroll_lines + pages.y * lines_per_page * scroll_multiplier;
+                    let whole_lines = lines.trunc();
+                    self.page_scroll_lines = lines - whole_lines;
+                    return Some(whole_lines as i32);
+                }
+
                 let old_offset = (self.scroll_px / line_height) as i32;
 
                 self.scroll_px += e
@@ -4153,6 +4183,38 @@ mod tests {
                 terminal.take_pty_write_log(),
                 vec![b"primary selection".to_vec()]
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_page_scroll_reports_one_click_and_pages_scrollback(cx: &mut TestAppContext) {
+        let mut output = Vec::new();
+        output.extend_from_slice(b"\x1b[?1002h\x1b[?1006h");
+        for line in 0..200 {
+            output.extend_from_slice(format!("scrollback line {line}\r\n").as_bytes());
+        }
+        let (terminal, cx) = init_terminal_test_with_window(cx, &output);
+        cx.run_until_parked();
+
+        cx.update_window_entity(&terminal, |terminal, window, cx| {
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            assert!(terminal.last_content.mode.intersects(Modes::MOUSE_MODE));
+            let num_lines = terminal.last_content.terminal_bounds.num_lines();
+            assert!(num_lines > 1);
+
+            let page_up = ScrollEvent {
+                position: point(px(50.0), px(10.0)),
+                delta: ScrollDelta::Pages(point(0.0, 1.0)),
+                ..Default::default()
+            };
+
+            terminal.scroll_wheel(&page_up, 1.0, MouseInputMode::ReportToTerminal);
+            assert_eq!(terminal.take_pty_write_log().len(), 1);
+
+            terminal.scroll_wheel(&page_up, 1.0, MouseInputMode::LocalSelection);
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            assert_eq!(display_offset(&terminal.term.lock()), num_lines);
+            assert!(terminal.take_pty_write_log().is_empty());
         });
     }
 

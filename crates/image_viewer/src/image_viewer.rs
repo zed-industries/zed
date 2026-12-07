@@ -317,9 +317,13 @@ impl ImageView {
             };
             self.set_zoom(self.zoom_level * zoom_factor, Some(event.position), cx);
         } else {
-            let delta = match event.delta {
-                ScrollDelta::Pixels(pixels) => pixels,
-                ScrollDelta::Lines(lines) | ScrollDelta::Pages(lines) => {
+            let delta = match (event.delta, self.container_bounds) {
+                (ScrollDelta::Pixels(pixels), _) => pixels,
+                (ScrollDelta::Pages(pages), Some(container_bounds)) => point(
+                    container_bounds.size.width * pages.x,
+                    container_bounds.size.height * pages.y,
+                ),
+                (ScrollDelta::Lines(lines) | ScrollDelta::Pages(lines), _) => {
                     lines.map(|d| px(d * SCROLL_LINE_MULTIPLIER))
                 }
             };

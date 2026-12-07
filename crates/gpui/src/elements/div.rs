@@ -23,8 +23,8 @@ use crate::{
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled,
+    Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -3475,12 +3475,21 @@ impl Interactivity {
                             .filter(&mut delta, event.touch_phase);
                     }
 
+                    // A delta redirected to the other axis must be measured in that
+                    // axis's page size, e.g. a vertical page over a horizontal strip.
+                    let cross_axis_delta = match event.delta {
+                        ScrollDelta::Pages(_) => event
+                            .delta
+                            .pixel_delta(line_height, size(hitbox.size.height, hitbox.size.width)),
+                        ScrollDelta::Pixels(_) | ScrollDelta::Lines(_) => delta,
+                    };
+
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
                             if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
                         {
-                            delta.y
+                            cross_axis_delta.y
                         }
                         _ => Pixels::ZERO,
                     };
@@ -3489,7 +3498,7 @@ impl Interactivity {
                         Overflow::Scroll
                             if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
                         {
-                            delta.x
+                            cross_axis_delta.x
                         }
                         _ => Pixels::ZERO,
                     };
@@ -5015,6 +5024,41 @@ mod tests {
                 captured_active_tooltip: self.captured_active_tooltip.clone(),
             }
         }
+    }
+
+    #[gpui::test]
+    fn vertical_page_scrolls_horizontal_only_container_by_its_width(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+
+        struct StripView(ScrollHandle);
+        impl Render for StripView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("strip")
+                    .size_full()
+                    .flex()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.0)
+                    .child(div().flex_none().w(px(4000.)).h(px(32.)))
+            }
+        }
+
+        let draw = |cx: &mut crate::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(800.), px(32.)), |_, cx| {
+                cx.new(|_| StripView(handle.clone())).into_any_element()
+            });
+        };
+
+        draw(cx);
+        cx.simulate_event(ScrollEvent {
+            position: point(px(400.), px(16.)),
+            delta: ScrollDelta::Pages(point(0., -1.)),
+            ..Default::default()
+        });
+        draw(cx);
+
+        assert_eq!(handle.offset(), point(px(-800.), px(0.)));
     }
 
     #[test]

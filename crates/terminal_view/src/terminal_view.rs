@@ -11,8 +11,8 @@ use editor::{
 use gpui::{
     Action, AnyElement, App, ClipboardEntry, Corners, DismissEvent, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, Font, KeyContext, KeyDownEvent, Keystroke, MouseButton,
-    MouseDownEvent, Pixels, Point as GpuiPoint, Rems, Render, ScrollEvent, Styled, Subscription,
-    Task, TaskExt, WeakEntity, actions, anchored, deferred, div,
+    MouseDownEvent, Pixels, Point as GpuiPoint, Rems, Render, ScrollDelta, ScrollEvent, Styled,
+    Subscription, Task, TaskExt, WeakEntity, actions, anchored, deferred, div,
 };
 use persistence::TerminalDb;
 use project::{Project, ProjectEntryId, search::SearchQuery};
@@ -774,15 +774,34 @@ impl TerminalView {
 
         if self.block_below_cursor.is_some() && terminal_content.display_offset == 0 {
             let terminal_bounds = &terminal_content.terminal_bounds;
-            let y_delta = event
-                .delta
-                .pixel_delta(terminal_bounds.line_height, terminal_bounds.bounds.size)
-                .y;
+            let line_height = terminal_bounds.line_height;
+            let y_delta = match event.delta {
+                ScrollDelta::Pages(pages) => {
+                    line_height * (pages.y * terminal_bounds.num_lines() as f32)
+                }
+                ScrollDelta::Pixels(_) | ScrollDelta::Lines(_) => {
+                    event
+                        .delta
+                        .pixel_delta(line_height, terminal_bounds.bounds.size)
+                        .y
+                }
+            };
             if y_delta < Pixels::ZERO || self.scroll_top > Pixels::ZERO {
+                // Like `scroll_page_up`, a discrete scroll that reveals the whole block
+                // continues into the scrollback with whatever distance is left.
+                let scrollback_lines = if !event.delta.precise() && y_delta > self.scroll_top {
+                    ((y_delta - self.scroll_top) / line_height).round() as usize
+                } else {
+                    0
+                };
                 self.scroll_top = cmp::max(
                     Pixels::ZERO,
                     cmp::min(self.scroll_top - y_delta, self.max_scroll_top(cx)),
                 );
+                if scrollback_lines > 0 {
+                    self.terminal
+                        .update(cx, |term, _| term.scroll_up_by(scrollback_lines));
+                }
                 cx.notify();
                 return;
             }
