@@ -177,6 +177,7 @@ pub fn setup_node() -> Step<Use> {
     )
     .add_with(("node-version", "24"))
     .add_with(("check-latest", true))
+    .add_with(("package-manager-cache", false))
 }
 
 pub fn setup_sentry() -> Step<Use> {
@@ -205,17 +206,13 @@ pub fn taiki_install_action(tool: &str) -> Step<Use> {
         .uses(
             "taiki-e",
             "install-action",
-            "02cc5f8ca9f2301050c0c099055816a41ee05507", // v2
+            "a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9", // v2.84.0
         )
         .add_with(("tool", tool))
 }
 
 pub fn cargo_install_nextest() -> Step<Use> {
-    named::uses(
-        "taiki-e",
-        "install-action",
-        "921e2c9f7148d7ba14cd819f417db338f63e733c", // nextest
-    )
+    taiki_install_action("nextest")
 }
 
 pub fn setup_cargo_config(platform: Platform) -> Step<Run> {
@@ -325,7 +322,7 @@ pub fn setup_linux() -> Step<Run> {
     named::bash("./script/linux")
 }
 
-fn download_wasi_sdk() -> Step<Run> {
+pub(crate) fn download_wasi_sdk() -> Step<Run> {
     named::bash("./script/download-wasi-sdk")
 }
 
@@ -780,10 +777,11 @@ pub fn download_artifact() -> DownloadArtifactStep {
 ///
 /// See https://github.com/actions/create-github-app-token?tab=readme-ov-file#permission-permission-name
 /// and beyond for a full list of available permissions.
-#[allow(unused)]
 pub(crate) enum TokenPermissions {
     Contents,
+    Metadata,
     Issues,
+    Members,
     PullRequests,
     Workflows,
 }
@@ -792,39 +790,72 @@ impl TokenPermissions {
     pub fn environment_name(&self) -> &'static str {
         match self {
             TokenPermissions::Contents => "permission-contents",
+            TokenPermissions::Metadata => "permission-metadata",
             TokenPermissions::Issues => "permission-issues",
+            TokenPermissions::Members => "permission-members",
             TokenPermissions::PullRequests => "permission-pull-requests",
             TokenPermissions::Workflows => "permission-workflows",
         }
     }
 }
 
-pub(crate) struct GenerateAppToken<'a> {
+pub(crate) struct Unset;
+
+pub(crate) struct GenerateAppToken<'a, Target = Unset, Permissions = Unset> {
     job_name: String,
     app_id: &'a str,
     app_secret: &'a str,
-    repository_target: Option<RepositoryTarget>,
-    permissions: Option<Vec<(TokenPermissions, Level)>>,
+    repository_target: Target,
+    permissions: Permissions,
 }
 
-impl<'a> GenerateAppToken<'a> {
-    pub fn for_repository(self, repository_target: RepositoryTarget) -> Self {
-        Self {
-            repository_target: Some(repository_target),
-            ..self
-        }
-    }
-
-    pub fn with_permissions(self, permissions: impl Into<Vec<(TokenPermissions, Level)>>) -> Self {
-        Self {
-            permissions: Some(permissions.into()),
-            ..self
+impl<'a, Permissions> GenerateAppToken<'a, Unset, Permissions> {
+    pub fn for_repository(
+        self,
+        repository_target: RepositoryTarget,
+    ) -> GenerateAppToken<'a, RepositoryTarget, Permissions> {
+        GenerateAppToken {
+            job_name: self.job_name,
+            app_id: self.app_id,
+            app_secret: self.app_secret,
+            repository_target,
+            permissions: self.permissions,
         }
     }
 }
 
-impl<'a> From<GenerateAppToken<'a>> for (Step<Use>, StepOutput) {
-    fn from(token: GenerateAppToken<'a>) -> Self {
+impl<'a, Target> GenerateAppToken<'a, Target, Unset> {
+    pub fn with_permissions(
+        self,
+        permissions: impl Into<Vec<(TokenPermissions, Level)>>,
+    ) -> GenerateAppToken<'a, Target, Vec<(TokenPermissions, Level)>> {
+        GenerateAppToken {
+            job_name: self.job_name,
+            app_id: self.app_id,
+            app_secret: self.app_secret,
+            repository_target: self.repository_target,
+            permissions: permissions.into(),
+        }
+    }
+}
+
+impl<'a> From<GenerateAppToken<'a, RepositoryTarget, Vec<(TokenPermissions, Level)>>>
+    for (Step<Use>, StepOutput)
+{
+    fn from(token: GenerateAppToken<'a, RepositoryTarget, Vec<(TokenPermissions, Level)>>) -> Self {
+        let input = token.permissions.into_iter().fold(
+            Input::default()
+                .add("app-id", token.app_id)
+                .add("private-key", token.app_secret)
+                .add("owner", token.repository_target.owner)
+                .add("repositories", token.repository_target.repositories),
+            |input, (permission, level)| {
+                input.add(
+                    permission.environment_name(),
+                    serde_json::to_value(&level).unwrap_or_default(),
+                )
+            },
+        );
         let step = Step::new(token.job_name)
             .uses(
                 "actions",
@@ -832,35 +863,7 @@ impl<'a> From<GenerateAppToken<'a>> for (Step<Use>, StepOutput) {
                 "f8d387b68d61c58ab83c6c016672934102569859",
             )
             .id("generate-token")
-            .add_with(
-                Input::default()
-                    .add("app-id", token.app_id)
-                    .add("private-key", token.app_secret)
-                    .when_some(
-                        token.repository_target,
-                        |input,
-                         RepositoryTarget {
-                             owner,
-                             repositories,
-                         }| {
-                            input
-                                .when_some(owner, |input, owner| input.add("owner", owner))
-                                .when_some(repositories, |input, repositories| {
-                                    input.add("repositories", repositories)
-                                })
-                        },
-                    )
-                    .when_some(token.permissions, |input, permissions| {
-                        permissions
-                            .into_iter()
-                            .fold(input, |input, (permission, level)| {
-                                input.add(
-                                    permission.environment_name(),
-                                    serde_json::to_value(&level).unwrap_or_default(),
-                                )
-                            })
-                    }),
-            );
+            .add_with(input);
 
         let generated_token = StepOutput::new(&step, "token");
         (step, generated_token)
@@ -868,23 +871,23 @@ impl<'a> From<GenerateAppToken<'a>> for (Step<Use>, StepOutput) {
 }
 
 pub(crate) struct RepositoryTarget {
-    owner: Option<String>,
-    repositories: Option<String>,
+    owner: String,
+    repositories: String,
 }
 
 impl RepositoryTarget {
     pub fn new<T: ToString>(owner: T, repositories: &[&str]) -> Self {
         Self {
-            owner: Some(owner.to_string()),
-            repositories: Some(repositories.join("\n")),
+            owner: owner.to_string(),
+            repositories: repositories.join("\n"),
         }
     }
 
     pub fn current() -> Self {
-        Self {
-            owner: None,
-            repositories: None,
-        }
+        Self::new(
+            "${{ github.repository_owner }}",
+            &["${{ github.event.repository.name }}"],
+        )
     }
 }
 
@@ -907,8 +910,8 @@ fn generate_token_with_job_name<'a>(
         job_name: function_name(1),
         app_id: app_id_source,
         app_secret: app_secret_source,
-        repository_target: None,
-        permissions: None,
+        repository_target: Unset,
+        permissions: Unset,
     }
 }
 
@@ -1004,6 +1007,7 @@ struct RefOp {
     operation: RefOperation,
     sha: RefSha,
     token: String,
+    repository: Option<String>,
 }
 
 impl<T: ToString> From<T> for RefSha {
@@ -1028,21 +1032,26 @@ impl From<RefOp> for Step<Use> {
         };
         let script = indoc::formatdoc! {r#"
             github.rest.git.{api_method}({{
-                owner: context.repo.owner,
-                repo: context.repo.repo,
+                owner: {owner},
+                repo: {repo},
                 ref: '{ref_path}',
                 sha: {sha}{force_line}
             }})
             "#,
+            owner = if op.repository.is_some() { "process.env.TARGET_REPOSITORY.split('/')[0]" } else { "context.repo.owner" },
+            repo = if op.repository.is_some() { "process.env.TARGET_REPOSITORY.split('/')[1]" } else { "context.repo.repo" },
             sha = match &op.sha {
                 RefSha::Context => "context.sha".to_string(),
                 RefSha::Custom(sha) => format!("'{sha}'"),
             }
         };
-        github_script(script)
+        let mut step = github_script(script)
             .custom_name(&step_name)
-            .token(op.token)
-            .into()
+            .token(op.token);
+        if let Some(repository) = op.repository {
+            step = step.env("TARGET_REPOSITORY", repository);
+        }
+        step.into()
     }
 }
 
@@ -1056,7 +1065,24 @@ pub(crate) fn create_ref(
         operation: RefOperation::Create,
         sha: sha.into(),
         token: token.to_string(),
+        repository: None,
     }
+}
+
+pub(crate) fn create_ref_in_repository(
+    repository: &str,
+    git_ref: GitRef,
+    sha: impl Into<RefSha>,
+    token: &StepOutput,
+) -> Step<Use> {
+    RefOp {
+        git_ref,
+        operation: RefOperation::Create,
+        sha: sha.into(),
+        token: token.to_string(),
+        repository: Some(repository.to_owned()),
+    }
+    .into()
 }
 
 pub(crate) fn update_ref(
@@ -1070,6 +1096,7 @@ pub(crate) fn update_ref(
         operation: RefOperation::Update { force },
         sha: sha.into(),
         token: token.to_string(),
+        repository: None,
     }
 }
 

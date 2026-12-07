@@ -1,5 +1,8 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
+#[path = "example_support/fonts.rs"]
+mod example_support;
+
 use gpui::{
     App, Bounds, Context, FocusHandle, Window, WindowBounds, WindowOptions, div, prelude::*, px,
     rgb, size,
@@ -62,7 +65,7 @@ fn open_test_window(
             }),
             ..Default::default()
         },
-        |window, cx| {
+        move |window, cx| {
             cx.new(|cx| {
                 let focus_handle = cx.focus_handle();
                 focus_handle.focus(window, cx);
@@ -73,11 +76,14 @@ fn open_test_window(
             })
         },
     )
-    .unwrap();
+    .detach_and_log_err(cx);
 }
 
 fn run_example() {
     application().run(|cx: &mut App| {
+        if !example_support::load_fonts(cx) {
+            return;
+        }
         let window_size = size(px(420.), px(280.0));
         let base = Bounds::centered(None, window_size, cx);
 

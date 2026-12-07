@@ -32,17 +32,16 @@ This can be mitigated by:
   access to those paths can be escalated to unsandboxed code execution via hooks,
   `$EDITOR`, and other mechanisms
 
+This is not foolproof though - for example, on linux, it's not possible to protect `.git` if it doesn't already exist, and so 
+
 ## Implementation
 
 The implementations are highly platform-specific:
 - Mac support comes from Seatbelt
 - Linux support comes from [bubblewrap], implemented via Linux [namespaces].
-- Windows:
-  - WSL: same as Linux
-  - non-WSL: not supported
-
-Note that WSL shells can be used on all Windows projects, regardless of whether
-the files are stored in the Linux filesystem or not.
+- Windows support comes from a Process Security Environment (PSEC), the
+  AppContainer-based process isolation API in recent Windows 11 builds. Windows
+  10 is not supported.
 
 Though not defined in this crate, the default grants provided by the Zed agent is:
 - read-only access to all files
@@ -228,6 +227,50 @@ If the attacker managed to change a path to point to a different inode to when
 the FD was captured, the check will fail, and we don't run the untrusted
 command.
 
+#### The subtle flaw: capturing is circular
+
+The scheme above closes the swap-*after*-capture window, but the original
+capture step had a hidden circularity. It opened a fresh `O_PATH` FD each run
+(following symlinks), then *re-derived* the bind path from that same FD via
+`readlink(/proc/self/fd/N)`. Both the pinned inode and the bind path therefore
+came from one open of an attacker-influenced path.
+
+That means a symlink swapped in **before** the capture is silently followed: the
+open pins the attacker's inode and the readlink reports the attacker's path. The
+in-sandbox validator then compares `fstat(fd)` against `lstat(mount)` — but both
+sides now agree on the same wrong, attacker-chosen inode, so the check passes.
+The validator can only prove the FD and the mount name the same object; it
+cannot prove that object is the one the user approved.
+
+#### The complete fix: persist the approval-time canonical path
+
+The fix pins the identity at *approval* time and re-proves it at *enforcement*
+time, rather than re-deriving it from the FD every run:
+
+- At approval, we resolve the requested path to its canonical (symlink-free)
+  target and persist that canonical path alongside the request.
+- At enforcement, we open the persisted canonical path with `O_PATH | O_NOFOLLOW`,
+  reject a symlink leaf (an `S_IFLNK` check, since `readlink` of an
+  `O_NOFOLLOW` symlink FD returns the symlink's own path and would spuriously
+  match), and require `readlink(/proc/self/fd/N) == persisted canonical`. If any
+  component became a symlink after approval, the FD resolves elsewhere and this
+  diverges, so we fail closed.
+
+This host-side, **pre-mount** readlink check composes with the existing
+in-sandbox, **post-mount** `fstat(fd) == lstat(mount)` check to cover every
+window:
+- a swap *before* the host open is caught by the readlink check;
+- a swap *between* the host check and the mount is caught in-sandbox.
+
+The readlink half must run host-side: once the FD is bound, its inode is
+remapped to the mount destination inside the sandbox, so an in-sandbox readlink
+would just report the mount path and prove nothing.
+
+Grants are persisted as `(requested, resolved-canonical)` pairs. FDs cannot
+survive a process restart, so even transient "allow for this thread" grants are
+rebuilt from these strings and re-verified. The `requested` path is retained for
+display and provenance only — it is never fed back into enforcement.
+
 #### Blocking IPC-socket escapes (seccomp)
 
 A read-only bind mount does **not** stop a process from `connect()`-ing to a
@@ -265,23 +308,38 @@ installed inline right before `exec` in the direct case, and via the child's
 in-sandbox launcher, the launcher is now **always** run (even when there are no
 writable binds to validate and no bridge), so the filter is always installed.
 
-This is Linux/WSL-specific. On macOS, Seatbelt gates Unix-socket `connect` as a
+This is Linux-specific. On macOS, Seatbelt gates Unix-socket `connect` as a
 separate `network-outbound` capability that is denied by default, so the same
 escape is already closed there without a seccomp filter.
 
 ### Windows
 
-> [!NOTE] The Windows implementation depends heavily on the details of the Linux
-  implementation. 
+Windows runs the command in a Process Security Environment, created with
+`CreateProcessSecurityEnvironment` from `processmodel.dll`. The policy is a
+FlatBuffer listing read-only and read-write paths and whether network access is
+allowed; see `src/windows_psec.rs`. Reads are allowed everywhere by granting
+each fixed drive root read-only, and the writable grants and the read-only
+`.git` directories nest inside that.
 
-The Linux approach works perfectly on WSL in theory (WSL uses a "regular linux
-kernel"), but there is one practical thorn: the zed host code that creates the
-FD is now running on Windows, but we need Linux file descriptors.
+Paths disallowing reads become denied paths, and the paths allowing reads
+inside them become more specific read-only or read-write grants, since the most
+specific path wins.
 
-To work around this, we launch `zed --wsl-sandbox-helper` in WSL, which is a
-shim that captures the FDs and sets up the socket. We download this to
-`~/.local/libexec/zed`, so that it does not conflict with the Windows `zed.exe`
-binary that WSL will inject into the Linux `$PATH` (yes the `.exe` is stripped).
+The PTY can't attach a security environment to the process it starts, so the
+command goes through a launcher mode of the Zed CLI (`bin\zed.exe` in an
+installed build, `cli.exe` in a development build). The launcher has to be a
+console-subsystem program so that it is attached to the PTY, which a release
+`zed.exe` is not. The launcher creates the
+environment and starts the command in it with
+`PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT`. The environment is created with
+`PROCESS_SECURITY_ENVIRONMENT_FLAG_TERMINATE_ON_CLOSE`, so when the launcher
+exits and closes it, the command and everything it started are killed.
+
+Known limitations:
+- A read-write grant on a volume root doesn't apply to anything inside it, so
+  "write anywhere" grants each top-level directory of each fixed drive instead.
+- Programs built on MSYS2 or Cygwin (such as Git Bash) and packaged (MSIX) apps
+  don't work inside the environment.
 
 ### MacOS
 
@@ -309,14 +367,40 @@ want to revisit this.
 
 As mentioned above, TOCTOUs are a real issue. MacOS is not vulnerable to the
 TOCTOU that affected Linux, but there is still a risk if we canonicalize paths
-twice with a time delay between. 
+twice with a time delay between.
 
-To mitigate this, sensitive APIs take a `HostFilesystemLocation`. This is:
-- an `Arc<OwnedFd>` on Linux
-- a `PathBuf` on MacOS
+To mitigate this, sensitive APIs take a `HostFilesystemLocation`. It wraps a
+fully `cfg`-ed, per-OS inner struct so each platform carries exactly the captured
+identity its enforcement layer needs:
+- Linux: `{ O_PATH fd, canonical_path, untrusted_raw_path }`
+- macOS: `{ canonical_path, untrusted_raw_path }`
+- other platforms: `{ untrusted_raw_path }` (Windows canonicalizes the path when it builds the PSEC policy)
 
-This type does not expose its inner value, and so this encourages the developer
-to capture and validate the path once, before passing it into this type.
+The type is opaque: it does not `Deref`, and its paths are readable only through
+a display view, never as a value that can be re-fed into a constructor by string.
+Equality reflects the actual filesystem object (the inode behind the FD on Linux,
+the canonical path on macOS), not the textual raw path.
+
+There are two constructors:
+- `capture(raw)` resolves `raw` to its canonical target, **following** symlinks
+  (Linux: `O_PATH` open, then `readlink(/proc/self/fd/N)`; macOS: canonicalize).
+  Use it for locations that are *not* re-established from persisted state — the
+  project's own worktree roots and protected paths (whose parents a sandboxed
+  command can't tamper with) — and to resolve a user-requested path at approval
+  time so the true target can be shown and persisted.
+- `reopen(raw, canonical)` rebuilds a persisted grant and **proves** the object
+  now at `canonical` is the one that was approved. On Linux it opens `canonical`
+  with `O_PATH | O_CLOEXEC | O_NOFOLLOW`, rejects a symlink leaf (`S_IFLNK`
+  check), and requires `readlink(/proc/self/fd/N) == canonical`, failing closed
+  otherwise. On macOS the persisted canonical is trusted verbatim, because
+  Seatbelt matches the *resolved* access path: a post-approval component swap is
+  denied at syscall time rather than redirecting, so no FD/readlink check is
+  needed.
+
+`display()` returns a `HostFilesystemLocationDisplay` exposing both the raw
+request and the canonical target (plus whether the request was redirected
+through a symlink) so the approval UI can render an informed "requested →
+granted" disclosure. The raw path is display/provenance only.
 
 ### `SandboxFilesystemLocation`
 

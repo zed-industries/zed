@@ -1,12 +1,12 @@
-use std::{collections::BTreeMap, mem, ops::Range, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use clock::Global;
-use collections::{HashMap, HashSet};
+use collections::{HashMap, HashSet, hash_map::Entry};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, ClickEvent, Context, Entity, Focusable as _,
     MouseButton, Task, Window,
 };
-use language::{Buffer, BufferRow, Runnable};
+use language::{Buffer, BufferRow, BufferSnapshot, Language};
 use lsp::LanguageServerName;
 use multi_buffer::{Anchor, BufferOffset, MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
 use project::{Location, Project, TaskSourceKind, project_settings::ProjectSettings};
@@ -17,13 +17,15 @@ use text::{BufferId, OffsetRangeExt as _, ToOffset as _, ToPoint as _};
 use ui::{Clickable as _, Color, IconButton, IconSize, Toggleable as _};
 
 use crate::{
-    CodeActionSource, Editor, EditorSettings, EditorStyle, RangeToAnchorExt, SpawnNearestTask,
-    ToggleCodeActions, UPDATE_DEBOUNCE, display_map::DisplayRow,
+    CodeActionSource, Editor, EditorSettings, EditorSnapshot, EditorStyle, RangeToAnchorExt,
+    SpawnNearestTask, ToggleCodeActions, UPDATE_DEBOUNCE,
+    display_map::{DisplayPoint, DisplayRow},
 };
 
 #[derive(Debug)]
 pub(super) struct RunnableData {
     runnables: HashMap<BufferId, (Global, BTreeMap<BufferRow, RunnableTasks>)>,
+    task_statuses: HashMap<(BufferId, BufferRow), RunnableTaskStatus>,
     invalidate_buffer_data: HashSet<BufferId>,
     runnables_update_task: Task<()>,
 }
@@ -32,6 +34,7 @@ impl RunnableData {
     pub fn new() -> Self {
         Self {
             runnables: HashMap::default(),
+            task_statuses: HashMap::default(),
             invalidate_buffer_data: HashSet::default(),
             runnables_update_task: Task::ready(()),
         }
@@ -44,10 +47,62 @@ impl RunnableData {
         self.runnables.get(&buffer_id)?.1.get(&buffer_row)
     }
 
-    pub fn all_runnables(&self) -> impl Iterator<Item = &RunnableTasks> {
-        self.runnables
-            .values()
-            .flat_map(|(_, tasks)| tasks.values())
+    /// Returns the runnables in `rows` of `buffer`, or all of them, once per `scanned_buffers`, if
+    /// the buffer has changed: rows match the buffer only at the version they were computed for.
+    pub fn runnables_in_rows<'a>(
+        &'a self,
+        buffer: &BufferSnapshot,
+        rows: std::ops::RangeInclusive<BufferRow>,
+        scanned_buffers: &mut HashSet<BufferId>,
+    ) -> impl Iterator<Item = &'a RunnableTasks> + use<'a> {
+        let buffer_id = buffer.remote_id();
+        let entry = self.runnables.get(&buffer_id);
+        let rows = match entry {
+            Some((version, _)) if buffer.version().changed_since(version) => scanned_buffers
+                .insert(buffer_id)
+                .then_some(0..=BufferRow::MAX),
+            _ => Some(rows),
+        };
+        entry
+            .zip(rows)
+            .into_iter()
+            .flat_map(|((_, tasks), rows)| tasks.range(rows).map(|(_, tasks)| tasks))
+    }
+
+    pub fn task_status(
+        &self,
+        (buffer_id, buffer_row): (BufferId, BufferRow),
+    ) -> Option<RunnableTaskStatus> {
+        self.task_statuses.get(&(buffer_id, buffer_row)).copied()
+    }
+
+    pub fn set_task_status(
+        &mut self,
+        (buffer_id, buffer_row): (BufferId, BufferRow),
+        status: RunnableTaskStatus,
+    ) {
+        self.task_statuses.insert((buffer_id, buffer_row), status);
+    }
+
+    pub fn clear_task_status(&mut self, (buffer_id, buffer_row): (BufferId, BufferRow)) {
+        self.task_statuses.remove(&(buffer_id, buffer_row));
+    }
+
+    pub fn task_key_for_offset(
+        &self,
+        buffer_id: BufferId,
+        offset: BufferOffset,
+    ) -> Option<(BufferId, BufferRow)> {
+        let (_, tasks_by_row) = self.runnables.get(&buffer_id)?;
+        tasks_by_row
+            .iter()
+            .find(|(_, tasks)| tasks.context_range.contains(&offset))
+            .or_else(|| {
+                tasks_by_row
+                    .iter()
+                    .find(|(_, tasks)| tasks.context_range.start >= offset)
+            })
+            .map(|(row, _)| (buffer_id, *row))
     }
 
     pub fn has_cached(&self, buffer_id: BufferId, version: &Global) -> bool {
@@ -69,6 +124,24 @@ impl RunnableData {
             .or_insert_with(|| (version, BTreeMap::default()))
             .1
             .insert(buffer_row, tasks);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunnableTaskStatus {
+    Running,
+    Passed,
+    Failed,
+}
+
+impl From<workspace::tasks::ScheduledTaskResult> for RunnableTaskStatus {
+    fn from(result: workspace::tasks::ScheduledTaskResult) -> Self {
+        match result {
+            workspace::tasks::ScheduledTaskResult::Success => Self::Passed,
+            workspace::tasks::ScheduledTaskResult::Failure
+            | workspace::tasks::ScheduledTaskResult::SpawnFailed
+            | workspace::tasks::ScheduledTaskResult::Cancelled => Self::Failed,
+        }
     }
 }
 
@@ -242,7 +315,7 @@ impl Editor {
 
             let rows = Self::runnable_rows(
                 project,
-                multi_buffer_snapshot,
+                multi_buffer_snapshot.clone(),
                 prefer_lsp && !lsp_tasks_by_rows.is_empty(),
                 new_rows,
                 cx.clone(),
@@ -254,31 +327,14 @@ impl Editor {
                         editor.clear_runnables(Some(buffer_id));
                     }
 
-                    for ((buffer_id, row), mut new_tasks) in rows {
-                        let Some(buffer) = editor.buffer().read(cx).buffer(buffer_id) else {
-                            continue;
-                        };
-
-                        if let Some(lsp_tasks) = lsp_tasks_by_rows.remove(&(buffer_id, row)) {
+                    for (key, mut new_tasks) in rows {
+                        if let Some(lsp_tasks) = lsp_tasks_by_rows.remove(&key) {
                             new_tasks.templates.extend(lsp_tasks.templates);
                         }
-                        editor.insert_runnables(
-                            buffer_id,
-                            buffer.read(cx).version(),
-                            row,
-                            new_tasks,
-                        );
+                        editor.insert_runnables(&multi_buffer_snapshot, key, new_tasks, cx);
                     }
-                    for ((buffer_id, row), new_tasks) in lsp_tasks_by_rows {
-                        let Some(buffer) = editor.buffer().read(cx).buffer(buffer_id) else {
-                            continue;
-                        };
-                        editor.insert_runnables(
-                            buffer_id,
-                            buffer.read(cx).version(),
-                            row,
-                            new_tasks,
-                        );
+                    for (key, new_tasks) in lsp_tasks_by_rows {
+                        editor.insert_runnables(&multi_buffer_snapshot, key, new_tasks, cx);
                     }
                 })
                 .ok();
@@ -307,6 +363,8 @@ impl Editor {
             return;
         };
 
+        let buffer_id = buffer.read(cx).remote_id();
+        let editor = cx.weak_entity();
         let reveal_strategy = action.reveal;
         let task_context = Self::build_tasks_context(&project, &buffer, buffer_row, &tasks, cx);
         cx.spawn_in(window, async move |_, cx| {
@@ -316,12 +374,34 @@ impl Editor {
             let resolved = &mut resolved_task.resolved;
             resolved.reveal = reveal_strategy;
 
+            editor
+                .update(cx, |editor, cx| {
+                    editor.set_runnable_task_status(
+                        buffer_id,
+                        buffer_row,
+                        RunnableTaskStatus::Running,
+                        cx,
+                    );
+                })
+                .ok();
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    workspace.schedule_resolved_task(
+                    workspace.schedule_resolved_task_with_completion(
                         task_source_kind,
                         resolved_task,
                         false,
+                        move |result, cx| {
+                            editor
+                                .update(cx, |editor, cx| {
+                                    editor.set_runnable_task_status(
+                                        buffer_id,
+                                        buffer_row,
+                                        RunnableTaskStatus::from(result),
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        },
                         window,
                         cx,
                     );
@@ -334,11 +414,66 @@ impl Editor {
     pub fn clear_runnables(&mut self, for_buffer: Option<BufferId>) {
         if let Some(buffer_id) = for_buffer {
             self.runnables.runnables.remove(&buffer_id);
+            self.runnables
+                .task_statuses
+                .retain(|(status_buffer_id, _), _| *status_buffer_id != buffer_id);
         } else {
             self.runnables.runnables.clear();
+            self.runnables.task_statuses.clear();
         }
         self.runnables.invalidate_buffer_data.clear();
         self.runnables.runnables_update_task = Task::ready(());
+    }
+
+    pub(crate) fn runnable_task_status(
+        &self,
+        buffer_id: BufferId,
+        buffer_row: BufferRow,
+    ) -> Option<RunnableTaskStatus> {
+        self.runnables.task_status((buffer_id, buffer_row))
+    }
+
+    pub(crate) fn set_runnable_task_status(
+        &mut self,
+        buffer_id: BufferId,
+        buffer_row: BufferRow,
+        status: RunnableTaskStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.runnables
+            .set_task_status((buffer_id, buffer_row), status);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_runnable_task_status(
+        &mut self,
+        buffer_id: BufferId,
+        buffer_row: BufferRow,
+        cx: &mut Context<Self>,
+    ) {
+        self.runnables.clear_task_status((buffer_id, buffer_row));
+        cx.notify();
+    }
+
+    pub(crate) fn runnable_task_key_for_display_row(
+        &self,
+        display_row: DisplayRow,
+        snapshot: &EditorSnapshot,
+    ) -> Option<(BufferId, BufferRow)> {
+        let multibuffer_row =
+            MultiBufferRow(DisplayPoint::new(display_row, 0).to_point(&snapshot).row);
+        let (buffer_snapshot, range) = snapshot
+            .buffer_snapshot()
+            .buffer_line_for_row(multibuffer_row)?;
+        Some((buffer_snapshot.remote_id(), range.start.row))
+    }
+
+    pub(crate) fn runnable_task_key_for_offset(
+        &self,
+        buffer_id: BufferId,
+        offset: BufferOffset,
+    ) -> Option<(BufferId, BufferRow)> {
+        self.runnables.task_key_for_offset(buffer_id, offset)
     }
 
     pub fn task_context(&self, window: &mut Window, cx: &mut App) -> Task<Option<TaskContext>> {
@@ -515,58 +650,80 @@ impl Editor {
         None
     }
 
-    pub fn render_run_indicator(
+    pub(crate) fn render_run_indicator(
         &self,
         _style: &EditorStyle,
         is_active: bool,
         active_breakpoint: Option<Anchor>,
+        task_status: Option<RunnableTaskStatus>,
         row: DisplayRow,
         cx: &mut Context<Self>,
     ) -> IconButton {
-        let color = Color::Muted;
+        let (icon, color) = match task_status {
+            Some(RunnableTaskStatus::Running) => (ui::IconName::PlayOutlined, Color::Accent),
+            Some(RunnableTaskStatus::Passed) => (ui::IconName::Check, Color::Success),
+            Some(RunnableTaskStatus::Failed) => (ui::IconName::XCircle, Color::Error),
+            None => (ui::IconName::PlayOutlined, Color::Muted),
+        };
 
-        IconButton::new(
-            ("run_indicator", row.0 as usize),
-            ui::IconName::PlayOutlined,
-        )
-        .shape(ui::IconButtonShape::Square)
-        .icon_size(IconSize::XSmall)
-        .icon_color(color)
-        .toggle_state(is_active)
-        .on_click(cx.listener(move |editor, e: &ClickEvent, window, cx| {
-            let quick_launch = match e {
-                ClickEvent::Keyboard(_) => true,
-                ClickEvent::Mouse(e) => e.down.button == MouseButton::Left,
-                ClickEvent::Touch(_) => true,
-            };
+        IconButton::new(("run_indicator", row.0 as usize), icon)
+            .shape(ui::IconButtonShape::Square)
+            .icon_size(IconSize::XSmall)
+            .icon_color(color)
+            .toggle_state(is_active)
+            .on_click(cx.listener(move |editor, e: &ClickEvent, window, cx| {
+                let quick_launch = match e {
+                    ClickEvent::Keyboard(_) => true,
+                    ClickEvent::Mouse(e) => e.down.button == MouseButton::Left,
+                    ClickEvent::Touch(_) => true,
+                };
 
-            window.focus(&editor.focus_handle(cx), cx);
-            editor.toggle_code_actions(
-                &ToggleCodeActions {
-                    deployed_from: Some(CodeActionSource::RunMenu(row)),
-                    quick_launch,
-                },
-                window,
-                cx,
-            );
-        }))
-        .on_right_click(cx.listener(move |editor, event: &ClickEvent, window, cx| {
-            editor.set_gutter_context_menu(row, active_breakpoint, event.position(), window, cx);
-        }))
+                window.focus(&editor.focus_handle(cx), cx);
+                editor.toggle_code_actions(
+                    &ToggleCodeActions {
+                        deployed_from: Some(CodeActionSource::RunMenu(row)),
+                        quick_launch,
+                    },
+                    window,
+                    cx,
+                );
+            }))
+            .on_right_click(cx.listener(move |editor, event: &ClickEvent, window, cx| {
+                editor.set_gutter_context_menu(
+                    row,
+                    active_breakpoint,
+                    event.position(),
+                    window,
+                    cx,
+                );
+            }))
     }
 
-    fn insert_runnables(
+    /// Inserts tasks keyed by a row of `snapshot`, the snapshot the row was computed against.
+    pub(crate) fn insert_runnables(
         &mut self,
-        buffer: BufferId,
-        version: Global,
-        row: BufferRow,
+        snapshot: &MultiBufferSnapshot,
+        (buffer_id, row): (BufferId, BufferRow),
         new_tasks: RunnableTasks,
+        cx: &App,
     ) {
-        let (old_version, tasks) = self.runnables.runnables.entry(buffer).or_default();
-        if !old_version.changed_since(&version) {
-            *old_version = version;
-            tasks.insert(row, new_tasks);
+        if self.buffer.read(cx).buffer(buffer_id).is_none() {
+            return;
         }
+        // The buffer may have changed since the row was computed.
+        let Some(buffer) = snapshot.buffer_for_id(buffer_id) else {
+            return;
+        };
+        let (version, tasks) = self.runnables.runnables.entry(buffer_id).or_default();
+        if version.changed_since(buffer.version()) {
+            return;
+        }
+        // Stored rows share one version: rows computed before an edit give way to newer ones.
+        if !tasks.is_empty() && buffer.has_edits_since(version) {
+            tasks.clear();
+        }
+        *version = buffer.version().clone();
+        tasks.insert(row, new_tasks);
     }
 
     fn runnable_rows(
@@ -578,14 +735,22 @@ impl Editor {
     ) -> Task<Vec<((BufferId, BufferRow), RunnableTasks)>> {
         cx.spawn(async move |cx| {
             let mut runnable_rows = Vec::with_capacity(runnable_ranges.len());
-            for (run_range, mut runnable) in runnable_ranges {
-                let Some(tasks) = cx
-                    .update(|_, cx| Self::templates_with_tags(&project, &mut runnable.runnable, cx))
-                    .ok()
-                else {
-                    continue;
+            let mut listed_tasks = HashMap::default();
+            for (run_range, runnable) in runnable_ranges {
+                // Injections give one buffer runnables of several languages.
+                let (buffer_id, language) = (runnable.buffer_id, &runnable.runnable.language);
+                let listed_tasks = match listed_tasks.entry((buffer_id, language.id())) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let Ok(tasks) =
+                            cx.update(|_, cx| Self::list_tasks(&project, buffer_id, language, cx))
+                        else {
+                            continue;
+                        };
+                        entry.insert(tasks.await)
+                    }
                 };
-                let mut tasks = tasks.await;
+                let mut tasks = Self::templates_with_tags(listed_tasks, &runnable.runnable.tags);
 
                 if prefer_lsp {
                     tasks.retain(|(task_kind, _)| {
@@ -621,13 +786,14 @@ impl Editor {
         })
     }
 
-    fn templates_with_tags(
+    fn list_tasks(
         project: &Entity<Project>,
-        runnable: &mut Runnable,
+        buffer_id: BufferId,
+        language: &Arc<Language>,
         cx: &mut App,
     ) -> Task<Vec<(TaskSourceKind, TaskTemplate)>> {
         let (inventory, worktree_id, buffer) = project.read_with(cx, |project, cx| {
-            let buffer = project.buffer_for_id(runnable.buffer, cx);
+            let buffer = project.buffer_for_id(buffer_id, cx);
             let worktree_id = buffer
                 .as_ref()
                 .and_then(|buffer| buffer.read(cx).file())
@@ -639,44 +805,43 @@ impl Editor {
                 buffer,
             )
         });
-
-        let tags = mem::take(&mut runnable.tags);
-        let language = runnable.language.clone();
-        cx.spawn(async move |cx| {
-            let mut templates_with_tags = Vec::new();
-            if let Some(inventory) = inventory {
-                for RunnableTag(tag) in tags {
-                    let new_tasks = inventory.update(cx, |inventory, cx| {
-                        inventory.list_tasks(
-                            buffer.clone(),
-                            Some(language.clone()),
-                            worktree_id,
-                            cx,
-                        )
-                    });
-                    templates_with_tags.extend(new_tasks.await.into_iter().filter(
-                        move |(_, template)| {
-                            template.tags.iter().any(|source_tag| source_tag == &tag)
-                        },
-                    ));
-                }
-            }
-            templates_with_tags.sort_by_key(|(kind, _)| kind.to_owned());
-
-            if let Some((leading_tag_source, _)) = templates_with_tags.first() {
-                // Strongest source wins; if we have worktree tag binding, prefer that to
-                // global and language bindings;
-                // if we have a global binding, prefer that to language binding.
-                let first_mismatch = templates_with_tags
-                    .iter()
-                    .position(|(tag_source, _)| tag_source != leading_tag_source);
-                if let Some(index) = first_mismatch {
-                    templates_with_tags.truncate(index);
-                }
-            }
-
-            templates_with_tags
+        let Some(inventory) = inventory else {
+            return Task::ready(Vec::new());
+        };
+        let language = Some(language.clone());
+        inventory.update(cx, |inventory, cx| {
+            inventory.list_tasks(buffer, language, worktree_id, cx)
         })
+    }
+
+    fn templates_with_tags(
+        listed_tasks: &[(TaskSourceKind, TaskTemplate)],
+        tags: &[RunnableTag],
+    ) -> Vec<(TaskSourceKind, TaskTemplate)> {
+        let mut templates_with_tags = tags
+            .iter()
+            .flat_map(|RunnableTag(tag)| {
+                listed_tasks.iter().filter(move |(_, template)| {
+                    template.tags.iter().any(|source_tag| source_tag == tag)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        templates_with_tags.sort_by_key(|(kind, _)| kind.to_owned());
+
+        if let Some((leading_tag_source, _)) = templates_with_tags.first() {
+            // Strongest source wins; if we have worktree tag binding, prefer that to
+            // global and language bindings;
+            // if we have a global binding, prefer that to language binding.
+            let first_mismatch = templates_with_tags
+                .iter()
+                .position(|(tag_source, _)| tag_source != leading_tag_source);
+            if let Some(index) = first_mismatch {
+                templates_with_tags.truncate(index);
+            }
+        }
+
+        templates_with_tags
     }
 
     fn find_closest_task(
@@ -706,12 +871,13 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{sync::Arc, time::Duration};
 
     use futures::StreamExt as _;
     use gpui::{AppContext as _, Entity, Task, TestAppContext};
     use indoc::indoc;
-    use language::{ContextProvider, FakeLspAdapter};
+    use language::{ContextProvider, FakeLspAdapter, markdown_lang};
     use languages::rust_lang;
     use lsp::LanguageServerName;
     use multi_buffer::{MultiBuffer, PathKey};
@@ -780,6 +946,26 @@ mod tests {
 
         fn lsp_task_source(&self) -> Option<LanguageServerName> {
             Some(LanguageServerName::new_static(FAKE_LSP_NAME))
+        }
+    }
+
+    struct PerFileContextProvider(&'static [&'static str], Arc<AtomicUsize>);
+
+    impl ContextProvider for PerFileContextProvider {
+        fn associated_tasks(
+            &self,
+            buffer: Option<Entity<language::Buffer>>,
+            cx: &gpui::App,
+        ) -> Task<Option<TaskTemplates>> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            let file = buffer.unwrap().read(cx).file().unwrap().file_name(cx);
+            let templates = self.0.iter().map(|tag| TaskTemplate {
+                label: format!("{tag} {file}"),
+                command: "run".into(),
+                tags: vec![tag.to_string()],
+                ..TaskTemplate::default()
+            });
+            Task::ready(Some(TaskTemplates(templates.collect())))
         }
     }
 
@@ -962,6 +1148,78 @@ mod tests {
                 (buffer_1_id, test_one_row, vec!["Run test".to_string()]),
             ],
             "first.rs runnables should survive an edit to second.rs"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_runnables_use_tasks_of_their_buffer_and_language(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+
+        let text = "# Heading\n\n```rust\nfn main() {}\n#[test]\nfn test_one() {}\n```\n";
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "a.md": text, "b.md": text }))
+            .await;
+
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        let listings = Arc::new(AtomicUsize::new(0));
+        let rust_tasks = PerFileContextProvider(&["rust-main", "rust-test"], listings.clone());
+        language_registry.add(Arc::new(
+            Arc::try_unwrap(rust_lang())
+                .unwrap()
+                .with_context_provider(Some(Arc::new(rust_tasks))),
+        ));
+        let markdown_tasks = PerFileContextProvider(&["md-heading"], listings.clone());
+        language_registry.add(Arc::new(
+            Arc::try_unwrap(markdown_lang())
+                .unwrap()
+                .with_runnable_query("((atx_heading) @run (#set! tag md-heading))")
+                .unwrap()
+                .with_context_provider(Some(Arc::new(markdown_tasks))),
+        ));
+
+        let multi_buffer = cx.new(|_| MultiBuffer::new(language::Capability::ReadWrite));
+        let mut expected = Vec::new();
+        for (index, file) in ["a.md", "b.md"].into_iter().enumerate() {
+            let path = format!("{}/{file}", path!("/project"));
+            let buffer = project
+                .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                .await
+                .unwrap();
+            let id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+            expected.extend([
+                (id, 0, vec![format!("md-heading {file}")]),
+                (id, 3, vec![format!("rust-main {file}")]),
+                (id, 5, vec![format!("rust-test {file}")]),
+            ]);
+            multi_buffer.update(cx, |multi_buffer, cx| {
+                let range = Point::new(0, 0)..buffer.read(cx).max_point();
+                let key = PathKey::sorted(index as u64);
+                multi_buffer.set_excerpts_for_path(key, buffer, [range], 0, cx);
+            });
+        }
+
+        let editor = cx.add_window(|window, cx| {
+            Editor::for_multibuffer(multi_buffer, Some(project.clone()), window, cx)
+        });
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.executor().run_until_parked();
+
+        let labels = editor.update(cx, |editor, _, _| collect_runnable_labels(editor));
+        assert_eq!(labels.unwrap(), expected);
+
+        listings.store(0, Ordering::Relaxed);
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.refresh_runnables(None, window, cx)
+            })
+            .unwrap();
+        cx.executor().advance_clock(UPDATE_DEBOUNCE);
+        cx.executor().run_until_parked();
+        assert_eq!(
+            listings.load(Ordering::Relaxed),
+            4,
+            "tasks should be listed once per buffer and language"
         );
     }
 

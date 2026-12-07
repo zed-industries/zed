@@ -193,7 +193,6 @@ impl Editor {
     pub(super) fn trigger_on_type_formatting(
         &self,
         input: String,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
         if input.chars().count() != 1 {
@@ -226,8 +225,9 @@ impl Editor {
                 push_to_lsp_host_history,
                 cx,
             )
-        });
-        Some(cx.spawn_in(window, async move |editor, cx| {
+        })?;
+
+        Some(cx.spawn(async move |editor, cx| {
             if let Some(transaction) = on_type_formatting.await? {
                 if push_to_client_history {
                     buffer.update(cx, |buffer, _| {
@@ -235,9 +235,11 @@ impl Editor {
                         buffer.finalize_last_transaction();
                     });
                 }
-                editor.update(cx, |editor, cx| {
-                    editor.refresh_document_highlights(cx);
-                })?;
+                editor
+                    .update(cx, |editor, cx| {
+                        editor.refresh_document_highlights(cx);
+                    })
+                    .ok();
             }
             Ok(())
         }))
@@ -384,6 +386,7 @@ impl Editor {
                         menu.initial_position.to_offset(&snapshot) == position.to_offset(&snapshot)
                     };
                     if position_matches {
+                        self.completion_tasks.clear();
                         return;
                     }
                 }
@@ -1140,7 +1143,7 @@ fn has_strong_snippet_prefix_match(
 
     languages.iter().any(|language| {
         snippet_store
-            .snippets_for(Some(language.lsp_id()), cx)
+            .snippets_for(Some(language.snippet_scope_id()), cx)
             .iter()
             .flat_map(|snippet| snippet.prefix.iter())
             .flat_map(|prefix| snippet_candidate_suffixes(prefix, &is_word_char))
@@ -1161,7 +1164,7 @@ fn snippet_completions(
     let scopes: Vec<_> = languages
         .iter()
         .filter_map(|language| {
-            let language_name = language.lsp_id();
+            let language_name = language.snippet_scope_id();
             let snippets = snippet_store.snippets_for(Some(language_name), cx);
 
             if snippets.is_empty() {
@@ -1347,7 +1350,6 @@ fn snippet_completions(
                                     replace: lsp_range,
                                 },
                             )),
-                            filter_text: Some(snippet.body.clone()),
                             sort_text: Some(char::MAX.to_string()),
                             ..lsp::CompletionItem::default()
                         }),

@@ -1,4 +1,5 @@
 #![cfg_attr(target_family = "wasm", no_main)]
+
 //! Example demonstrating GPUI's testing infrastructure.
 //!
 //! When run normally, this displays an interactive counter window.
@@ -6,6 +7,9 @@
 //!
 //! Run the app: cargo run -p gpui --example testing
 //! Run tests:   cargo test -p gpui --example testing --features test-support
+
+#[path = "example_support/fonts.rs"]
+mod example_support;
 
 use gpui::{
     App, Bounds, Context, FocusHandle, Focusable, Render, Task, Window, WindowBounds,
@@ -52,8 +56,9 @@ impl Counter {
     fn load(&self, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             // Simulate loading data (e.g., from disk or network)
-            this.update(cx, |counter, _| {
+            this.update(cx, |counter, cx| {
                 counter.count = 100;
+                cx.notify();
             })
             .ok();
         })
@@ -62,8 +67,9 @@ impl Counter {
     fn reload(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             // Simulate reloading data in the background
-            this.update(cx, |counter, _| {
+            this.update(cx, |counter, cx| {
                 counter.count += 50;
+                cx.notify();
             })
             .ok();
         })
@@ -179,6 +185,9 @@ impl Render for Counter {
 
 fn run_example() {
     application().run(|cx: &mut App| {
+        if !example_support::load_fonts(cx) {
+            return;
+        }
         cx.bind_keys([
             gpui::KeyBinding::new("up", Increment, Some("Counter")),
             gpui::KeyBinding::new("down", Decrement, Some("Counter")),
@@ -196,7 +205,7 @@ fn run_example() {
                 counter
             },
         )
-        .unwrap();
+        .detach_and_log_err(cx);
     });
 }
 
@@ -249,11 +258,11 @@ mod tests {
     /// Just like synchronous side effects, the window will be drawn after every "update*"
     /// call, so you can test render-dependent behavior.
     #[gpui::test]
-    fn test_counter_in_window(cx: &mut TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| cx.new(|cx| Counter::new(cx)))
-                .unwrap()
-        });
+    async fn test_counter_in_window(cx: &mut TestAppContext) {
+        let window = cx
+            .update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(Counter::new)))
+            .await
+            .unwrap();
 
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let counter = window.root(&mut cx).unwrap();
@@ -324,11 +333,11 @@ mod tests {
 
     /// GPUI also provides support for property testing, via the iterations flag
     #[gpui::test(iterations = 10)]
-    fn test_counter_random_operations(cx: &mut TestAppContext, mut rng: StdRng) {
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| cx.new(|cx| Counter::new(cx)))
-                .unwrap()
-        });
+    async fn test_counter_random_operations(cx: &mut TestAppContext, mut rng: StdRng) {
+        let window = cx
+            .update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(Counter::new)))
+            .await
+            .unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
 
         let counter = cx.new(|cx| Counter::new(cx));

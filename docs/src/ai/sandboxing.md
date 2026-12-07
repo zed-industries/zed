@@ -42,7 +42,7 @@ Sandboxing is supported, in some form, on all platforms. In order to sandbox a
 `terminal` tool call, the following is required:
 
 - On Linux, a runnable, non-setuid `bwrap` binary must be on the `$PATH`. See [Installing Bubblewrap](#installing-bubblewrap).
-- On Windows, WSL must be available.
+- On Windows, Windows 11 with Process Security Environment support: version 24H2, 25H2, or 26H1 with the August 2026 update or later, or 26H2 with the September 2026 update or later. See [Windows](#windows).
 
 There are no extra requirements on MacOS.
 
@@ -59,7 +59,7 @@ By default, sandboxed Zed Agent tool actions have these restrictions:
 | Git metadata        | `.git` directories and linked worktree Git metadata remain readable but are not writable while sandboxed.                                                                              |
 | Temporary files     | Terminal commands receive a writable temporary location. The exact behavior differs by platform.                                                                                       |
 | Other writes        | Writes outside the default writable locations are blocked unless you approve a broader sandbox request.                                                                                |
-| Outbound networking | Network access is blocked unless you approve a host-specific or unrestricted network sandbox request. Host-specific enforcement is not available on every platform.                    |
+| Outbound networking | Network access is blocked unless you approve a host-specific or unrestricted network sandbox request.                                                                                  |
 | Local IPC sockets   | Sandboxed commands cannot open Unix-domain sockets (for example, to the desktop session bus or a container daemon), which could otherwise be used to run commands outside the sandbox. |
 
 ## How much can I trust the sandbox? {#trust}
@@ -74,8 +74,9 @@ could allow privilege escalation - for example, allow an agent to write to a
 file that it should only have read access to.
 
 Sandboxing also only applies the restrictions that the user requested. If an
-agent requests write access to your home directory, sandboxing will (and
-should!) do nothing to prevent an agent adding a malicious key to `$HOME/.ssh`.
+agent requests write access to your home directory, sandboxing will not (and
+should not!) do anything to prevent an agent adding a malicious key to
+`$HOME/.ssh`.
 
 Be careful with what you grant the agent. At any point in time, you can view the
 state of the sandbox by hovering the padlock icon in the top right of the
@@ -227,6 +228,12 @@ after host-specific network access is approved.
 If Bubblewrap is unavailable or cannot create a sandbox in the current environment, Zed may run the command without the OS
 sandbox and show a warning in the tool output.
 
+> **Warning**: On Linux and Windows, restrictions on filesystem objects are
+> determined at _sandbox creation time_. Among other things, this means that an
+> agent given access to a non-Git-repo directory `/foo` could create
+> `/foo/.git`. See [How much can I trust the sandbox?](#trust) for more
+> information on the implications of this.
+
 #### Installing Bubblewrap {#installing-bubblewrap}
 
 Zed needs a runnable, non-setuid `bwrap` binary on your `$PATH`. Installing
@@ -244,8 +251,6 @@ being phased out for security concerns, and so Zed's sandbox _explicitly rejects
 setuid `bwrap` binaries_.
 
 ##### Ubuntu-specific requirements {#installing-bubblewrap-ubuntu}
-
-> **Note:** The following does not affect Ubuntu on WSL.
 
 Bubblewrap relies on a Linux kernel feature known as "namespaces". Unprivileged
 users on many systems can create namespaces, but historically, this feature has
@@ -277,24 +282,26 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 
 ### Windows {#windows}
 
-On Windows, Zed Agent sandboxing is supported only when the agent action runs inside WSL.
+On Windows, Zed runs sandboxed terminal commands in a Windows AppContainer.
+Windows 10 isn't supported; see [Requirements](#requirements). If the sandbox can't be created, Zed asks whether to run
+the command without it.
 
-Zed uses the Linux Bubblewrap sandbox inside WSL because WSL provides the Linux process and filesystem primitives that
-Bubblewrap needs. Native Windows processes do not currently have the same sandbox integration in Zed, so a native Windows
-command cannot be confined by Zed Agent's OS sandbox in the same way.
+Sandboxed terminal commands:
 
-When running inside WSL, the Linux sandboxing behavior applies, including the requirement that `bwrap` not be setuid-root:
+- run in PowerShell rather than Git Bash, and so do commands you approve to run unsandboxed
+- can read the filesystem on local drives
+- can write inside open project directories, except protected Git metadata
+- can write to a per-command temporary directory exposed through `%TEMP%` and `%TMP%`, which is removed when the command finishes
+- can read protected Git metadata
+- cannot write protected Git metadata, even if you approve broader write access
+- cannot write elsewhere unless you approve additional paths or broader write access
+- cannot reach the network unless you approve network access
 
-- filesystem isolation is provided by Bubblewrap
-- protected Git metadata contents remain readable, but writes are blocked
-- `/tmp` is temporary for sandboxed terminal calls
-- network access is all-or-nothing rather than host-specific, so host-specific network requests are rejected and the agent must request unrestricted network access when network access is needed
+When host-specific network access is approved on Windows, Zed uses an HTTP/HTTPS proxy so access can be limited to
+approved hosts. The proxy is set through the proxy environment variables and as the command's WinHTTP proxy. Tools that
+honor neither may need the proxy configured explicitly.
 
-If WSL is not installed, or if you choose to run a command without the sandbox, Zed falls back to the standard terminal
-behavior of running in your native shell. It selects the shell using the usual preference order: a bash (scoop's bash or
-Git Bash) when one is installed, otherwise PowerShell, and finally `cmd.exe`. Because the command then runs against native
-Windows paths instead of WSL's Linux filesystem, path conventions change accordingly (for example `C:\...` or `/c/...`
-rather than WSL's `/mnt/c/...`), so a command written for the sandboxed WSL shell may behave differently.
+Some programs aren't yet compatible with AppContainer and have to run without the sandbox.
 
 ## Choosing What to Approve {#choosing-what-to-approve}
 

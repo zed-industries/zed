@@ -73,7 +73,7 @@ impl VisualTestAppContext {
 
         let http_client = http_client::FakeHttpClient::with_404_response();
 
-        let mut app = App::new_app(platform.clone(), asset_source, http_client);
+        let app = App::new_app(platform.clone(), asset_source, http_client);
         app.borrow_mut().mode = GpuiMode::test();
 
         Self {
@@ -107,7 +107,7 @@ impl VisualTestAppContext {
         };
 
         let mut cx = self.app.borrow_mut();
-        cx.open_window(
+        cx.open_window_sync(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: false,
@@ -223,8 +223,9 @@ impl VisualTestAppContext {
     ///
     /// Keystrokes are specified as a space-separated string, e.g., "cmd-p escape".
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
+        let os = self.app.borrow().platform_info().os;
         for keystroke_text in keystrokes.split_whitespace() {
-            let keystroke = Keystroke::parse(keystroke_text)
+            let keystroke = Keystroke::parse_with_os(keystroke_text, os)
                 .unwrap_or_else(|_| panic!("Invalid keystroke: {}", keystroke_text));
             self.dispatch_keystroke(window, keystroke);
         }

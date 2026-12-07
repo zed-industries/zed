@@ -7,16 +7,12 @@ use editor::{MultiBufferOffset, RowHighlightOptions, SelectionEffects};
 use fuzzy_nucleo::StringMatch;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    ParentElement, Point, Rems, Render, Styled, StyledText, Task, TextStyle, WeakEntity, Window,
-    div, rems,
+    ParentElement, Point, Rems, Render, Styled, StyledText, Task, WeakEntity, Window, div, rems,
 };
 use language::{OffsetRangeExt, Outline, OutlineItem, OutlineSearchEntry};
 use picker::{MatchLocation, Picker, PickerDelegate, PreviewUpdate};
-use settings::Settings;
 use theme::ActiveTheme;
-use theme_settings::ThemeSettings;
-use ui::{ListItem, ListItemSpacing, prelude::*};
-use util::ResultExt;
+use ui::{ListItem, ListItemSpacing, prelude::*, utils::buffer_text_style};
 use workspace::{DismissDecision, ModalView};
 
 pub fn init(cx: &mut App) {
@@ -291,6 +287,10 @@ impl PickerDelegate for OutlineViewDelegate {
         ix < self.matches.len()
     }
 
+    fn select_on_hover(&self) -> bool {
+        false
+    }
+
     fn set_selected_index(
         &mut self,
         ix: usize,
@@ -418,7 +418,7 @@ impl PickerDelegate for OutlineViewDelegate {
                 .next();
             if let Some((rows, _)) = highlight {
                 active_editor.change_selections(
-                    SelectionEffects::scroll(Autoscroll::center()),
+                    SelectionEffects::scroll(Autoscroll::center()).unfold(),
                     window,
                     cx,
                     |s| s.select_ranges([rows.start..rows.start]),
@@ -434,7 +434,7 @@ impl PickerDelegate for OutlineViewDelegate {
     fn dismissed(&mut self, window: &mut Window, cx: &mut Context<Picker<OutlineViewDelegate>>) {
         self.outline_view
             .update(cx, |_, cx| cx.emit(DismissEvent))
-            .log_err();
+            .ok();
         self.restore_active_editor(window, cx);
     }
 
@@ -456,6 +456,9 @@ impl PickerDelegate for OutlineViewDelegate {
                 .toggle_state(selected)
                 .child(
                     div()
+                        .when(ix == 1, |row| {
+                            row.debug_selector(|| "outline-second-item".into())
+                        })
                         .text_ui(cx)
                         .pl(rems(outline_item.depth as f32))
                         .child(render_item(outline_item, ranges, cx)),
@@ -464,11 +467,11 @@ impl PickerDelegate for OutlineViewDelegate {
     }
 }
 
-pub fn render_item<T>(
+pub fn render_item<T, M: IntoIterator<Item = Range<usize>>>(
     outline_item: &OutlineItem<T>,
-    match_ranges: impl IntoIterator<Item = Range<usize>>,
+    match_ranges: M,
     cx: &App,
-) -> StyledText {
+) -> impl IntoElement + use<T, M> {
     let highlight_style = HighlightStyle {
         background_color: Some(cx.theme().colors().text_accent.alpha(0.3)),
         ..Default::default()
@@ -477,27 +480,16 @@ pub fn render_item<T>(
         .into_iter()
         .map(|range| (range, highlight_style));
 
-    let settings = ThemeSettings::get_global(cx);
-
-    // TODO: We probably shouldn't need to build a whole new text style here
-    // but I'm not sure how to get the current one and modify it.
-    // Before this change TextStyle::default() was used here, which was giving us the wrong font and text color.
-    let text_style = TextStyle {
-        color: cx.theme().colors().text,
-        font_family: settings.buffer_font.family.clone(),
-        font_features: settings.buffer_font.features.clone(),
-        font_fallbacks: settings.buffer_font.fallbacks.clone(),
-        font_size: settings.buffer_font_size(cx).into(),
-        font_weight: settings.buffer_font.weight,
-        line_height: relative(1.),
-        ..Default::default()
-    };
+    let text_style = buffer_text_style(cx);
+    let buffer_font_size = text_style.font_size;
     let highlights = gpui::combine_highlights(
         custom_highlights,
         outline_item.highlight_ranges.iter().cloned(),
     );
 
-    StyledText::new(outline_item.text.clone()).with_default_highlights(&text_style, highlights)
+    div().text_size(buffer_font_size).child(
+        StyledText::new(outline_item.text.clone()).with_default_highlights(&text_style, highlights),
+    )
 }
 
 #[cfg(test)]
@@ -506,7 +498,7 @@ mod tests {
 
     use super::*;
     use futures::stream::StreamExt as _;
-    use gpui::{TestAppContext, UpdateGlobal, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, UpdateGlobal, VisualTestContext};
     use indoc::indoc;
     use language::FakeLspAdapter;
     use project::{FakeFs, Project};
@@ -585,6 +577,19 @@ mod tests {
             "Initially opened outline view should have no highlights"
         );
         assert_single_caret_at_row(&editor, 0, cx);
+
+        let second_row = cx
+            .debug_bounds("outline-second-item")
+            .expect("second outline row should be rendered");
+        cx.simulate_mouse_move(second_row.center(), None, Modifiers::none());
+        assert_eq!(
+            highlighted_display_rows(&editor, cx),
+            Vec::<u32>::new(),
+            "Hovering an outline row should not highlight it in the editor"
+        );
+        outline_view.read_with(cx, |outline_view, _| {
+            assert_eq!(outline_view.delegate.selected_index(), 0);
+        });
 
         cx.dispatch_action(menu::Confirm);
         // Ensures that outline still goes to entry even if no queries have been made

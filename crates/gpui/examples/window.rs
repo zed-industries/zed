@@ -1,5 +1,8 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
+#[path = "example_support/fonts.rs"]
+mod example_support;
+
 use gpui::{
     App, Bounds, Context, KeyBinding, PromptButton, PromptLevel, Window, WindowBounds, WindowKind,
     WindowOptions, actions, div, prelude::*, px, rgb, size,
@@ -78,7 +81,7 @@ impl Render for SubWindow {
                                     })
                                 },
                             )
-                            .unwrap();
+                            .detach_and_log_err(cx);
                         }))
                     })
                     .child(button("Close", |window, _| {
@@ -117,7 +120,7 @@ impl Render for WindowDemo {
                         })
                     },
                 )
-                .unwrap();
+                .detach_and_log_err(cx);
             }))
             .child(button("Popup", move |_, cx| {
                 cx.open_window(
@@ -133,7 +136,7 @@ impl Render for WindowDemo {
                         })
                     },
                 )
-                .unwrap();
+                .detach_and_log_err(cx);
             }))
             .child(button("Floating", move |_, cx| {
                 cx.open_window(
@@ -149,7 +152,7 @@ impl Render for WindowDemo {
                         })
                     },
                 )
-                .unwrap();
+                .detach_and_log_err(cx);
             }))
             .child(button("Dialog", move |_, cx| {
                 cx.open_window(
@@ -165,7 +168,7 @@ impl Render for WindowDemo {
                         })
                     },
                 )
-                .unwrap();
+                .detach_and_log_err(cx);
             }))
             .child(button("Custom Titlebar", move |_, cx| {
                 cx.open_window(
@@ -181,7 +184,7 @@ impl Render for WindowDemo {
                         })
                     },
                 )
-                .unwrap();
+                .detach_and_log_err(cx);
             }))
             .child(button("Invisible", move |_, cx| {
                 cx.open_window(
@@ -197,7 +200,7 @@ impl Render for WindowDemo {
                         })
                     },
                 )
-                .unwrap();
+                .detach_and_log_err(cx);
             }))
             .child(button("Unmovable", move |_, cx| {
                 cx.open_window(
@@ -214,7 +217,7 @@ impl Render for WindowDemo {
                         })
                     },
                 )
-                .unwrap();
+                .detach_and_log_err(cx);
             }))
             .child(button("Unresizable", move |_, cx| {
                 cx.open_window(
@@ -230,7 +233,7 @@ impl Render for WindowDemo {
                         })
                     },
                 )
-                .unwrap();
+                .detach_and_log_err(cx);
             }))
             .child(button("Unminimizable", move |_, cx| {
                 cx.open_window(
@@ -246,7 +249,7 @@ impl Render for WindowDemo {
                         })
                     },
                 )
-                .unwrap();
+                .detach_and_log_err(cx);
             }))
             .child(button("Hide Application", |window, cx| {
                 cx.hide();
@@ -310,6 +313,9 @@ actions!(window, [Quit]);
 
 fn run_example() {
     application().run(|cx: &mut App| {
+        if !example_support::load_fonts(cx) {
+            return;
+        }
         let bounds = Bounds::centered(None, size(px(800.0), px(600.0)), cx);
 
         cx.open_window(
@@ -328,7 +334,7 @@ fn run_example() {
                 })
             },
         )
-        .unwrap();
+        .detach_and_log_err(cx);
 
         cx.activate(true);
         cx.on_action(|_: &Quit, cx| cx.quit());

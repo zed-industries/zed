@@ -3,20 +3,22 @@ use anyhow::{Result, anyhow};
 use client::{
     Client, RefreshLlmTokenListener, TelemetrySettings, UserStore, global_llm_token, zed_urls,
 };
-use cloud_api_client::LlmApiToken;
+use cloud_api_client::{ClientApiError, LlmApiToken};
 use cloud_api_types::OrganizationId;
 use cloud_api_types::Plan;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use gpui::{AnyElement, App, AppContext, Context, Entity, Subscription, Task, TaskExt};
+
+use gpui::{AnyElement, App, AppContext, AsyncApp, Context, Entity, Subscription, Task, TaskExt};
 use language_model::{
-    AuthenticateError, FastModeConfirmation, IconOrSvg, InlineDescription, LanguageModel,
-    LanguageModelProvider, LanguageModelProviderId, LanguageModelProviderName,
-    LanguageModelProviderState, ProviderSettingsView, ZED_CLOUD_PROVIDER_ID,
-    ZED_CLOUD_PROVIDER_NAME,
+    AuthenticateError, CompactionResult, FastModeConfirmation, IconOrSvg, InlineDescription,
+    LanguageModel, LanguageModelClient, LanguageModelCompletionError,
+    LanguageModelCompletionStream, LanguageModelProvider, LanguageModelProviderId,
+    LanguageModelProviderName, LanguageModelProviderState, LanguageModelRequest,
+    ProviderSettingsView, ZED_CLOUD_PROVIDER_ID, ZED_CLOUD_PROVIDER_NAME,
 };
-use language_models_cloud::{CloudLlmTokenProvider, CloudModelProvider};
+use language_models_cloud::{CloudLlmTokenProvider, CloudModelProvider, language_model};
 use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 use release_channel::AppVersion;
 
@@ -51,12 +53,11 @@ impl CloudLlmTokenProvider for ClientTokenProvider {
     fn cached_token(
         &self,
         organization_id: Self::AuthContext,
-    ) -> BoxFuture<'static, Result<String>> {
+    ) -> BoxFuture<'static, Result<String, ClientApiError>> {
         let client = self.client.clone();
         let llm_api_token = self.llm_api_token.clone();
         Box::pin(async move {
-            let organization_id =
-                organization_id.ok_or_else(|| anyhow!("No organization selected."))?;
+            let organization_id = organization_id.ok_or(ClientApiError::NotSignedIn)?;
             client
                 .cached_llm_token(&llm_api_token, organization_id)
                 .await
@@ -66,12 +67,11 @@ impl CloudLlmTokenProvider for ClientTokenProvider {
     fn refresh_token(
         &self,
         organization_id: Self::AuthContext,
-    ) -> BoxFuture<'static, Result<String>> {
+    ) -> BoxFuture<'static, Result<String, ClientApiError>> {
         let client = self.client.clone();
         let llm_api_token = self.llm_api_token.clone();
         Box::pin(async move {
-            let organization_id =
-                organization_id.ok_or_else(|| anyhow!("No organization selected."))?;
+            let organization_id = organization_id.ok_or(ClientApiError::NotSignedIn)?;
             client
                 .refresh_llm_token(&llm_api_token, organization_id)
                 .await
@@ -206,6 +206,15 @@ impl State {
     }
 
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
+        // Listing models requires an LLM token, which the Free plan doesn't include.
+        if self.user_store.read(cx).is_on_free_plan() {
+            self.provider.update(cx, |provider, cx| {
+                provider.clear_models();
+                cx.notify();
+            });
+            return;
+        }
+
         self.provider.update(cx, |provider, cx| {
             provider.refresh_models(cx).detach_and_log_err(cx);
         });
@@ -241,7 +250,7 @@ impl CloudLanguageModelProvider {
         let maintain_client_status = cx.spawn(async move |cx| {
             while let Some(status) = status_rx.next().await {
                 if let Some(this) = state_ref.upgrade() {
-                    _ = this.update(cx, |this, cx| {
+                    this.update(cx, |this, cx| {
                         if this.status != status {
                             this.status = status;
                             if status.is_signed_out() {
@@ -287,37 +296,35 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
         IconOrSvg::Icon(IconName::AiZed)
     }
 
-    fn default_model(&self, cx: &App) -> Option<Arc<dyn LanguageModel>> {
+    fn default_model(&self, cx: &App) -> Option<LanguageModel> {
         let state = self.state.read(cx);
         let provider = state.provider.read(cx);
-        let model = provider.default_model()?;
-        Some(provider.create_model(model))
+        Some(language_model(provider.default_model()?))
     }
 
-    fn default_fast_model(&self, cx: &App) -> Option<Arc<dyn LanguageModel>> {
+    fn default_fast_model(&self, cx: &App) -> Option<LanguageModel> {
         let state = self.state.read(cx);
         let provider = state.provider.read(cx);
-        let model = provider.default_fast_model()?;
-        Some(provider.create_model(model))
+        Some(language_model(provider.default_fast_model()?))
     }
 
-    fn recommended_models(&self, cx: &App) -> Vec<Arc<dyn LanguageModel>> {
+    fn recommended_models(&self, cx: &App) -> Vec<LanguageModel> {
         let state = self.state.read(cx);
         let provider = state.provider.read(cx);
         provider
             .recommended_models()
             .iter()
-            .map(|model| provider.create_model(model))
+            .map(|model| language_model(model))
             .collect()
     }
 
-    fn provided_models(&self, cx: &App) -> Vec<Arc<dyn LanguageModel>> {
+    fn provided_models(&self, cx: &App) -> Vec<LanguageModel> {
         let state = self.state.read(cx);
         let provider = state.provider.read(cx);
         provider
             .models()
             .iter()
-            .map(|model| provider.create_model(model))
+            .map(|model| language_model(model))
             .collect()
     }
 
@@ -385,7 +392,7 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
                 Some(Plan::ZedStudent) => Some("Subscribed to Student".into()),
                 Some(Plan::ZedBusiness) => Some("Subscribed to Business".into()),
                 Some(Plan::ZedVip) => Some("Subscribed to VIP".into()),
-                Some(Plan::ZedFree) | None => None,
+                Some(Plan::ZedFree | Plan::DeltaTrial | Plan::DeltaPayAsYouGo) | None => None,
             }
         };
 
@@ -425,6 +432,54 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
     }
 }
 
+impl LanguageModelClient for CloudLanguageModelProvider {
+    fn stream_completion(
+        &self,
+        model: &LanguageModel,
+        request: LanguageModelRequest,
+        cx: &AsyncApp,
+    ) -> BoxFuture<'static, Result<LanguageModelCompletionStream, LanguageModelCompletionError>>
+    {
+        cx.update(|cx| {
+            self.state
+                .read(cx)
+                .provider
+                .read(cx)
+                .stream_completion(model, request, cx)
+        })
+    }
+
+    fn count_input_tokens(
+        &self,
+        model: &LanguageModel,
+        request: LanguageModelRequest,
+        cx: &AsyncApp,
+    ) -> BoxFuture<'static, Result<Option<u64>, LanguageModelCompletionError>> {
+        cx.update(|cx| {
+            self.state
+                .read(cx)
+                .provider
+                .read(cx)
+                .count_input_tokens(model, request, cx)
+        })
+    }
+
+    fn compact(
+        &self,
+        model: &LanguageModel,
+        request: LanguageModelRequest,
+        cx: &AsyncApp,
+    ) -> BoxFuture<'static, Result<CompactionResult, LanguageModelCompletionError>> {
+        cx.update(|cx| {
+            self.state
+                .read(cx)
+                .provider
+                .read(cx)
+                .compact(model, request, cx)
+        })
+    }
+}
+
 #[derive(IntoElement, RegisterComponent)]
 struct ZedAiConfiguration {
     is_connected: bool,
@@ -434,6 +489,40 @@ struct ZedAiConfiguration {
     account_too_young: bool,
     compact: bool,
     sign_in_callback: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::*;
+
+    pub fn update_models(
+        provider: &CloudLanguageModelProvider,
+        response: cloud_llm_client::ListModelsResponse,
+        cx: &mut App,
+    ) {
+        provider
+            .state
+            .read(cx)
+            .provider
+            .clone()
+            .update(cx, |provider, cx| {
+                provider.update_models(response);
+                cx.notify();
+            });
+    }
+
+    pub fn young_account_configuration() -> AnyElement {
+        ZedAiConfiguration {
+            is_connected: true,
+            plan: Some(Plan::ZedBusiness),
+            is_zed_model_provider_enabled: true,
+            eligible_for_trial: false,
+            account_too_young: true,
+            compact: true,
+            sign_in_callback: Arc::new(|_, _| {}),
+        }
+        .into_any_element()
+    }
 }
 
 fn zed_ai_description(
@@ -450,9 +539,11 @@ fn zed_ai_description(
         Some(Plan::ZedPro) => {
             "You have access to Zed's hosted models through your Pro subscription."
         }
-        Some(Plan::ZedProTrial) => "You have access to Zed's hosted models through your Pro trial.",
+        Some(Plan::ZedProTrial) => {
+            "Your Pro trial includes $5 of GPT Luna and unlimited edit predictions for 14 days from trial start."
+        }
         Some(Plan::ZedStudent) => {
-            "You have access to Zed's hosted models through your Student subscription."
+            "Your Student subscription includes hosted AI access to GPT Luna."
         }
         Some(Plan::ZedBusiness) => {
             if is_zed_model_provider_enabled {
@@ -464,9 +555,12 @@ fn zed_ai_description(
         Some(Plan::ZedVip) => {
             "You have access to Zed's hosted models through your VIP subscription."
         }
+        Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo) => {
+            "Your organization is on a Delta plan. Create a new organization to subscribe to Zed."
+        }
         Some(Plan::ZedFree) | None => {
             if eligible_for_trial {
-                "Subscribe for access to Zed's hosted models. Start with a 14 day free trial."
+                "Start a free trial with $5 of GPT Luna and unlimited edit predictions for 14 days from trial start."
             } else {
                 "Subscribe for access to Zed's hosted models."
             }
@@ -480,6 +574,7 @@ impl RenderOnce for ZedAiConfiguration {
             self.plan,
             Some(Plan::ZedPro | Plan::ZedStudent | Plan::ZedBusiness | Plan::ZedVip)
         );
+        let is_on_delta_plan = matches!(self.plan, Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo));
 
         let description = zed_ai_description(
             self.is_connected,
@@ -488,7 +583,7 @@ impl RenderOnce for ZedAiConfiguration {
             self.eligible_for_trial,
         );
 
-        let manage_subscription_buttons = if has_paid_plan {
+        let manage_subscription_buttons = if has_paid_plan || is_on_delta_plan {
             Button::new("manage_settings", "Manage Subscription")
                 .when(!self.compact, |this| {
                     this.full_width().label_size(LabelSize::Small)
@@ -498,7 +593,7 @@ impl RenderOnce for ZedAiConfiguration {
                 .on_click(|_, _, cx| cx.open_url(&zed_urls::account_url(cx)))
                 .into_any_element()
         } else if self.plan.is_none() || self.eligible_for_trial {
-            Button::new("start_trial", "Start 14-day Free Pro Trial")
+            Button::new("start_trial", "Start Free Trial")
                 .when(!self.compact, |this| {
                     this.full_width().label_size(LabelSize::Small)
                 })
@@ -538,7 +633,10 @@ impl RenderOnce for ZedAiConfiguration {
 
         v_flex()
             .gap_2()
-            .when(!self.compact, |this| this.w_full())
+            .debug_selector(|| "zed-ai-configuration".into())
+            .when(!self.compact || self.account_too_young, |this| {
+                this.w_full()
+            })
             .map(|this| {
                 if self.account_too_young {
                     this.child(YoungAccountBanner).child(
@@ -738,6 +836,66 @@ mod tests {
             is_disabled: false,
             disabled_reason: None,
         }
+    }
+
+    #[gpui::test]
+    async fn free_plan_does_not_obtain_llm_token(cx: &mut TestAppContext) {
+        let (client, user_store, provider) = cx.update(init_test);
+        // Let the user store process the initial signed-out status, which clears organizations.
+        cx.executor().run_until_parked();
+        client
+            .cloud_client()
+            .set_credentials(TEST_USER_ID as u32, "token".into());
+
+        let llm_token_requests = Arc::new(AtomicUsize::new(0));
+        client.http_client().as_fake().replace_handler({
+            let llm_token_requests = llm_token_requests.clone();
+            move |old_handler, request| {
+                if request.method() == Method::POST && request.uri().path() == "/client/llm_tokens"
+                {
+                    llm_token_requests.fetch_add(1, Ordering::SeqCst);
+                }
+                old_handler(request)
+            }
+        });
+
+        let select_organization = |cx: &mut TestAppContext| {
+            user_store.update(cx, |user_store, cx| {
+                user_store.set_current_organization_configuration_for_test(
+                    Arc::new(cloud_api_types::Organization {
+                        id: OrganizationId("org".into()),
+                        name: "Organization".into(),
+                        is_personal: true,
+                        ui_permissions: Default::default(),
+                    }),
+                    cloud_api_types::OrganizationConfiguration {
+                        is_zed_model_provider_enabled: true,
+                        is_agent_thread_feedback_enabled: true,
+                        is_collaboration_enabled: true,
+                        edit_prediction: cloud_api_types::OrganizationEditPredictionConfiguration {
+                            is_enabled: true,
+                            is_feedback_enabled: true,
+                        },
+                    },
+                    cx,
+                );
+            });
+            provider
+                .state
+                .update(cx, |state, cx| state.refresh_models(cx));
+            cx.executor().run_until_parked();
+        };
+
+        select_organization(cx);
+        assert!(llm_token_requests.load(Ordering::SeqCst) > 0);
+
+        user_store.update(cx, |user_store, cx| {
+            user_store.set_current_organization_plan_for_test(Plan::ZedFree, cx);
+        });
+        llm_token_requests.store(0, Ordering::SeqCst);
+
+        select_organization(cx);
+        assert_eq!(llm_token_requests.load(Ordering::SeqCst), 0);
     }
 
     #[gpui::test]

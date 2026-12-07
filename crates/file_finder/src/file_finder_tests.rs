@@ -1,17 +1,19 @@
 use std::{future::IntoFuture, path::Path, time::Duration};
 
 use super::*;
-use editor::Editor;
+use editor::{Editor, SelectionEffects};
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use menu::{Cancel, Confirm, SelectNext, SelectPrevious};
 use pretty_assertions::{assert_eq, assert_matches};
 use project::{FS_WATCH_LATENCY, RemoveOptions};
+use remote::RemoteClient;
+use remote_server::{HeadlessAppState, HeadlessProject};
 use serde_json::json;
-use settings::SettingsStore;
+use settings::{SettingsStore, SplicingVec};
 use util::{path, rel_path::rel_path};
 use workspace::{
-    AppState, CloseActiveItem, Item, MultiWorkspace, OpenOptions, ToggleFileFinder, Workspace,
-    open_paths,
+    AppState, CloseActiveItem, Item, MultiWorkspace, OpenOptions, OpenVisible, ToggleFileFinder,
+    Workspace, invalid_item_view::InvalidItemView, open_paths,
 };
 
 #[ctor::ctor(unsafe)]
@@ -399,18 +401,499 @@ async fn test_absolute_paths(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_exact_excluded_paths(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_exclusions = Some(SplicingVec::from(vec![
+                    "**/docs".to_string(),
+                    "**/.DS_Store".to_string(),
+                    "**/a".to_string(),
+                    "**/b".to_string(),
+                ]));
+            });
+        });
+    });
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({
+                "docs": { "spec.json": "first\nsecond\nthird" },
+                ".DS_Store": "metadata",
+                "a": { "config.json": "excluded" },
+                "config.json": "root",
+            }),
+        )
+        .await;
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (picker, workspace, cx) = build_find_picker(project.clone(), cx);
+
+    for query in [
+        "spec.json",
+        "docs/sp",
+        "docs/missing.json",
+        "./b/config.json",
+        ".\\b/config.json",
+        "a/missing.json",
+    ] {
+        assert_eq!(
+            search_file_paths(&picker, query, cx).await,
+            vec![None],
+            "query: {query}"
+        );
+    }
+    for query in ["docs/", "a/", "b/"] {
+        assert_eq!(search_file_paths(&picker, query, cx).await, Vec::new());
+    }
+    for (query, expected_path) in [
+        (path!("/root/docs/spec.json"), path!("/root/docs/spec.json")),
+        (path!("/root/.DS_Store"), path!("/root/.DS_Store")),
+        ("docs/spec.json", path!("/root/docs/spec.json")),
+        ("./docs/spec.json", path!("/root/docs/spec.json")),
+        (".\\docs/spec.json", path!("/root/docs/spec.json")),
+        ("a/config.json", path!("/root/a/config.json")),
+        ("./a/config.json", path!("/root/a/config.json")),
+        ("b/config.json", path!("/root/config.json")),
+        ("b\\config.json", path!("/root/config.json")),
+        ("docs/spec.json:2:3", path!("/root/docs/spec.json")),
+    ] {
+        assert_eq!(
+            search_file_paths(&picker, query, cx).await,
+            vec![Some(PathBuf::from(expected_path))],
+            "query: {query}"
+        );
+    }
+    cx.dispatch_action(Confirm);
+    cx.read(|cx| {
+        let editor = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
+        assert_eq!(editor.read(cx).text(cx), "first\nsecond\nthird");
+        let worktree = project.read(cx).visible_worktrees(cx).next().unwrap();
+        assert!(
+            worktree
+                .read(cx)
+                .entry_for_path(rel_path("docs/spec.json"))
+                .is_none()
+        );
+    });
+
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/other"),
+            json!({
+                "docs": { "spec.json": "other" },
+            }),
+        )
+        .await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/other"), true, cx)
+        })
+        .await
+        .unwrap();
+    let picker = open_file_picker(&workspace, cx);
+    assert_eq!(
+        search_file_paths(&picker, "other/docs/spec.json", cx).await,
+        vec![Some(PathBuf::from(path!("/other/docs/spec.json")))]
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[gpui::test]
+async fn test_windows_local_absolute_path_outside_project(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    bind_default_keymap(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            r"C:\",
+            json!({ "project": {}, "outside": { "external.log": "first\nsecond" } }),
+        )
+        .await;
+    let project = Project::test(app_state.fs.clone(), [Path::new(r"C:\project")], cx).await;
+    let (picker, workspace, cx) = build_find_picker(project, cx);
+    assert_eq!(
+        search_file_paths(&picker, r"C:\outside\external.log:2:3", cx).await,
+        vec![Some(PathBuf::from(r"C:\outside\external.log"))]
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let editor = workspace
+        .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .expect("a Windows local absolute path should still open");
+    editor.update(cx, |editor, cx| {
+        assert_eq!(editor.text(cx), "first\nsecond");
+        assert_eq!(
+            editor
+                .selections
+                .newest::<Point>(&editor.display_snapshot(cx))
+                .head(),
+            Point::new(1, 2)
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_remote_unix_absolute_path_outside_project(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    cx.update(|cx| release_channel::init("0.0.0".parse().unwrap(), cx));
+    server_cx.update(|cx| release_channel::init("0.0.0".parse().unwrap(), cx));
+    let app_state = init_test(cx);
+    bind_default_keymap(cx);
+    let server_app_state = init_test(server_cx);
+    let external_path = "/tmp/file-finder-external.log";
+    server_app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            "/tmp",
+            json!({ "file-finder-external.log": "external log\nsecond line" }),
+        )
+        .await;
+
+    let (options, session, _) = RemoteClient::fake_server(cx, server_cx);
+    cx.update(|cx| remote::MockConnection::set_path_style(&options, PathStyle::Unix, cx));
+    server_cx.update(HeadlessProject::init);
+    let _headless_project = server_cx.new(|cx| {
+        HeadlessProject::new(
+            HeadlessAppState {
+                session,
+                fs: server_app_state.fs.clone(),
+                http_client: server_app_state.client.http_client(),
+                managed_resources: server_app_state.managed_resources.clone(),
+                languages: server_app_state.languages.clone(),
+                extension_host_proxy: Arc::default(),
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            cx,
+        )
+    });
+    let remote = RemoteClient::connect_mock(options, cx).await;
+    let project = cx.update(|cx| {
+        Project::init(&app_state.client, cx);
+        Project::remote(
+            remote,
+            app_state.client.clone(),
+            app_state.managed_resources.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            false,
+            cx,
+        )
+    });
+    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        let workspace =
+            cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx));
+        window.focus(&workspace.read(cx).focus_handle(cx), cx);
+        MultiWorkspace::new(workspace, window, cx)
+    });
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    let picker = open_file_picker(&workspace, cx);
+    assert_eq!(
+        search_file_paths(&picker, external_path, cx).await,
+        vec![Some(PathBuf::from(external_path))]
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let editor = workspace
+        .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .expect("the external remote file should open in the existing workspace");
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.text(cx), "external log\nsecond line")
+    });
+}
+
+#[gpui::test]
+async fn test_absolute_paths_outside_project(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    bind_default_keymap(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({
+                "project": {},
+                "outside": { ".DS_Store": "metadata", "文件.txt": "first\nsecond" },
+            }),
+        )
+        .await;
+    let project = Project::test(app_state.fs.clone(), [path!("/root/project").as_ref()], cx).await;
+    let (picker, workspace, cx) = build_find_picker(project.clone(), cx);
+
+    for query in [path!("/root/outside/missing.txt"), path!("/root/outside")] {
+        assert_eq!(search_file_paths(&picker, query, cx).await, Vec::new());
+    }
+    let positioned_path = format!("{}:2:3", path!("/root/outside/文件.txt"));
+    for (query, expected_path) in [
+        (
+            path!("/root/outside/.DS_Store"),
+            path!("/root/outside/.DS_Store"),
+        ),
+        (positioned_path.as_str(), path!("/root/outside/文件.txt")),
+    ] {
+        assert_eq!(
+            search_file_paths(&picker, query, cx).await,
+            vec![Some(PathBuf::from(expected_path))]
+        );
+        cx.read(|cx| assert_eq!(project.read(cx).visible_worktrees(cx).count(), 1));
+    }
+    cx.simulate_keystrokes("enter");
+    cx.read(|cx| assert!(workspace.read(cx).active_modal::<FileFinder>(cx).is_none()));
+    cx.update(|_, cx| {
+        let editor = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "first\nsecond");
+            assert_eq!(
+                editor
+                    .selections
+                    .newest::<Point>(&editor.display_snapshot(cx))
+                    .head(),
+                Point::new(1, 2)
+            );
+        });
+    });
+
+    let picker = open_file_picker(&workspace, cx);
+    assert_eq!(
+        search_file_paths(&picker, "", cx).await,
+        vec![Some(PathBuf::from(path!("/root/outside/文件.txt")))]
+    );
+    for query in [
+        path!("/root/outside/.DS_Store"),
+        path!("/root/outside/文件.txt"),
+    ] {
+        let paths = search_file_paths(&picker, query, cx).await;
+        let index = paths
+            .iter()
+            .position(|path| path.as_deref() == Some(Path::new(query)))
+            .unwrap();
+        picker.update_in(cx, |picker, window, cx| {
+            let (name, _) = picker.delegate.labels_for_match(
+                picker.delegate.matches.get(index).unwrap(),
+                window,
+                cx,
+            );
+            assert_eq!(
+                name.text(),
+                Path::new(query).file_name().unwrap().to_str().unwrap()
+            );
+            picker.delegate.toggle_item_selected(index, window, cx);
+        });
+    }
+    for query in [".DS_Store", "文件.txt"] {
+        assert_eq!(
+            search_file_paths(&picker, query, cx)
+                .await
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>(),
+            vec![
+                PathBuf::from(path!("/root/outside/.DS_Store")),
+                PathBuf::from(path!("/root/outside/文件.txt"))
+            ]
+        );
+    }
+    cx.dispatch_action(pane::SplitRight::default());
+    cx.read(|cx| {
+        let workspace = workspace.read(cx);
+        assert_eq!(workspace.panes().len(), 2);
+        assert_eq!(
+            workspace
+                .active_item_as::<Editor>(cx)
+                .unwrap()
+                .read(cx)
+                .title(cx),
+            "文件.txt"
+        );
+        let mut titles = workspace
+            .active_pane()
+            .read(cx)
+            .items()
+            .map(|item| item.downcast::<Editor>().unwrap().read(cx).title(cx))
+            .collect::<Vec<_>>();
+        titles.sort();
+        assert_eq!(titles, vec![".DS_Store", "文件.txt"]);
+    });
+
+    let picker = open_file_picker(&workspace, cx);
+    search_file_paths(&picker, ".DS_Store", cx).await;
+    picker.update_in(cx, |picker, window, cx| {
+        picker.delegate.toggle_item_selected(0, window, cx);
+    });
+    assert_eq!(
+        search_file_paths(&picker, path!("/root/outside/.DS_Store"), cx).await,
+        vec![Some(PathBuf::from(path!("/root/outside/.DS_Store")))]
+    );
+}
+
+#[gpui::test]
+async fn test_binary_absolute_path_history(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    bind_default_keymap(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({
+                "project": {
+                    "main.rs": "fn main() {}",
+                    "binary.dat": "\0".repeat(1024),
+                },
+                "outside": { ".DS_Store": "\0".repeat(1024) },
+            }),
+        )
+        .await;
+    let project = Project::test(app_state.fs.clone(), [path!("/root/project").as_ref()], cx).await;
+    let (picker, workspace, cx) = build_find_picker(project.clone(), cx);
+    let project_file = path!("/root/project/main.rs");
+    assert_eq!(
+        search_file_paths(&picker, "main.rs", cx).await,
+        vec![Some(PathBuf::from(project_file))]
+    );
+    cx.simulate_keystrokes("enter");
+    drop(picker);
+    let picker = open_file_picker(&workspace, cx);
+    let absolute_path = path!("/root/outside/.DS_Store");
+    let query = format!("{absolute_path}\n");
+    assert_eq!(
+        search_file_paths(&picker, &query, cx).await,
+        vec![Some(PathBuf::from(absolute_path))]
+    );
+    cx.simulate_keystrokes("enter");
+    cx.condition(&workspace, |workspace, cx| {
+        workspace.active_modal::<FileFinder>(cx).is_none()
+    })
+    .await;
+    drop(picker);
+    let (item, external_worktree_id) = cx.read(|cx| {
+        let workspace = workspace.read(cx);
+        let item = workspace.active_item_as::<InvalidItemView>(cx).unwrap();
+        assert_eq!(
+            item.read(cx).error.as_ref(),
+            "Binary files are not supported"
+        );
+        (
+            item.downgrade(),
+            item.read(cx).active_project_path(cx).unwrap().worktree_id,
+        )
+    });
+    let picker = open_file_picker(&workspace, cx);
+    assert_eq!(
+        search_file_paths(&picker, "", cx).await,
+        vec![
+            Some(PathBuf::from(absolute_path)),
+            Some(PathBuf::from(project_file)),
+        ]
+    );
+    assert_eq!(
+        search_file_paths(&picker, "main.rs", cx).await,
+        vec![Some(PathBuf::from(project_file))]
+    );
+    cx.simulate_keystrokes("escape");
+    drop(picker);
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.activate_item(0, true, true, window, cx);
+            });
+            workspace.clear_navigation_history(window, cx);
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.close_item_by_id(item.entity_id(), pane::SaveIntent::Close, window, cx)
+            })
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(item.upgrade().is_none());
+        assert!(
+            project
+                .read(cx)
+                .worktree_for_id(external_worktree_id, cx)
+                .is_none()
+        );
+    });
+    let picker = open_file_picker(&workspace, cx);
+    assert_eq!(
+        search_file_paths(&picker, "", cx).await,
+        vec![
+            Some(PathBuf::from(project_file)),
+            Some(PathBuf::from(absolute_path)),
+        ]
+    );
+    picker.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(1, None, false, window, cx);
+    });
+    cx.dispatch_action(pane::SplitRight::default());
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let workspace = workspace.read(cx);
+        assert_eq!(workspace.panes().len(), 2);
+        let reopened = workspace.active_item_as::<InvalidItemView>(cx).unwrap();
+        assert_ne!(reopened.entity_id(), item.entity_id());
+        assert_eq!(
+            reopened.read(cx).error.as_ref(),
+            "Binary files are not supported"
+        );
+    });
+    drop(picker);
+    let picker = open_file_picker(&workspace, cx);
+    let deleted_path = path!("/root/project/binary.dat");
+    assert_eq!(
+        search_file_paths(&picker, deleted_path, cx).await,
+        vec![Some(PathBuf::from(deleted_path))]
+    );
+    cx.simulate_keystrokes("enter");
+    drop(picker);
+    app_state
+        .fs
+        .remove_file(Path::new(deleted_path), RemoveOptions::default())
+        .await
+        .unwrap();
+    advance_worktree_update_refresh(cx);
+    cx.dispatch_action(CloseActiveItem::default());
+    cx.read(|cx| {
+        let mut history = workspace
+            .read(cx)
+            .recent_navigation_history(None, cx)
+            .into_iter()
+            .map(|(path, absolute_path)| {
+                absolute_path.or_else(|| project.read(cx).absolute_path(&path, cx))
+            })
+            .collect::<Vec<_>>();
+        history.sort();
+        assert_eq!(
+            history,
+            vec![
+                Some(PathBuf::from(absolute_path)),
+                Some(PathBuf::from(project_file)),
+            ]
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_complex_path(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -444,6 +927,52 @@ async fn test_complex_path(cx: &mut TestAppContext) {
     cx.read(|cx| {
         let active_editor = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
         assert_eq!(active_editor.read(cx).title(cx), "task.xlsx");
+    });
+}
+
+#[gpui::test]
+async fn test_tail_proximity_bonus_prefers_later_match(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
+    });
+
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({
+                "zzz": { "zed": { "Cargo.toml": "" } },
+                "zed": { "zzz": { "Cargo.toml": "" } },
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (picker, _, cx) = build_find_picker(project, cx);
+
+    picker
+        .update_in(cx, |picker, window, cx| {
+            picker
+                .delegate
+                .update_matches("zed cargo".to_string(), window, cx)
+        })
+        .await;
+
+    picker.update(cx, |picker, _| {
+        assert_eq!(
+            collect_search_matches(picker).search_paths_only(),
+            vec![
+                rel_path("zzz/zed/Cargo.toml").into(),
+                rel_path("zed/zzz/Cargo.toml").into(),
+            ],
+        );
     });
 }
 
@@ -484,7 +1013,9 @@ async fn test_row_column_numbers_query_inside_file(cx: &mut TestAppContext) {
         })
         .await;
     picker.update(cx, |finder, _| {
-        assert_match_at_position(finder, 1, &query_inside_file.to_string());
+        // The CreateNew fallback is now keyed on the parsed path (without the
+        // `:row:column` suffix), so its file_name matches `file_query`.
+        assert_match_at_position(finder, 1, file_query);
         let finder = &finder.delegate;
         assert_eq!(finder.matches.len(), 2);
         let latest_search_query = finder
@@ -558,7 +1089,9 @@ async fn test_row_column_numbers_query_inside_unicode_file(cx: &mut TestAppConte
         })
         .await;
     picker.update(cx, |finder, _| {
-        assert_match_at_position(finder, 1, &query_inside_file.to_string());
+        // The CreateNew fallback is now keyed on the parsed path (without the
+        // `:row:column` suffix), so its file_name matches `file_query`.
+        assert_match_at_position(finder, 1, file_query);
         let finder = &finder.delegate;
         assert_eq!(finder.matches.len(), 2);
         let latest_search_query = finder
@@ -644,7 +1177,9 @@ async fn test_row_column_numbers_query_outside_file(cx: &mut TestAppContext) {
         })
         .await;
     picker.update(cx, |finder, _| {
-        assert_match_at_position(finder, 1, &query_outside_file.to_string());
+        // The CreateNew fallback is now keyed on the parsed path (without the
+        // `:row:column` suffix), so its file_name matches `file_query`.
+        assert_match_at_position(finder, 1, file_query);
         let delegate = &finder.delegate;
         assert_eq!(delegate.matches.len(), 2);
         let latest_search_query = delegate
@@ -787,9 +1322,8 @@ async fn test_line_range_query_selects_lines(cx: &mut TestAppContext) {
         })
         .await;
     picker.update(cx, |finder, _| {
-        assert_eq!(finder.delegate.matches.len(), 2);
+        assert_eq!(finder.delegate.matches.len(), 1);
         assert_match_at_position(finder, 0, "first.rs");
-        assert_match_at_position(finder, 1, "first.rs:2-4");
 
         let latest_search_query = finder
             .delegate
@@ -876,6 +1410,48 @@ async fn test_line_range_query_outside_file_clamps_to_eof(cx: &mut TestAppContex
     });
 }
 
+// Regression test for https://github.com/zed-industries/zed/issues/55551.
+//
+// Typing `path:line` for an already-open file must keep the file selected
+// rather than offering to create one or skipping past it to a fuzzy neighbor.
+#[gpui::test]
+async fn test_path_with_position_when_target_file_is_open(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/src"),
+            json!({
+                "default.json": "line 1\nline 2\nline 3\n",
+                "seed.default.json": "",
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
+    let (_, workspace, cx) = build_find_picker(project, cx);
+    open_queried_buffer("default", 2, "default.json", &workspace, cx).await;
+
+    // Type the query character by character. Appending `:3` keeps
+    // `path_query()` the same, so the previously-buggy code preserved the
+    // skipped-to selection (`seed.default.json`) instead of re-evaluating.
+    let picker = open_file_picker(&workspace, cx);
+    cx.simulate_input("default.json:3");
+    picker.update(cx, |finder, _| {
+        assert!(
+            finder
+                .delegate
+                .matches
+                .matches
+                .iter()
+                .all(|m| !matches!(m, Match::CreateNew(_))),
+            "`Create file:` row should not be offered for an existing file"
+        );
+        assert_match_selection(finder, 0, "default.json");
+    });
+}
+
 #[gpui::test]
 async fn test_matching_cancellation(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
@@ -959,10 +1535,10 @@ async fn test_ignored_root_with_file_inclusions(cx: &mut TestAppContext) {
     cx.update(|cx| {
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store.update_user_settings(cx, |settings| {
-                settings.project.worktree.file_scan_inclusions = Some(vec![
-                    "height_demo/**/hi_bonjour".to_string(),
+                settings.project.worktree.file_scan_inclusions = Some(SplicingVec::from(vec![
                     "**/height_1".to_string(),
-                ]);
+                    "height_demo/**/hi_bonjour".to_string(),
+                ]));
             });
         })
     });
@@ -1053,7 +1629,8 @@ async fn test_ignored_root_with_file_inclusions_repro(cx: &mut TestAppContext) {
     cx.update(|cx| {
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store.update_user_settings(cx, |settings| {
-                settings.project.worktree.file_scan_inclusions = Some(vec!["**/.env".to_string()]);
+                settings.project.worktree.file_scan_inclusions =
+                    Some(SplicingVec::from(vec!["**/.env".to_string()]));
             });
         })
     });
@@ -1749,14 +2326,11 @@ async fn test_path_distance_ordering(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -1995,14 +2569,11 @@ async fn test_history_match_positions(cx: &mut gpui::TestAppContext) {
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -2064,14 +2635,11 @@ async fn test_history_labels_do_not_include_worktree_root_name(cx: &mut gpui::Te
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -2164,14 +2732,11 @@ async fn test_history_labels_include_worktree_root_name_when_hide_root_false(
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: false,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(false);
+            });
+        });
     });
 
     app_state
@@ -2217,14 +2782,11 @@ async fn test_history_labels_include_worktree_root_name_when_hide_root_true_and_
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -2547,14 +3109,11 @@ async fn test_non_project_file_matches_history_with_hidden_root(cx: &mut gpui::T
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -2752,14 +3311,11 @@ async fn test_search_preserves_history_items(cx: &mut gpui::TestAppContext) {
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -2868,14 +3424,11 @@ async fn test_search_sorts_history_items(cx: &mut gpui::TestAppContext) {
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -3063,6 +3616,39 @@ async fn test_keep_opened_file_on_top_of_search_results_and_select_next_one(
         assert_match_selection(finder, 0, "main.rs");
         assert_match_at_position(finder, 1, "lib.rs");
         assert_match_at_position(finder, 2, "bar.rs");
+    });
+}
+
+#[gpui::test]
+async fn test_skip_active_file_matched_by_directory(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
+    });
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({ "folder": { "first.txt": "", "second.txt": "" } }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+    open_queried_buffer("first", 1, "first.txt", &workspace, cx).await;
+    let picker = open_file_picker(&workspace, cx);
+    simulate_input(cx, "folder");
+    picker.update(cx, |finder, _| {
+        assert_match_at_position(finder, 0, "first.txt");
+        assert_match_selection(finder, 1, "second.txt");
     });
 }
 
@@ -3347,7 +3933,7 @@ async fn test_selected_history_item_stays_selected_on_worktree_updated(cx: &mut 
             .expect("unable to create file");
     }
 
-    cx.executor().advance_clock(FS_WATCH_LATENCY);
+    advance_worktree_update_refresh(cx);
 
     picker.update(cx, |finder, _| {
         assert_eq!(finder.delegate.matches.len(), 3);
@@ -3362,14 +3948,11 @@ async fn test_history_items_vs_very_good_external_match(cx: &mut gpui::TestAppCo
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -3421,14 +4004,11 @@ async fn test_nonexistent_history_items_not_shown(cx: &mut gpui::TestAppContext)
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -3480,6 +4060,544 @@ async fn test_nonexistent_history_items_not_shown(cx: &mut gpui::TestAppContext)
 }
 
 #[gpui::test]
+async fn test_remote_diff_prefix_avoids_unnecessary_metadata(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    cx.update(|cx| release_channel::init("0.0.0".parse().unwrap(), cx));
+    server_cx.update(|cx| release_channel::init("0.0.0".parse().unwrap(), cx));
+    let app_state = init_test(cx);
+    let server_app_state = init_test(server_cx);
+    let server_fs = server_app_state.fs.as_fake();
+    server_fs
+        .insert_tree(
+            path!("/remote"),
+            json!({
+                "first": {
+                    ".zed": {
+                        "settings.json": r#"{"file_scan_exclusions": ["**/a"]}"#,
+                    },
+                    "a": { "file.rs": "" },
+                },
+                "second": { "a": { "file.rs": "" } },
+            }),
+        )
+        .await;
+
+    let (options, session, _) = RemoteClient::fake_server(cx, server_cx);
+    server_cx.update(HeadlessProject::init);
+    let _headless_project = server_cx.new(|cx| {
+        HeadlessProject::new(
+            HeadlessAppState {
+                session: session.clone(),
+                fs: server_app_state.fs.clone(),
+                http_client: server_app_state.client.http_client(),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    session, cx,
+                ),
+                languages: server_app_state.languages.clone(),
+                extension_host_proxy: Arc::default(),
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            cx,
+        )
+    });
+    let remote = RemoteClient::connect_mock(options, cx).await;
+    let project = cx.update(|cx| {
+        Project::init(&app_state.client, cx);
+        Project::remote(
+            remote,
+            app_state.client.clone(),
+            app_state.managed_resources.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            false,
+            cx,
+        )
+    });
+    let (first_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/remote/first"), true, cx)
+        })
+        .await
+        .unwrap();
+    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        let workspace =
+            cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx));
+        window.focus(&workspace.read(cx).focus_handle(cx), cx);
+        MultiWorkspace::new(workspace, window, cx)
+    });
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    let picker = open_file_picker(&workspace, cx);
+    cx.run_until_parked();
+    first_worktree.read_with(cx, |worktree, cx| {
+        assert!(worktree.as_remote().is_some());
+        assert_eq!(worktree.scan_id(), worktree.completed_scan_id());
+        assert!(worktree.entry_for_path(rel_path("a")).is_none());
+        assert!(
+            WorktreeSettings::get(
+                Some(SettingsLocation {
+                    worktree_id: worktree.id(),
+                    path: rel_path("a"),
+                }),
+                cx,
+            )
+            .is_path_excluded(rel_path("a"))
+        );
+    });
+
+    let baseline = server_fs.metadata_call_count();
+    let strip_prefix = picker
+        .read_with(cx, |picker, cx| {
+            picker.delegate.should_strip_diff_prefix("a", cx)
+        })
+        .await;
+    cx.run_until_parked();
+    assert!(!strip_prefix);
+    assert_eq!(server_fs.metadata_call_count() - baseline, 1);
+
+    let baseline = server_fs.metadata_call_count();
+    picker.update_in(cx, |picker, window, cx| {
+        picker.update_matches("x".to_string(), window, cx);
+        picker.update_matches("a/file.rs".to_string(), window, cx);
+    });
+    cx.run_until_parked();
+    let mut metadata_calls = vec![(
+        "search debounce",
+        server_fs.metadata_call_count() - baseline,
+    )];
+    picker.update_in(cx, |picker, window, cx| {
+        picker.update_matches("x".to_string(), window, cx)
+    });
+    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    cx.run_until_parked();
+    metadata_calls.push((
+        "search cancellation",
+        server_fs.metadata_call_count() - baseline,
+    ));
+
+    let (second_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/remote/second"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    server_fs
+        .touch_path(path!("/remote/first/.zed/settings.json"))
+        .await;
+    advance_worktree_update_refresh(cx);
+    project.read_with(cx, |project, cx| {
+        assert_eq!(
+            project
+                .worktrees(cx)
+                .map(|worktree| {
+                    let worktree = worktree.read(cx);
+                    assert_eq!(worktree.scan_id(), worktree.completed_scan_id());
+                    (
+                        worktree.id(),
+                        worktree
+                            .entry_for_path(rel_path("a"))
+                            .map(|entry| entry.is_dir()),
+                        WorktreeSettings::get(
+                            Some(SettingsLocation {
+                                worktree_id: worktree.id(),
+                                path: rel_path("a"),
+                            }),
+                            cx,
+                        )
+                        .is_path_excluded(rel_path("a")),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                (first_worktree.read(cx).id(), None, true),
+                (second_worktree.read(cx).id(), Some(true), false),
+            ]
+        );
+    });
+
+    let baseline = server_fs.metadata_call_count();
+    let strip_prefix = picker
+        .read_with(cx, |picker, cx| {
+            picker.delegate.should_strip_diff_prefix("a", cx)
+        })
+        .await;
+    cx.run_until_parked();
+    assert!(!strip_prefix);
+    metadata_calls.push((
+        "later indexed directory",
+        server_fs.metadata_call_count() - baseline,
+    ));
+    assert_eq!(
+        metadata_calls,
+        vec![
+            ("search debounce", 0),
+            ("search cancellation", 0),
+            ("later indexed directory", 0),
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_deleted_remote_history_items_not_shown(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    cx.update(|cx| release_channel::init("0.0.0".parse().unwrap(), cx));
+    server_cx.update(|cx| release_channel::init("0.0.0".parse().unwrap(), cx));
+    let app_state = init_test(cx);
+    let server_app_state = init_test(server_cx);
+    server_app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/remote"),
+            json!({
+                "external.rs": "",
+                "src": {
+                    "root.rs": "",
+                    "nested": {
+                        "deleted.rs": "",
+                        "retained.rs": "",
+                    },
+                },
+            }),
+        )
+        .await;
+
+    let (options, session, _) = RemoteClient::fake_server(cx, server_cx);
+    server_cx.update(HeadlessProject::init);
+    let _headless_project = server_cx.new(|cx| {
+        HeadlessProject::new(
+            HeadlessAppState {
+                session: session.clone(),
+                fs: server_app_state.fs.clone(),
+                http_client: server_app_state.client.http_client(),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    session, cx,
+                ),
+                languages: server_app_state.languages.clone(),
+                extension_host_proxy: Arc::default(),
+                startup_time: std::time::Instant::now(),
+            },
+            false,
+            cx,
+        )
+    });
+
+    let remote = RemoteClient::connect_mock(options, cx).await;
+
+    let project = cx.update(|cx| {
+        Project::init(&app_state.client, cx);
+        Project::remote(
+            remote,
+            app_state.client.clone(),
+            app_state.managed_resources.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            false,
+            cx,
+        )
+    });
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/remote/src"), true, cx)
+        })
+        .await
+        .unwrap();
+
+    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        let workspace =
+            cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx));
+        window.focus(&workspace.read(cx).focus_handle(cx), cx);
+        MultiWorkspace::new(workspace, window, cx)
+    });
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(
+                PathBuf::from(path!("/remote/external.rs")),
+                OpenOptions {
+                    visible: Some(OpenVisible::None),
+                    ..OpenOptions::default()
+                },
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.dispatch_action(CloseActiveItem {
+        save_intent: None,
+        close_pinned: false,
+    });
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(
+                PathBuf::from(path!("/remote/src/nested/retained.rs")),
+                OpenOptions::default(),
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.dispatch_action(CloseActiveItem {
+        save_intent: None,
+        close_pinned: false,
+    });
+    open_close_queried_buffer("deleted", 1, "deleted.rs", &workspace, cx).await;
+    open_close_queried_buffer("root", 1, "root.rs", &workspace, cx).await;
+    cx.run_until_parked();
+
+    for path in [
+        path!("/remote/src/root.rs"),
+        path!("/remote/src/nested/deleted.rs"),
+    ] {
+        server_app_state
+            .fs
+            .remove_file(Path::new(path), RemoveOptions::default())
+            .await
+            .unwrap();
+    }
+    advance_worktree_update_refresh(cx);
+    project.read_with(cx, |project, cx| {
+        for path in [
+            path!("/remote/src/root.rs"),
+            path!("/remote/src/nested/deleted.rs"),
+        ] {
+            let path = project
+                .project_path_for_absolute_path(Path::new(path), cx)
+                .unwrap();
+            assert!(project.entry_for_path(&path, cx).is_none());
+        }
+    });
+
+    let picker = open_file_picker(&workspace, cx);
+    picker.update(cx, |picker, cx| {
+        assert_eq!(
+            picker
+                .delegate
+                .matches
+                .matches
+                .iter()
+                .filter_map(|entry| match entry {
+                    Match::History { path, .. } => Some(path.absolute.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                PathBuf::from(path!("/remote/src/nested/retained.rs")),
+                PathBuf::from(path!("/remote/external.rs")),
+            ],
+        );
+        let external = picker.delegate.history_items.last().unwrap();
+        assert!(
+            project
+                .read(cx)
+                .worktree_for_id(external.project.worktree_id, cx)
+                .is_none()
+        );
+    });
+
+    simulate_input(cx, "deleted");
+    picker.update(cx, |picker, _| {
+        assert_matches!(
+            picker.delegate.matches.matches.as_slice(),
+            [Match::CreateNew(_)]
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_deleted_history_items_removed_while_picker_is_open(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/src"),
+            json!({
+                "root.rs": "",
+                "nested": {
+                    "deleted.rs": "",
+                    "retained.rs": "",
+                },
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    open_close_queried_buffer("retained", 1, "retained.rs", &workspace, cx).await;
+    open_close_queried_buffer("deleted", 1, "deleted.rs", &workspace, cx).await;
+    open_close_queried_buffer("root", 1, "root.rs", &workspace, cx).await;
+
+    let picker = open_file_picker(&workspace, cx);
+    picker.update(cx, |picker, _| {
+        assert_eq!(picker.delegate.matches.len(), 3);
+        assert_match_selection(picker, 0, "root.rs");
+    });
+    cx.dispatch_action(SelectNext);
+    app_state
+        .fs
+        .remove_file(Path::new(path!("/src/root.rs")), RemoveOptions::default())
+        .await
+        .unwrap();
+    advance_worktree_update_refresh(cx);
+
+    picker.update(cx, |picker, _| {
+        assert_eq!(picker.delegate.matches.len(), 2);
+        assert_match_selection(picker, 0, "deleted.rs");
+        assert_match_at_position(picker, 1, "retained.rs");
+    });
+
+    simulate_input(cx, "rs");
+    picker.update_in(cx, |picker, window, cx| {
+        assert_match_at_position(picker, 0, "deleted.rs");
+        picker.delegate.toggle_item_selected(0, window, cx);
+        assert_eq!(picker.delegate.selected_item_count(), 1);
+    });
+    app_state
+        .fs
+        .remove_file(
+            Path::new(path!("/src/nested/deleted.rs")),
+            RemoveOptions::default(),
+        )
+        .await
+        .unwrap();
+    advance_worktree_update_refresh(cx);
+
+    picker.update(cx, |picker, _| {
+        assert_eq!(picker.delegate.matches.len(), 2);
+        assert_match_selection(picker, 0, "retained.rs");
+        assert_eq!(picker.delegate.selected_item_count(), 0);
+        assert_matches!(picker.delegate.matches.get(0), Some(Match::History { .. }));
+        assert_matches!(picker.delegate.matches.get(1), Some(Match::CreateNew(_)));
+    });
+
+    cx.dispatch_action(Cancel);
+    let picker = open_file_picker(&workspace, cx);
+    picker.update(cx, |picker, _| {
+        assert_eq!(picker.delegate.matches.len(), 1);
+        assert_match_selection(picker, 0, "retained.rs");
+    });
+    cx.dispatch_action(Confirm);
+    let picker = open_file_picker(&workspace, cx);
+    simulate_input(cx, "retained");
+    app_state
+        .fs
+        .remove_file(
+            Path::new(path!("/src/nested/retained.rs")),
+            RemoveOptions::default(),
+        )
+        .await
+        .unwrap();
+    advance_worktree_update_refresh(cx);
+    picker.update(cx, |picker, _| {
+        assert!(picker.delegate.currently_opened_path.is_none());
+        assert_matches!(
+            picker.delegate.matches.matches.as_slice(),
+            [Match::CreateNew(_)]
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_history_refresh_preserves_other_worktrees_and_excluded_files(
+    cx: &mut TestAppContext,
+) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({
+                "one": { "nested": { "file.rs": "" } },
+                "two": { "nested": { "file.rs": "" } },
+            }),
+        )
+        .await;
+    let project = Project::test(
+        app_state.fs.clone(),
+        [path!("/root/one").as_ref(), path!("/root/two").as_ref()],
+        cx,
+    )
+    .await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    for path in [
+        path!("/root/one/nested/file.rs"),
+        path!("/root/two/nested/file.rs"),
+    ] {
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(PathBuf::from(path), OpenOptions::default(), window, cx)
+            })
+            .await
+            .unwrap();
+        cx.dispatch_action(CloseActiveItem {
+            save_intent: None,
+            close_pinned: false,
+        });
+    }
+    let picker = open_file_picker(&workspace, cx);
+    picker.update(cx, |picker, _| assert_eq!(picker.delegate.matches.len(), 2));
+    app_state
+        .fs
+        .remove_file(
+            Path::new(path!("/root/one/nested/file.rs")),
+            RemoveOptions::default(),
+        )
+        .await
+        .unwrap();
+    advance_worktree_update_refresh(cx);
+    picker.update_in(cx, |picker, window, cx| {
+        assert_eq!(picker.delegate.matches.len(), 1);
+        assert_eq!(
+            picker.delegate.history_items[0].absolute,
+            Path::new(path!("/root/two/nested/file.rs"))
+        );
+        picker.delegate.toggle_item_selected(0, window, cx);
+    });
+
+    cx.update(|_, cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_exclusions =
+                    Some(SplicingVec::from(vec!["**/file.rs".to_string()]));
+            });
+        });
+    });
+    advance_worktree_update_refresh(cx);
+    picker.update(cx, |picker, cx| {
+        let retained_path = &picker.delegate.history_items[0];
+        assert!(
+            project
+                .read(cx)
+                .entry_for_path(&retained_path.project, cx)
+                .is_none()
+        );
+        assert_eq!(picker.delegate.matches.len(), 1);
+        assert_eq!(picker.delegate.selected_item_count(), 1);
+        assert_eq!(
+            retained_path.absolute,
+            Path::new(path!("/root/two/nested/file.rs"))
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_search_results_refreshed_on_worktree_updates(cx: &mut gpui::TestAppContext) {
     let app_state = init_test(cx);
 
@@ -3516,7 +4634,7 @@ async fn test_search_results_refreshed_on_worktree_updates(cx: &mut gpui::TestAp
         .remove_file("/src/main.rs".as_ref(), Default::default())
         .await
         .expect("unable to remove file");
-    cx.executor().advance_clock(FS_WATCH_LATENCY);
+    advance_worktree_update_refresh(cx);
 
     // main.rs is in not among search results anymore
     picker.update(cx, |finder, _| {
@@ -3531,7 +4649,7 @@ async fn test_search_results_refreshed_on_worktree_updates(cx: &mut gpui::TestAp
         .create_file("/src/util.rs".as_ref(), Default::default())
         .await
         .expect("unable to create file");
-    cx.executor().advance_clock(FS_WATCH_LATENCY);
+    advance_worktree_update_refresh(cx);
 
     // util.rs is among search results
     picker.update(cx, |finder, _| {
@@ -3539,6 +4657,51 @@ async fn test_search_results_refreshed_on_worktree_updates(cx: &mut gpui::TestAp
         assert_match_at_position(finder, 0, "lib.rs");
         assert_match_at_position(finder, 1, "util.rs");
         assert_match_at_position(finder, 2, "rs");
+    });
+}
+
+#[gpui::test]
+async fn test_worktree_entry_updates_are_coalesced(cx: &mut gpui::TestAppContext) {
+    let app_state = init_test(cx);
+
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            "/src",
+            json!({
+                "lib.rs": "// Lib file",
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), ["/src".as_ref()], cx).await;
+    let (picker, _, cx) = build_find_picker(project, cx);
+
+    simulate_input(cx, "rs");
+    let initial_search_count = picker.read_with(cx, |picker, _| picker.delegate.search_count);
+
+    for filename in ["one.rs", "two.rs", "three.rs"] {
+        app_state
+            .fs
+            .create_file(Path::new(&format!("/src/{filename}")), Default::default())
+            .await
+            .expect("unable to create file");
+        cx.executor().advance_clock(FS_WATCH_LATENCY);
+        cx.run_until_parked();
+    }
+
+    cx.executor()
+        .advance_clock(WORKTREE_UPDATE_REFRESH_DEBOUNCE);
+    cx.run_until_parked();
+
+    picker.update(cx, |picker, _| {
+        assert_eq!(
+            picker.delegate.search_count,
+            initial_search_count + 1,
+            "bursty worktree entry updates should be coalesced into one search refresh"
+        );
+        assert_eq!(picker.delegate.matches.len(), 5);
     });
 }
 
@@ -3688,7 +4851,7 @@ async fn test_search_results_refreshed_on_adding_and_removing_worktrees(
         })
         .await
         .expect("unable to create workdir");
-    cx.executor().advance_clock(FS_WATCH_LATENCY);
+    advance_worktree_update_refresh(cx);
 
     // main.rs is among search results
     picker.update(cx, |finder, _| {
@@ -3861,14 +5024,11 @@ async fn test_selected_match_stays_selected_after_matches_refreshed(cx: &mut gpu
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state.fs.as_fake().insert_tree("/src", json!({})).await;
@@ -3918,10 +5078,14 @@ async fn test_selected_match_stays_selected_after_matches_refreshed(cx: &mut gpu
             .create_file(Path::new(&filename), Default::default())
             .await
             .expect("unable to create file");
-        // Wait for each file system event to be fully processed before adding the next
+        // Wait for each file system event to be observed before adding the next.
         cx.executor().advance_clock(FS_WATCH_LATENCY);
         cx.run_until_parked();
     }
+
+    cx.executor()
+        .advance_clock(WORKTREE_UPDATE_REFRESH_DEBOUNCE);
+    cx.run_until_parked();
 
     // file_13.txt is still selected
     picker.update(cx, |finder, _| {
@@ -3966,7 +5130,7 @@ async fn test_first_match_selected_if_previous_one_is_not_in_the_match_list(
         .remove_file("/src/file_2.txt".as_ref(), Default::default())
         .await
         .expect("unable to remove file");
-    cx.executor().advance_clock(FS_WATCH_LATENCY);
+    advance_worktree_update_refresh(cx);
 
     // file_1.txt is now selected
     picker.update(cx, |finder, _| {
@@ -3996,7 +5160,7 @@ async fn test_keeps_file_finder_open_after_modifier_keys_release(cx: &mut gpui::
 
     open_queried_buffer("1", 1, "1.txt", &workspace, cx).await;
 
-    cx.simulate_modifiers_change(Modifiers::secondary_key());
+    cx.simulate_modifiers_change(cx.read(Modifiers::secondary_key));
     open_file_picker(&workspace, cx);
 
     cx.simulate_modifiers_change(Modifiers::none());
@@ -4027,7 +5191,7 @@ async fn test_opens_file_on_modifier_keys_release(cx: &mut gpui::TestAppContext)
     open_queried_buffer("1", 1, "1.txt", &workspace, cx).await;
     open_queried_buffer("2", 1, "2.txt", &workspace, cx).await;
 
-    cx.simulate_modifiers_change(Modifiers::secondary_key());
+    cx.simulate_modifiers_change(cx.read(Modifiers::secondary_key));
     let picker = open_file_picker(&workspace, cx);
     picker.update(cx, |finder, _| {
         assert_eq!(finder.delegate.matches.len(), 2);
@@ -4070,7 +5234,7 @@ async fn test_switches_between_release_norelease_modes_on_forward_nav(
     open_queried_buffer("2", 1, "2.txt", &workspace, cx).await;
 
     // Open with a shortcut
-    cx.simulate_modifiers_change(Modifiers::secondary_key());
+    cx.simulate_modifiers_change(cx.read(Modifiers::secondary_key));
     let picker = open_file_picker(&workspace, cx);
     picker.update(cx, |finder, _| {
         assert_eq!(finder.delegate.matches.len(), 2);
@@ -4091,7 +5255,7 @@ async fn test_switches_between_release_norelease_modes_on_forward_nav(
 
     // Back to navigation with initial shortcut
     // Open file on modifiers release
-    cx.simulate_modifiers_change(Modifiers::secondary_key());
+    cx.simulate_modifiers_change(cx.read(Modifiers::secondary_key));
     cx.dispatch_action(ToggleFileFinder::default());
     cx.simulate_modifiers_change(Modifiers::none());
     cx.read(|cx| {
@@ -4129,7 +5293,7 @@ async fn test_switches_between_release_norelease_modes_on_backward_nav(
     open_queried_buffer("3", 1, "3.txt", &workspace, cx).await;
 
     // Open with a shortcut
-    cx.simulate_modifiers_change(Modifiers::secondary_key());
+    cx.simulate_modifiers_change(cx.read(Modifiers::secondary_key));
     let picker = open_file_picker(&workspace, cx);
     picker.update(cx, |finder, _| {
         assert_eq!(finder.delegate.matches.len(), 3);
@@ -4152,7 +5316,7 @@ async fn test_switches_between_release_norelease_modes_on_backward_nav(
 
     // Back to navigation with initial shortcut
     // Open file on modifiers release
-    cx.simulate_modifiers_change(Modifiers::secondary_key());
+    cx.simulate_modifiers_change(cx.read(Modifiers::secondary_key));
     cx.dispatch_action(SelectPrevious); // <-- File Finder's SelectPrevious, not menu's
     cx.simulate_modifiers_change(Modifiers::none());
     cx.read(|cx| {
@@ -4183,7 +5347,7 @@ async fn test_extending_modifiers_does_not_confirm_selection(cx: &mut gpui::Test
 
     open_queried_buffer("1", 1, "1.txt", &workspace, cx).await;
 
-    cx.simulate_modifiers_change(Modifiers::secondary_key());
+    cx.simulate_modifiers_change(cx.read(Modifiers::secondary_key));
     open_file_picker(&workspace, cx);
 
     cx.simulate_modifiers_change(Modifiers::command_shift());
@@ -4571,6 +5735,52 @@ fn simulate_input(cx: &mut VisualTestContext, input: &str) {
     cx.run_until_parked();
 }
 
+fn bind_default_keymap(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let asset = if cfg!(target_os = "macos") {
+            "keymaps/default-macos.json"
+        } else if cfg!(target_os = "windows") {
+            "keymaps/default-windows.json"
+        } else {
+            "keymaps/default-linux.json"
+        };
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(asset, cx).unwrap();
+        cx.bind_keys(bindings);
+    });
+}
+
+async fn search_file_paths(
+    picker: &Entity<Picker<FileFinderDelegate>>,
+    query: &str,
+    cx: &mut VisualTestContext,
+) -> Vec<Option<PathBuf>> {
+    picker.update_in(cx, |picker, window, cx| picker.set_query(query, window, cx));
+    cx.run_until_parked();
+    cx.condition(picker, |picker, _| {
+        !picker
+            .delegate
+            .search_in_flight
+            .load(atomic::Ordering::Relaxed)
+    })
+    .await;
+    cx.run_until_parked();
+    picker.read_with(cx, |picker, cx| {
+        picker
+            .delegate
+            .matches
+            .matches
+            .iter()
+            .map(|entry| entry.abs_path(&picker.delegate.project, cx))
+            .collect()
+    })
+}
+
+fn advance_worktree_update_refresh(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(FS_WATCH_LATENCY + WORKTREE_UPDATE_REFRESH_DEBOUNCE);
+    cx.run_until_parked();
+}
+
 #[track_caller]
 pub(crate) fn active_file_picker(
     workspace: &Entity<Workspace>,
@@ -4592,11 +5802,13 @@ struct SearchEntries {
     history_found_paths: Vec<FoundPath>,
     search: Vec<Arc<RelPath>>,
     search_matches: Vec<PathMatch>,
+    absolute: Vec<PathBuf>,
 }
 
 impl SearchEntries {
     #[track_caller]
     fn search_paths_only(self) -> Vec<Arc<RelPath>> {
+        assert_eq!(self.absolute, Vec::<PathBuf>::new());
         assert!(
             self.history.is_empty(),
             "Should have no history matches, but got: {:?}",
@@ -4607,6 +5819,7 @@ impl SearchEntries {
 
     #[track_caller]
     fn search_matches_only(self) -> Vec<PathMatch> {
+        assert_eq!(self.absolute, Vec::<PathBuf>::new());
         assert!(
             self.history.is_empty(),
             "Should have no history matches, but got: {:?}",
@@ -4643,11 +5856,234 @@ fn collect_search_matches(picker: &Picker<FileFinderDelegate>) -> SearchEntries 
                     .push(path_match.0.path_prefix.join(&path_match.0.path).into());
                 search_entries.search_matches.push(path_match.0.clone());
             }
+            Match::Absolute(path) => search_entries.absolute.push(path.clone()),
             Match::CreateNew(_) => {}
             Match::Channel { .. } => {}
         }
     }
     search_entries
+}
+
+#[cfg(test)]
+fn select_range_in_active_editor(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    range: Range<Point>,
+) {
+    let editor = cx.read(|cx| workspace.read(cx).active_item_as::<Editor>(cx).unwrap());
+    editor.update_in(cx, |editor, window, cx| {
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+            s.select_ranges([range]);
+        });
+    });
+}
+
+#[gpui::test]
+async fn test_seed_query_from_editor_selection(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+
+    cx.update(|cx| {
+        let settings = *FileFinderSettings::get_global(cx);
+        FileFinderSettings::override_global(
+            FileFinderSettings {
+                prefill_query_from_selection: true,
+                ..settings
+            },
+            cx,
+        );
+    });
+
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/src"),
+            json!({
+                "the_quick.rs": "quick brown",
+                "unrelated.rs": "",
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+    open_queried_buffer("the_quick", 1, "the_quick.rs", &workspace, cx).await;
+    select_range_in_active_editor(&workspace, cx, Point::new(0, 0)..Point::new(0, 5));
+
+    // The finder opens pre-filled with the selection and searches for it.
+    cx.dispatch_action(ToggleFileFinder {
+        separate_history: true,
+        include_ignored: None,
+    });
+    let picker = active_file_picker(&workspace, cx);
+    assert_eq!(picker.read_with(cx, |picker, cx| picker.query(cx)), "quick");
+
+    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    cx.run_until_parked();
+    picker.update(cx, |finder, _| {
+        assert_match_at_position(finder, 0, "the_quick.rs");
+    });
+}
+
+#[gpui::test]
+async fn test_no_seed_query_without_selection(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+
+    cx.update(|cx| {
+        let settings = *FileFinderSettings::get_global(cx);
+        FileFinderSettings::override_global(
+            FileFinderSettings {
+                prefill_query_from_selection: true,
+                ..settings
+            },
+            cx,
+        );
+    });
+
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/src"),
+            json!({
+                "the_quick.rs": "quick brown",
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+    open_queried_buffer("the_quick", 1, "the_quick.rs", &workspace, cx).await;
+
+    // Without a selection the finder opens in history mode.
+    cx.dispatch_action(ToggleFileFinder {
+        separate_history: true,
+        include_ignored: None,
+    });
+    let picker = active_file_picker(&workspace, cx);
+    assert_eq!(picker.read_with(cx, |picker, cx| picker.query(cx)), "");
+    picker.update(cx, |finder, _| {
+        assert_eq!(finder.delegate.matches.len(), 1);
+        assert_match_at_position(finder, 0, "the_quick.rs");
+    });
+}
+
+#[gpui::test]
+async fn test_seed_query_flattens_multiline_selection(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+
+    cx.update(|cx| {
+        let settings = *FileFinderSettings::get_global(cx);
+        FileFinderSettings::override_global(
+            FileFinderSettings {
+                prefill_query_from_selection: true,
+                ..settings
+            },
+            cx,
+        );
+    });
+
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/src"),
+            json!({
+                "words.rs": "alpha beta\ngamma delta\n",
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+    open_queried_buffer("words", 1, "words.rs", &workspace, cx).await;
+    select_range_in_active_editor(&workspace, cx, Point::new(0, 0)..Point::new(1, 11));
+
+    cx.dispatch_action(ToggleFileFinder {
+        separate_history: true,
+        include_ignored: None,
+    });
+    let picker = active_file_picker(&workspace, cx);
+    assert_eq!(
+        picker.read_with(cx, |picker, cx| picker.query(cx)),
+        "alpha beta gamma delta"
+    );
+
+    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_no_seed_query_when_setting_disabled(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+
+    cx.update(|cx| {
+        let settings = *FileFinderSettings::get_global(cx);
+        FileFinderSettings::override_global(
+            FileFinderSettings {
+                prefill_query_from_selection: false,
+                ..settings
+            },
+            cx,
+        );
+    });
+
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/src"),
+            json!({
+                "the_quick.rs": "quick brown",
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+    open_queried_buffer("the_quick", 1, "the_quick.rs", &workspace, cx).await;
+    select_range_in_active_editor(&workspace, cx, Point::new(0, 0)..Point::new(0, 5));
+
+    cx.dispatch_action(ToggleFileFinder {
+        separate_history: true,
+        include_ignored: None,
+    });
+    let picker = active_file_picker(&workspace, cx);
+    assert_eq!(picker.read_with(cx, |picker, cx| picker.query(cx)), "");
+    picker.update(cx, |finder, _| {
+        assert_eq!(finder.delegate.matches.len(), 1);
+        assert_match_at_position(finder, 0, "the_quick.rs");
+    });
+}
+
+#[test]
+fn test_sanitize_file_query() {
+    assert_eq!(
+        sanitize_file_query("  the   quick\nbrown fox\ttabs ").as_deref(),
+        Some("the quick brown fox tabs")
+    );
+    assert_eq!(sanitize_file_query("").as_deref(), None);
+    assert_eq!(sanitize_file_query("  \n\t ").as_deref(), None);
+    let long_selection = "a".repeat(MAX_SEED_QUERY_LENGTH + 1);
+    assert_eq!(
+        sanitize_file_query(&long_selection)
+            .unwrap()
+            .chars()
+            .count(),
+        MAX_SEED_QUERY_LENGTH
+    );
 }
 
 #[track_caller]
@@ -4678,6 +6114,7 @@ fn assert_match_at_position(
     let match_file_name = match &match_item {
         Match::History { path, .. } => path.absolute.file_name().and_then(|s| s.to_str()),
         Match::Search(path_match) => path_match.0.path.file_name(),
+        Match::Absolute(path) => path.file_name().and_then(|name| name.to_str()),
         Match::CreateNew(project_path) => project_path.path.file_name(),
         Match::Channel { channel_name, .. } => Some(channel_name.as_str()),
     }
@@ -4690,14 +6127,11 @@ async fn test_filename_precedence(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -4746,14 +6180,11 @@ async fn test_paths_with_starting_slash(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
 
     cx.update(|cx| {
-        let settings = *ProjectPanelSettings::get_global(cx);
-        ProjectPanelSettings::override_global(
-            ProjectPanelSettings {
-                hide_root: true,
-                ..settings
-            },
-            cx,
-        );
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project_panel.get_or_insert_default().hide_root = Some(true);
+            });
+        });
     });
 
     app_state
@@ -5123,6 +6554,67 @@ async fn test_exact_filename_with_directory_token(cx: &mut TestAppContext) {
         assert_eq!(
             matches[0].path.as_unix_str(),
             "crates/agent_servers/src/acp.rs",
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_hover_does_not_set_has_changed_selected_index(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({
+                "a.rs": "",
+                "b.rs": "",
+            }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+    open_close_queried_buffer("a", 1, "a.rs", &workspace, cx).await;
+    open_close_queried_buffer("b", 1, "b.rs", &workspace, cx).await;
+
+    let picker = open_file_picker(&workspace, cx);
+
+    picker.update(cx, |picker, _| {
+        assert!(
+            picker.delegate.matches.len() >= 2,
+            "need at least 2 matches"
+        );
+    });
+
+    picker.update_in(cx, |picker, window, cx| {
+        picker.set_hovered_index(1, window, cx);
+    });
+
+    picker.update(cx, |picker, _| {
+        assert!(
+            !picker.delegate.has_changed_selected_index,
+            "hover should not set `has_changed_selected_index`"
+        );
+        assert_eq!(
+            picker.delegate.selected_index(),
+            1,
+            "hover should change `selected_index`"
+        );
+    });
+
+    picker.update_in(cx, |picker, window, cx| {
+        picker.cycle_selection(window, cx);
+    });
+
+    picker.update(cx, |picker, _| {
+        assert!(
+            picker.delegate.has_changed_selected_index,
+            "keyboard should set `has_changed_selected_index`"
         );
     });
 }

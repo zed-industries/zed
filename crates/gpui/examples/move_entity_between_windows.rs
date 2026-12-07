@@ -8,6 +8,9 @@
 
 #![cfg_attr(target_family = "wasm", no_main)]
 
+#[path = "example_support/fonts.rs"]
+mod example_support;
+
 use std::time::Duration;
 
 use gpui::{
@@ -66,17 +69,21 @@ impl HelloWorld {
                 let old_window = window.window_handle();
                 cx.defer(move |cx| {
                     let bounds = Bounds::centered(None, size(px(500.0), px(500.0)), cx);
-                    cx.open_window(
+                    let opening = cx.open_window(
                         WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             ..Default::default()
                         },
                         move |_, _| entity,
-                    )
-                    .expect("failed to open new window");
-                    old_window
-                        .update(cx, |_, window, _| window.remove_window())
-                        .ok();
+                    );
+                    cx.spawn(async move |cx| {
+                        opening.await?;
+                        cx.update(|cx| {
+                            old_window.update(cx, |_, window, _| window.remove_window())
+                        })?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .detach_and_log_err(cx);
                 });
             },
         );
@@ -105,7 +112,7 @@ impl Render for HelloWorld {
             .items_center()
             .text_xl()
             .text_color(rgb(0xffffff))
-            .child(format!("Hello, {}!", &self.text))
+            .child(format!("Hello, {}!", self.text))
             .child(format!("Rendering in window: {window_id}"))
             .child(format!("Ticks observed by entity: {}", self.tick_count))
             .child(format!("Moves observed by entity: {}", self.move_count))
@@ -128,6 +135,9 @@ impl Render for HelloWorld {
 
 fn run_example() {
     application().run(|cx: &mut App| {
+        if !example_support::load_fonts(cx) {
+            return;
+        }
         let bounds = Bounds::centered(None, size(px(500.0), px(500.0)), cx);
         cx.open_window(
             WindowOptions {
@@ -136,7 +146,7 @@ fn run_example() {
             },
             |window, cx| cx.new(|cx| HelloWorld::new(window, cx)),
         )
-        .unwrap();
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

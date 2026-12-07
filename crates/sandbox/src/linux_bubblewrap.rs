@@ -26,7 +26,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -41,13 +41,6 @@ use std::thread;
 /// inodes we captured (the bind-source TOCTOU backstop) and (b) run the
 /// restricted-network HTTP bridge. See `README.md` for the design.
 const LAUNCHER_FLAG: &str = "--zed-linux-sandbox-launcher";
-/// Re-exec marker for the WSL-side helper. This runs *inside WSL* (a Linux
-/// process) and does what `Sandbox::wrap` + the validation-fd sender do
-/// in-process on native Linux: capture the writable binds' `O_PATH` fds, stand
-/// up the validation socket, assemble the bwrap invocation, and spawn it. The
-/// capture must happen WSL-side because a Windows process holds no Linux fds.
-/// See `README.md`. Shared with the Windows side via `crate::WSL_SANDBOX_HELPER_FLAG`.
-const WSL_HELPER_FLAG: &str = crate::WSL_SANDBOX_HELPER_FLAG;
 /// Sentinel argv token meaning "this optional field is absent".
 const LAUNCHER_NONE: &str = "-";
 const PROXY_SOCKET_SANDBOX_PATH_PREFIX: &str = "/tmp/zed-sandbox";
@@ -450,9 +443,6 @@ impl ValidationFdSender {
         let sandbox_socket_path = unique_validation_socket_sandbox_path();
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        // We use std threading APIs here because this code is run from both the
-        // Linux zed binary and also the WSL helper, which does not have a GPUI
-        // runtime.
         thread::Builder::new()
             .name("zed-sandbox-validation".to_string())
             .spawn({
@@ -608,22 +598,21 @@ pub fn wrap_invocation(
         );
     }
 
-    // Create the requested writable directories up front, with the agent's
-    // ambient permissions, so each can be bind-mounted at its exact path (see
-    // `build_bwrap_args`): `bwrap` can't bind a nonexistent source, and the
-    // command can't create it either (its parent is read-only inside the
-    // sandbox). If a path still doesn't exist afterwards we can't grant the
-    // write access the agent asked for, and running anyway would give the
-    // command silently less access than it believes it has — so fail closed with
-    // a clear error instead. (An existing *file* makes `create_dir_all` error
-    // but is fine: it exists and the `--bind` below handles it.)
+    // Every writable path must already exist: `bwrap` can't bind a nonexistent
+    // source, and the command can't create it either (its parent is read-only
+    // inside the sandbox). Callers hand us captured canonical paths whose
+    // inodes were pinned at policy-construction time, so a missing path here
+    // means the location vanished since capture. Never create it with the
+    // agent's ambient permissions — recreating from path text would bind a
+    // fresh, unapproved object in place of the pinned one (and historically
+    // this materialized bogus paths, e.g. a granted *file* path springing into
+    // existence as a directory). Running anyway would give the command silently
+    // less access than it believes it has — so fail closed with a clear error.
     if !permissions.allow_fs_write {
         for directory in writable_dirs {
-            if let Err(error) = std::fs::create_dir_all(directory)
-                && !directory.exists()
-            {
+            if !directory.exists() {
                 bail!(
-                    "failed to provide writable sandbox path {}: {error}",
+                    "failed to provide writable sandbox path {}: it no longer exists",
                     directory.display()
                 );
             }
@@ -848,7 +837,7 @@ fn validate_binds(socket_path: &Path, paths: &[PathBuf]) -> Result<()> {
         );
     }
     for (fd, path) in fds.iter().zip(paths) {
-        let expected = fd_dev_ino(fd.as_raw_fd())
+        let expected = fd_dev_ino(fd.as_fd())
             .with_context(|| format!("fstat of captured descriptor for {}", path.display()))?;
         let mounted = lstat_dev_ino(path)
             .with_context(|| format!("lstat of mounted bind {}", path.display()))?;
@@ -1121,7 +1110,7 @@ fn recv_fds(stream: &UnixStream) -> std::io::Result<Vec<OwnedFd>> {
 }
 
 /// `(device, inode)` of the object an already-open descriptor refers to.
-fn fd_dev_ino(fd: RawFd) -> std::io::Result<(u64, u64)> {
+fn fd_dev_ino(fd: BorrowedFd<'_>) -> std::io::Result<(u64, u64)> {
     let stat = nix::sys::stat::fstat(fd).map_err(std::io::Error::from)?;
     Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
@@ -1131,220 +1120,6 @@ fn lstat_dev_ino(path: &Path) -> std::io::Result<(u64, u64)> {
     // `symlink_metadata` is `lstat(2)` (it does not follow a final symlink).
     let metadata = std::fs::symlink_metadata(path)?;
     Ok((metadata.dev(), metadata.ino()))
-}
-
-/// Open an `O_PATH` descriptor pinning `path`'s inode (read/write on contents is
-/// not granted), the same capture the native-Linux policy layer performs in
-/// `HostFilesystemLocation::new`.
-fn open_o_path_fd(path: &Path) -> std::io::Result<OwnedFd> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-        .open(path)?;
-    Ok(OwnedFd::from(file))
-}
-
-/// A decoded WSL-helper invocation (`--wsl-sandbox-helper`). All fields are
-/// produced by the trusted Windows side and parsed before any untrusted command
-/// runs.
-struct WslHelperInvocation {
-    /// Absolute path of `bwrap` inside WSL (located by the Windows-side probe).
-    bwrap_path: PathBuf,
-    /// Pre-built bwrap *options* — everything before the trailing `-- cmd` —
-    /// assembled on the Windows side (`windows_wsl::build_bwrap_args`): root
-    /// bind, `/tmp` tmpfs, writable binds, Windows-interop blocking, `--setenv`s,
-    /// `--chdir`, namespace flags, etc.
-    base_args: Vec<OsString>,
-    /// The writable bind destinations to validate — exactly the ones `base_args`
-    /// binds read-write. Each is captured here (WSL-side) and checked in-sandbox.
-    writable_paths: Vec<PathBuf>,
-    program: OsString,
-    args: Vec<OsString>,
-}
-
-/// Handle a possible re-exec of this binary as the WSL-side sandbox helper. Does
-/// not return if it was invoked as one.
-pub fn run_wsl_helper_if_invoked() {
-    let Some(invocation) = parse_wsl_helper_args(std::env::args_os()) else {
-        return;
-    };
-    let invocation = match invocation {
-        Ok(invocation) => invocation,
-        Err(error) => {
-            eprintln!("zed: malformed WSL sandbox helper invocation: {error:#}");
-            std::process::exit(127);
-        }
-    };
-    run_wsl_helper(invocation);
-}
-
-fn parse_wsl_helper_args(
-    args: impl IntoIterator<Item = OsString>,
-) -> Option<Result<WslHelperInvocation>> {
-    let mut args = args.into_iter();
-    args.next()?;
-    if args.next()?.to_str() != Some(WSL_HELPER_FLAG) {
-        return None;
-    }
-    Some(decode_wsl_helper_args(args))
-}
-
-fn decode_wsl_helper_args(mut args: impl Iterator<Item = OsString>) -> Result<WslHelperInvocation> {
-    let bwrap_path = PathBuf::from(args.next().context("missing bwrap path")?);
-    let base_count = parse_count(
-        args.next().context("missing base-arg count")?,
-        "base-arg count",
-    )?;
-    let mut base_args = Vec::with_capacity(base_count);
-    for _ in 0..base_count {
-        base_args.push(args.next().context("missing base arg")?);
-    }
-    let writable_count = parse_count(
-        args.next().context("missing writable count")?,
-        "writable count",
-    )?;
-    if writable_count > MAX_VALIDATED_BINDS {
-        bail!("writable count {writable_count} exceeds {MAX_VALIDATED_BINDS}");
-    }
-    let mut writable_paths = Vec::with_capacity(writable_count);
-    for _ in 0..writable_count {
-        writable_paths.push(PathBuf::from(args.next().context("missing writable path")?));
-    }
-    let separator = args.next().context("missing argument separator")?;
-    if separator != "--" {
-        bail!("missing argument separator");
-    }
-    let program = args.next().context("missing program to run")?;
-    let args = args.collect();
-    Ok(WslHelperInvocation {
-        bwrap_path,
-        base_args,
-        writable_paths,
-        program,
-        args,
-    })
-}
-
-fn parse_count(value: OsString, what: &str) -> Result<usize> {
-    value
-        .to_str()
-        .with_context(|| format!("{what} is not valid UTF-8"))?
-        .parse::<usize>()
-        .with_context(|| format!("invalid {what}"))
-}
-
-/// The WSL-side helper entry point. Mirrors the native-Linux host side: capture
-/// the writable binds' inodes (here, inside WSL), stand up the validation socket,
-/// finish assembling the bwrap invocation (validation socket bind + in-sandbox
-/// validator re-exec), spawn bwrap, and propagate its exit. Never returns.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the WSL helper is a dedicated per-command process that must spawn and wait for bwrap"
-)]
-fn run_wsl_helper(invocation: WslHelperInvocation) -> ! {
-    // Capture an `O_PATH` fd per writable bind *here*, inside WSL — this is the
-    // capture-at-validation step that on native Linux happens in the Zed process.
-    let mut fds = Vec::with_capacity(invocation.writable_paths.len());
-    for path in &invocation.writable_paths {
-        match open_o_path_fd(path) {
-            Ok(fd) => fds.push(fd),
-            Err(error) => {
-                // Fail closed: a writable bind we can't pin can't be verified.
-                eprintln!(
-                    "zed: WSL sandbox helper could not open writable bind {}: {error}",
-                    path.display()
-                );
-                std::process::exit(SANDBOX_SETUP_FAILED_EXIT_CODE);
-            }
-        }
-    }
-
-    let validation = if fds.is_empty() {
-        None
-    } else {
-        match ValidationFdSender::spawn(fds) {
-            Ok(sender) => Some(sender),
-            Err(error) => {
-                eprintln!("zed: WSL sandbox helper could not start the bind validator: {error}");
-                std::process::exit(SANDBOX_SETUP_FAILED_EXIT_CODE);
-            }
-        }
-    };
-
-    let current_exe = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("zed: WSL sandbox helper could not resolve its own path: {error}");
-            std::process::exit(SANDBOX_SETUP_FAILED_EXIT_CODE);
-        }
-    };
-
-    let mut args = invocation.base_args.clone();
-    // Always re-exec ourselves as the in-sandbox launcher, even when there is
-    // nothing to validate: the launcher is where the seccomp filter is installed
-    // on the untrusted command (see `exec_command`). When there are writable
-    // binds, also bind the validation socket so the launcher can verify them.
-    // WSL has no restricted-network bridge, so both bridge fields are the absent
-    // sentinel.
-    if let Some(sender) = &validation {
-        // Bind the validation socket in, after the base args' tmpfs and writable
-        // binds so it isn't shadowed.
-        args.push(OsString::from("--bind"));
-        args.push(sender.host_socket_path().as_os_str().to_os_string());
-        args.push(sender.sandbox_socket_path().as_os_str().to_os_string());
-    }
-    args.push(OsString::from("--"));
-    args.push(current_exe.into_os_string());
-    args.push(OsString::from(LAUNCHER_FLAG));
-    // Field 1: validation socket (in-sandbox path) or sentinel.
-    match &validation {
-        Some(sender) => args.push(sender.sandbox_socket_path().as_os_str().to_os_string()),
-        None => args.push(OsString::from(LAUNCHER_NONE)),
-    }
-    // Fields 2-3: bridge socket + port (WSL has no bridge).
-    args.push(OsString::from(LAUNCHER_NONE));
-    args.push(OsString::from(LAUNCHER_NONE));
-    // Field 4: writable bind-destination paths to validate (count, then paths);
-    // empty when there is nothing to validate.
-    let validation_paths: &[PathBuf] = if validation.is_some() {
-        &invocation.writable_paths
-    } else {
-        &[]
-    };
-    args.push(OsString::from(validation_paths.len().to_string()));
-    for path in validation_paths {
-        args.push(path.clone().into_os_string());
-    }
-    args.push(OsString::from("--"));
-    args.push(invocation.program.clone());
-    args.extend(invocation.args.iter().cloned());
-
-    let mut child = match Command::new(&invocation.bwrap_path).args(&args).spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            eprintln!("zed: WSL sandbox helper could not spawn bwrap: {error}");
-            std::process::exit(SANDBOX_SETUP_FAILED_EXIT_CODE);
-        }
-    };
-
-    let status = child.wait();
-    // Hold the validator open until bwrap (and thus the in-sandbox validator that
-    // connects to it during startup) has finished.
-    drop(validation);
-    match status {
-        Ok(status) => {
-            if let Some(code) = status.code() {
-                std::process::exit(code);
-            }
-            let signal = status.signal().unwrap_or(1);
-            std::process::exit(128 + signal);
-        }
-        Err(error) => {
-            eprintln!("zed: WSL sandbox helper failed waiting for bwrap: {error}");
-            std::process::exit(SANDBOX_SETUP_FAILED_EXIT_CODE);
-        }
-    }
 }
 
 fn run_bridge_listener(listener: TcpListener, socket_path: PathBuf) {
@@ -1602,49 +1377,6 @@ mod tests {
     }
 
     #[test]
-    fn test_wsl_helper_args_round_trip() {
-        let argv = launcher_argv(
-            "/path/to/zed",
-            vec![
-                WSL_HELPER_FLAG,
-                "/usr/bin/bwrap",
-                // base bwrap options (3 tokens)
-                "3",
-                "--ro-bind",
-                "/",
-                "/",
-                // writable binds to validate (1)
-                "1",
-                "/work/a",
-                "--",
-                "/bin/sh",
-                "-c",
-                "echo hi",
-            ],
-        );
-
-        let decoded = parse_wsl_helper_args(argv)
-            .expect("should be recognized as a WSL helper invocation")
-            .expect("should decode successfully");
-
-        assert_eq!(decoded.bwrap_path, PathBuf::from("/usr/bin/bwrap"));
-        assert_eq!(
-            decoded.base_args,
-            vec![
-                OsString::from("--ro-bind"),
-                OsString::from("/"),
-                OsString::from("/")
-            ]
-        );
-        assert_eq!(decoded.writable_paths, vec![PathBuf::from("/work/a")]);
-        assert_eq!(decoded.program, OsString::from("/bin/sh"));
-        assert_eq!(
-            decoded.args,
-            vec![OsString::from("-c"), OsString::from("echo hi")]
-        );
-    }
-
-    #[test]
     fn test_launcher_args_round_trip_no_bridge() {
         let validate_socket = "/tmp/zed-sandbox-validate-1234-0.sock";
         let argv = launcher_argv(
@@ -1891,11 +1623,11 @@ mod tests {
         );
     }
 
-    // A requested writable path that can't be created (here, under an existing
-    // file, so `create_dir_all` errors and the path never exists) must fail the
-    // whole invocation — not run the command with silently less write access
-    // than the agent asked for. This check runs before `resolve_bwrap`, so the
-    // test needs no real `bwrap`.
+    // A requested writable path that doesn't exist must fail the whole
+    // invocation — never be created with the agent's ambient permissions, and
+    // never run the command with silently less write access than the agent
+    // asked for. This check runs before `resolve_bwrap`, so the test needs no
+    // real `bwrap`.
     #[test]
     fn test_wrap_invocation_fails_when_writable_path_cannot_be_provided() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -1918,6 +1650,10 @@ mod tests {
         assert!(
             error.to_string().contains("writable sandbox path"),
             "unexpected error: {error:#}"
+        );
+        assert!(
+            !unbindable.exists(),
+            "wrap_invocation must never create a missing writable path"
         );
     }
 }

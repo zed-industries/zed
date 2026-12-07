@@ -14,10 +14,11 @@ use gpui::{
 use http_client::BlockedHttpClient;
 use language::{
     FakeLspAdapter, Language, LanguageConfig, LanguageMatcher, LanguageRegistry,
-    language_settings::{Formatter, FormatterList, LanguageSettings},
+    language_settings::{
+        ConfiguredLanguageServer, Formatter, FormatterList, LanguageSettings, all_language_settings,
+    },
     rust_lang, tree_sitter_typescript,
 };
-use node_runtime::NodeRuntime;
 use project::{
     ProjectPath,
     debugger::session::ThreadId,
@@ -33,7 +34,7 @@ use rpc::proto;
 use serde_json::json;
 use settings::{
     InlayHintSettingsContent, LanguageServerFormatterSpecifier, PrettierSettingsContent,
-    SettingsStore,
+    SemanticTokens, SettingsStore,
 };
 use std::{
     path::{Path, PathBuf},
@@ -92,16 +93,15 @@ async fn test_sharing_an_ssh_remote_project(
     // User A connects to the remote project via SSH.
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     languages.add(rust_lang());
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -180,7 +180,7 @@ async fn test_sharing_an_ssh_remote_project(
     cx_b.read(|cx| {
         assert_eq!(
             LanguageSettings::for_buffer(buffer_b.read(cx), cx).language_servers,
-            ["override-rust-analyzer".to_string()]
+            [ConfiguredLanguageServer::new("override-rust-analyzer")]
         )
     });
 
@@ -255,15 +255,14 @@ async fn test_ssh_collaboration_git_branches(
     // User A connects to the remote project via SSH.
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     let headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -437,10 +436,10 @@ async fn test_ssh_collaboration_git_worktrees(
     let headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: Arc::new(BlockedHttpClient),
-                node_runtime: NodeRuntime::unavailable(),
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -682,14 +681,14 @@ async fn test_ssh_collaboration_formatting_with_prettier(
         )
         .await;
 
-    let test_plugin = "test_plugin";
     let ts_lang = Arc::new(Language::new(
         LanguageConfig {
             name: "TypeScript".into(),
-            matcher: LanguageMatcher {
-                path_suffixes: vec!["ts".to_string()],
+            matcher: (LanguageMatcher {
+                path_suffixes: vec!["ts".into()],
                 ..LanguageMatcher::default()
-            },
+            })
+            .into(),
             ..LanguageConfig::default()
         },
         Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
@@ -698,13 +697,8 @@ async fn test_ssh_collaboration_formatting_with_prettier(
     client_b.language_registry().add(ts_lang.clone());
 
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
-    let mut fake_language_servers = languages.register_fake_lsp(
-        "TypeScript",
-        FakeLspAdapter {
-            prettier_plugins: vec![test_plugin],
-            ..Default::default()
-        },
-    );
+    let mut fake_language_servers =
+        languages.register_fake_lsp("TypeScript", FakeLspAdapter::default());
 
     // User A connects to the remote project via SSH.
     server_cx.update(HeadlessProject::init);
@@ -712,10 +706,10 @@ async fn test_ssh_collaboration_formatting_with_prettier(
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: NodeRuntime::unavailable(),
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -885,10 +879,10 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: Arc::new(BlockedHttpClient),
-                node_runtime: NodeRuntime::unavailable(),
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -926,19 +920,19 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
         let matching_server_ids = log_store
             .language_servers
             .iter()
-            .filter_map(|(server_id, state)| {
+            .filter_map(|(key, state)| {
                 state
                     .name
                     .as_ref()
                     .is_some_and(|name| name.0 == "the-language-server")
-                    .then_some(*server_id)
+                    .then_some(key.server_id)
             })
             .collect::<Vec<_>>();
         assert_eq!(matching_server_ids, vec![first_server_id]);
     });
 
     project_a.update(cx_a, |project, cx| {
-        project.restart_language_servers_for_buffers(vec![buffer], HashSet::default(), true, cx);
+        project.restart_language_servers_for_buffers(vec![buffer.clone()], HashSet::default(), cx);
     });
 
     let restarted_server = fake_language_servers.next().await.unwrap();
@@ -957,10 +951,6 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
             statuses[0].0, restarted_server_id,
             "restarting a remote language server should publish the replacement server id"
         );
-        assert_ne!(
-            statuses[0].0, first_server_id,
-            "restarting a remote language server should remove the previous server id"
-        );
         assert_eq!(statuses[0].1.name.0, "the-language-server");
     });
     cx_a.read_global::<GlobalLogStore, _>(|global, cx| {
@@ -968,12 +958,12 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
         let matching_server_ids = log_store
             .language_servers
             .iter()
-            .filter_map(|(server_id, state)| {
+            .filter_map(|(key, state)| {
                 state
                     .name
                     .as_ref()
                     .is_some_and(|name| name.0 == "the-language-server")
-                    .then_some(*server_id)
+                    .then_some(key.server_id)
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -981,11 +971,54 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
             vec![restarted_server_id],
             "restarting a remote language server should replace the old log store entry"
         );
-        assert!(
-            !log_store.language_servers.contains_key(&first_server_id),
-            "restarting a remote language server should remove the previous log store entry"
+    });
+
+    let lsp_store = project_a.read_with(cx_a, |project, _| project.lsp_store());
+    lsp_store.update(cx_a, |lsp_store, cx| {
+        lsp_store.stop_all_language_servers(cx);
+    });
+    executor.run_until_parked();
+    lsp_store.read_with(cx_a, |lsp_store, _| {
+        assert_eq!(lsp_store.language_server_statuses().count(), 0);
+    });
+
+    cx_a.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.project.all_languages.defaults.semantic_tokens = Some(SemanticTokens::Full);
+        });
+    });
+    executor.run_until_parked();
+    server_cx.read(|cx| {
+        assert_eq!(
+            all_language_settings(None, cx).defaults.semantic_tokens,
+            SemanticTokens::Full
         );
     });
+    lsp_store.read_with(cx_a, |lsp_store, _| {
+        assert_eq!(lsp_store.language_server_statuses().count(), 0);
+    });
+
+    project_a.update(cx_a, |project, cx| {
+        project.restart_language_servers_for_buffers(vec![buffer.clone()], HashSet::default(), cx);
+    });
+    executor.run_until_parked();
+    lsp_store.read_with(cx_a, |lsp_store, _| {
+        assert_eq!(lsp_store.language_server_statuses().count(), 1);
+    });
+    let mut resumed_server = fake_language_servers.next().await.unwrap();
+    assert_ne!(resumed_server.server.server_id(), restarted_server_id);
+    assert_eq!(
+        resumed_server
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .await
+            .text_document,
+        lsp::TextDocumentItem {
+            uri: lsp::Uri::from_file_path(path!("/project/a.rs")).unwrap(),
+            language_id: "rust".to_owned(),
+            version: 0,
+            text: "fn main() {}".to_owned(),
+        }
+    );
 }
 
 #[gpui::test]
@@ -1018,15 +1051,14 @@ async fn test_remote_server_debugger(
     // User A connects to the remote project via SSH.
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -1107,6 +1139,24 @@ async fn test_slow_adapter_startup_retries(
     server_cx: &mut TestAppContext,
     executor: BackgroundExecutor,
 ) {
+    test_remote_debug_session(cx_a, server_cx, executor, false).await;
+}
+
+#[gpui::test]
+async fn test_remote_debug_session_uses_tcp_proxy(
+    cx_a: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+    executor: BackgroundExecutor,
+) {
+    test_remote_debug_session(cx_a, server_cx, executor, true).await;
+}
+
+async fn test_remote_debug_session(
+    cx_a: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+    executor: BackgroundExecutor,
+    tcp_proxy: bool,
+) {
     cx_a.update(|cx| {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
         command_palette_hooks::init(cx);
@@ -1118,6 +1168,16 @@ async fn test_slow_adapter_startup_retries(
         dap_adapters::init(cx);
     });
     let (opts, server_ssh, _) = RemoteClient::fake_server(cx_a, server_cx);
+    if tcp_proxy {
+        let remote::RemoteConnectionOptions::Mock(options) = &opts else {
+            panic!("Expected a mock connection");
+        };
+        cx_a.update(|cx| {
+            remote::MockConnectionRegistry::update_global(cx, |registry, _| {
+                registry.enable_tcp_proxy(options).unwrap();
+            });
+        });
+    }
     let remote_fs = FakeFs::new(server_cx.executor());
     remote_fs
         .insert_tree(
@@ -1131,15 +1191,14 @@ async fn test_slow_adapter_startup_retries(
     // User A connects to the remote project via SSH.
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -1160,6 +1219,25 @@ async fn test_slow_adapter_startup_retries(
         .build_ssh_project(path!("/code"), client_ssh.clone(), false, cx_a)
         .await;
 
+    if tcp_proxy {
+        server_cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .project
+                        .dap
+                        .entry("fake-adapter".into())
+                        .or_default()
+                        .env = Some(HashMap::from_iter([(
+                        "ADAPTER_TEST".into(),
+                        "wrapped".into(),
+                    )]));
+                });
+            });
+        });
+    }
+
+    let mut async_cx = cx_a.to_async();
     let (workspace, cx_a) = client_a.build_workspace(&project_a, cx_a);
 
     let debugger_panel = workspace
@@ -1191,18 +1269,19 @@ async fn test_slow_adapter_startup_retries(
             adapter: "fake-adapter".into(),
             label: "test".into(),
             config: json!({
-                "request": "launch"
+                "request": "launch",
+                "cwd": "/code/project with spaces"
             }),
             tcp_connection: Some(TcpArgumentsTemplate {
-                port: None,
+                port: tcp_proxy.then_some(4567),
                 host: None,
-                timeout: None,
+                timeout: tcp_proxy.then_some(1234),
             }),
         },
         move |client| {
             let count = count.clone();
             client.on_request_ext::<dap::requests::Initialize, _>(move |_seq, _request| {
-                if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 5 {
+                if !tcp_proxy && count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 5 {
                     return RequestHandling::Exit;
                 }
                 RequestHandling::Respond(Ok(Capabilities::default()))
@@ -1216,6 +1295,48 @@ async fn test_slow_adapter_startup_retries(
         cx_a,
         |session: &mut project::debugger::session::Session, _| session.adapter_client().unwrap(),
     );
+    if tcp_proxy {
+        let expected = [
+            "-T",
+            "-w",
+            "/code/project with spaces",
+            "mock-remote-server",
+            "tcp",
+            "127.0.0.1:4567",
+            "1234",
+        ];
+        let binary = client.binary();
+        assert_eq!(binary.command.as_deref(), Some("mock"));
+        assert_eq!(
+            binary.arguments,
+            expected
+                .into_iter()
+                .chain(["--", "command"])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            binary.envs.get("ADAPTER_TEST").map(String::as_str),
+            Some("wrapped")
+        );
+        assert_eq!(binary.cwd, None);
+        assert!(!client.should_reconnect_for_ssh());
+
+        let child = client
+            .create_child_connection(
+                dap::client::SessionId(u32::MAX),
+                binary.clone(),
+                Box::new(|_| {}),
+                &mut async_cx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(child.binary().command.as_deref(), Some("mock"));
+        assert_eq!(child.binary().arguments, expected);
+        assert_eq!(child.binary().envs, binary.envs);
+        assert_eq!(child.binary().cwd, None);
+        assert!(!child.should_reconnect_for_ssh());
+    }
+
     client
         .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
             reason: dap::StoppedEventReason::Pause,
@@ -1300,7 +1421,6 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
 
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     languages.add(rust_lang());
 
@@ -1343,10 +1463,10 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -1441,7 +1561,7 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
     cx_a.read(|cx| {
         assert_eq!(
             LanguageSettings::for_buffer(buffer_before_approval.read(cx), cx).language_servers,
-            ["...".to_string()],
+            [ConfiguredLanguageServer::new("...")],
             "remote .zed/settings.json must not sync before trust approval"
         )
     });
@@ -1469,7 +1589,7 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
     cx_a.read(|cx| {
         assert_eq!(
             LanguageSettings::for_buffer(buffer_before_approval.read(cx), cx).language_servers,
-            ["override-rust-analyzer".to_string()],
+            [ConfiguredLanguageServer::new("override-rust-analyzer")],
             "remote .zed/settings.json should sync after trust approval"
         )
     });
@@ -1553,7 +1673,6 @@ async fn test_ssh_document_links_resolve(
 
     server_cx.update(HeadlessProject::init);
     let remote_http_client = Arc::new(BlockedHttpClient);
-    let node = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(server_cx.executor()));
     languages.add(rust_lang());
 
@@ -1623,10 +1742,10 @@ async fn test_ssh_document_links_resolve(
     let _headless_project = server_cx.new(|cx| {
         HeadlessProject::new(
             HeadlessAppState {
-                session: server_ssh,
+                session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: remote_http_client,
-                node_runtime: node,
+                managed_resources: HeadlessProject::create_managed_resources(server_ssh, cx),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),

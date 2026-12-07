@@ -109,7 +109,7 @@ impl LivekitWindow {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                |window, cx| {
+                move |window, cx| {
                     cx.new(|cx| {
                         let _events_task = cx.spawn_in(window, async move |this, cx| {
                             while let Some(event) = events.next().await {
@@ -134,8 +134,9 @@ impl LivekitWindow {
                     })
                 },
             )
-            .unwrap()
         })
+        .await
+        .expect("failed to open livekit window")
     }
 
     fn handle_room_event(&mut self, event: RoomEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -360,9 +361,9 @@ impl Render for LivekitWindow {
                             .px_2()
                             .bg(rgb(0x8888ff))
                             .child(SharedString::from(if state.speaking {
-                                format!("{} (speaking)", &identity.0)
+                                format!("{} (speaking)", identity.0)
                             } else if state.muted {
-                                format!("{} (muted)", &identity.0)
+                                format!("{} (muted)", identity.0)
                             } else {
                                 identity.0.clone()
                             }))

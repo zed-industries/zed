@@ -15,6 +15,7 @@ use anyhow::{Context as _, Result};
 use clock::Lamport;
 pub use clock::ReplicaId;
 use collections::{HashMap, HashSet};
+use gpui_util::debug_panic;
 use locator::Locator;
 use operation_queue::OperationQueue;
 pub use patch::Patch;
@@ -40,7 +41,6 @@ pub use subscription::*;
 pub use sum_tree::Bias;
 use sum_tree::{Dimensions, FilterCursor, SumTree, Summary, TreeMap, TreeSet};
 use undo_map::UndoMap;
-use util::debug_panic;
 
 #[cfg(any(test, feature = "test-support"))]
 use util::RandomCharIter;
@@ -136,12 +136,6 @@ pub struct Transaction {
     pub id: TransactionId,
     pub edit_ids: Vec<clock::Lamport>,
     pub start: clock::Global,
-}
-
-impl Transaction {
-    pub fn merge_in(&mut self, other: Transaction) {
-        self.edit_ids.extend(other.edit_ids);
-    }
 }
 
 impl HistoryEntry {
@@ -519,7 +513,7 @@ struct Edits<'a, D: TextDimension, F: FnMut(&FragmentSummary) -> bool> {
     since: &'a clock::Global,
     old_end: D,
     new_end: D,
-    range: Range<(&'a Locator, u32)>,
+    range_end: (&'a Locator, u32),
     buffer_id: BufferId,
 }
 
@@ -1296,10 +1290,6 @@ impl Buffer {
                 Operation::Undo(undo) => &undo.version,
             })
         }
-    }
-
-    pub fn has_deferred_ops(&self) -> bool {
-        !self.deferred_ops.is_empty()
     }
 
     pub fn peek_undo_stack(&self) -> Option<&HistoryEntry> {
@@ -2194,6 +2184,10 @@ impl BufferSnapshot {
         self.visible_text.to_string()
     }
 
+    pub fn text_with_line_endings(&self) -> String {
+        chunks_with_line_ending(&self.visible_text, self.line_ending).collect()
+    }
+
     pub fn line_ending(&self) -> LineEnding {
         self.line_ending
     }
@@ -2443,6 +2437,31 @@ impl BufferSnapshot {
         D: 'a + TextDimension,
         A: 'a + IntoIterator<Item = (Anchor, T)>,
     {
+        self.summaries_for_anchors_with_payload_impl::<D, A, T, false>(anchors)
+    }
+
+    pub fn summaries_for_anchors_unordered<'a, D, A>(
+        &'a self,
+        anchors: A,
+    ) -> impl 'a + Iterator<Item = D>
+    where
+        D: 'a + TextDimension,
+        A: 'a + IntoIterator<Item = Anchor>,
+    {
+        self.summaries_for_anchors_with_payload_impl::<D, _, (), true>(
+            anchors.into_iter().map(|anchor| (anchor, ())),
+        )
+        .map(|(summary, ())| summary)
+    }
+
+    fn summaries_for_anchors_with_payload_impl<'a, D, A, T, const ALLOW_BACKWARDS: bool>(
+        &'a self,
+        anchors: A,
+    ) -> impl 'a + Iterator<Item = (D, T)>
+    where
+        D: 'a + TextDimension,
+        A: 'a + IntoIterator<Item = (Anchor, T)>,
+    {
         let anchors = anchors.into_iter();
         let mut fragment_cursor = self
             .fragments
@@ -2483,13 +2502,23 @@ impl BufferSnapshot {
                 anchor.bias == Bias::Right,
             );
 
-            fragment_cursor.seek_forward(&Some(&insertion.fragment_id), Bias::Left);
+            let fragment_id = Some(&insertion.fragment_id);
+            // The cursor's start locator belongs to the preceding fragment.
+            if ALLOW_BACKWARDS && fragment_id <= fragment_cursor.start().0 {
+                fragment_cursor.seek(&fragment_id, Bias::Left);
+            } else {
+                fragment_cursor.seek_forward(&fragment_id, Bias::Left);
+            }
             let fragment = fragment_cursor.item().unwrap();
             let mut fragment_offset = fragment_cursor.start().1;
             if fragment.visible {
                 fragment_offset += (anchor.offset - insertion.split_offset) as usize;
             }
 
+            if ALLOW_BACKWARDS && fragment_offset < text_cursor.offset() {
+                text_cursor = self.visible_text.cursor(0);
+                position = D::zero(());
+            }
             position.add_assign(&text_cursor.summary(fragment_offset));
             (position, payload)
         })
@@ -2499,7 +2528,13 @@ impl BufferSnapshot {
     where
         D: TextDimension,
     {
-        self.text_summary_for_range(0..self.offset_for_anchor(anchor))
+        if anchor.is_min() {
+            D::zero(())
+        } else if anchor.is_max() {
+            D::from_text_summary(&self.visible_text.summary())
+        } else {
+            self.text_summary_for_range(0..self.offset_for_anchor(anchor))
+        }
     }
 
     pub fn offset_for_anchor(&self, anchor: &Anchor) -> usize {
@@ -2665,9 +2700,8 @@ impl BufferSnapshot {
     }
 
     pub fn can_resolve(&self, anchor: &Anchor) -> bool {
-        anchor.is_min()
-            || anchor.is_max()
-            || (self.remote_id == anchor.buffer_id && self.version.observed(anchor.timestamp()))
+        self.remote_id == anchor.buffer_id
+            && (anchor.is_min() || anchor.is_max() || self.version.observed(anchor.timestamp()))
     }
 
     pub fn clip_offset(&self, offset: usize, bias: Bias) -> usize {
@@ -2735,12 +2769,12 @@ impl BufferSnapshot {
         if *since == self.version {
             return None.into_iter().flatten();
         }
+        let start_fragment_id = self.fragment_id_for_anchor(&range.start);
         let mut cursor = self.fragments.filter(&None, move |summary| {
-            !since.observed_all(&summary.max_version)
+            !since.observed_all(&summary.max_version) && summary.max_id >= *start_fragment_id
         });
         cursor.next();
         let fragments_cursor = Some(cursor);
-        let start_fragment_id = self.fragment_id_for_anchor(&range.start);
         let (start, _, item) = self
             .fragments
             .find::<Dimensions<Option<&Locator>, FragmentTextSummary>, _>(
@@ -2768,7 +2802,7 @@ impl BufferSnapshot {
             since,
             old_end: D::zero(()),
             new_end: D::zero(()),
-            range: (start_fragment_id, range.start.offset)..(end_fragment_id, range.end.offset),
+            range_end: (end_fragment_id, range.end.offset),
             buffer_id: self.remote_id,
         })
         .into_iter()
@@ -3010,10 +3044,7 @@ impl<D: TextDimension + Ord, F: FnMut(&FragmentSummary) -> bool> Iterator for Ed
         let cursor = self.fragments_cursor.as_mut()?;
 
         while let Some(fragment) = cursor.item() {
-            if fragment.id < *self.range.start.0 {
-                cursor.next();
-                continue;
-            } else if fragment.id > *self.range.end.0 {
+            if fragment.id > *self.range_end.0 {
                 break;
             }
 
@@ -3045,11 +3076,11 @@ impl<D: TextDimension + Ord, F: FnMut(&FragmentSummary) -> bool> Iterator for Ed
 
             if !fragment.was_visible(self.since, self.undos) && fragment.visible {
                 let mut visible_end = cursor.end().visible;
-                if fragment.id == *self.range.end.0 {
+                if fragment.id == *self.range_end.0 {
                     visible_end = cmp::min(
                         visible_end,
                         cursor.start().visible
-                            + (self.range.end.1 - fragment.insertion_offset) as usize,
+                            + (self.range_end.1 - fragment.insertion_offset) as usize,
                     );
                 }
 
@@ -3072,11 +3103,11 @@ impl<D: TextDimension + Ord, F: FnMut(&FragmentSummary) -> bool> Iterator for Ed
                 self.new_end = new_end;
             } else if fragment.was_visible(self.since, self.undos) && !fragment.visible {
                 let mut deleted_end = cursor.end().deleted;
-                if fragment.id == *self.range.end.0 {
+                if fragment.id == *self.range_end.0 {
                     deleted_end = cmp::min(
                         deleted_end,
                         cursor.start().deleted
-                            + (self.range.end.1 - fragment.insertion_offset) as usize,
+                            + (self.range_end.1 - fragment.insertion_offset) as usize,
                     );
                 }
 
@@ -3641,6 +3672,25 @@ impl LineEnding {
             replaced.into()
         } else {
             text
+        }
+    }
+
+    /// Converts `text` to use this line ending.
+    ///
+    /// Detects the existing line ending of `text` first; if it already matches
+    /// `self`, the string is returned unchanged. Mixed line endings are not
+    /// supported: detection is based on the first newline found.
+    pub fn apply(&self, text: String) -> String {
+        match (LineEnding::detect(&text), self) {
+            (LineEnding::Unix, LineEnding::Unix) | (LineEnding::Windows, LineEnding::Windows) => {
+                text
+            }
+            (LineEnding::Unix, LineEnding::Windows) => text.replace('\n', "\r\n"),
+            (LineEnding::Windows, LineEnding::Unix) => {
+                let mut result = text;
+                LineEnding::normalize(&mut result);
+                result
+            }
         }
     }
 }
