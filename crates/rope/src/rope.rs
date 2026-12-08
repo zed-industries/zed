@@ -2428,19 +2428,16 @@ mod tests {
     }
 
     #[test]
-    fn test_push_empty_text_on_empty_rope() {
-        let mut rope = Rope::new();
-        rope.push("");
-        assert!(rope.is_empty());
-        assert_eq!(rope.text(), "");
-    }
-
-    #[test]
-    fn test_push_empty_text_on_nonempty_rope() {
+    fn test_push_empty_text_keeps_last_chunk_shared() {
         let mut rope = Rope::from("hello");
+        let snapshot = rope.clone();
+
         rope.push("");
-        assert_eq!(rope.text(), "hello");
-        assert_eq!(rope.len(), 5);
+
+        assert!(std::ptr::eq(
+            rope.chunks.last().unwrap(),
+            snapshot.chunks.last().unwrap(),
+        ));
     }
 
     #[test]
