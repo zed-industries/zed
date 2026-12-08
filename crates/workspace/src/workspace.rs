@@ -4963,6 +4963,7 @@ impl Workspace {
     ) -> bool {
         let focused_panel = self
             .active_dock(window, cx)
+            .filter(|dock| dock.focus_handle(cx).contains_focused(window, cx))
             .and_then(|dock| dock.read(cx).active_panel())
             .map(|panel| panel.panel_id());
         let mut did_focus_panel = false;
@@ -8768,7 +8769,9 @@ impl Workspace {
             ))
             .on_action(cx.listener(
                 |workspace: &mut Workspace, action: &pane::CloseActiveItem, window, cx| {
-                    if let Some(active_dock) = workspace.active_dock(window, cx) {
+                    if workspace.zoomed_position.is_none()
+                        && let Some(active_dock) = workspace.active_dock(window, cx)
+                    {
                         let dock = active_dock.read(cx);
                         if let Some(active_panel) = dock.active_panel() {
                             if active_panel.pane(cx).is_none() {
@@ -9008,6 +9011,10 @@ impl Workspace {
         })
     }
 
+    fn dock_is_visible_through_zoom(&self, position: DockPosition) -> bool {
+        self.zoomed.is_none() || self.zoomed_position == Some(position)
+    }
+
     fn render_dock(
         &self,
         position: DockPosition,
@@ -9048,12 +9055,13 @@ impl Workspace {
             DockPosition::Right => ("right-dock", "Right dock"),
             DockPosition::Bottom => ("bottom-dock", "Bottom dock"),
         };
-        let dock_is_open = dock.read(cx).is_open();
+        let dock_is_visible =
+            dock.read(cx).is_open() && self.dock_is_visible_through_zoom(position);
         let a11y_active = window.is_a11y_active();
 
         let mut container = div()
             .id(dock_element_id)
-            .when(dock_is_open, |this| {
+            .when(dock_is_visible, |this| {
                 this.role(gpui::Role::Complementary)
                     .aria_label(dock_label)
                     .when(a11y_active, |this| {
@@ -9073,7 +9081,7 @@ impl Workspace {
                 None => container.child(dock.clone()),
             })
             .children(leader_border)
-            .when(dock_is_open, |container| {
+            .when(dock_is_visible, |container| {
                 container.children(panel_highlight_overlay(
                     focused_surface,
                     FocusedSurface::Dock(position),
@@ -9136,20 +9144,16 @@ impl Workspace {
     /// [`FocusNextPart`]/[`FocusPreviousPart`] so keyboard and screen-reader
     /// users can move between regions without a mouse.
     fn focusable_parts(&self, cx: &App) -> Vec<FocusablePart> {
-        // The interactive focus target inside an open dock: the active panel, or
-        // the dock itself as a fallback. This is what region navigation focuses
-        // when no screen reader is active (preserving the previous behavior).
-        fn dock_content_handle(dock: &Entity<Dock>, cx: &App) -> FocusHandle {
-            let dock = dock.read(cx);
-            dock.active_panel()
-                .map(|panel| panel.activation_focus_handle(cx))
-                .unwrap_or_else(|| dock.focus_handle(cx))
-        }
-
         let dock_part = |dock: &Entity<Dock>, wrapper: &FocusHandle| {
-            dock.read(cx)
-                .is_open()
-                .then(|| FocusablePart::landmark(wrapper.clone(), dock_content_handle(dock, cx)))
+            let dock = dock.read(cx);
+            if !self.dock_is_visible_through_zoom(dock.position()) {
+                return None;
+            }
+            let panel = dock.visible_panel()?;
+            Some(FocusablePart::landmark(
+                wrapper.clone(),
+                panel.activation_focus_handle(cx),
+            ))
         };
 
         let mut parts = Vec::new();
@@ -9163,15 +9167,17 @@ impl Workspace {
             &self.region_focus_handles.left_dock,
         ));
 
-        let center_pane = self
-            .last_active_center_pane
-            .as_ref()
-            .and_then(|pane| pane.upgrade())
-            .unwrap_or_else(|| self.center.first_pane());
-        parts.push(FocusablePart::landmark(
-            self.region_focus_handles.editor.clone(),
-            center_pane.read(cx).focus_handle(cx),
-        ));
+        if self.zoomed_position.is_none() {
+            let center_pane = self
+                .last_active_center_pane
+                .as_ref()
+                .and_then(|pane| pane.upgrade())
+                .unwrap_or_else(|| self.center.first_pane());
+            parts.push(FocusablePart::landmark(
+                self.region_focus_handles.editor.clone(),
+                center_pane.read(cx).focus_handle(cx),
+            ));
+        }
 
         parts.extend(dock_part(
             &self.right_dock,
@@ -9280,10 +9286,8 @@ impl Workspace {
     ) -> impl IntoElement {
         div()
             .id("editor-region")
-            .role(gpui::Role::Main)
-            .aria_label("Editor")
-            .when(window.is_a11y_active(), |this| {
-                this.track_focus(&self.region_focus_handles.editor)
+            .when(self.zoomed.is_none(), |element| {
+                self.editor_landmark(element, window)
             })
             .size_full()
             .child(self.center.render(
@@ -9293,6 +9297,15 @@ impl Workspace {
                 window,
                 cx,
             ))
+    }
+
+    fn editor_landmark(&self, element: Stateful<Div>, window: &Window) -> Stateful<Div> {
+        element
+            .role(gpui::Role::Main)
+            .aria_label("Editor")
+            .when(window.is_a11y_active(), |this| {
+                this.track_focus(&self.region_focus_handles.editor)
+            })
     }
 
     pub fn for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
@@ -9723,7 +9736,7 @@ fn pane_highlight(focused: bool, cx: &App) -> Option<Div> {
         WorkspaceSettings::get_global(cx).active_pane_modifiers,
         focused,
         colors.border_selected,
-        colors.editor_background,
+        colors.background.blend(colors.editor_background),
     )
 }
 
@@ -10271,7 +10284,14 @@ impl Render for Workspace {
 
         let focused_surface = self.focused_surface(window, cx);
         let pane_render_context = PaneRenderContext {
-            editor_region: Some(&self.region_focus_handles.editor),
+            editor_region_focused: Some(
+                self.region_focus_handles.editor.is_focused(window)
+                    || self.modal_layer.read(cx).holds_focus_for(
+                        &self.active_pane.focus_handle(cx),
+                        window,
+                        cx,
+                    ),
+            ),
             follower_states: &self.follower_states,
             active_call: self.active_call(),
             active_pane: &self.active_pane,
@@ -10687,7 +10707,7 @@ impl Render for Workspace {
                                     )
                                     .into_any_element()
                                 } else {
-                                    div()
+                                    self.editor_landmark(div().id("zoomed-editor-region"), window)
                                         .size_full()
                                         .child(view)
                                         .children(pane_highlight(
@@ -16304,6 +16324,27 @@ mod tests {
         workspace.update_in(cx, |_, window, _| {
             assert!(activation_focus_handle.is_focused(window));
         });
+
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.region_focus_handles.right_dock.focus(window, cx);
+            assert!(workspace.toggle_panel_focus::<TestPanel>(window, cx));
+            assert!(activation_focus_handle.is_focused(window));
+        });
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.region_focus_handles.right_dock.focus(window, cx);
+            workspace.move_part_focus(false, window, cx);
+            assert!(!workspace.region_focus_handles.editor.is_focused(window));
+            assert!(
+                workspace
+                    .status_bar
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+        });
     }
 
     #[gpui::test]
@@ -17034,7 +17075,9 @@ mod tests {
             None,
             None,
             &PaneRenderContext {
-                editor_region: Some(&workspace.region_focus_handles.editor),
+                editor_region_focused: Some(
+                    workspace.region_focus_handles.editor.is_focused(window),
+                ),
                 follower_states: &workspace.follower_states,
                 active_call: workspace.active_call(),
                 active_pane: &workspace.active_pane,
@@ -17116,7 +17159,7 @@ mod tests {
                 .set_user_settings(
                     r##"{
                         "active_pane_modifiers": { "inactive_opacity": 0 },
-                        "experimental.theme_overrides": { "editor.background": "#11223300" }
+                        "experimental.theme_overrides": { "background": "#aabcde80", "editor.background": "#00000000" }
                     }"##,
                     cx,
                 )
@@ -17149,7 +17192,9 @@ mod tests {
                 let overlays = window
                     .painted_quads()
                     .iter()
-                    .filter(|quad| quad.background.as_solid() == Some(background.alpha(1.)))
+                    .filter(|quad| {
+                        quad.background.as_solid() == Some(cx.theme().colors().background.alpha(1.))
+                    })
                     .count();
                 assert_eq!(overlays, if split { 2 } else { 1 });
             });
@@ -17160,7 +17205,7 @@ mod tests {
             cx.update(|window, cx| window.draw(cx).clear(cx));
             workspace.update_in(cx, |workspace, window, cx| {
                 assert!(workspace.region_focus_handles.editor.is_focused(window));
-                let dim_color = cx.theme().colors().editor_background.alpha(1.);
+                let dim_color = cx.theme().colors().background.alpha(1.);
                 let quads = window.painted_quads();
                 let mut overlays = quads
                     .iter()
@@ -17188,6 +17233,52 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    async fn test_editor_zoom_hides_inactive_dock_overlay(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r##"{
+                "active_panel_modifiers": { "inactive_opacity": 0 },
+                "experimental.theme_overrides": {
+                    "background": "#00000000", "editor.background": "#00000000",
+                    "panel.background": "#00000000", "panel.overlay_background": "#ff00ff"
+                }
+            }"##,
+                    cx,
+                )
+                .expect("valid settings");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |root, _| root.workspace().clone());
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        let pane = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel, window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            workspace.active_pane().clone()
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| item.focus_handle(cx).focus(window, cx));
+        pane.update_in(cx, |pane, window, cx| pane.zoom_in(&ZoomIn, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.zoomed.is_some());
+            assert!(workspace.left_dock.read(cx).is_open());
+            let tint = cx.theme().colors().panel_overlay_background;
+            assert!(
+                !window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background.as_solid() == Some(tint))
+            );
+        });
     }
 
     #[gpui::test]
@@ -21170,6 +21261,14 @@ mod tests {
         workspace.update_in(cx, |_, window, cx| {
             assert!(panel.read(cx).focus_handle(cx).contains_focused(window, cx));
         });
+
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+        cx.dispatch_action(pane::CloseActiveItem::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 2);
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomOut));
+        cx.run_until_parked();
 
         // Assert that the `pane::CloseActiveItem` action is handled at the
         // workspace level when one of the dock panels is focused and, in that

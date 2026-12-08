@@ -8,8 +8,8 @@ use crate::{
 use anyhow::Result;
 use collections::HashMap;
 use gpui::{
-    Along, AnyView, AnyWeakView, Axis, Bounds, Entity, FocusHandle, Hsla, IntoElement, MouseButton,
-    Pixels, Point, StyleRefinement, WeakEntity, Window,
+    Along, AnyView, AnyWeakView, Axis, Bounds, Entity, Hsla, IntoElement, MouseButton, Pixels,
+    Point, StyleRefinement, WeakEntity, Window,
 };
 use parking_lot::Mutex;
 use project::Project;
@@ -288,7 +288,7 @@ pub struct PaneRenderContext<'a> {
     pub project: &'a Entity<Project>,
     pub follower_states: &'a HashMap<CollaboratorId, FollowerState>,
     pub active_call: Option<&'a dyn AnyActiveCall>,
-    pub editor_region: Option<&'a FocusHandle>,
+    pub editor_region_focused: Option<bool>,
     pub active_pane: &'a Entity<Pane>,
     pub app_state: &'a Arc<AppState>,
     pub workspace: &'a WeakEntity<Workspace>,
@@ -301,16 +301,13 @@ pub struct LeaderDecoration {
 }
 
 pub trait PaneLeaderDecorator {
-    fn editor_region(&self) -> Option<&FocusHandle> {
+    fn editor_region_focused(&self) -> Option<bool> {
         None
     }
 
     fn pane_has_focus(&self, pane: &Entity<Pane>, window: &Window, cx: &App) -> bool {
         pane.read(cx).has_focus(window, cx)
-            || (pane == self.active_pane()
-                && self
-                    .editor_region()
-                    .is_some_and(|region| region.is_focused(window)))
+            || (pane == self.active_pane() && self.editor_region_focused().unwrap_or(false))
     }
 
     fn decorate(&self, pane: &Entity<Pane>, cx: &App) -> LeaderDecoration;
@@ -346,8 +343,8 @@ impl PaneLeaderDecorator for ActivePaneDecorator<'_> {
 }
 
 impl PaneLeaderDecorator for PaneRenderContext<'_> {
-    fn editor_region(&self) -> Option<&FocusHandle> {
-        self.editor_region
+    fn editor_region_focused(&self) -> Option<bool> {
+        self.editor_region_focused
     }
 
     fn decorate(&self, pane: &Entity<Pane>, cx: &App) -> LeaderDecoration {
@@ -553,7 +550,8 @@ impl Member {
                 } else {
                     px(0.)
                 };
-                let overlay = if (basis == 0 && render_cx.editor_region().is_some()) || is_maximized
+                let overlay = if (basis == 0 && render_cx.editor_region_focused().is_some())
+                    || is_maximized
                 {
                     crate::pane_highlight(focused, cx).map(|overlay| overlay.inset(border_inset))
                 } else {
@@ -1011,7 +1009,7 @@ impl PaneAxis {
         let panel = settings.active_panel_modifiers;
         let panel_highlight_enabled = panel.border_size.is_some_and(|size| size.0 > 0.)
             || panel.inactive_opacity.is_some_and(|opacity| opacity.0 < 1.);
-        let modifiers = if render_cx.editor_region().is_none() && panel_highlight_enabled {
+        let modifiers = if render_cx.editor_region_focused().is_none() && panel_highlight_enabled {
             Default::default()
         } else {
             settings.active_pane_modifiers
@@ -1425,9 +1423,10 @@ mod element {
                 child.element.paint(window, cx);
             }
 
+            let colors = cx.theme().colors();
             let inactive_background = crate::inactive_overlay_color(
                 self.modifiers,
-                cx.theme().colors().editor_background,
+                colors.background.blend(colors.editor_background),
             );
             let active_border = self.modifiers.border_size.filter(|size| size.0 > 0.);
 

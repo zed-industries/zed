@@ -1526,7 +1526,7 @@ impl Render for TerminalPanel {
                         workspace.zoomed_item(),
                         None,
                         &workspace::PaneRenderContext {
-                            editor_region: None,
+                            editor_region_focused: None,
                             follower_states: &HashMap::default(),
                             active_call: workspace.active_call(),
                             active_pane: &self.active_pane,
