@@ -3667,14 +3667,6 @@ impl LineEnding {
         }
     }
 
-    pub fn normalize_cow(text: Cow<str>) -> Cow<str> {
-        if let Cow::Owned(replaced) = LINE_SEPARATORS_REGEX.replace_all(&text, "\n") {
-            replaced.into()
-        } else {
-            text
-        }
-    }
-
     /// Converts `text` to use this line ending.
     ///
     /// Detects the existing line ending of `text` first; if it already matches

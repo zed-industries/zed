@@ -4117,13 +4117,6 @@ impl AgentPanel {
         }
     }
 
-    pub fn visible_terminal_view(&self) -> Option<&Entity<TerminalView>> {
-        match self.visible_surface() {
-            VisibleSurface::Terminal(terminal_view) => Some(terminal_view),
-            _ => None,
-        }
-    }
-
     fn toggle_terminal_thread_search(
         &mut self,
         _: &crate::ToggleSearch,

@@ -12,7 +12,6 @@ use futures::FutureExt;
 use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use gpui::{AnyView, App, AsyncApp, BackgroundExecutor, Task, Window};
 use icons::IconName;
-use parking_lot::Mutex;
 use std::sync::Arc;
 
 pub type CreateProviderSettingsView = Arc<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
@@ -75,20 +74,7 @@ pub struct CompactionResult {
 }
 
 pub struct LanguageModelTextStream {
-    pub message_id: Option<String>,
     pub stream: BoxStream<'static, Result<String, LanguageModelCompletionError>>,
-    // Has complete token usage after the stream has finished
-    pub last_token_usage: Arc<Mutex<TokenUsage>>,
-}
-
-impl Default for LanguageModelTextStream {
-    fn default() -> Self {
-        Self {
-            message_id: None,
-            stream: Box::pin(futures::stream::empty()),
-            last_token_usage: Arc::new(Mutex::new(TokenUsage::default())),
-        }
-    }
 }
 
 /// A language model offered by a [`LanguageModelProvider`].
@@ -382,10 +368,6 @@ impl LanguageModel {
         self.tool_choice_support.supports(choice)
     }
 
-    pub fn supports_streaming_tools(&self) -> bool {
-        self.supports_streaming_tools
-    }
-
     pub fn supports_split_token_display(&self) -> bool {
         self.supports_split_token_display
     }
@@ -455,61 +437,17 @@ pub trait LanguageModelClient: 'static {
         let future = self.stream_completion(model, request, cx);
 
         async move {
-            let events = future.await?;
-            let mut events = events.fuse();
-            let mut message_id = None;
-            let mut first_item_text = None;
-            let last_token_usage = Arc::new(Mutex::new(TokenUsage::default()));
-
-            if let Some(first_event) = events.next().await {
-                match first_event {
-                    Ok(LanguageModelCompletionEvent::StartMessage { message_id: id }) => {
-                        message_id = Some(id);
+            let stream = future
+                .await?
+                .filter_map(|event| async move {
+                    match event {
+                        Ok(LanguageModelCompletionEvent::Text(text)) => Some(Ok(text)),
+                        Ok(_) => None,
+                        Err(error) => Some(Err(error)),
                     }
-                    Ok(LanguageModelCompletionEvent::Text(text)) => {
-                        first_item_text = Some(text);
-                    }
-                    _ => (),
-                }
-            }
-
-            let stream = futures::stream::iter(first_item_text.map(Ok))
-                .chain(events.filter_map({
-                    let last_token_usage = last_token_usage.clone();
-                    move |result| {
-                        let last_token_usage = last_token_usage.clone();
-                        async move {
-                            match result {
-                                Ok(LanguageModelCompletionEvent::Queued { .. }) => None,
-                                Ok(LanguageModelCompletionEvent::Started) => None,
-                                Ok(LanguageModelCompletionEvent::StartMessage { .. }) => None,
-                                Ok(LanguageModelCompletionEvent::Text(text)) => Some(Ok(text)),
-                                Ok(LanguageModelCompletionEvent::Thinking { .. }) => None,
-                                Ok(LanguageModelCompletionEvent::RedactedThinking { .. }) => None,
-                                Ok(LanguageModelCompletionEvent::ReasoningDetails(_)) => None,
-                                Ok(LanguageModelCompletionEvent::InputTransformations(_)) => None,
-                                Ok(LanguageModelCompletionEvent::Stop(_)) => None,
-                                Ok(LanguageModelCompletionEvent::ToolUse(_)) => None,
-                                Ok(LanguageModelCompletionEvent::ToolUseJsonParseError {
-                                    ..
-                                }) => None,
-                                Ok(LanguageModelCompletionEvent::Compaction(_)) => None,
-                                Ok(LanguageModelCompletionEvent::UsageUpdate(token_usage)) => {
-                                    *last_token_usage.lock() = token_usage;
-                                    None
-                                }
-                                Err(err) => Some(Err(err)),
-                            }
-                        }
-                    }
-                }))
+                })
                 .boxed();
-
-            Ok(LanguageModelTextStream {
-                message_id,
-                stream,
-                last_token_usage,
-            })
+            Ok(LanguageModelTextStream { stream })
         }
         .boxed()
     }
@@ -738,5 +676,45 @@ impl LanguageModelCostInfo {
         } else {
             SharedString::from(format!("{:.2}", cost))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    async fn text_stream_preserves_errors_and_filters_metadata(cx: &gpui::TestAppContext) {
+        let provider = fake_provider::FakeLanguageModelProvider::default();
+        let model = provider.model("fake");
+        let request = LanguageModelRequest::default();
+        let response = provider.stream_completion_text(&model, request.clone(), &cx.to_async());
+
+        provider.send_error(&model, &request, anyhow::anyhow!("first event"));
+        provider.send_event(&model, &request, LanguageModelCompletionEvent::Started);
+        provider.send_text(&model, &request, "hello");
+        provider.send_event(
+            &model,
+            &request,
+            LanguageModelCompletionEvent::UsageUpdate(TokenUsage::default()),
+        );
+        provider.send_error(&model, &request, anyhow::anyhow!("last event"));
+        provider.end_stream(&model, &request);
+
+        let items: Vec<_> = response
+            .await
+            .expect("completion should start")
+            .stream
+            .map(|item| item.map_err(|error| error.to_string()))
+            .collect()
+            .await;
+        assert_eq!(
+            items,
+            vec![
+                Err("first event".into()),
+                Ok("hello".into()),
+                Err("last event".into())
+            ]
+        );
     }
 }
