@@ -1194,8 +1194,7 @@ fn is_ptmx_device(stat: &libc::stat) -> bool {
 /// at its usual path (the same devpts can be mounted elsewhere).
 fn is_pty_device(stat: &libc::stat, path: &Path) -> bool {
     stat.st_mode & libc::S_IFMT == libc::S_IFCHR
-        && ((136..=143).contains(&libc::major(stat.st_rdev))
-            || path.starts_with("/dev/pts/"))
+        && ((136..=143).contains(&libc::major(stat.st_rdev)) || path.starts_with("/dev/pts/"))
 }
 
 fn entry_exists(parent: &OwnedFd, name: &CString) -> io::Result<bool> {

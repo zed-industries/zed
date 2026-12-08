@@ -2406,7 +2406,11 @@ PY"#
             let mut shown = [0u8; 512];
             // SAFETY: read into a buffer we own.
             let received = unsafe {
-                libc::read(pty.master.as_raw_fd(), shown.as_mut_ptr().cast(), shown.len())
+                libc::read(
+                    pty.master.as_raw_fd(),
+                    shown.as_mut_ptr().cast(),
+                    shown.len(),
+                )
             };
             if received > 0 {
                 screen.extend_from_slice(&shown[..received as usize]);
@@ -2425,9 +2429,8 @@ PY"#
         let mut typed = &b"USER-TYPED-SECRET-9911\n"[..];
         while !typed.is_empty() {
             // SAFETY: write from a buffer we own.
-            let written = unsafe {
-                libc::write(pty.master.as_raw_fd(), typed.as_ptr().cast(), typed.len())
-            };
+            let written =
+                unsafe { libc::write(pty.master.as_raw_fd(), typed.as_ptr().cast(), typed.len()) };
             assert!(written >= 0, "typing the password failed");
             typed = &typed[written as usize..];
         }
@@ -2447,8 +2450,8 @@ PY"#
         };
         show(&mut screen);
         // Read before dropping the sandbox, which removes its temp dir.
-        let received = std::fs::read_to_string(sandbox.temp_dir().join("password.txt"))
-            .unwrap_or_default();
+        let received =
+            std::fs::read_to_string(sandbox.temp_dir().join("password.txt")).unwrap_or_default();
         let screen = String::from_utf8_lossy(&screen);
         let own_terminal_works = status.success()
             && screen.contains("Password: ")
@@ -2504,12 +2507,14 @@ PY"#
         }
         let mut name = [0u8; 64];
         // SAFETY: ptsname_r fills in the buffer.
-        if unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) }
-            != 0
+        if unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) } != 0
         {
             return Err(std::io::Error::last_os_error());
         }
-        let end = name.iter().position(|byte| *byte == 0).unwrap_or(name.len());
+        let end = name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(name.len());
         let slave_path = PathBuf::from(std::ffi::OsStr::from_bytes(&name[..end]));
         let slave = std::fs::OpenOptions::new()
             .read(true)
