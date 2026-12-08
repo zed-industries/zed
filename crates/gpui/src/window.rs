@@ -8088,7 +8088,11 @@ impl Window {
 
         // Fall back to built-in action handling.
         match request.action {
-            accesskit::Action::Click => {
+            // Screen readers activate checkboxes through the UIA TogglePattern,
+            // which accesskit_windows reports as `Action::Toggle` rather than
+            // `Action::Click`. Dispatch the same synthetic click so toggleable
+            // elements (e.g. checkboxes) respond to assistive technology.
+            accesskit::Action::Click | accesskit::Action::Toggle => {
                 if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
                     let center = bounds.center();
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
