@@ -67,6 +67,7 @@ Non-negative `float` values
 Set `active_panel_modifiers` to highlight the focused dock panel or threads sidebar.
 `border_size` sets the inset border width in pixels. The border uses the theme's `panel.focused_border` color.
 `inactive_opacity` controls how much unfocused panel content is visible, from `0.0` (hidden) to `1.0` (fully visible).
+Panel dimming applies while focus is in an editor pane, a dock, or the threads sidebar.
 
 Both effects are off by default. Enabling either effect highlights the whole dock, including split terminals and debugger panes. With both effects off, splits inside docks follow `active_pane_modifiers`.
 
