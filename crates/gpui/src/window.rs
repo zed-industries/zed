@@ -1094,6 +1094,7 @@ pub(crate) struct PaintIndex {
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
+    window_control_hitboxes_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
@@ -4856,6 +4857,7 @@ impl Window {
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
+            window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -4877,6 +4879,10 @@ impl Window {
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
                 .iter()
                 .cloned(),
+        );
+        self.next_frame.window_control_hitboxes.extend_from_slice(
+            &self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index],
         );
         self.next_frame.input_handlers.extend(
             self.rendered_frame.input_handlers
@@ -11672,6 +11678,50 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn cached_view_replays_window_control_hitboxes(cx: &mut TestAppContext) {
+        use crate::WindowControlArea::{Close, Drag};
+
+        struct CloseButton;
+
+        impl Render for CloseButton {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().window_control_area(Close)
+            }
+        }
+
+        struct TitleBar(Entity<CloseButton>);
+
+        impl Render for TitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().window_control_area(Drag).child(
+                    self.0
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(32.))),
+                )
+            }
+        }
+
+        let window = cx.add_window(|_, cx| TitleBar(cx.new(|_| CloseButton)));
+        cx.update_window(window.into(), |_, window, cx| {
+            let close_hitbox_id = |window: &Window| {
+                let [(Drag, _), (Close, hitbox)] =
+                    window.rendered_frame.window_control_hitboxes.as_slice()
+                else {
+                    panic!("expected the title bar and close button hitboxes");
+                };
+                hitbox.id
+            };
+
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let original = close_hitbox_id(window);
+            window.draw(cx).clear(cx);
+            assert_eq!(close_hitbox_id(window), original);
+        })
+        .expect("draw title bar");
     }
 
     #[gpui::test]
