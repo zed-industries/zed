@@ -508,40 +508,6 @@ pub trait LanguageModelClient: 'static {
         .boxed()
     }
 
-    /// Completes `request` from `model`, resolving to its first complete tool use.
-    fn stream_completion_tool(
-        &self,
-        model: &LanguageModel,
-        request: LanguageModelRequest,
-        cx: &AsyncApp,
-    ) -> BoxFuture<'static, Result<LanguageModelToolUse, LanguageModelCompletionError>> {
-        let future = self.stream_completion(model, request, cx);
-
-        async move {
-            let events = future.await?;
-            let mut events = events.fuse();
-
-            while let Some(event) = events.next().await {
-                match event {
-                    Ok(LanguageModelCompletionEvent::ToolUse(tool_use))
-                        if tool_use.is_input_complete =>
-                    {
-                        return Ok(tool_use);
-                    }
-                    Err(err) => {
-                        return Err(err);
-                    }
-                    _ => {}
-                }
-            }
-
-            Err(LanguageModelCompletionError::Other(anyhow::anyhow!(
-                "Stream ended without receiving a complete tool use"
-            )))
-        }
-        .boxed()
-    }
-
     /// Counts request input without generating output, when supported by the provider.
     ///
     /// Counts may be estimates and differ from subsequent measured usage. Callers

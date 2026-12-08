@@ -39,12 +39,13 @@ fn plan(bump: &WorkflowInput) -> NamedJob {
         .with_permissions([(TokenPermissions::Metadata, Level::Read)])
         .into();
     let plan = named::bash(indoc! {r#"
-        cargo xtask gpui plan --sha "$GITHUB_SHA" --bump "$BUMP" \
-            --workflow-output "$GITHUB_OUTPUT"
-        sed -n 's/^release_plan=//p' "$GITHUB_OUTPUT" > release.json
-        test -s release.json
+        gpui_sha=$(git -C ../gpui rev-parse HEAD)
+        cargo xtask gpui plan --sha "$gpui_sha" --bump "$BUMP" --workflow-output "$GITHUB_OUTPUT"
+        sed -n 's/^release_plan=//p' "$GITHUB_OUTPUT" > ../release.json
+        test -s ../release.json
     "#})
     .id("plan")
+    .working_directory("zed")
     .add_env(("BUMP", bump.to_string()))
     .add_env(("GH_TOKEN", token.to_string()))
     .add_env(("CARGO_REGISTRY_TOKEN", CRATES_IO_TOKEN));
@@ -60,7 +61,13 @@ fn plan(bump: &WorkflowInput) -> NamedJob {
                 ("repositories".to_owned(), repositories.to_string()),
                 ("crates".to_owned(), crates.to_string()),
             ])
-            .add_step(steps::checkout_repo())
+            .add_step(steps::checkout_repo().with_path("zed"))
+            .add_step(
+                steps::checkout_repo()
+                    .with_repository(crate::tasks::gpui::GPUI_REPOSITORY)
+                    .with_ref("main")
+                    .with_path("gpui"),
+            )
             .add_step(steps::cache_rust_dependencies_namespace())
             .add_step(authenticate)
             .add_step(plan)

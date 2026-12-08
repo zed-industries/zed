@@ -3228,10 +3228,25 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
         match &event {
             PlatformInput::MouseDown(_) => {
                 drop(lock);
-                unsafe {
-                    let input_context: *mut AnyObject = msg_send![this, inputContext];
-                    if !input_context.is_null() {
-                        let _: Bool = msg_send![input_context, handleEvent: native_event];
+                let input_context: *mut AnyObject = unsafe { msg_send![this, inputContext] };
+                if !input_context.is_null() {
+                    let handled_by_input_method: Bool =
+                        unsafe { msg_send![input_context, handleEvent: native_event] };
+                    // Input methods keep composing through clicks they don't consume, so the next
+                    // keystroke would re-insert the whole composition at the stale position. End
+                    // it here, like the Linux backends do.
+                    // The input method is told first so that anything it commits in response
+                    // still replaces the marked range rather than landing next to it.
+                    if !handled_by_input_method.as_bool()
+                        && with_input_handler(this, |input_handler| {
+                            input_handler.marked_text_range().is_some()
+                        })
+                        .unwrap_or(false)
+                    {
+                        unsafe {
+                            let _: () = msg_send![input_context, discardMarkedText];
+                        }
+                        with_input_handler(this, |input_handler| input_handler.unmark_text());
                     }
                 }
                 lock = window_state.as_ref().lock();
