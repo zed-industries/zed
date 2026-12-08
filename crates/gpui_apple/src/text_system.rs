@@ -33,9 +33,9 @@ use font_kit::{
 };
 use gpui::{
     Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
-    FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams,
-    Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size,
-    TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
+    FontStyle, FontTableTag, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem,
+    RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun,
+    SharedString, Size, TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
@@ -213,13 +213,13 @@ impl PlatformTextSystem for AppleTextSystem {
         self.0.read().glyph_for_char(font_id, ch)
     }
 
-    fn font_table(&self, font_id: FontId, tag: &[u8; 4]) -> Option<Vec<u8>> {
+    fn font_table(&self, font_id: FontId, tag: FontTableTag) -> Option<Vec<u8>> {
         self.0
             .read()
             .fonts
             .get(font_id.0)?
             .native_font()
-            .get_font_table(u32::from_be_bytes(*tag))
+            .get_font_table(u32::from_be_bytes(tag.0))
             .map(|data| data.bytes().to_vec())
     }
 
@@ -1285,7 +1285,7 @@ mod tests {
             fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
                 self.inner.glyph_for_char(font_id, ch)
             }
-            fn font_table(&self, font_id: FontId, tag: &[u8; 4]) -> Option<Vec<u8>> {
+            fn font_table(&self, font_id: FontId, tag: FontTableTag) -> Option<Vec<u8>> {
                 self.inner.font_table(font_id, tag)
             }
             fn glyph_raster_bounds(

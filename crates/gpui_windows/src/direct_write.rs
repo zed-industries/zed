@@ -209,11 +209,11 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         self.state.read().glyph_for_char(font_id, ch)
     }
 
-    fn font_table(&self, font_id: FontId, tag: &[u8; 4]) -> Option<Vec<u8>> {
+    fn font_table(&self, font_id: FontId, tag: FontTableTag) -> Option<Vec<u8>> {
         let state = self.state.read();
         let font_info = state.fonts.get(font_id.0)?;
         // DirectWrite's DWRITE_MAKE_OPENTYPE_TAG packs the 4-byte ASCII tag in little-endian order.
-        let opentype_tag = u32::from_le_bytes(*tag);
+        let opentype_tag = u32::from_le_bytes(tag.0);
         let mut table_data: *mut c_void = std::ptr::null_mut();
         let mut table_size = 0u32;
         let mut table_context: *mut c_void = std::ptr::null_mut();

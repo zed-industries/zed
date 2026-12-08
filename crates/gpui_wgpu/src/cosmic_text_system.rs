@@ -5,9 +5,10 @@ use cosmic_text::{
 };
 use gpui::{
     Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
-    FontMetrics, FontRun, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
-    PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
-    ShapedRun, SharedString, Size, TextRenderingMode, point, size,
+    FontMetrics, FontRun, FontTableTag, GlyphId, IsZero as _, LineLayout, MissingGlyph,
+    MissingGlyphSink, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode, point,
+    size,
 };
 
 use gpui_util::collections::FxHashMap;
@@ -258,10 +259,10 @@ impl PlatformTextSystem for CosmicTextSystem {
         self.0.read().glyph_for_char(font_id, ch)
     }
 
-    fn font_table(&self, font_id: FontId, tag: &[u8; 4]) -> Option<Vec<u8>> {
+    fn font_table(&self, font_id: FontId, tag: FontTableTag) -> Option<Vec<u8>> {
         let state = self.0.read();
         let font = state.loaded_fonts.get(font_id.0)?;
-        let tag = ttf_parser::Tag::from_bytes(tag);
+        let tag = ttf_parser::Tag::from_bytes(&tag.0);
         state
             .font_system
             .db()
@@ -1598,7 +1599,11 @@ mod tests {
 
         for (family, is_monospace) in [("Lilex", true), ("IBM Plex Sans", false)] {
             let font_id = platform.font_id(&gpui::font(family))?;
-            assert!(platform.font_table(font_id, b"GSUB").is_some());
+            assert!(
+                platform
+                    .font_table(font_id, FontTableTag(*b"GSUB"))
+                    .is_some()
+            );
             for line in [
                 "    let mut result = Vec::with_capacity(items.len()); // -> collect",
                 "fn main() -> Result<(), Error> { x != y && a >= b || c <= d }",
