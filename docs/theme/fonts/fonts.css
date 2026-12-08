@@ -37,3 +37,37 @@
   font-style: normal;
   font-display: swap;
 }
+
+/* Metric-matched fallbacks, shown until the web fonts above load, so the swap
+   doesn't reflow text. The overrides reproduce each web font's ascent/descent
+   (hhea, or OS/2 typo metrics for Lilex) divided by `size-adjust`.
+   `size-adjust` is the web font's average glyph width over docs prose relative
+   to the fallback; for iA Writer Quattro it was then tuned in Chrome to
+   minimize line-wrap differences on rendered docs pages (glyph widths alone
+   gave 117%). Recompute these if the web font files change. */
+@font-face {
+  font-family: "iA Writer Quattro S Fallback";
+  src: local("Arial"), local("ArialMT"), local("Liberation Sans");
+  size-adjust: 122%;
+  ascent-override: 84.02%;
+  descent-override: 22.54%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "IBM Plex Serif Fallback";
+  src: local("Arial"), local("ArialMT"), local("Liberation Sans");
+  size-adjust: 104.76%;
+  ascent-override: 97.84%;
+  descent-override: 26.25%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "Lilex Fallback";
+  src: local("Menlo"), local("DejaVu Sans Mono"), local("Courier New");
+  size-adjust: 99.66%;
+  ascent-override: 100.24%;
+  descent-override: 30.2%;
+  line-gap-override: 0%;
+}
