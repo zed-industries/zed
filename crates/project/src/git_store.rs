@@ -7207,18 +7207,16 @@ impl Repository {
 
     pub fn file_history_changed_files(
         &mut self,
-        paths: Vec<RepoPath>,
+        path: RepoPath,
         commit_limit: usize,
-    ) -> oneshot::Receiver<Result<Vec<FileHistoryChangedFileSets>>> {
+    ) -> oneshot::Receiver<Result<FileHistoryChangedFileSets>> {
         self.send_job(
             "file_history_changed_files",
             None,
             move |git_repo, _cx| async move {
                 match git_repo {
                     RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
-                        backend
-                            .file_history_changed_files(paths, commit_limit)
-                            .await
+                        backend.file_history_changed_files(path, commit_limit).await
                     }
                     RepositoryState::Remote(_) => {
                         anyhow::bail!("file history changed files is only supported locally")

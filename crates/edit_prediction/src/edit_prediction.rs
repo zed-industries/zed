@@ -1387,8 +1387,7 @@ impl EditPredictionStore {
         };
 
         let receiver = repository.update(cx, |repository, _| {
-            repository
-                .file_history_changed_files(vec![repo_path], GIT_CHANGED_FILE_SETS_COMMIT_LIMIT)
+            repository.file_history_changed_files(repo_path, GIT_CHANGED_FILE_SETS_COMMIT_LIMIT)
         });
         let task = cx.spawn({
             let file_context = file_context.downgrade();
@@ -1402,7 +1401,6 @@ impl EditPredictionStore {
                         .context("failed to receive git changed file sets")
                         .flatten()
                         .log_with_level(log::Level::Trace)
-                        .map(|mut file_sets| file_sets.pop().unwrap_or_default())
                         .context("failed to load git changed file sets")
                         .map(Arc::new)
                         .log_err();

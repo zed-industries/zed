@@ -1111,9 +1111,9 @@ pub trait GitRepository: Send + Sync {
 
     fn file_history_changed_files(
         &self,
-        paths: Vec<RepoPath>,
+        path: RepoPath,
         commit_limit: usize,
-    ) -> BoxFuture<'_, Result<Vec<FileHistoryChangedFileSets>>>;
+    ) -> BoxFuture<'_, Result<FileHistoryChangedFileSets>>;
 
     fn commit_data_reader(&self) -> Result<CommitDataReader>;
 
@@ -1596,17 +1596,19 @@ impl GitRepository for RealGitRepository {
             args.extend(commit.as_deref());
             args.push("--");
 
-            let output = git
-                .build_command(&args)
-                .envs(env.iter())
-                .args(paths.iter().map(|path| path.as_unix_str()))
-                .output()
-                .await?;
-            anyhow::ensure!(
-                output.status.success(),
-                "Failed to checkout files:\n{}",
-                String::from_utf8_lossy(&output.stderr),
-            );
+            for paths in git_path_chunks(&paths) {
+                let output = git
+                    .build_command(&args)
+                    .envs(env.iter())
+                    .args(paths.iter().map(|path| path.as_unix_str()))
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Failed to checkout files:\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
             Ok(())
         }
         .boxed()
@@ -2591,7 +2593,7 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git = git?;
-                if !paths.is_empty() {
+                for paths in git_path_chunks(&paths) {
                     let output = git
                         .build_command(&["update-index", "--add", "--remove", "--"])
                         .envs(env.iter())
@@ -2619,7 +2621,7 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git = git?;
-                if !paths.is_empty() {
+                for paths in git_path_chunks(&paths) {
                     let output = git
                         .build_command(&["reset", "--quiet", "--"])
                         .envs(env.iter())
@@ -2652,13 +2654,18 @@ impl GitRepository for RealGitRepository {
                 if let Some(message) = message.as_deref() {
                     args.extend_from_slice(&["--message", message]);
                 }
-                args.push("--");
-                let output = git
-                    .build_command(&args)
-                    .envs(env.iter())
-                    .args(paths.iter().map(|p| p.as_unix_str()))
-                    .output()
-                    .await?;
+                let output = if git_path_arguments_length(&paths) > MAX_GIT_PATH_ARGUMENTS_LENGTH {
+                    // Keep all selected paths in one stash entry without passing them on the command line.
+                    args.extend_from_slice(&["--pathspec-from-file=-", "--pathspec-file-nul"]);
+                    run_git_command_with_paths(&git, &args, &env, &paths).await?
+                } else {
+                    args.push("--");
+                    git.build_command(&args)
+                        .envs(env.iter())
+                        .args(paths.iter().map(|path| path.as_unix_str()))
+                        .output()
+                        .await?
+                };
 
                 anyhow::ensure!(
                     output.status.success(),
@@ -3419,19 +3426,15 @@ impl GitRepository for RealGitRepository {
 
     fn file_history_changed_files(
         &self,
-        paths: Vec<RepoPath>,
+        path: RepoPath,
         commit_limit: usize,
-    ) -> BoxFuture<'_, Result<Vec<FileHistoryChangedFileSets>>> {
+    ) -> BoxFuture<'_, Result<FileHistoryChangedFileSets>> {
         let git = self.git_binary();
         let shallow_file_path = self.common_dir.join("shallow");
 
         async move {
-            if paths.is_empty() {
-                return Ok(Vec::new());
-            }
-
             if commit_limit == 0 {
-                return Ok(vec![FileHistoryChangedFileSets::default(); paths.len()]);
+                return Ok(FileHistoryChangedFileSets::default());
             }
 
             let max_count_arg = format!("--max-count={commit_limit}");
@@ -3447,7 +3450,7 @@ impl GitRepository for RealGitRepository {
             ]
             .map(OsString::from)
             .to_vec();
-            args.extend(paths.iter().map(|path| OsString::from(path.as_unix_str())));
+            args.push(OsString::from(path.as_unix_str()));
 
             let output = git.build_command(&args).output().await?;
             anyhow::ensure!(
@@ -3469,9 +3472,12 @@ impl GitRepository for RealGitRepository {
             let stdout = String::from_utf8_lossy(&output.stdout);
             Ok(parse_file_history_changed_files_output(
                 &stdout,
-                &paths,
+                std::slice::from_ref(&path),
                 &shallow_boundary_oids,
-            ))
+            )
+            .into_iter()
+            .next()
+            .unwrap_or_default())
         }
         .boxed()
     }
@@ -3676,6 +3682,63 @@ fn git_status_args(path_prefixes: &[RepoPath]) -> Vec<OsString> {
         }
     }));
     args
+}
+
+// Windows limits command lines to 32,767 UTF-16 code units. UTF-8 byte lengths
+// plus quotes and separators conservatively bound the path arguments, leaving
+// room for the Git executable path and fixed arguments.
+const MAX_GIT_PATH_ARGUMENTS_LENGTH: usize = 30_000;
+
+fn git_path_chunks(paths: &[RepoPath]) -> impl Iterator<Item = &[RepoPath]> {
+    let mut remaining = paths;
+    std::iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+
+        let mut length = 0;
+        let mut count = 0;
+        for path in remaining {
+            let next_length = length + path.as_unix_str().len() + 3;
+            if count > 0 && next_length > MAX_GIT_PATH_ARGUMENTS_LENGTH {
+                break;
+            }
+            length = next_length;
+            count += 1;
+        }
+
+        let (chunk, rest) = remaining.split_at(count);
+        remaining = rest;
+        Some(chunk)
+    })
+}
+
+fn git_path_arguments_length(paths: &[RepoPath]) -> usize {
+    paths.iter().map(|path| path.as_unix_str().len() + 3).sum()
+}
+
+async fn run_git_command_with_paths(
+    git: &GitBinary,
+    args: &[&str],
+    env: &HashMap<String, String>,
+    paths: &[RepoPath],
+) -> Result<Output> {
+    let mut command = git.build_command(args);
+    command
+        .envs(env.iter())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut process = command.spawn()?;
+    let mut stdin = process.stdin.take().context("git command has no stdin")?;
+    for path in paths {
+        stdin.write_all(path.as_unix_str().as_bytes()).await?;
+        stdin.write_all(b"\0").await?;
+    }
+    stdin.flush().await?;
+    drop(stdin);
+
+    Ok(process.output().await?)
 }
 
 pub(crate) struct GitBinary {
@@ -5660,6 +5723,101 @@ mod tests {
         assert_eq!(
             path,
             git_directory.join(format!("index-{}.tmp", Uuid::nil()))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_stage_and_unstage_many_paths(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        git_command(
+            repo_dir.path(),
+            ["commit", "--allow-empty", "-m", "initial"],
+        );
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let paths = (0..1024)
+            .map(|index| repo_path(&format!("文件 {index:04} {}.txt", "a".repeat(64))))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            fs::write(repo_dir.path().join(path.as_std_path()), "content\n").unwrap();
+        }
+        fs::write(repo_dir.path().join("unrelated.txt"), "unrelated\n").unwrap();
+
+        repo.stage_paths(paths.clone(), Arc::new(HashMap::default()))
+            .await
+            .unwrap();
+        assert_eq!(
+            git_command_output(repo_dir.path(), ["diff", "--cached", "--name-only"])
+                .lines()
+                .count(),
+            paths.len()
+        );
+        assert!(
+            git_command_output(
+                repo_dir.path(),
+                ["diff", "--cached", "--name-only", "--", "unrelated.txt"]
+            )
+            .is_empty()
+        );
+
+        let path_count = paths.len();
+        repo.unstage_paths(paths.clone(), Arc::new(HashMap::default()))
+            .await
+            .unwrap();
+        assert!(
+            git_command_output(repo_dir.path(), ["diff", "--cached", "--name-only"]).is_empty()
+        );
+
+        repo.stash_paths(
+            paths.clone(),
+            Some("many paths".to_string()),
+            Arc::new(HashMap::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            git_command_output(repo_dir.path(), ["stash", "list"])
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            git_command_output(repo_dir.path(), ["status", "--porcelain"]),
+            "?? unrelated.txt"
+        );
+        git_command(repo_dir.path(), ["stash", "pop"]);
+        assert_eq!(
+            git_command_output(repo_dir.path(), ["status", "--porcelain"])
+                .lines()
+                .count(),
+            path_count + 1
+        );
+
+        repo.stage_paths(paths.clone(), Arc::new(HashMap::default()))
+            .await
+            .unwrap();
+        git_command(repo_dir.path(), ["commit", "-m", "many paths"]);
+        for path in &paths {
+            fs::write(repo_dir.path().join(path.as_std_path()), "changed\n").unwrap();
+        }
+        repo.checkout_files(
+            Some("HEAD".to_string()),
+            paths,
+            Arc::new(HashMap::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            git_command_output(repo_dir.path(), ["status", "--porcelain"]),
+            "?? unrelated.txt"
         );
     }
 

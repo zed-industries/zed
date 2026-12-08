@@ -1654,10 +1654,10 @@ impl GitRepository for FakeGitRepository {
 
     fn file_history_changed_files(
         &self,
-        paths: Vec<RepoPath>,
+        _path: RepoPath,
         _commit_limit: usize,
-    ) -> BoxFuture<'_, Result<Vec<FileHistoryChangedFileSets>>> {
-        async move { Ok(vec![FileHistoryChangedFileSets::default(); paths.len()]) }.boxed()
+    ) -> BoxFuture<'_, Result<FileHistoryChangedFileSets>> {
+        async move { Ok(FileHistoryChangedFileSets::default()) }.boxed()
     }
 
     fn commit_data_reader(&self) -> Result<CommitDataReader> {
