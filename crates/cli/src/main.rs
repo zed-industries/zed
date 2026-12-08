@@ -150,14 +150,14 @@ struct Args {
     /// The terminal is found by its shell or foreground process: the PID itself or one of its
     /// ancestors. Lets a program running in a Zed terminal bring the user back to it, e.g. from
     /// a desktop notification.
-    #[arg(long, value_name = "PID", conflicts_with_all = ["wait", "diff", "paths_with_position"])]
+    #[arg(long, value_name = "PID", conflicts_with_all = ["wait", "diff", "paths_with_position", "debug_state", "foreground"])]
     focus_terminal: Option<u32>,
     /// Uninstall Zed from user system
     #[cfg(all(
         any(target_os = "linux", target_os = "macos"),
         not(feature = "no-bundled-uninstall")
     ))]
-    #[arg(long)]
+    #[arg(long, conflicts_with = "focus_terminal")]
     uninstall: bool,
 
     /// Used for SSH/Git password authentication, to remove the need for netcat as a dependency,
@@ -274,6 +274,7 @@ fn create_empty_stub(temp_dir: &mut TempDir, rel: &Path) -> anyhow::Result<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
     use serde_json::json;
     use util::path;
     use util::paths::SanitizedPath;
@@ -390,6 +391,45 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_focus_terminal_conflicts() {
+        let conflicting_argument_lists: [&[&str]; 5] = [
+            &["zed", "--focus-terminal", "42", "some/path"],
+            &["zed", "--focus-terminal", "42", "--wait"],
+            &["zed", "--focus-terminal", "42", "--diff", "a", "b"],
+            &["zed", "--focus-terminal", "42", "--debug-state"],
+            &["zed", "--focus-terminal", "42", "--foreground"],
+        ];
+        for arguments in conflicting_argument_lists {
+            assert_eq!(
+                Args::try_parse_from(arguments)
+                    .err()
+                    .map(|error| error.kind()),
+                Some(ErrorKind::ArgumentConflict),
+                "{arguments:?} should be refused as conflicting",
+            );
+        }
+
+        let parsed = Args::try_parse_from(["zed", "--focus-terminal", "42"]).unwrap();
+        assert_eq!(parsed.focus_terminal, Some(42));
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        not(feature = "no-bundled-uninstall")
+    ))]
+    #[test]
+    fn test_focus_terminal_conflicts_with_uninstall() {
+        let arguments = ["zed", "--focus-terminal", "42", "--uninstall"];
+        assert_eq!(
+            Args::try_parse_from(arguments)
+                .err()
+                .map(|error| error.kind()),
+            Some(ErrorKind::ArgumentConflict),
+            "{arguments:?} should be refused as conflicting",
+        );
     }
 }
 
