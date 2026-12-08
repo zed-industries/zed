@@ -95,7 +95,6 @@ pub fn init(cx: &mut App) -> Arc<AgentCliAppState> {
     RefreshLlmTokenListener::register(client.clone(), user_store.clone(), cx);
     language_models::init(user_store.clone(), client.clone(), cx);
     languages::init(languages.clone(), fs.clone(), managed_resources.clone(), cx);
-    prompt_store::init(cx);
     terminal_view::init(cx);
 
     // The eval CLI runs headless with no controlling TTY, so PTY allocation and
