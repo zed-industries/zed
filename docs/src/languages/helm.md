@@ -12,19 +12,15 @@ Support for Helm in Zed is provided by the community-maintained [Helm extension]
 
 ## Setup
 
-Enable Helm language for Helm files by editing your `.zed/settings.json` and adding:
+Install the Helm extension. Zed then uses the Helm language for these files:
+
+- `.tpl`, `.yaml` and `.yml` files inside a `templates` directory
+- `.yaml` and `.yml` files inside a `helmfile.d` directory
+
+Because helm-ls also supports values files, you can mark them as Helm by adding this to your `.zed/settings.json`:
 
 ```json [settings]
   "file_types": {
-    "Helm": [
-      "**/templates/**/*.tpl",
-      "**/templates/**/*.yaml",
-      "**/templates/**/*.yml",
-      "**/helmfile.d/**/*.yaml",
-      "**/helmfile.d/**/*.yml",
-      "**/values*.yaml"
-    ]
+    "Helm": ["**/values*.yaml"]
   }
 ```
-
-This will also mark values.yaml files as the type helm, since helm-ls supports this.

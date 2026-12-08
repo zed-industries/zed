@@ -2395,6 +2395,11 @@
     ],
     "Markdown": [".rules", ".cursorrules", ".windsurfrules", ".clinerules"],
     "Env": [".env.*"],
+    // Only takes effect once the Helm extension is installed.
+    "Helm": [
+      "**/templates/**/*.{tpl,yaml,yml}",
+      "**/helmfile.d/**/*.{yaml,yml}",
+    ],
   },
   // Settings for which version of Node.js and NPM to use when installing
   // language servers and Copilot.

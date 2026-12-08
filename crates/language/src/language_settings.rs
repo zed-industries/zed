@@ -1076,6 +1076,23 @@ mod tests {
     use util::rel_path::rel_path;
 
     #[gpui::test]
+    fn test_default_helm_file_types(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut store = SettingsStore::new(cx, &settings::default_settings());
+            store.register_setting::<AllLanguageSettings>();
+            let settings = store.get::<AllLanguageSettings>(None);
+            let (matcher, _) = &settings.file_types["Helm"];
+
+            assert!(matcher.is_match("chart/templates/deployment.yaml"));
+            assert!(matcher.is_match("chart/templates/tests/connection.yml"));
+            assert!(matcher.is_match("chart/templates/_helpers.tpl"));
+            assert!(matcher.is_match("helmfile.d/releases.yaml"));
+            assert!(!matcher.is_match("chart/Chart.yaml"));
+            assert!(!matcher.is_match("chart/values.yaml"));
+        });
+    }
+
+    #[gpui::test]
     fn test_file_types_preserves_valid_patterns(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let mut store = SettingsStore::new(cx, &settings::default_settings());
