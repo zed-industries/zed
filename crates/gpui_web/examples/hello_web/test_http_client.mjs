@@ -153,10 +153,12 @@ try {
                 const expectedReasons = {
                     "/stalled-headers": "TimeoutError",
                     "/stalled-body": "TimeoutError",
+                    "/dropped": "AbortError",
                 };
                 for (const [pathname, reason] of Object.entries(expectedReasons)) {
                     check(signals.get(pathname)?.reason?.name === reason, pathname + " must be aborted with " + reason);
                 }
+                check(!signals.has("/dropped-before-fetch"), "A request dropped before it starts must not reach Fetch");
             } finally {
                 globalThis.fetch = originalFetch;
             }
@@ -166,9 +168,9 @@ try {
     assert.equal(result.exceptionDetails, undefined, JSON.stringify(result.exceptionDetails));
     assert.deepEqual(errors, [], JSON.stringify(errors));
     assert.equal(result.result.value.workerResponses, 8);
-    assert.equal(result.result.value.abortedRequests, 2);
+    assert.equal(result.result.value.abortedRequests, 3);
     console.log("PASS: Fetch response-body contention between browser main thread and workers", result.result.value);
-    console.log("PASS: Fetch timeouts abort the browser request");
+    console.log("PASS: Fetch timeouts and dropped requests abort the browser request");
 } finally {
     socket?.close();
     browser.kill();

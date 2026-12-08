@@ -84,12 +84,30 @@ impl HttpClient for FetchHttpClient {
 
         Box::pin(async move {
             let body_bytes = read_body_to_bytes(body).await?;
-            let (sender, receiver) = oneshot::channel();
+            let (mut sender, receiver) = oneshot::channel();
 
             foreground_executor
                 .spawn(async move {
                     wasm_bindgen_futures::spawn_local(async move {
-                        let result = fetch(parts, body_bytes, credentials).await;
+                        let result = match web_sys::AbortController::new() {
+                            Ok(controller) => {
+                                let fetching =
+                                    fetch(parts, body_bytes, credentials, controller.signal())
+                                        .fuse();
+                                let canceled = sender.cancellation().fuse();
+                                futures::pin_mut!(fetching, canceled);
+                                futures::select_biased! {
+                                    () = canceled => {
+                                        controller.abort();
+                                        return;
+                                    }
+                                    result = fetching => result,
+                                }
+                            }
+                            Err(error) => {
+                                Err(anyhow!("failed to create fetch AbortController: {error:?}"))
+                            }
+                        };
                         if sender.send(result).is_err() {
                             log::debug!("fetch response receiver was dropped");
                         }
@@ -106,6 +124,7 @@ async fn fetch(
     parts: http_client::http::request::Parts,
     body_bytes: Option<Vec<u8>>,
     credentials: FetchCredentials,
+    cancel_signal: web_sys::AbortSignal,
 ) -> anyhow::Result<http_client::http::Response<AsyncBody>> {
     let init = web_sys::RequestInit::new();
     init.set_method(parts.method.as_str());
@@ -126,14 +145,15 @@ async fn fetch(
         }
     }
 
-    let timeout_signal = parts
-        .extensions
-        .get::<RequestTimeout>()
-        .map(|RequestTimeout(timeout)| {
+    let signal = match parts.extensions.get::<RequestTimeout>() {
+        Some(RequestTimeout(timeout)) => {
             let milliseconds = (timeout.as_millis() as f64).min(js_sys::Number::MAX_SAFE_INTEGER);
-            web_sys::AbortSignal::timeout_with_f64(milliseconds)
-        });
-    init.set_signal(timeout_signal.as_ref());
+            let timeout_signal = web_sys::AbortSignal::timeout_with_f64(milliseconds);
+            web_sys::AbortSignal::any(&js_sys::Array::of2(&cancel_signal, &timeout_signal))
+        }
+        None => cancel_signal,
+    };
+    init.set_signal(Some(&signal));
 
     if let Some(ref bytes) = body_bytes {
         let uint8array = js_sys::Uint8Array::from(bytes.as_slice());
@@ -197,7 +217,7 @@ async fn fetch(
                 .map_err(|error| {
                     anyhow!("response body reader has an unexpected type: {error:?}")
                 })?;
-            AsyncBody::from_reader(ReadableStreamBody::new(reader, (request, timeout_signal)))
+            AsyncBody::from_reader(ReadableStreamBody::new(reader, (request, signal)))
         }
         None => AsyncBody::empty(),
     };
@@ -229,7 +249,7 @@ struct ReadableStreamBody {
 impl ReadableStreamBody {
     fn new(
         reader: web_sys::ReadableStreamDefaultReader,
-        abort_sources: (web_sys::Request, Option<web_sys::AbortSignal>),
+        abort_sources: (web_sys::Request, web_sys::AbortSignal),
     ) -> Self {
         // The pump runs on the browser main thread while a worker may read the
         // body. futures::mpsc's internal mutex can park the main thread.
@@ -264,7 +284,7 @@ async fn pump_response_body(
     // WebKit stops applying a timeout to the response body once the `Request`
     // or the signal it was built with is garbage collected, so both are held
     // until the body ends.
-    (_request, timeout_signal): (web_sys::Request, Option<web_sys::AbortSignal>),
+    (_request, signal): (web_sys::Request, web_sys::AbortSignal),
     chunks: async_channel::Sender<io::Result<Vec<u8>>>,
     cancellation: oneshot::Receiver<()>,
 ) {
@@ -286,9 +306,10 @@ async fn pump_response_body(
             .map_err(|error| {
                 // WebKit fails the read with a generic `AbortError` even when
                 // the signal aborted for another reason, such as a timeout.
-                let error = match &timeout_signal {
-                    Some(signal) if signal.aborted() => signal.reason(),
-                    _ => error,
+                let error = if signal.aborted() {
+                    signal.reason()
+                } else {
+                    error
                 };
                 io::Error::other(format!("response stream failed: {error:?}"))
             })

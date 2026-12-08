@@ -99,6 +99,32 @@ pub async fn test_fetch_abort(url: String) -> Result<(), JsValue> {
             anyhow::ensure!(bytes == [1], "the chunk sent before the stall must be read");
         }
 
+        {
+            let request = Request::get(format!("{url}/dropped")).body(AsyncBody::empty())?;
+            let sending = client.send(request).fuse();
+            let fetch_started = background.timer(REQUEST_TIMEOUT).fuse();
+            futures::pin_mut!(sending, fetch_started);
+            futures::select_biased! {
+                result = sending => anyhow::bail!(
+                    "a request that never responds finished: {:?}",
+                    result.map(|response| response.status())
+                ),
+                () = fetch_started => {}
+            }
+        }
+
+        {
+            let request =
+                Request::get(format!("{url}/dropped-before-fetch")).body(AsyncBody::empty())?;
+            let mut sending = client.send(request);
+            anyhow::ensure!(
+                futures::poll!(&mut sending).is_pending(),
+                "a request must not finish before Fetch starts"
+            );
+        }
+
+        // Lets the browser task observe both drops before the harness inspects them.
+        background.timer(REQUEST_TIMEOUT).await;
         anyhow::Ok(())
     };
     test.await
