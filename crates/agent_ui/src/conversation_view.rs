@@ -12145,7 +12145,6 @@ pub(crate) mod tests {
             agent_panel::init(cx);
             release_channel::init(semver::Version::new(0, 0, 0), cx);
             cx.set_app_identity("dev.zed.Zed", "Zed");
-            prompt_store::init(cx)
         });
     }
 
