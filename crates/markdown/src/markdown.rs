@@ -4843,46 +4843,34 @@ impl RenderedLine {
 
             let wrapped_line = &wrapped_line_segment.layout;
             let unwrapped_layout = &wrapped_line.unwrapped_layout;
-            let wrapped_line_start = wrapped_line_segment.start;
-            let wrapped_line_end = wrapped_line_segment.end;
+            let start = rendered_start.saturating_sub(wrapped_line_segment.start);
+            let end = rendered_end.min(wrapped_line_segment.end) - wrapped_line_segment.start;
+            let spans = unwrapped_layout.x_ranges_for_byte_range(start..end);
             let mut row_top = wrapped_line_segment.row_top;
-
-            let row_ends = wrapped_line
-                .wrap_boundaries()
-                .iter()
-                .map(|wrap_boundary| {
-                    let glyph =
-                        &unwrapped_layout.runs[wrap_boundary.run_ix].glyphs[wrap_boundary.glyph_ix];
-                    (wrapped_line_start + glyph.index, glyph.position.x)
-                })
-                .chain([(wrapped_line_end, unwrapped_layout.width)]);
-
-            let mut row_start = wrapped_line_start;
             let mut row_start_x = Pixels::ZERO;
+            let row_ends = wrapped_line.wrap_boundaries().iter().map(|boundary| {
+                unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+                    .position
+                    .x
+            });
 
-            for (row_end, row_end_x) in row_ends {
-                let selection_start = rendered_start.max(row_start);
-                let selection_end = rendered_end.min(row_end);
-
-                if selection_start < selection_end {
-                    let alignment_offset = self.alignment_offset_for_segment(
+            for row_end_x in row_ends.chain([unwrapped_layout.width]) {
+                let offset = line_bounds.left() - row_start_x
+                    + self.alignment_offset_for_segment(
                         line_bounds.size.width,
                         row_start_x,
                         row_end_x,
                     );
-                    let x_for_index = |index| {
-                        line_bounds.left()
-                            + alignment_offset
-                            + unwrapped_layout.x_for_index(index - wrapped_line_start)
-                            - row_start_x
-                    };
-                    f(Bounds::from_corners(
-                        point(x_for_index(selection_start), row_top),
-                        point(x_for_index(selection_end), row_top + line_height),
-                    ));
+                for span in &spans {
+                    let left = span.start.max(row_start_x);
+                    let right = span.end.min(row_end_x);
+                    if left < right {
+                        f(Bounds::from_corners(
+                            point(offset + left, row_top),
+                            point(offset + right, row_top + line_height),
+                        ));
+                    }
                 }
-
-                row_start = row_end;
                 row_start_x = row_end_x;
                 row_top += line_height;
             }
