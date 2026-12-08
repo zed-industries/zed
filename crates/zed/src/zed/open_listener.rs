@@ -743,7 +743,7 @@ fn process_ancestors(pid: u32) -> Vec<sysinfo::Pid> {
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[current]),
             true,
-            ProcessRefreshKind::nothing(),
+            ProcessRefreshKind::nothing().without_tasks(),
         );
         match system.process(current).and_then(|process| process.parent()) {
             Some(parent) if parent != current => current = parent,
@@ -4141,5 +4141,43 @@ mod tests {
             "the window without terminals is the active one before the request"
         );
         assert_test_process_request_fails_without_moving_focus(&app_state, cx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test needs a real child process and may block"
+    )]
+    fn test_process_ancestors_lists_the_parent_chain() {
+        struct KillOnDrop(std::process::Child);
+
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                self.0.kill().log_err();
+                self.0.wait().log_err();
+            }
+        }
+
+        let child = KillOnDrop(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("failed to spawn child process"),
+        );
+        let child_pid = child.0.id();
+
+        let ancestors = process_ancestors(child_pid);
+
+        assert_eq!(
+            ancestors.first(),
+            Some(&sysinfo::Pid::from_u32(child_pid)),
+            "the walk starts at the given process"
+        );
+        assert_eq!(
+            ancestors.get(1),
+            Some(&sysinfo::Pid::from_u32(std::process::id())),
+            "the next process is the parent of the given one"
+        );
     }
 }
