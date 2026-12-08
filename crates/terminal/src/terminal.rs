@@ -1932,8 +1932,15 @@ impl Terminal {
                         resize(term, new_bounds);
                     } else {
                         // Widening reflows into fewer rows; lower the limit afterwards.
+                        let history_before = history_size(term);
                         resize(term, new_bounds);
                         set_scrolling_history(term, &mut self.term_config, new_lines);
+                        if history_size(term) < history_before {
+                            // Lowering the cap on widening physically evicts the
+                            // oldest rows right here, with no output feed following
+                            // that would run the marker check.
+                            self.history_evicted = true;
+                        }
                     }
                 } else {
                     resize(term, new_bounds);
@@ -5829,6 +5836,49 @@ mod tests {
             assert!(
                 terminal.scrollback_saturated(),
                 "rows evicted at 250 cols stay gone after narrowing"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_scrollback_eviction_reported_on_widening(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.set_size(bounds_of(80, 50));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            let cap = budgeted_history_lines(terminal.configured_scrollback_lines, 80);
+            let mut guard = cap + 1_000;
+            terminal.write_output(b"first\n", cx);
+            while alacritty::history_size(&terminal.term.lock_unfair()) < cap {
+                assert!(guard > 0, "history never reached the cap");
+                guard -= 1;
+                terminal.write_output(b"c\n", cx);
+            }
+            assert!(
+                !terminal.scrollback_saturated(),
+                "filling exactly up to the cap at 80 cols evicts nothing"
+            );
+            assert!(terminal.get_content().contains("first"));
+
+            // Widening lowers the byte-budget line cap and reflows; the cap
+            // drop evicts the oldest rows right in the resize handler.
+            terminal.set_size(bounds_of(250, 50));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+        });
+        terminal.read_with(cx, |terminal, _| {
+            let history_cap = budgeted_history_lines(terminal.configured_scrollback_lines, 80);
+            let history = alacritty::history_size(&terminal.term.lock_unfair());
+            assert!(
+                history < history_cap,
+                "widening must lower the cap below the 80-col history ({history})"
+            );
+            assert!(
+                !terminal.get_content().contains("first"),
+                "the oldest row must be gone after the widening eviction"
+            );
+            assert!(
+                terminal.scrollback_saturated(),
+                "widening-evicted rows must report truncation"
             );
         });
     }
