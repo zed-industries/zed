@@ -1116,6 +1116,9 @@ impl WgpuRenderer {
                 "GPU error during frame (failure {} of 10): {error}",
                 self.failed_frame_count
             );
+            // The error may be the depth texture's own: recreate it rather than
+            // fail every later frame with it.
+            core.depth_texture = None;
 
             // TBD. Does retrying more actually help?
             if self.failed_frame_count > 10 {
@@ -1413,7 +1416,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
-        self.ensure_depth_texture(size);
+        self.ensure_depth_texture(size)?;
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1575,15 +1578,26 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
+    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) -> Result<()> {
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.texture.width() == width
             && depth_texture.texture.height() == height
         {
-            return;
+            return Ok(());
         }
+        // A texture that could not be allocated is still returned, as an invalid
+        // handle that reports the requested size. Cached, it would fail every
+        // later frame of this size, so its creation is checked here.
+        self.depth_texture = None;
+        let device = &self.resources().device;
+        let scopes = [
+            wgpu::ErrorFilter::Validation,
+            wgpu::ErrorFilter::Internal,
+            wgpu::ErrorFilter::OutOfMemory,
+        ]
+        .map(|filter| device.push_error_scope(filter));
         let usage = if self.transient_attachments {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
         } else {
@@ -1608,7 +1622,21 @@ impl WgpuRendererCore {
                 texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let results = scopes
+            .into_iter()
+            .rev()
+            .map(|scope| Box::pin(scope.pop()))
+            .collect::<Vec<_>>();
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for mut result in results {
+            // Where scopes resolve asynchronously (WebGPU in a browser), a failure
+            // is instead seen as a failed frame, which drops the texture.
+            if let std::task::Poll::Ready(Some(error)) = result.as_mut().poll(&mut context) {
+                anyhow::bail!("failed to create a {width}x{height} depth texture: {error}");
+            }
+        }
         self.depth_texture = Some(DepthTexture { texture, view });
+        Ok(())
     }
 
     fn write_instances(
@@ -3085,6 +3113,27 @@ mod tests {
         }
 
         // Rejection must leave the renderer usable.
+        let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
+        assert_eq!(image.dimensions(), (4, 4));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_does_not_keep_a_depth_texture_it_failed_to_create() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        renderer.render_scene(&Scene::default(), device_size(8, 8))?;
+        assert!(renderer.core.depth_texture.is_some());
+
+        let too_large = renderer.core.max_texture_size as i32 + 1;
+        let error = renderer
+            .core
+            .ensure_depth_texture(device_size(too_large, 8))
+            .expect_err("a depth texture above the device limit cannot be created");
+        assert!(error.to_string().contains("depth texture"), "{error}");
+        assert!(renderer.core.depth_texture.is_none());
+        renderer.check_gpu_errors()?;
+
         let image = renderer.render_scene_to_image(&Scene::default(), device_size(4, 4))?;
         assert_eq!(image.dimensions(), (4, 4));
         Ok(())
