@@ -2639,6 +2639,11 @@ fn matching(
     }
 
     let is_quote_char = |ch: char| matches!(ch, '\'' | '"' | '`');
+    let is_quote_pair =
+        |open_start: Option<char>, open_end: Option<char>, close_start: Option<char>| {
+            open_start.is_some_and(is_quote_char)
+                || (open_end.is_some_and(is_quote_char) && close_start.is_some_and(is_quote_char))
+        };
 
     // The filter receives buffer-local ranges, not multibuffer offsets.
     let buffer_offset = snapshot
@@ -2650,10 +2655,11 @@ fn matching(
               opening_range: Range<BufferOffset>,
               closing_range: Range<BufferOffset>| {
             if !match_quotes
-                && buffer
-                    .chars_at(opening_range.start)
-                    .next()
-                    .is_some_and(is_quote_char)
+                && is_quote_pair(
+                    buffer.chars_at(opening_range.start).next(),
+                    buffer.reversed_chars_at(opening_range.end).next(),
+                    buffer.chars_at(closing_range.start).next(),
+                )
             {
                 return false;
             }
@@ -2703,11 +2709,13 @@ fn matching(
 
         for (open_range, close_range) in ranges {
             if !match_quotes
-                && map
-                    .buffer_snapshot()
-                    .chars_at(open_range.start)
-                    .next()
-                    .is_some_and(is_quote_char)
+                && is_quote_pair(
+                    map.buffer_snapshot().chars_at(open_range.start).next(),
+                    map.buffer_snapshot()
+                        .reversed_chars_at(open_range.end)
+                        .next(),
+                    map.buffer_snapshot().chars_at(close_range.start).next(),
+                )
             {
                 continue;
             }
@@ -3718,6 +3726,78 @@ mod test {
             }"},
             Mode::Normal,
         );
+    }
+
+    #[gpui::test]
+    async fn test_matching_quotes_disabled_prefixed_openers(cx: &mut gpui::TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+
+        let python_language = std::sync::Arc::new(
+            language::Language::new(
+                language::LanguageConfig::default(),
+                Some(language::tree_sitter_python::LANGUAGE.into()),
+            )
+            .with_brackets_query(
+                r#"
+                    ("(" @open ")" @close)
+                    ("[" @open "]" @close)
+                    ("{" @open "}" @close)
+                    (((string_start) @open (string_end) @close)
+                      (#set! rainbow.exclude))
+                "#,
+            )
+            .unwrap(),
+        );
+        cx.update_buffer(|buffer, cx| buffer.set_language(Some(python_language), cx));
+
+        // Verify default match_quotes: true still jumps across prefixed string delimiters.
+        cx.set_state(r#"{ x = f"helloˇ" }"#, Mode::Normal);
+        cx.simulate_keystrokes("%");
+        cx.assert_state(r#"{ x = ˇf"hello" }"#, Mode::Normal);
+
+        cx.set_state(r#"ˇf"hello""#, Mode::Normal);
+        cx.simulate_keystrokes("%");
+        cx.assert_state(r#"f"helloˇ""#, Mode::Normal);
+
+        // With match_quotes: false, prefixed quote openers (e.g. f", rb", L", u8") must be
+        // skipped just like bare quotes.
+        cx.update(|_, cx| {
+            cx.bind_keys([KeyBinding::new(
+                "%",
+                Matching {
+                    match_quotes: false,
+                },
+                None,
+            )]);
+        });
+
+        cx.set_state(r#"f"helloˇ""#, Mode::Normal);
+        cx.simulate_keystrokes("%");
+        cx.assert_state(r#"f"helloˇ""#, Mode::Normal);
+
+        cx.set_state(r#"ˇf"hello""#, Mode::Normal);
+        cx.simulate_keystrokes("%");
+        cx.assert_state(r#"ˇf"hello""#, Mode::Normal);
+
+        cx.set_state(r#"fˇ"hello""#, Mode::Normal);
+        cx.simulate_keystrokes("%");
+        cx.assert_state(r#"fˇ"hello""#, Mode::Normal);
+
+        cx.set_state(r#"x = ˇ1 + f"hello""#, Mode::Normal);
+        cx.simulate_keystrokes("%");
+        cx.assert_state(r#"x = ˇ1 + f"hello""#, Mode::Normal);
+
+        cx.set_state(r#"{ x = f"helloˇ" }"#, Mode::Normal);
+        cx.simulate_keystrokes("%");
+        cx.assert_state(r#"ˇ{ x = f"hello" }"#, Mode::Normal);
+
+        cx.set_state(r#"{ x = rb"helloˇ" }"#, Mode::Normal);
+        cx.simulate_keystrokes("%");
+        cx.assert_state(r#"ˇ{ x = rb"hello" }"#, Mode::Normal);
+
+        cx.set_state(r#"x = ˇ1 + rb"hello" + (2)"#, Mode::Normal);
+        cx.simulate_keystrokes("%");
+        cx.assert_state(r#"x = 1 + rb"hello" + (2ˇ)"#, Mode::Normal);
     }
 
     #[gpui::test]

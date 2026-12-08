@@ -1104,15 +1104,20 @@ impl SyntaxSnapshot {
         )
     }
 
+    pub(crate) fn is_parsed_for(&self, version: &clock::Global) -> bool {
+        !version.changed_since(&self.parsed_version)
+    }
+
     pub fn matches_in_layer_with_options<'a>(
         &'a self,
         layer: SyntaxLayer<'a>,
+        root_node: Node<'a>,
         range: Range<usize>,
         buffer: &'a BufferSnapshot,
         options: TreeSitterOptions,
         query: fn(&Grammar) -> Option<&Query>,
     ) -> SyntaxMapMatches<'a> {
-        SyntaxMapMatches::new(range, buffer.as_rope(), iter::once(layer), query, options)
+        SyntaxMapMatches::new_with_root(layer, root_node, range, buffer.as_rope(), query, options)
     }
 
     pub fn languages<'a>(
@@ -1360,72 +1365,95 @@ impl<'a> SyntaxMapMatches<'a> {
     ) -> Self {
         let mut result = Self::default();
         for layer in layers {
-            let grammar = match &layer.language.grammar {
-                Some(grammar) => grammar,
-                None => continue,
-            };
-            let query = match query(grammar) {
-                Some(query) => query,
-                None => continue,
-            };
-
-            let mut query_cursor = QueryCursorHandle::new();
-
-            // TODO - add a Tree-sitter API to remove the need for this.
-            let cursor = unsafe {
-                std::mem::transmute::<&mut tree_sitter::QueryCursor, &'static mut QueryCursor>(
-                    query_cursor.deref_mut(),
-                )
-            };
-            cursor.set_max_start_depth(options.max_start_depth);
-
-            if let Some(containing_byte_range) = &options.containing_byte_range {
-                cursor.set_containing_byte_range(containing_byte_range.clone());
-            } else if let Some(max_bytes_to_query) = options.max_bytes_to_query {
-                let midpoint = (range.start + range.end) / 2;
-                let containing_range_start = midpoint.saturating_sub(max_bytes_to_query / 2);
-                let containing_range_end =
-                    containing_range_start.saturating_add(max_bytes_to_query);
-                cursor.set_containing_byte_range(containing_range_start..containing_range_end);
-            }
-
-            cursor.set_byte_range(range.clone());
-            let matches = cursor.matches(query, layer.node(), TextProvider(text));
-            let grammar_index = result
-                .grammars
-                .iter()
-                .position(|g| g.id() == grammar.id())
-                .unwrap_or_else(|| {
-                    result.grammars.push(grammar);
-                    result.grammars.len() - 1
-                });
-            let mut layer = SyntaxMapMatchesLayer {
-                language: layer.language.clone(),
-                depth: layer.depth,
-                grammar_index,
-                matches,
-                query,
-                next_pattern_index: 0,
-                next_captures: Vec::new(),
-                has_next: false,
-                _query_cursor: query_cursor,
-            };
-
-            layer.advance();
-            if layer.has_next {
-                let key = layer.sort_key();
-                let ix = match result.layers[..result.active_layer_count]
-                    .binary_search_by_key(&key, |layer| layer.sort_key())
-                {
-                    Ok(ix) | Err(ix) => ix,
-                };
-                result.layers.insert(ix, layer);
-                result.active_layer_count += 1;
-            } else {
-                result.layers.push(layer);
-            }
+            let root_node = layer.node();
+            result.push_layer(layer, root_node, range.clone(), text, query, &options);
         }
         result
+    }
+
+    fn new_with_root(
+        layer: SyntaxLayer<'a>,
+        root_node: Node<'a>,
+        range: Range<usize>,
+        text: &'a Rope,
+        query: fn(&Grammar) -> Option<&Query>,
+        options: TreeSitterOptions,
+    ) -> Self {
+        let mut result = Self::default();
+        result.push_layer(layer, root_node, range, text, query, &options);
+        result
+    }
+
+    fn push_layer(
+        &mut self,
+        layer: SyntaxLayer<'a>,
+        root_node: Node<'a>,
+        range: Range<usize>,
+        text: &'a Rope,
+        query: fn(&Grammar) -> Option<&Query>,
+        options: &TreeSitterOptions,
+    ) {
+        let Some(grammar) = layer.language.grammar.as_ref() else {
+            return;
+        };
+        let Some(query) = query(grammar) else {
+            return;
+        };
+
+        let mut query_cursor = QueryCursorHandle::new();
+
+        // TODO - add a Tree-sitter API to remove the need for this.
+        let cursor = unsafe {
+            std::mem::transmute::<&mut tree_sitter::QueryCursor, &'static mut QueryCursor>(
+                query_cursor.deref_mut(),
+            )
+        };
+        cursor.set_max_start_depth(options.max_start_depth);
+
+        if let Some(containing_byte_range) = &options.containing_byte_range {
+            cursor.set_containing_byte_range(containing_byte_range.clone());
+        } else if let Some(max_bytes_to_query) = options.max_bytes_to_query {
+            let midpoint = (range.start + range.end) / 2;
+            let containing_range_start = midpoint.saturating_sub(max_bytes_to_query / 2);
+            let containing_range_end = containing_range_start.saturating_add(max_bytes_to_query);
+            cursor.set_containing_byte_range(containing_range_start..containing_range_end);
+        }
+
+        cursor.set_byte_range(range);
+        let matches = cursor.matches(query, root_node, TextProvider(text));
+        let grammar_index = self
+            .grammars
+            .iter()
+            .position(|g| g.id() == grammar.id())
+            .unwrap_or_else(|| {
+                self.grammars.push(grammar);
+                self.grammars.len() - 1
+            });
+        let mut layer = SyntaxMapMatchesLayer {
+            language: layer.language.clone(),
+            depth: layer.depth,
+            grammar_index,
+            matches,
+            query,
+            next_pattern_index: 0,
+            next_captures: Vec::new(),
+            has_next: false,
+            _query_cursor: query_cursor,
+        };
+
+        layer.advance();
+        if layer.has_next {
+            let key = layer.sort_key();
+            let ix = match self.layers[..self.active_layer_count]
+                .binary_search_by_key(&key, |layer| layer.sort_key())
+            {
+                Ok(ix) | Err(ix) => ix,
+            };
+            self.layers.insert(ix, layer);
+            self.active_layer_count += 1;
+        } else {
+            self.layers.push(layer);
+        }
     }
 
     pub fn grammars(&self) -> &[&'a Grammar] {

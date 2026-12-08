@@ -1,6 +1,10 @@
 use super::*;
 
 const ORDERED_LIST_MAX_MARKER_LEN: usize = 16;
+// Caps how much surrounding prefix/suffix wrapper syntax (e.g. sigil modifiers or raw-string
+// delimiters) may be included in the containing byte range without widening onto a huge parent
+// or error-recovered root.
+const MAX_AUTOCLOSE_ENCLOSING_NODE_PADDING_BYTES: usize = 256;
 
 impl Editor {
     pub fn set_input_enabled(&mut self, input_enabled: bool) {
@@ -128,15 +132,27 @@ impl Editor {
 
                         if enabled && pair.start.ends_with(text.as_ref()) {
                             let prefix_len = pair.start.len() - text.len();
-                            let preceding_text_matches_prefix = prefix_len == 0
-                                || (selection.start.column >= (prefix_len as u32)
-                                    && snapshot.contains_str_at(
-                                        Point::new(
-                                            selection.start.row,
-                                            selection.start.column - (prefix_len as u32),
-                                        ),
-                                        &pair.start[..prefix_len],
-                                    ));
+                            let prefix_start = selection
+                                .start
+                                .column
+                                .checked_sub(prefix_len as u32)
+                                .map(|column| Point::new(selection.start.row, column));
+                            let preceding_text_matches_prefix =
+                                prefix_start.is_some_and(|prefix_start| {
+                                    let prefix = pair
+                                        .start
+                                        .strip_suffix(&pair.end)
+                                        .unwrap_or(&pair.start[..prefix_len]);
+                                    opener_prefix_boundary_allows_match(
+                                        prefix,
+                                        prefix_start,
+                                        &snapshot,
+                                    ) && (prefix_len == 0
+                                        || snapshot.contains_str_at(
+                                            prefix_start,
+                                            &pair.start[..prefix_len],
+                                        ))
+                                });
                             if preceding_text_matches_prefix {
                                 bracket_pair = Some(pair.clone());
                                 is_bracket_pair_start = true;
@@ -991,25 +1007,31 @@ impl Editor {
             return;
         }
         self.transact(window, cx, |this, window, cx| {
-            this.select_autoclose_pair(window, cx);
-            this.change_selections(Default::default(), window, cx, |s| {
-                s.move_with(&mut |map, selection| {
-                    if selection.is_empty() {
-                        let mut cursor = if action.ignore_newlines {
-                            movement::previous_word_start(map, selection.head(), true)
-                        } else {
-                            movement::previous_word_start_or_newline(map, selection.head())
-                        };
-                        cursor = movement::adjust_greedy_deletion(
-                            map,
-                            selection.head(),
-                            cursor,
-                            action.ignore_brackets,
-                        );
-                        selection.set_head(cursor, SelectionGoal::None);
-                    }
-                });
-            });
+            let display_map = this.display_map.update(cx, |map, cx| map.snapshot(cx));
+            let buffer = display_map.buffer_snapshot();
+            let mut selections: Vec<Selection<MultiBufferPoint>> = this
+                .selections_with_autoclose_pairs(&display_map, cx)
+                .into_iter()
+                .map(|selection| selection.map(|offset| offset.to_point(buffer)))
+                .collect();
+            for selection in &mut selections {
+                if selection.is_empty() {
+                    let head = selection.head().to_display_point(&display_map);
+                    let mut cursor = if action.ignore_newlines {
+                        movement::previous_word_start(&display_map, head, true)
+                    } else {
+                        movement::previous_word_start_or_newline(&display_map, head)
+                    };
+                    cursor = movement::adjust_greedy_deletion(
+                        &display_map,
+                        head,
+                        cursor,
+                        action.ignore_brackets,
+                    );
+                    selection.set_head(cursor.to_point(&display_map), SelectionGoal::None);
+                }
+            }
+            this.change_selections(Default::default(), window, cx, |s| s.select(selections));
             this.insert("", window, cx);
         });
     }
@@ -1024,25 +1046,31 @@ impl Editor {
             return;
         }
         self.transact(window, cx, |this, window, cx| {
-            this.select_autoclose_pair(window, cx);
-            this.change_selections(Default::default(), window, cx, |s| {
-                s.move_with(&mut |map, selection| {
-                    if selection.is_empty() {
-                        let mut cursor = if action.ignore_newlines {
-                            movement::previous_subword_start(map, selection.head())
-                        } else {
-                            movement::previous_subword_start_or_newline(map, selection.head())
-                        };
-                        cursor = movement::adjust_greedy_deletion(
-                            map,
-                            selection.head(),
-                            cursor,
-                            action.ignore_brackets,
-                        );
-                        selection.set_head(cursor, SelectionGoal::None);
-                    }
-                });
-            });
+            let display_map = this.display_map.update(cx, |map, cx| map.snapshot(cx));
+            let buffer = display_map.buffer_snapshot();
+            let mut selections: Vec<Selection<MultiBufferPoint>> = this
+                .selections_with_autoclose_pairs(&display_map, cx)
+                .into_iter()
+                .map(|selection| selection.map(|offset| offset.to_point(buffer)))
+                .collect();
+            for selection in &mut selections {
+                if selection.is_empty() {
+                    let head = selection.head().to_display_point(&display_map);
+                    let mut cursor = if action.ignore_newlines {
+                        movement::previous_subword_start(&display_map, head)
+                    } else {
+                        movement::previous_subword_start_or_newline(&display_map, head)
+                    };
+                    cursor = movement::adjust_greedy_deletion(
+                        &display_map,
+                        head,
+                        cursor,
+                        action.ignore_brackets,
+                    );
+                    selection.set_head(cursor.to_point(&display_map), SelectionGoal::None);
+                }
+            }
+            this.change_selections(Default::default(), window, cx, |s| s.select(selections));
             this.insert("", window, cx);
         });
     }
@@ -2040,46 +2068,43 @@ impl Editor {
         });
     }
 
-    /// If any empty selections is touching the start of its innermost containing autoclose
-    /// region, expand it to select the brackets.
-    pub(super) fn select_autoclose_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selections = self
-            .selections
-            .all::<MultiBufferOffset>(&self.display_snapshot(cx));
-        let buffer = self.buffer.read(cx).read(cx);
-        let new_selections = self
-            .selections_with_autoclose_regions(selections, &buffer)
+    /// Returns selections with any empty selection inside an autoclose pair expanded to select
+    /// its surrounding delimiters, without committing or coalescing selections yet.
+    pub(super) fn selections_with_autoclose_pairs(
+        &self,
+        display_snapshot: &DisplaySnapshot,
+        cx: &App,
+    ) -> Vec<Selection<MultiBufferOffset>> {
+        let selections = self.selections.all::<MultiBufferOffset>(display_snapshot);
+        let buffer = display_snapshot.buffer_snapshot();
+        self.selections_with_autoclose_regions(selections, buffer)
             .map(|(mut selection, region)| {
                 if !selection.is_empty() {
                     return selection;
                 }
 
+                let mut candidate_range = None;
+
                 if let Some(region) = region {
-                    let mut range = region.range.to_offset(&buffer);
+                    let mut range = region.range.to_offset(buffer);
                     if selection.start == range.start && range.start.0 >= region.pair.start.len() {
                         range.start -= region.pair.start.len();
                         if buffer.contains_str_at(range.start, &region.pair.start)
                             && buffer.contains_str_at(range.end, &region.pair.end)
                         {
                             range.end += region.pair.end.len();
-                            selection.start = range.start;
-                            selection.end = range.end;
-
-                            return selection;
+                            candidate_range = Some((range.start, range.end));
                         }
                     }
                 }
 
-                let always_treat_brackets_as_autoclosed = buffer
-                    .language_settings_at(selection.start, cx)
-                    .always_treat_brackets_as_autoclosed;
-
-                if !always_treat_brackets_as_autoclosed {
-                    return selection;
-                }
-
-                if let Some(scope) = buffer.language_scope_at(selection.start) {
-                    let mut matched_disabled: Option<(MultiBufferOffset, usize, usize)> = None;
+                if candidate_range.is_none()
+                    && buffer
+                        .language_settings_at(selection.start, cx)
+                        .always_treat_brackets_as_autoclosed
+                    && let Some(scope) = buffer.language_scope_at(selection.start)
+                {
+                    let mut matched_disabled: Option<(_, _, usize)> = None;
 
                     for (pair, enabled) in scope.brackets() {
                         if !pair.close {
@@ -2098,11 +2123,20 @@ impl Editor {
                             continue;
                         }
 
-                        if enabled {
-                            selection.start = pair_start;
-                            selection.end += pair.end.len();
+                        let close_end = selection.start + pair.end.len();
 
-                            return selection;
+                        if enabled {
+                            if let Some(prefix) = pair.start.strip_suffix(&pair.end)
+                                && !opener_prefix_boundary_allows_match(
+                                    prefix,
+                                    pair_start.to_point(buffer),
+                                    buffer,
+                                )
+                            {
+                                continue;
+                            }
+                            candidate_range = Some((pair_start, close_end));
+                            break;
                         }
 
                         if matched_disabled
@@ -2111,35 +2145,35 @@ impl Editor {
                             continue;
                         }
 
-                        let close_end = selection.start + pair.end.len();
                         // Disabled pairs at the caret (e.g. quotes inside `@string`) only qualify
                         // when the surrounding characters match actual syntax delimiter tokens.
                         if is_autoclose_delimiter_pair(
-                            &buffer,
+                            buffer,
                             pair_start,
                             selection.start,
                             close_end,
                         ) {
-                            matched_disabled = Some((pair_start, pair.end.len(), pair_start_len));
+                            matched_disabled = Some((pair_start, close_end, pair_start_len));
                         }
                     }
 
-                    if let Some((start, end_len, _)) = matched_disabled {
-                        selection.start = start;
-                        selection.end += end_len;
-
-                        return selection;
+                    if candidate_range.is_none()
+                        && let Some((start, end, _)) = matched_disabled
+                    {
+                        candidate_range = Some((start, end));
                     }
+                }
+
+                if let Some((start, end)) = candidate_range
+                    && selection_preserved_by_display_map(display_snapshot, buffer, start, end)
+                {
+                    selection.start = start;
+                    selection.end = end;
                 }
 
                 selection
             })
-            .collect();
-
-        drop(buffer);
-        self.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.select(new_selections)
-        });
+            .collect()
     }
 
     /// Remove any autoclose regions that no longer contain their selection or have invalid anchors in ranges.
@@ -3166,6 +3200,38 @@ impl EntityInputHandler for Editor {
     }
 }
 
+fn opener_prefix_boundary_allows_match(
+    prefix: &str,
+    prefix_start: MultiBufferPoint,
+    buffer: &MultiBufferSnapshot,
+) -> bool {
+    if prefix.is_empty() || !prefix.chars().all(char::is_alphabetic) || prefix_start.column == 0 {
+        return true;
+    }
+    buffer
+        .reversed_chars_at(prefix_start)
+        .next()
+        .is_none_or(|character| !buffer.char_classifier_at(prefix_start).is_word(character))
+}
+
+fn selection_preserved_by_display_map(
+    display_snapshot: &DisplaySnapshot,
+    buffer: &MultiBufferSnapshot,
+    start: MultiBufferOffset,
+    end: MultiBufferOffset,
+) -> bool {
+    if !display_snapshot.has_collapsed_content() {
+        return true;
+    }
+    let start_point = start.to_point(buffer);
+    let end_point = end.to_point(buffer);
+    let start_display = display_snapshot.point_to_display_point(start_point, Bias::Left);
+    let end_display = display_snapshot.point_to_display_point(end_point, Bias::Left);
+    let resolved_start = display_snapshot.display_point_to_point(start_display, Bias::Left);
+    let resolved_end = display_snapshot.display_point_to_point(end_display, Bias::Right);
+    resolved_start == start_point && resolved_end == end_point
+}
+
 fn is_autoclose_delimiter_pair(
     buffer: &MultiBufferSnapshot,
     pair_start: MultiBufferOffset,
@@ -3176,6 +3242,10 @@ fn is_autoclose_delimiter_pair(
     let [(buffer_snapshot, buffer_range, _)] = buffer_ranges.as_slice() else {
         return false;
     };
+
+    if !buffer_snapshot.is_syntax_parsed_for_current_text() {
+        return false;
+    }
 
     let pair_start_offset = buffer_range.start.0;
     let close_end_offset = buffer_range.end.0;
@@ -3188,39 +3258,85 @@ fn is_autoclose_delimiter_pair(
         return false;
     };
 
-    let mut containing_start = pair_start_offset;
     let root = layer.node();
+
+    // Walk with a TreeCursor rooted at `layer.node()` rather than calling `Node::parent()`,
+    // because `ts_node_parent` drops `root_node_with_offset` shifts on injected syntax layers.
+    let mut cursor = root.walk();
+    while cursor
+        .goto_first_child_for_byte(caret_offset.saturating_sub(1))
+        .is_some()
+    {}
 
     // Recognize empty literals whose delimiters are hidden external tokens (e.g. Rust raw
     // strings), which have only a single zero-length content child at the caret.
-    if let Some(enclosing) = root.descendant_for_byte_range(pair_start_offset, close_end_offset)
-        && !enclosing.is_error()
-        && !enclosing.has_error()
-        && enclosing.start_byte() <= pair_start_offset
-        && enclosing.end_byte() == close_end_offset
-        && enclosing.child_count() == 1
-        && enclosing
-            .child(0)
-            .is_some_and(|child| child.byte_range() == (caret_offset..caret_offset))
-    {
+    let is_hidden_delimiter_literal = |node: language::Node<'_>| {
+        !node.is_error()
+            && !node.has_error()
+            && node.start_byte() <= pair_start_offset
+            && node.end_byte() == close_end_offset
+            && node.child_count() == 1
+            && node
+                .child(0)
+                .is_some_and(|child| child.byte_range() == (caret_offset..caret_offset))
+    };
+    if is_hidden_delimiter_literal(cursor.node()) {
         return true;
     }
-
-    // Widen the containing start only to the leaf token ending at the caret so prefixed
-    // openers (e.g. Python `f"""`, Rust `b"`) stay inside the bounded query window without
-    // climbing into enclosing expressions or containers.
-    if let Some(open_node) =
-        root.descendant_for_byte_range(caret_offset.saturating_sub(1), caret_offset)
-        && open_node.end_byte() == caret_offset
-    {
-        containing_start = containing_start.min(open_node.start_byte());
+    if cursor.node().byte_range() == (caret_offset..caret_offset) {
+        if !cursor.goto_parent() {
+            return false;
+        }
+        if is_hidden_delimiter_literal(cursor.node()) {
+            return true;
+        }
     }
+
+    let mut open_node = cursor.node();
+    if open_node.end_byte() != caret_offset {
+        return false;
+    }
+
+    while cursor.goto_parent() {
+        let parent = cursor.node();
+        if parent.end_byte() == caret_offset {
+            open_node = parent;
+        } else {
+            break;
+        }
+    }
+
+    while cursor.node().end_byte() < close_end_offset {
+        if !cursor.goto_parent() {
+            return false;
+        }
+    }
+    let enclosing = cursor.node();
+
+    let Some(close_node) = enclosing.descendant_for_byte_range(caret_offset, close_end_offset)
+    else {
+        return false;
+    };
+    if close_node.byte_range() != (caret_offset..close_end_offset) {
+        return false;
+    }
+
+    let pair_len = close_end_offset - pair_start_offset;
+    let enclosing_range = enclosing.byte_range();
+    let containing_byte_range = if enclosing_range.len().saturating_sub(pair_len)
+        <= MAX_AUTOCLOSE_ENCLOSING_NODE_PADDING_BYTES
+    {
+        enclosing_range
+    } else {
+        open_node.start_byte().min(pair_start_offset)..close_end_offset
+    };
 
     let mut matches = buffer_snapshot.matches_in_layer_with_options(
         layer,
+        enclosing,
         pair_start_offset..close_end_offset,
         TreeSitterOptions {
-            containing_byte_range: Some(containing_start..close_end_offset),
+            containing_byte_range: Some(containing_byte_range),
             ..Default::default()
         },
         |grammar| grammar.brackets_config.as_ref().map(|config| &config.query),

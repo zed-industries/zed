@@ -5027,15 +5027,20 @@ impl BufferSnapshot {
         self.syntax.matches(range, self, query)
     }
 
+    pub fn is_syntax_parsed_for_current_text(&self) -> bool {
+        self.syntax.is_parsed_for(self.text.version())
+    }
+
     pub fn matches_in_layer_with_options<'a>(
         &'a self,
         layer: SyntaxLayer<'a>,
+        root_node: tree_sitter::Node<'a>,
         range: Range<usize>,
         options: TreeSitterOptions,
         query: fn(&Grammar) -> Option<&tree_sitter::Query>,
     ) -> SyntaxMapMatches<'a> {
         self.syntax
-            .matches_in_layer_with_options(layer, range, self, options, query)
+            .matches_in_layer_with_options(layer, root_node, range, self, options, query)
     }
 
     pub fn debug_variables_query<T: ToOffset>(

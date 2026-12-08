@@ -5255,12 +5255,15 @@ impl Editor {
             return;
         }
         self.transact(window, cx, |this, window, cx| {
-            this.select_autoclose_pair(window, cx);
-
             let linked_edits = this.linked_edits_for_selections(Arc::from(""), cx);
 
             let display_map = this.display_map.update(cx, |map, cx| map.snapshot(cx));
-            let mut selections = this.selections.all::<MultiBufferPoint>(&display_map);
+            let buffer = display_map.buffer_snapshot();
+            let mut selections: Vec<Selection<MultiBufferPoint>> = this
+                .selections_with_autoclose_pairs(&display_map, cx)
+                .into_iter()
+                .map(|selection| selection.map(|offset| offset.to_point(buffer)))
+                .collect();
             for selection in &mut selections {
                 if selection.is_empty() {
                     let old_head = selection.head();

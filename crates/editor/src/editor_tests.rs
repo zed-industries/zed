@@ -19390,6 +19390,581 @@ async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_long_line(
 }
 
 #[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_parent_wrapped_bracket_queries(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    // Prefix-wrapped parent node: `(array_type (predefined_type) "[" @open "]" @close)`.
+    let prefix_language = Arc::new(
+        Language::new(
+            LanguageConfig {
+                brackets: BracketPairConfig {
+                    pairs: vec![BracketPair {
+                        start: "[".to_string(),
+                        end: "]".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    }],
+                    disabled_scopes_by_bracket_ix: vec![vec!["string".to_string()]],
+                },
+                ..Default::default()
+            },
+            Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        )
+        .with_override_query("(array_type) @string")
+        .unwrap()
+        .with_brackets_query(
+            r#"
+                (array_type
+                  (predefined_type)
+                  "[" @open
+                  "]" @close)
+            "#,
+        )
+        .unwrap(),
+    );
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(prefix_language), cx));
+    cx.set_state("type T = number[ˇ];");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("type T = numberˇ;");
+
+    // Suffix-wrapped parent node: `(slice_type "[" @open "]" @close (type_identifier))`.
+    let suffix_language = Arc::new(
+        Language::new(
+            LanguageConfig {
+                brackets: BracketPairConfig {
+                    pairs: vec![BracketPair {
+                        start: "[".to_string(),
+                        end: "]".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    }],
+                    disabled_scopes_by_bracket_ix: vec![vec!["string".to_string()]],
+                },
+                ..Default::default()
+            },
+            Some(tree_sitter_go::LANGUAGE.into()),
+        )
+        .with_override_query("(slice_type) @string")
+        .unwrap()
+        .with_brackets_query(
+            r#"
+                (slice_type
+                  "[" @open
+                  "]" @close
+                  element: (type_identifier))
+            "#,
+        )
+        .unwrap(),
+    );
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(suffix_language), cx));
+    cx.set_state("var x [ˇ]int");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("var x ˇint");
+
+    // Both-wrapped parent node: `(raw_string_literal "(" @open ")" @close)` with prefix `R"`
+    // and suffix `"` siblings.
+    let both_wrapped_language = Arc::new(
+        Language::new(
+            LanguageConfig {
+                brackets: BracketPairConfig {
+                    pairs: vec![BracketPair {
+                        start: "(".to_string(),
+                        end: ")".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    }],
+                    disabled_scopes_by_bracket_ix: vec![vec!["string".to_string()]],
+                },
+                ..Default::default()
+            },
+            Some(tree_sitter_cpp::LANGUAGE.into()),
+        )
+        .with_override_query("(raw_string_literal) @string")
+        .unwrap()
+        .with_brackets_query(
+            r#"
+                (raw_string_literal
+                  "(" @open
+                  ")" @close)
+            "#,
+        )
+        .unwrap(),
+    );
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(both_wrapped_language), cx));
+    cx.set_state(r#"auto s = R"(ˇ)";"#);
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(r#"auto s = R"ˇ";"#);
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_many_comments(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let tsx_language = languages::language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(tsx_language), cx));
+
+    let prefix = "/*x*/".repeat(10_000);
+    cx.set_state(&format!("{prefix}const s = 'ˇ';"));
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(&format!("{prefix}const s = ˇ;"));
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_with_folds_and_inlays(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let python_language = languages::language("python", tree_sitter_python::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(python_language.clone()), cx));
+
+    // Fold partially covers the prefixed opener (`important = 1; x = r`): Backspace must not
+    // expand through the fold and delete `important = 1; x = `.
+    cx.set_state(r#"important = 1; x = rb"ˇ""#);
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_ranges(vec![Point::new(0, 0)..Point::new(0, 20)], false, window, cx);
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(r#"important = 1; x = rbˇ""#);
+    cx.update_editor(|editor, _, cx| {
+        assert_eq!(editor.display_snapshot(cx).fold_count(), 1);
+    });
+
+    // Fold starts immediately at pair end (` + y`): pair-deletion must still succeed.
+    cx.set_state(r#"x = rb"ˇ" + y"#);
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_ranges(vec![Point::new(0, 8)..Point::new(0, 12)], false, window, cx);
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("x = ˇ + y");
+
+    // Inlay hint at caret (even when a fold exists elsewhere in the buffer) must still pair-delete.
+    cx.set_state("a = 1\nx = rb\"ˇ\"");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_ranges(vec![Point::new(0, 0)..Point::new(0, 5)], false, window, cx);
+        let position = editor
+            .buffer
+            .read(cx)
+            .snapshot(cx)
+            .anchor_before(Point::new(1, 7));
+        editor.splice_inlays(
+            &[],
+            vec![inlays::Inlay::mock_hint(0, position, ": bytes")],
+            cx,
+        );
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("a = 1\nx = ˇ");
+
+    // Enabled pair whose multi-char opener starts inside a fold must not delete the fold.
+    let enabled_prefix_language = Arc::new(Language::new(
+        LanguageConfig {
+            brackets: BracketPairConfig {
+                pairs: vec![
+                    BracketPair {
+                        start: "rb\"".to_string(),
+                        end: "\"".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    },
+                    BracketPair {
+                        start: "\"".to_string(),
+                        end: "\"".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    ));
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(enabled_prefix_language), cx));
+    cx.set_state(r#"important = 1; x = rb"ˇ""#);
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_ranges(vec![Point::new(0, 0)..Point::new(0, 20)], false, window, cx);
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(r#"important = 1; x = rbˇ""#);
+
+    // Closing delimiter partially inside a fold (`r#"ˇ"#` with `#; let b = 1;` folded).
+    let rust_language = languages::language("rust", tree_sitter_rust::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(rust_language), cx));
+    cx.set_state(r##"let a = r#"ˇ"#; let b = 1;"##);
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_ranges(
+            vec![Point::new(0, 12)..Point::new(0, 25)],
+            false,
+            window,
+            cx,
+        );
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(r##"let a = r#ˇ"#; let b = 1;"##);
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_delete_empty_quotes_bash_and_env(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let bash_language = languages::language("bash", tree_sitter_bash::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(bash_language), cx));
+
+    cx.set_state(indoc! {r#"
+        x="$(echo 'a"ˇ"b')"
+        y='a"ˇ"b'
+        z="$(echo '"ˇ"')"
+        w="$(echo $'a"ˇ"b')"
+        p="${x:-a'ˇ'b}"
+        q=${x:-'ˇ'}
+        m='line1
+        "ˇ"
+        line2'
+    "#});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#"
+        x="$(echo 'aˇ"b')"
+        y='aˇ"b'
+        z="$(echo 'ˇ"')"
+        w="$(echo $'aˇ"b')"
+        p="${x:-aˇ'b}"
+        q=${x:-ˇ}
+        m='line1
+        ˇ"
+        line2'
+    "#});
+
+    // Typing `"` inside empty single-quoted strings in Bash must not autoclose.
+    cx.set_state(indoc! {r#"
+        a="$(echo 'ˇ')"
+        b='ˇ'
+        c="$(echo $'ˇ')"
+    "#});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.handle_input("\"", window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#"
+        a="$(echo '"ˇ')"
+        b='"ˇ'
+        c="$(echo $'"ˇ')"
+    "#});
+
+    let env_language = languages::language("env", tree_sitter_bash::LANGUAGE.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(env_language), cx));
+    cx.set_state(indoc! {r#"
+        A="$(echo 'a"ˇ"b')"
+        B='a"ˇ"b'
+        C='ˇ'
+        D="$(echo 'ˇ')"
+        E="ˇ"
+    "#});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(indoc! {r#"
+        A="$(echo 'aˇ"b')"
+        B='aˇ"b'
+        C=ˇ
+        D="$(echo ˇ)"
+        E=ˇ
+    "#});
+
+    cx.set_state("F='ˇ'");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.handle_input("\"", window, cx);
+    });
+    cx.assert_editor_state("F='\"ˇ'");
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_stale_syntax_tree(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let tsx_language = languages::language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(tsx_language), cx));
+
+    cx.set_state("const s = 'ˇ';");
+    cx.run_until_parked();
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_sync_parse_timeout(None);
+        buffer.edit([(0..0, "// ")], None, cx);
+    });
+
+    // Do not park before Backspace: syntax tree is interpolated/stale and still sees `'ˇ'`
+    // as a string literal rather than a line comment.
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("// const s = ˇ';");
+
+    // Once reparsing completes on a valid empty string, pair-deletion works again.
+    cx.set_state("const a = 1;\nconst s = 'ˇ';");
+    cx.run_until_parked();
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit([(0..0, " ")], None, cx);
+    });
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state(" const a = 1;\nconst s = ˇ;");
+}
+
+#[gpui::test]
+async fn test_always_treat_brackets_as_autoclosed_adjacent_multi_cursor(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let tsx_language = languages::language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(tsx_language), cx));
+
+    // Adjacent cursors with Backspace (disabled quote pair).
+    cx.set_state(r#"const x =ˇ"ˇ";"#);
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("const x ˇ;");
+
+    // Adjacent cursors with DeleteToPreviousWordStart.
+    cx.set_state(r#"const fooˇ"ˇ";"#);
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.delete_to_previous_word_start(
+            &DeleteToPreviousWordStart {
+                ignore_newlines: false,
+                ignore_brackets: false,
+            },
+            window,
+            cx,
+        );
+    });
+    cx.assert_editor_state("const ˇ;");
+
+    // Adjacent cursors with DeleteToPreviousSubwordStart.
+    cx.set_state(r#"const fooBarˇ"ˇ";"#);
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.delete_to_previous_subword_start(
+            &DeleteToPreviousSubwordStart {
+                ignore_newlines: false,
+                ignore_brackets: false,
+            },
+            window,
+            cx,
+        );
+    });
+    cx.assert_editor_state("const fooˇ;");
+
+    // Enabled pair with adjacent cursor.
+    cx.set_state("fooˇ(ˇ)");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("foˇ");
+
+    // Three adjacent cursors around an empty pair.
+    cx.set_state(r#"const x =ˇ"ˇ"ˇ;"#);
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("const x ˇ;");
+
+    // Mixed non-empty selection + empty cursor inside pair.
+    cx.set_state("const «aˇ» = \"ˇ\";");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("const ˇ = ˇ;");
+}
+
+#[gpui::test]
+async fn test_autoclose_tracked_region_adjacent_multi_cursor(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(false);
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    let tsx_language = languages::language("tsx", tree_sitter_typescript::LANGUAGE_TSX.into());
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(tsx_language), cx));
+
+    cx.set_state("fooˇ");
+    cx.update_editor(|editor, window, cx| {
+        editor.handle_input("(", window, cx);
+    });
+    cx.assert_editor_state("foo(ˇ)");
+
+    cx.update_editor(|editor, window, cx| {
+        let mut selections = editor
+            .selections
+            .all::<MultiBufferOffset>(&editor.display_snapshot(cx));
+        selections.insert(
+            0,
+            Selection {
+                id: usize::MAX,
+                start: MultiBufferOffset(3),
+                end: MultiBufferOffset(3),
+                reversed: false,
+                goal: SelectionGoal::None,
+            },
+        );
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+            s.select(selections);
+        });
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("foˇ");
+}
+
+#[gpui::test]
+async fn test_autoclose_alphabetic_prefix_word_boundary(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    for always_treat_brackets_as_autoclosed in [false, true] {
+        update_test_language_settings(cx, &|settings| {
+            settings.defaults.always_treat_brackets_as_autoclosed =
+                Some(always_treat_brackets_as_autoclosed);
+        });
+
+        let mut cx = EditorTestContext::new(cx).await;
+        let python_language = languages::language("python", tree_sitter_python::LANGUAGE.into());
+        cx.update_buffer(|buffer, cx| buffer.set_language(Some(python_language), cx));
+
+        for (initial, typed, after_type, after_backspace) in [
+            ("herbˇ", "\"", "herb\"ˇ", "herbˇ"),
+            ("ifˇ", "\"", "if\"ˇ", "ifˇ"),
+            ("_rbˇ", "\"", "_rb\"ˇ", "_rbˇ"),
+            ("0rbˇ", "\"", "0rb\"ˇ", "0rbˇ"),
+            ("z = ˇ", "rb\"", "z = rb\"ˇ\"", "z = ˇ"),
+            ("ˇ", "rb\"", "rb\"ˇ\"", "ˇ"),
+        ] {
+            cx.set_state(initial);
+            for character in typed.chars() {
+                let input = character.to_string();
+                cx.update_editor(|editor, window, cx| {
+                    editor.handle_input(&input, window, cx);
+                });
+                cx.run_until_parked();
+            }
+            cx.assert_editor_state(after_type);
+            cx.update_editor(|editor, window, cx| {
+                editor.backspace(&Default::default(), window, cx);
+            });
+            cx.assert_editor_state(after_backspace);
+        }
+
+        // Rust `br#"` has a non-alphabetic prefix (`r#`), so typing it must still autoclose.
+        let rust_language = languages::language("rust", tree_sitter_rust::LANGUAGE.into());
+        cx.update_buffer(|buffer, cx| buffer.set_language(Some(rust_language), cx));
+        cx.set_state("let x = ˇ");
+        for character in "br#\"".chars() {
+            let input = character.to_string();
+            cx.update_editor(|editor, window, cx| {
+                editor.handle_input(&input, window, cx);
+            });
+            cx.run_until_parked();
+        }
+        cx.assert_editor_state("let x = br#\"ˇ\"#");
+        cx.update_editor(|editor, window, cx| {
+            editor.backspace(&Default::default(), window, cx);
+        });
+        cx.assert_editor_state("let x = bˇ");
+    }
+
+    // Enabled Backspace parity when `rb"` is enabled: `herb"ˇ"` must delete only `""`.
+    update_test_language_settings(cx, &|settings| {
+        settings.defaults.always_treat_brackets_as_autoclosed = Some(true);
+    });
+    let mut cx = EditorTestContext::new(cx).await;
+    let enabled_prefix_language = Arc::new(Language::new(
+        LanguageConfig {
+            brackets: BracketPairConfig {
+                pairs: vec![
+                    BracketPair {
+                        start: "rb\"".to_string(),
+                        end: "\"".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    },
+                    BracketPair {
+                        start: "\"".to_string(),
+                        end: "\"".to_string(),
+                        close: true,
+                        surround: true,
+                        newline: false,
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    ));
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(enabled_prefix_language), cx));
+    cx.set_state(r#"herb"ˇ""#);
+    cx.update_editor(|editor, window, cx| {
+        editor.backspace(&Default::default(), window, cx);
+    });
+    cx.assert_editor_state("herbˇ");
+}
+
+#[gpui::test]
 async fn test_auto_replace_emoji_shortcode(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
