@@ -11,6 +11,14 @@ use strum::EnumIter;
 
 pub const MISTRAL_API_URL: &str = "https://api.mistral.ai/v1";
 
+pub fn is_retired_codestral(api_url: &http_client::Url, model: &str) -> bool {
+    matches!(model, "codestral-latest" | "codestral-2508")
+        && matches!(
+            api_url.host_str().map(|host| host.trim_end_matches('.')),
+            Some("codestral.mistral.ai" | "api.mistral.ai")
+        )
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -49,7 +57,6 @@ impl From<Role> for String {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, EnumIter)]
 pub enum Model {
     #[serde(rename = "codestral-latest", alias = "codestral-latest")]
-    #[default]
     CodestralLatest,
 
     #[serde(rename = "mistral-large-latest", alias = "mistral-large-latest")]
@@ -57,6 +64,7 @@ pub enum Model {
     #[serde(rename = "mistral-medium-latest", alias = "mistral-medium-latest")]
     MistralMediumLatest,
     #[serde(rename = "mistral-small-latest", alias = "mistral-small-latest")]
+    #[default]
     MistralSmallLatest,
 
     #[serde(rename = "ministral-3b-latest", alias = "ministral-3b-latest")]

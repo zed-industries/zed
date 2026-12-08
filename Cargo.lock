@@ -3259,6 +3259,7 @@ dependencies = [
  "language",
  "language_model",
  "log",
+ "mistral",
  "serde",
  "serde_json",
  "text",

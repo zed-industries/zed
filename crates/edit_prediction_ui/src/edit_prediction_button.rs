@@ -198,7 +198,7 @@ impl Render for EditPredictionButton {
             }
             EditPredictionProvider::Codestral => {
                 let enabled = self.editor_enabled.unwrap_or(true);
-                let has_api_key = codestral::codestral_api_key(cx).is_some();
+                let has_api_key = codestral::codestral_credentials(cx).is_some();
                 let this = cx.weak_entity();
                 let file = self.file.clone();
                 let language = self.language.clone();
@@ -206,6 +206,8 @@ impl Render for EditPredictionButton {
 
                 let tooltip_meta = if has_api_key {
                     "Powered by Codestral"
+                } else if codestral::codestral_api_url(cx).is_none() {
+                    "Hosted Codestral has retired. Configure a custom endpoint or choose another provider."
                 } else {
                     "Missing API key for Codestral"
                 };
@@ -1541,7 +1543,7 @@ pub fn get_available_providers(cx: &mut App) -> Vec<EditPredictionProvider> {
         providers.push(EditPredictionProvider::Copilot);
     };
 
-    if codestral::codestral_api_key(cx).is_some() {
+    if codestral::codestral_credentials(cx).is_some() {
         providers.push(EditPredictionProvider::Codestral);
     }
 
@@ -1750,6 +1752,7 @@ mod tests {
                 cx,
             );
             let settings = r#"{"disable_ai":true,"edit_predictions":{
+                "provider":"codestral","codestral":{"api_url":"https://codestral.mistral.ai/"},
                 "open_ai_compatible_api":{"api_url":"https://edit.example","model":"test"}
             }}"#;
             cx.update_global::<SettingsStore, _>(|store, cx| {
@@ -1794,14 +1797,37 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        assert_eq!(
-            credentials.take_reads(),
-            ["https://codestral.mistral.ai", "https://edit.example",]
-        );
+        assert_eq!(credentials.take_reads(), ["https://edit.example"]);
         drop(button);
         let _button = new_button(cx);
         cx.run_until_parked();
         assert_eq!(credentials.take_reads(), Vec::<String>::new());
+        assert!(cx.update(|cx| codestral::codestral_credentials(cx).is_none()));
+
+        let custom_url = "https://fim.example/team/";
+        credentials
+            .state
+            .lock()
+            .keys
+            .insert(custom_url.into(), b"test-key".to_vec());
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .project
+                    .all_languages
+                    .edit_predictions
+                    .get_or_insert_default()
+                    .codestral
+                    .get_or_insert_default()
+                    .api_url = Some(custom_url.into());
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(credentials.take_reads(), [custom_url]);
+        assert_eq!(
+            cx.update(|cx| codestral::codestral_credentials(cx)),
+            Some((custom_url.into(), "test-key".into()))
+        );
     }
 
     #[test]

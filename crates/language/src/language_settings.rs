@@ -612,11 +612,11 @@ pub struct CopilotEditPredictionSettings {
 #[derive(Clone, Debug, Default)]
 pub struct CodestralSettings {
     /// Model to use for completions.
-    pub model: Option<String>,
+    pub model: String,
     /// Maximum tokens to generate.
     pub max_tokens: Option<u32>,
     /// Custom API URL to use for Codestral.
-    pub api_url: Option<String>,
+    pub api_url: Option<SharedString>,
     /// Automatic prediction debounce delay.
     pub prediction_debounce: DelayMs,
 }
@@ -955,9 +955,9 @@ impl settings::Settings for AllLanguageSettings {
 
         let codestral = edit_predictions.codestral.unwrap();
         let codestral_settings = CodestralSettings {
-            model: codestral.model,
+            model: codestral.model.unwrap_or_else(|| "codestral-latest".into()),
             max_tokens: codestral.max_tokens,
-            api_url: codestral.api_url,
+            api_url: codestral.api_url.map(Into::into),
             prediction_debounce: codestral.prediction_debounce.unwrap(),
         };
 
