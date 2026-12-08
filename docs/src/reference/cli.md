@@ -114,6 +114,8 @@ Bring the terminal tab in which a process runs to the front: its window, workspa
 zed --focus-terminal $$
 ```
 
+Zed looks up the PID on the machine where Zed is running.
+
 Exits with status 1 when no open terminal runs the process.
 
 ### `--foreground`
