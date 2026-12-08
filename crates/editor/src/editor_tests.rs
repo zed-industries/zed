@@ -28844,6 +28844,63 @@ async fn test_on_type_formatting_newline_cursor_position(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_on_type_formatting_newline_insertion_ignores_interleaved_deletion(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("items:\n  - item\n  ˇsuffix");
+    let cursors_to_pin = cx.update_editor(|editor, _, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        editor
+            .selections
+            .disjoint_anchors()
+            .iter()
+            .map(|selection| (selection.head(), snapshot.anchor_before(selection.head())))
+            .collect::<HashMap<_, _>>()
+    });
+
+    let formatting_transaction = cx.update_buffer(|buffer, cx| {
+        buffer.finalize_last_transaction();
+        buffer.edit([(18..18, "- ")], None, cx);
+        buffer.finalize_last_transaction().unwrap().clone()
+    });
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit([(20..26, "")], None, cx);
+    });
+
+    let (buffer_id, formatted_ranges, newline_insertions) = cx.buffer(|buffer, _| {
+        assert_eq!(
+            buffer
+                .edits_since::<usize>(&formatting_transaction.start)
+                .map(|edit| (edit.old, edit.new))
+                .collect::<Vec<_>>(),
+            vec![(18..24, 18..20)]
+        );
+        (
+            buffer.remote_id(),
+            buffer
+                .edited_ranges_for_transaction::<usize>(&formatting_transaction)
+                .collect::<Vec<_>>(),
+            completions::newline_insertions_for_transaction(buffer, &formatting_transaction),
+        )
+    });
+    cx.update_editor(|editor, window, cx| {
+        editor.restore_cursors_after_on_type_formatting(
+            &cursors_to_pin,
+            buffer_id,
+            &formatted_ranges,
+            &newline_insertions,
+            window,
+            cx,
+        );
+    });
+
+    cx.assert_editor_state("items:\n  - item\n  - ˇ");
+}
+
+#[gpui::test]
 async fn test_on_type_formatting_newline_does_not_rewind_over_intervening_edits(
     cx: &mut TestAppContext,
 ) {

@@ -248,17 +248,7 @@ impl Editor {
                             .edited_ranges_for_transaction::<usize>(&transaction)
                             .collect::<Vec<_>>();
                         let newline_insertions = if is_newline {
-                            buffer
-                                .edits_since::<usize>(&transaction.start)
-                                .filter(|edit| {
-                                    edit.old.is_empty()
-                                        && !edit.new.is_empty()
-                                        && buffer
-                                            .chars_for_range(edit.new.clone())
-                                            .all(|character| character != '\n' && character != '\r')
-                                })
-                                .map(|edit| edit.new)
-                                .collect::<Vec<_>>()
+                            newline_insertions_for_transaction(buffer, &transaction)
                         } else {
                             Vec::new()
                         };
@@ -269,73 +259,90 @@ impl Editor {
                         (buffer.remote_id(), formatted_ranges, newline_insertions)
                     });
                 editor.update_in(cx, |editor, window, cx| {
-                    let snapshot = editor.buffer.read(cx).snapshot(cx);
-                    let pinned_cursor = |selection: &Selection<Anchor>| {
-                        if selection.start != selection.end {
-                            return None;
-                        }
-                        let head = selection.head();
-                        let &cursor = cursors_to_pin.get(&head)?;
-                        let (buffer_cursor, cursor_snapshot) =
-                            snapshot.anchor_to_buffer_anchor(cursor)?;
-                        let (buffer_head, head_snapshot) =
-                            snapshot.anchor_to_buffer_anchor(head)?;
-                        if cursor_snapshot.remote_id() != formatted_buffer_id
-                            || head_snapshot.remote_id() != formatted_buffer_id
-                        {
-                            return None;
-                        }
-                        let cursor_offset = buffer_cursor.to_offset(cursor_snapshot);
-                        let head_offset = buffer_head.to_offset(head_snapshot);
-                        if cursor_offset == head_offset {
-                            return None;
-                        }
-                        // A gap in the formatter's edits means something else, such as a user edit
-                        // while the request was in flight, moved the cursor.
-                        let mut formatted_end = cursor_offset;
-                        for range in &formatted_ranges {
-                            if range.end <= formatted_end {
-                                continue;
-                            }
-                            if range.start > formatted_end || range.end > head_offset {
-                                break;
-                            }
-                            formatted_end = range.end;
-                        }
-                        if newline_insertions.contains(&(cursor_offset..head_offset)) {
-                            return None;
-                        }
-                        (formatted_end == head_offset).then_some(cursor)
-                    };
-
-                    let mut restored_any_cursor = false;
-                    let pinned = editor
-                        .selections
-                        .disjoint_anchors()
-                        .iter()
-                        .map(|selection| match pinned_cursor(selection) {
-                            Some(cursor) => {
-                                restored_any_cursor = true;
-                                Selection {
-                                    start: cursor,
-                                    end: cursor,
-                                    goal: SelectionGoal::None,
-                                    ..*selection
-                                }
-                            }
-                            None => *selection,
-                        })
-                        .collect();
-                    if restored_any_cursor {
-                        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                            s.select_anchors(pinned)
-                        });
-                    }
-                    editor.refresh_document_highlights(cx);
+                    editor.restore_cursors_after_on_type_formatting(
+                        &cursors_to_pin,
+                        formatted_buffer_id,
+                        &formatted_ranges,
+                        &newline_insertions,
+                        window,
+                        cx,
+                    );
                 })?;
             }
             Ok(())
         }))
+    }
+
+    pub(super) fn restore_cursors_after_on_type_formatting(
+        &mut self,
+        cursors_to_pin: &HashMap<Anchor, Anchor>,
+        formatted_buffer_id: text::BufferId,
+        formatted_ranges: &[Range<usize>],
+        newline_insertions: &[Range<usize>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let pinned_cursor = |selection: &Selection<Anchor>| {
+            if selection.start != selection.end {
+                return None;
+            }
+            let head = selection.head();
+            let &cursor = cursors_to_pin.get(&head)?;
+            let (buffer_cursor, cursor_snapshot) = snapshot.anchor_to_buffer_anchor(cursor)?;
+            let (buffer_head, head_snapshot) = snapshot.anchor_to_buffer_anchor(head)?;
+            if cursor_snapshot.remote_id() != formatted_buffer_id
+                || head_snapshot.remote_id() != formatted_buffer_id
+            {
+                return None;
+            }
+            let cursor_offset = buffer_cursor.to_offset(cursor_snapshot);
+            let head_offset = buffer_head.to_offset(head_snapshot);
+            if cursor_offset == head_offset {
+                return None;
+            }
+            // A gap in the formatter's edits means something else, such as a user edit
+            // while the request was in flight, moved the cursor.
+            let mut formatted_end = cursor_offset;
+            for range in formatted_ranges {
+                if range.end <= formatted_end {
+                    continue;
+                }
+                if range.start > formatted_end || range.end > head_offset {
+                    break;
+                }
+                formatted_end = range.end;
+            }
+            if newline_insertions.contains(&(cursor_offset..head_offset)) {
+                return None;
+            }
+            (formatted_end == head_offset).then_some(cursor)
+        };
+
+        let mut restored_any_cursor = false;
+        let pinned = self
+            .selections
+            .disjoint_anchors()
+            .iter()
+            .map(|selection| match pinned_cursor(selection) {
+                Some(cursor) => {
+                    restored_any_cursor = true;
+                    Selection {
+                        start: cursor,
+                        end: cursor,
+                        goal: SelectionGoal::None,
+                        ..*selection
+                    }
+                }
+                None => *selection,
+            })
+            .collect();
+        if restored_any_cursor {
+            self.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                s.select_anchors(pinned)
+            });
+        }
+        self.refresh_document_highlights(cx);
     }
 
     pub(super) fn open_or_update_completions_menu(
@@ -1136,6 +1143,25 @@ impl Editor {
             Ok(())
         }))
     }
+}
+
+pub(super) fn newline_insertions_for_transaction(
+    buffer: &language::Buffer,
+    transaction: &text::Transaction,
+) -> Vec<Range<usize>> {
+    let insertion_edit_ids = transaction.edit_ids.iter().filter(|edit_id| {
+        let Some(text::Operation::Edit(edit)) = buffer.operations().get(*edit_id) else {
+            return false;
+        };
+        edit.ranges.len() == edit.new_text.len()
+            && edit.ranges.iter().zip(&edit.new_text).all(|(range, text)| {
+                range.is_empty() && !text.is_empty() && !text.contains('\n') && !text.contains('\r')
+            })
+    });
+    buffer
+        .edited_ranges_for_edit_ids::<usize>(insertion_edit_ids)
+        .filter(|range| !range.is_empty())
+        .collect()
 }
 
 #[cfg(any(test, feature = "test-support"))]
