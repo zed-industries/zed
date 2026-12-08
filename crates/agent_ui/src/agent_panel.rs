@@ -10,9 +10,9 @@ use std::{
     time::Duration,
 };
 
-use acp_thread::{AcpThread, AcpThreadEvent, MentionUri, ThreadStatus, line_range_suffix};
+use acp_thread::{AcpThread, AcpThreadEvent, MentionUri, line_range_suffix};
 use agent::{ContextServerRegistry, SharedThread, ThreadStore};
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v2::schema as acp_v2;
 use agent_servers::AgentServer;
 use agent_settings::UserAgentsMd;
 use collections::HashSet;
@@ -102,7 +102,70 @@ use workspace::{
     ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
+    notifications::NotifyTaskExt as _,
 };
+
+struct AgentAccountLabels {
+    status: watch::Receiver<Option<acp_v2::AuthStatusResponse>>,
+    _updates: Task<()>,
+}
+
+impl AgentAccountLabels {
+    fn new(
+        status: watch::Receiver<Option<acp_v2::AuthStatusResponse>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut updates = status.clone();
+        Self {
+            status,
+            _updates: cx.spawn(async move |this, cx| {
+                while updates.changed().await.is_ok() {
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }),
+        }
+    }
+}
+
+impl Render for AgentAccountLabels {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let status = self.status.borrow();
+        let mut rows = v_flex().px_2();
+        if let Some(status) = status.as_ref() {
+            let has_active = status
+                .accounts
+                .iter()
+                .any(|account| account.active == Some(true));
+            for account in &status.accounts {
+                if has_active && account.active != Some(true) {
+                    continue;
+                }
+                let detail = [
+                    &account.organization,
+                    &account.name,
+                    &account.email,
+                    &account.description,
+                ]
+                .into_iter()
+                .filter_map(|field| field.as_deref())
+                .find(|text| !text.is_empty());
+                let label = match detail {
+                    Some(detail) => format!("{} · {detail}", account.label),
+                    None => account.label.clone(),
+                };
+                rows = rows.child(
+                    Label::new(label)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                );
+            }
+        }
+        rows
+    }
+}
 
 const AGENT_PANEL_KEY: &str = "agent_panel";
 const MIN_PANEL_WIDTH: Pixels = px(300.);
@@ -154,6 +217,11 @@ fn terminal_program_to_report(
 pub struct TerminalId(uuid::Uuid);
 
 impl TerminalId {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_new() -> Self {
+        Self::new()
+    }
+
     pub(crate) fn new() -> Self {
         Self(uuid::Uuid::new_v4())
     }
@@ -248,18 +316,59 @@ fn project_agents_md_path(
         })
 }
 
-fn open_global_rules(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    workspace
-        .open_abs_path(
-            paths::agents_file().clone(),
-            workspace::OpenOptions {
-                focus: Some(true),
-                ..Default::default()
-            },
-            window,
-            cx,
-        )
-        .detach_and_log_err(cx);
+pub(crate) fn open_global_rules(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let agents_file = paths::agents_file().clone();
+    if workspace.project().read(cx).is_local() {
+        workspace
+            .open_abs_path(
+                agents_file,
+                workspace::OpenOptions {
+                    focus: Some(true),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            )
+            .detach_and_log_err(cx);
+        return;
+    }
+
+    // The global rules are on this machine, and `open_abs_path` would look for
+    // them on the project's machine, so show them read-only.
+    let fs = workspace.app_state().fs.clone();
+    cx.spawn_in(window, async move |workspace, cx| {
+        // A local project opens the missing file so it can be created, but a
+        // read-only buffer can't create it.
+        if !fs.is_file(&agents_file).await {
+            return workspace.update(cx, |workspace, cx| {
+                struct NoGlobalRulesToast;
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        workspace::notifications::NotificationId::unique::<NoGlobalRulesToast>(),
+                        format!(
+                            "No global rules yet. Create {} on this machine to add them.",
+                            agents_file.display()
+                        ),
+                    )
+                    .autohide(),
+                    cx,
+                );
+            });
+        }
+        let content = fs.load(&agents_file).await?;
+        let title = agents_file
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        workspace.update_in(cx, |workspace, window, cx| {
+            crate::ui::open_read_only_markdown_buffer(workspace, title, content, window, cx);
+        })
+    })
+    .detach_and_notify_err(workspace.weak_handle(), window, cx);
 }
 
 fn open_project_rules(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -539,14 +648,14 @@ pub fn init(cx: &mut App) {
                     let diff_uri = mention_uri.to_uri().to_string();
 
                     let content_blocks = vec![
-                        acp::ContentBlock::Text(acp::TextContent::new(
+                        acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                             "Please review this branch diff carefully. Point out any issues, \
                              potential bugs, or improvement opportunities you find.\n\n"
                                 .to_string(),
                         )),
-                        acp::ContentBlock::Resource(acp::EmbeddedResource::new(
-                            acp::EmbeddedResourceResource::TextResourceContents(
-                                acp::TextResourceContents::new(
+                        acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
+                            acp_v2::EmbeddedResourceResource::TextResourceContents(
+                                acp_v2::TextResourceContents::new(
                                     action.diff_text.to_string(),
                                     diff_uri,
                                 ),
@@ -658,12 +767,25 @@ pub fn init(cx: &mut App) {
 
                         agent_panel.update(cx, |panel, cx| {
                             panel.last_context_source = Some(source);
-                            cx.defer_in(window, move |panel, window, cx| {
-                                if let Some(conversation_view) = panel.active_conversation_view() {
-                                    conversation_view.update(cx, |conversation_view, cx| {
+                            if let Some(conversation_view) = panel.active_conversation_view() {
+                                conversation_view.update(cx, |conversation_view, cx| {
+                                    if conversation_view.active_thread().is_some() {
+                                        cx.defer_in(
+                                            window,
+                                            move |conversation_view, window, cx| {
+                                                conversation_view
+                                                    .insert_selection(selection, window, cx);
+                                            },
+                                        );
+                                    } else {
                                         conversation_view.insert_selection(selection, window, cx);
-                                    });
-                                } else if let Some(terminal_id) = panel.active_terminal_id()
+                                    }
+                                });
+                                return;
+                            }
+
+                            cx.defer_in(window, move |panel, window, cx| {
+                                if let Some(terminal_id) = panel.active_terminal_id()
                                     && let Some(agent_terminal) = panel.terminals.get(&terminal_id)
                                 {
                                     // Resolve mentions against the cwd: live cwd, else spawn dir.
@@ -759,26 +881,27 @@ fn mention_path_for_terminal(
     match (abs_path, working_directory) {
         (Some(abs_path), Some(working_directory)) => path_style
             .strip_prefix(&abs_path, working_directory)
-            .map(|relative| relative.display(path_style).into_owned())
-            .unwrap_or_else(|| abs_path.to_string_lossy().into_owned()),
+            .unwrap_or(&abs_path)
+            .to_string_lossy()
+            .into_owned(),
         (Some(abs_path), None) => abs_path.to_string_lossy().into_owned(),
         (None, _) => project_path.path.display(path_style).into_owned(),
     }
 }
 
-fn conflict_resource_block(conflict: &ConflictContent) -> acp::ContentBlock {
+fn conflict_resource_block(conflict: &ConflictContent) -> acp_v2::ContentBlock {
     let mention_uri = MentionUri::MergeConflict {
         file_path: conflict.file_path.clone(),
     };
-    acp::ContentBlock::Resource(acp::EmbeddedResource::new(
-        acp::EmbeddedResourceResource::TextResourceContents(acp::TextResourceContents::new(
+    acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
+        acp_v2::EmbeddedResourceResource::TextResourceContents(acp_v2::TextResourceContents::new(
             conflict.conflict_text.clone(),
             mention_uri.to_uri().to_string(),
         )),
     ))
 }
 
-fn build_conflict_resolution_prompt(conflicts: &[ConflictContent]) -> Vec<acp::ContentBlock> {
+fn build_conflict_resolution_prompt(conflicts: &[ConflictContent]) -> Vec<acp_v2::ContentBlock> {
     if conflicts.is_empty() {
         return Vec::new();
     }
@@ -788,18 +911,17 @@ fn build_conflict_resolution_prompt(conflicts: &[ConflictContent]) -> Vec<acp::C
     if conflicts.len() == 1 {
         let conflict = &conflicts[0];
 
-        blocks.push(acp::ContentBlock::Text(acp::TextContent::new(
+        blocks.push(acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
             "Please resolve the following merge conflict in ",
         )));
         let mention = MentionUri::File {
             abs_path: PathBuf::from(conflict.file_path.clone()),
         };
-        blocks.push(acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
-            mention.name(),
-            mention.to_uri(),
-        )));
+        blocks.push(acp_v2::ContentBlock::ResourceLink(
+            acp_v2::ResourceLink::new(mention.name(), mention.to_uri()),
+        ));
 
-        blocks.push(acp::ContentBlock::Text(acp::TextContent::new(
+        blocks.push(acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
             indoc::formatdoc!(
                 "\nThe conflict is between branch `{ours}` (ours) and `{theirs}` (theirs).
 
@@ -817,7 +939,7 @@ fn build_conflict_resolution_prompt(conflicts: &[ConflictContent]) -> Vec<acp::C
         let unique_files: HashSet<&str> = conflicts.iter().map(|c| c.file_path.as_str()).collect();
         let ours = &conflicts[0].ours_branch_name;
         let theirs = &conflicts[0].theirs_branch_name;
-        blocks.push(acp::ContentBlock::Text(acp::TextContent::new(
+        blocks.push(acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
             indoc::formatdoc!(
                 "Please resolve all {n} merge conflicts below.
 
@@ -842,7 +964,7 @@ fn build_conflict_resolution_prompt(conflicts: &[ConflictContent]) -> Vec<acp::C
 
 fn build_conflicted_files_resolution_prompt(
     conflicted_file_paths: &[String],
-) -> Vec<acp::ContentBlock> {
+) -> Vec<acp_v2::ContentBlock> {
     if conflicted_file_paths.is_empty() {
         return Vec::new();
     }
@@ -859,16 +981,17 @@ fn build_conflicted_files_resolution_prompt(
          ",
     );
 
-    let mut content = vec![acp::ContentBlock::Text(acp::TextContent::new(instruction))];
+    let mut content = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+        instruction,
+    ))];
     for path in conflicted_file_paths {
         let mention = MentionUri::File {
             abs_path: PathBuf::from(path),
         };
-        content.push(acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
-            mention.name(),
-            mention.to_uri(),
-        )));
-        content.push(acp::ContentBlock::Text(acp::TextContent::new("\n")));
+        content.push(acp_v2::ContentBlock::ResourceLink(
+            acp_v2::ResourceLink::new(mention.name(), mention.to_uri()),
+        ));
+        content.push(acp_v2::ContentBlock::Text(acp_v2::TextContent::new("\n")));
     }
     content
 }
@@ -1322,7 +1445,7 @@ impl AgentPanel {
                             let thread_id = store.read_with(cx, |store, _cx| {
                                 let primary = info.thread_id.and_then(|tid| store.entry(tid));
                                 let fallback = info.session_id.as_ref().and_then(|sid| {
-                                    store.entry_by_session(&acp::SessionId::new(sid.clone()))
+                                    store.entry_by_session(&acp_v2::SessionId::new(sid.clone()))
                                 });
                                 primary
                                     .or(fallback)
@@ -1648,7 +1771,7 @@ impl AgentPanel {
 
     pub fn open_thread(
         &mut self,
-        session_id: acp::SessionId,
+        session_id: acp_v2::SessionId,
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         window: &mut Window,
@@ -1691,7 +1814,7 @@ impl AgentPanel {
     fn external_thread_by_session(
         &mut self,
         agent: Agent,
-        session_id: acp::SessionId,
+        session_id: acp_v2::SessionId,
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         focus: bool,
@@ -1770,6 +1893,10 @@ impl AgentPanel {
 
         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
 
+        if let Some(draft) = self.draft_thread.clone() {
+            self.reset_empty_thread_only_draft(&draft, cx);
+        }
+
         // If the user is viewing a *parked* draft and the ephemeral
         // new-draft slot is occupied, pressing `+` should just focus the
         // ephemeral draft — not park it and create yet another empty one.
@@ -1810,8 +1937,25 @@ impl AgentPanel {
         self.activate_draft(focus, source, window, cx);
     }
 
+    /// An empty draft holds nothing worth keeping thread-only, and a new thread
+    /// should start on the defaults.
+    fn reset_empty_thread_only_draft(
+        &self,
+        draft: &Entity<ConversationView>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.draft_has_content(draft, cx)
+            && let Some(thread) = draft.read(cx).as_native_thread(cx)
+        {
+            thread.update(cx, |thread, cx| thread.reset_to_defaults(cx));
+        }
+    }
+
     fn draft_has_content(&self, draft: &Entity<ConversationView>, cx: &App) -> bool {
         let cv = draft.read(cx);
+        if cv.has_pending_selections() || cv.has_saved_input() {
+            return true;
+        }
         if let Some(thread_view) = cv.active_thread() {
             let text = thread_view.read(cx).message_editor.read(cx).text(cx);
             if !text.trim().is_empty() {
@@ -2221,6 +2365,7 @@ impl AgentPanel {
                     this.request_close_terminal_from_terminal_event(terminal_id, cx);
                 }
                 TerminalEvent::BlinkChanged(_)
+                | TerminalEvent::OutputReplaced
                 | TerminalEvent::SelectionsChanged
                 | TerminalEvent::NewNavigationTarget(_)
                 | TerminalEvent::Open(_) => {}
@@ -2413,7 +2558,7 @@ impl AgentPanel {
             custom_title: terminal.custom_title(cx),
             created_at: terminal.created_at,
             worktree_paths: project.worktree_paths(cx),
-            remote_connection: project.remote_connection_options(cx),
+            remote_connection: project.remote_connection_options(cx).cloned(),
             working_directory: terminal.working_directory.clone(),
         })
     }
@@ -3014,7 +3159,11 @@ impl AgentPanel {
                     if conversation_view.entity_id() == draft_entity
             );
 
-            if agent_matches || has_editor_content || !draft_is_active {
+            if agent_matches
+                || has_editor_content
+                || draft.read(cx).has_pending_selections()
+                || !draft_is_active
+            {
                 return draft.clone();
             }
 
@@ -3247,33 +3396,6 @@ impl AgentPanel {
         thread_id
     }
 
-    pub fn activate_retained_thread(
-        &mut self,
-        id: ThreadId,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let conversation_view = if let Some(view) = self.remove_retained_thread(&id) {
-            self.try_make_empty_draft_ephemeral(view.clone(), cx);
-            view
-        } else if let Some(draft) = &self.draft_thread {
-            if draft.read(cx).thread_id == id {
-                draft.clone()
-            } else {
-                return;
-            }
-        } else {
-            return;
-        };
-        self.set_base_view(
-            BaseView::AgentThread { conversation_view },
-            focus,
-            window,
-            cx,
-        );
-    }
-
     pub fn active_thread_id(&self, cx: &App) -> Option<ThreadId> {
         match &self.base_view {
             BaseView::AgentThread { conversation_view } => {
@@ -3321,10 +3443,11 @@ impl AgentPanel {
         }
 
         if self.active_thread_id(cx) == Some(id) {
+            // Activating another view must not retain the thread that was explicitly removed
+            self.base_view = BaseView::Uninitialized;
             if activate_draft_after_remove {
                 self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
             } else {
-                self.base_view = BaseView::Uninitialized;
                 self.refresh_base_view_subscriptions(window, cx);
             }
             self.serialize(cx);
@@ -3421,7 +3544,7 @@ impl AgentPanel {
         &self,
         id: ThreadId,
         cx: &App,
-    ) -> Option<Vec<acp::ContentBlock>> {
+    ) -> Option<Vec<acp_v2::ContentBlock>> {
         let cv = self
             .retained_threads
             .get(&id)
@@ -3440,6 +3563,22 @@ impl AgentPanel {
             })?;
         let thread_view = cv.read(cx).root_thread_view()?;
         let thread_view = thread_view.read(cx);
+        if thread_view
+            .message_editor
+            .read(cx)
+            .editor()
+            .read(cx)
+            .read_only(cx)
+        {
+            return Some(
+                thread_view
+                    .thread
+                    .read(cx)
+                    .draft_prompt()
+                    .map(|blocks| blocks.to_vec())
+                    .unwrap_or_default(),
+            );
+        }
         Some(
             thread_view
                 .message_editor
@@ -3481,17 +3620,22 @@ impl AgentPanel {
     }
 
     fn initial_content_for_thread_summary(
-        session_id: acp::SessionId,
+        session_id: acp_v2::SessionId,
         cx: &App,
     ) -> Option<AgentInitialContent> {
         let thread = ThreadStore::global(cx)
             .read(cx)
             .entries()
             .find(|t| t.id == session_id)?;
+        // The native thread store has no title for threads whose title was
+        // never generated, e.g. with `auto_generate_thread_titles` off.
+        let title = ThreadMetadataStore::try_global(cx)
+            .and_then(|store| store.read(cx).entry_by_session(&session_id)?.title())
+            .unwrap_or(thread.title);
 
         Some(AgentInitialContent::ThreadSummary {
             session_id: thread.id,
-            title: Some(thread.title),
+            title: Some(title),
         })
     }
 
@@ -3852,14 +3996,14 @@ impl AgentPanel {
         };
 
         let db_thread = shared_thread.to_db_thread();
-        let session_id = acp::SessionId::new(uuid::Uuid::new_v4().to_string());
+        let session_id = acp_v2::SessionId::new(uuid::Uuid::new_v4().to_string());
         let thread_store = self.thread_store.clone();
         let title = db_thread.title.clone();
         let workspace = self.workspace.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             thread_store
-                .update(&mut cx.clone(), |store, cx| {
+                .update(cx, |store, cx| {
                     store.save_thread(session_id.clone(), db_thread, Default::default(), cx)
                 })
                 .await?;
@@ -4230,8 +4374,13 @@ impl AgentPanel {
     ) {
         let subscription = if let Some(acp_thread) = conversation_view.read(cx).root_thread(cx) {
             let subscription = cx.subscribe(&acp_thread, |this, acp_thread, event, cx| {
-                if matches!(event, AcpThreadEvent::StatusChanged)
-                    && acp_thread.read(cx).status() == ThreadStatus::Idle
+                if matches!(
+                    event,
+                    AcpThreadEvent::StatusChanged
+                        | AcpThreadEvent::SubmissionUpdated(_)
+                        | AcpThreadEvent::ToolAuthorizationReceived(_)
+                        | AcpThreadEvent::ElicitationResponded(_)
+                ) && acp_thread.read(cx).is_idle_for_retention()
                 {
                     this.cleanup_retained_threads(cx);
                 }
@@ -4258,11 +4407,15 @@ impl AgentPanel {
             .retained_threads
             .iter()
             .filter(|(_id, view)| {
-                let Some(thread_view) = view.read(cx).root_thread_view() else {
+                let view = view.read(cx);
+                if view.has_pending_selections() || view.has_saved_input() {
+                    return false;
+                }
+                let Some(thread_view) = view.root_thread_view() else {
                     return true;
                 };
                 let thread = thread_view.read(cx).thread.read(cx);
-                thread.connection().supports_load_session() && thread.status() == ThreadStatus::Idle
+                thread.connection().supports_load_session() && thread.is_idle_for_retention()
             })
             .collect::<Vec<_>>();
 
@@ -4502,9 +4655,18 @@ impl AgentPanel {
         // also seed the message editor with any prompt text the user had
         // typed before closing the window (persisted in the scoped kvp
         // draft-prompt store).
-        let is_draft = ThreadMetadataStore::try_global(cx)
-            .and_then(|store| store.read(cx).entry(thread_id).map(|m| m.is_draft()))
-            .unwrap_or(false);
+        let (is_draft, saved_title) = ThreadMetadataStore::try_global(cx)
+            .and_then(|store| {
+                store
+                    .read(cx)
+                    .entry(thread_id)
+                    .map(|metadata| (metadata.is_draft(), metadata.title.clone()))
+            })
+            .unwrap_or((false, None));
+        // Callers such as thread mentions pass a title captured when they were
+        // created, which can be stale or the default title. Restoring that on
+        // load would overwrite the title this thread last showed.
+        let title = saved_title.or(title);
         let initial_content = is_draft
             .then(|| crate::draft_prompt_store::read(thread_id, cx))
             .flatten()
@@ -4570,7 +4732,7 @@ impl AgentPanel {
         &mut self,
         agent: Agent,
         server_override: Option<Rc<dyn AgentServer>>,
-        resume_session_id: acp::SessionId,
+        resume_session_id: acp_v2::SessionId,
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
@@ -4598,7 +4760,7 @@ impl AgentPanel {
         agent: Agent,
         server_override: Option<Rc<dyn AgentServer>>,
         resume_thread_id: Option<ThreadId>,
-        resume_session_id: Option<acp::SessionId>,
+        resume_session_id: Option<acp_v2::SessionId>,
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
@@ -4825,7 +4987,7 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
             };
 
             let initial_content = AgentInitialContent::ContentBlock {
-                blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(
+                blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     request.prompt.clone(),
                 ))],
                 auto_submit: true,
@@ -5090,10 +5252,6 @@ impl Panel for AgentPanel {
 
     fn enabled(&self, cx: &App) -> bool {
         AgentSettings::get_global(cx).enabled(cx)
-    }
-
-    fn is_agent_panel(&self) -> bool {
-        true
     }
 
     fn hide_button_setting(&self, _: &App) -> Option<workspace::HideStatusItem> {
@@ -5786,8 +5944,15 @@ impl AgentPanel {
                             .separator()
                             .action("Toggle Threads Sidebar", Box::new(ToggleWorkspaceSidebar));
 
-                        if has_auth_methods || supports_logout {
+                        let auth_status = conversation_view
+                            .as_ref()
+                            .and_then(|view| view.read(cx).agent_auth_status());
+                        if has_auth_methods || supports_logout || auth_status.is_some() {
                             menu = menu.separator()
+                        }
+                        if let Some(status) = auth_status {
+                            menu = menu
+                                .embedded_view(cx.new(|cx| AgentAccountLabels::new(status, cx)));
                         }
                         if has_auth_methods {
                             menu = menu.action("Reauthenticate", Box::new(ReauthenticateAgent))
@@ -6346,6 +6511,10 @@ impl AgentPanel {
                 this.drag_over::<ExternalPaths>(|this, _, _, _| this.visible())
             })
             .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
+                if this.handle_dragged_terminal_tab(tab, window, cx) {
+                    return;
+                }
+
                 let item = tab.pane.read(cx).item_for_index(tab.ix);
                 let project_paths = item
                     .and_then(|item| item.project_path(cx))
@@ -6436,6 +6605,71 @@ impl AgentPanel {
         });
     }
 
+    fn handle_dragged_terminal_tab(
+        &mut self,
+        tab: &DraggedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.supports_terminal(cx) {
+            return false;
+        }
+
+        let Some(terminal_view) = tab
+            .pane
+            .read(cx)
+            .item_for_index(tab.ix)
+            .and_then(|item| item.downcast::<TerminalView>())
+        else {
+            return false;
+        };
+
+        if let Some((&terminal_id, _)) = self
+            .terminals
+            .iter()
+            .find(|(_, terminal)| terminal.view == terminal_view)
+        {
+            self.activate_terminal(terminal_id, true, window, cx);
+            return true;
+        }
+
+        let (working_directory, custom_title, initial_title) = {
+            let terminal_view = terminal_view.read(cx);
+            let working_directory = terminal_view.terminal().read(cx).working_directory();
+            let custom_title = terminal_view
+                .custom_title()
+                .map(|title| SharedString::from(title.to_string()));
+            let initial_title = Some(AgentTerminal::terminal_title_for_view(terminal_view, cx));
+            (working_directory, custom_title, initial_title)
+        };
+
+        let item_id = terminal_view.item_id();
+        tab.pane.update(cx, |pane, cx| {
+            pane.remove_item(item_id, false, true, window, cx);
+        });
+
+        terminal_view.update(cx, |terminal_view, cx| {
+            terminal_view.set_show_workspace_actions(false, cx);
+        });
+
+        let terminal_id = TerminalId::new();
+        self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
+        self.insert_terminal(
+            terminal_id,
+            terminal_view,
+            working_directory,
+            custom_title,
+            initial_title,
+            None,
+            true,
+            true,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+        true
+    }
+
     fn handle_drop(
         &mut self,
         paths: Vec<ProjectPath>,
@@ -6476,8 +6710,8 @@ impl AgentPanel {
         }
     }
 
-    fn key_context(&self) -> KeyContext {
-        let mut key_context = KeyContext::new_with_defaults();
+    fn key_context(&self, cx: &App) -> KeyContext {
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("AgentPanel");
         key_context
     }
@@ -6495,7 +6729,7 @@ impl Render for AgentPanel {
         // - Scrolling in all views works as expected
         // - Files can be dropped into the panel
         let content = v_flex()
-            .key_context(self.key_context())
+            .key_context(self.key_context(cx))
             .relative()
             .size_full()
             .justify_between()
@@ -6656,7 +6890,7 @@ impl AgentPanel {
     pub fn open_restored_thread_with_server(
         &mut self,
         server: Rc<dyn AgentServer>,
-        resume_session_id: acp::SessionId,
+        resume_session_id: acp_v2::SessionId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6888,6 +7122,7 @@ mod tests {
     };
     use acp_thread::{AgentConnection, StubAgentConnection, ThreadStatus};
     use action_log::ActionLog;
+    use agent_client_protocol::v1::schema as acp;
     use anyhow::{Result, anyhow};
     use feature_flags::FeatureFlagAppExt;
     use fs::FakeFs;
@@ -6978,7 +7213,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct SessionTrackingConnection {
         next_session_number: Arc<Mutex<usize>>,
-        sessions: Arc<Mutex<HashSet<acp::SessionId>>>,
+        sessions: Arc<Mutex<HashSet<acp_v2::SessionId>>>,
     }
 
     impl SessionTrackingConnection {
@@ -6988,7 +7223,7 @@ mod tests {
 
         fn create_session(
             self: Rc<Self>,
-            session_id: acp::SessionId,
+            session_id: acp_v2::SessionId,
             project: Entity<Project>,
             work_dirs: PathList,
             title: Option<SharedString>,
@@ -7007,10 +7242,10 @@ mod tests {
                     action_log,
                     session_id,
                     watch::Receiver::constant(
-                        acp::PromptCapabilities::new()
-                            .image(true)
-                            .audio(true)
-                            .embedded_context(true),
+                        acp_v2::PromptCapabilities::new()
+                            .image(acp_v2::PromptImageCapabilities::new())
+                            .audio(acp_v2::PromptAudioCapabilities::new())
+                            .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
                     ),
                     cx,
                 )
@@ -7035,7 +7270,7 @@ mod tests {
         ) -> Task<Result<Entity<AcpThread>>> {
             let session_id = {
                 let mut next_session_number = self.next_session_number.lock();
-                let session_id = acp::SessionId::new(format!(
+                let session_id = acp_v2::SessionId::new(format!(
                     "session-tracking-session-{}",
                     *next_session_number
                 ));
@@ -7052,7 +7287,7 @@ mod tests {
 
         fn load_session(
             self: Rc<Self>,
-            session_id: acp::SessionId,
+            session_id: acp_v2::SessionId,
             project: Entity<Project>,
             work_dirs: PathList,
             title: Option<SharedString>,
@@ -7086,34 +7321,41 @@ mod tests {
 
         fn close_session(
             self: Rc<Self>,
-            session_id: &acp::SessionId,
+            session_id: &acp_v2::SessionId,
             _cx: &mut App,
         ) -> Task<Result<()>> {
             self.sessions.lock().remove(session_id);
             Task::ready(Ok(()))
         }
 
-        fn auth_methods(&self) -> &[acp::AuthMethod] {
+        fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
             &[]
         }
 
-        fn authenticate(&self, _method_id: acp::AuthMethodId, _cx: &mut App) -> Task<Result<()>> {
+        fn authenticate(
+            &self,
+            _method_id: acp_v2::AuthMethodId,
+            _cx: &mut App,
+        ) -> Task<Result<()>> {
             Task::ready(Ok(()))
         }
 
         fn prompt(
             &self,
-            params: acp::PromptRequest,
+            params: acp_v2::PromptRequest,
             _cx: &mut App,
         ) -> Task<Result<acp::PromptResponse>> {
-            if !self.sessions.lock().contains(&params.session_id) {
+            let session_id = params.session_id;
+            if !self.sessions.lock().contains(&session_id) {
                 return Task::ready(Err(anyhow!("Session not found")));
             }
 
             Task::ready(Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)))
         }
 
-        fn cancel(&self, _session_id: &acp::SessionId, _cx: &mut App) {}
+        fn cancel(&self, _session_id: &acp_v2::SessionId, _cx: &mut App) -> anyhow::Result<()> {
+            Ok(())
+        }
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
@@ -7152,12 +7394,12 @@ mod tests {
         open_thread_with_connection(&panel, connection.clone(), cx);
 
         let session_id = active_session_id(&panel, cx);
-        let tool_call_id = acp::ToolCallId::new("tool-call-output-focus-regression");
+        let tool_call_id = acp_v2::ToolCallId::new("tool-call-output-focus-regression");
         cx.update(|_window, cx| {
             connection.send_update(
                 session_id.clone(),
                 acp::SessionUpdate::ToolCall(
-                    acp::ToolCall::new(tool_call_id.clone(), "Read file")
+                    acp::ToolCall::new(acp::ToolCallId::new(tool_call_id.0.clone()), "Read file")
                         .kind(acp::ToolKind::Fetch)
                         .status(acp::ToolCallStatus::InProgress),
                 ),
@@ -7166,7 +7408,7 @@ mod tests {
             connection.send_update(
                 session_id,
                 acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-                    tool_call_id.clone(),
+                    acp::ToolCallId::new(tool_call_id.0.clone()),
                     acp::ToolCallUpdateFields::new()
                         .status(acp::ToolCallStatus::Completed)
                         .content(vec![acp::ToolCallContent::Content(acp::Content::new(
@@ -8118,7 +8360,7 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
 
         // Simulate a previous run that persisted metadata for this session.
-        let resume_session_id = acp::SessionId::new("persistent-session");
+        let resume_session_id = acp_v2::SessionId::new("persistent-session");
         cx.update(|_window, cx| {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 store.save(
@@ -8198,19 +8440,19 @@ mod tests {
     }
 
     /// Extracts the text from a Text content block, panicking if it's not Text.
-    fn expect_text_block(block: &acp::ContentBlock) -> &str {
+    fn expect_text_block(block: &acp_v2::ContentBlock) -> &str {
         match block {
-            acp::ContentBlock::Text(t) => t.text.as_str(),
+            acp_v2::ContentBlock::Text(t) => t.text.as_str(),
             other => panic!("expected Text block, got {:?}", other),
         }
     }
 
     /// Extracts the (text_content, uri) from a Resource content block, panicking
     /// if it's not a TextResourceContents resource.
-    fn expect_resource_block(block: &acp::ContentBlock) -> (&str, &str) {
+    fn expect_resource_block(block: &acp_v2::ContentBlock) -> (&str, &str) {
         match block {
-            acp::ContentBlock::Resource(r) => match &r.resource {
-                acp::EmbeddedResourceResource::TextResourceContents(t) => {
+            acp_v2::ContentBlock::Resource(r) => match &r.resource {
+                acp_v2::EmbeddedResourceResource::TextResourceContents(t) => {
                     (t.text.as_str(), t.uri.as_str())
                 }
                 other => panic!("expected TextResourceContents, got {:?}", other),
@@ -8270,7 +8512,7 @@ mod tests {
 
         thread.update(cx, |thread, cx| {
             thread.set_draft_prompt(
-                Some(vec![acp::ContentBlock::Text(acp::TextContent::new(
+                Some(vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     "stale prompt",
                 ))]),
                 cx,
@@ -8289,7 +8531,7 @@ mod tests {
 
         thread.update(cx, |thread, cx| {
             thread.set_draft_prompt(
-                Some(vec![acp::ContentBlock::Text(acp::TextContent::new(
+                Some(vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     "stale prompt after clear",
                 ))]),
                 cx,
@@ -8422,7 +8664,7 @@ mod tests {
         );
 
         match &blocks[1] {
-            acp::ContentBlock::ResourceLink(link) => {
+            acp_v2::ContentBlock::ResourceLink(link) => {
                 assert!(
                     link.uri.contains("file://"),
                     "resource link URI should use file scheme"
@@ -8588,7 +8830,7 @@ mod tests {
             let newline_index = link_index + 1;
 
             match &blocks[link_index] {
-                acp::ContentBlock::ResourceLink(link) => {
+                acp_v2::ContentBlock::ResourceLink(link) => {
                     assert!(
                         link.uri.contains("file://"),
                         "resource link URI should use file scheme"
@@ -8659,7 +8901,7 @@ mod tests {
         panel: &Entity<AgentPanel>,
         connection: &StubAgentConnection,
         cx: &mut VisualTestContext,
-    ) -> (acp::SessionId, ThreadId) {
+    ) -> (acp_v2::SessionId, ThreadId) {
         open_thread_with_custom_connection(panel, connection.clone(), cx);
         let session_id = active_session_id(panel, cx);
         let thread_id = active_thread_id(panel, cx);
@@ -8679,7 +8921,7 @@ mod tests {
         panel: &Entity<AgentPanel>,
         connection: &StubAgentConnection,
         cx: &mut VisualTestContext,
-    ) -> (acp::SessionId, ThreadId) {
+    ) -> (acp_v2::SessionId, ThreadId) {
         open_thread_with_custom_connection(panel, connection.clone(), cx);
         let session_id = active_session_id(panel, cx);
         let thread_id = active_thread_id(panel, cx);
@@ -9290,6 +9532,264 @@ mod tests {
         });
     }
 
+    struct DelayedSelectionAgentServer {
+        ready: async_channel::Receiver<()>,
+    }
+
+    impl AgentServer for DelayedSelectionAgentServer {
+        fn logo(&self) -> IconName {
+            IconName::ZedAgent
+        }
+
+        fn agent_id(&self) -> AgentId {
+            AgentId::new("delayed-selection")
+        }
+
+        fn connect(
+            &self,
+            _delegate: agent_servers::AgentServerDelegate,
+            _project: Entity<Project>,
+            cx: &mut App,
+        ) -> Task<Result<Rc<dyn AgentConnection>>> {
+            let ready = self.ready.clone();
+            cx.spawn(async move |_| {
+                ready.recv().await?;
+                Ok(Rc::new(StubAgentConnection::new()) as Rc<dyn AgentConnection>)
+            })
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    #[gpui::test]
+    async fn test_add_selection_to_loading_thread(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let (workspace, project, previous) = panel.read_with(&cx, |panel, _cx| {
+            (
+                panel.workspace.upgrade().expect("workspace must exist"),
+                panel.project.clone(),
+                panel
+                    .active_conversation_view()
+                    .cloned()
+                    .expect("previous conversation must exist"),
+            )
+        });
+        let previous_editor = previous.read_with(&cx, |view, cx| {
+            view.active_thread()
+                .expect("previous thread must be ready")
+                .read(cx)
+                .message_editor
+                .clone()
+        });
+        previous_editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("Keep this draft", window, cx);
+        });
+        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let buffer = project.update(cx, |project, cx| {
+                project.create_local_buffer("first selection\nsecond selection\n", None, false, cx)
+            });
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            editor
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([text::Point::new(0, 0)..text::Point::new(0, 15)]);
+            });
+        });
+
+        let (release, ready) = async_channel::bounded(1);
+        panel.update(&mut cx, |panel, cx| {
+            let server = Rc::new(DelayedSelectionAgentServer { ready });
+            let agent = Agent::Custom {
+                id: server.agent_id(),
+            };
+            install_custom_agent(server.agent_id().0.as_ref(), cx);
+            panel.connection_store.update(cx, |store, cx| {
+                store.request_connection(agent.clone(), server, cx);
+            });
+            panel.set_selected_agent_and_persist(agent, cx);
+            panel.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
+        });
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-alt-q",
+                settings::ActionSequence(vec![
+                    ToggleFocus.boxed_clone(),
+                    NewThread.boxed_clone(),
+                    ToggleFocus.boxed_clone(),
+                    AddSelectionToThread.boxed_clone(),
+                ]),
+                Some("Workspace"),
+            )]);
+        });
+        cx.focus(&editor);
+        cx.simulate_keystrokes("ctrl-alt-q");
+        cx.run_until_parked();
+
+        let conversation = panel.read_with(&cx, |panel, _| {
+            panel
+                .active_conversation_view()
+                .cloned()
+                .expect("new conversation must exist")
+        });
+        assert_ne!(conversation.entity_id(), previous.entity_id());
+        assert!(conversation.read_with(&cx, |view, _| view.active_thread().is_none()));
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([text::Point::new(1, 0)..text::Point::new(1, 16)]);
+            });
+        });
+        cx.focus(&editor);
+        workspace.update_in(&mut cx, |_, window, cx| {
+            window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([text::Point::new(2, 0)..text::Point::new(2, 0)]);
+            });
+        });
+        cx.focus(&editor);
+        release.try_send(()).expect("startup gate must remain open");
+        cx.run_until_parked();
+
+        let message_editor = conversation.read_with(&cx, |view, cx| {
+            let thread = view
+                .active_thread()
+                .expect("thread must finish loading")
+                .read(cx);
+            assert!(thread.thread.read(cx).entries().is_empty());
+            thread.message_editor.clone()
+        });
+        let (contents, _) = message_editor
+            .update(&mut cx, |editor, cx| editor.contents(true, cx))
+            .await
+            .expect("selections must resolve");
+        let selections = contents
+            .iter()
+            .filter_map(|block| match block {
+                acp_v2::ContentBlock::Resource(resource) => match &resource.resource {
+                    acp_v2::EmbeddedResourceResource::TextResourceContents(content) => {
+                        Some(content.text.as_str())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(selections, ["first selection", "second selection"]);
+        assert_eq!(
+            previous_editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            "Keep this draft"
+        );
+        cx.update(|window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_loading_selection_survives_draft_retention(cx: &mut TestAppContext) {
+        assert_loading_selection_removal(cx, false).await;
+    }
+
+    #[gpui::test]
+    async fn test_loading_selection_is_discarded_with_active_draft(cx: &mut TestAppContext) {
+        assert_loading_selection_removal(cx, true).await;
+    }
+
+    async fn assert_loading_selection_removal(cx: &mut TestAppContext, remove_active: bool) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let (release, ready) = async_channel::bounded(1);
+        let conversation = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_draft_with_server(
+                Rc::new(DelayedSelectionAgentServer { ready }),
+                window,
+                cx,
+            );
+            let conversation = panel
+                .active_conversation_view()
+                .cloned()
+                .expect("draft must exist");
+            conversation.update(cx, |view, cx| {
+                view.insert_selection(
+                    AgentContextSelection::Terminal(vec!["pending context".into()]),
+                    window,
+                    cx,
+                );
+            });
+            panel.selected_agent = Agent::Stub;
+            let draft = panel.ensure_draft(AgentThreadSource::AgentPanel, window, cx);
+            assert_eq!(draft.entity_id(), conversation.entity_id());
+            assert!(panel.draft_has_content(&conversation, cx));
+            AgentSettings::override_global(
+                AgentSettings {
+                    max_idle_retained_threads: 0,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+            panel.new_thread(&NewThread, window, cx);
+            panel.cleanup_retained_threads(cx);
+            assert!(
+                panel
+                    .retained_threads
+                    .contains_key(&conversation.read(cx).thread_id)
+            );
+            conversation
+        });
+        cx.run_until_parked();
+        let current = panel.read_with(&cx, |panel, _| {
+            panel
+                .active_conversation_view()
+                .cloned()
+                .expect("replacement draft must exist")
+        });
+        assert_ne!(conversation.entity_id(), current.entity_id());
+        if remove_active {
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.set_base_view(
+                    BaseView::AgentThread {
+                        conversation_view: conversation.clone(),
+                    },
+                    false,
+                    window,
+                    cx,
+                );
+            });
+        }
+        let workspace = panel.read_with(&cx, |panel, _| {
+            panel.workspace.upgrade().expect("workspace must exist")
+        });
+        cx.focus(&workspace);
+        let focused = cx.update(|window, cx| window.focused(cx));
+        let thread_id = conversation.read_with(&cx, |view, _| view.thread_id);
+        let removed = conversation.downgrade();
+        drop(conversation);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.remove_thread(thread_id, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(removed.upgrade().is_none());
+        release
+            .try_send(())
+            .expect("connection store must retain the startup gate");
+        cx.run_until_parked();
+        current.read_with(&cx, |view, cx| {
+            let thread = view
+                .active_thread()
+                .expect("replacement must be ready")
+                .read(cx);
+            assert!(thread.message_editor.read(cx).text(cx).is_empty());
+            assert!(thread.thread.read(cx).entries().is_empty());
+        });
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), focused);
+    }
+
     #[gpui::test]
     async fn test_add_selection_to_terminal_thread_pastes_mention(cx: &mut TestAppContext) {
         init_test(cx);
@@ -9592,6 +10092,98 @@ mod tests {
             written,
             expected_terminal_drop_text(std::slice::from_ref(&image_path))
         );
+    }
+
+    #[gpui::test]
+    async fn test_dragged_terminal_tab_moves_into_agent_panel(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| {
+            cx.update_flags(true, vec!["agent-panel-terminal".to_string()]);
+        });
+
+        let workspace = panel
+            .read_with(&cx, |panel, _cx| panel.workspace.upgrade())
+            .expect("workspace should still be open");
+        let (source_pane, terminal_view, dragged_tab) =
+            workspace.update_in(&mut cx, |workspace, window, cx| {
+                let source_pane = workspace.active_pane().clone();
+                let project = workspace.project().clone();
+                let settings = TerminalSettings::get_global(cx).clone();
+                let path_style = project.read(cx).path_style(cx);
+                let terminal = cx.new(|cx| {
+                    terminal::TerminalBuilder::new_display_only(
+                        settings.cursor_shape,
+                        settings.alternate_scroll,
+                        settings.max_scroll_history_lines,
+                        0,
+                        cx.background_executor(),
+                        path_style,
+                    )
+                    .subscribe(cx)
+                });
+                let terminal_view = cx.new(|cx| {
+                    let mut view = TerminalView::new(
+                        terminal,
+                        workspace.weak_handle(),
+                        workspace.database_id(),
+                        project.downgrade(),
+                        window,
+                        cx,
+                    );
+                    view.set_custom_title(Some("Moved Terminal".to_string()), cx);
+                    view
+                });
+                source_pane.update(cx, |pane, cx| {
+                    pane.add_item(
+                        Box::new(terminal_view.clone()),
+                        true,
+                        false,
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+
+                let dragged_tab = DraggedTab {
+                    pane: source_pane.clone(),
+                    item: Box::new(terminal_view.clone()),
+                    ix: 0,
+                    detail: 0,
+                    is_active: true,
+                };
+                (source_pane, terminal_view, dragged_tab)
+            });
+
+        let handled = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.handle_dragged_terminal_tab(&dragged_tab, window, cx)
+        });
+        assert!(
+            handled,
+            "terminal tab drop should be handled by the agent panel"
+        );
+
+        source_pane.read_with(&cx, |pane, _cx| {
+            assert_eq!(
+                pane.items_len(),
+                0,
+                "terminal should move out of source pane"
+            );
+        });
+        panel.read_with(&cx, |panel, cx| {
+            let terminal_id = panel
+                .active_terminal_id()
+                .expect("moved terminal should become active");
+            let terminal = panel
+                .terminals
+                .get(&terminal_id)
+                .expect("moved terminal should be registered");
+            assert_eq!(terminal.view.entity_id(), terminal_view.entity_id());
+            assert_eq!(
+                terminal.custom_title(cx).as_deref(),
+                Some("Moved Terminal"),
+                "custom title should be preserved"
+            );
+        });
     }
 
     #[gpui::test]
@@ -11230,6 +11822,78 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_load_agent_thread_prefers_sidebar_title_over_caller_title(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.run_until_parked();
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.connection_store.update(cx, |store, cx| {
+                store.restart_connection(
+                    Agent::Stub,
+                    Rc::new(StubAgentServer::new(
+                        StubAgentConnection::new().with_supports_load_session(true),
+                    )),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        let thread_id = ThreadId::new();
+        cx.update(|_window, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(
+                    crate::thread_metadata_store::ThreadMetadata {
+                        thread_id,
+                        session_id: Some(acp_v2::SessionId::new("saved-session")),
+                        agent_id: Agent::Stub.id(),
+                        title: Some("Sidebar title".into()),
+                        title_override: None,
+                        updated_at: Utc::now(),
+                        created_at: Some(Utc::now()),
+                        interacted_at: None,
+                        worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
+                        remote_connection: None,
+                        archived: false,
+                    },
+                    cx,
+                );
+            });
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.load_agent_thread(
+                Agent::Stub,
+                thread_id,
+                None,
+                Some(crate::DEFAULT_THREAD_TITLE.into()),
+                true,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        panel.read_with(&cx, |panel, cx| {
+            let thread = panel
+                .active_agent_thread(cx)
+                .expect("saved thread should load");
+            assert_eq!(thread.read(cx).title(), Some("Sidebar title".into()));
+        });
+        cx.update(|_window, cx| {
+            let metadata = ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(thread_id)
+                .cloned()
+                .expect("sidebar entry should still exist");
+            assert_eq!(metadata.title, Some("Sidebar title".into()));
+        });
+    }
+
+    #[gpui::test]
     async fn test_initial_content_for_thread_summary_uses_own_session_id(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
@@ -11237,7 +11901,7 @@ mod tests {
             language_model::LanguageModelRegistry::test(cx);
         });
 
-        let source_session_id = acp::SessionId::new("source-thread-session");
+        let source_session_id = acp_v2::SessionId::new("source-thread-session");
         let source_title: SharedString = "Source Thread Title".into();
         let db_thread = agent::DbThread {
             title: source_title.clone(),
@@ -11253,6 +11917,8 @@ mod tests {
             speed: None,
             thinking_enabled: false,
             thinking_effort: None,
+            thread_only: false,
+            profile_downgraded_for_restricted_workspace: false,
             draft_prompt: None,
             ui_scroll_position: None,
             sandboxed_terminal_temp_dir: None,
@@ -11300,10 +11966,40 @@ mod tests {
             _ => panic!("expected AgentInitialContent::ThreadSummary"),
         }
 
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(
+                    crate::thread_metadata_store::ThreadMetadata {
+                        thread_id: ThreadId::new(),
+                        session_id: Some(source_session_id.clone()),
+                        agent_id: Agent::NativeAgent.id(),
+                        title: Some("Sidebar title".into()),
+                        title_override: None,
+                        updated_at: Utc::now(),
+                        created_at: Some(Utc::now()),
+                        interacted_at: None,
+                        worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
+                        remote_connection: None,
+                        archived: false,
+                    },
+                    cx,
+                );
+            });
+        });
+        let content = cx
+            .update(|cx| {
+                AgentPanel::initial_content_for_thread_summary(source_session_id.clone(), cx)
+            })
+            .expect("initial content should be produced for a root thread");
+        let AgentInitialContent::ThreadSummary { title, .. } = content else {
+            panic!("expected AgentInitialContent::ThreadSummary");
+        };
+        assert_eq!(title, Some("Sidebar title".into()));
+
         // Unknown session ids should still produce no content.
         let missing = cx.update(|cx| {
             AgentPanel::initial_content_for_thread_summary(
-                acp::SessionId::new("does-not-exist"),
+                acp_v2::SessionId::new("does-not-exist"),
                 cx,
             )
         });
@@ -11431,6 +12127,46 @@ mod tests {
             assert!(
                 panel.retained_threads.is_empty(),
                 "changing the retained thread limit should unload idle threads immediately"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_disconnected_saved_input_is_not_evicted_as_idle(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new()
+            .with_receipt_submissions(true)
+            .with_supports_load_session(true);
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        let saved = panel.read_with(&cx, |panel, _| {
+            panel
+                .active_conversation_view()
+                .expect("conversation")
+                .clone()
+        });
+        let _response = connection.defer_next_receipt_response();
+        send_message(&panel, &mut cx);
+        let thread = saved.read_with(&cx, |view, cx| view.root_thread(cx).expect("thread"));
+        thread.update(&mut cx, |thread, cx| thread.handle_connection_lost(cx));
+        cx.run_until_parked();
+        assert!(saved.read_with(&cx, |view, _| view.has_saved_input()));
+
+        cx.update(|_, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    max_idle_retained_threads: 0,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        open_thread_with_custom_connection(&panel, connection, &mut cx);
+        panel.update(&mut cx, |panel, cx| {
+            panel.cleanup_retained_threads(cx);
+            assert!(
+                panel
+                    .retained_threads
+                    .contains_key(&saved.read(cx).thread_id)
             );
         });
     }
@@ -13484,9 +14220,9 @@ mod tests {
     #[derive(Clone, Default)]
     struct DisassociationTrackingConnection {
         next_session_number: Arc<Mutex<usize>>,
-        sessions: Arc<Mutex<HashSet<acp::SessionId>>>,
-        closed_sessions: Arc<Mutex<Vec<acp::SessionId>>>,
-        missing_prompt_sessions: Arc<Mutex<Vec<acp::SessionId>>>,
+        sessions: Arc<Mutex<HashSet<acp_v2::SessionId>>>,
+        closed_sessions: Arc<Mutex<Vec<acp_v2::SessionId>>>,
+        missing_prompt_sessions: Arc<Mutex<Vec<acp_v2::SessionId>>>,
     }
 
     impl DisassociationTrackingConnection {
@@ -13496,7 +14232,7 @@ mod tests {
 
         fn create_session(
             self: Rc<Self>,
-            session_id: acp::SessionId,
+            session_id: acp_v2::SessionId,
             project: Entity<Project>,
             work_dirs: PathList,
             title: Option<SharedString>,
@@ -13515,10 +14251,10 @@ mod tests {
                     action_log,
                     session_id,
                     watch::Receiver::constant(
-                        acp::PromptCapabilities::new()
-                            .image(true)
-                            .audio(true)
-                            .embedded_context(true),
+                        acp_v2::PromptCapabilities::new()
+                            .image(acp_v2::PromptImageCapabilities::new())
+                            .audio(acp_v2::PromptAudioCapabilities::new())
+                            .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
                     ),
                     cx,
                 )
@@ -13543,7 +14279,7 @@ mod tests {
         ) -> Task<Result<Entity<AcpThread>>> {
             let session_id = {
                 let mut next_session_number = self.next_session_number.lock();
-                let session_id = acp::SessionId::new(format!(
+                let session_id = acp_v2::SessionId::new(format!(
                     "disassociation-tracking-session-{}",
                     *next_session_number
                 ));
@@ -13560,7 +14296,7 @@ mod tests {
 
         fn load_session(
             self: Rc<Self>,
-            session_id: acp::SessionId,
+            session_id: acp_v2::SessionId,
             project: Entity<Project>,
             work_dirs: PathList,
             title: Option<SharedString>,
@@ -13594,7 +14330,7 @@ mod tests {
 
         fn close_session(
             self: Rc<Self>,
-            session_id: &acp::SessionId,
+            session_id: &acp_v2::SessionId,
             _cx: &mut App,
         ) -> Task<Result<()>> {
             self.sessions.lock().remove(session_id);
@@ -13602,28 +14338,35 @@ mod tests {
             Task::ready(Ok(()))
         }
 
-        fn auth_methods(&self) -> &[acp::AuthMethod] {
+        fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
             &[]
         }
 
-        fn authenticate(&self, _method_id: acp::AuthMethodId, _cx: &mut App) -> Task<Result<()>> {
+        fn authenticate(
+            &self,
+            _method_id: acp_v2::AuthMethodId,
+            _cx: &mut App,
+        ) -> Task<Result<()>> {
             Task::ready(Ok(()))
         }
 
         fn prompt(
             &self,
-            params: acp::PromptRequest,
+            params: acp_v2::PromptRequest,
             _cx: &mut App,
         ) -> Task<Result<acp::PromptResponse>> {
-            if !self.sessions.lock().contains(&params.session_id) {
-                self.missing_prompt_sessions.lock().push(params.session_id);
+            let session_id = params.session_id;
+            if !self.sessions.lock().contains(&session_id) {
+                self.missing_prompt_sessions.lock().push(session_id);
                 return Task::ready(Err(anyhow!("Session not found")));
             }
 
             Task::ready(Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)))
         }
 
-        fn cancel(&self, _session_id: &acp::SessionId, _cx: &mut App) {}
+        fn cancel(&self, _session_id: &acp_v2::SessionId, _cx: &mut App) -> anyhow::Result<()> {
+            Ok(())
+        }
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
@@ -14286,6 +15029,225 @@ mod tests {
                 panel.selected_agent,
                 Agent::Stub,
                 "selected_agent should be restored to the original after an agent override"
+            );
+        });
+    }
+
+    async fn open_draft(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<AgentPanel>,
+        Arc<language_model::fake_provider::FakeLanguageModelProvider>,
+        VisualTestContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let fake_provider = cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            language_model::LanguageModelRegistry::test(cx)
+        });
+
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        workspace.update(cx, |workspace, _cx| {
+            workspace.set_random_database_id();
+        });
+
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_agent = Agent::NativeAgent;
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+        (panel, fake_provider, cx)
+    }
+
+    fn active_thread_options(
+        panel: &Entity<AgentPanel>,
+        cx: &mut VisualTestContext,
+    ) -> (
+        agent_settings::AgentProfileId,
+        Option<String>,
+        Option<String>,
+        Option<acp_thread::AgentModelId>,
+    ) {
+        panel.read_with(cx, |panel, cx| {
+            let thread_view = panel.active_thread_view(cx).unwrap().read(cx);
+            let thread = thread_view.as_native_thread(cx).unwrap().read(cx);
+            (
+                thread.profile().clone(),
+                thread.model().map(|model| model.id().0.to_string()),
+                thread.thinking_effort().cloned(),
+                thread_view
+                    .model_selector
+                    .as_ref()
+                    .and_then(|selector| selector.read(cx).active_model(cx))
+                    .map(|model| model.id.clone()),
+            )
+        })
+    }
+
+    fn change_active_thread_options(
+        panel: &Entity<AgentPanel>,
+        fake_provider: &language_model::fake_provider::FakeLanguageModelProvider,
+        cx: &mut VisualTestContext,
+    ) {
+        let thread = panel.read_with(cx, |panel, cx| {
+            panel
+                .active_thread_view(cx)
+                .unwrap()
+                .read(cx)
+                .as_native_thread(cx)
+                .unwrap()
+        });
+        thread.update(cx, |thread, cx| {
+            thread.set_profile(agent_settings::AgentProfileId("ask".into()), cx);
+            thread.set_model(fake_provider.model("other"), cx);
+            thread.set_thinking_effort(Some("high".to_string()), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn mark_active_thread_thread_only(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) {
+        let thread = panel.read_with(cx, |panel, cx| {
+            panel
+                .active_thread_view(cx)
+                .unwrap()
+                .read(cx)
+                .as_native_thread(cx)
+                .unwrap()
+        });
+        thread.update(cx, |thread, cx| thread.mark_thread_only(cx));
+        cx.run_until_parked();
+    }
+
+    fn active_draft_state(
+        panel: &Entity<AgentPanel>,
+        cx: &mut VisualTestContext,
+    ) -> (ThreadId, acp_v2::SessionId, bool) {
+        panel.read_with(cx, |panel, cx| {
+            let conversation_view = panel.active_conversation_view().unwrap().read(cx);
+            let thread_view = conversation_view.root_thread_view().unwrap().read(cx);
+            (
+                conversation_view.thread_id,
+                thread_view.thread.read(cx).session_id().clone(),
+                thread_view
+                    .as_native_thread(cx)
+                    .unwrap()
+                    .read(cx)
+                    .is_thread_only(),
+            )
+        })
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_resets_empty_thread_only_draft_in_place(cx: &mut TestAppContext) {
+        let (panel, fake_provider, mut cx) = open_draft(cx).await;
+        let cx = &mut cx;
+
+        let (thread_id, session_id, _) = active_draft_state(&panel, cx);
+        let defaults = active_thread_options(&panel, cx);
+        change_active_thread_options(&panel, &fake_provider, cx);
+        assert_ne!(active_thread_options(&panel, cx), defaults);
+        mark_active_thread_thread_only(&panel, cx);
+
+        cx.dispatch_action(NewThread);
+        cx.run_until_parked();
+
+        let (new_thread_id, new_session_id, thread_only) = active_draft_state(&panel, cx);
+        assert_eq!(new_thread_id, thread_id);
+        assert_eq!(new_session_id, session_id);
+        assert!(!thread_only);
+        assert_eq!(active_thread_options(&panel, cx), defaults);
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_from_parked_draft_resets_empty_thread_only_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, fake_provider, mut cx) = open_draft(cx).await;
+        let cx = &mut cx;
+
+        let parked_thread_id = crate::test_support::active_thread_id(&panel, cx);
+        crate::test_support::type_draft_prompt(&panel, "parked draft prompt", cx);
+        cx.dispatch_action(NewThread);
+        cx.run_until_parked();
+
+        let (empty_thread_id, _, _) = active_draft_state(&panel, cx);
+        assert_ne!(empty_thread_id, parked_thread_id);
+        let defaults = active_thread_options(&panel, cx);
+        change_active_thread_options(&panel, &fake_provider, cx);
+        mark_active_thread_thread_only(&panel, cx);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.load_agent_thread(
+                Agent::NativeAgent,
+                parked_thread_id,
+                None,
+                None,
+                true,
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            crate::test_support::active_thread_id(&panel, cx),
+            parked_thread_id
+        );
+
+        cx.dispatch_action(NewThread);
+        cx.run_until_parked();
+
+        let (thread_id, _, thread_only) = active_draft_state(&panel, cx);
+        assert_eq!(thread_id, empty_thread_id);
+        assert!(!thread_only);
+        assert_eq!(active_thread_options(&panel, cx), defaults);
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_keeps_typed_thread_only_draft(cx: &mut TestAppContext) {
+        let (panel, _fake_provider, mut cx) = open_draft(cx).await;
+        let cx = &mut cx;
+
+        let thread_view = panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        let message_editor = thread_view.read_with(cx, |view, _cx| view.message_editor.clone());
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Still thread-only", window, cx);
+        });
+        cx.run_until_parked();
+        let (thread_id, session_id, _) = active_draft_state(&panel, cx);
+        mark_active_thread_thread_only(&panel, cx);
+
+        cx.dispatch_action(NewThread);
+        cx.run_until_parked();
+
+        panel.read_with(cx, |panel, cx| {
+            let parked = panel.retained_threads.get(&thread_id).unwrap().read(cx);
+            assert!(
+                parked
+                    .as_native_thread(cx)
+                    .unwrap()
+                    .read(cx)
+                    .is_thread_only()
+            );
+            assert_eq!(
+                parked.root_thread(cx).unwrap().read(cx).session_id(),
+                &session_id
             );
         });
     }
