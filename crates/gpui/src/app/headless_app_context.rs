@@ -139,6 +139,24 @@ impl HeadlessAppContext {
         test_window(&self.app, window).simulate_scale_factor_change(scale_factor);
     }
 
+    /// Simulates a screen reader connecting to the window, so the window builds its
+    /// accessibility tree on the next frame (see [`Window::debug_a11y_tree_json`]).
+    pub fn simulate_accessibility_activation(&mut self, window: AnyWindowHandle) {
+        test_window(&self.app, window).simulate_accessibility_activation();
+        self.run_until_parked();
+    }
+
+    /// Simulates assistive technology requesting an action (such as a click) on a node of
+    /// the window's accessibility tree; requires [`Self::simulate_accessibility_activation`].
+    pub fn simulate_accessibility_action(
+        &mut self,
+        window: AnyWindowHandle,
+        request: accesskit::ActionRequest,
+    ) {
+        test_window(&self.app, window).simulate_accessibility_action(request);
+        self.run_until_parked();
+    }
+
     /// Advances the simulated clock.
     pub fn advance_clock(&self, duration: Duration) {
         self.dispatcher.advance_clock(duration);
