@@ -81,7 +81,7 @@ pub struct WindowsWindowState {
     pub current_cursor: Cell<Option<HCURSOR>>,
     /// Shared with [`WindowsPlatformState::cursor_visible`].
     pub cursor_visible: Arc<AtomicBool>,
-    pub nc_button_pressed: Cell<Option<u32>>,
+    pub(crate) nc_button_pressed: Cell<CaptionPress>,
 
     pub display: Cell<WindowsDisplay>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
@@ -155,7 +155,6 @@ impl WindowsWindowState {
         let last_reported_capslock = None;
         let hovered = false;
         let click_state = ClickState::new();
-        let nc_button_pressed = None;
         let fullscreen = None;
         let initial_placement = None;
 
@@ -186,7 +185,7 @@ impl WindowsWindowState {
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
-            nc_button_pressed: Cell::new(nc_button_pressed),
+            nc_button_pressed: Cell::default(),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),

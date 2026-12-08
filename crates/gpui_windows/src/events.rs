@@ -33,6 +33,35 @@ pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED 
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CaptionPress {
+    #[default]
+    Idle,
+    Button(u32),
+    HandledByApp,
+}
+
+impl CaptionPress {
+    fn from_down(button: MouseButton, hit: u32) -> Self {
+        match (button, hit) {
+            (MouseButton::Left, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) => Self::Button(hit),
+            _ => Self::Idle,
+        }
+    }
+
+    fn take_on_up(state: &Cell<Self>, button: MouseButton) -> Self {
+        if button == MouseButton::Left {
+            state.take()
+        } else {
+            Self::Idle
+        }
+    }
+
+    fn released_button(self, hit: Option<u32>) -> Option<u32> {
+        hit.filter(|&hit| self == Self::Button(hit))
+    }
+}
+
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
 /// because the coordination is inherently cross-window: while window A is
@@ -111,6 +140,7 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
+            WM_CAPTURECHANGED if lparam.0 != handle.0 as isize => self.handle_capture_lost(),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
@@ -512,30 +542,120 @@ impl WindowsWindowInner {
 
     fn handle_mouse_up_msg(
         &self,
-        _handle: HWND,
+        handle: HWND,
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        unsafe { ReleaseCapture().log_err() };
-
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
+        if self.state.nc_button_pressed.get() == CaptionPress::Idle
+            && unsafe { GetCapture() } == handle
+        {
+            unsafe { ReleaseCapture().log_err() };
+        }
+        let position = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
         };
-        let x = lparam.signed_loword() as f32;
-        let y = lparam.signed_hiword() as f32;
-        let click_count = self.state.click_state.current_count.get();
-        let scale_factor = self.state.scale_factor.get();
+        self.mouse_up(handle, button, position, None)
+    }
 
-        let input = PlatformInput::MouseUp(MouseUpEvent {
+    fn mouse_up(
+        &self,
+        handle: HWND,
+        button: MouseButton,
+        position: POINT,
+        nc_hit: Option<u32>,
+    ) -> Option<isize> {
+        let press = CaptionPress::take_on_up(&self.state.nc_button_pressed, button);
+
+        let position_in_pixels = logical_point(
+            position.x as f32,
+            position.y as f32,
+            self.state.scale_factor.get(),
+        );
+        let click_count = match nc_hit {
+            Some(hit) if !matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) => 1,
+            _ => self.state.click_state.current_count.get(),
+        };
+        let handled = self.dispatch_mouse_up(button, position_in_pixels, click_count);
+        if press != CaptionPress::Idle {
+            // MouseUp updates GPUI's hit test to the release position, even if there
+            // was no intervening mouse move. Capture turns NC releases into client ones.
+            let action = if handled == Some(false) && matches!(press, CaptionPress::Button(_)) {
+                press.released_button(nc_hit.or_else(|| hit_test_at_client_point(handle, position)))
+            } else {
+                None
+            };
+            if unsafe { GetCapture() } == handle {
+                unsafe { ReleaseCapture().log_err() };
+                if let Some(action) = action {
+                    self.activate_caption_button(handle, action);
+                }
+            }
+            Some(0)
+        } else if handled == Some(true) {
+            Some(0)
+        } else if nc_hit.is_some() {
+            None
+        } else {
+            Some(1)
+        }
+    }
+
+    fn dispatch_mouse_up(
+        &self,
+        button: MouseButton,
+        position: Point<Pixels>,
+        click_count: usize,
+    ) -> Option<bool> {
+        let mut input = self.state.callbacks.input.take()?;
+        let handled = !input(PlatformInput::MouseUp(MouseUpEvent {
             button,
-            position: logical_point(x, y, scale_factor),
+            position,
             modifiers: current_modifiers(),
             click_count,
-        });
-        let handled = !func(input).propagate;
-        self.state.callbacks.input.set(Some(func));
+        }))
+        .propagate;
+        self.state.callbacks.input.set(Some(input));
+        Some(handled)
+    }
 
-        if handled { Some(0) } else { Some(1) }
+    fn handle_capture_lost(self: &Rc<Self>) -> Option<isize> {
+        if self.state.nc_button_pressed.take() == CaptionPress::Idle {
+            return None;
+        }
+        // A cancellation must clear GPUI's active styles without clicking the
+        // control that happened to be under the pointer when capture was lost.
+        let outside = point(px(-1.), px(-1.));
+        self.state.mouse_position.set(outside);
+        if self
+            .dispatch_mouse_up(
+                MouseButton::Left,
+                outside,
+                self.state.click_state.current_count.get(),
+            )
+            .is_some()
+        {
+            return self.handle_mouse_leave_msg();
+        }
+
+        // A MouseDown or MouseMove listener can transfer capture synchronously
+        // while it still owns the input callback.
+        let window = Rc::downgrade(self);
+        self.executor
+            .spawn(async move {
+                if let Some(window) = window.upgrade()
+                    && window.state.nc_button_pressed.get() == CaptionPress::Idle
+                {
+                    window.dispatch_mouse_up(
+                        MouseButton::Left,
+                        outside,
+                        window.state.click_state.current_count.get(),
+                    );
+                    window.handle_mouse_leave_msg();
+                }
+            })
+            .detach();
+        Some(0)
     }
 
     fn handle_xbutton_msg(
@@ -1073,6 +1193,11 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let press = CaptionPress::from_down(button, wparam.0 as u32);
+        if press != CaptionPress::Idle {
+            self.state.nc_button_pressed.set(press);
+            unsafe { SetCapture(handle) };
+        }
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
             let mut cursor_point = POINT {
@@ -1094,23 +1219,13 @@ impl WindowsWindowInner {
             self.state.callbacks.input.set(Some(func));
 
             if handled {
+                if press != CaptionPress::Idle && self.state.nc_button_pressed.get() == press {
+                    self.state.nc_button_pressed.set(CaptionPress::HandledByApp);
+                }
                 return Some(0);
             }
-        } else {
-        };
-
-        // Since these are handled in handle_nc_mouse_up_msg we must prevent the default window proc
-        if button == MouseButton::Left {
-            match wparam.0 as u32 {
-                HTMINBUTTON => self.state.nc_button_pressed.set(Some(HTMINBUTTON)),
-                HTMAXBUTTON => self.state.nc_button_pressed.set(Some(HTMAXBUTTON)),
-                HTCLOSE => self.state.nc_button_pressed.set(Some(HTCLOSE)),
-                _ => return None,
-            };
-            Some(0)
-        } else {
-            None
         }
+        (press != CaptionPress::Idle).then_some(0)
     }
 
     fn handle_nc_mouse_up_msg(
@@ -1120,63 +1235,35 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if let Some(mut func) = self.state.callbacks.input.take() {
-            let scale_factor = self.state.scale_factor.get();
+        let mut position = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        unsafe { ScreenToClient(handle, &mut position).ok().log_err() };
+        self.mouse_up(handle, button, position, Some(wparam.0 as u32))
+    }
 
-            let mut cursor_point = POINT {
-                x: lparam.signed_loword().into(),
-                y: lparam.signed_hiword().into(),
-            };
-            unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-            let input = PlatformInput::MouseUp(MouseUpEvent {
-                button,
-                position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-                modifiers: current_modifiers(),
-                click_count: 1,
-            });
-            let handled = !func(input).propagate;
-            self.state.callbacks.input.set(Some(func));
-
-            if handled {
-                return Some(0);
+    fn activate_caption_button(&self, handle: HWND, button: u32) {
+        match button {
+            HTMINBUTTON if self.is_minimizable => {
+                unsafe { ShowWindowAsync(handle, SW_MINIMIZE).ok().log_err() };
             }
-        } else {
-        }
-
-        let last_pressed = self.state.nc_button_pressed.take();
-        if button == MouseButton::Left
-            && let Some(last_pressed) = last_pressed
-        {
-            let handled = match (wparam.0 as u32, last_pressed) {
-                (HTMINBUTTON, HTMINBUTTON) if self.is_minimizable => {
-                    unsafe { ShowWindowAsync(handle, SW_MINIMIZE).ok().log_err() };
-                    true
-                }
-                (HTMINBUTTON, HTMINBUTTON) => true,
-                (HTMAXBUTTON, HTMAXBUTTON) if self.is_resizable => {
-                    if self.state.is_maximized() {
-                        unsafe { ShowWindowAsync(handle, SW_NORMAL).ok().log_err() };
-                    } else {
-                        unsafe { ShowWindowAsync(handle, SW_MAXIMIZE).ok().log_err() };
-                    }
-                    true
-                }
-                (HTMAXBUTTON, HTMAXBUTTON) => true,
-                (HTCLOSE, HTCLOSE) => {
-                    unsafe {
-                        PostMessageW(Some(handle), WM_CLOSE, WPARAM::default(), LPARAM::default())
-                            .log_err()
-                    };
-                    true
-                }
-                _ => false,
-            };
-            if handled {
-                return Some(0);
+            HTMAXBUTTON if self.is_resizable => {
+                let command = if self.state.is_maximized() {
+                    SW_NORMAL
+                } else {
+                    SW_MAXIMIZE
+                };
+                unsafe { ShowWindowAsync(handle, command).ok().log_err() };
             }
+            HTCLOSE => {
+                unsafe {
+                    PostMessageW(Some(handle), WM_CLOSE, WPARAM::default(), LPARAM::default())
+                        .log_err()
+                };
+            }
+            _ => {}
         }
-
-        None
     }
 
     fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {
@@ -1853,5 +1940,67 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+fn hit_test_at_client_point(handle: HWND, mut position: POINT) -> Option<u32> {
+    unsafe { ClientToScreen(handle, &mut position) }
+        .ok()
+        .log_err()?;
+    if unsafe { WindowFromPoint(position) } != handle {
+        return None;
+    }
+    let coordinates = LPARAM(((position.y as u16 as isize) << 16) | position.x as u16 as isize);
+    Some(unsafe { SendMessageW(handle, WM_NCHITTEST, None, Some(coordinates)) }.0 as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::{
+        CaptionPress, HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, MouseButton,
+    };
+
+    #[test]
+    fn caption_action_requires_release_on_the_original_button() {
+        for hit in [HTMINBUTTON, HTMAXBUTTON, HTCLOSE] {
+            let state = Cell::new(CaptionPress::from_down(MouseButton::Left, hit));
+            assert_eq!(
+                CaptionPress::take_on_up(&state, MouseButton::Right),
+                CaptionPress::Idle
+            );
+            let press = CaptionPress::take_on_up(&state, MouseButton::Left);
+            assert_eq!(press.released_button(Some(hit)), Some(hit));
+            for other in [HTMINBUTTON, HTMAXBUTTON, HTCLOSE, HTCLIENT] {
+                if other != hit {
+                    assert_eq!(press.released_button(Some(other)), None);
+                }
+            }
+            assert_eq!(press.released_button(None), None);
+            assert_eq!(state.get(), CaptionPress::Idle);
+        }
+    }
+
+    #[test]
+    fn cancelled_or_consumed_caption_press_has_no_action() {
+        let state = Cell::new(CaptionPress::from_down(MouseButton::Left, HTCLOSE));
+        state.take();
+        assert_eq!(
+            CaptionPress::take_on_up(&state, MouseButton::Left).released_button(Some(HTCLOSE)),
+            None
+        );
+        assert_eq!(
+            CaptionPress::HandledByApp.released_button(Some(HTCLOSE)),
+            None
+        );
+        assert_eq!(
+            CaptionPress::from_down(MouseButton::Right, HTCLOSE),
+            CaptionPress::Idle
+        );
+        assert_eq!(
+            CaptionPress::from_down(MouseButton::Left, HTCAPTION),
+            CaptionPress::Idle
+        );
     }
 }
