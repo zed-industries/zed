@@ -29,7 +29,13 @@ use x11rb::{
 };
 
 use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
@@ -317,6 +323,26 @@ pub(crate) struct X11WindowStatePtr {
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
+    pub(crate) frame_demand: Rc<FrameDemand>,
+}
+
+/// Tracks whether a window has requested a frame, so its refresh loop can stop while it's idle.
+#[derive(Default)]
+pub(crate) struct FrameDemand {
+    pub(crate) wanted: Cell<bool>,
+    pub(crate) parked: Cell<bool>,
+    pub(crate) wake: RefCell<Option<calloop::ping::Ping>>,
+}
+
+impl FrameDemand {
+    pub(crate) fn schedule(&self) {
+        self.wanted.set(true);
+        if self.parked.replace(false)
+            && let Some(wake) = self.wake.borrow().as_ref()
+        {
+            wake.ping();
+        }
+    }
 }
 
 impl rwh::HasWindowHandle for RawWindow {
@@ -962,6 +988,7 @@ impl X11Window {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             xcb: xcb.clone(),
             x_window,
+            frame_demand: Rc::new(FrameDemand::default()),
         };
 
         let state = ptr.state.borrow_mut();
@@ -1418,6 +1445,19 @@ impl X11WindowStatePtr {
 }
 
 impl PlatformWindow for X11Window {
+    fn schedule_frame(&self) {
+        self.0.frame_demand.schedule();
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frame_demand = Rc::downgrade(&self.0.frame_demand);
+        Some(Rc::new(move || {
+            if let Some(frame_demand) = frame_demand.upgrade() {
+                frame_demand.schedule();
+            }
+        }))
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.state.borrow().bounds
     }
@@ -2093,5 +2133,43 @@ struct TrivialDeactivationHandler {
 impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameDemand;
+    use std::time::Duration;
+
+    #[test]
+    fn frame_demand_wakes_only_a_parked_refresh_loop() {
+        let mut event_loop = calloop::EventLoop::<usize>::try_new().expect("event loop");
+        let (ping, source) = calloop::ping::make_ping().expect("ping");
+        event_loop
+            .handle()
+            .insert_source(source, |(), &mut (), wakes| *wakes += 1)
+            .expect("ping source");
+        let demand = FrameDemand::default();
+        *demand.wake.borrow_mut() = Some(ping);
+        let mut wakes = 0;
+
+        // While the loop is running, a frame request only marks a frame as wanted.
+        demand.schedule();
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut wakes)
+            .expect("dispatch");
+        assert!(demand.wanted.get());
+        assert_eq!(wakes, 0);
+
+        // While the loop is parked, several frame requests wake it once.
+        demand.wanted.set(false);
+        demand.parked.set(true);
+        demand.schedule();
+        demand.schedule();
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut wakes)
+            .expect("dispatch");
+        assert!(!demand.parked.get());
+        assert_eq!(wakes, 1);
     }
 }
