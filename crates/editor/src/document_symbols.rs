@@ -90,51 +90,47 @@ impl Editor {
             return None;
         }
 
-        let mut symbols = all_items
-            .iter()
-            .filter(|item| {
-                item.range.start.cmp(&cursor_text_anchor, buffer).is_le()
-                    && item.range.end.cmp(&cursor_text_anchor, buffer).is_ge()
-            })
-            .filter_map(|item| {
-                let range_start = multi_buffer_snapshot.anchor_in_buffer(item.range.start)?;
-                let range_end = multi_buffer_snapshot.anchor_in_buffer(item.range.end)?;
-                let source_range_for_text_start =
-                    multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.start)?;
-                let source_range_for_text_end =
-                    multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.end)?;
-                Some(OutlineItem {
-                    depth: item.depth,
-                    range: range_start..range_end,
-                    selection_range: multi_buffer_snapshot
-                        .anchor_in_buffer(item.selection_range.start)?
-                        ..multi_buffer_snapshot.anchor_in_buffer(item.selection_range.end)?,
-                    source_range_for_text: source_range_for_text_start..source_range_for_text_end,
-                    text: item.text.clone(),
-                    highlight_ranges: item.highlight_ranges.clone(),
-                    name_ranges: item.name_ranges.clone(),
-                    body_range: item.body_range.as_ref().and_then(|r| {
-                        Some(
-                            multi_buffer_snapshot.anchor_in_buffer(r.start)?
-                                ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
-                        )
-                    }),
-                    annotation_range: item.annotation_range.as_ref().and_then(|r| {
-                        Some(
-                            multi_buffer_snapshot.anchor_in_buffer(r.start)?
-                                ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
-                        )
-                    }),
-                })
-            })
-            .collect::<Vec<_>>();
+        let mut tree_stack: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut matched_items: Vec<Option<OutlineItem<Anchor>>> = Vec::new();
+        let mut best_indices: Vec<usize> = Vec::new();
 
-        let mut prev_depth = None;
-        symbols.retain(|item| {
-            let retain = prev_depth.is_none_or(|prev_depth| item.depth > prev_depth);
-            prev_depth = Some(item.depth);
-            retain
-        });
+        for item in all_items {
+            while tree_stack
+                .last()
+                .is_some_and(|(depth, _)| *depth >= item.depth)
+            {
+                tree_stack.pop();
+            }
+
+            let matched_index = if item.range.start.cmp(&cursor_text_anchor, buffer).is_le()
+                && item.range.end.cmp(&cursor_text_anchor, buffer).is_ge()
+                && let Some(converted) = convert_outline_item(item, multi_buffer_snapshot)
+            {
+                let index = matched_items.len();
+                matched_items.push(Some(converted));
+                Some(index)
+            } else {
+                None
+            };
+
+            tree_stack.push((item.depth, matched_index));
+
+            if matched_index.is_some() {
+                let chain_len = tree_stack
+                    .iter()
+                    .filter(|(_, index)| index.is_some())
+                    .count();
+                if chain_len > best_indices.len() {
+                    best_indices.clear();
+                    best_indices.extend(tree_stack.iter().filter_map(|(_, index)| *index));
+                }
+            }
+        }
+
+        let symbols = best_indices
+            .into_iter()
+            .filter_map(|index| matched_items[index].take())
+            .collect();
 
         Some((buffer.remote_id(), symbols))
     }
@@ -362,6 +358,40 @@ fn highlights_from_buffer(
     } else {
         Some(outline_text_highlights)
     }
+}
+
+fn convert_outline_item(
+    item: &OutlineItem<text::Anchor>,
+    multi_buffer_snapshot: &MultiBufferSnapshot,
+) -> Option<OutlineItem<Anchor>> {
+    let range_start = multi_buffer_snapshot.anchor_in_buffer(item.range.start)?;
+    let range_end = multi_buffer_snapshot.anchor_in_buffer(item.range.end)?;
+    let source_range_for_text_start =
+        multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.start)?;
+    let source_range_for_text_end =
+        multi_buffer_snapshot.anchor_in_buffer(item.source_range_for_text.end)?;
+    Some(OutlineItem {
+        depth: item.depth,
+        range: range_start..range_end,
+        selection_range: multi_buffer_snapshot.anchor_in_buffer(item.selection_range.start)?
+            ..multi_buffer_snapshot.anchor_in_buffer(item.selection_range.end)?,
+        source_range_for_text: source_range_for_text_start..source_range_for_text_end,
+        text: item.text.clone(),
+        highlight_ranges: item.highlight_ranges.clone(),
+        name_ranges: item.name_ranges.clone(),
+        body_range: item.body_range.as_ref().and_then(|r| {
+            Some(
+                multi_buffer_snapshot.anchor_in_buffer(r.start)?
+                    ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
+            )
+        }),
+        annotation_range: item.annotation_range.as_ref().and_then(|r| {
+            Some(
+                multi_buffer_snapshot.anchor_in_buffer(r.start)?
+                    ..multi_buffer_snapshot.anchor_in_buffer(r.end)?,
+            )
+        }),
+    })
 }
 
 #[cfg(test)]
@@ -1489,5 +1519,233 @@ mod tests {
             breadcrumb_updates.load(atomic::Ordering::Acquire) > 0,
             "Breadcrumbs should refresh on the setting change, without extra selection changes"
         );
+    }
+
+    #[gpui::test]
+    async fn test_breadcrumbs_merged_lsp_symbols_single_chain(cx: &mut TestAppContext) {
+        init_test(cx, |settings| {
+            settings.defaults.document_symbols = Some(DocumentSymbols::On);
+        });
+
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            serde_json::json!({
+                "lib.rs": "mod parent {\n    mod child {\n        fn leaf() {}\n    }\n}\n",
+            }),
+        )
+        .await;
+
+        let project = project::Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(rust_lang());
+
+        let make_tree = |parent_end: lsp::Position| {
+            vec![nested_symbol(
+                "parent",
+                lsp::SymbolKind::MODULE,
+                lsp::Range::new(lsp::Position::new(0, 0), parent_end),
+                lsp_range(0, 4, 0, 10),
+                vec![nested_symbol(
+                    "child",
+                    lsp::SymbolKind::MODULE,
+                    lsp_range(1, 4, 3, 5),
+                    lsp_range(1, 8, 1, 13),
+                    vec![nested_symbol(
+                        "leaf",
+                        lsp::SymbolKind::FUNCTION,
+                        lsp_range(2, 8, 2, 20),
+                        lsp_range(2, 11, 2, 15),
+                        Vec::new(),
+                    )],
+                )],
+            )]
+        };
+
+        let mut servers_a = language_registry.register_fake_lsp(
+            "Rust",
+            language::FakeLspAdapter {
+                name: "server-a",
+                capabilities: lsp::ServerCapabilities {
+                    document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..lsp::ServerCapabilities::default()
+                },
+                initializer: Some(Box::new(move |server| {
+                    server.set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                        move |_, _| async move {
+                            Ok(Some(lsp::DocumentSymbolResponse::Nested(make_tree(
+                                lsp::Position::new(4, 1),
+                            ))))
+                        },
+                    );
+                })),
+                ..language::FakeLspAdapter::default()
+            },
+        );
+        let mut servers_b = language_registry.register_fake_lsp(
+            "Rust",
+            language::FakeLspAdapter {
+                name: "server-b",
+                capabilities: lsp::ServerCapabilities {
+                    document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..lsp::ServerCapabilities::default()
+                },
+                initializer: Some(Box::new(move |server| {
+                    server.set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                        move |_, _| async move {
+                            Ok(Some(lsp::DocumentSymbolResponse::Nested(make_tree(
+                                lsp::Position::new(5, 0),
+                            ))))
+                        },
+                    );
+                })),
+                ..language::FakeLspAdapter::default()
+            },
+        );
+
+        let (buffer, _buffer_handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path!("/root/lib.rs"), cx)
+            })
+            .await
+            .unwrap();
+        let editor =
+            cx.add_window(|window, cx| Editor::for_buffer(buffer, Some(project), window, cx));
+        cx.executor().run_until_parked();
+
+        let _server_a = servers_a.next().await.unwrap();
+        let _server_b = servers_b.next().await.unwrap();
+
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(2, 12)..Point::new(2, 12)]);
+                });
+            })
+            .unwrap();
+        cx.executor()
+            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+        cx.executor().run_until_parked();
+
+        editor
+            .update(cx, |editor, _window, cx| {
+                assert_eq!(
+                    breadcrumb_texts(editor, cx),
+                    vec![
+                        "lib.rs".to_string(),
+                        "mod parent".to_string(),
+                        "mod child".to_string(),
+                        "fn leaf".to_string(),
+                    ]
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_lsp_symbols_at_cursor_resolves_single_ancestry_chain(cx: &mut TestAppContext) {
+        init_test(cx, |settings| {
+            settings.defaults.document_symbols = Some(DocumentSymbols::On);
+        });
+
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state("mod parent {\n    mod child {\n        fn leˇaf() {}\n    }\n}\n");
+
+        let make_item = |buffer: &text::BufferSnapshot,
+                         depth: usize,
+                         text: &str,
+                         range: std::ops::Range<Point>| OutlineItem {
+            depth,
+            range: buffer.anchor_after(range.start)..buffer.anchor_before(range.end),
+            selection_range: buffer.anchor_after(range.start)..buffer.anchor_before(range.end),
+            source_range_for_text: buffer.anchor_after(range.start)
+                ..buffer.anchor_before(range.end),
+            text: text.to_string().into(),
+            highlight_ranges: Vec::new(),
+            name_ranges: vec![0..text.len()],
+            body_range: None,
+            annotation_range: None,
+        };
+
+        cx.update_editor(|editor, _window, cx| {
+            let multi_buffer_snapshot = editor.buffer.read(cx).snapshot(cx);
+            let cursor = editor.selections.newest_anchor().head();
+            let (cursor_anchor, buffer) = multi_buffer_snapshot
+                .anchor_to_buffer_anchor(cursor)
+                .unwrap();
+            let buffer_id = cursor_anchor.buffer_id;
+
+            let parent_a = make_item(buffer, 0, "parent_a", Point::new(0, 0)..Point::new(4, 1));
+            let parent_b = make_item(buffer, 0, "parent_b", Point::new(0, 0)..Point::new(5, 0));
+            let child_a = make_item(buffer, 1, "child_a", Point::new(1, 4)..Point::new(3, 5));
+            let child_b = make_item(buffer, 1, "child_b", Point::new(1, 4)..Point::new(3, 5));
+            let leaf = make_item(buffer, 2, "leaf", Point::new(2, 8)..Point::new(2, 20));
+            let skipped_parent =
+                make_item(buffer, 0, "skipped_parent", Point::new(3, 0)..Point::new(4, 1));
+            let skipped_child =
+                make_item(buffer, 1, "skipped_child", Point::new(3, 2)..Point::new(4, 0));
+
+            let resolve = |editor: &mut Editor, items: Vec<OutlineItem<text::Anchor>>| {
+                editor.lsp_document_symbols.insert(buffer_id, items);
+                editor
+                    .lsp_symbols_at_cursor(cursor, &multi_buffer_snapshot, cx)
+                    .unwrap()
+                    .1
+                    .into_iter()
+                    .map(|item| item.text.to_string())
+                    .collect::<Vec<_>>()
+            };
+
+            // Trailing sibling without children does not replace the deeper chain.
+            assert_eq!(
+                resolve(
+                    editor,
+                    vec![
+                        parent_a.clone(),
+                        child_a.clone(),
+                        leaf.clone(),
+                        parent_b.clone()
+                    ]
+                ),
+                vec!["parent_a", "child_a", "leaf"]
+            );
+            assert_eq!(
+                resolve(
+                    editor,
+                    vec![
+                        parent_b,
+                        parent_a.clone(),
+                        child_a.clone(),
+                        leaf.clone()
+                    ]
+                ),
+                vec!["parent_a", "child_a", "leaf"]
+            );
+
+            // Overlapping sibling after shared leaf does not append to the chain.
+            assert_eq!(
+                resolve(
+                    editor,
+                    vec![parent_a.clone(), child_a.clone(), leaf.clone(), child_b]
+                ),
+                vec!["parent_a", "child_a", "leaf"]
+            );
+
+            // Descendant under a non-containing ancestor does not attach to a prior sibling.
+            assert_eq!(
+                resolve(
+                    editor,
+                    vec![parent_a, child_a, skipped_parent, skipped_child, leaf]
+                ),
+                vec!["parent_a", "child_a"]
+            );
+        });
     }
 }
