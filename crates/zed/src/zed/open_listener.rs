@@ -813,6 +813,7 @@ fn focus_terminal_for_pid(pid: u32, cx: &mut App) -> Result<()> {
                 let Some(location) = find_terminal(&workspace, &pids, cx) else {
                     continue;
                 };
+                cx.activate(true);
                 window.activate_window();
                 multi_workspace.activate(workspace.clone(), None, window, cx);
                 match location {
