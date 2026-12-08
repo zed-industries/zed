@@ -60,6 +60,7 @@ pub struct WindowsWindowState {
     pub frame_signal: Arc<PlatformFrameSignal>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
+    pub ime_position_dirty: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
@@ -176,6 +177,7 @@ impl WindowsWindowState {
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
+            ime_position_dirty: Cell::new(false),
             pending_surrogate: Cell::new(pending_surrogate),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
@@ -738,6 +740,24 @@ impl PlatformWindow for WindowsWindow {
         self.state.input_handler.take()
     }
 
+    fn text_input_state_changed(&self, change: TextInputStateChange) {
+        match change {
+            TextInputStateChange::FocusGained => {
+                self.inner.set_ime_enabled(self.inner.hwnd, true);
+                self.state.ime_position_dirty.set(true);
+            }
+            TextInputStateChange::FocusLost => {
+                // Defer disabling IME until `draw_window` finishes and releases the `App` borrow,
+                // because `set_ime_enabled(false)` calls `ImmNotifyIME(CPS_COMPLETE)` which can
+                // synchronously dispatch `WM_IME_COMPOSITION` back into the input handler.
+                self.state.ime_position_dirty.set(false);
+            }
+            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {
+                self.state.ime_position_dirty.set(true);
+            }
+        }
+    }
+
     fn prompt(
         &self,
         level: PromptLevel,
@@ -1090,15 +1110,13 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        if bounds.size.width <= px(0.0) && bounds.size.height <= px(0.0) {
+            return;
+        }
         let scale_factor = self.state.scale_factor.get();
-        let caret_position = POINT {
-            x: (bounds.origin.x.as_f32() * scale_factor) as i32,
-            y: (bounds.origin.y.as_f32() * scale_factor) as i32
-                + ((bounds.size.height.as_f32() * scale_factor) as i32 / 2),
-        };
+        let caret_rect = ime_rect_from_bounds(bounds, scale_factor);
 
-        self.inner
-            .update_ime_position(self.inner.hwnd, caret_position);
+        self.inner.update_ime_position(self.inner.hwnd, caret_rect);
     }
 
     fn play_system_bell(&self) {
