@@ -147,6 +147,11 @@ pub struct LanguageModel {
     pub prompt_compaction_strategy: PromptCompactionStrategy,
     pub supports_images: bool,
     pub supports_tools: bool,
+    /// Whether the provider's request conversion acts on
+    /// `LanguageModelToolLoading` and `LanguageModelToolResult::loaded_tools`,
+    /// loading deferred tools without changing the cached prompt prefix.
+    /// Callers check it before deferring tools; the conversions do not.
+    pub supports_tool_search: bool,
     pub tool_choice_support: LanguageModelToolChoiceSupport,
     /// Whether this model or provider supports streaming tool calls.
     pub supports_streaming_tools: bool,
@@ -233,6 +238,7 @@ impl LanguageModel {
             prompt_compaction_strategy: PromptCompactionStrategy::default(),
             supports_images: false,
             supports_tools: false,
+            supports_tool_search: false,
             tool_choice_support: LanguageModelToolChoiceSupport::default(),
             supports_streaming_tools: false,
             supports_split_token_display: false,
