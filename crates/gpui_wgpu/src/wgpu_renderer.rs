@@ -269,6 +269,7 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    last_acquire_duration: std::time::Duration,
 }
 
 impl WgpuRenderer {
@@ -522,6 +523,7 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            last_acquire_duration: std::time::Duration::ZERO,
         })
     }
 }
@@ -1088,6 +1090,8 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        self.last_acquire_duration = std::time::Duration::ZERO;
+
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -1130,7 +1134,14 @@ impl WgpuRenderer {
             self.failed_frame_count = 0;
         }
 
-        let frame = match surface.get_current_texture() {
+        #[cfg(not(target_family = "wasm"))]
+        let acquire_start = std::time::Instant::now();
+        let current_texture = surface.get_current_texture();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.last_acquire_duration = acquire_start.elapsed();
+        }
+        let frame = match current_texture {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 // Textures must be destroyed before the surface can be reconfigured.
@@ -2179,6 +2190,10 @@ impl WgpuRenderer {
     /// Calling this method clears the flag.
     pub fn needs_redraw(&mut self) -> bool {
         std::mem::take(&mut self.needs_redraw)
+    }
+
+    pub fn last_acquire_duration(&self) -> std::time::Duration {
+        self.last_acquire_duration
     }
 
     /// Recovers from a lost GPU device by recreating the renderer with a new context.

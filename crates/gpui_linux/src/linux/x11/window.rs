@@ -20,6 +20,7 @@ use x11rb::{
     errors::ConnectionError,
     properties::{WmHints, WmSizeHints},
     protocol::{
+        present::{self, ConnectionExt as _},
         sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
@@ -268,9 +269,10 @@ pub struct X11WindowState {
     pub(crate) last_sync_counter: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
     scale_factor: f32,
-    /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
-    /// outlive the window, which a display mode switch relies on.
+    /// Taken when the window is dropped. Its GPU objects use `render_xcb`, so they mustn't
+    /// outlive the window or `render_xcb`, which a display mode switch relies on.
     renderer: Option<WgpuRenderer>,
+    render_xcb: Rc<XCBConnection>,
     display: Rc<dyn PlatformDisplay>,
     input_handler: Option<PlatformInputHandler>,
     appearance: WindowAppearance,
@@ -284,6 +286,8 @@ pub struct X11WindowState {
     visibility: WindowVisibility,
     hovered: bool,
     force_render_after_recovery: bool,
+    require_presentation: bool,
+    consecutive_present_failures: u8,
     fullscreen: bool,
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
@@ -468,6 +472,7 @@ impl X11WindowState {
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
+        render_xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
         x_main_screen_index: usize,
         x_window: xproto::Window,
@@ -758,12 +763,24 @@ impl X11WindowState {
                 ),
             )?;
 
+            let present_event_id = xcb
+                .generate_id()
+                .context("Failed to allocate X11 Present event ID")?;
+            check_reply(
+                || "Failed to select X11 Present events.",
+                xcb.present_select_input(
+                    present_event_id,
+                    x_window,
+                    present::EventMask::COMPLETE_NOTIFY,
+                ),
+            )?;
+
             xcb_flush(xcb);
 
             let mut renderer = {
                 let raw_window = RawWindow {
                     connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                        xcb,
+                        render_xcb,
                     ) as *mut _,
                     screen_id: x_screen_index,
                     window_id: x_window,
@@ -841,6 +858,7 @@ impl X11WindowState {
                 bounds: bounds.to_pixels(scale_factor),
                 scale_factor,
                 renderer: Some(renderer),
+                render_xcb: render_xcb.clone(),
                 atoms: *atoms,
                 input_handler: None,
                 active: false,
@@ -848,6 +866,8 @@ impl X11WindowState {
                 visibility: WindowVisibility::Hidden,
                 hovered: false,
                 force_render_after_recovery: false,
+                require_presentation: false,
+                consecutive_present_failures: 0,
                 fullscreen: false,
                 maximized_vertical: false,
                 maximized_horizontal: false,
@@ -891,9 +911,10 @@ impl Drop for X11Window {
             parent.state.borrow_mut().children.remove(&self.0.x_window);
         }
 
-        // The renderer's GPU objects use the X connection, and a display mode switch closes the
+        // The renderer's GPU objects use `render_xcb`, and a display mode switch closes the
         // connection once no window is left in the client's window map, so both go now.
         state.renderer.take();
+        xcb_flush(&state.render_xcb);
 
         maybe!({
             check_reply(
@@ -930,6 +951,7 @@ impl X11Window {
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
+        render_xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
         x_main_screen_index: usize,
         x_window: xproto::Window,
@@ -949,6 +971,7 @@ impl X11Window {
                 compositor_gpu,
                 params,
                 xcb,
+                render_xcb,
                 client_side_decorations_supported,
                 x_main_screen_index,
                 x_window,
@@ -1205,10 +1228,16 @@ impl X11WindowStatePtr {
     pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
-            // Expose events can present a frame before the refresh timer runs,
-            // so every frame request must rebuild stale atlas references after recovery.
-            request_frame_options.force_render |=
-                std::mem::take(&mut self.state.borrow_mut().force_render_after_recovery);
+            // Expose events can present a frame before the next vblank runs,
+            // so every frame request must rebuild stale atlas references after recovery
+            // and retry any presentation that was skipped (e.g. suboptimal swapchain).
+            {
+                let mut state = self.state.borrow_mut();
+                request_frame_options.force_render |=
+                    std::mem::take(&mut state.force_render_after_recovery);
+                request_frame_options.require_presentation |=
+                    std::mem::take(&mut state.require_presentation);
+            }
             fun(request_frame_options);
             self.callbacks.borrow_mut().request_frame = Some(fun);
         }
@@ -1653,9 +1682,14 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
-        let mut state = self.0.state.borrow_mut();
-        state.background_appearance = background_appearance;
-        state.update_transparency();
+        let client = {
+            let mut state = self.0.state.borrow_mut();
+            state.background_appearance = background_appearance;
+            state.update_transparency();
+            state.require_presentation = true;
+            state.client.clone()
+        };
+        client.schedule_frame(self.0.x_window);
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -1779,8 +1813,8 @@ impl PlatformWindow for X11Window {
     }
 
     fn draw(&self, scene: &Scene) {
-        let mut inner = self.0.state.borrow_mut();
-        let inner = &mut *inner;
+        let mut state = self.0.state.borrow_mut();
+        let inner = &mut *state;
         let Some(renderer) = &mut inner.renderer else {
             return;
         };
@@ -1788,7 +1822,7 @@ impl PlatformWindow for X11Window {
         if renderer.device_lost() {
             let raw_window = RawWindow {
                 connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                    &*self.0.xcb,
+                    &*inner.render_xcb,
                 ) as *mut _,
                 screen_id: inner.x_screen_index,
                 window_id: self.0.x_window,
@@ -1802,14 +1836,51 @@ impl PlatformWindow for X11Window {
             }
 
             inner.force_render_after_recovery = true;
+            let client = inner.client.clone();
+            drop(state);
+            client.schedule_frame(self.0.x_window);
             return;
         }
 
-        renderer.draw(scene);
-
-        if renderer.needs_redraw() {
+        let presented = renderer.draw(scene);
+        let needs_redraw = renderer.needs_redraw();
+        let acquire_duration = renderer.last_acquire_duration();
+        let maybe_blocked_acquire = acquire_duration >= std::time::Duration::from_millis(2);
+        if needs_redraw {
             inner.force_render_after_recovery = true;
         }
+        const MAX_CONSECUTIVE_PRESENT_RETRIES: u8 = 3;
+        let retry_present = if presented {
+            inner.consecutive_present_failures = 0;
+            false
+        } else if inner.consecutive_present_failures < MAX_CONSECUTIVE_PRESENT_RETRIES {
+            inner.consecutive_present_failures += 1;
+            inner.require_presentation = true;
+            true
+        } else {
+            false
+        };
+        if retry_present || needs_redraw || maybe_blocked_acquire {
+            let client = inner.client.clone();
+            drop(state);
+            if retry_present || needs_redraw {
+                client.schedule_frame(self.0.x_window);
+            }
+            if maybe_blocked_acquire {
+                client.on_frame_acquired(self.0.x_window, acquire_duration);
+            }
+        }
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let client = self.0.state.borrow().client.clone();
+        let x_window = self.0.x_window;
+        Some(Rc::new(move || client.schedule_frame(x_window)))
+    }
+
+    fn schedule_frame(&self) {
+        let client = self.0.state.borrow().client.clone();
+        client.schedule_frame(self.0.x_window);
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
