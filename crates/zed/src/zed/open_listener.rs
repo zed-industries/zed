@@ -661,6 +661,9 @@ pub async fn handle_cli_request(
                     Some(settings::CliDefaultOpenBehavior::NewWindow) => {
                         open_behavior = cli::OpenBehavior::PreferNewWindow;
                     }
+                    Some(settings::CliDefaultOpenBehavior::Classic) => {
+                        open_behavior = cli::OpenBehavior::Classic;
+                    }
                     None => {}
                 }
             }
@@ -856,6 +859,7 @@ fn open_behavior_for_default_setting(cx: &App) -> cli::OpenBehavior {
     match workspace::WorkspaceSettings::get_global(cx).cli_default_open_behavior {
         settings::CliDefaultOpenBehavior::ExistingWindow => cli::OpenBehavior::ExistingWindow,
         settings::CliDefaultOpenBehavior::NewWindow => cli::OpenBehavior::PreferNewWindow,
+        settings::CliDefaultOpenBehavior::Classic => cli::OpenBehavior::Classic,
     }
 }
 
@@ -3176,6 +3180,114 @@ mod tests {
             "no prompt should be shown when setting already configured"
         );
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    async fn set_classic_cli_default_open_behavior(
+        app_state: &Arc<AppState>,
+        cx: &mut TestAppContext,
+    ) {
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                paths::config_dir(),
+                json!({
+                    "settings.json": r#"{"cli_default_open_behavior": "classic"}"#
+                }),
+            )
+            .await;
+
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.cli_default_open_behavior =
+                        Some(settings::CliDefaultOpenBehavior::Classic);
+                });
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn test_e2e_classic_setting_focuses_existing_window_for_project_root(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/project"), json!({ "file.txt": "content" }))
+            .await;
+
+        set_classic_cli_default_open_behavior(&app_state, cx).await;
+
+        open_workspace_file(path!("/project"), Default::default(), app_state.clone(), cx).await;
+        assert_eq!(cx.windows().len(), 1);
+
+        let (status, prompt_shown) = run_cli_with_zed_handler(
+            cx,
+            app_state,
+            make_cli_open_request(
+                vec![path!("/project").to_string()],
+                cli::OpenBehavior::Default,
+            ),
+            None,
+        );
+
+        assert_eq!(status, 0);
+        assert!(
+            !prompt_shown,
+            "no prompt should be shown when setting already configured"
+        );
+        assert_eq!(cx.windows().len(), 1);
+
+        let multi_workspace = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        multi_workspace
+            .read_with(cx, |multi_workspace, _| {
+                assert_eq!(
+                    multi_workspace.workspaces().count(),
+                    1,
+                    "the project root should reuse the existing workspace"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_e2e_classic_setting_opens_unmatched_directory_in_new_window(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/project"), json!({ "file.txt": "content" }))
+            .await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/other"), json!({ "file.txt": "content" }))
+            .await;
+
+        set_classic_cli_default_open_behavior(&app_state, cx).await;
+
+        open_workspace_file(path!("/project"), Default::default(), app_state.clone(), cx).await;
+        assert_eq!(cx.windows().len(), 1);
+
+        let (status, prompt_shown) = run_cli_with_zed_handler(
+            cx,
+            app_state,
+            make_cli_open_request(vec![path!("/other").to_string()], cli::OpenBehavior::Default),
+            None,
+        );
+
+        assert_eq!(status, 0);
+        assert!(
+            !prompt_shown,
+            "no prompt should be shown when setting already configured"
+        );
+        assert_eq!(cx.windows().len(), 2);
     }
 
     #[gpui::test]
