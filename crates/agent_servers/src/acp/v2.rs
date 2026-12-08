@@ -340,11 +340,9 @@ impl AcpV2Connection {
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let sessions = Rc::new(RefCell::new(HashMap::default()));
         let pending_session_updates = Rc::new(RefCell::new(PendingSessionUpdates::default()));
-        let auth_status = cx
-            .update(|cx| cx.has_flag::<AcpBetaFeatureFlag>())
-            .then(ConnectionAuthStatus::new);
+        let auth_status = ConnectionAuthStatus::new();
         let context = ClientContext {
-            auth_status: auth_status.as_ref().map(Rc::downgrade).unwrap_or_default(),
+            auth_status: Rc::downgrade(&auth_status),
             sessions: sessions.clone(),
             pending_session_updates: Some(pending_session_updates.clone()),
             session_list: Rc::new(RefCell::new(None)),
@@ -447,13 +445,12 @@ impl AcpV2Connection {
             runtime.borrow().is_some(),
             "Agent connection shut down during startup"
         );
-        let auth_status = auth_status.filter(|_| {
-            initialize_response
-                .capabilities
-                .auth
-                .as_ref()
-                .is_some_and(|auth| auth.status.is_some())
-        });
+        let auth_status = initialize_response
+            .capabilities
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.status.is_some())
+            .then_some(auth_status);
         let result = Self {
             id,
             connection,
@@ -1358,6 +1355,20 @@ impl AgentConnection for AcpV2Connection {
 
     fn agent_id(&self) -> AgentId {
         self.id.clone()
+    }
+
+    fn agent_display_name(&self) -> Option<&str> {
+        let info = &self.initialize_response.info;
+        let name = info
+            .title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&info.name);
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn protocol_version(&self) -> Option<ProtocolVersion> {
+        Some(self.initialize_response.protocol_version)
     }
 
     fn telemetry_id(&self) -> SharedString {
@@ -7888,7 +7899,7 @@ done
         cx: &mut TestAppContext,
     ) {
         let offered: acp::InitializeResponse = serde_json::from_value(json!({
-            "protocolVersion": 2, "info": {"name": "auth-agent", "version": "1",
+            "protocolVersion": 2, "info": {"name": "auth-agent", "title": "Auth Agent", "version": "1",
                 "_meta": {"scope": "info"}},
             "capabilities": {"session": {"_meta": {"scope": "session"}}, "_meta": {"scope": "caps"}},
             "authMethods": [
@@ -7901,6 +7912,8 @@ done
         })).expect("offered initialization");
         let harness = Harness::new(offered.clone(), cx).await.expect("connect v2");
         assert_eq!(harness.client.initialize_response(), &offered);
+        assert_eq!(harness.client.agent_display_name(), Some("Auth Agent"));
+        assert_eq!(harness.client.telemetry_id(), "auth-agent");
         assert!(
             harness.client.supports_logout(),
             "auth methods, not capabilities.auth, enable logout"
@@ -8199,6 +8212,7 @@ done
         )
         .capabilities(acp::AgentCapabilities::new().auth(acp::AgentAuthCapabilities::new()));
         let harness = Harness::new(offered, cx).await.expect("connect");
+        assert_eq!(harness.client.agent_display_name(), Some("agent"));
         assert!(!harness.client.supports_logout());
         let login = cx.update(|cx| {
             harness
