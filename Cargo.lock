@@ -14725,7 +14725,6 @@ dependencies = [
  "gpui",
  "heed",
  "log",
- "parking_lot",
  "paths",
  "serde",
  "serde_json",
