@@ -5545,16 +5545,13 @@ impl InputHandler for MarkdownInputHandler {
 mod tests {
     use super::*;
     use gpui::{
-        Background, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout,
-        Modifiers, NoopTextSystem, PlatformTextSystem, RenderGlyphParams, RenderImage, ScrollDelta,
-        ScrollEvent, Size, TestAppContext, TestDispatcher, TextRenderingMode, TouchPhase,
-        UpdateGlobal, VisualTestContext, size,
+        Background, Modifiers, RecordingTextSystem, RenderImage, ScrollDelta, ScrollEvent,
+        TestAppContext, TestDispatcher, TouchPhase, UpdateGlobal, VisualTestContext, size,
     };
     use language::{Language, LanguageConfig, LanguageMatcher};
-    use std::borrow::Cow;
     use std::cell::RefCell;
     use std::sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     };
 
@@ -8660,10 +8657,7 @@ mod tests {
 
     #[test]
     fn test_runs_differing_only_in_background_are_shaped_separately() {
-        let text_system = Arc::new(FontRunRecordingTextSystem {
-            text_system: NoopTextSystem,
-            shaped_lines: Mutex::default(),
-        });
+        let text_system = Arc::new(RecordingTextSystem::default());
         let mut cx = TestAppContext::build_with_text_system(
             TestDispatcher::new(0),
             None,
@@ -8689,16 +8683,18 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let shaped_lines = text_system
-            .shaped_lines
-            .lock()
-            .expect("shaped lines lock should not be poisoned");
-        let (_, font_run_lengths) = shaped_lines
+        let shaped_lines = text_system.shaped_lines();
+        let paragraph = shaped_lines
             .iter()
             .rev()
-            .find(|(text, _)| text == "afi b")
+            .find(|line| line.text == "afi b")
             .expect("paragraph should be shaped");
-        assert_eq!(font_run_lengths, &[1, 1, 3]);
+        let font_run_lengths = paragraph
+            .font_runs
+            .iter()
+            .map(|run| run.len)
+            .collect::<Vec<_>>();
+        assert_eq!(font_run_lengths, [1, 1, 3]);
     }
 
     #[gpui::test]
@@ -9618,78 +9614,6 @@ mod tests {
                     .expect("every preview heading level should set a font weight")
             })
         })
-    }
-
-    /// Records the font runs of every line it shapes, delegating everything else.
-    struct FontRunRecordingTextSystem {
-        text_system: NoopTextSystem,
-        shaped_lines: Mutex<Vec<(String, Vec<usize>)>>,
-    }
-
-    impl PlatformTextSystem for FontRunRecordingTextSystem {
-        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
-            self.text_system.add_fonts(fonts)
-        }
-
-        fn all_font_names(&self) -> Vec<String> {
-            self.text_system.all_font_names()
-        }
-
-        fn font_id(&self, descriptor: &Font) -> anyhow::Result<FontId> {
-            self.text_system.font_id(descriptor)
-        }
-
-        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-            self.text_system.font_metrics(font_id)
-        }
-
-        fn typographic_bounds(
-            &self,
-            font_id: FontId,
-            glyph_id: GlyphId,
-        ) -> anyhow::Result<Bounds<f32>> {
-            self.text_system.typographic_bounds(font_id, glyph_id)
-        }
-
-        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
-            self.text_system.advance(font_id, glyph_id)
-        }
-
-        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-            self.text_system.glyph_for_char(font_id, ch)
-        }
-
-        fn glyph_raster_bounds(
-            &self,
-            params: &RenderGlyphParams,
-        ) -> anyhow::Result<Bounds<DevicePixels>> {
-            self.text_system.glyph_raster_bounds(params)
-        }
-
-        fn rasterize_glyph(
-            &self,
-            params: &RenderGlyphParams,
-            raster_bounds: Bounds<DevicePixels>,
-        ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
-            self.text_system.rasterize_glyph(params, raster_bounds)
-        }
-
-        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-            self.shaped_lines
-                .lock()
-                .expect("shaped lines lock should not be poisoned")
-                .push((text.to_string(), runs.iter().map(|run| run.len).collect()));
-            self.text_system.layout_line(text, font_size, runs)
-        }
-
-        fn recommended_rendering_mode(
-            &self,
-            font_id: FontId,
-            font_size: Pixels,
-        ) -> TextRenderingMode {
-            self.text_system
-                .recommended_rendering_mode(font_id, font_size)
-        }
     }
 
     /// Renders a paragraph followed by a fenced code block at the given

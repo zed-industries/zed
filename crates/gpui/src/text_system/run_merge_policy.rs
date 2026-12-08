@@ -1131,7 +1131,7 @@ pub(super) fn can_merge_runs_at(text: &str, offset: usize, policy: &RunMergePoli
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text_system::font_resolution_tests::StubTextSystem;
+    use crate::RecordingTextSystem;
 
     #[test]
     fn opentype_table_analysis_splits_substitutions_and_merges_kerning_and_inert_pairs() {
@@ -1324,9 +1324,8 @@ mod tests {
         push_u16(&mut gsub, 8); // subtable offset relative to lookup
         gsub.extend_from_slice(&chained_subtable);
 
-        let mut platform = StubTextSystem::new();
-        platform.font_data = Some(plex_bytes);
-        platform.set_override_table(FontTableTag(*b"GSUB"), gsub);
+        let platform = RecordingTextSystem::default().with_font_data(plex_bytes);
+        platform.set_font_table_override(FontTableTag(*b"GSUB"), gsub);
 
         let policy = compute_run_merge_policy(&platform, FontId(1));
         assert!(matches!(policy, RunMergePolicy::ExactAsciiPairs(_)));
@@ -1339,8 +1338,7 @@ mod tests {
     #[test]
     fn policy_falls_back_to_none_for_legacy_mort_silf_and_unsupported_morx_versions() {
         let lilex = include_bytes!("../../../../assets/fonts/lilex/Lilex-Regular.ttf");
-        let mut platform = StubTextSystem::new();
-        platform.font_data = Some(lilex);
+        let platform = RecordingTextSystem::default().with_font_data(lilex);
         assert!(matches!(
             compute_run_merge_policy(&platform, FontId(1)),
             RunMergePolicy::ExactAsciiPairs(_)
@@ -1351,8 +1349,8 @@ mod tests {
             (FontTableTag(*b"Silf"), vec![0; 8]),
             (FontTableTag(*b"morx"), vec![0, 3, 0, 0, 0, 0, 0, 0]), // morx v3 unsupported by ttf-parser
         ] {
-            platform.clear_override_tables();
-            platform.set_override_table(tag, payload);
+            platform.clear_font_table_overrides();
+            platform.set_font_table_override(tag, payload);
             assert_eq!(
                 compute_run_merge_policy(&platform, FontId(1)),
                 RunMergePolicy::None,

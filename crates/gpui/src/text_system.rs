@@ -378,7 +378,7 @@ impl TextSystem {
     /// background executor. Missing entries are still populated on demand by
     /// the normal shaping path.
     pub fn prewarm_fonts(&self, fonts: &[Font]) {
-        let mut font_ids = SmallVec::<[FontId; 8]>::new();
+        let mut font_ids = Vec::with_capacity(fonts.len());
         for font in fonts {
             let font_id = self.resolve_font(font);
             if !font_ids.contains(&font_id) {
@@ -386,6 +386,9 @@ impl TextSystem {
             }
         }
         self.platform_text_system.prewarm_fonts(&font_ids);
+        for &font_id in &font_ids {
+            self.run_merge_policy(font_id);
+        }
     }
 
     /// Get the bounding box for the given font and font size.
@@ -1516,7 +1519,7 @@ pub fn font_name_with_fallbacks_shared<'a>(
 #[cfg(test)]
 pub(crate) mod font_resolution_tests {
     use super::*;
-    use crate::{NoopTextSystem, point, size};
+    use crate::{NoopTextSystem, RecordingTextSystem, point, size};
 
     #[test]
     fn caches_resolved_font_fallbacks() {
@@ -1663,87 +1666,6 @@ pub(crate) mod font_resolution_tests {
         assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
     }
 
-    pub(super) struct StubTextSystem {
-        last_layout_runs: Mutex<Vec<FontRun>>,
-        table_queries: AtomicUsize,
-        pub(super) font_data: Option<&'static [u8]>,
-        override_tables: Mutex<FxHashMap<FontTableTag, Vec<u8>>>,
-    }
-
-    impl StubTextSystem {
-        pub(super) fn new() -> Self {
-            Self {
-                last_layout_runs: Mutex::default(),
-                table_queries: AtomicUsize::new(0),
-                font_data: None,
-                override_tables: Mutex::default(),
-            }
-        }
-
-        pub(super) fn set_override_table(&self, tag: FontTableTag, data: Vec<u8>) {
-            self.override_tables.lock().insert(tag, data);
-        }
-
-        pub(super) fn clear_override_tables(&self) {
-            self.override_tables.lock().clear();
-        }
-    }
-
-    impl PlatformTextSystem for StubTextSystem {
-        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-            Ok(())
-        }
-        fn all_font_names(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn font_id(&self, _descriptor: &Font) -> Result<FontId> {
-            Ok(FontId(1))
-        }
-        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-            NoopTextSystem::new().font_metrics(font_id)
-        }
-        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
-            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
-        }
-        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
-            NoopTextSystem::new().advance(font_id, glyph_id)
-        }
-        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-            NoopTextSystem::new().glyph_for_char(font_id, ch)
-        }
-        fn font_table(&self, _font_id: FontId, tag: FontTableTag) -> Option<Vec<u8>> {
-            self.table_queries.fetch_add(1, Ordering::Relaxed);
-            if let Some(bytes) = self.override_tables.lock().get(&tag) {
-                return Some(bytes.clone());
-            }
-            ttf_parser::RawFace::parse(self.font_data?, 0)
-                .ok()?
-                .table(ttf_parser::Tag::from_bytes(&tag.0))
-                .map(|slice| slice.to_vec())
-        }
-        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-            NoopTextSystem::new().glyph_raster_bounds(params)
-        }
-        fn rasterize_glyph(
-            &self,
-            params: &RenderGlyphParams,
-            raster_bounds: Bounds<DevicePixels>,
-        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
-        }
-        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-            *self.last_layout_runs.lock() = runs.to_vec();
-            NoopTextSystem::new().layout_line(text, font_size, runs)
-        }
-        fn recommended_rendering_mode(
-            &self,
-            font_id: FontId,
-            font_size: Pixels,
-        ) -> TextRenderingMode {
-            NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
-        }
-    }
-
     #[test]
     fn coalesces_runs_and_caches_policy_across_font_sizes_and_windows() {
         let lilex = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
@@ -1759,67 +1681,41 @@ pub(crate) mod font_resolution_tests {
             })
             .collect();
 
-        let mut platform = StubTextSystem::new();
-        platform.font_data = Some(lilex);
-        let platform = Arc::new(platform);
+        let platform = Arc::new(RecordingTextSystem::default().with_font_data(lilex));
         let text_system = Arc::new(TextSystem::new(platform.clone()));
         let window_text_system = WindowTextSystem::new(text_system.clone());
-        let last_lens = |platform: &StubTextSystem| {
-            platform
-                .last_layout_runs
-                .lock()
-                .iter()
-                .map(|run| run.len)
-                .collect::<Vec<_>>()
-        };
 
         // `a | -` merges, `- | >` stays split (arrow ligature), `> | b | ' ' | c` merges.
         window_text_system.layout_line(text, px(14.), &runs, None);
-        assert_eq!(last_lens(&platform), vec![2, 4]);
-        let queries_after_first = platform.table_queries.load(Ordering::Relaxed);
+        assert_eq!(platform.last_font_run_lengths(), vec![2, 4]);
+        let queries_after_first = platform.font_table_queries();
         assert!(queries_after_first > 0);
 
         // Changing font size or using `shape_text` reuses the cached policy without re-reading tables.
         window_text_system
             .shape_text(text.into(), px(22.), &runs, None, None)
             .unwrap();
-        assert_eq!(last_lens(&platform), vec![2, 4]);
-        assert_eq!(
-            platform.table_queries.load(Ordering::Relaxed),
-            queries_after_first
-        );
+        assert_eq!(platform.last_font_run_lengths(), vec![2, 4]);
+        assert_eq!(platform.font_table_queries(), queries_after_first);
 
         // A second window sharing the TextSystem also reuses the shared policy cache.
         let second_window = WindowTextSystem::new(text_system.clone());
         second_window.layout_line(text, px(18.), &runs, None);
-        assert_eq!(last_lens(&platform), vec![2, 4]);
-        assert_eq!(
-            platform.table_queries.load(Ordering::Relaxed),
-            queries_after_first
-        );
+        assert_eq!(platform.last_font_run_lengths(), vec![2, 4]);
+        assert_eq!(platform.font_table_queries(), queries_after_first);
 
         // Adding fonts invalidates both the shared and per-window policy caches.
         text_system.add_fonts(Vec::new()).unwrap();
         window_text_system.layout_line(text, px(14.), &runs, None);
-        assert!(platform.table_queries.load(Ordering::Relaxed) > queries_after_first);
+        assert!(platform.font_table_queries() > queries_after_first);
     }
 
     #[test]
     fn background_color_changes_split_font_runs_only_at_interacting_pairs() {
         let lilex = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
-        let mut platform = StubTextSystem::new();
-        platform.font_data = Some(lilex);
-        let platform = Arc::new(platform);
+        let platform = Arc::new(RecordingTextSystem::default().with_font_data(lilex));
         let text_system = Arc::new(TextSystem::new(platform.clone()));
         let window_text_system = WindowTextSystem::new(text_system);
-        let last_lens = |platform: &StubTextSystem| {
-            platform
-                .last_layout_runs
-                .lock()
-                .iter()
-                .map(|run| run.len)
-                .collect::<Vec<_>>()
-        };
         let background_runs = |lens: &[(usize, Option<Hsla>)]| {
             lens.iter()
                 .map(|&(len, background_color)| TextRun {
@@ -1837,20 +1733,20 @@ pub(crate) mod font_resolution_tests {
         let text = "a->b";
         let runs = background_runs(&[(2, None), (1, Some(crate::red())), (1, None)]);
         window_text_system.layout_line(text, px(14.), &runs, None);
-        assert_eq!(last_lens(&platform), vec![2, 2]);
+        assert_eq!(platform.last_font_run_lengths(), vec![2, 2]);
         let wrapped = window_text_system
             .shape_text(text.into(), px(14.), &runs, None, None)
             .unwrap();
-        assert_eq!(last_lens(&platform), vec![2, 2]);
+        assert_eq!(platform.last_font_run_lengths(), vec![2, 2]);
         assert_eq!(wrapped[0].decoration_runs.len(), 3);
 
         // Without font tables (`RunMergePolicy::None`) a background change always splits.
-        let no_tables_platform = Arc::new(StubTextSystem::new());
+        let no_tables_platform = Arc::new(RecordingTextSystem::default());
         let no_tables_system =
             WindowTextSystem::new(Arc::new(TextSystem::new(no_tables_platform.clone())));
         let runs = background_runs(&[(2, None), (3, Some(crate::red()))]);
         no_tables_system.layout_line("hello", px(14.), &runs, None);
-        assert_eq!(last_lens(&no_tables_platform), vec![2, 3]);
+        assert_eq!(no_tables_platform.last_font_run_lengths(), vec![2, 3]);
     }
 }
 
