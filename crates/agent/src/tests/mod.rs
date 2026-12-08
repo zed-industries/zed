@@ -4462,7 +4462,7 @@ async fn test_building_request_with_pending_tools(cx: &mut TestAppContext) {
     // Ensure pending tools are skipped when building a request.
     let request = thread
         .read_with(cx, |thread, cx| {
-            thread.build_completion_request(CompletionIntent::EditFile, cx)
+            thread.build_completion_request(CompletionIntent::ToolResults, cx)
         })
         .unwrap();
     assert_eq!(

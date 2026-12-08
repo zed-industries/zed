@@ -113,9 +113,7 @@ pub fn stream_completion(
 
         CompletionIntent::Subagent
         | CompletionIntent::ToolResults
-        | CompletionIntent::ThreadSummarization
-        | CompletionIntent::CreateFile
-        | CompletionIntent::EditFile => false,
+        | CompletionIntent::ThreadSummarization => false,
     });
 
     if model.supports_messages() {
@@ -1031,8 +1029,6 @@ fn intent_to_chat_location(intent: Option<CompletionIntent>) -> ChatLocation {
         Some(CompletionIntent::ToolResults) => ChatLocation::Agent,
         Some(CompletionIntent::ThreadSummarization) => ChatLocation::Panel,
         Some(CompletionIntent::ThreadContextSummarization) => ChatLocation::Panel,
-        Some(CompletionIntent::CreateFile) => ChatLocation::Agent,
-        Some(CompletionIntent::EditFile) => ChatLocation::Agent,
         Some(CompletionIntent::InlineAssist) => ChatLocation::Editor,
         Some(CompletionIntent::TerminalInlineAssist) => ChatLocation::Terminal,
         Some(CompletionIntent::GenerateGitCommitMessage) => ChatLocation::Other,
