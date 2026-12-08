@@ -1297,7 +1297,10 @@ mod tests {
     use cli::CliResponse;
     use editor::Editor;
     use futures::poll;
-    use gpui::{AppContext as _, Focusable as _, TestAppContext, UpdateGlobal as _};
+    use gpui::{
+        AnyWindowHandle, AppContext as _, EntityId, FocusHandle, Focusable as _, TestAppContext,
+        UpdateGlobal as _,
+    };
     use language::LineEnding;
     use remote::SshConnectionOptions;
     use rope::Rope;
@@ -3748,5 +3751,395 @@ mod tests {
                 );
             })
             .expect("the window is open");
+    }
+
+    fn terminal_view_at(pane: &Entity<Pane>, index: usize, cx: &App) -> Entity<TerminalView> {
+        pane.read(cx)
+            .item_for_index(index)
+            .and_then(|item| item.downcast::<TerminalView>())
+            .expect("the tab is a terminal")
+    }
+
+    /// Each pane of `workspace`, in the center and in the terminal panel, with its active item.
+    fn active_item_of_each_pane(
+        workspace: &Entity<Workspace>,
+        cx: &App,
+    ) -> Vec<(EntityId, Option<EntityId>)> {
+        let workspace = workspace.read(cx);
+        let mut panes = workspace.panes().to_vec();
+        if let Some(terminal_panel) = workspace.panel::<TerminalPanel>(cx) {
+            panes.extend(terminal_panel.read(cx).panes().into_iter().cloned());
+        }
+        panes
+            .iter()
+            .map(|pane| {
+                let active_item = pane.read(cx).active_item().map(|item| item.item_id());
+                (pane.entity_id(), active_item)
+            })
+            .collect()
+    }
+
+    /// The active window and the focused element of each window.
+    fn window_focus_state(
+        cx: &mut TestAppContext,
+    ) -> (Option<AnyWindowHandle>, Vec<Option<FocusHandle>>) {
+        let focused_elements = cx
+            .windows()
+            .into_iter()
+            .map(|window| {
+                window
+                    .update(cx, |_, window, cx| window.focused(cx))
+                    .expect("the window is open")
+            })
+            .collect();
+        (cx.update(|cx| cx.active_window()), focused_elements)
+    }
+
+    /// Asks for the terminal of this test process, which runs in no terminal, and checks the
+    /// error response and that neither the active window nor the focus of any window moves.
+    fn assert_test_process_request_fails_without_moving_focus(
+        app_state: &Arc<AppState>,
+        cx: &mut TestAppContext,
+    ) {
+        let pid = std::process::id();
+        let state_before = window_focus_state(cx);
+
+        let responses = run_focus_terminal(app_state.clone(), pid, cx);
+        cx.run_until_parked();
+
+        let [
+            CliResponse::Stderr { message },
+            CliResponse::Exit { status: 1 },
+        ] = responses.as_slice()
+        else {
+            panic!("unexpected responses: {responses:?}");
+        };
+        assert!(
+            message.contains(&pid.to_string()),
+            "the error names pid {pid}: {message}"
+        );
+        assert_eq!(
+            window_focus_state(cx),
+            state_before,
+            "the active window and the focused elements stay as they were"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_focus_terminal_activates_center_terminal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let app_state = init_test(cx);
+        let fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
+
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                fixture.workspace.update(cx, |workspace, cx| {
+                    let working_directory = terminal_view::default_working_directory(workspace, cx);
+                    TerminalPanel::add_center_terminal(workspace, window, cx, |project, cx| {
+                        project.create_terminal_shell(working_directory, cx)
+                    })
+                })
+            })
+            .expect("the window is open")
+            .await
+            .expect("the center terminal starts");
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                fixture.workspace.update(cx, |workspace, cx| {
+                    Editor::new_in_workspace(workspace, window, cx)
+                })
+            })
+            .expect("the window is open")
+            .await
+            .expect("the editor opens");
+        cx.run_until_parked();
+
+        let center_pane = fixture
+            .workspace
+            .read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let (target_view, target_pid) = cx.update(|cx| {
+            let pane = center_pane.read(cx);
+            let target_view = pane
+                .items_of_type::<TerminalView>()
+                .next()
+                .expect("the center pane holds a terminal");
+            let target_index = pane
+                .index_for_item(&target_view)
+                .expect("the terminal is a tab of the center pane");
+            (target_view, shell_pid(&center_pane, target_index, cx))
+        });
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                let pane = center_pane.read(cx);
+                assert_eq!(pane.items_len(), 2, "the center pane holds two tabs");
+                assert!(
+                    pane.active_item()
+                        .and_then(|item| item.downcast::<Editor>())
+                        .is_some(),
+                    "the editor tab is in front of the terminal before the request"
+                );
+                assert!(
+                    !target_view.focus_handle(cx).is_focused(window),
+                    "the target terminal does not have the keyboard before the request"
+                );
+            })
+            .expect("the window is open");
+
+        let responses = run_focus_terminal(app_state.clone(), target_pid, cx);
+        cx.run_until_parked();
+
+        assert!(
+            matches!(responses.as_slice(), [CliResponse::Exit { status: 0 }]),
+            "unexpected responses: {responses:?}"
+        );
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                assert_eq!(
+                    center_pane
+                        .read(cx)
+                        .active_item()
+                        .map(|item| item.item_id()),
+                    Some(target_view.entity_id()),
+                    "the target terminal is the center pane's active item"
+                );
+                assert!(
+                    target_view.focus_handle(cx).is_focused(window),
+                    "the target terminal has the keyboard"
+                );
+            })
+            .expect("the window is open");
+    }
+
+    #[gpui::test]
+    async fn test_focus_terminal_activates_the_window_that_holds_the_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let app_state = init_test(cx);
+        let first_fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
+        let second_fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
+
+        for (this, other) in [
+            (&first_fixture, &second_fixture),
+            (&second_fixture, &first_fixture),
+        ] {
+            let target_pane = this.panes.first().expect("the fixture has terminal panes");
+            let target_view = cx.update(|cx| terminal_view_at(target_pane, 0, cx));
+            let target_pid = cx.update(|cx| shell_pid(target_pane, 0, cx));
+
+            other
+                .window
+                .update(cx, |_, window, _| window.activate_window())
+                .expect("the other window is open");
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|cx| cx.active_window()),
+                Some(AnyWindowHandle::from(other.window)),
+                "the other window is the active one before the request"
+            );
+            let target_focused_before = this
+                .window
+                .update(cx, |_, window, cx| {
+                    target_view.focus_handle(cx).is_focused(window)
+                })
+                .expect("the window is open");
+            assert!(
+                !target_focused_before,
+                "the target terminal does not have the keyboard before the request"
+            );
+            let other_active_items_before =
+                cx.update(|cx| active_item_of_each_pane(&other.workspace, cx));
+
+            let responses = run_focus_terminal(app_state.clone(), target_pid, cx);
+            cx.run_until_parked();
+
+            assert!(
+                matches!(responses.as_slice(), [CliResponse::Exit { status: 0 }]),
+                "unexpected responses: {responses:?}"
+            );
+            assert_eq!(
+                cx.update(|cx| cx.active_window()),
+                Some(AnyWindowHandle::from(this.window)),
+                "the window that holds the target becomes the active one"
+            );
+            let target_focused = this
+                .window
+                .update(cx, |_, window, cx| {
+                    target_view.focus_handle(cx).is_focused(window)
+                })
+                .expect("the window is open");
+            assert!(target_focused, "the target terminal has the keyboard");
+            assert_eq!(
+                cx.update(|cx| active_item_of_each_pane(&other.workspace, cx)),
+                other_active_items_before,
+                "no pane of the other window changes its active item"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_focus_terminal_shows_the_workspace_that_holds_the_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let app_state = init_test(cx);
+        let fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
+        let target_pane = fixture
+            .panes
+            .first()
+            .expect("the fixture has terminal panes");
+        let target_view = cx.update(|cx| terminal_view_at(target_pane, 0, cx));
+        let target_pid = cx.update(|cx| shell_pid(target_pane, 0, cx));
+
+        let shown_workspace = fixture
+            .window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.retain_active_workspace(cx);
+                let project = fixture.workspace.read(cx).project().clone();
+                let shown_workspace =
+                    cx.new(|cx| Workspace::new(None, project, app_state.clone(), window, cx));
+                multi_workspace.activate(shown_workspace.clone(), None, window, cx);
+                shown_workspace
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        fixture
+            .window
+            .update(cx, |multi_workspace, window, cx| {
+                assert_eq!(
+                    multi_workspace.workspaces().count(),
+                    2,
+                    "the window holds both workspaces"
+                );
+                assert_eq!(
+                    multi_workspace.workspace(),
+                    &shown_workspace,
+                    "the workspace without the target is shown before the request"
+                );
+                assert!(
+                    !target_view.focus_handle(cx).is_focused(window),
+                    "the target terminal does not have the keyboard before the request"
+                );
+            })
+            .expect("the window is open");
+
+        let responses = run_focus_terminal(app_state.clone(), target_pid, cx);
+        cx.run_until_parked();
+
+        assert!(
+            matches!(responses.as_slice(), [CliResponse::Exit { status: 0 }]),
+            "unexpected responses: {responses:?}"
+        );
+        fixture
+            .window
+            .update(cx, |multi_workspace, window, cx| {
+                assert_eq!(
+                    multi_workspace.workspace(),
+                    &fixture.workspace,
+                    "the workspace that holds the target is shown"
+                );
+                assert!(
+                    target_view.focus_handle(cx).is_focused(window),
+                    "the target terminal has the keyboard"
+                );
+            })
+            .expect("the window is open");
+    }
+
+    #[gpui::test]
+    async fn test_focus_terminal_reports_a_pid_without_a_terminal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/root"), json!({ "project": {} }))
+            .await;
+        open_workspace_file(
+            path!("/root/project"),
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let window_without_terminals = cx
+            .windows()
+            .first()
+            .and_then(|window| window.downcast::<MultiWorkspace>())
+            .expect("a workspace window opens");
+
+        window_without_terminals
+            .update(cx, |multi_workspace, window, cx| {
+                window.activate_window();
+                let center_focus_handle = multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .active_pane()
+                    .focus_handle(cx);
+                window.focus(&center_focus_handle, cx);
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        window_without_terminals
+            .update(cx, |multi_workspace, window, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .active_pane()
+                        .focus_handle(cx)
+                        .contains_focused(window, cx),
+                    "the center pane has the keyboard before the request"
+                );
+            })
+            .expect("the window is open");
+        assert_eq!(
+            cx.update(|cx| cx.active_window()),
+            Some(AnyWindowHandle::from(window_without_terminals)),
+            "the window without terminals is the active one before the request"
+        );
+        assert_test_process_request_fails_without_moving_focus(&app_state, cx);
+
+        // The window without terminals stays the active one, so a lookup that activated the
+        // window with terminals before finding no match would show.
+        let fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                let center_focus_handle = fixture.workspace.read(cx).active_pane().focus_handle(cx);
+                window.focus(&center_focus_handle, cx);
+            })
+            .expect("the window is open");
+        window_without_terminals
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("the window is open");
+        cx.run_until_parked();
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                assert!(
+                    fixture
+                        .workspace
+                        .read(cx)
+                        .active_pane()
+                        .focus_handle(cx)
+                        .contains_focused(window, cx),
+                    "the center pane of the window with terminals has the keyboard"
+                );
+            })
+            .expect("the window is open");
+        assert_eq!(
+            cx.update(|cx| cx.active_window()),
+            Some(AnyWindowHandle::from(window_without_terminals)),
+            "the window without terminals is the active one before the request"
+        );
+        assert_test_process_request_fails_without_moving_focus(&app_state, cx);
     }
 }
