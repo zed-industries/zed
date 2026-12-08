@@ -8,6 +8,7 @@
 mod dispatcher;
 pub mod display_link;
 pub mod keychain;
+mod main_thread;
 mod metal_atlas;
 pub mod metal_renderer;
 pub mod process_info;

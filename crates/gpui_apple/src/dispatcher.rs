@@ -49,10 +49,7 @@ impl PlatformDispatcher for AppleDispatcher {
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        let context = runnable.into_raw().as_ptr() as *mut c_void;
-        unsafe {
-            DispatchQueue::main().exec_async_f(context, trampoline);
-        }
+        crate::main_thread::dispatch(runnable);
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
@@ -192,7 +189,10 @@ fn set_audio_thread_priority() -> anyhow::Result<()> {
 extern "C" fn trampoline(context: *mut c_void) {
     let runnable =
         unsafe { Runnable::<RunnableMeta>::from_raw(NonNull::new_unchecked(context as *mut ())) };
+    run(runnable);
+}
 
+pub(crate) fn run(runnable: RunnableVariant) {
     let location = runnable.metadata().location;
     let spawned = runnable.metadata().spawned;
     gpui::profiler::update_running_task(spawned, location);
