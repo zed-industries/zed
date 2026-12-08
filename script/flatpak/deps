@@ -3,5 +3,5 @@ set -euo pipefail
 
 flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 
-runtime_version=23.08
+runtime_version=26.08
 flatpak --user install --runtime org.freedesktop.{Platform,Sdk,Sdk.Extension.rust-stable}//$runtime_version
