@@ -2003,6 +2003,431 @@ async fn test_real_fs_symlinked_file_outside_worktree_follows_replaced_target(
     }
 }
 
+#[gpui::test]
+async fn test_symlinked_file_outside_worktree_follows_replaced_intermediate_link(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "project": {
+                "a.txt": "",
+            },
+            "real": {
+                "v1": "v1",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(path!("/root/real/note").as_ref(), "v1".into())
+        .await
+        .unwrap();
+    fs.create_symlink(path!("/root/project/alias").as_ref(), "../real/note".into())
+        .await
+        .unwrap();
+
+    let tree = Worktree::local(
+        Path::new(path!("/root/project")),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+
+    let alias_entry = |cx: &mut TestAppContext| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("alias")).unwrap().clone()
+        })
+    };
+    assert_eq!(
+        alias_entry(cx).canonical_path.as_deref(),
+        Some(Path::new(path!("/root/real/v1")))
+    );
+
+    // Replace the intermediate link with a regular file.
+    fs.insert_file(path!("/root/real/note.tmp"), b"v2".to_vec())
+        .await;
+    fs.rename(
+        Path::new(path!("/root/real/note.tmp")),
+        Path::new(path!("/root/real/note")),
+        fs::RenameOptions {
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let note_inode = fs
+        .metadata(Path::new(path!("/root/real/note")))
+        .await
+        .unwrap()
+        .unwrap()
+        .inode;
+
+    wait_for_condition(cx, |cx| alias_entry(cx).inode == note_inode).await;
+    assert_eq!(
+        alias_entry(cx).canonical_path.as_deref(),
+        Some(Path::new(path!("/root/real/note")))
+    );
+}
+
+#[gpui::test]
+async fn test_symlinked_file_outside_worktree_keeps_git_events(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root/repo"),
+        json!({
+            ".git": {
+                "refs": {
+                    "heads": {
+                        "main": "sha-1",
+                    },
+                },
+            },
+            "sub": {
+                "a.txt": "",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(
+        path!("/root/repo/sub/revision").as_ref(),
+        "../.git/refs/heads/main".into(),
+    )
+    .await
+    .unwrap();
+
+    let tree = Worktree::local(
+        Path::new(path!("/root/repo/sub")),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    cx.run_until_parked();
+    tree.read_with(cx, |tree, _| {
+        assert!(
+            tree.entry_for_path(rel_path("revision"))
+                .unwrap()
+                .is_external
+        );
+    });
+
+    let repo_update_count: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+    tree.update(cx, {
+        let repo_update_count = repo_update_count.clone();
+        |_, cx| {
+            cx.subscribe(&cx.entity(), move |_, _, event, _| {
+                if matches!(event, Event::UpdatedGitRepositories(_)) {
+                    repo_update_count.set(repo_update_count.get() + 1);
+                }
+            })
+            .detach();
+        }
+    });
+
+    fs.emit_fs_event(
+        path!("/root/repo/.git/refs/heads/main"),
+        Some(PathEventKind::Changed),
+    );
+    cx.run_until_parked();
+    assert!(
+        repo_update_count.get() > 0,
+        "a ref update should still reach git when a symlink in the worktree points at it"
+    );
+}
+
+#[gpui::test]
+async fn test_symlinked_file_and_directory_outside_worktree_both_get_updates(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "project": {
+                "a.txt": "",
+            },
+            "outside": {
+                "note.md": "1",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(
+        path!("/root/project/directory").as_ref(),
+        path!("/root/outside").into(),
+    )
+    .await
+    .unwrap();
+    fs.create_symlink(
+        path!("/root/project/alias.md").as_ref(),
+        path!("/root/outside/note.md").into(),
+    )
+    .await
+    .unwrap();
+
+    let tree = Worktree::local(
+        Path::new(path!("/root/project")),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.read_with(cx, |tree, _| {
+        tree.as_local()
+            .unwrap()
+            .refresh_entries_for_paths(vec![rel_path("directory").into()])
+    })
+    .recv()
+    .await;
+
+    let size_of = |path: &'static str, cx: &mut TestAppContext| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path(path)).map(|entry| entry.size)
+        })
+    };
+    assert_eq!(size_of("alias.md", cx), Some(1));
+    assert_eq!(size_of("directory/note.md", cx), Some(1));
+
+    fs.write(Path::new(path!("/root/outside/note.md")), b"12345678901")
+        .await
+        .unwrap();
+    wait_for_condition(cx, |cx| {
+        size_of("alias.md", cx) == Some(11) && size_of("directory/note.md", cx) == Some(11)
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn test_symlinked_file_outside_worktree_releases_watch_with_last_symlink(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/work"),
+        json!({
+            "project": {
+                "a.txt": "",
+            },
+            "real": {
+                "note": "note",
+            },
+        }),
+    )
+    .await;
+    for alias in [path!("/work/project/first"), path!("/work/project/second")] {
+        fs.create_symlink(alias.as_ref(), path!("/work/real/note").into())
+            .await
+            .unwrap();
+    }
+
+    let tree = Worktree::local(
+        Path::new(path!("/work/project")),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    cx.run_until_parked();
+
+    let target = PathBuf::from(path!("/work/real/note"));
+    assert!(fs.registered_watch_paths().contains(&target));
+
+    fs.remove_file(Path::new(path!("/work/project/first")), Default::default())
+        .await
+        .unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("first")).is_none()
+        })
+    })
+    .await;
+    assert!(
+        fs.registered_watch_paths().contains(&target),
+        "the target is still watched while another symlink points at it"
+    );
+
+    // The remaining symlink still follows its target.
+    fs.write(&target, b"note 2").await.unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("second")).unwrap().size == 6
+        })
+    })
+    .await;
+
+    fs.remove_file(Path::new(path!("/work/project/second")), Default::default())
+        .await
+        .unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("second")).is_none()
+        })
+    })
+    .await;
+    assert!(
+        !fs.registered_watch_paths().contains(&target),
+        "the target is no longer watched once its last symlink is gone"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+async fn test_real_fs_symlinked_file_outside_worktree_rearms_watch_on_new_inode(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    cx.executor().allow_parking();
+    init_test(cx);
+
+    let temp_root = TempTree::new(json!({
+        "project": {
+            "a.txt": "",
+        },
+        "real": {
+            "note.md": "v1",
+        },
+    }));
+    std::os::unix::fs::symlink("../real/note.md", temp_root.path().join("project/note.md"))
+        .unwrap();
+
+    let tree = Worktree::local(
+        temp_root.path().join("project").as_path(),
+        true,
+        RealFs::new(None, cx.executor()),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.flush_fs_events(cx).await;
+
+    let target = temp_root.path().join("real/note.md");
+    // A backup hard link keeps the old inode alive, so replacing the target
+    // only delivers IN_ATTRIB to the watch on the old inode.
+    std::fs::hard_link(&target, temp_root.path().join("real/note.md.bak")).unwrap();
+    let temp = temp_root.path().join("real/note.tmp");
+    std::fs::write(&temp, "v2").unwrap();
+    std::fs::rename(&temp, &target).unwrap();
+    let new_inode = std::fs::metadata(&target).unwrap().ino();
+    wait_for_real_fs_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("note.md")).unwrap().inode == new_inode
+        })
+    })
+    .await;
+
+    // A later in-place write to the replacement must still be seen.
+    std::fs::write(&target, "a longer v3").unwrap();
+    wait_for_real_fs_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("note.md")).unwrap().size == 11
+        })
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+async fn test_real_fs_symlinked_file_outside_worktree_follows_replaced_intermediate_link(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    cx.executor().allow_parking();
+    init_test(cx);
+
+    let temp_root = TempTree::new(json!({
+        "project": {
+            "a.txt": "",
+        },
+        "real": {
+            "v1": "v1",
+        },
+    }));
+    std::os::unix::fs::symlink("v1", temp_root.path().join("real/note")).unwrap();
+    std::os::unix::fs::symlink("../real/note", temp_root.path().join("project/alias")).unwrap();
+
+    let tree = Worktree::local(
+        temp_root.path().join("project").as_path(),
+        true,
+        RealFs::new(None, cx.executor()),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.flush_fs_events(cx).await;
+
+    let note = temp_root.path().join("real/note");
+    let temp = temp_root.path().join("real/note.tmp");
+    std::fs::write(&temp, "v2").unwrap();
+    std::fs::rename(&temp, &note).unwrap();
+    let note_inode = std::fs::symlink_metadata(&note).unwrap().ino();
+    wait_for_real_fs_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("alias")).unwrap().inode == note_inode
+        })
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_real_fs_condition(
+    cx: &mut TestAppContext,
+    mut condition: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    for _ in 0..200 {
+        cx.executor().run_until_parked();
+        if condition(cx) {
+            return;
+        }
+        cx.background_executor
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    panic!("timed out waiting for test condition");
+}
+
 #[cfg(target_os = "macos")]
 #[gpui::test]
 async fn test_renaming_case_only(cx: &mut TestAppContext) {

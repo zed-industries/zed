@@ -280,6 +280,13 @@ pub struct LocalSnapshot {
 struct BackgroundScannerState {
     snapshot: LocalSnapshot,
     symlink_paths_by_target: HashMap<Arc<Path>, SmallVec<[Arc<RelPath>; 1]>>,
+    /// Symlinked files whose targets are outside of the worktree, by their path
+    /// in the worktree. The worktree's own watches don't see their targets.
+    external_file_symlinks: HashMap<Arc<RelPath>, ExternalFileSymlink>,
+    /// The symlinks in `external_file_symlinks` that resolve through each path.
+    file_symlink_paths_by_resolved_path: HashMap<Arc<Path>, SmallVec<[Arc<RelPath>; 1]>>,
+    /// How many symlinks in `external_file_symlinks` need each watched path.
+    external_file_symlink_watch_counts: HashMap<Arc<Path>, usize>,
     scanned_dirs: HashSet<ProjectEntryId>,
     watched_dir_abs_paths_by_entry_id: HashMap<ProjectEntryId, Arc<Path>>,
     path_prefixes_to_scan: HashSet<Arc<RelPath>>,
@@ -288,6 +295,15 @@ struct BackgroundScannerState {
     changed_paths: Vec<Arc<RelPath>>,
     prev_snapshot: Snapshot,
     scanning_enabled: bool,
+}
+
+struct ExternalFileSymlink {
+    /// Every path the symlink resolves through after its own, ending at its target.
+    resolved_paths: SmallVec<[Arc<Path>; 2]>,
+    watched_paths: SmallVec<[Arc<Path>; 2]>,
+    /// The inode of the target when its watch was installed. On Linux a watch on
+    /// a file stays on the old inode when the file is replaced.
+    target_inode: u64,
 }
 
 /// The entries that were removed from the snapshot as part of the current
@@ -1407,6 +1423,9 @@ impl LocalWorktree {
                         prev_snapshot: snapshot.snapshot.clone(),
                         snapshot,
                         symlink_paths_by_target: Default::default(),
+                        external_file_symlinks: Default::default(),
+                        file_symlink_paths_by_resolved_path: Default::default(),
+                        external_file_symlink_watch_counts: Default::default(),
                         scanned_dirs: Default::default(),
                         watched_dir_abs_paths_by_entry_id: Default::default(),
                         scanning_enabled,
@@ -3416,24 +3435,171 @@ impl BackgroundScannerState {
         entry
     }
 
-    /// The worktree's watches don't cover the target of a symlinked file that
-    /// points outside of the worktree. Watch the target and map its events back
-    /// to the symlink, the same way as for symlinked directories.
+    /// Records which paths outside of the worktree an external file symlink
+    /// resolves through, and watches them, so that changes to its target, or
+    /// to any link on the way to it, are mapped back to the symlink.
     ///
-    /// This runs again whenever the symlink is reloaded, which re-registers a
-    /// watch that went stale because the target was replaced by a new file.
-    fn watch_external_symlinked_file(&mut self, entry: &Entry, watcher: &dyn Watcher) {
-        if entry.is_dir() || !entry.is_external {
-            return;
-        }
-        let Some(target) = entry.canonical_path.clone() else {
+    /// `resolved` is `None` when the entry at `path` isn't such a symlink
+    /// (anymore), which releases what was registered for it.
+    fn update_external_file_symlink(
+        &mut self,
+        path: &Arc<RelPath>,
+        resolved: Option<(SmallVec<[Arc<Path>; 2]>, u64)>,
+        root_canonical_path: &Path,
+        watcher: &dyn Watcher,
+    ) {
+        let old = self.external_file_symlinks.remove(path);
+        let Some((resolved_paths, target_inode)) = resolved.filter(|(paths, _)| !paths.is_empty())
+        else {
+            if let Some(old) = old {
+                self.release_external_file_symlink(path, old, watcher);
+            }
             return;
         };
-        watcher.add(&target).log_err();
-        let paths = self.symlink_paths_by_target.entry(target).or_default();
-        if !paths.contains(&entry.path) {
-            paths.push(entry.path.clone());
+
+        // Watch the target itself, and the directory of every intermediate
+        // link, since replacing a link isn't reported to a watch on its target.
+        let mut watched_paths = SmallVec::<[Arc<Path>; 2]>::new();
+        for (ix, resolved_path) in resolved_paths.iter().enumerate() {
+            let watched_path = if ix + 1 == resolved_paths.len() {
+                resolved_path.clone()
+            } else if let Some(parent) = resolved_path.parent() {
+                Arc::from(parent)
+            } else {
+                continue;
+            };
+            if !watched_path.starts_with(root_canonical_path)
+                && !watched_paths.contains(&watched_path)
+            {
+                watched_paths.push(watched_path);
+            }
         }
+
+        // Register the new paths before releasing the old ones, so that a watch
+        // shared by both is never removed in between.
+        for watched_path in &watched_paths {
+            *self
+                .external_file_symlink_watch_counts
+                .entry(watched_path.clone())
+                .or_default() += 1;
+            // Adding a registered path again re-installs it if it went stale.
+            watcher.add(watched_path).log_err();
+        }
+        if let Some(old) = &old
+            && old.resolved_paths.last() == resolved_paths.last()
+            && old.target_inode != target_inode
+            && let Some(target) = resolved_paths.last()
+            && watched_paths.contains(target)
+        {
+            // The target was replaced. When the old file still has another
+            // hard link, Linux only reports IN_ATTRIB for it, which doesn't mark
+            // the watch as stale, so move the watch to the new file explicitly.
+            watcher.remove(target).log_err();
+            watcher.add(target).log_err();
+        }
+        for resolved_path in &resolved_paths {
+            let symlink_paths = self
+                .file_symlink_paths_by_resolved_path
+                .entry(resolved_path.clone())
+                .or_default();
+            if !symlink_paths.contains(path) {
+                symlink_paths.push(path.clone());
+            }
+        }
+        self.external_file_symlinks.insert(
+            path.clone(),
+            ExternalFileSymlink {
+                resolved_paths,
+                watched_paths,
+                target_inode,
+            },
+        );
+        if let Some(old) = old {
+            self.release_external_file_symlink(path, old, watcher);
+        }
+    }
+
+    /// Releases what was registered for an external file symlink. A watch
+    /// shared with other symlinks stays until the last one of them is gone.
+    fn release_external_file_symlink(
+        &mut self,
+        path: &Arc<RelPath>,
+        symlink: ExternalFileSymlink,
+        watcher: &dyn Watcher,
+    ) {
+        let still_resolves_through = |resolved_path: &Arc<Path>, this: &Self| {
+            this.external_file_symlinks
+                .get(path)
+                .is_some_and(|symlink| symlink.resolved_paths.contains(resolved_path))
+        };
+        for resolved_path in &symlink.resolved_paths {
+            if still_resolves_through(resolved_path, self) {
+                continue;
+            }
+            if let Some(symlink_paths) = self
+                .file_symlink_paths_by_resolved_path
+                .get_mut(resolved_path)
+            {
+                symlink_paths.retain(|symlink_path| symlink_path != path);
+                if symlink_paths.is_empty() {
+                    self.file_symlink_paths_by_resolved_path
+                        .remove(resolved_path);
+                }
+            }
+        }
+
+        let mut removed_any_watch = false;
+        for watched_path in &symlink.watched_paths {
+            let Some(count) = self
+                .external_file_symlink_watch_counts
+                .get_mut(watched_path)
+            else {
+                continue;
+            };
+            *count -= 1;
+            if *count > 0 {
+                continue;
+            }
+            self.external_file_symlink_watch_counts.remove(watched_path);
+            if !self.is_watched_for_worktree(watched_path) {
+                watcher.remove(watched_path).log_err();
+                removed_any_watch = true;
+            }
+        }
+
+        // On recursive watchers, a remaining path may have been served by the
+        // watch on a directory that was just removed.
+        if removed_any_watch {
+            for watched_path in self.external_file_symlink_watch_counts.keys() {
+                watcher.add(watched_path).log_err();
+            }
+        }
+    }
+
+    fn release_external_file_symlinks_under(&mut self, path: &RelPath, watcher: &dyn Watcher) {
+        let symlink_paths = self
+            .external_file_symlinks
+            .keys()
+            .filter(|symlink_path| symlink_path.starts_with(path))
+            .cloned()
+            .collect::<Vec<_>>();
+        for symlink_path in symlink_paths {
+            if let Some(symlink) = self.external_file_symlinks.remove(&symlink_path) {
+                self.release_external_file_symlink(&symlink_path, symlink, watcher);
+            }
+        }
+    }
+
+    /// Whether the worktree watches `abs_path` for reasons other than external
+    /// file symlinks.
+    fn is_watched_for_worktree(&self, abs_path: &Path) -> bool {
+        self.snapshot
+            .external_canonical_to_relative
+            .contains_key(abs_path)
+            || self.snapshot.git_repositories.values().any(|repository| {
+                repository.common_dir_abs_path.as_ref() == abs_path
+                    || repository.repository_dir_abs_path.as_ref() == abs_path
+            })
     }
 
     fn populate_dir(
@@ -3556,6 +3722,8 @@ impl BackgroundScannerState {
                     true
                 }
             });
+
+        self.release_external_file_symlinks_under(path, watcher);
     }
 
     fn remove_path_from_snapshot(
@@ -4214,6 +4382,34 @@ pub struct UpdatedGitRepository {
 }
 
 pub type UpdatedEntriesSet = Arc<[(Arc<RelPath>, ProjectEntryId, PathChange)]>;
+/// The paths that the symlink at `abs_path` resolves through, link by link,
+/// ending at its target. Each path has its parent directory canonicalized, but
+/// not its last component, which may be a link itself.
+async fn resolve_symlink(fs: &dyn Fs, abs_path: &Path) -> SmallVec<[Arc<Path>; 2]> {
+    const MAX_LINKS: usize = 40;
+
+    let mut resolved_paths = SmallVec::new();
+    let mut current = abs_path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let Ok(link_target) = fs.read_link(&current).await else {
+            break;
+        };
+        let Some(link_dir) = current.parent() else {
+            break;
+        };
+        let next = link_dir.join(link_target);
+        let (Some(next_dir), Some(next_name)) = (next.parent(), next.file_name()) else {
+            break;
+        };
+        let Ok(next_dir) = fs.canonicalize(next_dir).await else {
+            break;
+        };
+        current = next_dir.join(next_name);
+        resolved_paths.push(Arc::from(current.as_path()));
+    }
+    resolved_paths
+}
+
 pub type UpdatedGitRepositoriesSet = Arc<[UpdatedGitRepository]>;
 
 #[derive(Clone, Debug)]
@@ -4695,6 +4891,9 @@ impl BackgroundScanner {
                     self.watcher.add(target).log_err();
                 }
             }
+            for watched_path in state.external_file_symlink_watch_counts.keys() {
+                self.watcher.add(watched_path).log_err();
+            }
             for repo in state.snapshot.git_repositories.values() {
                 if !repo
                     .common_dir_abs_path
@@ -4895,13 +5094,33 @@ impl BackgroundScanner {
         root_canonical_path: &SanitizedPath,
         mut events: Vec<PathEvent>,
     ) -> Vec<PathEvent> {
-        if state.symlink_paths_by_target.is_empty() {
+        if state.symlink_paths_by_target.is_empty()
+            && state.file_symlink_paths_by_resolved_path.is_empty()
+        {
             return events;
         }
         let mut mapped_events = Vec::new();
 
         events.retain(|event| {
             let abs_path = SanitizedPath::new(&event.path);
+
+            // Every external file symlink that resolves through this path gets
+            // the event. The original event is kept, since it may matter on its
+            // own, e.g. for a Git ref, and a directory symlink to its directory
+            // may map it too.
+            if let Some(symlink_paths) = state
+                .file_symlink_paths_by_resolved_path
+                .get(abs_path.as_path())
+            {
+                for symlink_path in symlink_paths {
+                    mapped_events.push(PathEvent {
+                        path: root_canonical_path
+                            .as_path()
+                            .join(symlink_path.as_std_path()),
+                        kind: event.kind,
+                    });
+                }
+            }
 
             let mut best_match: Option<(&Arc<Path>, &SmallVec<[Arc<RelPath>; 1]>)> = None;
             let mut best_depth = 0;
@@ -5814,6 +6033,18 @@ impl BackgroundScanner {
             new_entries.push(child_entry);
         }
 
+        let mut resolved_file_symlinks = Vec::new();
+        for entry in &new_entries {
+            if entry.is_external && !entry.is_dir() && entry.canonical_path.is_some() {
+                let resolved_paths = resolve_symlink(
+                    self.fs.as_ref(),
+                    &root_abs_path.join(entry.path.as_std_path()),
+                )
+                .await;
+                resolved_file_symlinks.push((entry.path.clone(), (resolved_paths, entry.inode)));
+            }
+        }
+
         let mut state = self.state.lock().await;
         // Ids are only reused from removed entries and from children loaded
         // earlier. The initial scan has neither, so it skips the lookups.
@@ -5845,8 +6076,31 @@ impl BackgroundScanner {
             }
         }
 
-        for entry in &new_entries {
-            state.watch_external_symlinked_file(entry, self.watcher.as_ref());
+        let stale_file_symlinks = state
+            .external_file_symlinks
+            .keys()
+            .filter(|path| {
+                path.parent() == Some(job.path.as_ref())
+                    && !resolved_file_symlinks
+                        .iter()
+                        .any(|(symlink_path, _)| symlink_path == *path)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(root_canonical_path) = &root_canonical_path {
+            for (path, resolved) in resolved_file_symlinks {
+                state.update_external_file_symlink(
+                    &path,
+                    Some(resolved),
+                    root_canonical_path,
+                    self.watcher.as_ref(),
+                );
+            }
+        }
+        for path in stale_file_symlinks {
+            if let Some(symlink) = state.external_file_symlinks.remove(&path) {
+                state.release_external_file_symlink(&path, symlink, self.watcher.as_ref());
+            }
         }
         state.populate_dir(job.path.clone(), new_entries, new_ignore);
 
@@ -5953,6 +6207,15 @@ impl BackgroundScanner {
                     fs_entry.is_always_included =
                         self.settings.is_path_always_included(path, is_dir);
                     fs_entry.is_hidden = self.settings.is_path_hidden(path);
+                    let resolved_file_symlink =
+                        if fs_entry.is_external && !is_dir && fs_entry.canonical_path.is_some() {
+                            Some((
+                                resolve_symlink(self.fs.as_ref(), &abs_path).await,
+                                fs_entry.inode,
+                            ))
+                        } else {
+                            None
+                        };
 
                     if let (Some(scan_queue_tx), true) = (&scan_queue_tx, is_dir) {
                         if self.should_scan_directory(
@@ -5979,7 +6242,12 @@ impl BackgroundScanner {
                     state
                         .insert_entry(fs_entry.clone(), self.fs.as_ref(), self.watcher.as_ref())
                         .await;
-                    state.watch_external_symlinked_file(&fs_entry, self.watcher.as_ref());
+                    state.update_external_file_symlink(
+                        path,
+                        resolved_file_symlink,
+                        root_canonical_path.as_path(),
+                        self.watcher.as_ref(),
+                    );
 
                     if path.is_empty()
                         && let Some((ignores, exclude, repo)) = new_ancestor_repo.take()
@@ -8077,6 +8345,9 @@ mod tests {
                         snapshot: tree.snapshot.clone(),
                         prev_snapshot: tree.snapshot.snapshot.clone(),
                         symlink_paths_by_target: HashMap::default(),
+                        external_file_symlinks: HashMap::default(),
+                        file_symlink_paths_by_resolved_path: HashMap::default(),
+                        external_file_symlink_watch_counts: HashMap::default(),
                         scanned_dirs: HashSet::default(),
                         watched_dir_abs_paths_by_entry_id: HashMap::default(),
                         path_prefixes_to_scan: HashSet::default(),
