@@ -116,6 +116,8 @@ zed --focus-terminal $$
 
 Zed looks up the PID on the machine where Zed is running.
 
+If Zed is not running, it is started first.
+
 Exits with status 1 when no open terminal runs the process.
 
 ### `--foreground`
