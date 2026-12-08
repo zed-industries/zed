@@ -13,7 +13,7 @@ use image::{ImageError, ImageFormat};
 use scheduler::Instant;
 use std::{
     fs,
-    io::{self},
+    io::{self, Read as _},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     str::FromStr,
@@ -26,6 +26,8 @@ use super::{Stateful, StatefulInteractiveElement};
 
 /// The delay before showing the loading state.
 pub const LOADING_DELAY: Duration = Duration::from_millis(200);
+
+const MAX_LOCAL_IMAGE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 
 /// A type alias to the resource loader that the `img()` element uses.
 ///
@@ -619,7 +621,7 @@ impl Asset for ImageAssetLoader {
         let asset_source = cx.asset_source().clone();
         async move {
             let bytes = match source.clone() {
-                Resource::Path(uri) => fs::read(uri.as_ref())?,
+                Resource::Path(path) => read_local_image(&path, MAX_LOCAL_IMAGE_BYTES)?,
                 Resource::Uri(uri) => {
                     use anyhow::Context as _;
                     use futures::AsyncReadExt as _;
@@ -669,6 +671,47 @@ impl Asset for ImageAssetLoader {
             }
         }
     }
+}
+
+fn read_local_image(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ImageCacheError> {
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!(
+                "image file {} exceeds the limit of {max_bytes} bytes",
+                path.display()
+            ),
+        )
+    };
+
+    // Opening a named pipe can block forever, so check the file type first.
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("image path {} is not a regular file", path.display()),
+        )
+        .into());
+    }
+    if metadata.len() > max_bytes {
+        return Err(too_large().into());
+    }
+
+    // The file can grow after the metadata check, so cap the read too.
+    let file = fs::File::open(path)?;
+    let bytes = read_at_most(file, max_bytes, metadata.len() as usize)?.ok_or_else(too_large)?;
+    Ok(bytes)
+}
+
+/// Returns `None` if `reader` holds more than `max_bytes`. Reads at most one byte past the limit.
+fn read_at_most(
+    reader: impl io::Read,
+    max_bytes: u64,
+    capacity: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::with_capacity(capacity);
+    reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= max_bytes).then_some(bytes))
 }
 
 /// An error that can occur when interacting with the image cache.
@@ -906,5 +949,71 @@ mod tests {
                 .id(TEST_IMG_ID)
                 .into_any_element()
         });
+    }
+
+    const CRATE_MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+
+    fn io_error_kind(result: Result<Vec<u8>, ImageCacheError>) -> io::ErrorKind {
+        match result {
+            Err(ImageCacheError::Io(error)) => error.kind(),
+            other => panic!("expected an IO error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_image_within_limit_is_read() {
+        let path = Path::new(CRATE_MANIFEST_PATH);
+        let length = fs::metadata(path).expect("manifest should exist").len();
+        let bytes = read_local_image(path, length).expect("file at the limit should be read");
+        assert_eq!(bytes.len() as u64, length);
+    }
+
+    #[test]
+    fn local_image_over_limit_is_rejected() {
+        let path = Path::new(CRATE_MANIFEST_PATH);
+        let length = fs::metadata(path).expect("manifest should exist").len();
+        assert_eq!(
+            io_error_kind(read_local_image(path, length - 1)),
+            io::ErrorKind::FileTooLarge
+        );
+    }
+
+    struct UnreadableReader;
+
+    impl io::Read for UnreadableReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("reader should not be read")
+        }
+    }
+
+    #[test]
+    fn local_read_stops_one_byte_past_the_limit() {
+        let at_limit = io::Cursor::new(vec![0; 16]);
+        let bytes = read_at_most(at_limit, 16, 0).expect("read should succeed");
+        assert_eq!(bytes.map(|bytes| bytes.len()), Some(16));
+
+        let over_limit = io::Cursor::new(vec![0; 17]).chain(UnreadableReader);
+        let bytes = read_at_most(over_limit, 16, 0).expect("read should succeed");
+        assert!(bytes.is_none());
+    }
+
+    #[test]
+    fn local_image_must_be_a_regular_file() {
+        assert_eq!(
+            io_error_kind(read_local_image(
+                Path::new(env!("CARGO_MANIFEST_DIR")),
+                MAX_LOCAL_IMAGE_BYTES
+            )),
+            io::ErrorKind::InvalidInput
+        );
+
+        #[cfg(unix)]
+        assert_eq!(
+            io_error_kind(read_local_image(
+                Path::new("/dev/zero"),
+                MAX_LOCAL_IMAGE_BYTES
+            )),
+            io::ErrorKind::InvalidInput
+        );
     }
 }
