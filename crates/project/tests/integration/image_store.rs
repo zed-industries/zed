@@ -1,5 +1,5 @@
 use fs::FakeFs;
-use gpui::TestAppContext;
+use gpui::{AppContext as _, TestAppContext};
 use project::Project;
 use project::ProjectPath;
 use project::image_store::*;
@@ -168,4 +168,72 @@ async fn test_open_svg_image_by_contents(cx: &mut TestAppContext) {
             .await;
         assert!(result.is_err(), "{image_path}");
     }
+}
+
+struct ImageSourceView {
+    source: gpui::ImageSource,
+}
+
+impl gpui::Render for ImageSourceView {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::img(self.source.clone())
+    }
+}
+
+#[gpui::test]
+async fn test_project_image_source_follows_file_changes(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/root", json!({ "image.ppm": "P3\n1 1\n255\n255 0 0\n" }))
+        .await;
+    let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+    let worktree_id = cx.update(|cx| project.read(cx).worktrees(cx).next().unwrap().read(cx).id());
+
+    let project_images = cx.new(|_| ProjectImages::new(project.downgrade()));
+    let gpui::ImageSource::Custom(load_image) = ProjectImages::image_source(
+        &project_images,
+        ProjectPath {
+            worktree_id,
+            path: rel_path("image.ppm").into(),
+        },
+    ) else {
+        panic!("expected a project-backed image source");
+    };
+    let rendered_bytes = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let source = gpui::ImageSource::from({
+        let rendered_bytes = rendered_bytes.clone();
+        move |window: &mut gpui::Window, cx: &mut gpui::App| {
+            let result = load_image(window, cx);
+            if let Some(Ok(image)) = &result {
+                *rendered_bytes.lock().unwrap() = image.as_bytes(0).map(ToOwned::to_owned);
+            }
+            result
+        }
+    });
+    let (view, cx) = cx.add_window_view(|_, _| ImageSourceView { source });
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        for _ in 0..2 {
+            cx.draw(
+                Default::default(),
+                gpui::size(gpui::px(10.), gpui::px(10.)),
+                {
+                    let view = view.clone();
+                    move |_, _| gpui::IntoElement::into_any_element(view)
+                },
+            );
+            cx.run_until_parked();
+        }
+        rendered_bytes.lock().unwrap().clone()
+    };
+
+    assert_eq!(draw(cx), Some(vec![0, 0, 255, 255]));
+
+    fs.insert_file("/root/image.ppm", b"P3\n1 1\n255\n0 0 255\n".to_vec())
+        .await;
+    cx.run_until_parked();
+    assert_eq!(draw(cx), Some(vec![255, 0, 0, 255]));
 }

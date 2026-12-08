@@ -115,16 +115,96 @@ pub struct ImageItem {
     pub image_metadata: Option<ImageMetadata>,
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct ProjectImageSource {
+pub struct ProjectImages {
     project: WeakEntity<Project>,
-    path: ProjectPath,
+    images: HashMap<ProjectPath, ProjectImage>,
 }
 
-enum ProjectImageAsset {}
+enum ProjectImage {
+    Loading {
+        _task: Task<()>,
+    },
+    Loaded {
+        item: Entity<ImageItem>,
+        _subscription: Subscription,
+    },
+    Failed(ImageCacheError),
+}
 
-impl Asset for ProjectImageAsset {
-    type Source = ProjectImageSource;
+impl ProjectImages {
+    pub fn new(project: WeakEntity<Project>) -> Self {
+        Self {
+            project,
+            images: HashMap::default(),
+        }
+    }
+
+    pub fn project(&self) -> &WeakEntity<Project> {
+        &self.project
+    }
+
+    pub fn image_source(this: &Entity<Self>, path: ProjectPath) -> ImageSource {
+        let this = this.downgrade();
+        ImageSource::from(move |window: &mut gpui::Window, cx: &mut App| {
+            match this.update(cx, |this, cx| this.image(&path, cx)).ok()?? {
+                Ok(image) => window.use_asset::<AssetLogger<ProjectImageDecoder>>(&image, cx),
+                Err(error) => Some(Err(error)),
+            }
+        })
+    }
+
+    fn image(
+        &mut self,
+        path: &ProjectPath,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<Arc<gpui::Image>, ImageCacheError>> {
+        match self.images.get(path) {
+            Some(ProjectImage::Loading { .. }) => None,
+            Some(ProjectImage::Loaded { item, .. }) => Some(Ok(item.read(cx).image.clone())),
+            Some(ProjectImage::Failed(error)) => Some(Err(error.clone())),
+            None => {
+                self.load(path.clone(), cx);
+                None
+            }
+        }
+    }
+
+    fn load(&mut self, path: ProjectPath, cx: &mut Context<Self>) {
+        let open_image = match self.project.upgrade() {
+            Some(project) => project.update(cx, |project, cx| project.open_image(path.clone(), cx)),
+            None => Task::ready(Err(anyhow::anyhow!("project was dropped"))),
+        };
+        let task = cx.spawn({
+            let path = path.clone();
+            async move |this, cx| {
+                let result = open_image.await;
+                this.update(cx, |this, cx| {
+                    let image = match result {
+                        Ok(item) => ProjectImage::Loaded {
+                            _subscription: cx.subscribe(&item, |_, _, event, cx| {
+                                if let ImageItemEvent::Reloaded = event {
+                                    cx.notify();
+                                }
+                            }),
+                            item,
+                        },
+                        Err(error) => ProjectImage::Failed(Arc::new(error).into()),
+                    };
+                    this.images.insert(path, image);
+                    cx.notify();
+                })
+                .log_err();
+            }
+        });
+        self.images
+            .insert(path, ProjectImage::Loading { _task: task });
+    }
+}
+
+enum ProjectImageDecoder {}
+
+impl Asset for ProjectImageDecoder {
+    type Source = Arc<gpui::Image>;
     type Output = Result<Arc<RenderImage>, ImageCacheError>;
 
     fn load(
@@ -132,26 +212,8 @@ impl Asset for ProjectImageAsset {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let svg_renderer = cx.svg_renderer();
-        let load_image = cx.spawn(async move |cx| {
-            let open_image = source
-                .project
-                .update(cx, |project, cx| project.open_image(source.path, cx))?;
-            let image = open_image.await?;
-            Ok::<_, anyhow::Error>(image.read_with(cx, |image, _cx| image.image.clone()))
-        });
-
-        async move {
-            let image = load_image.await?;
-            image.to_image_data(svg_renderer).map_err(Into::into)
-        }
+        async move { source.to_image_data(svg_renderer).map_err(Into::into) }
     }
-}
-
-pub fn project_image_source(project: WeakEntity<Project>, path: ProjectPath) -> ImageSource {
-    let source = ProjectImageSource { project, path };
-    ImageSource::from(move |window: &mut gpui::Window, cx: &mut App| {
-        window.use_asset::<AssetLogger<ProjectImageAsset>>(&source, cx)
-    })
 }
 
 impl ImageItem {
