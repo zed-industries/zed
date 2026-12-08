@@ -822,11 +822,13 @@ fn focus_terminal_for_pid(pid: u32, cx: &mut App) -> Result<()> {
                         });
                     }
                     TerminalLocation::Dock { pane, item_index } => {
-                        pane.update(cx, |pane, cx| {
-                            pane.activate_item(item_index, true, true, window, cx);
-                        });
+                        // Focusing the panel focuses its active pane, which need not hold the
+                        // terminal, so the tab is activated last to leave the keyboard on it.
                         workspace.update(cx, |workspace, cx| {
                             workspace.focus_panel::<TerminalPanel>(window, cx);
+                        });
+                        pane.update(cx, |pane, cx| {
+                            pane.activate_item(item_index, true, true, window, cx);
                         });
                     }
                 }
@@ -1295,7 +1297,7 @@ mod tests {
     use cli::CliResponse;
     use editor::Editor;
     use futures::poll;
-    use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
+    use gpui::{AppContext as _, Focusable as _, TestAppContext, UpdateGlobal as _};
     use language::LineEnding;
     use remote::SshConnectionOptions;
     use rope::Rope;
@@ -1303,7 +1305,7 @@ mod tests {
     use session::Session;
     use std::{path::Path, sync::Arc, task::Poll};
     use util::path;
-    use workspace::{AppState, MultiWorkspace, Workspace};
+    use workspace::{AppState, MultiWorkspace, Panel as _, SplitDirection, SplitMode, Workspace};
 
     struct DiscardResponseSink;
 
@@ -3442,5 +3444,309 @@ mod tests {
         );
         // File opened in existing window
         assert_eq!(cx.windows().len(), 1);
+    }
+
+    struct TerminalFixture {
+        window: WindowHandle<MultiWorkspace>,
+        workspace: Entity<Workspace>,
+        panel: Entity<TerminalPanel>,
+        panes: Vec<Entity<Pane>>,
+        _directory: util::test::TempTree,
+    }
+
+    /// Opens a new window whose terminal panel is split in two panes: the first holds two shell
+    /// terminals, the second holds one and is the panel's active pane.
+    async fn open_window_with_split_terminal_panel(
+        app_state: &Arc<AppState>,
+        cx: &mut TestAppContext,
+    ) -> TerminalFixture {
+        let directory = util::test::TempTree::new(json!({}));
+        let directory_path = directory.path().to_path_buf();
+        // The shells start in the real directory, while opening the workspace reads the fake
+        // file system, so the path has to exist in both.
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(&directory_path, json!({}))
+            .await;
+
+        let windows_before = cx.windows();
+        open_workspace_file(
+            directory_path
+                .to_str()
+                .expect("the temporary directory path is UTF-8"),
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let window = cx
+            .windows()
+            .into_iter()
+            .find(|window| !windows_before.contains(window))
+            .and_then(|window| window.downcast::<MultiWorkspace>())
+            .expect("a new workspace window opens");
+        let workspace = window
+            .update(cx, |multi_workspace, _, _| {
+                multi_workspace.workspace().clone()
+            })
+            .expect("the new window is open");
+
+        let panel = run_until(cx, "the terminal panel is loaded", |cx| {
+            workspace.read_with(cx, |workspace, cx| workspace.panel::<TerminalPanel>(cx))
+        })
+        .await;
+
+        let open_terminal = workspace::OpenTerminal {
+            working_directory: directory_path.clone(),
+            local: false,
+        };
+        for terminal_count in 1..=2 {
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        TerminalPanel::open_terminal(workspace, &open_terminal, window, cx)
+                    })
+                })
+                .expect("the new window is open");
+            run_until(cx, "the terminal is added to the panel", |cx| {
+                panel.read_with(cx, |panel, cx| {
+                    let first_pane = panel.panes().into_iter().next()?;
+                    (first_pane.read(cx).items_len() == terminal_count).then_some(())
+                })
+            })
+            .await;
+        }
+
+        let first_pane = panel.read_with(cx, |panel, _| {
+            panel
+                .panes()
+                .into_iter()
+                .next()
+                .cloned()
+                .expect("the terminal panel has a pane")
+        });
+        window
+            .update(cx, |_, window, cx| {
+                first_pane.update(cx, |pane, cx| {
+                    pane.split(SplitDirection::Right, SplitMode::ClonePane, window, cx)
+                })
+            })
+            .expect("the new window is open");
+
+        let panes = run_until(cx, "the terminal panel is split", |cx| {
+            panel.read_with(cx, |panel, cx| {
+                let panes: Vec<Entity<Pane>> = panel.panes().into_iter().cloned().collect();
+                let [first_pane, second_pane] = panes.as_slice() else {
+                    return None;
+                };
+                if first_pane.read(cx).items_len() != 2
+                    || second_pane.read(cx).items_len() != 1
+                    || panel.pane().as_ref() != Some(second_pane)
+                {
+                    return None;
+                }
+                let mut shell_pids = Vec::new();
+                for pane in &panes {
+                    for item in pane.read(cx).items() {
+                        let terminal_view = item.downcast::<TerminalView>()?;
+                        let terminal = terminal_view.read(cx).terminal().read(cx);
+                        shell_pids.push(terminal.pid_getter()?.fallback_pid().as_u32());
+                    }
+                }
+                let terminal_count = shell_pids.len();
+                shell_pids.retain(|pid| *pid != 0);
+                shell_pids.sort_unstable();
+                shell_pids.dedup();
+                (shell_pids.len() == terminal_count).then_some(panes)
+            })
+        })
+        .await;
+
+        TerminalFixture {
+            window,
+            workspace,
+            panel,
+            panes,
+            _directory: directory,
+        }
+    }
+
+    /// Runs the app until `condition` returns a value. Shells start and report their pids
+    /// outside the test scheduler, so each round waits on a GPUI timer to let real time pass.
+    async fn run_until<T>(
+        cx: &mut TestAppContext,
+        description: &str,
+        mut condition: impl FnMut(&mut TestAppContext) -> Option<T>,
+    ) -> T {
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if let Some(value) = condition(cx) {
+                return value;
+            }
+            cx.background_executor
+                .timer(Duration::from_millis(10))
+                .await;
+        }
+        panic!("timed out waiting until {description}");
+    }
+
+    fn shell_pid(pane: &Entity<Pane>, index: usize, cx: &App) -> u32 {
+        pane.read(cx)
+            .item_for_index(index)
+            .and_then(|item| item.downcast::<TerminalView>())
+            .and_then(|terminal_view| {
+                terminal_view
+                    .read(cx)
+                    .terminal()
+                    .read(cx)
+                    .pid_getter()
+                    .map(|pid_getter| pid_getter.fallback_pid().as_u32())
+            })
+            .expect("the tab is a terminal running a shell")
+    }
+
+    fn terminal_dock_is_open(workspace: &Workspace, cx: &App) -> bool {
+        workspace.all_docks().into_iter().any(|dock| {
+            let dock = dock.read(cx);
+            dock.panel::<TerminalPanel>().is_some() && dock.is_open()
+        })
+    }
+
+    /// Sends `zed --focus-terminal <pid>` through the Zed-side CLI handler, as
+    /// [`run_cli_with_zed_handler`] does, and returns every response up to and including `Exit`.
+    fn run_focus_terminal(
+        app_state: Arc<AppState>,
+        pid: u32,
+        cx: &mut TestAppContext,
+    ) -> Vec<CliResponse> {
+        let (request_sender, request_receiver) = mpsc::unbounded::<CliRequest>();
+        let (response_sender, response_receiver) = std::sync::mpsc::channel::<CliResponse>();
+        let response_sink: Box<dyn CliResponseSink> = Box::new(SyncResponseSender(response_sender));
+
+        cx.spawn(|mut cx| async move {
+            handle_cli_connection((request_receiver, response_sink), app_state, &mut cx).await;
+        })
+        .detach();
+
+        let cli_thread = std::thread::spawn(move || -> anyhow::Result<Vec<CliResponse>> {
+            request_sender
+                .unbounded_send(CliRequest::FocusTerminal { pid })
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+            let mut responses = Vec::new();
+            while let Ok(response) = response_receiver.recv() {
+                let is_exit = matches!(response, CliResponse::Exit { .. });
+                responses.push(response);
+                if is_exit {
+                    return Ok(responses);
+                }
+            }
+            anyhow::bail!("CLI response channel closed without Exit, after {responses:?}")
+        });
+
+        while !cli_thread.is_finished() {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        cli_thread
+            .join()
+            .expect("the CLI thread does not panic")
+            .expect("the CLI loop receives Exit")
+    }
+
+    #[gpui::test]
+    async fn test_focus_terminal_focuses_tab_in_inactive_panel_pane(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let app_state = init_test(cx);
+        let fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
+        let [first_pane, second_pane] = fixture.panes.as_slice() else {
+            panic!("the fixture has two terminal panes");
+        };
+
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                first_pane.update(cx, |pane, cx| {
+                    pane.activate_item(0, false, false, window, cx)
+                });
+                fixture.workspace.update(cx, |workspace, cx| {
+                    workspace.close_panel::<TerminalPanel>(window, cx);
+                    let center_focus_handle = workspace.active_pane().focus_handle(cx);
+                    window.focus(&center_focus_handle, cx);
+                });
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+
+        let target_pid = cx.update(|cx| shell_pid(first_pane, 1, cx));
+        let target_view = first_pane
+            .read_with(cx, |pane, _| {
+                pane.item_for_index(1)
+                    .and_then(|item| item.downcast::<TerminalView>())
+            })
+            .expect("tab 1 of the first pane is a terminal");
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                let workspace = fixture.workspace.read(cx);
+                assert!(
+                    !terminal_dock_is_open(workspace, cx),
+                    "the terminal dock is closed before the request"
+                );
+                assert!(
+                    workspace
+                        .active_pane()
+                        .focus_handle(cx)
+                        .contains_focused(window, cx),
+                    "the center pane has the keyboard before the request"
+                );
+                assert_eq!(first_pane.read(cx).active_item_index(), 0);
+                assert_eq!(
+                    fixture.panel.read(cx).pane().as_ref(),
+                    Some(second_pane),
+                    "activating a tab without focus leaves the second pane active"
+                );
+                assert!(
+                    !target_view.focus_handle(cx).contains_focused(window, cx),
+                    "the target terminal does not have the keyboard before the request"
+                );
+            })
+            .expect("the window is open");
+
+        let responses = run_focus_terminal(app_state.clone(), target_pid, cx);
+        cx.run_until_parked();
+
+        assert!(
+            matches!(responses.as_slice(), [CliResponse::Exit { status: 0 }]),
+            "unexpected responses: {responses:?}"
+        );
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                assert!(
+                    terminal_dock_is_open(fixture.workspace.read(cx), cx),
+                    "the terminal dock opens"
+                );
+                assert_eq!(
+                    first_pane.read(cx).active_item().map(|item| item.item_id()),
+                    Some(target_view.entity_id()),
+                    "the target tab is the first pane's active item"
+                );
+                assert!(
+                    target_view.focus_handle(cx).is_focused(window),
+                    "the target terminal has the keyboard"
+                );
+                assert_eq!(
+                    fixture.panel.read(cx).pane().as_ref(),
+                    Some(first_pane),
+                    "the pane holding the target becomes the panel's active pane"
+                );
+            })
+            .expect("the window is open");
     }
 }
