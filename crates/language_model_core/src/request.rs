@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::role::Role;
@@ -73,6 +75,18 @@ pub struct LanguageModelToolResult {
     pub content: Vec<LanguageModelToolResultContent>,
     /// The raw tool output, if available, often for debugging or extra state for replay
     pub output: Option<serde_json::Value>,
+    /// Deferred tools this result loads for the rest of the conversation. Only
+    /// results of a [`LanguageModelToolLoading::Search`] tool set it.
+    ///
+    /// Providers with native tool search load the named tools that are
+    /// deferred in the current request (see
+    /// [`LanguageModelRequest::deferred_tool_names`]) and skip the others. They
+    /// may not show `content` to the model at all: Anthropic only sends it when
+    /// no named tool is deferred, and OpenAI Responses never does. Other
+    /// providers send `content` and ignore this, so `content` should describe
+    /// the tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_tools: Vec<Arc<str>>,
 }
 
 impl LanguageModelToolResult {
@@ -420,6 +434,30 @@ pub struct LanguageModelRequestTool {
     pub name: String,
     pub description: String,
     pub input: LanguageModelRequestToolInput,
+    #[serde(default)]
+    pub loading: LanguageModelToolLoading,
+}
+
+/// When a tool's definition reaches the model.
+///
+/// Converters with native tool search act on this without checking the model,
+/// so callers should use [`Self::Deferred`] and [`Self::Search`] only for
+/// models whose `supports_tool_search` is set. Other converters send every tool
+/// up front, with a [`Self::Search`] tool as an ordinary function.
+#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageModelToolLoading {
+    /// The definition is part of every request.
+    #[default]
+    Eager,
+    /// The definition stays out of the prompt until a search result lists the
+    /// tool in [`LanguageModelToolResult::loaded_tools`]. Without a
+    /// [`Self::Search`] tool in the request, nothing could load it, so it is
+    /// sent up front like [`Self::Eager`].
+    Deferred,
+    /// The function the model calls to find and load deferred tools. A
+    /// request has at most one.
+    Search,
 }
 
 impl LanguageModelRequestTool {
@@ -436,6 +474,7 @@ impl LanguageModelRequestTool {
                 input_schema,
                 use_input_streaming,
             },
+            loading: LanguageModelToolLoading::Eager,
         }
     }
 }
@@ -523,6 +562,27 @@ impl LanguageModelRequest {
             (Some(request), Some(model)) => Some(request.min(model)),
             (request, model) => request.or(model),
         }
+    }
+
+    /// The name of the request's [`LanguageModelToolLoading::Search`] tool, if any.
+    pub fn tool_search_tool_name(&self) -> Option<&str> {
+        self.tools
+            .iter()
+            .find(|tool| tool.loading == LanguageModelToolLoading::Search)
+            .map(|tool| tool.name.as_str())
+    }
+
+    /// The tools a tool search can load: the [`LanguageModelToolLoading::Deferred`]
+    /// tools, or none when the request has no [`LanguageModelToolLoading::Search`] tool.
+    pub fn deferred_tool_names(&self) -> HashSet<String> {
+        if self.tool_search_tool_name().is_none() {
+            return HashSet::default();
+        }
+        self.tools
+            .iter()
+            .filter(|tool| tool.loading == LanguageModelToolLoading::Deferred)
+            .map(|tool| tool.name.clone())
+            .collect()
     }
 
     pub fn contains_custom_tool_input(&self) -> bool {
@@ -786,6 +846,7 @@ mod tests {
                 LanguageModelToolResultContent::Text(Arc::from("second")),
             ],
             output: None,
+            loaded_tools: Vec::new(),
         };
         let message = LanguageModelRequestMessage {
             role: Role::User,
