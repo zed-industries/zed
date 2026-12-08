@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
-use context_server::client::StdinPrefix;
+use context_server::client::{NotificationSubscription, StdinPrefix};
 use context_server::oauth::{self, McpOAuthTokenProvider, OAuthDiscovery, OAuthSession};
+use context_server::protocol::ServerCapability;
 use context_server::transport::HttpTransport;
 use context_server::{ContextServer, ContextServerCommand, ContextServerId};
 use credentials_provider::CredentialsProvider;
@@ -83,6 +84,24 @@ impl ContextServerStatus {
             ContextServerState::Authenticating { .. } => ContextServerStatus::Authenticating,
         }
     }
+}
+
+/// The tool list that a running server returns for `tools/list`.
+#[derive(Debug, Clone)]
+pub enum ContextServerTools {
+    Loading,
+
+    /// The tool list is empty if the server does not advertise the `tools`
+    /// capability.
+    Loaded(Arc<[context_server::types::Tool]>),
+
+    Error(Arc<str>),
+}
+
+struct CachedServerTools {
+    tools: ContextServerTools,
+    _load_task: Task<()>,
+    _list_changed_subscription: Option<NotificationSubscription>,
 }
 
 enum ContextServerState {
@@ -315,6 +334,11 @@ pub struct ContextServerStore {
     /// `maintain_servers` restart a server when its working directory changes,
     /// since the working directory is not part of `ContextServerConfiguration`.
     server_working_directories: HashMap<ContextServerId, Option<Arc<Path>>>,
+    /// The tool lists of running servers. The store gets a tool list only when
+    /// something calls [`Self::load_tools`]. Thus a server gets no extra
+    /// `tools/list` request when nothing needs its tools. A change to the state
+    /// of a server clears its tool list.
+    server_tools: HashMap<ContextServerId, CachedServerTools>,
     needs_server_update: bool,
     ai_disabled: bool,
     _subscriptions: Vec<Subscription>,
@@ -512,6 +536,7 @@ impl ContextServerStore {
             update_servers_task: None,
             context_server_factory,
             server_working_directories: HashMap::default(),
+            server_tools: HashMap::default(),
         };
         if maintain_server_loop && !DisableAiSettings::get_global(cx).disable_ai {
             this.available_context_servers_changed(cx);
@@ -533,6 +558,101 @@ impl ContextServerStore {
 
     pub fn status_for_server(&self, id: &ContextServerId) -> Option<ContextServerStatus> {
         self.servers.get(id).map(ContextServerStatus::from_state)
+    }
+
+    /// Returns the tool list of a server.
+    /// Returns `None` if there was no call to [`Self::load_tools`] after the last state change of the server.
+    pub fn tools_for_server(&self, id: &ContextServerId) -> Option<&ContextServerTools> {
+        self.server_tools.get(id).map(|cached| &cached.tools)
+    }
+
+    /// Gets the tool list of a running server.
+    /// If the store already has the tool list, or a request for it is in progress, this function does nothing.
+    /// The store gets the tool list again when the server sends `notifications/tools/list_changed`.
+    pub fn load_tools(&mut self, id: &ContextServerId, cx: &mut Context<Self>) {
+        if !self.server_tools.contains_key(id) {
+            self.fetch_tools(id.clone(), cx);
+        }
+    }
+
+    fn fetch_tools(&mut self, id: ContextServerId, cx: &mut Context<Self>) {
+        let Some(client) = self
+            .get_running_server(&id)
+            .and_then(|server| server.client())
+        else {
+            return;
+        };
+
+        if !client.capable(ServerCapability::Tools) {
+            self.server_tools.insert(
+                id,
+                CachedServerTools {
+                    tools: ContextServerTools::Loaded(Arc::from([])),
+                    _load_task: Task::ready(()),
+                    _list_changed_subscription: None,
+                },
+            );
+            cx.notify();
+            return;
+        }
+
+        let load_task = cx.spawn({
+            let id = id.clone();
+            let client = client.clone();
+            async move |this, cx| {
+                let response = client
+                    .request::<context_server::types::requests::ListTools>(())
+                    .await;
+
+                this.update(cx, |this, cx| {
+                    let Some(cached) = this.server_tools.get_mut(&id) else {
+                        return;
+                    };
+                    cached.tools = match response {
+                        Ok(response) => ContextServerTools::Loaded(response.tools.into()),
+                        Err(error) => {
+                            log::warn!("{id} could not get the tool list: {error:#}");
+                            ContextServerTools::Error(format!("{error:#}").into())
+                        }
+                    };
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+
+        // On a refresh, keep the previous tool list until the new tool list arrives
+        if let Some(cached) = self.server_tools.get_mut(&id) {
+            cached._load_task = load_task;
+            return;
+        }
+
+        let list_changed_subscription = client.on_notification(
+            "notifications/tools/list_changed",
+            Box::new({
+                let this = cx.weak_entity();
+                let id = id.clone();
+
+                move |_params, cx: AsyncApp| {
+                    let this = this.clone();
+                    let id = id.clone();
+
+                    cx.spawn(async move |cx| {
+                        this.update(cx, |this, cx| this.fetch_tools(id, cx)).ok();
+                    })
+                    .detach();
+                }
+            }),
+        );
+        self.server_tools.insert(
+            id,
+            CachedServerTools {
+                tools: ContextServerTools::Loading,
+                _load_task: load_task,
+                _list_changed_subscription: Some(list_changed_subscription),
+            },
+        );
+        cx.notify();
     }
 
     pub fn configuration_for_server(
@@ -857,6 +977,7 @@ impl ContextServerStore {
             .remove(id)
             .context("Context server not found")?;
         self.server_working_directories.remove(id);
+        self.server_tools.remove(id);
 
         if let ContextServerConfiguration::Http { url, .. } = state.configuration().as_ref() {
             let server_url = url.clone();
@@ -1725,6 +1846,7 @@ impl ContextServerStore {
         cx: &mut Context<Self>,
     ) {
         let status = ContextServerStatus::from_state(&state);
+        self.server_tools.remove(&id);
         self.servers.insert(id.clone(), state);
         cx.emit(ServerStatusChangedEvent {
             server_id: id,

@@ -1,5 +1,5 @@
 use crate::{IconDecoration, IconDecorationKind, Tooltip, prelude::*};
-use gpui::{Animation, AnimationExt, SharedString, pulsating_between};
+use gpui::{Animation, AnimationExt, ClickEvent, SharedString, pulsating_between};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +76,7 @@ pub struct AiSettingItem {
     icon: Option<AnyElement>,
     label: SharedString,
     detail_label: Option<SharedString>,
+    on_detail_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     actions: Vec<AnyElement>,
     details: Option<AnyElement>,
 }
@@ -94,6 +95,7 @@ impl AiSettingItem {
             icon: None,
             label: label.into(),
             detail_label: None,
+            on_detail_click: None,
             actions: Vec::new(),
             details: None,
         }
@@ -104,8 +106,19 @@ impl AiSettingItem {
         self
     }
 
+    /// Shows this text under the label of the item. If you also set
+    /// [`Self::details`], the details use the remaining space on the same line.
     pub fn detail_label(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail_label = Some(detail.into());
+        self
+    }
+
+    /// Shows the detail label as a button. A click on the button calls `handler`.
+    pub fn on_detail_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_detail_click = Some(Box::new(handler));
         self
     }
 
@@ -129,11 +142,13 @@ impl RenderOnce for AiSettingItem {
             icon,
             label,
             detail_label,
+            on_detail_click,
             actions,
             details,
         } = self;
 
         let source_id = format!("source-{}", id);
+        let detail_id = format!("detail-{}", id);
         let icon_id = format!("icon-{}", id);
         let status_tooltip = status.tooltip_text();
         let source_tooltip = source.tooltip_text(&label);
@@ -223,20 +238,50 @@ impl RenderOnce for AiSettingItem {
                                             .size(IconSize::Small)
                                             .color(Color::Muted),
                                     ),
-                            )
-                            .when_some(detail_label, |this, detail| {
-                                this.child(
-                                    Label::new(detail)
-                                        .color(Color::Muted)
-                                        .size(LabelSize::Small),
-                                )
-                            }),
+                            ),
                     )
                     .when(!actions.is_empty(), |this| {
                         this.child(h_flex().gap_0p5().flex_none().children(actions))
                     }),
             )
-            .children(details)
+            .map(|this| {
+                let Some(detail) = detail_label else {
+                    return this.children(details);
+                };
+                let detail = match on_detail_click {
+                    Some(handler) => Button::new(detail_id, detail)
+                        .style(ButtonStyle::Subtle)
+                        .size(ButtonSize::None)
+                        .label_size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .end_icon(
+                            Icon::new(IconName::ChevronRight)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .tab_index(0isize)
+                        .on_click(handler)
+                        .into_any_element(),
+                    None => Label::new(detail)
+                        .color(Color::Muted)
+                        .size(LabelSize::Small)
+                        .into_any_element(),
+                };
+
+                // The spacer has the same width as the default letter avatar.
+                // Thus the detail label aligns with the label of the item.
+                this.child(
+                    h_flex()
+                        .min_w_0()
+                        .w_full()
+                        .gap_1p5()
+                        .child(div().w_5().flex_none())
+                        .child(div().flex_none().child(detail))
+                        .when_some(details, |this, details| {
+                            this.child(div().flex_1().min_w_0().child(details))
+                        }),
+                )
+            })
     }
 }
 
@@ -301,6 +346,7 @@ impl Component for AiSettingItem {
                             AiSettingItemSource::Extension,
                         )
                         .detail_label("3 tools")
+                        .on_detail_click(|_, _, _| {})
                         .action(
                             IconButton::new("menu", IconName::Settings)
                                 .icon_size(IconSize::Small)

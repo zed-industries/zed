@@ -1349,7 +1349,7 @@ fn set_global_default_permission(mode: ToolPermissionMode, cx: &mut App) {
     });
 }
 
-fn set_default_mode(tool_name: &str, mode: ToolPermissionMode, cx: &mut App) {
+pub(super) fn set_default_mode(tool_name: &str, mode: ToolPermissionMode, cx: &mut App) {
     let tool_name = tool_name.to_string();
 
     SettingsStore::global(cx).update_settings_file(<dyn fs::Fs>::global(cx), move |settings, _| {
