@@ -1060,7 +1060,7 @@ For the case of "open", regular selection behavior can be achieved by holding `a
 }
 ```
 
-Other provider values are `"codestral"`, `"ollama"`, `"open_ai_compatible_api"`, and `"mercury"`.
+Other provider values are `"codestral"`, `"ollama"`, and `"open_ai_compatible_api"`.
 See [Other Providers](../ai/edit-prediction.md#other-providers) for setup.
 
 ### Display and Data Collection {#edit-prediction-display-and-data-collection}
@@ -1210,7 +1210,7 @@ Relative patterns are matched against paths relative to the worktree root. Absol
 
 - Description: How long Zed waits after you stop typing before automatically requesting an edit prediction.
 - Setting: `edit_predictions.<provider>.prediction_debounce`
-- Default: `75` for GitHub Copilot, `150` for Codestral, and `0` for Zed, Mercury, Ollama, and OpenAI-compatible APIs.
+- Default: `75` for GitHub Copilot, `150` for Codestral, and `0` for Zed, Ollama, and OpenAI-compatible APIs.
 
 **Options**
 

@@ -116,6 +116,14 @@ pub async fn run_prediction(
         return predict_baseten(example, format, &step_progress).await;
     }
 
+    anyhow::ensure!(
+        matches!(
+            provider,
+            PredictionProvider::Zeta1 | PredictionProvider::Zeta2(_)
+        ),
+        "{provider} does not support generating new predictions"
+    );
+
     run_load_project(example, app_state.clone(), example_progress, cx.clone()).await?;
     run_context_retrieval(
         example,
@@ -129,45 +137,27 @@ pub async fn run_prediction(
 
     let step_progress = example_progress.start(Step::Predict);
 
-    if matches!(
-        provider,
-        PredictionProvider::Zeta1 | PredictionProvider::Zeta2(_)
-    ) {
-        step_progress.set_substatus("authenticating");
-        static AUTHENTICATED: OnceLock<Shared<Task<()>>> = OnceLock::new();
-        AUTHENTICATED
-            .get_or_init(|| {
-                let client = app_state.client.clone();
-                cx.spawn(async move |cx| {
-                    if let Err(e) = client.sign_in_with_optional_connect(true, cx).await {
-                        eprintln!("Authentication failed: {}", e);
-                    }
-                })
-                .shared()
+    step_progress.set_substatus("authenticating");
+    static AUTHENTICATED: OnceLock<Shared<Task<()>>> = OnceLock::new();
+    AUTHENTICATED
+        .get_or_init(|| {
+            let client = app_state.client.clone();
+            cx.spawn(async move |cx| {
+                if let Err(e) = client.sign_in_with_optional_connect(true, cx).await {
+                    eprintln!("Authentication failed: {}", e);
+                }
             })
-            .clone()
-            .await;
-    }
+            .shared()
+        })
+        .clone()
+        .await;
 
     let ep_store = cx
         .update(|cx| EditPredictionStore::try_global(cx))
         .context("EditPredictionStore not initialized")?;
 
     ep_store.update(&mut cx, |store, _cx| {
-        let model = match provider {
-            PredictionProvider::Zeta1 => edit_prediction::EditPredictionModel::Zeta,
-            PredictionProvider::Zeta2(_) => edit_prediction::EditPredictionModel::Zeta,
-            PredictionProvider::Mercury => edit_prediction::EditPredictionModel::Mercury,
-            PredictionProvider::Teacher(..)
-            | PredictionProvider::TeacherJumps(..)
-            | PredictionProvider::TeacherNonBatching(..)
-            | PredictionProvider::TeacherJumpsNonBatching(..)
-            | PredictionProvider::Repair
-            | PredictionProvider::Baseten(_) => {
-                unreachable!()
-            }
-        };
-        store.set_edit_prediction_model(model);
+        store.set_edit_prediction_model(edit_prediction::EditPredictionModel::Zeta);
 
         // If user specified a non-default Zeta2 version, configure raw endpoint.
         // ZED_ZETA_MODEL env var is optional.
