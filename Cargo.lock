@@ -9830,8 +9830,6 @@ dependencies = [
  "credentials_provider",
  "db",
  "deepseek",
- "extension",
- "extension_host",
  "feature_flags",
  "fs",
  "futures 0.3.34",

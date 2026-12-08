@@ -6390,7 +6390,7 @@ impl AgentPanel {
         }
 
         let has_configured_non_zed_providers = LanguageModelRegistry::read_global(cx)
-            .visible_providers()
+            .providers()
             .iter()
             .any(|provider| {
                 provider.is_authenticated(cx)
