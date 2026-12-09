@@ -4310,6 +4310,85 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[gpui::test]
+    async fn test_focus_terminal_finds_the_terminal_of_a_grandchild_process(
+        cx: &mut TestAppContext,
+    ) {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        cx.executor().allow_parking();
+        let app_state = init_test(cx);
+        let fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
+        let first_pane = fixture
+            .panes
+            .first()
+            .expect("the fixture has terminal panes");
+        let target_view = cx.update(|cx| terminal_view_at(first_pane, 0, cx));
+        let target_shell = Pid::from_u32(cx.update(|cx| shell_pid(&target_view, cx)));
+
+        // The `:` after `sleep` keeps `sh` from replacing itself with `sleep`, so `sleep` is a
+        // grandchild of the tab's shell, and the job runs in the background so that the
+        // terminal's foreground process stays the shell.
+        target_view.update(cx, |terminal_view, cx| {
+            terminal_view.terminal().update(cx, |terminal, _| {
+                terminal.input(b"sh -c 'sleep 30; :' &\n".as_slice());
+            });
+        });
+        let (sleep, sh) = run_until(cx, "the shell starts a grandchild", |_| {
+            let mut system = System::new();
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing().without_tasks(),
+            );
+            system.processes().iter().find_map(|(pid, process)| {
+                let parent = process.parent()?;
+                let is_grandchild = process.name() == "sleep"
+                    && system.process(parent)?.parent() == Some(target_shell);
+                is_grandchild.then_some((*pid, parent))
+            })
+        })
+        .await;
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                assert!(
+                    !target_view.focus_handle(cx).is_focused(window),
+                    "the target terminal does not have the keyboard before the request"
+                );
+            })
+            .expect("the window is open");
+
+        let responses = run_focus_terminal(app_state.clone(), sleep.as_u32(), cx);
+        cx.run_until_parked();
+
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[sleep, sh]),
+            true,
+            ProcessRefreshKind::nothing().without_tasks(),
+        );
+        for pid in [sleep, sh] {
+            if let Some(process) = system.process(pid) {
+                process.kill();
+            }
+        }
+        assert!(
+            matches!(responses.as_slice(), [CliResponse::Exit { status: 0 }]),
+            "unexpected responses: {responses:?}"
+        );
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                assert!(
+                    target_view.focus_handle(cx).is_focused(window),
+                    "the terminal whose shell started the grandchild has the keyboard"
+                );
+            })
+            .expect("the window is open");
+    }
+
+    #[cfg(unix)]
     #[test]
     #[expect(
         clippy::disallowed_methods,
