@@ -55,7 +55,7 @@ pub struct GpuiArgs {
     #[arg(long)]
     update_registry: bool,
     /// Which component of the current crates.io GPUI version to bump
-    #[arg(long, value_enum, default_value = "patch")]
+    #[arg(long, value_enum, default_value = "minor")]
     bump: ReleaseBump,
     /// Explicit release version, overriding `--bump`
     #[arg(long, overrides_with = "bump")]
@@ -90,7 +90,7 @@ pub fn run_gpui(command: GpuiCommand) -> Result<()> {
             let graph = crate_graph::load_workspace_graph(&args.manifest_path)?;
             let dependencies = crate_graph::release_dependencies(&graph)?;
             let forks = forks::discover(&dependencies)?;
-            let plan = publish_plan::build_publish_plan_with_forks(&graph, &forks)?;
+            let plan = publish_plan::build_publish_plan_with_forks(&dependencies, &forks)?;
             validation::validate(&plan, &dependencies)?;
             let token = std::env::var("CARGO_REGISTRY_TOKEN").context(
                 "CARGO_REGISTRY_TOKEN is required to inspect crates.io trusted publishing",

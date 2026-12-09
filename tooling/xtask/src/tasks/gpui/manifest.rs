@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, value};
 
 use super::release::{DependencyEdit, Release};
 
@@ -269,8 +269,8 @@ fn rewrite_dependency(
     version: &str,
     development: bool,
 ) -> Result<()> {
-    if specification.is_str() {
-        *specification = Value::InlineTable(InlineTable::new()).into();
+    if specification.get("git").is_none() && specification.get("path").is_none() {
+        return Ok(());
     }
     let table = specification
         .as_table_like_mut()
@@ -293,6 +293,35 @@ fn rewrite_dependency(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_registry_dependency_declarations_unchanged() -> Result<()> {
+        let mut manifest: DocumentMut = indoc::indoc! {r#"
+            [target.'cfg(target_os = "windows")'.dependencies]
+            windows-capture = "1.3.6"
+            calloop = "0.14.3"
+        "#}
+        .parse()?;
+        visit_dependencies(manifest.as_table_mut(), |dependencies, development| {
+            let specification = dependencies
+                .get_mut("windows-capture")
+                .context("missing windows-capture dependency")?;
+            rewrite_dependency(
+                specification,
+                &DependencyEdit {
+                    original_name: "windows-capture".into(),
+                    name: "zed-windows-capture".into(),
+                    same_repository: false,
+                },
+                "0.3.0",
+                development,
+            )
+        })?;
+        let dependencies = &manifest["target"]["cfg(target_os = \"windows\")"]["dependencies"];
+        assert_eq!(dependencies["windows-capture"].as_str(), Some("1.3.6"));
+        assert_eq!(dependencies["calloop"].as_str(), Some("0.14.3"));
+        Ok(())
+    }
 
     #[test]
     fn rewrites_dependencies_without_changing_their_aliases() -> Result<()> {
