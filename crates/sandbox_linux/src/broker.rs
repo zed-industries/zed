@@ -459,6 +459,13 @@ impl Broker<'_> {
                         let path = self
                             .object_path(&object)?
                             .ok_or_else(|| errno(libc::ECONNREFUSED))?;
+                        // Host nscd can return real addresses to glibc without
+                        // going through the sandbox's name-to-address mapping.
+                        if path == Path::new("/run/nscd/socket")
+                            || path == Path::new("/var/run/nscd/socket")
+                        {
+                            return Err(errno(libc::ENOENT));
+                        }
                         self.authorize(&[(Permission::Connect, &path)])?;
                         let through = sys::proc_self_fd(object.as_fd());
                         _held = Some(object);
@@ -702,19 +709,47 @@ impl Broker<'_> {
                         cloexec,
                     });
                 };
-                let mut checks = Vec::new();
-                if writes {
-                    checks.push((Permission::Write, path.as_path()));
+                // A terminal this execution doesn't own is off limits whatever
+                // the policy says, like another process's `/proc` entry: it
+                // would expose the user's other terminals (everything typed
+                // into them) to the command. Reading `/` is allowed, so only
+                // this refusal keeps them out.
+                if is_pty_device(&stat, &path) && !self.execution.owns_terminal(&stat) {
+                    return Err(errno(libc::EACCES));
                 }
-                // Listing a directory isn't reading contents.
-                if reads && stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-                    checks.push((Permission::Read, path.as_path()));
+                let mut checks = Vec::new();
+                // Terminals this execution owns are its own business instead of
+                // the policy's: it grants none, and the command must be able
+                // to use the one it was given (and the ptys it creates through
+                // `/dev/ptmx`) to behave like any terminal program.
+                if !self.execution.owns_terminal(&stat) {
+                    if writes {
+                        checks.push((Permission::Write, path.as_path()));
+                    }
+                    // Listing a directory isn't reading contents.
+                    if reads && stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                        checks.push((Permission::Read, path.as_path()));
+                    }
                 }
                 self.authorize(&checks)?;
                 let fd = if is_controlling_terminal_device(&stat) {
-                    self.open_controlling_terminal(flags)?
+                    // `/dev/tty` names the caller's controlling terminal, but
+                    // only the one this command was given may be handed out:
+                    // an inherited one would reach a terminal the policy never
+                    // granted.
+                    let terminal = self.open_controlling_terminal(flags)?;
+                    if !self.execution.owns_terminal(&sys::fstat(terminal.as_fd())?) {
+                        return Err(errno(libc::EACCES));
+                    }
+                    terminal
                 } else {
-                    reopen(&object, flags)?
+                    let reopened = reopen(&object, flags)?;
+                    // Opening `/dev/ptmx` created a pty; it belongs to this
+                    // execution, like the terminal it was given.
+                    if is_ptmx_device(&stat) {
+                        self.execution.record_created_terminal(reopened.as_fd())?;
+                    }
+                    reopened
                 };
                 Ok(Response::InstallFd { fd, cloexec })
             }
@@ -820,7 +855,18 @@ impl Broker<'_> {
         // SAFETY: *at calls on a directory fd we own with a single name.
         unsafe {
             cvt(libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode))?;
-            cvt(libc::fchmodat(parent.as_raw_fd(), name.as_ptr(), mode, 0))?;
+            // Our own umask applied too; restore the target's intent. The
+            // chmod acts on the entry through the descriptor we hold, never
+            // on its name again: a concurrent thread of the target could
+            // replace that with a symlink, and chmod follows symlinks.
+            let created = sys::openat(
+                parent.as_raw_fd(),
+                &name,
+                libc::O_PATH | libc::O_NOFOLLOW,
+                0,
+            )?;
+            let through = sys::path_cstring(&sys::proc_self_fd(created.as_fd()))?;
+            cvt(libc::fchmodat(libc::AT_FDCWD, through.as_ptr(), mode, 0))?;
         }
         Ok(Response::Success)
     }
@@ -1137,6 +1183,18 @@ fn is_deleted(path: &Path) -> bool {
 
 fn is_controlling_terminal_device(stat: &libc::stat) -> bool {
     stat.st_mode & libc::S_IFMT == libc::S_IFCHR && stat.st_rdev == libc::makedev(5, 0)
+}
+
+/// The `/dev/ptmx` node: every open of it creates a new pty.
+fn is_ptmx_device(stat: &libc::stat) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFCHR && stat.st_rdev == libc::makedev(5, 2)
+}
+
+/// A pty slave: the kind of device `/dev/pts` holds, on its usual majors or
+/// at its usual path (the same devpts can be mounted elsewhere).
+fn is_pty_device(stat: &libc::stat, path: &Path) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFCHR
+        && ((136..=143).contains(&libc::major(stat.st_rdev)) || path.starts_with("/dev/pts/"))
 }
 
 fn entry_exists(parent: &OwnedFd, name: &CString) -> io::Result<bool> {

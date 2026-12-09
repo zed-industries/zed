@@ -14,7 +14,7 @@ use std::sync::Mutex;
 /// Default number of concurrent requests a provider allows per model.
 ///
 /// One limit is shared by every request to a model across the app: threads,
-/// subagents, summaries, and inline assists. It is set well above normal
+/// subagents, and summaries. It is set well above normal
 /// parallel use so it only stops runaway fan-out.
 pub const DEFAULT_MODEL_CONCURRENCY: usize = 16;
 

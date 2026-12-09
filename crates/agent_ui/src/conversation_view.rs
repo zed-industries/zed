@@ -8,7 +8,7 @@ use acp_thread::{
 use acp_thread::{AgentConnection, Plan, PlanContent};
 use action_log::{ActionLog, ActionLogTelemetry, DiffStats};
 use agent::{NativeAgentServer, NoModelConfiguredError, ThreadStore};
-use agent_client_protocol::v2::schema as acp_v2;
+use agent_client_protocol::{schema::ProtocolVersion, v2::schema as acp_v2};
 #[cfg(test)]
 use agent_servers::AgentServerDelegate;
 use agent_servers::{AgentServer, GEMINI_TERMINAL_AUTH_METHOD_ID};
@@ -159,6 +159,17 @@ pub(crate) enum ThreadError {
         message: SharedString,
         acp_error_code: Option<SharedString>,
     },
+}
+
+fn agent_error_markdown(
+    message: SharedString,
+    protocol_version: Option<ProtocolVersion>,
+    cx: &mut App,
+) -> Entity<Markdown> {
+    cx.new(|cx| match protocol_version {
+        Some(ProtocolVersion::V2) => Markdown::new_text(message, cx),
+        _ => Markdown::new(message, None, None, cx),
+    })
 }
 
 impl From<anyhow::Error> for ThreadError {
@@ -845,6 +856,15 @@ pub struct ConversationView {
 }
 
 impl ConversationView {
+    fn agent_display_name(&self, connection: &dyn AgentConnection, cx: &App) -> SharedString {
+        let id = self.agent.agent_id();
+        self.agent_server_store
+            .read(cx)
+            .agent_display_name(&id)
+            .or_else(|| connection.agent_display_name().map(SharedString::from))
+            .unwrap_or(id.0)
+    }
+
     pub fn has_auth_methods(&self) -> bool {
         self.as_connected().map_or(false, |connected| {
             connected
@@ -1327,14 +1347,6 @@ impl ConversationView {
             cx,
         );
         self.set_server_state(state, cx);
-
-        if let Some(view) = self.root_thread_view() {
-            view.update(cx, |this, cx| {
-                this.message_editor.update(cx, |editor, cx| {
-                    editor.set_session_capabilities(this.session_capabilities.clone(), cx);
-                });
-            });
-        }
     }
 
     fn initial_state(
@@ -1826,11 +1838,7 @@ impl ConversationView {
                 })
             });
 
-        let agent_display_name = self
-            .agent_server_store
-            .read(cx)
-            .agent_display_name(&agent_id)
-            .unwrap_or_else(|| agent_id.0.clone());
+        let agent_display_name = self.agent_display_name(connection.as_ref(), cx);
 
         let agent_icon = self.agent.logo();
         let agent_icon_from_external_svg = self
@@ -1888,7 +1896,7 @@ impl ConversationView {
         this.update(cx, |this, cx| {
             let description = err
                 .description
-                .map(|desc| cx.new(|cx| Markdown::new(desc.into(), None, None, cx)));
+                .map(|desc| agent_error_markdown(desc.into(), connection.protocol_version(), cx));
             let auth_state = AuthState::Unauthenticated {
                 pending_auth_method: None,
                 description,
@@ -2424,11 +2432,8 @@ impl ConversationView {
                         })
                         .unwrap_or_default();
 
-                    let agent_display_name = self
-                        .agent_server_store
-                        .read(cx)
-                        .agent_display_name(&self.agent.agent_id())
-                        .unwrap_or_else(|| self.agent.agent_id().0.to_string().into());
+                    let agent_display_name =
+                        self.agent_display_name(thread.read(cx).connection().as_ref(), cx);
 
                     thread_view.update(cx, |thread_view, cx| {
                         let has_slash_completions = {
@@ -2623,18 +2628,16 @@ impl ConversationView {
                     pending_auth_method,
                     description,
                 },
+            connection,
             ..
         }) = self.as_connected_mut()
         {
             pending_auth_method.take();
-            *description = Some(cx.new(|cx| {
-                Markdown::new(
-                    format!("Sign-in did not complete: {message}").into(),
-                    None,
-                    None,
-                    cx,
-                )
-            }));
+            *description = Some(agent_error_markdown(
+                format!("Sign-in did not complete: {message}").into(),
+                connection.protocol_version(),
+                cx,
+            ));
             cx.emit(StateChange);
         }
         if let Some(view) = self.root_thread_view() {
@@ -2794,26 +2797,13 @@ impl ConversationView {
         };
 
         window.spawn(cx, async move |cx| {
-            let mut task = login.clone();
-            if let Some(cmd) = &task.command {
-                // Have "node" command use Zed's managed Node runtime by default
-                if cmd == "node" {
-                    let resolved_node_runtime = project.update(cx, |project, cx| {
-                        let agent_server_store = project.agent_server_store().clone();
-                        agent_server_store.update(cx, |store, cx| {
-                            store.node_runtime().map(|node_runtime| {
-                                cx.background_spawn(async move { node_runtime.binary_path().await })
-                            })
-                        })
-                    });
-
-                    if let Some(resolve_task) = resolved_node_runtime {
-                        if let Ok(node_path) = resolve_task.await {
-                            task.command = Some(node_path.to_string_lossy().to_string());
-                        }
-                    }
-                }
-            }
+            let mut task = project
+                .update(cx, |project, cx| {
+                    project.agent_server_store().update(cx, |store, cx| {
+                        store.prepare_login_command(login.clone(), cx)
+                    })
+                })
+                .await?;
             task.shell = task::Shell::WithArguments {
                 program: task.command.take().expect("login command should be set"),
                 args: std::mem::take(&mut task.args),
@@ -2933,11 +2923,7 @@ impl ConversationView {
             .filter(|method| acp_thread::auth_methods::is_supported(method))
             .collect::<Vec<_>>();
 
-        let agent_display_name = self
-            .agent_server_store
-            .read(cx)
-            .agent_display_name(&self.agent.agent_id())
-            .unwrap_or_else(|| self.agent.agent_id().0);
+        let agent_display_name = self.agent_display_name(connection.as_ref(), cx);
 
         let show_fallback_description =
             auth_methods.len() > 1 && description.is_none() && pending_auth_method.is_none();
@@ -3081,11 +3067,7 @@ impl ConversationView {
         };
 
         let handlers = Self::request_elicitation_card_handlers(view);
-        let agent_display_name = self
-            .agent_server_store
-            .read(cx)
-            .agent_display_name(&self.agent.agent_id())
-            .unwrap_or_else(|| self.agent.agent_id().0);
+        let agent_display_name = self.agent_display_name(connection.as_ref(), cx);
 
         store
             .read(cx)
@@ -9459,6 +9441,62 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn v2_sign_in_and_thread_errors_keep_markdown_punctuation(cx: &mut TestAppContext) {
+        init_test(cx);
+        let mut connection = AuthGatedAgentConnection::new();
+        connection.error_source = AuthErrorSource::V2;
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+
+        let assert_literal = |document: &Markdown, message: &str| {
+            let parsed = document.parsed_markdown_snapshot();
+            assert!(parsed.source().contains(message));
+            assert_eq!(
+                parsed.events().as_ref(),
+                &[(
+                    0..parsed.source().len(),
+                    markdown::parser::MarkdownEvent::Text
+                )]
+            );
+        };
+        let message = "Check [credentials](_keys_) for **this account**";
+        view.update(cx, |view, cx| {
+            view.authentication_failed(
+                anyhow!(agent_client_protocol::Error::new(-32603, message)),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let AuthState::Unauthenticated {
+                description: Some(description),
+                ..
+            } = &view.as_connected().expect("connected").auth_state
+            else {
+                panic!("expected sign-in error");
+            };
+            assert_literal(description.read(cx), message);
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.authenticate(AuthGatedAgentConnection::AUTH_METHOD_ID.into(), window, cx);
+        });
+        cx.run_until_parked();
+        let thread = active_thread(&view, cx);
+        for message in ["Failed to read `_draft_.md`", "Could not open [file](path)"] {
+            let document = thread.update_in(cx, |view, window, cx| {
+                view.handle_thread_error(
+                    anyhow!(agent_client_protocol::Error::new(-32603, message)),
+                    cx,
+                );
+                view.render_thread_error(window, cx).expect("error callout");
+                view.thread_error_markdown.clone().expect("error document")
+            });
+            cx.run_until_parked();
+            document.read_with(cx, |document, _| assert_literal(document, message));
+        }
+    }
+
+    #[gpui::test]
     async fn test_auth_required_on_initial_connect(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -9540,13 +9578,11 @@ pub(crate) mod tests {
             else {
                 panic!("Auth state should be Unauthenticated");
             };
+            let description = description.as_ref().expect("custom auth message").read(cx);
+            assert_eq!(description.source(), "Sign in to continue");
             assert_eq!(
-                description
-                    .as_ref()
-                    .expect("custom auth message should be preserved")
-                    .read(cx)
-                    .source(),
-                "Sign in to continue"
+                description.options().parse_links_only,
+                matches!(error_source, AuthErrorSource::V2)
             );
             assert!(pending_auth_method.is_none());
             assert!(
@@ -9686,6 +9722,9 @@ pub(crate) mod tests {
             let active = view
                 .active_thread()
                 .expect("active_thread() should return the new thread");
+            if matches!(error_source, AuthErrorSource::V2) {
+                assert_eq!(active.read(cx).agent_display_name, "Test Login Agent");
+            }
             assert!(
                 active.read(cx).thread_error.is_none(),
                 "The new thread should have no errors"
@@ -11852,6 +11891,18 @@ pub(crate) mod tests {
             AgentId::new("auth-gated")
         }
 
+        fn agent_display_name(&self) -> Option<&str> {
+            matches!(self.error_source, AuthErrorSource::V2).then_some("Test Login Agent")
+        }
+
+        fn protocol_version(&self) -> Option<ProtocolVersion> {
+            match self.error_source {
+                AuthErrorSource::Marker => None,
+                AuthErrorSource::Sdk => Some(ProtocolVersion::V1),
+                AuthErrorSource::V2 => Some(ProtocolVersion::V2),
+            }
+        }
+
         fn telemetry_id(&self) -> SharedString {
             "auth-gated".into()
         }
@@ -12158,7 +12209,6 @@ pub(crate) mod tests {
             agent_panel::init(cx);
             release_channel::init(semver::Version::new(0, 0, 0), cx);
             cx.set_app_identity("dev.zed.Zed", "Zed");
-            prompt_store::init(cx)
         });
     }
 
@@ -13104,6 +13154,75 @@ pub(crate) mod tests {
             bar.read_with(cx, |bar, cx| (bar.match_count(), bar.active_match_text(cx)));
         assert_eq!(match_count_apple, 0);
         assert_eq!(active_text_apple.as_deref(), Some("0/0"));
+    }
+
+    #[gpui::test]
+    async fn test_thread_search_skips_link_destinations(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(
+                "Updated [docs/guava.md](file:///project/docs/guava.md) as asked.".into(),
+            ),
+        )]);
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Update the docs", cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let thread_view = active_thread(&conversation_view, cx);
+        thread_view.update_in(cx, |view, window, cx| {
+            view.toggle_search(&crate::ToggleSearch, window, cx);
+        });
+        cx.run_until_parked();
+
+        let bar = thread_view
+            .read_with(cx, |view, _| view.thread_search_bar.clone())
+            .expect("thread_search_bar should be set after toggle_search");
+        bar.update_in(cx, |bar, window, cx| {
+            bar.query_editor.update(cx, |editor, cx| {
+                editor.set_text("guava", window, cx);
+            });
+            bar.update_matches(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            bar.read_with(cx, |bar, _| bar.match_source_ranges()),
+            vec![14..19],
+            "only the link label renders, so the destination must not match",
+        );
+
+        thread.read_with(cx, |thread, cx| {
+            let markdown = thread
+                .entries()
+                .iter()
+                .find_map(|entry| match entry {
+                    AgentThreadEntry::AssistantMessage(message) => {
+                        message.chunks.iter().find_map(|chunk| match chunk {
+                            AssistantMessageChunk::Message { block, .. } => {
+                                block.markdowns().next()
+                            }
+                            AssistantMessageChunk::Thought { .. } => None,
+                        })
+                    }
+                    _ => None,
+                })
+                .expect("assistant message should have markdown");
+
+            assert_eq!(
+                markdown.read(cx).search_highlights(),
+                &[14..19],
+                "should only highlight the link label"
+            );
+        });
     }
 
     #[gpui::test]
@@ -18762,7 +18881,11 @@ pub(crate) mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string(DEFAULT_THREAD_TITLE.into()));
         cx.dispatch_action(Paste);
         cx.run_until_parked();
-        assert_title(Some(DEFAULT_THREAD_TITLE), Some(DEFAULT_THREAD_TITLE), cx);
+        assert_title(None, Some(DEFAULT_THREAD_TITLE), cx);
+        assert!(connection.take_set_title_calls().is_empty());
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
+        assert_title(Some(DEFAULT_THREAD_TITLE), None, cx);
         assert_eq!(
             connection.take_set_title_calls(),
             vec![(session_id.clone(), DEFAULT_THREAD_TITLE.into())]
@@ -18775,17 +18898,10 @@ pub(crate) mod tests {
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
             cx.run_until_parked();
-            assert_title(title, Some(DEFAULT_THREAD_TITLE), cx);
+            assert_title(title, None, cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
 
-        cx.update(|_, cx| {
-            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                let mut metadata = store.entry(thread_id).expect("thread metadata").clone();
-                metadata.title_override = None;
-                store.save(metadata, cx);
-            });
-        });
         thread.update(cx, |thread, cx| {
             thread.update_session_info(
                 acp_v2::SessionInfoUpdate::new().title("Agent title to keep"),
@@ -18795,6 +18911,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_title(Some("Agent title to keep"), None, cx);
         assert!(connection.take_set_title_calls().is_empty());
+        cx.focus(&title_editor);
         cx.dispatch_action(editor::actions::DeleteLine);
         cx.run_until_parked();
         cx.write_to_clipboard(ClipboardItem::new_string("Agent title to keep".into()));
@@ -18802,6 +18919,12 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_title(Some("Agent title to keep"), Some("Agent title to keep"), cx);
         assert!(connection.take_set_title_calls().is_empty());
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
+        assert_eq!(
+            connection.take_set_title_calls(),
+            vec![(session_id.clone(), "Agent title to keep".into())]
+        );
         for title in [Some("Agent replacement after explicit choice"), None] {
             thread.update(cx, |thread, cx| {
                 let title = title
@@ -18810,7 +18933,7 @@ pub(crate) mod tests {
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
             cx.run_until_parked();
-            assert_title(title, Some("Agent title to keep"), cx);
+            assert_title(title, None, cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
 
@@ -18822,28 +18945,27 @@ pub(crate) mod tests {
         cx.focus(&title_editor);
 
         cx.dispatch_action(editor::actions::DeleteLine);
-        cx.simulate_input("My Custom Title");
+        cx.simulate_input("My  Custom Title");
 
         cx.run_until_parked();
 
-        title_editor.read_with(cx, |editor, cx| {
-            assert_eq!(editor.text(cx), "My Custom Title");
-        });
-        thread.read_with(cx, |thread, _cx| {
-            assert_eq!(thread.title(), Some("My Custom Title".into()));
-        });
-        assert_title(Some("My Custom Title"), Some("My Custom Title"), cx);
-        let title_calls = connection.take_set_title_calls();
+        assert_title(None, Some("My  Custom Title"), cx);
+        assert!(connection.take_set_title_calls().is_empty());
+        let response = connection.defer_next_title_response();
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
         assert_eq!(
-            title_calls.last(),
-            Some(&(session_id.clone(), "My Custom Title".into()))
+            connection.take_set_title_calls(),
+            vec![(session_id, "My  Custom Title".into())]
         );
-        assert!(title_calls.iter().all(|(id, title)| {
-            id == &session_id && "My Custom Title".starts_with(title.as_ref())
-        }));
+        response
+            .send(Ok("My Custom Title".into()))
+            .expect("reply to rename");
+        cx.run_until_parked();
+        assert_title(Some("My Custom Title"), None, cx);
 
         cx.focus(&conversation_view);
-        for title in [Some("Subsequent Agent Title"), None] {
+        for title in [Some("Renamed in another client"), None] {
             thread.update(cx, |thread, cx| {
                 let title = title
                     .map(|title| MaybeUndefined::Value(title.into()))
@@ -18851,9 +18973,82 @@ pub(crate) mod tests {
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
             cx.run_until_parked();
-            assert_title(title, Some("My Custom Title"), cx);
+            assert_title(title, None, cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
+    }
+
+    #[gpui::test]
+    async fn test_empty_title_edit_restores_local_title(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let title_editor = active_thread(&conversation_view, cx)
+            .read_with(cx, |view, _| view.title_editor.clone());
+        let thread_id = conversation_view.read_with(cx, |view, _| view.thread_id);
+        let store = cx.read(ThreadMetadataStore::global);
+        store.update(cx, |store, cx| {
+            store.set_title_override(thread_id, "Previous local title".into(), cx);
+        });
+        cx.run_until_parked();
+
+        cx.focus(&title_editor);
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_input("ab");
+        cx.dispatch_action(editor::actions::Backspace);
+        cx.run_until_parked();
+        cx.dispatch_action(editor::actions::Backspace);
+        cx.run_until_parked();
+        assert_eq!(title_editor.read_with(cx, |editor, cx| editor.text(cx)), "");
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
+
+        assert!(connection.take_set_title_calls().is_empty());
+        assert_eq!(
+            title_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "Previous local title"
+        );
+        store.read_with(cx, |store, _| {
+            assert_eq!(
+                store.entry(thread_id).unwrap().title_override.as_deref(),
+                Some("Previous local title")
+            );
+        });
+
+        let response = connection.defer_next_title_response();
+        cx.focus(&title_editor);
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_input("First  title");
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
+        let calls = connection.take_set_title_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "First  title");
+
+        cx.focus(&title_editor);
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_input("Second");
+        cx.dispatch_action(editor::actions::DeleteLine);
+        cx.run_until_parked();
+        response
+            .send(Ok("First title".into()))
+            .expect("finish the earlier rename");
+        cx.run_until_parked();
+        assert_eq!(title_editor.read_with(cx, |editor, cx| editor.text(cx)), "");
+        cx.focus(&conversation_view);
+        cx.run_until_parked();
+        assert!(connection.take_set_title_calls().is_empty());
+        assert_eq!(
+            title_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "First title"
+        );
+        store.read_with(cx, |store, _| {
+            let metadata = store.entry(thread_id).unwrap();
+            assert_eq!(metadata.title.as_deref(), Some("First title"));
+            assert!(metadata.title_override.is_none());
+        });
     }
 
     #[gpui::test]

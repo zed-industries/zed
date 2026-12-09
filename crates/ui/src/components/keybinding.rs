@@ -644,12 +644,6 @@ impl KeyIcon {
     }
 }
 
-/// Returns a textual representation of the key binding for the given [`Action`].
-pub fn text_for_action(action: &dyn Action, window: &Window, cx: &App) -> Option<String> {
-    let key_binding = window.highest_precedence_binding_for_action(action)?;
-    Some(text_for_keybinding_keystrokes(key_binding.keystrokes(), cx))
-}
-
 pub fn text_for_keystrokes(keystrokes: &[Keystroke], cx: &App) -> String {
     let platform_style = PlatformStyle::platform();
     let vim_enabled = KeyBinding::is_vim_mode(cx);

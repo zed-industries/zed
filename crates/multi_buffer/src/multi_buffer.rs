@@ -2433,13 +2433,6 @@ impl MultiBuffer {
         self.snapshot.get_mut().use_extended_diff_range = use_extended;
     }
 
-    pub fn has_multiple_hunks(&self, cx: &App) -> bool {
-        self.read(cx)
-            .diff_hunks_in_range(Anchor::Min..Anchor::Max)
-            .nth(1)
-            .is_some()
-    }
-
     pub fn single_hunk_is_expanded(&self, range: Range<Anchor>, cx: &App) -> bool {
         let snapshot = self.read(cx);
         let mut cursor = snapshot.diff_transforms.cursor::<MultiBufferOffset>(());
@@ -2707,13 +2700,14 @@ impl MultiBuffer {
             new_excerpts.append(cursor.slice(&path, Bias::Left), ());
             let buffer = buffer.read(cx);
             let buffer_id = buffer.remote_id();
+            let buffer_snapshot = buffer.snapshot();
 
             buffer_snapshots.insert(
                 buffer_id,
                 BufferStateSnapshot {
                     path_key: path.clone(),
                     path_key_index,
-                    buffer_snapshot: buffer.snapshot(),
+                    buffer_snapshot: buffer_snapshot.clone(),
                     status: BufferStatus::new(buffer),
                 },
             );
@@ -2746,7 +2740,7 @@ impl MultiBuffer {
                     let excerpt = Excerpt::new(
                         old_excerpt.path_key.clone(),
                         old_excerpt.path_key_index,
-                        &buffer.snapshot(),
+                        &buffer_snapshot,
                         old_excerpt.range.clone(),
                         old_excerpt.has_trailing_newline,
                     );
@@ -6450,15 +6444,6 @@ impl MultiBufferSnapshot {
         self.point_to_buffer_offset(point)
             .map(|(buffer, offset)| buffer.char_classifier_at(offset))
             .unwrap_or_default()
-    }
-
-    pub fn language_indent_size_at<T: ToOffset>(
-        &self,
-        position: T,
-        cx: &App,
-    ) -> Option<IndentSize> {
-        let (buffer_snapshot, offset) = self.point_to_buffer_offset(position)?;
-        Some(buffer_snapshot.language_indent_size_at(offset, cx))
     }
 
     pub fn is_dirty(&self) -> bool {
