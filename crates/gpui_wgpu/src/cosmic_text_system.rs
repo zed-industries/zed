@@ -686,8 +686,21 @@ impl CosmicTextSystemState {
     ) -> LineLayout {
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
+        let mut max_ascent = 0.0f32;
+        let mut max_descent = 0.0f32;
+        let mut prev_font_id = None;
         for run in font_runs {
             let run_end = offs + run.len;
+
+            if prev_font_id != Some(run.font_id) {
+                prev_font_id = Some(run.font_id);
+                let metrics = self.loaded_font(run.font_id).font.metrics();
+                if metrics.units_per_em > 0 {
+                    let upem = f32::from(metrics.units_per_em);
+                    max_ascent = max_ascent.max(f32::from(font_size) * (metrics.ascent / upem));
+                    max_descent = max_descent.max(f32::from(font_size) * (-metrics.descent / upem));
+                }
+            }
 
             let Some(properties) = self.font_match_properties(run.font_id) else {
                 offs = run_end;
@@ -757,8 +770,8 @@ impl CosmicTextSystemState {
             return LineLayout {
                 font_size,
                 width: Pixels::ZERO,
-                ascent: Pixels::ZERO,
-                descent: Pixels::ZERO,
+                ascent: max_ascent.into(),
+                descent: max_descent.into(),
                 runs: Vec::new(),
                 len: text.len(),
             };
@@ -822,11 +835,17 @@ impl CosmicTextSystemState {
             sink.report(missing_glyphs);
         }
 
+        let (ascent, descent) = if max_ascent > 0.0 || max_descent > 0.0 {
+            (max_ascent, max_descent)
+        } else {
+            (layout.max_ascent, layout.max_descent)
+        };
+
         LineLayout {
             font_size,
             width: layout.w.into(),
-            ascent: layout.max_ascent.into(),
-            descent: layout.max_descent.into(),
+            ascent: ascent.into(),
+            descent: descent.into(),
             runs,
             len: text.len(),
         }
@@ -1949,5 +1968,94 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("GpuiTestColor");
+        text_system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+            Cow::Borrowed(IBM_PLEX),
+        ])?;
+
+        // GpuiTestColor has ascent 800 / descent 200 (upem 1000) and only covers 'A' and 'm'.
+        // IBM Plex Sans has taller metrics (ascent 1025 / descent 275, upem 1000) and covers 'x'.
+        let font_with_explicit_fallback = Font {
+            fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+                "IBM Plex Sans".to_string(),
+            ])),
+            ..gpui::font("GpuiTestColor")
+        };
+        let font_without_explicit_fallback = gpui::font("GpuiTestColor");
+        let fallback_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let font_size = gpui::px(20.0);
+
+        for primary_font in [
+            &font_with_explicit_fallback,
+            &font_without_explicit_fallback,
+        ] {
+            let primary_id = text_system.font_id(primary_font)?;
+
+            let primary_only = text_system.layout_line(
+                "Am",
+                font_size,
+                &[FontRun {
+                    len: 2,
+                    font_id: primary_id,
+                }],
+            );
+            let with_fallback = text_system.layout_line(
+                "Amx",
+                font_size,
+                &[FontRun {
+                    len: 3,
+                    font_id: primary_id,
+                }],
+            );
+            assert!(
+                with_fallback
+                    .runs
+                    .iter()
+                    .any(|run| run.font_id == fallback_id),
+                "expected 'x' to fall back to IBM Plex Sans"
+            );
+            assert_eq!(with_fallback.ascent, primary_only.ascent);
+            assert_eq!(with_fallback.descent, primary_only.descent);
+            assert_eq!(with_fallback.ascent, gpui::px(16.0));
+            assert_eq!(with_fallback.descent, gpui::px(4.0));
+
+            // Paragraph-separator splitting should also preserve primary font metrics.
+            let with_separator = text_system.layout_line(
+                "A\u{001c}x",
+                font_size,
+                &[FontRun {
+                    len: "A\u{001c}x".len(),
+                    font_id: primary_id,
+                }],
+            );
+            assert_eq!(with_separator.ascent, primary_only.ascent);
+            assert_eq!(with_separator.descent, primary_only.descent);
+        }
+
+        // Explicit secondary FontRuns still contribute to the line's ascent/descent.
+        let primary_id = text_system.font_id(&font_with_explicit_fallback)?;
+        let explicit_runs = text_system.layout_line(
+            "Amx",
+            font_size,
+            &[
+                FontRun {
+                    len: 2,
+                    font_id: primary_id,
+                },
+                FontRun {
+                    len: 1,
+                    font_id: fallback_id,
+                },
+            ],
+        );
+        assert_eq!(explicit_runs.ascent, gpui::px(20.5));
+        assert_eq!(explicit_runs.descent, gpui::px(5.5));
+
+        Ok(())
     }
 }
