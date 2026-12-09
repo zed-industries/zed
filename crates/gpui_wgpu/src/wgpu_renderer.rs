@@ -1160,9 +1160,21 @@ impl WgpuRenderer {
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        if let Err(error) =
-            core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
-        {
+        let errors_before = self.device_errors.current_generation();
+        let result =
+            core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None);
+        if self.device_errors.current_generation() != errors_before {
+            // A GPU allocation failed (typically the depth attachment running
+            // out of memory on a busy GPU). The failed texture is cached but
+            // invalid, so every later frame would reuse it and fail forever.
+            // Drop it to retry next frame, in ordinary attachment memory: the
+            // transient heap used for lazily allocated attachments is smaller
+            // on some drivers.
+            core.invalidate_depth();
+            self.needs_redraw = true;
+            return false;
+        }
+        if let Err(error) = result {
             log::error!("{error:#}");
             return false;
         }
@@ -1609,6 +1621,18 @@ impl WgpuRendererCore {
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.depth_texture = Some(DepthTexture { texture, view });
+    }
+
+    /// Forgets the depth attachment after a GPU allocation failure.
+    ///
+    /// The cached texture can be invalid (e.g. its allocation ran out of
+    /// memory) and reusing it would make every frame fail. Dropping it lets
+    /// the next frame allocate again once memory is available, and retrying in
+    /// ordinary attachment memory avoids the smaller transient heap some
+    /// drivers use for lazily allocated attachments.
+    fn invalidate_depth(&mut self) {
+        self.depth_texture = None;
+        self.transient_attachments = false;
     }
 
     fn write_instances(
