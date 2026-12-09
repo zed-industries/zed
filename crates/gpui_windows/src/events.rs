@@ -32,6 +32,8 @@ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+// Not exposed by the `windows` crate.
+const WHEEL_PAGESCROLL: u32 = u32::MAX;
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -565,21 +567,14 @@ impl WindowsWindowInner {
             return Some(1);
         };
         let scale_factor = self.state.scale_factor.get();
-        let wheel_scroll_amount = match modifiers.shift {
-            true => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_chars
-                .get(),
-            false => self
-                .system_settings()
-                .mouse_wheel_settings
-                .wheel_scroll_lines
-                .get(),
-        };
+        let mouse_wheel_settings = &self.system_settings().mouse_wheel_settings;
+        let delta = vertical_wheel_scroll_delta(
+            wparam.signed_hiword(),
+            modifiers.shift,
+            mouse_wheel_settings.wheel_scroll_lines.get(),
+            mouse_wheel_settings.wheel_scroll_chars.get(),
+        );
 
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -587,16 +582,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -1853,5 +1839,57 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+/// Converts a `WM_MOUSEWHEEL` delta into a scroll delta, given the system's
+/// `SPI_GETWHEELSCROLLLINES` and `SPI_GETWHEELSCROLLCHARS` settings.
+fn vertical_wheel_scroll_delta(
+    wheel_delta: i16,
+    shift: bool,
+    wheel_scroll_lines: u32,
+    wheel_scroll_chars: u32,
+) -> ScrollDelta {
+    let wheel_notches = wheel_delta as f32 / WHEEL_DELTA as f32;
+    if shift {
+        return ScrollDelta::Lines(point(wheel_notches * wheel_scroll_chars as f32, 0.0));
+    }
+    match wheel_scroll_lines {
+        // "Scroll one screen at a time" reports WHEEL_PAGESCROLL (u32::MAX) instead of a
+        // line count.
+        WHEEL_PAGESCROLL => ScrollDelta::Pages(point(0.0, wheel_notches)),
+        wheel_scroll_lines => {
+            ScrollDelta::Lines(point(0.0, wheel_notches * wheel_scroll_lines as f32))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WHEEL_PAGESCROLL, vertical_wheel_scroll_delta};
+    use gpui::{ScrollDelta, point};
+
+    #[test]
+    fn page_scroll_setting_produces_pages() {
+        assert_eq!(
+            vertical_wheel_scroll_delta(-120, false, WHEEL_PAGESCROLL, 3),
+            ScrollDelta::Pages(point(0.0, -1.0)),
+        );
+        assert_eq!(
+            vertical_wheel_scroll_delta(60, false, WHEEL_PAGESCROLL, 3),
+            ScrollDelta::Pages(point(0.0, 0.5)),
+        );
+    }
+
+    #[test]
+    fn line_scroll_setting_produces_lines() {
+        assert_eq!(
+            vertical_wheel_scroll_delta(-120, false, 3, 5),
+            ScrollDelta::Lines(point(0.0, -3.0)),
+        );
+        assert_eq!(
+            vertical_wheel_scroll_delta(120, true, WHEEL_PAGESCROLL, 5),
+            ScrollDelta::Lines(point(5.0, 0.0)),
+        );
     }
 }

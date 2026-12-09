@@ -9,10 +9,10 @@ use std::{
 
 use editor::{Editor, EditorElement, EditorStyle};
 use gpui::{
-    Action, Along, AppContext, Axis, DismissEvent, DragMoveEvent, Empty, Entity, FocusHandle,
-    Focusable, ListHorizontalSizingBehavior, MouseButton, Point, ScrollEvent, ScrollStrategy,
-    Subscription, Task, TextStyle, UniformList, UniformListScrollHandle, WeakEntity, actions,
-    anchored, deferred, uniform_list,
+    Action, AppContext, DismissEvent, DragMoveEvent, Empty, Entity, FocusHandle, Focusable,
+    ListHorizontalSizingBehavior, MouseButton, Point, ScrollEvent, ScrollStrategy, Subscription,
+    Task, TextStyle, UniformList, UniformListScrollHandle, WeakEntity, actions, anchored, deferred,
+    uniform_list,
 };
 use notifications::status_toast::StatusToast;
 use project::debugger::{MemoryCell, dap_command::DataBreakpointContext, session::Session};
@@ -231,12 +231,12 @@ impl MemoryView {
         )
         .track_scroll(&view_state.scroll_handle)
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        .on_scroll(cx.listener(|this, evt: &ScrollEvent, window, _| {
+        .on_scroll(cx.listener(|this, _: &ScrollEvent, _, _| {
+            // The list has already applied the scroll to its offset; re-applying it
+            // checks whether it reached either end and more rows should be loaded.
             let mut view_state = this.view_state();
-            let delta = evt.delta.pixel_delta(window.line_height());
             let current_offset = view_state.scroll_handle.offset();
-            view_state
-                .set_offset(current_offset.apply_along(Axis::Vertical, |offset| offset + delta.y));
+            view_state.set_offset(current_offset);
         }))
     }
     fn render_query_bar(&self, cx: &Context<Self>) -> impl IntoElement {

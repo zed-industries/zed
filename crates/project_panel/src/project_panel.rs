@@ -19,7 +19,7 @@ use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, Bounds,
     ClipboardEntry as GpuiClipboardEntry, ClipboardItem, Context, CursorStyle, DismissEvent, Div,
-    DragMoveEvent, Entity, EventEmitter, ExternalDragPayload, ExternalPaths, FileDragPaths,
+    DragMoveEvent, Edges, Entity, EventEmitter, ExternalDragPayload, ExternalPaths, FileDragPaths,
     FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, KeyContext,
     ListHorizontalSizingBehavior, ListSizingBehavior, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, ParentElement, PathPromptOptions, Pixels, Point,
@@ -881,7 +881,7 @@ impl ProjectPanel {
                         this.update_visible_entries(None, false, false, window, cx);
                     }
                     if project_panel_settings.sticky_scroll && !new_settings.sticky_scroll {
-                        this.sticky_items_count = 0;
+                        this.set_sticky_items_count(0);
                     }
                     project_panel_settings = new_settings;
                     this.update_diagnostics(cx);
@@ -1392,6 +1392,17 @@ impl ProjectPanel {
             (DockSide::Right, true) => (entry_bounds.bottom_right(), Anchor::TopRight),
             (DockSide::Right, false) => (entry_bounds.top_right(), Anchor::BottomRight),
         }
+    }
+
+    /// Records how many sticky entries are drawn over the top rows of the list, so that
+    /// page scrolling doesn't skip the rows underneath them.
+    fn set_sticky_items_count(&mut self, count: usize) {
+        self.sticky_items_count = count;
+        let row_height = self.entry_row_height().unwrap_or_default();
+        self.scroll_handle.set_obscured_insets(Edges {
+            top: row_height * count,
+            ..Edges::default()
+        });
     }
 
     /// The height of a single row in the entries list, as measured by the list during its last layout.
@@ -7580,6 +7591,9 @@ impl Render for ProjectPanel {
             self.clear_drag_state(cx);
         }
 
+        // The sticky entries decoration sets the count again if it draws any entries.
+        self.set_sticky_items_count(0);
+
         let has_worktree = !self.state.visible_entries.is_empty();
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
@@ -7948,7 +7962,7 @@ impl Render for ProjectPanel {
                                     |this, marker_entry, window, cx| {
                                         let sticky_entries =
                                             this.render_sticky_entries(marker_entry, window, cx);
-                                        this.sticky_items_count = sticky_entries.len();
+                                        this.set_sticky_items_count(sticky_entries.len());
                                         sticky_entries
                                     },
                                 );
@@ -8028,7 +8042,10 @@ impl Render for ProjectPanel {
                                         let base_handle = &state.base_handle;
                                         let current_offset = base_handle.offset();
                                         let max_offset = base_handle.max_offset();
-                                        let delta = event.delta.pixel_delta(window.line_height());
+                                        let delta = event.delta.pixel_delta(
+                                            window.line_height(),
+                                            base_handle.bounds().size,
+                                        );
                                         let new_offset = (current_offset + delta)
                                             .clamp(&max_offset.neg(), &Point::default());
 

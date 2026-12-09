@@ -5,7 +5,7 @@
 //! elements with uniform height.
 
 use crate::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Edges, Element, ElementId, Entity,
     GlobalElementId, Hitbox, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
     IsZero, LayoutId, ListSizingBehavior, Overflow, Pixels, Point, ScrollHandle, Size,
     StyleRefinement, Styled, Window, point, px, size,
@@ -140,6 +140,12 @@ impl UniformListScrollHandle {
             last_item_size: None,
             y_flipped: false,
         })))
+    }
+
+    /// Sets how much of each edge of the list is covered by content drawn on top
+    /// of its items, such as sticky headers. See [`ScrollHandle::set_obscured_insets`].
+    pub fn set_obscured_insets(&self, insets: Edges<Pixels>) {
+        self.0.borrow().base_handle.set_obscured_insets(insets);
     }
 
     /// Scroll the list so that the given item index is visible.

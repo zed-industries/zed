@@ -10,8 +10,8 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Size, Style, StyleRefinement, Styled,
-    Window, point, px, size,
+    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window,
+    coalesce_scroll_displacement, point, px, size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -874,11 +874,20 @@ impl StateInner {
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta.y)
-            .max(px(0.))
-            .min(scroll_max);
+        let requested_scroll_top = self.scroll_top(scroll_top) - delta.y;
+        let new_scroll_top = requested_scroll_top.max(px(0.)).min(scroll_max);
 
-        if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+        if self.items.summary().has_unknown_height && requested_scroll_top > new_scroll_top {
+            // Unmeasured items count as zero height, so `scroll_max` stops short of
+            // the requested position. Anchor past the measured items instead: layout
+            // measures the skipped items while rendering down to the anchor.
+            let mut anchor = self.list_offset_at_y(new_scroll_top);
+            anchor.offset_in_item += requested_scroll_top - new_scroll_top;
+            self.set_scroll_anchor(Some(anchor));
+            if let Some(anchor) = self.scroll_anchor.as_mut() {
+                anchor.pending = None;
+            }
+        } else if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
         } else {
             self.set_scroll_anchor(Some(self.list_offset_at_y(new_scroll_top)));
@@ -1026,6 +1035,22 @@ impl StateInner {
         self.measuring_behavior = ListMeasuringBehavior::Measure(all_ready);
     }
 
+    /// Moves an anchor whose offset runs past its item onto the item that
+    /// contains it, as far as the items in between have been measured.
+    fn normalize_scroll_top(&self, mut scroll_top: ListOffset) -> ListOffset {
+        let mut cursor = self.items.cursor::<Count>(());
+        cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
+        while let Some(size) = cursor.item().and_then(|item| item.size())
+            && scroll_top.offset_in_item > size.height
+            && scroll_top.item_ix + 1 < self.items.summary().count
+        {
+            scroll_top.item_ix += 1;
+            scroll_top.offset_in_item -= size.height;
+            cursor.next();
+        }
+        scroll_top
+    }
+
     fn layout_items(
         &mut self,
         available_width: Option<Pixels>,
@@ -1049,6 +1074,12 @@ impl StateInner {
                 item_ix: self.items.summary().count,
                 offset_in_item: px(0.),
             };
+            self.set_scroll_anchor(Some(scroll_top));
+        }
+
+        let normalized_scroll_top = self.normalize_scroll_top(scroll_top);
+        if normalized_scroll_top != scroll_top {
+            scroll_top = normalized_scroll_top;
             self.set_scroll_anchor(Some(scroll_top));
         }
 
@@ -1607,15 +1638,17 @@ impl Element for List {
         let height = bounds.size.height;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
-        let mut accumulated_scroll_delta = ScrollDelta::default();
+        let mut accumulated_scroll_delta = Point::<Pixels>::default();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
+                accumulated_scroll_delta = coalesce_scroll_displacement(
+                    accumulated_scroll_delta,
+                    event.delta.pixel_delta(px(20.), bounds.size),
+                );
                 list_state.0.borrow_mut().scroll(
                     &scroll_top,
                     height,
-                    pixel_delta,
+                    accumulated_scroll_delta,
                     current_view,
                     window,
                     cx,
@@ -3844,5 +3877,59 @@ mod test {
             .w_full()
             .h_full()
         }
+    }
+
+    #[gpui::test]
+    fn test_page_scroll_measures_items_beyond_overdraw(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        // 100 items × 20px with a 400px viewport. Only the viewport and 100px of
+        // overdraw are measured before the first scroll.
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(20.)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let draw = |cx: &mut VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(400.)), |_, cx| {
+                cx.new(|_| TestView(state.clone())).into_any_element()
+            });
+        };
+
+        draw(cx);
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(200.)),
+            delta: ScrollDelta::Pages(point(0., -1.)),
+            ..Default::default()
+        });
+        let scroll_top_px = |state: &ListState| {
+            let offset = state.logical_scroll_top();
+            px(20.) * offset.item_ix + offset.offset_in_item
+        };
+
+        draw(cx);
+        assert_eq!(scroll_top_px(&state), px(400.));
+
+        // A page then a pixel scroll before the next frame both apply.
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(200.)),
+            delta: ScrollDelta::Pages(point(0., -1.)),
+            ..Default::default()
+        });
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(200.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-10.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(scroll_top_px(&state), px(810.));
     }
 }

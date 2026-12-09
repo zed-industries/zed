@@ -8283,7 +8283,10 @@ impl Window {
             const SCROLL_PIXELS_PER_LAYER: f32 = 36.0;
             let delta_y = event
                 .delta
-                .pixel_delta(px(SCROLL_PIXELS_PER_LAYER / SCROLL_LINES))
+                .pixel_delta(
+                    px(SCROLL_PIXELS_PER_LAYER / SCROLL_LINES),
+                    size(px(SCROLL_PIXELS_PER_LAYER), px(SCROLL_PIXELS_PER_LAYER)),
+                )
                 .y;
             inspector.update(cx, |inspector, _cx| {
                 if let Some(depth) = inspector.pick_depth.as_mut() {

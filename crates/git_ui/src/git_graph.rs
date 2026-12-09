@@ -4343,13 +4343,12 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let line_height = window.line_height();
-        let delta = event.delta.pixel_delta(line_height);
-
         let table_state = self.table_interaction_state.read(cx);
         let current_offset = table_state.scroll_offset();
 
-        let viewport_height = table_state.scroll_handle.viewport().size.height;
+        let viewport_size = table_state.scroll_handle.viewport().size;
+        let viewport_height = viewport_size.height;
+        let delta = event.delta.pixel_delta(window.line_height(), viewport_size);
 
         let commit_count = match self.graph_data.max_commit_count {
             AllCommitCount::Loading(count) => count,

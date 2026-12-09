@@ -306,7 +306,9 @@ impl ImageView {
         if event.modifiers.control || event.modifiers.platform {
             let delta: f32 = match event.delta {
                 ScrollDelta::Pixels(pixels) => pixels.y.into(),
-                ScrollDelta::Lines(lines) => lines.y * SCROLL_LINE_MULTIPLIER,
+                ScrollDelta::Lines(lines) | ScrollDelta::Pages(lines) => {
+                    lines.y * SCROLL_LINE_MULTIPLIER
+                }
             };
             let zoom_factor = if delta > 0.0 {
                 1.0 + delta.abs() * 0.01
@@ -315,9 +317,15 @@ impl ImageView {
             };
             self.set_zoom(self.zoom_level * zoom_factor, Some(event.position), cx);
         } else {
-            let delta = match event.delta {
-                ScrollDelta::Pixels(pixels) => pixels,
-                ScrollDelta::Lines(lines) => lines.map(|d| px(d * SCROLL_LINE_MULTIPLIER)),
+            let delta = match (event.delta, self.container_bounds) {
+                (ScrollDelta::Pixels(pixels), _) => pixels,
+                (ScrollDelta::Pages(pages), Some(container_bounds)) => point(
+                    container_bounds.size.width * pages.x,
+                    container_bounds.size.height * pages.y,
+                ),
+                (ScrollDelta::Lines(lines) | ScrollDelta::Pages(lines), _) => {
+                    lines.map(|d| px(d * SCROLL_LINE_MULTIPLIER))
+                }
             };
             self.pan_offset += delta;
             cx.notify();

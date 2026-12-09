@@ -21,7 +21,7 @@ use gpui::{
     KeyBindingContextPredicate::{And, Descendant, Equal, Identifier, Not, NotEqual, Or},
     KeyContext, KeybindingKeystroke, MouseButton, PlatformKeyboardMapper, Point, ScrollEvent,
     ScrollStrategy, Stateful, StyledText, Subscription, Task, TextStyleRefinement, WeakEntity,
-    actions, anchored, deferred, div,
+    actions, anchored, deferred, div, size,
 };
 use language::{Language, LanguageConfig, ToOffset as _};
 
@@ -2379,7 +2379,7 @@ impl Render for KeymapEditor {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 // This ensures that the menu is not dismissed in cases where scroll events
                 // with a delta of zero are emitted
-                if !event.delta.pixel_delta(px(1.)).y.is_zero() {
+                if !event.delta.pixel_delta(px(1.), size(px(1.), px(1.))).y.is_zero() {
                     this.context_menu.take();
                     cx.notify();
                 }

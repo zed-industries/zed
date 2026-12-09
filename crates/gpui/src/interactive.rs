@@ -1,6 +1,6 @@
 use crate::{
     BackGestureEvent, Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent,
-    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
+    Modifiers, Pixels, Point, Render, Size, TouchDragEvent, Window, point, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
@@ -571,12 +571,15 @@ impl Deref for ScrollEvent {
 }
 
 /// The scroll delta for a [`ScrollEvent`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScrollDelta {
     /// An exact scroll delta in pixels.
     Pixels(Point<Pixels>),
     /// An inexact scroll delta in lines.
     Lines(Point<f32>),
+    /// An inexact scroll delta in pages, where a page is the size of the
+    /// scrolled viewport.
+    Pages(Point<f32>),
 }
 
 impl Default for ScrollDelta {
@@ -627,59 +630,40 @@ impl ScrollDelta {
     pub fn precise(&self) -> bool {
         match self {
             ScrollDelta::Pixels(_) => true,
-            ScrollDelta::Lines(_) => false,
+            ScrollDelta::Lines(_) | ScrollDelta::Pages(_) => false,
         }
     }
 
-    /// Converts this scroll event into exact pixels.
-    pub fn pixel_delta(&self, line_height: Pixels) -> Point<Pixels> {
+    /// Converts this scroll event into exact pixels, using `page_size` as the
+    /// size of the viewport being scrolled.
+    pub fn pixel_delta(&self, line_height: Pixels, page_size: Size<Pixels>) -> Point<Pixels> {
         match self {
             ScrollDelta::Pixels(delta) => *delta,
             ScrollDelta::Lines(delta) => point(line_height * delta.x, line_height * delta.y),
+            ScrollDelta::Pages(delta) => {
+                point(page_size.width * delta.x, page_size.height * delta.y)
+            }
         }
     }
+}
 
-    /// Combines two scroll deltas into one.
-    /// If the signs of the deltas are the same (both positive or both negative),
-    /// the deltas are added together. If the signs are opposite, the second delta
-    /// (other) is used, effectively overriding the first delta.
-    pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
-        match (self, other) {
-            (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
-                    a.x + b.x
-                } else {
-                    b.x
-                };
-
-                let y = if a.y.signum() == b.y.signum() {
-                    a.y + b.y
-                } else {
-                    b.y
-                };
-
-                ScrollDelta::Pixels(point(x, y))
-            }
-
-            (ScrollDelta::Lines(a), ScrollDelta::Lines(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
-                    a.x + b.x
-                } else {
-                    b.x
-                };
-
-                let y = if a.y.signum() == b.y.signum() {
-                    a.y + b.y
-                } else {
-                    b.y
-                };
-
-                ScrollDelta::Lines(point(x, y))
-            }
-
-            _ => other,
+/// Combines two scroll displacements that have already been resolved to pixels,
+/// for example with [`ScrollDelta::pixel_delta`].
+///
+/// On each axis, displacements in the same direction add up, while a change of
+/// direction replaces the previous displacement.
+pub fn coalesce_scroll_displacement(previous: Point<Pixels>, next: Point<Pixels>) -> Point<Pixels> {
+    let coalesce_axis = |previous: Pixels, next: Pixels| {
+        if previous.signum() == next.signum() {
+            previous + next
+        } else {
+            next
         }
-    }
+    };
+    point(
+        coalesce_axis(previous.x, next.x),
+        coalesce_axis(previous.y, next.y),
+    )
 }
 
 /// A mouse exit event from the platform, generated when the mouse leaves the window.

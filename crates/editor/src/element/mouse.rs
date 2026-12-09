@@ -21,9 +21,12 @@ use crate::{
     CURSORS_VISIBLE_FOR, ColumnarMode, DisplayDiffHunk, DisplayPoint, DisplayRow, Editor,
     EditorSettings, EditorSnapshot, GutterHoverButton, HoveredCursor, JumpData,
     PhantomDiffReviewIndicator, SelectPhase, Selection, SelectionDragState,
-    display_map::ToDisplayPoint, editor_settings::DoubleClickInMultibuffer,
-    hover_popover::hover_at, inlays::inlay_hints::HintTarget, mouse_context_menu,
-    scroll::ScrollPixelOffset,
+    display_map::ToDisplayPoint,
+    editor_settings::DoubleClickInMultibuffer,
+    hover_popover::hover_at,
+    inlays::inlay_hints::HintTarget,
+    mouse_context_menu,
+    scroll::{ScrollAmount, ScrollPixelOffset},
 };
 
 impl EditorElement {
@@ -490,7 +493,9 @@ impl EditorElement {
             let position_map = layout.position_map.clone();
             let editor = self.editor.clone();
             let hitbox = layout.hitbox.clone();
-            let mut delta = ScrollDelta::default();
+            // Events that arrive before the next paint all start from the same stale
+            // `position_map`, so their displacements are accumulated until then.
+            let mut accumulated_delta = gpui::Point::<Pixels>::default();
 
             // Set a minimum scroll_sensitivity of 0.01 to make sure the user doesn't
             // accidentally turn off their scrolling.
@@ -504,8 +509,6 @@ impl EditorElement {
 
             move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    delta = delta.coalesce(event.delta);
-
                     if event.modifiers.secondary(cx)
                         && editor.read(cx).enable_mouse_wheel_zoom
                         && EditorSettings::get_global(cx).mouse_wheel_zoom
@@ -524,8 +527,8 @@ impl EditorElement {
                         editor.update(cx, |editor, cx| {
                             let line_height = position_map.line_height;
                             let glyph_width = position_map.em_layout_width;
-                            let delta = match delta {
-                                gpui::ScrollDelta::Pixels(mut pixels) => {
+                            let event_delta = match event.delta {
+                                ScrollDelta::Pixels(mut pixels) => {
                                     //Trackpad
                                     editor
                                         .scroll_manager
@@ -533,11 +536,35 @@ impl EditorElement {
                                     pixels
                                 }
 
-                                gpui::ScrollDelta::Lines(lines) => {
+                                ScrollDelta::Lines(lines) => {
                                     //Not trackpad
                                     point(lines.x * glyph_width, lines.y * line_height)
                                 }
+
+                                ScrollDelta::Pages(pages) => {
+                                    let text_size = position_map.text_hitbox.size;
+                                    let visible_line_count = editor
+                                        .visible_line_count()
+                                        .unwrap_or_else(|| (text_size.height / line_height) as f64);
+                                    let visible_column_count = editor
+                                        .visible_column_count()
+                                        .unwrap_or_else(|| (text_size.width / glyph_width) as f64);
+                                    // Resolve one full page like `PageDown` does, then scale it,
+                                    // so that fractional and combined pages stay proportional.
+                                    let lines_per_page =
+                                        ScrollAmount::Page(1.).lines(visible_line_count) as f32;
+                                    let columns_per_page = ScrollAmount::PageWidth(1.)
+                                        .columns(visible_column_count)
+                                        as f32;
+                                    point(
+                                        pages.x * columns_per_page * glyph_width,
+                                        pages.y * lines_per_page * line_height,
+                                    )
+                                }
                             };
+                            accumulated_delta =
+                                gpui::coalesce_scroll_displacement(accumulated_delta, event_delta);
+                            let delta = accumulated_delta;
 
                             let current_scroll_position = position_map.snapshot.scroll_position();
                             let x = (current_scroll_position.x
@@ -1237,6 +1264,55 @@ mod tests {
         test::editor_test_context::EditorTestContext,
     };
     use gpui::{Modifiers, TestAppContext};
+
+    #[gpui::test]
+    async fn test_page_scroll_delta_scrolls_by_visible_lines(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        cx.set_state(&format!("ˇ{}", "line\n".repeat(500)));
+        cx.run_until_parked();
+
+        let (text_bounds, visible_line_count) = cx.update_editor(|editor, _, _| {
+            let position_map = editor
+                .last_position_map
+                .as_ref()
+                .expect("editor should have been laid out");
+            (
+                position_map.text_hitbox.bounds,
+                editor
+                    .visible_line_count()
+                    .expect("editor should have been laid out"),
+            )
+        });
+        assert!(visible_line_count > 2.0);
+
+        let page_event = |pages: f32| {
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: text_bounds.center(),
+                delta: ScrollDelta::Pages(point(0., pages)),
+                modifiers: Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            })
+        };
+        // Dispatches all events before the editor is painted again.
+        let scroll_pages = |pages: &[f32], cx: &mut EditorTestContext| {
+            cx.update(|window, cx| {
+                for &pages in pages {
+                    window.dispatch_event(page_event(pages), cx);
+                }
+            });
+            cx.run_until_parked();
+            cx.update_editor(|editor, window, cx| editor.snapshot(window, cx).scroll_position().y)
+        };
+
+        // A full page keeps one line of the previous page visible, like `PageDown`.
+        let page = (visible_line_count - 1.0).trunc();
+        assert_eq!(scroll_pages(&[-1.], &mut cx), page);
+        assert_eq!(scroll_pages(&[-1., -1.], &mut cx), page * 3.0);
+        assert_eq!(scroll_pages(&[-0.5, -0.5], &mut cx), page * 4.0);
+        assert_eq!(scroll_pages(&[2.], &mut cx), page * 2.0);
+    }
 
     #[gpui::test]
     async fn test_mouse_drag_preserves_pending_sticky_header_autoscroll(cx: &mut TestAppContext) {

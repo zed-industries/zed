@@ -7,8 +7,8 @@ use git::{
     repository::{InitialGraphCommitData, LogSource, RepoPath},
 };
 use gpui::{
-    AnyWindowHandle, Empty, Entity, InputEvent as _, KeyDownEvent, Keystroke, Size, TestAppContext,
-    VisualTestContext,
+    AnyWindowHandle, Empty, Entity, InputEvent as _, KeyDownEvent, Keystroke, ScrollDelta,
+    ScrollEvent, Size, TestAppContext, VisualTestContext,
 };
 use itertools::iproduct;
 use language::{
@@ -4353,6 +4353,63 @@ async fn test_collapse_selected_entry_scrolls_into_view(cx: &mut TestAppContext)
             );
         });
     }
+}
+
+#[gpui::test]
+async fn test_page_scroll_does_not_skip_rows_under_sticky_entries(cx: &mut TestAppContext) {
+    init_test(cx);
+    let files = (0..40)
+        .map(|index| (format!("file_{index:02}.rs"), json!("")))
+        .collect::<serde_json::Map<_, _>>();
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({ "src": { "nested": files } }),
+        size(px(800.), px(400.)),
+        cx,
+    )
+    .await;
+    let cx = &mut cx;
+    toggle_expand_dir(&panel, "root/src", cx);
+    toggle_expand_dir(&panel, "root/src/nested", cx);
+    cx.update(|_, cx| {
+        let settings = *ProjectPanelSettings::get_global(cx);
+        ProjectPanelSettings::override_global(
+            ProjectPanelSettings {
+                sticky_scroll: true,
+                ..settings
+            },
+            cx,
+        );
+    });
+
+    let viewport = panel.read_with(cx, |panel, _| panel.scroll_handle.viewport());
+    let scroll = |delta: ScrollDelta, cx: &mut VisualTestContext| {
+        cx.simulate_event(ScrollEvent {
+            position: viewport.center(),
+            delta,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+
+    scroll(ScrollDelta::Pixels(point(px(0.), px(-200.))), cx);
+    let (offset_before, sticky_height) = panel.read_with(cx, |panel, _| {
+        assert!(
+            panel.sticky_items_count > 0,
+            "sticky entries should be shown"
+        );
+        let row_height = panel.entry_row_height().expect("list is laid out");
+        (
+            panel.scroll_handle.offset().y,
+            row_height * panel.sticky_items_count,
+        )
+    });
+
+    scroll(ScrollDelta::Pages(point(0., -1.)), cx);
+    let offset_after = panel.read_with(cx, |panel, _| panel.scroll_handle.offset().y);
+    assert_eq!(
+        offset_before - offset_after,
+        viewport.size.height - sticky_height
+    );
 }
 
 #[gpui::test]
