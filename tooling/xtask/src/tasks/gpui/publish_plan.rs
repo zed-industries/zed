@@ -266,6 +266,7 @@ mod tests {
                 sha: revision.parse().map_err(anyhow::Error::msg)?,
                 update_registry: false,
                 bump: super::super::ReleaseBump::Patch,
+                version: None,
                 workflow_output: None,
             };
             assert_eq!(
@@ -283,6 +284,7 @@ mod tests {
             sha: WORKSPACE_REVISION.parse().map_err(anyhow::Error::msg)?,
             update_registry: false,
             bump: super::super::ReleaseBump::Patch,
+            version: None,
             workflow_output: None,
         };
         for url in [
