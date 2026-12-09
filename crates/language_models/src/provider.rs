@@ -7,6 +7,7 @@ pub mod anthropic_compatible;
 pub mod api_compatible;
 pub mod bedrock;
 pub mod cloud;
+pub mod cloudwise;
 pub mod copilot_chat;
 pub mod deepseek;
 pub mod google;

@@ -5,7 +5,8 @@ use settings::RegisterSetting;
 
 use crate::provider::{
     anthropic, anthropic::AnthropicSettings, anthropic_compatible::AnthropicCompatibleSettings,
-    bedrock, bedrock::AmazonBedrockSettings, cloud::ZedDotDevSettings, deepseek::DeepSeekSettings,
+    bedrock, bedrock::AmazonBedrockSettings, cloud::ZedDotDevSettings,
+    cloudwise::CloudWiseSettings, deepseek::DeepSeekSettings,
     google::GoogleSettings, llama_cpp::LlamaCppSettings, lmstudio::LmStudioSettings, mistral,
     mistral::MistralSettings, ollama::OllamaSettings, open_ai::OpenAiSettings,
     open_ai_compatible::OpenAiCompatibleSettings, open_router, open_router::OpenRouterSettings,
@@ -29,6 +30,7 @@ pub struct AllLanguageModelSettings {
     pub openai: OpenAiSettings,
     pub openai_compatible: HashMap<Arc<str>, OpenAiCompatibleSettings>,
     pub vercel_ai_gateway: VercelAiGatewaySettings,
+    pub cloudwise: CloudWiseSettings,
     pub x_ai: XAiSettings,
     pub zed_dot_dev: ZedDotDevSettings,
 }
@@ -63,6 +65,7 @@ impl settings::Settings for AllLanguageModelSettings {
         let openai = language_models.openai.unwrap();
         let openai_compatible = language_models.openai_compatible.unwrap();
         let vercel_ai_gateway = language_models.vercel_ai_gateway.unwrap();
+        let cloudwise = language_models.cloudwise.unwrap();
         let x_ai = language_models.x_ai.unwrap();
         let zed_dot_dev = language_models.zed_dot_dev.unwrap();
         Self {
@@ -197,6 +200,15 @@ impl settings::Settings for AllLanguageModelSettings {
                 custom_headers: custom_headers_from(
                     "Vercel AI Gateway",
                     vercel_ai_gateway.custom_headers,
+                    &[],
+                ),
+            },
+            cloudwise: CloudWiseSettings {
+                api_url: cloudwise.api_url.unwrap(),
+                available_models: cloudwise.available_models.unwrap_or_default(),
+                custom_headers: custom_headers_from(
+                    "CloudWise MaaS",
+                    cloudwise.custom_headers,
                     &[],
                 ),
             },
