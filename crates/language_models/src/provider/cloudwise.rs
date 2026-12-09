@@ -16,16 +16,15 @@ use language_model::{
     unavailable_error,
 };
 use serde::Deserialize;
-pub use settings::OpenAiCompatibleModelCapabilities as ModelCapabilities;
 pub use settings::CloudWiseAvailableModel as AvailableModel;
+pub use settings::OpenAiCompatibleModelCapabilities as ModelCapabilities;
 use settings::{Settings, SettingsStore};
 use std::sync::{Arc, LazyLock};
 use ui::IconName;
 use util::ResultExt;
 
 const PROVIDER_ID: LanguageModelProviderId = LanguageModelProviderId::new("cloudwise");
-const PROVIDER_NAME: LanguageModelProviderName =
-    LanguageModelProviderName::new("CloudWise MaaS");
+const PROVIDER_NAME: LanguageModelProviderName = LanguageModelProviderName::new("CloudWise MaaS");
 
 const API_URL: &str = "https://api-us.cloudwise.ai/api/v1";
 const API_KEY_ENV_VAR_NAME: &str = "CLOUDWISE_API_KEY";
@@ -288,7 +287,7 @@ impl LanguageModelProvider for CloudWiseLanguageModelProvider {
     }
 
     fn icon(&self) -> IconOrSvg {
-        IconOrSvg::Icon(IconName::AiCloudWise)
+        IconOrSvg::Icon(IconName::AiOpenAiCompat)
     }
 
     fn default_model(&self, cx: &App) -> Option<LanguageModel> {
@@ -651,11 +650,7 @@ mod tests {
                 .body(AsyncBody::from(r#"{"error":{"message":"invalid key"}}"#))?)
         });
         let provider = cx.update(|cx| {
-            CloudWiseLanguageModelProvider::new(
-                http_client,
-                Arc::new(TestCredentialsProvider),
-                cx,
-            )
+            CloudWiseLanguageModelProvider::new(http_client, Arc::new(TestCredentialsProvider), cx)
         });
 
         cx.update(|cx| provider.set_api_key(Some("test-key".to_string()), cx))

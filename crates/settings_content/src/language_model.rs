@@ -497,8 +497,6 @@ impl Default for OpenAiCompatibleModelCapabilities {
 
 #[with_fallible_options]
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema, MergeFrom)]
-#[with_fallible_options]
-#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema, MergeFrom)]
 pub struct CloudWiseSettingsContent {
     pub api_url: Option<String>,
     pub available_models: Option<Vec<CloudWiseAvailableModel>>,
@@ -517,6 +515,8 @@ pub struct CloudWiseAvailableModel {
     pub capabilities: OpenAiCompatibleModelCapabilities,
 }
 
+#[with_fallible_options]
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema, MergeFrom)]
 pub struct VercelAiGatewaySettingsContent {
     pub api_url: Option<String>,
     pub available_models: Option<Vec<VercelAiGatewayAvailableModel>>,
