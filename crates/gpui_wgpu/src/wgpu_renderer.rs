@@ -222,7 +222,11 @@ struct WgpuRendererCore {
     rendering_params: RenderingParameters,
     is_bgr: bool,
     dual_source_blending: bool,
-    transient_attachments: bool,
+    /// Whether the depth attachment may be allocated with `TRANSIENT_ATTACHMENT`.
+    /// Cleared after a depth allocation fails: some drivers serve transient
+    /// attachments from a smaller heap than ordinary attachment memory, so the
+    /// retry should not ask for it.
+    depth_transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
     /// Read by the headless renderer to create its render target.
@@ -1107,10 +1111,13 @@ impl WgpuRenderer {
             return false;
         };
 
-        if let Some(error) = self.last_surface_error.take().or_else(|| {
-            self.device_errors
-                .observe_error(&mut self.observed_error_generation)
-        }) {
+        let device_error = self
+            .device_errors
+            .observe_error(&mut self.observed_error_generation);
+        if let Some(error) = device_error
+            .clone()
+            .or_else(|| self.last_surface_error.take())
+        {
             self.failed_frame_count += 1;
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",
@@ -1124,6 +1131,16 @@ impl WgpuRenderer {
                 self.atlas.clear();
                 self.needs_redraw = true;
                 self.failed_frame_count = 0;
+                return false;
+            }
+
+            // A depth attachment that ran out of memory is cached at the window size,
+            // so every later frame would reuse the invalid view and fail validation,
+            // leaving the window blank until the process exits. Drop it and draw
+            // again so the next frame retries with a fresh allocation.
+            if device_error.is_some() && core.invalidate_depth_texture() {
+                log::warn!("Depth attachment failed to allocate; retrying next frame");
+                self.needs_redraw = true;
                 return false;
             }
         } else {
@@ -1298,7 +1315,7 @@ impl WgpuRendererCore {
             rendering_params,
             is_bgr: false,
             dual_source_blending,
-            transient_attachments: context.supports_transient_attachments(),
+            depth_transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
             #[cfg(all(
@@ -1584,7 +1601,7 @@ impl WgpuRendererCore {
         {
             return;
         }
-        let usage = if self.transient_attachments {
+        let usage = if self.depth_transient_attachments {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -1609,6 +1626,23 @@ impl WgpuRendererCore {
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.depth_texture = Some(DepthTexture { texture, view });
+    }
+
+    /// Drops the cached depth attachment after a GPU error so the next frame
+    /// allocates a new one instead of reusing a view that failed validation.
+    ///
+    /// A failed `create_texture` returns an error texture whose view is invalid but
+    /// whose size still matches the window, so `ensure_depth_texture` would keep
+    /// returning it and every later submit would fail validation. The retry also
+    /// stops requesting `TRANSIENT_ATTACHMENT` memory, which some drivers serve from
+    /// a smaller heap than ordinary attachment memory. Returns whether a texture was
+    /// dropped.
+    fn invalidate_depth_texture(&mut self) -> bool {
+        if self.depth_texture.take().is_none() {
+            return false;
+        }
+        self.depth_transient_attachments = false;
+        true
     }
 
     fn write_instances(
@@ -3057,6 +3091,58 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_renderer_retries_failed_depth_texture_without_transient_attachment()
+    -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(16, 16);
+        let depth_texture = |renderer: &WgpuHeadlessRenderer| {
+            renderer
+                .core
+                .depth_texture
+                .as_ref()
+                .map(|depth| depth.texture.clone())
+        };
+
+        renderer.core.ensure_depth_texture(size);
+        let first = depth_texture(&renderer).expect("depth texture");
+        assert!(
+            first
+                .usage()
+                .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT),
+            "the first depth texture should use the transient heap when it is available"
+        );
+
+        // An allocation that fails returns an invalid texture that still reports the
+        // window size, so recovery has to replace it rather than keep it cached.
+        assert!(renderer.core.invalidate_depth_texture());
+        assert!(renderer.core.depth_texture.is_none());
+
+        renderer.core.ensure_depth_texture(size);
+        let retried = depth_texture(&renderer).expect("retried depth texture");
+        assert_ne!(retried, first, "the failed depth texture must be replaced");
+        assert!(
+            !retried
+                .usage()
+                .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT),
+            "the retry should allocate in ordinary attachment memory"
+        );
+
+        // A later failure replaces that texture too, so freeing memory can recover
+        // even when the first retry also failed.
+        assert!(renderer.core.invalidate_depth_texture());
+        assert!(renderer.core.depth_texture.is_none());
+        renderer.core.ensure_depth_texture(size);
+        assert!(
+            !depth_texture(&renderer)
+                .expect("third depth texture")
+                .usage()
+                .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+        );
         Ok(())
     }
 
