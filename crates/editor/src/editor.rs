@@ -5255,12 +5255,16 @@ impl Editor {
             return;
         }
         self.transact(window, cx, |this, window, cx| {
-            let linked_edits = this.linked_edits_for_selections(Arc::from(""), cx);
-
             let display_map = this.display_map.update(cx, |map, cx| map.snapshot(cx));
             let buffer = display_map.buffer_snapshot();
-            let mut selections: Vec<Selection<MultiBufferPoint>> = this
-                .selections_with_autoclose_pairs(&display_map, cx)
+            let pair_selections = this.selections_with_autoclose_pairs(&display_map, cx);
+            let linked_edits = this.linked_edits_for_selection_offsets(
+                &pair_selections,
+                buffer,
+                Arc::from(""),
+                cx,
+            );
+            let mut selections: Vec<Selection<MultiBufferPoint>> = pair_selections
                 .into_iter()
                 .map(|selection| selection.map(|offset| offset.to_point(buffer)))
                 .collect();

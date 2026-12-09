@@ -143,15 +143,16 @@ impl Editor {
                                         .start
                                         .strip_suffix(&pair.end)
                                         .unwrap_or(&pair.start[..prefix_len]);
-                                    opener_prefix_boundary_allows_match(
-                                        prefix,
-                                        prefix_start,
-                                        &snapshot,
-                                    ) && (prefix_len == 0
+                                    (prefix_len == 0
                                         || snapshot.contains_str_at(
                                             prefix_start,
                                             &pair.start[..prefix_len],
                                         ))
+                                        && opener_prefix_boundary_allows_match(
+                                            prefix,
+                                            prefix_start,
+                                            &snapshot,
+                                        )
                                 });
                             if preceding_text_matches_prefix {
                                 bracket_pair = Some(pair.clone());
@@ -984,6 +985,60 @@ impl Editor {
                 linked_edits.push(self, range, text.clone(), cx);
             }
         }
+        linked_edits
+    }
+
+    pub(super) fn linked_edits_for_selection_offsets(
+        &self,
+        selections: &[Selection<MultiBufferOffset>],
+        buffer: &MultiBufferSnapshot,
+        text: Arc<str>,
+        cx: &App,
+    ) -> LinkedEdits {
+        let mut linked_edits = LinkedEdits::new();
+        if self.linked_edit_ranges.is_empty() {
+            return linked_edits;
+        }
+
+        let mut sorted_ranges: Vec<Range<MultiBufferOffset>> = selections
+            .iter()
+            .map(|selection| selection.range())
+            .collect();
+        sorted_ranges.sort_by_key(|range| (range.start, range.end));
+
+        let mut merged_ranges: Vec<Range<MultiBufferOffset>> =
+            Vec::with_capacity(sorted_ranges.len());
+        for range in sorted_ranges {
+            if let Some(last) = merged_ranges.last_mut() {
+                if range.start < last.end {
+                    last.end = last.end.max(range.end);
+                    continue;
+                }
+                if range.start == last.end && range.is_empty() {
+                    // An empty cursor sitting on the end of a non-empty pair moves left into
+                    // that pair (or duplicates an identical empty cursor), so omit it to avoid
+                    // emitting overlapping edits in `apply_with_left_expansion`.
+                    continue;
+                }
+            }
+            merged_ranges.push(range);
+        }
+
+        for range in merged_ranges {
+            let end_bias = if range.is_empty() {
+                Bias::Right
+            } else {
+                Bias::Left
+            };
+            let anchor_range =
+                buffer.anchor_after(range.start)..buffer.anchor_at(range.end, end_bias);
+            let Some((_, buffer_range)) = buffer.anchor_range_to_buffer_anchor_range(anchor_range)
+            else {
+                continue;
+            };
+            linked_edits.push(self, buffer_range, text.clone(), cx);
+        }
+
         linked_edits
     }
 
@@ -2105,6 +2160,7 @@ impl Editor {
                     && let Some(scope) = buffer.language_scope_at(selection.start)
                 {
                     let mut matched_disabled: Option<(_, _, usize)> = None;
+                    let mut caret_syntax: Option<Option<AutocloseCaretSyntax<'_>>> = None;
 
                     for (pair, enabled) in scope.brackets() {
                         if !pair.close {
@@ -2123,18 +2179,19 @@ impl Editor {
                             continue;
                         }
 
+                        if let Some(prefix) = pair.start.strip_suffix(&pair.end)
+                            && !opener_prefix_boundary_allows_match(
+                                prefix,
+                                pair_start.to_point(buffer),
+                                buffer,
+                            )
+                        {
+                            continue;
+                        }
+
                         let close_end = selection.start + pair.end.len();
 
                         if enabled {
-                            if let Some(prefix) = pair.start.strip_suffix(&pair.end)
-                                && !opener_prefix_boundary_allows_match(
-                                    prefix,
-                                    pair_start.to_point(buffer),
-                                    buffer,
-                                )
-                            {
-                                continue;
-                            }
                             candidate_range = Some((pair_start, close_end));
                             break;
                         }
@@ -2145,10 +2202,20 @@ impl Editor {
                             continue;
                         }
 
+                        let Some(syntax) = caret_syntax
+                            .get_or_insert_with(|| {
+                                AutocloseCaretSyntax::new(buffer, selection.start)
+                            })
+                            .as_ref()
+                        else {
+                            continue;
+                        };
+
                         // Disabled pairs at the caret (e.g. quotes inside `@string`) only qualify
                         // when the surrounding characters match actual syntax delimiter tokens.
-                        if is_autoclose_delimiter_pair(
+                        if syntax.is_delimiter_pair(
                             buffer,
+                            pair,
                             pair_start,
                             selection.start,
                             close_end,
@@ -3208,10 +3275,16 @@ fn opener_prefix_boundary_allows_match(
     if prefix.is_empty() || !prefix.chars().all(char::is_alphabetic) || prefix_start.column == 0 {
         return true;
     }
+    if buffer.clip_point(prefix_start, Bias::Left) != prefix_start {
+        return false;
+    }
     buffer
         .reversed_chars_at(prefix_start)
         .next()
-        .is_none_or(|character| !buffer.char_classifier_at(prefix_start).is_word(character))
+        .is_none_or(|character| {
+            !buffer.char_classifier_at(prefix_start).is_word(character)
+                && !unicode_ident::is_xid_continue(character)
+        })
 }
 
 fn selection_preserved_by_display_map(
@@ -3232,155 +3305,238 @@ fn selection_preserved_by_display_map(
     resolved_start == start_point && resolved_end == end_point
 }
 
-fn is_autoclose_delimiter_pair(
-    buffer: &MultiBufferSnapshot,
-    pair_start: MultiBufferOffset,
-    caret: MultiBufferOffset,
-    close_end: MultiBufferOffset,
-) -> bool {
-    let buffer_ranges = buffer.range_to_buffer_ranges(pair_start..close_end);
-    let [(buffer_snapshot, buffer_range, _)] = buffer_ranges.as_slice() else {
-        return false;
-    };
+enum AutocloseCaretNode<'a> {
+    HiddenLiteral(language::Node<'a>),
+    OpenToken {
+        open_node: language::Node<'a>,
+        ancestors: SmallVec<[language::Node<'a>; 8]>,
+    },
+}
 
-    if !buffer_snapshot.is_syntax_parsed_for_current_text() {
-        return false;
-    }
+struct AutocloseCaretSyntax<'a> {
+    buffer_snapshot: &'a language::BufferSnapshot,
+    caret_offset: usize,
+    layer: language::SyntaxLayer<'a>,
+    node: AutocloseCaretNode<'a>,
+}
 
-    let pair_start_offset = buffer_range.start.0;
-    let close_end_offset = buffer_range.end.0;
-    if close_end_offset - pair_start_offset != close_end - pair_start {
-        return false;
-    }
-    let caret_offset = pair_start_offset + (caret - pair_start);
-
-    let Some(layer) = buffer_snapshot.syntax_layer_for_language_scope_at(caret_offset) else {
-        return false;
-    };
-
-    let root = layer.node();
-
-    // Walk with a TreeCursor rooted at `layer.node()` rather than calling `Node::parent()`,
-    // because `ts_node_parent` drops `root_node_with_offset` shifts on injected syntax layers.
-    let mut cursor = root.walk();
-    while cursor
-        .goto_first_child_for_byte(caret_offset.saturating_sub(1))
-        .is_some()
-    {}
-
-    // Recognize empty literals whose delimiters are hidden external tokens (e.g. Rust raw
-    // strings), which have only a single zero-length content child at the caret.
-    let is_hidden_delimiter_literal = |node: language::Node<'_>| {
-        !node.is_error()
-            && !node.has_error()
-            && node.start_byte() <= pair_start_offset
-            && node.end_byte() == close_end_offset
-            && node.child_count() == 1
-            && node
-                .child(0)
-                .is_some_and(|child| child.byte_range() == (caret_offset..caret_offset))
-    };
-    if is_hidden_delimiter_literal(cursor.node()) {
-        return true;
-    }
-    if cursor.node().byte_range() == (caret_offset..caret_offset) {
-        if !cursor.goto_parent() {
-            return false;
+impl<'a> AutocloseCaretSyntax<'a> {
+    fn new(buffer: &'a MultiBufferSnapshot, caret: MultiBufferOffset) -> Option<Self> {
+        let (buffer_snapshot, caret_buffer_offset) = buffer.point_to_buffer_offset(caret)?;
+        if !buffer_snapshot.is_syntax_parsed_for_current_text() {
+            return None;
         }
-        if is_hidden_delimiter_literal(cursor.node()) {
-            return true;
-        }
-    }
 
-    let mut open_node = cursor.node();
-    if open_node.end_byte() != caret_offset {
-        return false;
-    }
+        let caret_offset = caret_buffer_offset.0;
+        let layer = buffer_snapshot.syntax_layer_for_language_scope_at(caret_offset)?;
+        let root = layer.node();
 
-    while cursor.goto_parent() {
-        let parent = cursor.node();
-        if parent.end_byte() == caret_offset {
-            open_node = parent;
-        } else {
-            break;
-        }
-    }
+        // Walk with a TreeCursor rooted at `layer.node()` rather than calling `Node::parent()`,
+        // because `ts_node_parent` drops `root_node_with_offset` shifts on injected syntax layers.
+        let mut cursor = root.walk();
+        while cursor
+            .goto_first_child_for_byte(caret_offset.saturating_sub(1))
+            .is_some()
+        {}
 
-    while cursor.node().end_byte() < close_end_offset {
-        if !cursor.goto_parent() {
-            return false;
-        }
-    }
-    let enclosing = cursor.node();
-
-    let Some(close_node) = enclosing.descendant_for_byte_range(caret_offset, close_end_offset)
-    else {
-        return false;
-    };
-    if close_node.byte_range() != (caret_offset..close_end_offset) {
-        return false;
-    }
-
-    let pair_len = close_end_offset - pair_start_offset;
-    let enclosing_range = enclosing.byte_range();
-    let containing_byte_range = if enclosing_range.len().saturating_sub(pair_len)
-        <= MAX_AUTOCLOSE_ENCLOSING_NODE_PADDING_BYTES
-    {
-        enclosing_range
-    } else {
-        open_node.start_byte().min(pair_start_offset)..close_end_offset
-    };
-
-    let mut matches = buffer_snapshot.matches_in_layer_with_options(
-        layer,
-        enclosing,
-        pair_start_offset..close_end_offset,
-        TreeSitterOptions {
-            containing_byte_range: Some(containing_byte_range),
-            ..Default::default()
-        },
-        |grammar| grammar.brackets_config.as_ref().map(|config| &config.query),
-    );
-    let configs: Vec<_> = matches
-        .grammars()
-        .iter()
-        .map(|grammar| grammar.brackets_config.as_ref())
-        .collect();
-
-    while let Some(mat) = matches.peek() {
-        let Some(Some(config)) = configs.get(mat.grammar_index) else {
-            matches.advance();
-            continue;
+        // Recognize empty literals whose delimiters are hidden external tokens (e.g. Rust raw
+        // strings), which have only a single zero-length content child at the caret.
+        let is_hidden_delimiter_literal = |node: language::Node<'_>| {
+            !node.is_error()
+                && !node.has_error()
+                && node.child_count() == 1
+                && node
+                    .child(0)
+                    .is_some_and(|child| child.byte_range() == (caret_offset..caret_offset))
         };
-        if config
-            .patterns
-            .get(mat.pattern_index)
-            .is_some_and(|pattern| pattern.newline_only)
-        {
-            matches.advance();
-            continue;
+        if is_hidden_delimiter_literal(cursor.node()) {
+            return Some(Self {
+                buffer_snapshot,
+                caret_offset,
+                layer,
+                node: AutocloseCaretNode::HiddenLiteral(cursor.node()),
+            });
         }
-
-        let mut open = None;
-        let mut close = None;
-        for capture in mat.captures {
-            if capture.index == config.open_capture_ix {
-                open = Some(capture.node.byte_range());
-            } else if capture.index == config.close_capture_ix {
-                close = Some(capture.node.byte_range());
+        if cursor.node().byte_range() == (caret_offset..caret_offset) {
+            if !cursor.goto_parent() {
+                return None;
+            }
+            if is_hidden_delimiter_literal(cursor.node()) {
+                return Some(Self {
+                    buffer_snapshot,
+                    caret_offset,
+                    layer,
+                    node: AutocloseCaretNode::HiddenLiteral(cursor.node()),
+                });
             }
         }
 
-        if let (Some(open), Some(close)) = (open, close)
-            && open.start <= pair_start_offset
-            && open.end == caret_offset
-            && close == (caret_offset..close_end_offset)
-        {
-            return true;
+        let mut open_node = cursor.node();
+        if open_node.end_byte() != caret_offset {
+            return None;
         }
 
-        matches.advance();
+        let mut ancestors = SmallVec::<[language::Node<'a>; 8]>::new();
+        while cursor.goto_parent() {
+            let parent = cursor.node();
+            if parent.end_byte() == caret_offset {
+                open_node = parent;
+            } else {
+                ancestors.push(parent);
+                while cursor.goto_parent() {
+                    ancestors.push(cursor.node());
+                }
+                break;
+            }
+        }
+
+        Some(Self {
+            buffer_snapshot,
+            caret_offset,
+            layer,
+            node: AutocloseCaretNode::OpenToken {
+                open_node,
+                ancestors,
+            },
+        })
     }
 
-    false
+    fn is_delimiter_pair(
+        &self,
+        buffer: &MultiBufferSnapshot,
+        pair: &BracketPair,
+        pair_start: MultiBufferOffset,
+        caret: MultiBufferOffset,
+        close_end: MultiBufferOffset,
+    ) -> bool {
+        let buffer_ranges = buffer.range_to_buffer_ranges(pair_start..close_end);
+        let [(candidate_buffer, buffer_range, _)] = buffer_ranges.as_slice() else {
+            return false;
+        };
+        if candidate_buffer.remote_id() != self.buffer_snapshot.remote_id() {
+            return false;
+        }
+
+        let pair_start_offset = buffer_range.start.0;
+        let close_end_offset = buffer_range.end.0;
+        if close_end_offset - pair_start_offset != close_end - pair_start
+            || pair_start_offset + (caret - pair_start) != self.caret_offset
+        {
+            return false;
+        }
+
+        let (open_node, ancestors) = match &self.node {
+            AutocloseCaretNode::HiddenLiteral(node) => {
+                return node.start_byte() <= pair_start_offset
+                    && node.end_byte() == close_end_offset;
+            }
+            AutocloseCaretNode::OpenToken {
+                open_node,
+                ancestors,
+            } => (*open_node, ancestors),
+        };
+
+        let Some(&enclosing) = ancestors
+            .iter()
+            .find(|node| node.end_byte() >= close_end_offset)
+        else {
+            return false;
+        };
+
+        let stripped_end = pair
+            .end
+            .strip_prefix("\r\n")
+            .or_else(|| pair.end.strip_prefix('\n'))
+            .filter(|rest| !rest.is_empty());
+        let leading_newline_len = stripped_end.map_or(0, |rest| pair.end.len() - rest.len());
+        let close_without_leading_newline = stripped_end.unwrap_or(&pair.end);
+        let has_opener_prefix = pair
+            .start
+            .strip_suffix(close_without_leading_newline)
+            .is_some_and(|prefix| !prefix.is_empty());
+
+        let close_node_matches = |start: usize| {
+            enclosing
+                .descendant_for_byte_range(start, close_end_offset)
+                .is_some_and(|node| node.byte_range() == (start..close_end_offset))
+        };
+        let valid_close_start = if close_node_matches(self.caret_offset) {
+            self.caret_offset
+        } else if leading_newline_len > 0
+            && close_node_matches(self.caret_offset + leading_newline_len)
+        {
+            self.caret_offset + leading_newline_len
+        } else {
+            return false;
+        };
+
+        let pair_len = close_end_offset - pair_start_offset;
+        let enclosing_range = enclosing.byte_range();
+        let containing_byte_range = if enclosing_range.len().saturating_sub(pair_len)
+            <= MAX_AUTOCLOSE_ENCLOSING_NODE_PADDING_BYTES
+        {
+            enclosing_range
+        } else {
+            open_node.start_byte().min(pair_start_offset)..close_end_offset
+        };
+
+        let mut matches = self.buffer_snapshot.matches_in_layer_with_options(
+            &self.layer,
+            enclosing,
+            pair_start_offset..close_end_offset,
+            TreeSitterOptions {
+                containing_byte_range: Some(containing_byte_range),
+                ..Default::default()
+            },
+            |grammar| grammar.brackets_config.as_ref().map(|config| &config.query),
+        );
+        let configs: Vec<_> = matches
+            .grammars()
+            .iter()
+            .map(|grammar| grammar.brackets_config.as_ref())
+            .collect();
+
+        while let Some(mat) = matches.peek() {
+            let Some(Some(config)) = configs.get(mat.grammar_index) else {
+                matches.advance();
+                continue;
+            };
+            if config
+                .patterns
+                .get(mat.pattern_index)
+                .is_some_and(|pattern| pattern.newline_only)
+            {
+                matches.advance();
+                continue;
+            }
+
+            let mut open = None;
+            let mut close = None;
+            for capture in mat.captures {
+                if capture.index == config.open_capture_ix {
+                    open = Some(capture.node.byte_range());
+                } else if capture.index == config.close_capture_ix {
+                    close = Some(capture.node.byte_range());
+                }
+            }
+
+            if let (Some(open), Some(close)) = (open, close) {
+                let open_matches = if has_opener_prefix {
+                    open.start == pair_start_offset
+                } else {
+                    open.start <= pair_start_offset
+                };
+                if open_matches
+                    && open.end == self.caret_offset
+                    && close == (valid_close_start..close_end_offset)
+                {
+                    return true;
+                }
+            }
+
+            matches.advance();
+        }
+
+        false
+    }
 }

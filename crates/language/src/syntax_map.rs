@@ -1110,7 +1110,7 @@ impl SyntaxSnapshot {
 
     pub fn matches_in_layer_with_options<'a>(
         &'a self,
-        layer: SyntaxLayer<'a>,
+        layer: &SyntaxLayer<'a>,
         root_node: Node<'a>,
         range: Range<usize>,
         buffer: &'a BufferSnapshot,
@@ -1366,13 +1366,13 @@ impl<'a> SyntaxMapMatches<'a> {
         let mut result = Self::default();
         for layer in layers {
             let root_node = layer.node();
-            result.push_layer(layer, root_node, range.clone(), text, query, &options);
+            result.push_layer(&layer, root_node, range.clone(), text, query, &options);
         }
         result
     }
 
     fn new_with_root(
-        layer: SyntaxLayer<'a>,
+        layer: &SyntaxLayer<'a>,
         root_node: Node<'a>,
         range: Range<usize>,
         text: &'a Rope,
@@ -1386,7 +1386,7 @@ impl<'a> SyntaxMapMatches<'a> {
 
     fn push_layer(
         &mut self,
-        layer: SyntaxLayer<'a>,
+        layer: &SyntaxLayer<'a>,
         root_node: Node<'a>,
         range: Range<usize>,
         text: &'a Rope,

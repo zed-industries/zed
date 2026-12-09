@@ -5033,7 +5033,7 @@ impl BufferSnapshot {
 
     pub fn matches_in_layer_with_options<'a>(
         &'a self,
-        layer: SyntaxLayer<'a>,
+        layer: &SyntaxLayer<'a>,
         root_node: tree_sitter::Node<'a>,
         range: Range<usize>,
         options: TreeSitterOptions,

@@ -7,10 +7,20 @@ line_comments = ["# "]
 block_comment = { start = "\"\"\"", end = "\"\"\"", prefix = "", tab_size = 1 }
 autoclose_before = ";:.,=}])>"
 brackets = [
-    { start = "f\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
-    { start = "f'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
     { start = "rb\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
     { start = "rb'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "br\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "br'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "rf\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "rf'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "fr\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "fr'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "rt\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "rt'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "tr\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "tr'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "f\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "f'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
     { start = "b\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
     { start = "b'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
     { start = "u\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
