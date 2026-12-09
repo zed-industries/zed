@@ -3337,6 +3337,54 @@ pub mod tests {
     }
 
     #[gpui::test]
+    fn test_soft_wrap_with_unmeasured_fold_placeholder(cx: &mut App) {
+        init_test(cx, &|_| {});
+
+        let collapsed_text = "one two three four five";
+        let buffer = MultiBuffer::build_simple("# heading\nbody\nafter", cx);
+        let map = cx.new(|cx| {
+            DisplayMap::new(
+                buffer,
+                font("Helvetica"),
+                px(12.0),
+                Some(px(96.)),
+                1,
+                1,
+                FoldPlaceholder::test(),
+                DiagnosticSeverity::Warning,
+                cx,
+            )
+        });
+
+        // The placeholder has no measured width until the editor lays it out,
+        // which only happens after the fold has been soft wrapped once.
+        let snapshot = map.update(cx, |map, cx| {
+            map.fold(
+                vec![Crease::simple(
+                    MultiBufferPoint::new(0, 9)..MultiBufferPoint::new(1, 4),
+                    FoldPlaceholder {
+                        constrain_width: false,
+                        collapsed_text: Some(collapsed_text.into()),
+                        ..FoldPlaceholder::test()
+                    },
+                )],
+                cx,
+            );
+            map.snapshot(cx)
+        });
+
+        let display_text = snapshot.text_chunks(DisplayRow(0)).collect::<String>();
+        assert!(
+            display_text.contains(collapsed_text),
+            "soft wrap split the fold placeholder: {display_text:?}"
+        );
+        assert_eq!(
+            display_text.replace('\n', ""),
+            format!("# heading{collapsed_text}after")
+        );
+    }
+
+    #[gpui::test]
     fn test_inlay_hint_at_fold_placeholder(cx: &mut App) {
         init_test(cx, &|_| {});
         for (text, fold_range, hints, expected_text, visible_hint) in [

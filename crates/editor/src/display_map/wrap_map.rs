@@ -1,7 +1,7 @@
 use super::{
     Highlights,
     dimensions::RowDelta,
-    fold_map::{Chunk, FoldRows},
+    fold_map::{Chunk, ChunkRendererId, FoldRows},
     invisibles::{is_invisible, is_standalone_grapheme, replacement},
     tab_map::{self, TabEdit, TabPoint, TabSnapshot},
 };
@@ -129,6 +129,15 @@ impl LineFragmentBuilder {
         if prefix_start < text.len() || text.is_empty() {
             fragments.push(gpui::LineFragment::text(&text[prefix_start..]));
         }
+    }
+
+    fn text_width(&self, text: &str) -> Pixels {
+        text.chars()
+            .map(|ch| {
+                self.text_system
+                    .layout_width(self.font_id, self.font_size, ch)
+            })
+            .sum()
     }
 
     fn replacement_width(&mut self, ch: char) -> Option<Pixels> {
@@ -664,9 +673,20 @@ impl WrapSnapshot {
                             });
                             break;
                         } else {
-                            if let Some(width) =
-                                chunk.renderer.as_ref().and_then(|r| r.measured_width)
-                            {
+                            // A fold placeholder is rendered as a single element and the
+                            // fold map can't be sliced in the middle of one, so a placeholder
+                            // long enough to be split must not be wrapped like text while it
+                            // awaits its first layout.
+                            let element_width = chunk.renderer.as_ref().and_then(|renderer| {
+                                renderer.measured_width.or_else(|| {
+                                    let is_splittable_fold =
+                                        matches!(renderer.id, ChunkRendererId::Fold(_))
+                                            && chunk.text.chars().nth(1).is_some();
+                                    is_splittable_fold
+                                        .then(|| fragment_builder.text_width(chunk.text))
+                                })
+                            });
+                            if let Some(width) = element_width {
                                 line_fragments
                                     .push(gpui::LineFragment::element(width, chunk.text.len()));
                             } else {
