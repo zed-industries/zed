@@ -57,6 +57,9 @@ pub struct GpuiArgs {
     /// Which component of the current crates.io GPUI version to bump
     #[arg(long, value_enum, default_value = "patch")]
     bump: ReleaseBump,
+    /// Explicit release version, overriding `--bump`
+    #[arg(long, overrides_with = "bump")]
+    version: Option<semver::Version>,
     /// Append the release plan and matrices to the GitHub Actions output file
     #[arg(long)]
     workflow_output: Option<std::path::PathBuf>,
@@ -101,13 +104,16 @@ pub fn run_gpui(command: GpuiCommand) -> Result<()> {
             let runtime =
                 tokio::runtime::Runtime::new().context("failed to create Tokio runtime")?;
             let (version, checked) = runtime.block_on(async {
-                let version = registry::next_version(&client, args.bump).await?;
                 let checked = registry::check_plan(&client, &plan).await?;
                 let checked = if args.update_registry {
                     registry::update_crates(&client, &checked).await?;
                     registry::check_plan(&client, &plan).await?
                 } else {
                     checked
+                };
+                let version = match &args.version {
+                    Some(version) => version.clone(),
+                    None => registry::next_version(&client, args.bump, &plan, &checked).await?,
                 };
                 anyhow::Ok((version, checked))
             })?;
@@ -499,6 +505,21 @@ mod tests {
             bail!("expected the GPUI plan command");
         };
         assert_eq!(args.sha.as_ref(), sha);
+        let args = crate::Args::try_parse_from([
+            "xtask",
+            "gpui",
+            "plan",
+            "--sha",
+            sha,
+            "--bump",
+            "minor",
+            "--version",
+            "0.3.0",
+        ])?;
+        let crate::CliCommand::Gpui(GpuiCommand::Plan(args)) = args.command else {
+            bail!("expected the GPUI plan command");
+        };
+        assert_eq!(args.version, Some(semver::Version::new(0, 3, 0)));
         Ok(())
     }
 
