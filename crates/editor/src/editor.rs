@@ -4174,6 +4174,11 @@ impl Editor {
 
         let mouse_position = window.mouse_position();
         if !position_map.text_hitbox.is_hovered(window) {
+            // After typing, is_hovered() is always false, so we still need to hide
+            // the link here when the modifier is released.
+            if !Self::is_cmd_or_ctrl_pressed(&modifiers, cx) {
+                self.hide_hovered_link(cx);
+            }
             if self.gutter_hover_button.0.is_some() {
                 cx.notify();
             }

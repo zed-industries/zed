@@ -3591,6 +3591,45 @@ mod tests {
         assert_eq!(cx.opened_url(), Some("https://zed.dev/releases".into()));
     }
 
+    #[gpui::test]
+    async fn test_releasing_modifier_after_keyboard_input_hides_hovered_link(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
+
+        cx.set_state("zed ˇhttps://zed.dev/releases today");
+        let screen_coord = cx.pixel_position("zed https://zed.dev/relˇeases today");
+        let modifiers = cx.read(Modifiers::secondary_key);
+        cx.simulate_mouse_move(screen_coord, None, modifiers);
+        cx.assert_editor_text_highlights(
+            HighlightKey::HoveredLinkState,
+            "zed «https://zed.dev/releasesˇ» today",
+        );
+
+        cx.simulate_keystroke("secondary-right");
+        cx.simulate_modifiers_change(Modifiers {
+            shift: true,
+            ..modifiers
+        });
+        cx.assert_editor_text_highlights(
+            HighlightKey::HoveredLinkState,
+            "zed «https://zed.dev/releasesˇ» today",
+        );
+
+        cx.simulate_modifiers_change(Modifiers::none());
+        cx.assert_editor_text_highlights(
+            HighlightKey::HoveredLinkState,
+            "zed https://zed.dev/releases today",
+        );
+
+        cx.simulate_mouse_move(screen_coord, None, modifiers);
+        cx.assert_editor_text_highlights(
+            HighlightKey::HoveredLinkState,
+            "zed «https://zed.dev/releasesˇ» today",
+        );
+    }
+
     #[test]
     fn test_link_pattern_file_candidates() {
         // Full markdown link: [LinkTitle](link_file.txt)
