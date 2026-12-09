@@ -16,13 +16,21 @@ use std::{fmt::Display, path::PathBuf};
 
 use anyhow::Result;
 use client::{Client, StdinPrefix};
-use gpui::{AppContext as _, AsyncApp, Task};
+use futures::{FutureExt as _, StreamExt as _};
+use gpui::{AsyncApp, Task};
 use parking_lot::{Mutex, RwLock};
 pub use settings::ContextServerCommand;
 use url::Url;
 
 use crate::oauth::WwwAuthenticate;
 use crate::transport::HttpTransport;
+use crate::types::{Notification as _, notifications};
+
+/// How long to wait before subscribing to tool list changes again after the
+/// subscription was interrupted. The delay doubles with every interruption in
+/// a row, up to [`MAX_RESUBSCRIBE_DELAY`].
+const MIN_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
+const MAX_RESUBSCRIBE_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContextServerId(pub Arc<str>);
@@ -214,6 +222,12 @@ impl ContextServer {
     /// `subscriptions/listen` stream, while legacy servers push them
     /// unsolicited. Subscribing to a server that does not announce tool list
     /// changes would only have it end the stream right away.
+    ///
+    /// A subscription the server ends gracefully, or rejects, is not renewed.
+    /// One that is interrupted, for example by a proxy closing an idle HTTP
+    /// connection, is renewed with backoff. Changes made while it was down
+    /// are caught up on by announcing a tool list change once the renewed
+    /// subscription is acknowledged.
     fn listen_for_tool_changes(
         &self,
         protocol: &Arc<crate::protocol::InitializedContextServerProtocol>,
@@ -230,20 +244,65 @@ impl ContextServer {
         }
         let id = self.id.clone();
         let protocol = protocol.clone();
-        Some(cx.background_spawn(async move {
-            let result = protocol
-                .listen_to_notifications(types::SubscriptionFilter {
-                    tools_list_changed: Some(true),
-                    ..Default::default()
-                })
-                .await;
-            match result {
-                Ok(()) => {
-                    log::debug!("context server {id} ended its tools/list_changed subscription")
+        Some(cx.spawn(async move |cx| {
+            let (acknowledged_tx, mut acknowledged_rx) = futures::channel::mpsc::unbounded();
+            let _acknowledgments = protocol.on_notification(
+                notifications::SubscriptionsAcknowledged::METHOD,
+                Box::new(move |_params, _cx| {
+                    acknowledged_tx.unbounded_send(()).ok();
+                }),
+            );
+
+            let mut delay = MIN_RESUBSCRIBE_DELAY;
+            let mut renewed = false;
+            loop {
+                let listen = protocol
+                    .listen_to_notifications(types::SubscriptionFilter {
+                        tools_list_changed: Some(true),
+                        ..Default::default()
+                    })
+                    .fuse();
+                let mut listen = std::pin::pin!(listen);
+                let result = loop {
+                    futures::select_biased! {
+                        result = listen => break result,
+                        _ = acknowledged_rx.select_next_some() => {
+                            delay = MIN_RESUBSCRIBE_DELAY;
+                            if std::mem::take(&mut renewed) {
+                                log::debug!(
+                                    "context server {id} renewed its tools/list_changed subscription"
+                                );
+                                protocol.dispatch_notification(
+                                    notifications::ToolsListChanged::METHOD,
+                                    serde_json::Value::Null,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                };
+
+                match result {
+                    Ok(()) => {
+                        log::debug!("context server {id} ended its tools/list_changed subscription");
+                        return;
+                    }
+                    Err(error) if is_interruption(&error) => {
+                        log::info!(
+                            "tools/list_changed subscription for context server {id} was \
+                             interrupted, subscribing again in {delay:?}: {error:#}"
+                        );
+                        cx.background_executor().timer(delay).await;
+                        delay = (delay * 2).min(MAX_RESUBSCRIBE_DELAY);
+                        renewed = true;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "failed to subscribe to tools/list_changed for context server {id}: {error:#}"
+                        );
+                        return;
+                    }
                 }
-                Err(error) => log::warn!(
-                    "failed to subscribe to tools/list_changed for context server {id}: {error:#}"
-                ),
             }
         }))
     }
@@ -266,6 +325,16 @@ impl ContextServer {
     }
 }
 
+/// Whether a subscription ended because its stream was cut rather than because
+/// the server rejected it. The HTTP transport reports a response stream that
+/// closes before responding, and an HTTP error without a JSON-RPC error body,
+/// as an internal error.
+fn is_interruption(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<client::Error>()
+        .is_some_and(|error| error.code == client::INTERNAL_ERROR)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +343,8 @@ mod tests {
     };
     use crate::types::{Request as _, requests};
     use gpui::TestAppContext;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn tools_capabilities(list_changed: Option<bool>) -> types::ServerCapabilities {
         types::ServerCapabilities {
@@ -364,5 +435,116 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[gpui::test]
+    async fn test_interrupted_tool_changes_subscription_is_renewed(cx: &mut TestAppContext) {
+        let transport = Arc::new(
+            create_modern_fake_transport("modern", tools_capabilities(Some(true)), cx.executor())
+                .ignore_requests(requests::SubscriptionsListen::METHOD),
+        );
+        let sent_messages = transport.sent_messages();
+        let server = ContextServer::new(ContextServerId("test".into()), transport.clone());
+        server
+            .start(&cx.to_async())
+            .await
+            .expect("server should start");
+        cx.run_until_parked();
+
+        let announced_changes = Arc::new(AtomicUsize::new(0));
+        let _tool_changes = server
+            .client()
+            .expect("server should be running")
+            .on_notification(
+                notifications::ToolsListChanged::METHOD,
+                Box::new({
+                    let announced_changes = announced_changes.clone();
+                    move |_params, _cx| {
+                        announced_changes.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            );
+        let subscriptions =
+            || messages_with_method(&sent_messages.lock(), requests::SubscriptionsListen::METHOD);
+        let acknowledge = |subscription: &serde_json::Value| {
+            transport
+                .send_to_client(json!({
+                    "jsonrpc": "2.0",
+                    "method": notifications::SubscriptionsAcknowledged::METHOD,
+                    "params": {
+                        "_meta": { types::meta_keys::SUBSCRIPTION_ID: subscription["id"] },
+                        "notifications": { "toolsListChanged": true },
+                    },
+                }))
+                .expect("acknowledgment should be delivered");
+        };
+
+        // The tools were just loaded, so the first subscription needs no catch-up.
+        acknowledge(&subscriptions()[0]);
+        cx.run_until_parked();
+        assert_eq!(announced_changes.load(Ordering::SeqCst), 0);
+
+        // Cut the stream the way the HTTP transport reports it.
+        transport
+            .send_to_client(json!({
+                "jsonrpc": "2.0",
+                "id": subscriptions()[0]["id"],
+                "error": {
+                    "code": client::INTERNAL_ERROR,
+                    "message": "MCP server closed the response stream before responding",
+                },
+            }))
+            .expect("error should be delivered");
+        cx.run_until_parked();
+        assert_eq!(subscriptions().len(), 1, "renewal waits for its delay");
+
+        cx.executor().advance_clock(MIN_RESUBSCRIBE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(subscriptions().len(), 2);
+
+        // Changes made while the subscription was down are caught up on.
+        acknowledge(&subscriptions()[1]);
+        cx.run_until_parked();
+        assert_eq!(announced_changes.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    async fn test_tool_changes_subscription_is_not_renewed_when_ended_or_rejected(
+        cx: &mut TestAppContext,
+    ) {
+        for (case, outcome) in [
+            ("ended gracefully", Ok(json!({ "resultType": "complete" }))),
+            (
+                "rejected",
+                Err(client::Error {
+                    message: "Method not found".to_string(),
+                    code: client::METHOD_NOT_FOUND,
+                    data: None,
+                }),
+            ),
+        ] {
+            let transport = create_modern_fake_transport(
+                "modern",
+                tools_capabilities(Some(true)),
+                cx.executor(),
+            )
+            .on_raw_request(requests::SubscriptionsListen::METHOD, move |_params| {
+                let outcome = outcome.clone();
+                async move { outcome }
+            });
+            let sent_messages = transport.sent_messages();
+            let server = ContextServer::new(ContextServerId("test".into()), Arc::new(transport));
+            server.start(&cx.to_async()).await.expect(case);
+            cx.run_until_parked();
+            cx.executor().advance_clock(MAX_RESUBSCRIBE_DELAY * 2);
+            cx.run_until_parked();
+
+            assert_eq!(
+                messages_with_method(&sent_messages.lock(), requests::SubscriptionsListen::METHOD)
+                    .len(),
+                1,
+                "{case}"
+            );
+        }
     }
 }

@@ -510,6 +510,12 @@ impl InitializedContextServerProtocol {
     ) -> NotificationSubscription {
         self.inner.on_notification(method, f)
     }
+
+    /// Delivers a notification to the handlers registered with
+    /// [`Self::on_notification`] as if the server had sent it.
+    pub(crate) fn dispatch_notification(&self, method: &str, params: Value, cx: &mut AsyncApp) {
+        self.inner.dispatch_notification(method, params, cx)
+    }
 }
 
 /// Extracts the state to echo when retrying after an `input_required` result.

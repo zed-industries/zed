@@ -629,6 +629,12 @@ impl Client {
             set: self.subscription_set.clone(),
         }
     }
+
+    /// Delivers a notification to the registered handlers as if the server
+    /// had sent it.
+    pub(crate) fn dispatch_notification(&self, method: &str, params: Value, cx: &mut AsyncApp) {
+        self.subscription_set.lock().notify(method, params, cx);
+    }
 }
 
 #[derive(Debug)]
