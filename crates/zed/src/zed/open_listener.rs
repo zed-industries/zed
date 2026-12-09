@@ -735,11 +735,17 @@ pub async fn handle_cli_request(
 fn process_ancestors(pid: u32) -> Vec<sysinfo::Pid> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
+    // A pid reused while the walk runs can link the parents into a cycle, and the
+    // `parent != current` check below catches only a process that is its own parent.
+    const MAX_ANCESTORS: usize = 64;
+
     let mut system = System::new();
     let mut ancestors = Vec::new();
     let mut current = Pid::from_u32(pid);
-    while ancestors.len() < 64 {
+    while ancestors.len() < MAX_ANCESTORS {
         ancestors.push(current);
+        // `nothing()` still lists every thread of the process, and the walk reads only the
+        // parent.
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[current]),
             true,
