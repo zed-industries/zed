@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::role::Role;
@@ -73,6 +75,18 @@ pub struct LanguageModelToolResult {
     pub content: Vec<LanguageModelToolResultContent>,
     /// The raw tool output, if available, often for debugging or extra state for replay
     pub output: Option<serde_json::Value>,
+    /// Deferred tools this result loads for the rest of the conversation. Only
+    /// results of a [`LanguageModelToolLoading::Search`] tool set it.
+    ///
+    /// Providers with native tool search load the named tools that are
+    /// deferred in the current request (see
+    /// [`LanguageModelRequest::deferred_tool_names`]) and skip the others. They
+    /// may not show `content` to the model at all: Anthropic only sends it when
+    /// no named tool is deferred, and OpenAI Responses never does. Other
+    /// providers send `content` and ignore this, so `content` should describe
+    /// the tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_tools: Vec<Arc<str>>,
 }
 
 impl LanguageModelToolResult {
@@ -260,6 +274,16 @@ impl From<LanguageModelImage> for LanguageModelToolResultContent {
     }
 }
 
+/// The upstream vendor, independent of the route used to reach it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguageModelVendor {
+    Anthropic,
+    OpenAi,
+    Google,
+    XAi,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
 pub enum MessageContent {
     Text(String),
@@ -272,6 +296,11 @@ pub enum MessageContent {
     ToolUse(LanguageModelToolUse),
     ToolResult(LanguageModelToolResult),
     Compaction(CompactedContext),
+    /// Captured reasoning selection at this system-message boundary.
+    ReasoningEffort {
+        model_vendor: LanguageModelVendor,
+        effort: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
@@ -329,8 +358,11 @@ impl MessageContent {
     pub fn is_empty(&self) -> bool {
         match self {
             MessageContent::Text(text) => text.chars().all(|c| c.is_whitespace()),
-            MessageContent::Thinking { text, .. } => text.chars().all(|c| c.is_whitespace()),
+            MessageContent::Thinking { text, signature } => {
+                signature.is_none() && text.chars().all(|c| c.is_whitespace())
+            }
             MessageContent::ToolResult(tool_result) => tool_result.is_content_empty(),
+            MessageContent::ReasoningEffort { .. } => true,
             MessageContent::RedactedThinking(_)
             | MessageContent::ToolUse(_)
             | MessageContent::Image(_)
@@ -353,6 +385,10 @@ impl From<&str> for MessageContent {
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Hash)]
 pub struct LanguageModelRequestMessage {
+    /// Leading system messages form the initial prompt; later ones update the conversation.
+    ///
+    /// Supporting providers preserve later system messages at their position.
+    /// Other providers may flatten them into the initial instructions.
     pub role: Role,
     pub content: Vec<MessageContent>,
     pub cache: bool,
@@ -381,6 +417,7 @@ impl LanguageModelRequestMessage {
                 MessageContent::RedactedThinking(_)
                 | MessageContent::ToolUse(_)
                 | MessageContent::Image(_)
+                | MessageContent::ReasoningEffort { .. }
                 | MessageContent::Compaction(_) => {}
             }
         }
@@ -397,6 +434,30 @@ pub struct LanguageModelRequestTool {
     pub name: String,
     pub description: String,
     pub input: LanguageModelRequestToolInput,
+    #[serde(default)]
+    pub loading: LanguageModelToolLoading,
+}
+
+/// When a tool's definition reaches the model.
+///
+/// Converters with native tool search act on this without checking the model,
+/// so callers should use [`Self::Deferred`] and [`Self::Search`] only for
+/// models whose `supports_tool_search` is set. Other converters send every tool
+/// up front, with a [`Self::Search`] tool as an ordinary function.
+#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageModelToolLoading {
+    /// The definition is part of every request.
+    #[default]
+    Eager,
+    /// The definition stays out of the prompt until a search result lists the
+    /// tool in [`LanguageModelToolResult::loaded_tools`]. Without a
+    /// [`Self::Search`] tool in the request, nothing could load it, so it is
+    /// sent up front like [`Self::Eager`].
+    Deferred,
+    /// The function the model calls to find and load deferred tools. A
+    /// request has at most one.
+    Search,
 }
 
 impl LanguageModelRequestTool {
@@ -413,6 +474,7 @@ impl LanguageModelRequestTool {
                 input_schema,
                 use_input_streaming,
             },
+            loading: LanguageModelToolLoading::Eager,
         }
     }
 }
@@ -456,11 +518,10 @@ pub enum LanguageModelToolChoice {
 pub enum CompletionIntent {
     UserPrompt,
     Subagent,
+    #[serde(alias = "create_file", alias = "edit_file")]
     ToolResults,
     ThreadSummarization,
     ThreadContextSummarization,
-    CreateFile,
-    EditFile,
     InlineAssist,
     TerminalInlineAssist,
     GenerateGitCommitMessage,
@@ -503,6 +564,27 @@ impl LanguageModelRequest {
         }
     }
 
+    /// The name of the request's [`LanguageModelToolLoading::Search`] tool, if any.
+    pub fn tool_search_tool_name(&self) -> Option<&str> {
+        self.tools
+            .iter()
+            .find(|tool| tool.loading == LanguageModelToolLoading::Search)
+            .map(|tool| tool.name.as_str())
+    }
+
+    /// The tools a tool search can load: the [`LanguageModelToolLoading::Deferred`]
+    /// tools, or none when the request has no [`LanguageModelToolLoading::Search`] tool.
+    pub fn deferred_tool_names(&self) -> HashSet<String> {
+        if self.tool_search_tool_name().is_none() {
+            return HashSet::default();
+        }
+        self.tools
+            .iter()
+            .filter(|tool| tool.loading == LanguageModelToolLoading::Deferred)
+            .map(|tool| tool.name.clone())
+            .collect()
+    }
+
     pub fn contains_custom_tool_input(&self) -> bool {
         self.tools
             .iter()
@@ -529,26 +611,33 @@ pub enum Speed {
     #[default]
     Standard,
     Fast,
+    Ultrafast,
 }
 
 impl Speed {
     pub fn toggle(self) -> Self {
         match self {
             Speed::Standard => Speed::Fast,
-            Speed::Fast => Speed::Standard,
+            Speed::Fast | Speed::Ultrafast => Speed::Standard,
         }
     }
-}
-
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-pub struct LanguageModelResponseMessage {
-    pub role: Option<Role>,
-    pub content: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_file_tool_intents_deserialize_as_tool_results() -> serde_json::Result<()> {
+        let mut serialized = serde_json::to_value(LanguageModelRequest::default())?;
+        for intent in ["create_file", "edit_file"] {
+            serialized["intent"] = intent.into();
+            let request: LanguageModelRequest = serde_json::from_value(serialized.clone())?;
+            assert_eq!(request.intent, Some(CompletionIntent::ToolResults));
+            assert_eq!(serde_json::to_value(request)?["intent"], "tool_results");
+        }
+        Ok(())
+    }
 
     #[test]
     fn request_prompt_cache_key_serialization() -> serde_json::Result<()> {
@@ -757,6 +846,7 @@ mod tests {
                 LanguageModelToolResultContent::Text(Arc::from("second")),
             ],
             output: None,
+            loaded_tools: Vec::new(),
         };
         let message = LanguageModelRequestMessage {
             role: Role::User,

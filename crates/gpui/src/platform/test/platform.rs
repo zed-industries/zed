@@ -1,21 +1,19 @@
-#[cfg(any(test, feature = "test-support"))]
-use crate::NoopTextSystem;
-#[cfg(any(test, feature = "test-support"))]
-use crate::PathPromptOptions;
 use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem,
-    CursorStyle, DevicePixels, DisplayId, DummyKeyboardMapper, ForegroundExecutor, Keymap,
-    OwnedMenu, Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
+    CursorStyle, DevicePixels, DummyKeyboardMapper, ForegroundExecutor, Keymap, OwnedMenu,
+    Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTextSystem, PromptButton, ScreenCaptureFrame,
     ScreenCaptureSource, ScreenCaptureStream, SharedString, SourceMetadata, SystemNotification,
     SystemNotificationResponse, Task, TestDisplay, TestWindow, ThermalState, WindowAppearance,
     WindowParams, size,
 };
-use anyhow::Result;
 #[cfg(any(test, feature = "test-support"))]
-use collections::VecDeque;
+use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
+use anyhow::Result;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::VecDeque;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -46,6 +44,7 @@ pub(crate) struct TestPlatform {
     pub(crate) prompts: RefCell<TestPrompts>,
     screen_capture_sources: RefCell<Vec<TestScreenCaptureSource>>,
     pub opened_url: RefCell<Option<String>>,
+    pub opened_path: RefCell<Option<PathBuf>>,
     pub(crate) system_notifications: RefCell<TestSystemNotifications>,
     pub text_system: Arc<dyn PlatformTextSystem>,
     pub expect_restart:
@@ -126,6 +125,11 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
+    #[cfg(test)]
+    pub(crate) fn cursor_style(&self) -> CursorStyle {
+        *self.active_cursor.lock()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(executor: BackgroundExecutor, foreground_executor: ForegroundExecutor) -> Rc<Self> {
         Self::with_platform(
@@ -257,6 +261,7 @@ impl TestPlatform {
             idle_sleep_prevention_fails: Cell::new(false),
             weak: weak.clone(),
             opened_url: Default::default(),
+            opened_path: Default::default(),
             system_notifications: Default::default(),
             text_system,
             headless_renderer_factory,
@@ -730,7 +735,7 @@ impl Platform for TestPlatform {
         system_notifications.shown.push(notification);
     }
 
-    fn dismiss_system_notification(&self, tag: &str) {
+    fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
         let mut system_notifications = self.system_notifications.borrow_mut();
         system_notifications
             .delivered
@@ -738,6 +743,7 @@ impl Platform for TestPlatform {
         system_notifications
             .dismissed
             .push(SharedString::from(tag.to_string()));
+        Task::ready(())
     }
 
     fn on_system_notification_response(
@@ -828,11 +834,11 @@ impl Platform for TestPlatform {
     }
 
     fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
-        unimplemented!()
+        Task::ready(Ok(()))
     }
 
-    fn open_with_system(&self, _path: &Path) {
-        unimplemented!()
+    fn open_with_system(&self, path: &Path) {
+        *self.opened_path.borrow_mut() = Some(path.to_path_buf());
     }
 }
 

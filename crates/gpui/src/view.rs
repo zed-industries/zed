@@ -6,7 +6,7 @@ use crate::{
 };
 use crate::{Empty, Window};
 use anyhow::Result;
-use collections::FxHashSet;
+use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
 use std::{
     any::{TypeId, type_name},
@@ -307,14 +307,6 @@ impl<V: View> ViewElement<V> {
     /// entity-backed by construction.
     pub(crate) fn cached(mut self, style: StyleRefinement) -> Self {
         self.cached_style = Some(style);
-        self
-    }
-}
-
-impl<V: View> IntoElement for ViewElement<V> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
         self
     }
 }

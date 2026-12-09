@@ -17,7 +17,7 @@ default = ["multithreaded"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_web builds on stable.
 multithreaded = ["gpui_web/multithreaded"]
-bench-support = ["gpui/bench-support", "gpui_macos/bench-support", "gpui_wgpu/bench-support"]
+bench-support = ["gpui/bench-support", "gpui_macos/bench-support", "gpui_wgpu/bench-support", "font-kit"]
 font-kit = ["gpui_macos/font-kit"]
 inspector = ["gpui/inspector"]
 test-support = ["gpui/test-support", "gpui_macos/test-support", "gpui_windows/test-support", "gpui_wgpu/test-support"]
@@ -49,6 +49,16 @@ required-features = ["bench-support"]
 
 [[bench]]
 name = "primitives"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "dashboard_table"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "realistic_ui"
 harness = false
 required-features = ["bench-support"]
 
