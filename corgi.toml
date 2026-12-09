@@ -9,10 +9,8 @@ corgi_version = "0.1.107"
 # only those packages' actions key on it — comment or command-text edits
 # rebuild nothing.
 #
-# See the top-level Cargo.toml `[patch.crates-io]` for the local `scratch` patch
-# that lets cxx/webrtc-sys build under the sandbox, and `util::fs_embed!` for
-# how dev builds read embedded assets from the checkout instead of baking the
-# build path into the binary.
+# See `util::fs_embed!` for how dev builds read embedded assets from the checkout
+# instead of baking the build path into the binary.
 
 # sha256-pinned tools, fetched into the corgi store and exposed to the named
 # packages' build scripts via the given environment variable. Each download is

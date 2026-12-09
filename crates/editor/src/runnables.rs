@@ -1,12 +1,12 @@
-use std::{collections::BTreeMap, mem, ops::Range, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use clock::Global;
-use collections::{HashMap, HashSet};
+use collections::{HashMap, HashSet, hash_map::Entry};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, ClickEvent, Context, Entity, Focusable as _,
     MouseButton, Task, Window,
 };
-use language::{Buffer, BufferRow, BufferSnapshot, Runnable};
+use language::{Buffer, BufferRow, BufferSnapshot, Language};
 use lsp::LanguageServerName;
 use multi_buffer::{Anchor, BufferOffset, MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
 use project::{Location, Project, TaskSourceKind, project_settings::ProjectSettings};
@@ -735,14 +735,22 @@ impl Editor {
     ) -> Task<Vec<((BufferId, BufferRow), RunnableTasks)>> {
         cx.spawn(async move |cx| {
             let mut runnable_rows = Vec::with_capacity(runnable_ranges.len());
-            for (run_range, mut runnable) in runnable_ranges {
-                let Some(tasks) = cx
-                    .update(|_, cx| Self::templates_with_tags(&project, &mut runnable.runnable, cx))
-                    .ok()
-                else {
-                    continue;
+            let mut listed_tasks = HashMap::default();
+            for (run_range, runnable) in runnable_ranges {
+                // Injections give one buffer runnables of several languages.
+                let (buffer_id, language) = (runnable.buffer_id, &runnable.runnable.language);
+                let listed_tasks = match listed_tasks.entry((buffer_id, language.id())) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let Ok(tasks) =
+                            cx.update(|_, cx| Self::list_tasks(&project, buffer_id, language, cx))
+                        else {
+                            continue;
+                        };
+                        entry.insert(tasks.await)
+                    }
                 };
-                let mut tasks = tasks.await;
+                let mut tasks = Self::templates_with_tags(listed_tasks, &runnable.runnable.tags);
 
                 if prefer_lsp {
                     tasks.retain(|(task_kind, _)| {
@@ -778,13 +786,14 @@ impl Editor {
         })
     }
 
-    fn templates_with_tags(
+    fn list_tasks(
         project: &Entity<Project>,
-        runnable: &mut Runnable,
+        buffer_id: BufferId,
+        language: &Arc<Language>,
         cx: &mut App,
     ) -> Task<Vec<(TaskSourceKind, TaskTemplate)>> {
         let (inventory, worktree_id, buffer) = project.read_with(cx, |project, cx| {
-            let buffer = project.buffer_for_id(runnable.buffer, cx);
+            let buffer = project.buffer_for_id(buffer_id, cx);
             let worktree_id = buffer
                 .as_ref()
                 .and_then(|buffer| buffer.read(cx).file())
@@ -796,44 +805,43 @@ impl Editor {
                 buffer,
             )
         });
-
-        let tags = mem::take(&mut runnable.tags);
-        let language = runnable.language.clone();
-        cx.spawn(async move |cx| {
-            let mut templates_with_tags = Vec::new();
-            if let Some(inventory) = inventory {
-                for RunnableTag(tag) in tags {
-                    let new_tasks = inventory.update(cx, |inventory, cx| {
-                        inventory.list_tasks(
-                            buffer.clone(),
-                            Some(language.clone()),
-                            worktree_id,
-                            cx,
-                        )
-                    });
-                    templates_with_tags.extend(new_tasks.await.into_iter().filter(
-                        move |(_, template)| {
-                            template.tags.iter().any(|source_tag| source_tag == &tag)
-                        },
-                    ));
-                }
-            }
-            templates_with_tags.sort_by_key(|(kind, _)| kind.to_owned());
-
-            if let Some((leading_tag_source, _)) = templates_with_tags.first() {
-                // Strongest source wins; if we have worktree tag binding, prefer that to
-                // global and language bindings;
-                // if we have a global binding, prefer that to language binding.
-                let first_mismatch = templates_with_tags
-                    .iter()
-                    .position(|(tag_source, _)| tag_source != leading_tag_source);
-                if let Some(index) = first_mismatch {
-                    templates_with_tags.truncate(index);
-                }
-            }
-
-            templates_with_tags
+        let Some(inventory) = inventory else {
+            return Task::ready(Vec::new());
+        };
+        let language = Some(language.clone());
+        inventory.update(cx, |inventory, cx| {
+            inventory.list_tasks(buffer, language, worktree_id, cx)
         })
+    }
+
+    fn templates_with_tags(
+        listed_tasks: &[(TaskSourceKind, TaskTemplate)],
+        tags: &[RunnableTag],
+    ) -> Vec<(TaskSourceKind, TaskTemplate)> {
+        let mut templates_with_tags = tags
+            .iter()
+            .flat_map(|RunnableTag(tag)| {
+                listed_tasks.iter().filter(move |(_, template)| {
+                    template.tags.iter().any(|source_tag| source_tag == tag)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        templates_with_tags.sort_by_key(|(kind, _)| kind.to_owned());
+
+        if let Some((leading_tag_source, _)) = templates_with_tags.first() {
+            // Strongest source wins; if we have worktree tag binding, prefer that to
+            // global and language bindings;
+            // if we have a global binding, prefer that to language binding.
+            let first_mismatch = templates_with_tags
+                .iter()
+                .position(|(tag_source, _)| tag_source != leading_tag_source);
+            if let Some(index) = first_mismatch {
+                templates_with_tags.truncate(index);
+            }
+        }
+
+        templates_with_tags
     }
 
     fn find_closest_task(
@@ -863,12 +871,13 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{sync::Arc, time::Duration};
 
     use futures::StreamExt as _;
     use gpui::{AppContext as _, Entity, Task, TestAppContext};
     use indoc::indoc;
-    use language::{ContextProvider, FakeLspAdapter};
+    use language::{ContextProvider, FakeLspAdapter, markdown_lang};
     use languages::rust_lang;
     use lsp::LanguageServerName;
     use multi_buffer::{MultiBuffer, PathKey};
@@ -937,6 +946,26 @@ mod tests {
 
         fn lsp_task_source(&self) -> Option<LanguageServerName> {
             Some(LanguageServerName::new_static(FAKE_LSP_NAME))
+        }
+    }
+
+    struct PerFileContextProvider(&'static [&'static str], Arc<AtomicUsize>);
+
+    impl ContextProvider for PerFileContextProvider {
+        fn associated_tasks(
+            &self,
+            buffer: Option<Entity<language::Buffer>>,
+            cx: &gpui::App,
+        ) -> Task<Option<TaskTemplates>> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            let file = buffer.unwrap().read(cx).file().unwrap().file_name(cx);
+            let templates = self.0.iter().map(|tag| TaskTemplate {
+                label: format!("{tag} {file}"),
+                command: "run".into(),
+                tags: vec![tag.to_string()],
+                ..TaskTemplate::default()
+            });
+            Task::ready(Some(TaskTemplates(templates.collect())))
         }
     }
 
@@ -1119,6 +1148,78 @@ mod tests {
                 (buffer_1_id, test_one_row, vec!["Run test".to_string()]),
             ],
             "first.rs runnables should survive an edit to second.rs"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_runnables_use_tasks_of_their_buffer_and_language(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+
+        let text = "# Heading\n\n```rust\nfn main() {}\n#[test]\nfn test_one() {}\n```\n";
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ "a.md": text, "b.md": text }))
+            .await;
+
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        let listings = Arc::new(AtomicUsize::new(0));
+        let rust_tasks = PerFileContextProvider(&["rust-main", "rust-test"], listings.clone());
+        language_registry.add(Arc::new(
+            Arc::try_unwrap(rust_lang())
+                .unwrap()
+                .with_context_provider(Some(Arc::new(rust_tasks))),
+        ));
+        let markdown_tasks = PerFileContextProvider(&["md-heading"], listings.clone());
+        language_registry.add(Arc::new(
+            Arc::try_unwrap(markdown_lang())
+                .unwrap()
+                .with_runnable_query("((atx_heading) @run (#set! tag md-heading))")
+                .unwrap()
+                .with_context_provider(Some(Arc::new(markdown_tasks))),
+        ));
+
+        let multi_buffer = cx.new(|_| MultiBuffer::new(language::Capability::ReadWrite));
+        let mut expected = Vec::new();
+        for (index, file) in ["a.md", "b.md"].into_iter().enumerate() {
+            let path = format!("{}/{file}", path!("/project"));
+            let buffer = project
+                .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                .await
+                .unwrap();
+            let id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+            expected.extend([
+                (id, 0, vec![format!("md-heading {file}")]),
+                (id, 3, vec![format!("rust-main {file}")]),
+                (id, 5, vec![format!("rust-test {file}")]),
+            ]);
+            multi_buffer.update(cx, |multi_buffer, cx| {
+                let range = Point::new(0, 0)..buffer.read(cx).max_point();
+                let key = PathKey::sorted(index as u64);
+                multi_buffer.set_excerpts_for_path(key, buffer, [range], 0, cx);
+            });
+        }
+
+        let editor = cx.add_window(|window, cx| {
+            Editor::for_multibuffer(multi_buffer, Some(project.clone()), window, cx)
+        });
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.executor().run_until_parked();
+
+        let labels = editor.update(cx, |editor, _, _| collect_runnable_labels(editor));
+        assert_eq!(labels.unwrap(), expected);
+
+        listings.store(0, Ordering::Relaxed);
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.refresh_runnables(None, window, cx)
+            })
+            .unwrap();
+        cx.executor().advance_clock(UPDATE_DEBOUNCE);
+        cx.executor().run_until_parked();
+        assert_eq!(
+            listings.load(Ordering::Relaxed),
+            4,
+            "tasks should be listed once per buffer and language"
         );
     }
 

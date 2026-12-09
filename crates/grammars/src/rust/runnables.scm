@@ -45,8 +45,11 @@
     doc: (_) @_end_comment_content) @_end_code_block
   (#match? @_end_comment_content "```")
   .
-  (line_comment)*
-  (attribute_item)*
+  [
+    (line_comment)
+    (block_comment)
+    (attribute_item)
+  ]*
   .
   [
     (function_item
@@ -59,9 +62,8 @@
     (enum_item
       name: (_) @_doc_test_name
       body: _)
-    ((attribute_item)?
-      (macro_definition
-        name: (_) @_doc_test_name))
+    (macro_definition
+      name: (_) @_doc_test_name)
     (mod_item
       name: (_) @_doc_test_name)
   ] @_end)

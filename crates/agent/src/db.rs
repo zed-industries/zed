@@ -317,6 +317,7 @@ impl DbThread {
                                 is_error: tool_result.is_error,
                                 content: vec![tool_result.content],
                                 output: tool_result.output,
+                                loaded_tools: Vec::new(),
                             },
                         );
                     }

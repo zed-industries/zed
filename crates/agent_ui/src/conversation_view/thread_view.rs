@@ -2694,6 +2694,7 @@ impl ThreadView {
         let error = error.into();
         self.emit_thread_error_telemetry(&error, cx);
         self.thread_error = Some(error);
+        self.thread_error_markdown = None;
         cx.notify();
     }
 
@@ -13000,8 +13001,14 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let callout = match self.thread_error.as_ref()? {
-            ThreadError::Other { message, .. } => {
-                self.render_any_thread_error(message.clone(), window, cx)
+            ThreadError::Other {
+                message,
+                acp_error_code,
+            } => {
+                let protocol_version = acp_error_code
+                    .as_ref()
+                    .and_then(|_| self.thread.read(cx).connection().protocol_version());
+                self.render_any_thread_error(message.clone(), protocol_version, window, cx)
             }
             ThreadError::Refusal => self.render_refusal_error(cx),
             ThreadError::DataRetentionConsentRequired => {
@@ -13437,14 +13444,14 @@ impl ThreadView {
                 .map(|model| model.name.clone())
                 .unwrap_or_else(|| SharedString::from("The model"))
         } else {
-            // ACP agent - use the agent name (e.g., "Claude Agent", "Gemini CLI")
-            self.agent_id.0.clone()
+            self.agent_display_name.clone()
         }
     }
 
     fn render_any_thread_error(
         &mut self,
         error: SharedString,
+        protocol_version: Option<ProtocolVersion>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Callout {
@@ -13453,7 +13460,7 @@ impl ThreadView {
         let markdown = if let Some(markdown) = &self.thread_error_markdown {
             markdown.clone()
         } else {
-            let markdown = cx.new(|cx| Markdown::new(error.clone(), None, None, cx));
+            let markdown = agent_error_markdown(error.clone(), protocol_version, cx);
             self.thread_error_markdown = Some(markdown.clone());
             markdown
         };
