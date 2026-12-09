@@ -9095,6 +9095,20 @@ impl Workspace {
         self.maximized_pane.is_some()
     }
 
+    /// Ends the maximization of another center pane, which keeps `pane` hidden. Focusing `pane`
+    /// does not end it, as it does for a visible pane: a pane that is not rendered never
+    /// receives the focus event.
+    pub fn reveal_center_pane(&mut self, pane: &Entity<Pane>, cx: &mut Context<Self>) {
+        let hidden = self
+            .maximized_pane
+            .as_ref()
+            .is_some_and(|maximized| maximized.upgrade().as_ref() != Some(pane));
+        if hidden && self.panes.contains(pane) {
+            self.maximized_pane = None;
+            cx.notify();
+        }
+    }
+
     fn adjust_padding(padding: Option<f32>) -> f32 {
         padding
             .unwrap_or(CenteredPaddingSettings::default().0)

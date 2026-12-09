@@ -833,6 +833,9 @@ fn focus_terminal_for_pid(pid: u32, cx: &mut App) -> Result<()> {
                 match location {
                     TerminalLocation::Center(terminal_view) => {
                         workspace.update(cx, |workspace, cx| {
+                            if let Some(pane) = workspace.pane_for(&terminal_view) {
+                                workspace.reveal_center_pane(&pane, cx);
+                            }
                             workspace.activate_item(&terminal_view, true, true, window, cx);
                         });
                     }
@@ -1323,7 +1326,10 @@ mod tests {
     use session::Session;
     use std::{path::Path, sync::Arc, task::Poll};
     use util::path;
-    use workspace::{AppState, MultiWorkspace, Panel as _, SplitDirection, SplitMode, Workspace};
+    use workspace::{
+        AppState, MultiWorkspace, Panel as _, SplitDirection, SplitMode, ToggleEditorZoom,
+        Workspace,
+    };
 
     struct DiscardResponseSink;
 
@@ -4199,6 +4205,108 @@ mod tests {
             ),
             "the finished task's tab does not match the pid its process had: {responses:?}"
         );
+    }
+
+    #[gpui::test]
+    async fn test_focus_terminal_reveals_a_center_terminal_behind_a_maximized_pane(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let app_state = init_test(cx);
+        let fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
+
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                fixture.workspace.update(cx, |workspace, cx| {
+                    let working_directory = terminal_view::default_working_directory(workspace, cx);
+                    TerminalPanel::add_center_terminal(workspace, window, cx, |project, cx| {
+                        project.create_terminal_shell(working_directory, cx)
+                    })
+                })
+            })
+            .expect("the window is open")
+            .await
+            .expect("the center terminal starts");
+        cx.run_until_parked();
+        let terminal_pane = fixture
+            .workspace
+            .read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let target_view = terminal_pane.read_with(cx, |pane, _| {
+            pane.items_of_type::<TerminalView>()
+                .next()
+                .expect("the center pane holds a terminal")
+        });
+        let target_pid = cx.update(|cx| shell_pid(&target_view, cx));
+
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                fixture.workspace.update(cx, |workspace, cx| {
+                    workspace.split_pane(terminal_pane.clone(), SplitDirection::Right, window, cx);
+                })
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                fixture.workspace.update(cx, |workspace, cx| {
+                    Editor::new_in_workspace(workspace, window, cx)
+                })
+            })
+            .expect("the window is open")
+            .await
+            .expect("the editor opens");
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                fixture.workspace.update(cx, |workspace, cx| {
+                    workspace.toggle_editor_zoom(&ToggleEditorZoom, window, cx);
+                })
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                let workspace = fixture.workspace.read(cx);
+                assert!(
+                    workspace.is_pane_maximized(),
+                    "a center pane is maximized before the request"
+                );
+                assert_ne!(
+                    workspace.active_pane(),
+                    &terminal_pane,
+                    "the maximized pane is the editor's, not the terminal's"
+                );
+                assert!(
+                    !target_view.focus_handle(cx).is_focused(window),
+                    "the target terminal does not have the keyboard before the request"
+                );
+            })
+            .expect("the window is open");
+
+        let responses = run_focus_terminal(app_state.clone(), target_pid, cx);
+        cx.run_until_parked();
+
+        assert!(
+            matches!(responses.as_slice(), [CliResponse::Exit { status: 0 }]),
+            "unexpected responses: {responses:?}"
+        );
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                assert!(
+                    !fixture.workspace.read(cx).is_pane_maximized(),
+                    "no maximized pane hides the target terminal"
+                );
+                assert!(
+                    target_view.focus_handle(cx).is_focused(window),
+                    "the target terminal has the keyboard"
+                );
+            })
+            .expect("the window is open");
     }
 
     #[cfg(unix)]
