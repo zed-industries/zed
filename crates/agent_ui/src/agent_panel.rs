@@ -70,7 +70,7 @@ use cloud_api_types::Plan;
 use collections::HashMap;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
-use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
+use feature_flags::{AcpBetaFeatureFlag, CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 
 use fs::Fs;
 use futures::FutureExt as _;
@@ -5776,12 +5776,13 @@ impl AgentPanel {
             conversation_view.read(cx).has_user_submitted_prompt(cx)
         });
 
-        let can_fork_thread = conversation_view.as_ref().is_some_and(|conversation_view| {
-            conversation_view
-                .read(cx)
-                .root_thread(cx)
-                .is_some_and(|thread| thread.read(cx).connection().supports_fork_session())
-        });
+        let can_fork_thread = cx.has_flag::<AcpBetaFeatureFlag>()
+            && conversation_view.as_ref().is_some_and(|conversation_view| {
+                conversation_view
+                    .read(cx)
+                    .root_thread(cx)
+                    .is_some_and(|thread| thread.read(cx).connection().supports_fork_session())
+            });
         let agent_panel = cx.weak_entity();
 
         let has_auth_methods = match &self.base_view {
