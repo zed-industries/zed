@@ -156,7 +156,8 @@ struct Args {
         value_name = "PID",
         conflicts_with_all = [
             "wait", "add", "new", "reuse", "existing", "classic", "paths_with_position",
-            "foreground", "debug_state", "dev_container", "diff",
+            "foreground", "debug_state", "dev_container", "diff", "version", "completions",
+            "system_specs",
         ]
     )]
     focus_terminal: Option<u32>,
@@ -403,7 +404,7 @@ mod tests {
 
     #[test]
     fn test_focus_terminal_conflicts() {
-        let conflicting_argument_lists: [&[&str]; 11] = [
+        let conflicting_argument_lists: [&[&str]; 14] = [
             &["zed", "--focus-terminal", "42", "some/path"],
             &["zed", "--focus-terminal", "42", "--wait"],
             &["zed", "--focus-terminal", "42", "--diff", "a", "b"],
@@ -415,6 +416,9 @@ mod tests {
             &["zed", "--focus-terminal", "42", "--existing"],
             &["zed", "--focus-terminal", "42", "--classic"],
             &["zed", "--focus-terminal", "42", "--dev-container"],
+            &["zed", "--focus-terminal", "42", "--version"],
+            &["zed", "--focus-terminal", "42", "--completions", "bash"],
+            &["zed", "--focus-terminal", "42", "--system-specs"],
         ];
         for arguments in conflicting_argument_lists {
             assert_eq!(
