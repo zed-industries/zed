@@ -88,7 +88,7 @@ use smallvec::SmallVec;
 use std::cell::Cell;
 use std::future::Future;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{sync::Arc, time::Duration};
@@ -105,7 +105,7 @@ use util::paths::PathStyle;
 use util::{ResultExt, TryFutureExt, markdown::MarkdownInlineCode, maybe, rel_path::RelPath};
 use workspace::SERIALIZATION_THROTTLE_TIME;
 use workspace::{
-    DraggedSelection, Item, ModalView, SelectedEntry, Workspace,
+    DraggedProjectItems, Item, ModalView, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
     notifications::{DetachAndPromptErr, NotificationId, NotifyTaskExt},
 };
@@ -2108,37 +2108,20 @@ impl GitPanel {
     /// Builds the drag payload for the status entry at `index`, reusing the
     /// project panel's so terminals and panes accept it. A marked row drags
     /// every marked row. Deleted files have no project entry and are skipped.
-    fn dragged_selection(
-        &self,
-        index: usize,
-        entry: &GitStatusEntry,
-        repo: &Repository,
-        cx: &App,
-    ) -> Option<DraggedSelection> {
-        let project = self.project.read(cx);
-        let selected_entry_for = |repo_path: &RepoPath| {
-            let project_path = repo.repo_path_to_project_path(repo_path, cx)?;
-            let entry_id = project.entry_for_path(&project_path, cx)?.id;
-            Some(SelectedEntry {
-                worktree_id: project_path.worktree_id,
-                entry_id,
-            })
-        };
-        let marked_selections = if self.row_is_marked(index) {
-            self.marked_entries
-                .iter()
-                .chain(&self.marked_directories)
-                .map(|key| &key.path)
-                .unique()
-                .filter_map(|repo_path| selected_entry_for(repo_path))
-                .collect()
-        } else {
-            Arc::default()
-        };
-        Some(DraggedSelection {
-            active_selection: selected_entry_for(&entry.repo_path)?,
-            marked_selections,
-        })
+    fn dragged_paths(&self, index: usize, path: &RepoPath, repo: &Repository) -> Vec<PathBuf> {
+        if !self.row_is_marked(index) {
+            return vec![repo.repo_path_to_abs_path(path)];
+        }
+        std::iter::once(path)
+            .chain(
+                self.marked_entries
+                    .iter()
+                    .chain(&self.marked_directories)
+                    .map(|key| &key.path),
+            )
+            .unique()
+            .map(|path| repo.repo_path_to_abs_path(path))
+            .collect()
     }
 
     /// The entries a file operation should act on: the marked set when a
@@ -9478,7 +9461,8 @@ impl GitPanel {
             )
         };
 
-        let dragged_selection = self.dragged_selection(ix, entry, repo, cx);
+        let dragged_paths = self.dragged_paths(ix, &entry.repo_path, repo);
+        let entry_count = dragged_paths.len();
         let dragged_icon = file_icon.clone();
         let dragged_filename: SharedString = display_name.clone().into();
 
@@ -9629,16 +9613,17 @@ impl GitPanel {
                         ),
                 )
             })
-            .when_some(dragged_selection, |this, dragged_selection| {
-                this.on_drag(dragged_selection, move |selection, click_offset, _, cx| {
+            .on_drag(
+                DraggedProjectItems::Paths(dragged_paths),
+                move |_, click_offset, _, cx| {
                     cx.new(|_| DraggedGitEntryView {
                         icon: dragged_icon.clone(),
                         filename: dragged_filename.clone(),
-                        entry_count: selection.items().count(),
+                        entry_count,
                         click_offset,
                     })
-                })
-            })
+                },
+            )
             .on_click({
                 cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.modifiers().shift {
@@ -19084,33 +19069,43 @@ mod tests {
     #[gpui::test]
     async fn test_dragged_selection_carries_marked_rows(cx: &mut TestAppContext) {
         init_test(cx);
-        let (_fs, _project, panel, mut cx) = setup_flat_marks_fixture(cx).await;
+        let (fs, project, panel, mut cx) = setup_flat_marks_fixture(cx).await;
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            let path = repo_path("deleted file.txt");
+            state.head_contents.insert(path.clone(), b"old".to_vec());
+            state.index_contents.insert(path, b"old".to_vec());
+        })
+        .unwrap();
+        settle_git_panel(&project, &panel, &mut cx).await;
 
-        fn dragged_paths(panel: &GitPanel, path: &str, cx: &App) -> HashSet<RepoPath> {
+        fn dragged_paths(panel: &GitPanel, path: &str, cx: &App) -> Vec<PathBuf> {
             let index = entry_index_for_repo_path(panel, &repo_path(path)).unwrap();
             let entry = panel.entries[index].status_entry().unwrap();
             let repo = panel.active_repository.as_ref().unwrap().read(cx);
-            let selection = panel.dragged_selection(index, entry, repo, cx).unwrap();
-            let project = panel.project.read(cx);
-            selection
-                .items()
-                .map(|item| project.path_for_entry(item.entry_id, cx).unwrap())
-                .map(|project_path| repo.project_path_to_repo_path(&project_path, cx).unwrap())
-                .collect()
+            panel.dragged_paths(index, &entry.repo_path, repo)
         }
 
         panel.update_in(&mut cx, |panel, _window, cx| {
+            let live = PathBuf::from(path!("/project/a.txt"));
+            let deleted = PathBuf::from(path!("/project/deleted file.txt"));
+            assert_eq!(
+                dragged_paths(panel, "deleted file.txt", cx),
+                [deleted.clone()]
+            );
             mark_file(panel, "a.txt");
-            mark_file(panel, "b.txt");
-
+            mark_file(panel, "deleted file.txt");
+            assert_eq!(
+                dragged_paths(panel, "deleted file.txt", cx),
+                [deleted.clone(), live.clone()]
+            );
             assert_eq!(
                 dragged_paths(panel, "a.txt", cx),
-                HashSet::from_iter([repo_path("a.txt"), repo_path("b.txt")]),
+                [live, deleted],
                 "dragging a marked row should carry every marked row",
             );
             assert_eq!(
                 dragged_paths(panel, "c.txt", cx),
-                HashSet::from_iter([repo_path("c.txt")]),
+                [PathBuf::from(path!("/project/c.txt"))],
                 "dragging an unmarked row should carry only that row",
             );
         });
