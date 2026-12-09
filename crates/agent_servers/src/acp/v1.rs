@@ -1325,16 +1325,6 @@ impl SessionDirectories {
             .additional_directories(self.additional_directories)
             .mcp_servers(mcp_servers)
     }
-
-    fn into_fork_session_request(
-        self,
-        session_id: acp_v2::SessionId,
-        mcp_servers: Vec<acp::McpServer>,
-    ) -> acp::ForkSessionRequest {
-        acp::ForkSessionRequest::new(acp::SessionId::new(session_id.0), self.cwd)
-            .additional_directories(self.additional_directories)
-            .mcp_servers(mcp_servers)
-    }
 }
 
 fn session_directories_from_work_dirs(
@@ -1711,9 +1701,11 @@ impl AgentConnection for AcpConnection {
             Ok(directories) => directories,
             Err(error) => return Task::ready(Err(error)),
         };
-        let request = directories
-            .into_fork_session_request(session_id, self.mcp_servers_for_project(&project, cx))
-            .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)));
+        let request =
+            acp::ForkSessionRequest::new(acp::SessionId::new(session_id.0), directories.cwd)
+                .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
+                .additional_directories(directories.additional_directories)
+                .mcp_servers(self.mcp_servers_for_project(&project, cx));
         let connection = self.connection.clone();
         cx.foreground_executor().spawn(async move {
             let response = connection

@@ -1078,7 +1078,6 @@ mod test_support {
         supports_retry: bool,
         supports_load_session: bool,
         supports_close_session: bool,
-        supports_fork_session: bool,
         announces_subagents: bool,
         close_sessions_on_release: bool,
         supports_set_title: bool,
@@ -1132,7 +1131,6 @@ mod test_support {
                 supports_retry: false,
                 supports_load_session: false,
                 supports_close_session: false,
-                supports_fork_session: false,
                 announces_subagents: false,
                 close_sessions_on_release: true,
                 supports_set_title: true,
@@ -1280,11 +1278,6 @@ mod test_support {
 
         pub fn with_supports_close_session(mut self, supports_close_session: bool) -> Self {
             self.supports_close_session = supports_close_session;
-            self
-        }
-
-        pub fn with_supports_fork_session(mut self, supports_fork_session: bool) -> Self {
-            self.supports_fork_session = supports_fork_session;
             self
         }
 
@@ -1452,10 +1445,6 @@ mod test_support {
 
         fn supports_close_session(&self) -> bool {
             self.supports_close_session
-        }
-
-        fn supports_fork_session(&self) -> bool {
-            self.supports_fork_session
         }
 
         fn fork_session(

@@ -5696,12 +5696,10 @@ impl AgentPanel {
         }
     }
 
-    fn fork_thread(
-        &mut self,
-        conversation_view: &Entity<ConversationView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn fork_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conversation_view) = self.active_conversation_view() else {
+            return;
+        };
         let conversation_view = conversation_view.read(cx);
         let Some(thread) = conversation_view.root_thread(cx) else {
             return;
@@ -5862,20 +5860,13 @@ impl AgentPanel {
                                 }
 
                                 if can_fork_thread {
-                                    menu = menu.entry("Fork Thread", None, {
-                                        let conversation_view = conversation_view.clone();
-                                        let agent_panel = agent_panel.clone();
-                                        move |window, cx| {
-                                            agent_panel
-                                                .update(cx, |agent_panel, cx| {
-                                                    agent_panel.fork_thread(
-                                                        &conversation_view,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })
-                                                .log_err();
-                                        }
+                                    let agent_panel = agent_panel.clone();
+                                    menu = menu.entry("Fork Thread", None, move |window, cx| {
+                                        agent_panel
+                                            .update(cx, |agent_panel, cx| {
+                                                agent_panel.fork_thread(window, cx)
+                                            })
+                                            .log_err();
                                     });
                                 }
 
@@ -8962,9 +8953,7 @@ mod tests {
     #[gpui::test]
     async fn test_fork_thread_opens_a_fork_at_the_end_cursor(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
-        let connection = StubAgentConnection::new()
-            .with_supports_load_session(true)
-            .with_supports_fork_session(true);
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
         open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
         let source_session_id = active_session_id(&panel, &cx);
         connection.set_next_prompt_updates(vec![
@@ -8983,15 +8972,7 @@ mod tests {
         ]);
         send_message(&panel, &mut cx);
 
-        let conversation_view = panel.read_with(&cx, |panel, _| {
-            panel
-                .active_conversation_view()
-                .expect("source conversation")
-                .clone()
-        });
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.fork_thread(&conversation_view, window, cx);
-        });
+        panel.update_in(&mut cx, |panel, window, cx| panel.fork_thread(window, cx));
         cx.run_until_parked();
 
         assert_eq!(

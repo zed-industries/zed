@@ -1,5 +1,4 @@
-use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
-use anyhow::Result;
+use agent_client_protocol::{schema::MaybeUndefined, v2::schema as acp_v2};
 use collections::IndexMap;
 use std::sync::Arc;
 
@@ -126,9 +125,4 @@ fn last_entity(entries: &[AgentThreadEntry]) -> Option<CursorEntity> {
         }
         AgentThreadEntry::Elicitation(_) => None,
     }
-}
-
-/// The session cursors RFD gives `cursor_update` the same wire shape in v1 and v2.
-pub(crate) fn update_from_v1(update: acp_v1::CursorUpdate) -> Result<acp_v2::CursorUpdate> {
-    Ok(serde_json::from_value(serde_json::to_value(update)?)?)
 }

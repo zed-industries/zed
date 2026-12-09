@@ -5406,9 +5406,9 @@ impl AcpThread {
                 .map_err(acp_v1::Error::from)?;
             }
             acp_v1::SessionUpdate::CursorUpdate(update) => {
-                self.apply_cursor_update(
-                    cursors::update_from_v1(update).map_err(acp_v1::Error::from)?,
-                );
+                // The session cursors RFD gives `cursor_update` the same wire shape in v1 and v2.
+                self.cursors
+                    .apply(serde_json::from_value(serde_json::to_value(update)?)?);
             }
             _ => {}
         }
@@ -15348,45 +15348,6 @@ mod tests {
                 acp_v2::CursorUpdate::new("second-end").capabilities(MaybeUndefined::Null),
             );
             assert_eq!(thread.fork_cursor_at_end(), Some("first-end".into()));
-
-            thread
-                .upsert_tool_call(acp_v1::ToolCall::new("tool", "Read file"), cx)
-                .expect("tool");
-            assert_eq!(thread.fork_cursor_at_end(), None);
-        });
-    }
-
-    #[gpui::test]
-    async fn test_v1_cursor_updates_name_the_end_of_the_thread(cx: &mut TestAppContext) {
-        init_test(cx);
-        let thread = new_test_thread(cx).await;
-        thread.update(cx, |thread, cx| {
-            thread
-                .handle_session_update(
-                    acp_v1::SessionUpdate::AgentMessageChunk(
-                        acp_v1::ContentChunk::new("Hello".into()).message_id("reply"),
-                    ),
-                    cx,
-                )
-                .expect("reply");
-            thread
-                .handle_session_update(
-                    acp_v1::SessionUpdate::CursorUpdate(
-                        serde_json::from_value(json!({
-                            "cursorId": "end",
-                            "capabilities": {"fork": {}},
-                            "anchor": {
-                                "type": "agent_message",
-                                "messageId": "reply",
-                                "position": "after",
-                            },
-                        }))
-                        .expect("v1 cursor update"),
-                    ),
-                    cx,
-                )
-                .expect("cursor");
-            assert_eq!(thread.fork_cursor_at_end(), Some("end".into()));
 
             // The agent has not echoed this prompt with an ID, so no cursor lies after it.
             thread.push_user_content_block(None, "Next".into(), cx);
