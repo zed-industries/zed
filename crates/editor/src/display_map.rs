@@ -2199,6 +2199,17 @@ impl DisplaySnapshot {
             .map(|(row, block)| (DisplayRow(row.0), block))
     }
 
+    pub(crate) fn folded_buffer_row_count(
+        &self,
+        rows: Range<DisplayRow>,
+        count_wrapped_lines: bool,
+    ) -> u32 {
+        self.block_snapshot.folded_buffer_row_count(
+            BlockRow(rows.start.0)..BlockRow(rows.end.0),
+            count_wrapped_lines,
+        )
+    }
+
     pub fn sticky_header_excerpt(&self, row: f64) -> Option<StickyHeaderExcerpt<'_>> {
         self.block_snapshot.sticky_header_excerpt(row)
     }

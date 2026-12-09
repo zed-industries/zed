@@ -2624,6 +2624,48 @@ impl BlockSnapshot {
         }
     }
 
+    pub(super) fn folded_buffer_row_count(
+        &self,
+        rows: Range<BlockRow>,
+        count_wrapped_lines: bool,
+    ) -> u32 {
+        if !self.has_replacement_blocks() {
+            return 0;
+        }
+
+        let wrap_row = |row| {
+            self.to_wrap_point(BlockPoint::new(row, 0), Bias::Left)
+                .row()
+        };
+        let start = wrap_row(rows.start);
+        let end = wrap_row(rows.end);
+        let mut cursor = self.transforms.cursor::<WrapRow>(());
+        cursor.seek(&start, Bias::Right);
+
+        let mut hidden_rows = 0;
+        while let Some(transform) = cursor.item() {
+            let first = *cursor.start();
+            if first >= end {
+                break;
+            }
+            if let Some(Block::FoldedBuffer { .. }) = &transform.block {
+                hidden_rows += if count_wrapped_lines {
+                    transform.summary.input_rows.0
+                } else {
+                    let tab_row = |row| {
+                        self.wrap_snapshot
+                            .to_tab_point(WrapPoint::new(row, 0))
+                            .row()
+                    };
+                    let last = cursor.end() - RowDelta(1);
+                    tab_row(last) - tab_row(first) + 1
+                };
+            }
+            cursor.search_forward(|summary| summary.has_replacement_blocks);
+        }
+        hidden_rows
+    }
+
     pub(super) fn replacement_block_input_range(&self, row: WrapRow) -> Option<Range<WrapRow>> {
         let (start, end, item) = self.transforms.find::<WrapRow, _>((), &row, Bias::Right);
         item?.block.as_ref()?.is_replacement().then_some(start..end)

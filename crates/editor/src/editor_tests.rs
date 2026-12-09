@@ -47060,6 +47060,35 @@ fn test_relative_line_numbers(cx: &mut TestAppContext) {
                     .unsigned_abs() as u32,
             );
         }
+
+        editor.fold_buffer(buffer_2.read(cx).remote_id(), cx);
+        let snapshot = editor.snapshot(window, cx);
+        let last_text_row_before_fold = DisplayRow(6);
+        let row_before_caret = DisplayRow(12);
+        let caret = DisplayRow(13);
+        let viewport_end = DisplayRow(18);
+
+        for (count_wrapped_lines, row_after_caret) in
+            [(false, DisplayRow(17)), (true, DisplayRow(14))]
+        {
+            for viewport_start in [last_text_row_before_fold, row_before_caret] {
+                let numbers = snapshot.calculate_relative_line_numbers(
+                    &(viewport_start..viewport_end),
+                    caret,
+                    count_wrapped_lines,
+                );
+                assert_eq!(numbers.get(&row_before_caret), Some(&1));
+                assert_eq!(numbers.get(&caret), None);
+                assert_eq!(numbers.get(&row_after_caret), Some(&1));
+            }
+
+            let numbers = snapshot.calculate_relative_line_numbers(
+                &(row_before_caret..viewport_end),
+                last_text_row_before_fold,
+                count_wrapped_lines,
+            );
+            assert_eq!(numbers.get(&row_before_caret), Some(&2));
+        }
     });
 }
 
