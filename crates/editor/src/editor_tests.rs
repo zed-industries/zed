@@ -58,7 +58,7 @@ use settings::{
     AllLanguageSettingsContent, DelayMs, EditorSettingsContent, GlobalLspSettingsContent,
     GoToDefinitionScrollStrategy, IndentGuideBackgroundColoring, IndentGuideColoring,
     InlayHintSettingsContent, ProjectSettingsContent, ScrollBeyondLastLine, SearchSettingsContent,
-    SettingsContent, SettingsStore,
+    SettingsContent, SettingsStore, SnippetSortOrder,
 };
 use std::{
     borrow::Cow,
@@ -26562,6 +26562,275 @@ async fn test_completion_page_up_down_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_completion_preselect(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                ..lsp::CompletionOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+            Ok(Some(lsp::CompletionResponse::Array(
+                [
+                    ("alpha", false),
+                    ("g_m", false),
+                    ("gamma", true),
+                    ("gam", false),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (label, preselect))| lsp::CompletionItem {
+                    label: String::from(label),
+                    sort_text: Some(index.to_string()),
+                    preselect: Some(preselect),
+                    ..lsp::CompletionItem::default()
+                })
+                .collect(),
+            )))
+        });
+    cx.set_state("variableˇ");
+    cx.simulate_keystroke(".");
+    cx.executor().run_until_parked();
+    assert_eq!(
+        completion_menu_state(&mut cx),
+        ["alpha", "g_m", "*gamma", "gam"]
+    );
+
+    cx.simulate_keystroke("g");
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["g_m", "*gamma", "gam"]);
+
+    cx.simulate_keystroke("m");
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["*g_m", "gamma", "gam"]);
+
+    cx.update_editor(|editor, window, cx| editor.backspace(&Backspace, window, cx));
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["g_m", "*gamma", "gam"]);
+
+    cx.simulate_keystrokes("a m");
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["*gam", "gamma"]);
+
+    cx.update_editor(|editor, window, cx| editor.backspace(&Backspace, window, cx));
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["*gamma", "gam"]);
+
+    cx.update_editor(|editor, window, cx| editor.backspace(&Backspace, window, cx));
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["g_m", "*gamma", "gam"]);
+
+    cx.update_editor(|editor, window, cx| {
+        editor
+            .confirm_completion(&ConfirmCompletion::default(), window, cx)
+            .expect("confirm should start a completion task")
+    })
+    .await
+    .unwrap();
+    cx.assert_editor_state("variable.gammaˇ");
+}
+
+#[gpui::test]
+async fn test_completion_preselect_resolves_visible_neighbors(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                resolve_provider: Some(true),
+                ..lsp::CompletionOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+            Ok(Some(lsp::CompletionResponse::Array(
+                (0..50)
+                    .flat_map(|index| {
+                        ["b", "c"].map(|prefix| lsp::CompletionItem {
+                            label: format!("{prefix}_{index:02}"),
+                            sort_text: Some(format!("{index:02}{prefix}")),
+                            preselect: Some(prefix == "b" && index == 40),
+                            ..lsp::CompletionItem::default()
+                        })
+                    })
+                    .collect(),
+            )))
+        });
+    let resolved_labels = Arc::new(Mutex::new(Vec::<String>::new()));
+    cx.lsp
+        .server
+        .on_request::<lsp::request::ResolveCompletionItem, _, _>({
+            let resolved_labels = resolved_labels.clone();
+            move |item_to_resolve, _| {
+                let resolved_labels = resolved_labels.clone();
+                async move {
+                    resolved_labels.lock().push(item_to_resolve.label.clone());
+                    Ok(lsp::CompletionItem {
+                        preselect: None,
+                        ..item_to_resolve
+                    })
+                }
+            }
+        })
+        .detach();
+    let selected_item = |cx: &mut EditorLspTestContext| {
+        cx.update_editor(|editor, _, _| {
+            let context_menu = editor.context_menu.borrow();
+            let Some(CodeContextMenu::Completions(menu)) = context_menu.as_ref() else {
+                panic!("expected completion menu to be open");
+            };
+            menu.selected_item
+        })
+    };
+    let unresolved = |labels: Vec<String>| {
+        labels
+            .into_iter()
+            .filter(|label| !resolved_labels.lock().contains(label))
+            .collect::<Vec<_>>()
+    };
+
+    cx.set_state("variableˇ");
+    cx.simulate_keystroke(".");
+    cx.executor().run_until_parked();
+    assert_eq!(selected_item(&mut cx), 80);
+    assert_eq!(
+        resolved_labels.lock().first().map(String::as_str),
+        Some("b_40")
+    );
+    assert_eq!(
+        unresolved(
+            (74..=86)
+                .map(|index| {
+                    let prefix = if index % 2 == 0 { "b" } else { "c" };
+                    format!("{prefix}_{:02}", index / 2)
+                })
+                .collect()
+        ),
+        Vec::<String>::new()
+    );
+
+    cx.simulate_keystroke("b");
+    cx.executor().run_until_parked();
+    assert_eq!(selected_item(&mut cx), 40);
+    assert_eq!(
+        unresolved((34..=46).map(|index| format!("b_{index:02}")).collect()),
+        Vec::<String>::new()
+    );
+}
+
+#[gpui::test]
+async fn test_completion_preselect_with_snippet_sort_order(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                ..lsp::CompletionOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+
+    for (snippet_sort_order, preselected_kind, other_kind) in [
+        (
+            SnippetSortOrder::Top,
+            lsp::CompletionItemKind::VARIABLE,
+            lsp::CompletionItemKind::SNIPPET,
+        ),
+        (
+            SnippetSortOrder::Bottom,
+            lsp::CompletionItemKind::SNIPPET,
+            lsp::CompletionItemKind::VARIABLE,
+        ),
+    ] {
+        update_test_editor_settings(&mut cx, &|settings| {
+            settings.snippet_sort_order = Some(snippet_sort_order);
+        });
+        cx.lsp
+            .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+                Ok(Some(lsp::CompletionResponse::Array(
+                    [
+                        ("first", "abx", other_kind, false),
+                        ("weaker", "a_b", other_kind, false),
+                        ("preferred", "abx", preselected_kind, true),
+                    ]
+                    .into_iter()
+                    .map(
+                        |(label, filter_text, kind, preselect)| lsp::CompletionItem {
+                            label: String::from(label),
+                            filter_text: Some(String::from(filter_text)),
+                            kind: Some(kind),
+                            preselect: Some(preselect),
+                            ..lsp::CompletionItem::default()
+                        },
+                    )
+                    .collect(),
+                )))
+            });
+
+        cx.set_state("variableˇ");
+        cx.simulate_keystrokes(". a b");
+        cx.executor().run_until_parked();
+        assert_eq!(
+            completion_menu_state(&mut cx),
+            ["first", "weaker", "*preferred"],
+            "{snippet_sort_order:?}"
+        );
+        cx.update_editor(|editor, window, cx| editor.cancel(&Cancel, window, cx));
+    }
+}
+
+#[gpui::test]
+async fn test_completion_preselect_beyond_match_limit(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                ..lsp::CompletionOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+            Ok(Some(lsp::CompletionResponse::Array(
+                (0..=2000)
+                    .map(|index| lsp::CompletionItem {
+                        label: format!("item{index:04}"),
+                        filter_text: Some(String::from("x")),
+                        sort_text: Some(format!("{index:04}")),
+                        preselect: Some(index <= 1000),
+                        ..lsp::CompletionItem::default()
+                    })
+                    .collect(),
+            )))
+        });
+
+    cx.set_state("variableˇ");
+    cx.simulate_keystrokes(". x");
+    cx.executor().run_until_parked();
+    let menu_state = completion_menu_state(&mut cx);
+    assert_eq!(menu_state.len(), 1001);
+    assert_eq!(menu_state[..2], ["*item0000", "item1001"]);
+}
+
+#[gpui::test]
 async fn test_as_is_completions(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(
@@ -29676,6 +29945,49 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
         cx.assert_editor_state("function foo() {\n    ˇ\nend\n}\n");
         assert!(request.next().await.is_some());
     }
+}
+
+#[gpui::test]
+async fn test_on_type_formatting_newline_preserves_blank_cursor_line_indent(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
+                first_trigger_character: String::from("\n"),
+                more_trigger_character: None,
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn f() {\n    let payslip=order_payslip(ˇ);\n}\n");
+
+    let mut request =
+        cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, params, _| async move {
+            assert_eq!(
+                params.text_document_position.position,
+                lsp::Position::new(2, 8)
+            );
+            Ok(Some(vec![
+                lsp::TextEdit {
+                    range: lsp::Range::new(lsp::Position::new(1, 15), lsp::Position::new(1, 16)),
+                    new_text: String::from(" = "),
+                },
+                lsp::TextEdit {
+                    range: lsp::Range::new(lsp::Position::new(1, 30), lsp::Position::new(3, 4)),
+                    new_text: String::from("\n\n    "),
+                },
+            ]))
+        });
+
+    cx.update_editor(|editor, window, cx| editor.newline(&Newline, window, cx));
+    cx.run_until_parked();
+
+    cx.assert_editor_state("fn f() {\n    let payslip = order_payslip(\n        ˇ\n    );\n}\n");
+    assert!(request.next().await.is_some());
 }
 
 #[gpui::test]
@@ -52873,4 +53185,27 @@ fn document_color_rows(
         .collect::<Vec<_>>();
     rows.sort();
     rows
+}
+
+fn completion_menu_state(cx: &mut EditorLspTestContext) -> Vec<String> {
+    cx.update_editor(|editor, _, _| {
+        let context_menu = editor.context_menu.borrow();
+        let Some(CodeContextMenu::Completions(menu)) = context_menu.as_ref() else {
+            panic!("expected completion menu to be open");
+        };
+        let completions = menu.completions.borrow();
+        menu.entries
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let label = &completions[entry.as_match()?.candidate_id].label.text;
+                Some(if index == menu.selected_item {
+                    format!("*{label}")
+                } else {
+                    label.clone()
+                })
+            })
+            .collect()
+    })
 }

@@ -8,7 +8,7 @@ use acp_thread::{
 use acp_thread::{AgentConnection, Plan, PlanContent};
 use action_log::{ActionLog, ActionLogTelemetry, DiffStats};
 use agent::{NativeAgentServer, NoModelConfiguredError, ThreadStore};
-use agent_client_protocol::v2::schema as acp_v2;
+use agent_client_protocol::{schema::ProtocolVersion, v2::schema as acp_v2};
 #[cfg(test)]
 use agent_servers::AgentServerDelegate;
 use agent_servers::{AgentServer, GEMINI_TERMINAL_AUTH_METHOD_ID};
@@ -159,6 +159,17 @@ pub(crate) enum ThreadError {
         message: SharedString,
         acp_error_code: Option<SharedString>,
     },
+}
+
+fn agent_error_markdown(
+    message: SharedString,
+    protocol_version: Option<ProtocolVersion>,
+    cx: &mut App,
+) -> Entity<Markdown> {
+    cx.new(|cx| match protocol_version {
+        Some(ProtocolVersion::V2) => Markdown::new_text(message, cx),
+        _ => Markdown::new(message, None, None, cx),
+    })
 }
 
 impl From<anyhow::Error> for ThreadError {
@@ -845,6 +856,15 @@ pub struct ConversationView {
 }
 
 impl ConversationView {
+    fn agent_display_name(&self, connection: &dyn AgentConnection, cx: &App) -> SharedString {
+        let id = self.agent.agent_id();
+        self.agent_server_store
+            .read(cx)
+            .agent_display_name(&id)
+            .or_else(|| connection.agent_display_name().map(SharedString::from))
+            .unwrap_or(id.0)
+    }
+
     pub fn has_auth_methods(&self) -> bool {
         self.as_connected().map_or(false, |connected| {
             connected
@@ -1826,11 +1846,7 @@ impl ConversationView {
                 })
             });
 
-        let agent_display_name = self
-            .agent_server_store
-            .read(cx)
-            .agent_display_name(&agent_id)
-            .unwrap_or_else(|| agent_id.0.clone());
+        let agent_display_name = self.agent_display_name(connection.as_ref(), cx);
 
         let agent_icon = self.agent.logo();
         let agent_icon_from_external_svg = self
@@ -1888,7 +1904,7 @@ impl ConversationView {
         this.update(cx, |this, cx| {
             let description = err
                 .description
-                .map(|desc| cx.new(|cx| Markdown::new(desc.into(), None, None, cx)));
+                .map(|desc| agent_error_markdown(desc.into(), connection.protocol_version(), cx));
             let auth_state = AuthState::Unauthenticated {
                 pending_auth_method: None,
                 description,
@@ -2424,11 +2440,8 @@ impl ConversationView {
                         })
                         .unwrap_or_default();
 
-                    let agent_display_name = self
-                        .agent_server_store
-                        .read(cx)
-                        .agent_display_name(&self.agent.agent_id())
-                        .unwrap_or_else(|| self.agent.agent_id().0.to_string().into());
+                    let agent_display_name =
+                        self.agent_display_name(thread.read(cx).connection().as_ref(), cx);
 
                     thread_view.update(cx, |thread_view, cx| {
                         let has_slash_completions = {
@@ -2623,18 +2636,16 @@ impl ConversationView {
                     pending_auth_method,
                     description,
                 },
+            connection,
             ..
         }) = self.as_connected_mut()
         {
             pending_auth_method.take();
-            *description = Some(cx.new(|cx| {
-                Markdown::new(
-                    format!("Sign-in did not complete: {message}").into(),
-                    None,
-                    None,
-                    cx,
-                )
-            }));
+            *description = Some(agent_error_markdown(
+                format!("Sign-in did not complete: {message}").into(),
+                connection.protocol_version(),
+                cx,
+            ));
             cx.emit(StateChange);
         }
         if let Some(view) = self.root_thread_view() {
@@ -2920,11 +2931,7 @@ impl ConversationView {
             .filter(|method| acp_thread::auth_methods::is_supported(method))
             .collect::<Vec<_>>();
 
-        let agent_display_name = self
-            .agent_server_store
-            .read(cx)
-            .agent_display_name(&self.agent.agent_id())
-            .unwrap_or_else(|| self.agent.agent_id().0);
+        let agent_display_name = self.agent_display_name(connection.as_ref(), cx);
 
         let show_fallback_description =
             auth_methods.len() > 1 && description.is_none() && pending_auth_method.is_none();
@@ -3068,11 +3075,7 @@ impl ConversationView {
         };
 
         let handlers = Self::request_elicitation_card_handlers(view);
-        let agent_display_name = self
-            .agent_server_store
-            .read(cx)
-            .agent_display_name(&self.agent.agent_id())
-            .unwrap_or_else(|| self.agent.agent_id().0);
+        let agent_display_name = self.agent_display_name(connection.as_ref(), cx);
 
         store
             .read(cx)
@@ -9446,6 +9449,62 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn v2_sign_in_and_thread_errors_keep_markdown_punctuation(cx: &mut TestAppContext) {
+        init_test(cx);
+        let mut connection = AuthGatedAgentConnection::new();
+        connection.error_source = AuthErrorSource::V2;
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+
+        let assert_literal = |document: &Markdown, message: &str| {
+            let parsed = document.parsed_markdown_snapshot();
+            assert!(parsed.source().contains(message));
+            assert_eq!(
+                parsed.events().as_ref(),
+                &[(
+                    0..parsed.source().len(),
+                    markdown::parser::MarkdownEvent::Text
+                )]
+            );
+        };
+        let message = "Check [credentials](_keys_) for **this account**";
+        view.update(cx, |view, cx| {
+            view.authentication_failed(
+                anyhow!(agent_client_protocol::Error::new(-32603, message)),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let AuthState::Unauthenticated {
+                description: Some(description),
+                ..
+            } = &view.as_connected().expect("connected").auth_state
+            else {
+                panic!("expected sign-in error");
+            };
+            assert_literal(description.read(cx), message);
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.authenticate(AuthGatedAgentConnection::AUTH_METHOD_ID.into(), window, cx);
+        });
+        cx.run_until_parked();
+        let thread = active_thread(&view, cx);
+        for message in ["Failed to read `_draft_.md`", "Could not open [file](path)"] {
+            let document = thread.update_in(cx, |view, window, cx| {
+                view.handle_thread_error(
+                    anyhow!(agent_client_protocol::Error::new(-32603, message)),
+                    cx,
+                );
+                view.render_thread_error(window, cx).expect("error callout");
+                view.thread_error_markdown.clone().expect("error document")
+            });
+            cx.run_until_parked();
+            document.read_with(cx, |document, _| assert_literal(document, message));
+        }
+    }
+
+    #[gpui::test]
     async fn test_auth_required_on_initial_connect(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -9527,13 +9586,11 @@ pub(crate) mod tests {
             else {
                 panic!("Auth state should be Unauthenticated");
             };
+            let description = description.as_ref().expect("custom auth message").read(cx);
+            assert_eq!(description.source(), "Sign in to continue");
             assert_eq!(
-                description
-                    .as_ref()
-                    .expect("custom auth message should be preserved")
-                    .read(cx)
-                    .source(),
-                "Sign in to continue"
+                description.options().parse_links_only,
+                matches!(error_source, AuthErrorSource::V2)
             );
             assert!(pending_auth_method.is_none());
             assert!(
@@ -9673,6 +9730,9 @@ pub(crate) mod tests {
             let active = view
                 .active_thread()
                 .expect("active_thread() should return the new thread");
+            if matches!(error_source, AuthErrorSource::V2) {
+                assert_eq!(active.read(cx).agent_display_name, "Test Login Agent");
+            }
             assert!(
                 active.read(cx).thread_error.is_none(),
                 "The new thread should have no errors"
@@ -11839,6 +11899,18 @@ pub(crate) mod tests {
             AgentId::new("auth-gated")
         }
 
+        fn agent_display_name(&self) -> Option<&str> {
+            matches!(self.error_source, AuthErrorSource::V2).then_some("Test Login Agent")
+        }
+
+        fn protocol_version(&self) -> Option<ProtocolVersion> {
+            match self.error_source {
+                AuthErrorSource::Marker => None,
+                AuthErrorSource::Sdk => Some(ProtocolVersion::V1),
+                AuthErrorSource::V2 => Some(ProtocolVersion::V2),
+            }
+        }
+
         fn telemetry_id(&self) -> SharedString {
             "auth-gated".into()
         }
@@ -12145,7 +12217,6 @@ pub(crate) mod tests {
             agent_panel::init(cx);
             release_channel::init(semver::Version::new(0, 0, 0), cx);
             cx.set_app_identity("dev.zed.Zed", "Zed");
-            prompt_store::init(cx)
         });
     }
 
@@ -13091,6 +13162,75 @@ pub(crate) mod tests {
             bar.read_with(cx, |bar, cx| (bar.match_count(), bar.active_match_text(cx)));
         assert_eq!(match_count_apple, 0);
         assert_eq!(active_text_apple.as_deref(), Some("0/0"));
+    }
+
+    #[gpui::test]
+    async fn test_thread_search_skips_link_destinations(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(
+                "Updated [docs/guava.md](file:///project/docs/guava.md) as asked.".into(),
+            ),
+        )]);
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Update the docs", cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let thread_view = active_thread(&conversation_view, cx);
+        thread_view.update_in(cx, |view, window, cx| {
+            view.toggle_search(&crate::ToggleSearch, window, cx);
+        });
+        cx.run_until_parked();
+
+        let bar = thread_view
+            .read_with(cx, |view, _| view.thread_search_bar.clone())
+            .expect("thread_search_bar should be set after toggle_search");
+        bar.update_in(cx, |bar, window, cx| {
+            bar.query_editor.update(cx, |editor, cx| {
+                editor.set_text("guava", window, cx);
+            });
+            bar.update_matches(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            bar.read_with(cx, |bar, _| bar.match_source_ranges()),
+            vec![14..19],
+            "only the link label renders, so the destination must not match",
+        );
+
+        thread.read_with(cx, |thread, cx| {
+            let markdown = thread
+                .entries()
+                .iter()
+                .find_map(|entry| match entry {
+                    AgentThreadEntry::AssistantMessage(message) => {
+                        message.chunks.iter().find_map(|chunk| match chunk {
+                            AssistantMessageChunk::Message { block, .. } => {
+                                block.markdowns().next()
+                            }
+                            AssistantMessageChunk::Thought { .. } => None,
+                        })
+                    }
+                    _ => None,
+                })
+                .expect("assistant message should have markdown");
+
+            assert_eq!(
+                markdown.read(cx).search_highlights(),
+                &[14..19],
+                "should only highlight the link label"
+            );
+        });
     }
 
     #[gpui::test]

@@ -2336,6 +2336,54 @@ mod tests {
     }
 
     #[test]
+    fn current_arabic_combining_mark_offset() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&Font {
+            family: "Times New Roman".into(),
+            ..Default::default()
+        })?;
+        let shape = |text: &str| {
+            system.layout_line(
+                text,
+                px(16.),
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                }],
+            )
+        };
+        let base = shape("\u{0621}");
+        let base_id = base
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing hamza glyph"))?
+            .id;
+        let cluster = shape("\u{0621}\u{0654}");
+        let mut glyphs = cluster.runs.iter().flat_map(|run| &run.glyphs);
+        let (Some(first), Some(second), None) = (glyphs.next(), glyphs.next(), glyphs.next())
+        else {
+            anyhow::bail!("expected a base glyph and a combining mark");
+        };
+        let (base, mark) = if first.id == base_id {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(base.id, base_id);
+        assert_ne!(mark.id, base_id);
+        let offset = mark.position.x - base.position.x;
+        // This records the current, incorrect placement. Once fixed, expect
+        // 1.0625 DIPs, the offset DirectWrite's ComputeGlyphOrigins reports.
+        assert!(
+            (offset - px(4.375)).abs() < px(0.1),
+            "mark offset: {offset:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rtl_runs_are_laid_out_in_visual_order() -> Result<()> {
         let platform_text_system = DirectWriteTextSystem::new()?;
         let font_id = platform_text_system.font_id(&Font {
