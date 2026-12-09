@@ -305,10 +305,12 @@ fn publish_crate(token: &StepOutput) -> Step<Run> {
             echo "$CRATE_NAME@$version is already published on crates.io; skipping"
             exit 0
         fi
-        cargo publish --manifest-path "$MANIFEST" -p "$CRATE_NAME"
+        read -ra publish_args <<< "$PUBLISH_ARGS"
+        cargo publish --manifest-path "$MANIFEST" -p "$CRATE_NAME" "${publish_args[@]}"
     "#})
     .working_directory(CHECKOUT)
     .add_env(("TAG", TAG))
+    .add_env(("PUBLISH_ARGS", "${{ matrix.release.publish_args }}"))
     .add_env(("MANIFEST", "${{ matrix.release.manifest }}"))
     .add_env(("CRATE_NAME", "${{ matrix.release.name }}"))
     .add_env((

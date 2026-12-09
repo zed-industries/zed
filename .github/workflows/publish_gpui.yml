@@ -281,9 +281,11 @@ jobs:
             echo "$CRATE_NAME@$version is already published on crates.io; skipping"
             exit 0
         fi
-        cargo publish --manifest-path "$MANIFEST" -p "$CRATE_NAME"
+        read -ra publish_args <<< "$PUBLISH_ARGS"
+        cargo publish --manifest-path "$MANIFEST" -p "$CRATE_NAME" "${publish_args[@]}"
       env:
         TAG: ${{ matrix.release.tag }}
+        PUBLISH_ARGS: ${{ matrix.release.publish_args }}
         MANIFEST: ${{ matrix.release.manifest }}
         CRATE_NAME: ${{ matrix.release.name }}
         CARGO_REGISTRY_TOKEN: ${{ matrix.release.first_publish && secrets.GPUI_CRATES_IO_TOKEN || steps.crates-io.outputs.token }}
