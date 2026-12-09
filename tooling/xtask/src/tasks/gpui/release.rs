@@ -5,11 +5,11 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use guppy::graph::{ExternalSource, PackageGraph, PackageMetadata};
+use guppy::graph::{PackageGraph, PackageMetadata};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    publish_plan::{PublishPlanEntry, Repository},
+    publish_plan::PublishPlanEntry,
     registry::{CheckedCrate, PublishState},
 };
 use crate::tasks::workflows::GitSha;
@@ -36,7 +36,7 @@ pub(super) struct CrateRelease {
     pub(super) original_name: String,
     pub(super) name: String,
     pub(super) manifest: PathBuf,
-    first_publish: bool,
+    pub(super) first_publish: bool,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -64,13 +64,15 @@ struct CrateMatrixEntry<'a> {
     first_publish: bool,
     prepare_ref: bool,
     runner: &'static str,
+    publish_args: &'static str,
 }
 
 impl Release {
     pub(super) fn write_workflow_output(&self, output: &Path) -> Result<()> {
         use std::io::Write as _;
 
-        let tag = format!("gpui-v{}", self.version);
+        let gpui_tag = format!("v{}", self.version);
+        let fork_tag = format!("gpui-v{}", self.version);
         let mut repositories = Vec::new();
         let mut crates = Vec::new();
         for group in &self.repositories {
@@ -78,12 +80,17 @@ impl Release {
                 .repository
                 .split_once('/')
                 .context("missing repository owner")?;
+            let tag = if group.repository == super::GPUI_REPOSITORY {
+                &gpui_tag
+            } else {
+                &fork_tag
+            };
             let repository = RepositoryMatrixEntry {
                 repository: &group.repository,
                 repo,
                 revision: &group.revision,
                 upstream: group.upstream.as_deref(),
-                tag: &tag,
+                tag,
             };
             repositories.push(repository);
             for (index, krate) in group.crates.iter().enumerate() {
@@ -97,6 +104,12 @@ impl Release {
                         "windows-capture" | "gpui_d3d11" | "gpui_windows" => "windows-2022",
                         "gpui_apple" | "gpui_macos" => "namespace-profile-mac-large-xcode26",
                         _ => "namespace-profile-16x32-ubuntu-2204",
+                    },
+                    // `cargo publish` verifies with default features. scap's default `wayland`
+                    // feature needs system dbus and pipewire libraries, and GPUI only uses `x11`.
+                    publish_args: match krate.original_name.as_str() {
+                        "zed-scap" => "--no-default-features --features x11",
+                        _ => "",
                     },
                 });
             }
@@ -129,7 +142,12 @@ pub(super) fn build(
     for (entry, checked) in plan.iter().zip(checked) {
         let (name, first_publish) = match &checked.state {
             PublishState::NotPublished { target_crate_name } => (target_crate_name, true),
-            PublishState::ReadyForUpdate => (&checked.name, false),
+            PublishState::ReadyForUpdate
+            | PublishState::RequiresCratesIoUpdates {
+                missing_workflow: false,
+                enable_trusted_only: false,
+                ..
+            } => (&checked.name, false),
             PublishState::RequiresCratesIoUpdates { .. } => anyhow::bail!(
                 "{} is not ready for trusted publishing: {:?}. Run `gpui plan --update-registry` to configure it.",
                 checked.name,
@@ -161,36 +179,11 @@ pub(super) fn build(
         targets.insert(entry.package.id(), (repository, name));
     }
 
-    for package in graph.packages() {
-        let repository = if package.in_workspace() {
-            Repository::Workspace
-        } else if let Some(ExternalSource::Git {
-            repository,
-            resolved,
-            ..
-        }) = package.source().parse_external()
-        {
-            match Repository::fork(repository, resolved) {
-                Ok(repository) => repository,
-                Err(_) => continue,
-            }
-        } else {
-            continue;
-        };
-        let repository_name = repository.name();
-        let destination = repositories
-            .values()
-            .find(|group| {
-                group.upstream.as_deref().unwrap_or(&group.repository) == repository_name
-                    && repository.revision(sha).as_ref() == group.revision
-            })
-            .map(|group| group.repository.clone());
-        let Some(group) = destination
-            .as_ref()
-            .and_then(|destination| repositories.get_mut(destination))
-        else {
-            continue;
-        };
+    for entry in plan {
+        let package = entry.package;
+        let group = repositories
+            .get_mut(&entry.repository.name())
+            .context("missing release repository")?;
         for link in package.direct_links() {
             let dependency = link.to();
             let Some((target_repository, name)) = targets.get(dependency.id()) else {
@@ -198,6 +191,9 @@ pub(super) fn build(
             };
             let same_repository = *target_repository == group.repository;
             if !same_repository {
+                if link.dev_only() {
+                    continue;
+                }
                 group.prerequisites.insert(target_repository.clone());
             }
             let edits = group

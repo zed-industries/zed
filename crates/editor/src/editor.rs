@@ -609,18 +609,6 @@ pub fn make_inlay_hints_style(cx: &App) -> HighlightStyle {
 
 type CompletionId = usize;
 
-pub struct ContextMenuOptions {
-    pub min_entries_visible: usize,
-    pub max_entries_visible: usize,
-    pub placement: Option<ContextMenuPlacement>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ContextMenuPlacement {
-    Above,
-    Below,
-}
-
 #[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Debug, Default)]
 struct EditorActionId(usize);
 
@@ -986,8 +974,6 @@ pub struct Editor {
     /// usually use the existing available APIs as opposed to directly interacting
     /// with the scroll manager.
     pub scroll_manager: ScrollManager,
-    /// When inline assist editors are linked, they all render cursors because
-    /// typing enters text into each of them, even the ones that aren't focused.
     pub(crate) show_cursor_when_unfocused: bool,
     columnar_selection_state: Option<ColumnarSelectionState>,
     add_selections_state: Option<AddSelectionsState>,
@@ -1054,7 +1040,7 @@ pub struct Editor {
     active_indent_guides_state: ActiveIndentGuidesState,
     nav_history: Option<ItemNavHistory>,
     context_menu: RefCell<Option<CodeContextMenu>>,
-    context_menu_options: Option<ContextMenuOptions>,
+    context_menu_entry_range: RangeInclusive<usize>,
     mouse_context_menu: Option<MouseContextMenu>,
     completion_tasks: Vec<(CompletionId, Task<()>)>,
     inline_blame_popover: Option<InlineBlamePopover>,
@@ -2441,7 +2427,7 @@ impl Editor {
             active_indent_guides_state: ActiveIndentGuidesState::default(),
             nav_history: None,
             context_menu: RefCell::new(None),
-            context_menu_options: None,
+            context_menu_entry_range: 3..=12,
             mouse_context_menu: None,
             completion_tasks: Vec::new(),
             inline_blame_popover: None,
@@ -2847,7 +2833,7 @@ impl Editor {
             key_context.add("DebuggerHover");
         }
 
-        // Disable vim contexts when a sub-editor (e.g. rename/inline assistant) is focused.
+        // Disable vim contexts when a sub-editor (e.g. rename) is focused.
         if !self.focus_handle(cx).contains_focused(window, cx)
             || (self.is_focused(window) || self.mouse_menu_is_focused(window, cx))
         {
@@ -4912,8 +4898,8 @@ impl Editor {
             .map(|menu| menu.origin())
     }
 
-    pub fn set_context_menu_options(&mut self, options: ContextMenuOptions) {
-        self.context_menu_options = Some(options);
+    pub fn set_context_menu_entry_range(&mut self, range: RangeInclusive<usize>) {
+        self.context_menu_entry_range = range;
     }
 
     fn current_user_player_color(&self, cx: &mut App) -> PlayerColor {
@@ -9614,17 +9600,6 @@ impl Editor {
             cx.notify();
         }
         Some(text_highlights)
-    }
-
-    pub fn highlight_gutter<T: 'static>(
-        &mut self,
-        ranges: impl Into<Vec<Range<Anchor>>>,
-        color_fetcher: fn(&App) -> Hsla,
-        cx: &mut Context<Self>,
-    ) {
-        self.gutter_highlights
-            .insert(TypeId::of::<T>(), (color_fetcher, ranges.into()));
-        cx.notify();
     }
 
     pub fn clear_gutter_highlights<T: 'static>(

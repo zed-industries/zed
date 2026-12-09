@@ -21,7 +21,6 @@ members = [
     "crates/auto_update_ui",
     "crates/aws_http_client",
     "crates/bedrock",
-    "crates/bench_metrics",
     "crates/benchmarks",
     "crates/breadcrumbs",
     "crates/buffer_diff",
@@ -94,24 +93,10 @@ members = [
     "crates/github_releases",
     "crates/go_to_line",
     "crates/google_ai",
-    "crates/gpui",
-    "crates/gpui_apple",
-    "crates/gpui_d3d11",
-    "crates/gpui_ios",
-    "crates/gpui_linux",
-    "crates/gpui_macos",
-    "crates/gpui_macros",
-    "crates/gpui_platform",
-    "crates/gpui_shared_string",
     "crates/gpui_tokio",
-    "crates/gpui_util",
-    "crates/gpui_web",
-    "crates/gpui_wgpu",
-    "crates/gpui_windows",
     "crates/grammars",
     "crates/hang_telemetry",
     "crates/html_to_markdown",
-    "crates/http_client",
     "crates/http_client_tls",
     "crates/http_proxy",
     "crates/icons",
@@ -180,8 +165,6 @@ members = [
     "crates/proto",
     "crates/proxy_handshake",
     "crates/recent_projects",
-    "crates/refineable",
-    "crates/refineable/derive_refineable",
     "crates/release_channel",
     "crates/remote",
     "crates/remote_connection",
@@ -192,7 +175,6 @@ members = [
     "crates/rpc",
     "crates/sandbox",
     "crates/sandbox_linux",
-    "crates/scheduler",
     "crates/schema_generator",
     "crates/search",
     "crates/session",
@@ -210,7 +192,6 @@ members = [
     "crates/sqlez",
     "crates/sqlez_macros",
     "crates/streaming_diff",
-    "crates/sum_tree",
     "crates/svg_preview",
     "crates/syntax_theme",
     "crates/system_specs",
@@ -303,7 +284,6 @@ anthropic = { path = "crates/anthropic" }
 askpass = { path = "crates/askpass" }
 assets = { path = "crates/assets" }
 audio = { path = "crates/audio" }
-bench_metrics = { path = "crates/bench_metrics" }
 auto_update = { path = "crates/auto_update" }
 auto_update_ui = { path = "crates/auto_update_ui" }
 aws_http_client = { path = "crates/aws_http_client" }
@@ -342,7 +322,6 @@ debug_adapter_extension = { path = "crates/debug_adapter_extension" }
 debugger_tools = { path = "crates/debugger_tools" }
 debugger_ui = { path = "crates/debugger_ui" }
 deepseek = { path = "crates/deepseek" }
-derive_refineable = { path = "crates/refineable/derive_refineable" }
 dev_container = { path = "crates/dev_container" }
 diagnostics = { path = "crates/diagnostics" }
 edit_prediction = { path = "crates/edit_prediction" }
@@ -375,24 +354,16 @@ git_ui_core = { path = "crates/git_ui_core" }
 github_releases = { path = "crates/github_releases" }
 go_to_line = { path = "crates/go_to_line" }
 google_ai = { path = "crates/google_ai" }
-gpui = { path = "crates/gpui", default-features = false }
-gpui_apple = { path = "crates/gpui_apple" }
-gpui_d3d11 = { path = "crates/gpui_d3d11" }
-gpui_ios = { path = "crates/gpui_ios" }
-gpui_linux = { path = "crates/gpui_linux", default-features = false }
-gpui_macos = { path = "crates/gpui_macos", default-features = false }
-gpui_macros = { path = "crates/gpui_macros" }
-gpui_platform = { path = "crates/gpui_platform", default-features = false }
-gpui_shared_string = { path = "crates/gpui_shared_string" }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false }
+gpui_macros = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false }
+gpui_shared_string = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 gpui_tokio = { path = "crates/gpui_tokio" }
-gpui_util = { path = "crates/gpui_util" }
-gpui_web = { path = "crates/gpui_web", default-features = false }
-gpui_wgpu = { path = "crates/gpui_wgpu" }
-gpui_windows = { path = "crates/gpui_windows" }
+gpui_util = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 grammars = { path = "crates/grammars" }
 hang_telemetry = { path = "crates/hang_telemetry" }
 html_to_markdown = { path = "crates/html_to_markdown" }
-http_client = { path = "crates/http_client" }
+http_client = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 http_client_tls = { path = "crates/http_client_tls" }
 http_proxy = { path = "crates/http_proxy" }
 icons = { path = "crates/icons" }
@@ -461,7 +432,7 @@ prompt_store = { path = "crates/prompt_store" }
 proto = { path = "crates/proto" }
 proxy_handshake = { path = "crates/proxy_handshake" }
 recent_projects = { path = "crates/recent_projects" }
-refineable = { path = "crates/refineable" }
+refineable = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 release_channel = { path = "crates/release_channel" }
 remote = { path = "crates/remote" }
 remote_connection = { path = "crates/remote_connection" }
@@ -473,7 +444,6 @@ rope = { path = "crates/rope" }
 rpc = { path = "crates/rpc" }
 sandbox = { path = "crates/sandbox" }
 sandbox_linux = { path = "crates/sandbox_linux" }
-scheduler = { path = "crates/scheduler" }
 search = { path = "crates/search" }
 session = { path = "crates/session" }
 settings = { path = "crates/settings" }
@@ -490,7 +460,7 @@ snippets_ui = { path = "crates/snippets_ui" }
 sqlez = { path = "crates/sqlez" }
 sqlez_macros = { path = "crates/sqlez_macros" }
 streaming_diff = { path = "crates/streaming_diff" }
-sum_tree = { path = "crates/sum_tree" }
+sum_tree = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 svg_preview = { path = "crates/svg_preview" }
 syntax_theme = { path = "crates/syntax_theme" }
 system_specs = { path = "crates/system_specs" }
@@ -540,10 +510,6 @@ ztracing_macro = { path = "crates/ztracing_macro" }
 # External crates
 #
 
-accesskit = { version = "0.24.0", features = ["enumn"] }
-accesskit_macos = "0.26.0"
-accesskit_unix = "0.22"
-accesskit_windows = "0.34"
 agent-client-protocol = { version = "=5.7.0", features = ["schemars", "unstable", "unstable_protocol_v2"] }
 aho-corasick = "1.1"
 alacritty_terminal = { git = "https://github.com/zed-industries/alacritty", rev = "4c129667ce56611becdc82de6e28218c80e2e88f" }
@@ -598,13 +564,10 @@ backtrace = "0.3"
 base64 = "0.22"
 betlang = "0.1.1"
 bitflags = "2.6.0"
-block2 = "0.6"
 brush-parser = "0.3"
-bytemuck = "1"
 bytes = "1.0"
 cargo_metadata = "0.23"
 cargo_toml = "0.21"
-cbindgen = { version = "0.28.0", default-features = false }
 chardetng = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 ciborium = "0.2"
@@ -612,19 +575,15 @@ clap = { version = "4.4", features = ["derive", "wrap_help"] }
 clap_complete = "4.4"
 clap_complete_nushell = "4.4"
 console = "0.16"
-console_error_panic_hook = "0.1.7"
 const_format = "0.2"
 convert_case = "0.11.0"
 core-foundation = "0.10"
 core-foundation-sys = "0.8.6"
-core-graphics = "0.24"
 core-services = "1"
-core-text = "21"
 coreaudio-rs = { version = "0.12", default-features = false }
 cpal = "0.18.2"
 crash-handler = "0.8"
 criterion = { version = "0.8.2", features = ["html_reports"] }
-perf-event = { package = "perf-event2", version = "0.7.4" }
 crossbeam-queue = "0.3.12"
 ctor = "1.0.12"
 dap-types = { git = "https://github.com/zed-industries/dap-types", rev = "1b461b310481d01e02b2603c16d7144b926339f8" }
@@ -633,7 +592,6 @@ derive_more = { version = "2.1", features = ["deref", "deref_mut", "from_str"] }
 dialoguer = { version = "0.12", default-features = false }
 diffy = "0.4.2"
 dirs = "6.0"
-dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 documented = "0.10"
 dotenvy = "0.15.0"
 dunce = "1.0"
@@ -641,17 +599,11 @@ ec4rs = { version = "1.2", features = ["allow-empty-values"] }
 emojis = "0.9"
 encoding_rs = "0.8"
 env_logger = "0.11"
-etagere = "0.2"
 exec = "0.3.1"
 fancy-regex = "0.19"
-find-msvc-tools = "0.1.11"
 flatbuffers = "25.12"
-flume = { version = "0.12", default-features = false, features = ["async"] }
-font-kit = { git = "https://github.com/zed-industries/font-kit", rev = "94b0f28166665e8fd2f53ff6d268a14955c82269", package = "zed-font-kit", version = "0.14.1-zed", default-features = false }
-foreign-types = "0.5"
 fork = "0.4.0"
 futures = "0.3.34"
-futures-concurrency = "7.7.1"
 futures-lite = "2"
 gh-workflow = { git = "https://github.com/zed-industries/gh-workflow", rev = "37f3c0575d379c218a9c455ee67585184e40d43f" }
 globset = "0.4"
@@ -663,10 +615,8 @@ heed = { version = "0.21", default-features = false, features = ["read-txn-no-tl
 hex = "0.4.3"
 html5ever = "0.39"
 http = "1.1"
-http-body = "1.0"
 httparse = "1.10"
 human_bytes = "0.4.1"
-icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 idna = "1.0"
 ignore = "0.4.22"
 # image's default features minus "avif", which only adds an encoder (rav1e);
@@ -694,7 +644,6 @@ indoc = "2"
 inventory = "0.3.19"
 is_executable = "1.0"
 itertools = "0.14.0"
-jiff = "0.2"
 js-sys = "0.3"
 jsonschema = { version = "0.51", default-features = false }
 jsonwebtoken = { version = "10.0", default-features = false }
@@ -718,80 +667,8 @@ moka = { version = "0.12.10", features = ["sync"] }
 nanoid = "0.4"
 nbformat = "3.0.0"
 nix = "0.30"
-notify-rust = "4"
 nucleo = { package = "nucleo-matcher", version = "0.3" }
-objc2 = "0.6"
-objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
-    "std",
-    "block2",
-    "objc2-quartz-core",
-    "objc2-core-foundation",
-    "NSText",
-    "UIApplication",
-    "UICommand",
-    "UICornerConfiguration",
-    "UICornerRadius",
-    "UIEvent",
-    "UIGeometry",
-    "UIGestureRecognizer",
-    "UIPanGestureRecognizer",
-    "UIScreenEdgePanGestureRecognizer",
-    "UIInterface",
-    "UIOpenURLContext",
-    "UIPasteboard",
-    "UIResponder",
-    "UIScene",
-    "UISceneConfiguration",
-    "UISceneDefinitions",
-    "UISceneOptions",
-    "UISceneSession",
-    "UIScreen",
-    "UITextInput",
-    "UITextInputTraits",
-    "UITouch",
-    "UITraitCollection",
-    "UIView",
-    "UIViewController",
-    "UIWindow",
-    "UIWindowScene",
-] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "NSAlert",
-    "NSAppearance",
-    "NSApplication",
-    "NSButton",
-    "NSCell",
-    "NSColor",
-    "NSControl",
-    "NSCursor",
-    "NSDocumentController",
-    "NSDragging",
-    "NSDraggingItem",
-    "NSEvent",
-    "NSGraphics",
-    "NSImage",
-    "NSMenu",
-    "NSMenuItem",
-    "NSOpenPanel",
-    "NSPanel",
-    "NSPasteboard",
-    "NSResponder",
-    "NSRunningApplication",
-    "NSSavePanel",
-    "NSScreen",
-    "NSScroller",
-    "NSTrackingArea",
-    "NSView",
-    "NSVisualEffectView",
-    "NSWindow",
-    "NSWorkspace",
-    "block2",
-    "objc2-core-foundation",
-] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false }
-objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGDirectDisplay"] }
-objc2-core-media = { version = "=0.3.2", default-features = false, features = ["CMSampleBuffer", "objc2-core-video"] }
-objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontDescriptor"] }
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "NSArray",
@@ -817,38 +694,12 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "objc2-core-foundation",
     "std",
 ] }
-objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "SecItem"] }
-objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal"] }
-objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = [
-    "block2",
-    "dispatch2",
-    "objc2-core-graphics",
-    "objc2-core-media",
-    "SCShareableContent",
-    "SCStream",
-    "std"
-] }
-objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }
-objc2-user-notifications = { version = "0.3", default-features = false, features = [
-    "std",
-    "block2",
-    "UNNotification",
-    "UNNotificationAction",
-    "UNNotificationCategory",
-    "UNNotificationContent",
-    "UNNotificationRequest",
-    "UNNotificationResponse",
-    "UNNotificationTrigger",
-    "UNUserNotificationCenter",
-] }
 octocrab = { version = "0.49", default-features = false }
-oo7 = { version = "0.7.3", default-features = false }
 ordered-float = "5"
 palette = { version = "0.7.5", default-features = false, features = ["std"] }
 parking_lot = "0.12.1"
 parse_int = "0.9"
 partial-json-fixer = "0.5.3"
-pathfinder_geometry = "0.5"
 pciid-parser = "0.8.0"
 percent-encoding = "2.3.2"
 pet = { git = "https://github.com/microsoft/python-environment-tools.git", rev = "ecd5ad65a8bc397fcb9181036eb800fbfc9d6a7f" }
@@ -877,7 +728,6 @@ pulldown-cmark = { version = "0.13.0", default-features = false }
 quick-xml = "0.41"
 quote = "1.0.9"
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
-raw-window-handle = "0.6"
 rayon = "1.8"
 regex = { version = "1.5", default-features = false, features = ["std", "perf"] }
 # WARNING: If you change this, you must also publish a new version of zed-reqwest to crates.io
@@ -888,12 +738,6 @@ reqwest = { git = "https://github.com/zed-industries/reqwest.git", rev = "33bc76
     "socks",
     "stream",
 ], package = "zed-reqwest", version = "0.12.15-zed" }
-resvg = { version = "0.49", default-features = false, features = [
-    "text",
-    "system-fonts",
-    "memmap-fonts",
-    "raster-images",
-] }
 rsa = { version = "0.10", default-features = false, features = ["encoding", "getrandom", "pkcs1v15", "std"] }
 jupyter-zmq-client = { version = "3.0.0", default-features = false, features = [
     "async-dispatcher-runtime", "aws-lc-rs"
@@ -926,7 +770,6 @@ similar = "2.7"
 simplelog = { version = "0.12", default-features = false }
 slotmap = "1.0.6"
 smallvec = { version = "1.6", features = ["union", "const_new"] }
-spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex", "lock_api"] }
 smol = "2.0"
 sqlformat = "0.2"
 sqlx = { version = "0.8", default-features = false }
@@ -934,11 +777,9 @@ stacksafe = "1.0"
 streaming-iterator = "0.1"
 strsim = "0.11"
 strum = { version = "0.28", features = ["derive"] }
-swash = "0.2.6"
 syn = { version = "2.0", default-features = false, features = ["proc-macro"] }
 sys-locale = "0.3.1"
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
-taffy = { version = "=0.16.1", default-features = false }
 tempfile = "3.20.0"
 tendril = "0.5"
 thiserror = "2.0.12"
@@ -982,9 +823,6 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = { git = "https://github.com/zed-industries/tree-sitter-typescript", rev = "e2c53597d6a5d9cf7bbe8dccde576fe1e46c5899" } # https://github.com/tree-sitter/tree-sitter-typescript/pull/347
 tree-sitter-yaml = "0.7.2"
 unicase = "2.6"
-unicode-bidi = { version = "0.3.18", default-features = false, features = [
-    "hardcoded-data",
-] }
 unicode-script = "0.5.7"
 unicode-segmentation = "1.10"
 unicode-width = "0.2"
@@ -996,9 +834,6 @@ uuid = { version = "1.1", features = ["serde"] }
 vte = { version = "0.15.0", features = ["ansi"] }
 walkdir = "2.5"
 wasm-encoder = "0.254"
-# Forked because upstream is unmaintained and its worker bootstrap still calls
-# the wasm-bindgen init function with the positional arguments deprecated in 0.2.93.
-wasm_thread = { git = "https://github.com/zed-industries/wasm_thread", rev = "0cf96c7708dfb97ccf3da50347e25edcf75d6937", version = "0.3", features = ["es_modules"] }
 wasmparser = "0.254"
 wasmtime = { version = "48.0.7", default-features = false, features = [
     "anyhow",
@@ -1011,18 +846,15 @@ wasmtime = { version = "48.0.7", default-features = false, features = [
     "parallel-compilation",
 ] }
 wasm-bindgen = "0.2.120"
-wasm-bindgen-futures = "0.4"
 wasmtime-wasi = { version = "48.0.7", default-features = false, features = ["p2"] }
 wax = { version = "0.7", default-features = false }
 web-sys = "0.3"
 web-time = "1.1.0"
 webpki-roots = "1.0.10"
 webrtc-sys = "0.3.23"
-wgpu = { version = "31.0.1", default-features = false }
 which = "8"
 windows-core = "0.62"
 windows-registry = "0.6.0"
-xkbcommon = { version = "0.8", default-features = false }
 yaml-rust2 = { version = "0.8", default-features = false }
 yawc = { version = "0.4", default-features = false }
 zeroize = "1.8"

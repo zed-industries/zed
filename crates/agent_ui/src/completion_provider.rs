@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -10,19 +11,17 @@ use acp_thread::MentionUri;
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Result;
 use editor::{CompletionProvider, Editor, code_context_menus::COMPLETION_MENU_MAX_WIDTH};
-use futures::FutureExt as _;
 use fuzzy::{PathMatch, StringMatch, StringMatchCandidate};
 use gpui::{
     App, BackgroundExecutor, Entity, Focusable, Hsla, SharedString, Task, WeakEntity, Window,
 };
 use language::{Buffer, CodeLabel, CodeLabelBuilder, HighlightId};
 use lsp::CompletionContext;
-use multi_buffer::ToOffset as _;
 use ordered_float::OrderedFloat;
 use project::lsp_store::{CompletionDocumentation, SymbolLocation};
 use project::{
-    Completion, CompletionDisplayOptions, CompletionGroup, CompletionIntent, CompletionResponse,
-    DiagnosticSummary, PathMatchCandidateSet, Project, ProjectPath, Symbol, WorktreeId,
+    Completion, CompletionDisplayOptions, CompletionGroup, CompletionResponse, DiagnosticSummary,
+    PathMatchCandidateSet, Project, ProjectPath, Symbol, WorktreeId,
 };
 
 use rope::Point;
@@ -40,6 +39,7 @@ use workspace::Workspace;
 
 use crate::AgentPanel;
 use crate::mention_set::MentionSet;
+use crate::message_editor::{MessageEditor, MessageEditorEvent, SharedSessionCapabilities};
 
 #[derive(Clone)]
 pub(crate) enum AgentContextSelection {
@@ -142,14 +142,14 @@ fn terminal_panel_dock_is_open(workspace: &Workspace, cx: &App) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptContextEntry {
     Mode(PromptContextType),
-    Action(PromptContextAction),
+    Selection,
 }
 
 impl PromptContextEntry {
     pub fn keyword(&self) -> &'static str {
         match self {
             Self::Mode(mode) => mode.keyword(),
-            Self::Action(action) => action.keyword(),
+            Self::Selection => "selection",
         }
     }
 }
@@ -163,31 +163,6 @@ pub(crate) enum PromptContextType {
     Skill,
     Diagnostics,
     BranchDiff,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PromptContextAction {
-    AddSelections,
-}
-
-impl PromptContextAction {
-    pub fn keyword(&self) -> &'static str {
-        match self {
-            Self::AddSelections => "selection",
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::AddSelections => "Selection",
-        }
-    }
-
-    pub fn icon(&self) -> IconName {
-        match self {
-            Self::AddSelections => IconName::Reader,
-        }
-    }
 }
 
 /// A slash command that runs a local UI action against the conversation
@@ -378,7 +353,6 @@ pub struct AvailableCommand {
     pub name: Arc<str>,
     pub documentation: CompletionDocumentation,
     pub requires_argument: bool,
-    pub source: Option<SharedString>,
     /// Source category used to group the command in the slash popup. `None`
     /// means the command came from an external ACP agent.
     pub category: Option<acp_thread::CommandCategory>,
@@ -448,60 +422,54 @@ fn group_by_relevance<T>(items: &mut [T], group_key: impl Fn(&T) -> u32) {
     items.sort_by_key(|item| group_best_rank[&group_key(item)]);
 }
 
-pub trait PromptCompletionProviderDelegate: Send + Sync + 'static {
-    fn supports_context(&self, mode: PromptContextType, cx: &App) -> bool {
-        self.supported_modes(cx).contains(&mode)
-    }
-    fn supported_modes(&self, cx: &App) -> Vec<PromptContextType>;
-    fn supports_images(&self, cx: &App) -> bool;
-
-    fn available_commands(&self, cx: &App) -> Vec<AvailableCommand>;
-    fn available_skills(&self, _cx: &App) -> Vec<AvailableSkill> {
-        Vec::new()
-    }
-
-    fn available_local_commands(&self, _cx: &App) -> Vec<PromptLocalCommand> {
-        Vec::new()
-    }
-
-    fn run_local_command(&self, _command: PromptLocalCommand, _cx: &mut App) {}
-
-    fn confirm_command(&self, cx: &mut App);
-
-    /// Called once each time the user opens slash-command autocomplete
-    /// in the editor this delegate serves. Implementations may use it
-    /// to lazily kick off work that produces commands (for example,
-    /// scanning the global skills directory). The default is a no-op.
-    fn slash_autocomplete_invoked(&self, _cx: &mut App) {}
-}
-
-pub struct PromptCompletionProvider<T: PromptCompletionProviderDelegate> {
-    source: Arc<T>,
-    editor: WeakEntity<Editor>,
+pub(super) struct PromptCompletionProvider {
+    message_editor: WeakEntity<MessageEditor>,
+    session_capabilities: SharedSessionCapabilities,
     mention_set: Entity<MentionSet>,
+    local_commands: RefCell<Vec<PromptLocalCommand>>,
     workspace: WeakEntity<Workspace>,
 }
 
-impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
-    pub fn new(
-        source: T,
-        editor: WeakEntity<Editor>,
+impl PromptCompletionProvider {
+    pub(super) fn new(
+        message_editor: WeakEntity<MessageEditor>,
+        session_capabilities: SharedSessionCapabilities,
         mention_set: Entity<MentionSet>,
         workspace: WeakEntity<Workspace>,
     ) -> Self {
         Self {
-            source: Arc::new(source),
-            editor,
+            message_editor,
+            session_capabilities,
             mention_set,
+            local_commands: RefCell::default(),
             workspace,
+        }
+    }
+
+    pub(super) fn set_local_commands(&self, commands: Vec<PromptLocalCommand>) {
+        self.local_commands.replace(commands);
+    }
+
+    pub(super) fn supports_context(&self, mode: PromptContextType, cx: &App) -> bool {
+        match mode {
+            PromptContextType::File | PromptContextType::Symbol => true,
+            PromptContextType::Thread => {
+                self.mention_set.read(cx).has_thread_store()
+                    && self.session_capabilities.read().supports_embedded_context()
+            }
+            PromptContextType::Fetch
+            | PromptContextType::Skill
+            | PromptContextType::Diagnostics
+            | PromptContextType::BranchDiff => {
+                self.session_capabilities.read().supports_embedded_context()
+            }
         }
     }
 
     fn completion_for_entry(
         entry: PromptContextEntry,
         source_range: Range<Anchor>,
-        editor: WeakEntity<Editor>,
-        mention_set: WeakEntity<MentionSet>,
+        message_editor: &WeakEntity<MessageEditor>,
         workspace: &Entity<Workspace>,
         cx: &mut App,
     ) -> Option<Completion> {
@@ -523,19 +491,16 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
                 confirm: Some(Arc::new(|_, _, _| true)),
                 group: None,
             }),
-            PromptContextEntry::Action(action) => {
+            PromptContextEntry::Selection => {
                 let selection = workspace.update(cx, |workspace, cx| {
                     AgentContextSource::from_active(workspace, cx)?
                         .read_selection(workspace, false, cx)
-                });
-                Self::completion_for_action(
-                    action,
+                })?;
+                Some(MessageEditor::completion_for_selection(
+                    message_editor.clone(),
                     source_range,
-                    editor,
-                    mention_set,
-                    workspace.downgrade(),
                     selection,
-                )
+                ))
             }
         }
     }
@@ -545,10 +510,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
         title: Option<SharedString>,
         source_range: Range<Anchor>,
         recent: bool,
-        source: Arc<T>,
-        editor: WeakEntity<Editor>,
-        mention_set: WeakEntity<MentionSet>,
-        workspace: Entity<Workspace>,
+        message_editor: WeakEntity<MessageEditor>,
         cx: &mut App,
     ) -> Completion {
         let title = session_title(title);
@@ -577,15 +539,12 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             snippet_deduplication_key: None,
             icon_path: Some(icon_for_completion),
             icon_color: None,
-            confirm: Some(confirm_completion_callback(
+            confirm: Some(MessageEditor::confirm_completion_callback(
+                message_editor,
                 title,
                 source_range.start,
                 new_text_len - 1,
                 uri,
-                source,
-                editor,
-                mention_set,
-                workspace,
             )),
             group: None,
         }
@@ -594,10 +553,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
     fn completion_for_skill(
         skill: AvailableSkill,
         source_range: Range<Anchor>,
-        source: Arc<T>,
-        editor: WeakEntity<Editor>,
-        mention_set: WeakEntity<MentionSet>,
-        workspace: Entity<Workspace>,
+        message_editor: WeakEntity<MessageEditor>,
         cx: &mut App,
     ) -> Completion {
         let uri = MentionUri::Skill {
@@ -614,7 +570,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             .syntax()
             .highlight_id("variable")
             .map(HighlightId::new);
-        let label = build_slash_item_label(&skill.name, Some(&skill.source), source_highlight_id);
+        let label = build_skill_label(&skill, source_highlight_id);
         Completion {
             replace_range: source_range.clone(),
             new_text,
@@ -626,31 +582,25 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             snippet_deduplication_key: None,
             icon_path: Some(icon_path),
             icon_color: skill_completion_icon_color(&skill, cx),
-            confirm: Some(confirm_completion_callback(
+            confirm: Some(MessageEditor::confirm_completion_callback(
+                message_editor,
                 crease_text,
                 source_range.start,
                 new_text_len - 1,
                 uri,
-                source,
-                editor,
-                mention_set,
-                workspace,
             )),
             group: None,
         }
     }
 
-    pub(crate) fn completion_for_path(
+    fn completion_for_path(
         project_path: ProjectPath,
         path_prefix: &RelPath,
         is_recent: bool,
         is_directory: bool,
         source_range: Range<Anchor>,
-        source: Arc<T>,
-        editor: WeakEntity<Editor>,
-        mention_set: WeakEntity<MentionSet>,
-        workspace: Entity<Workspace>,
-        project: Entity<Project>,
+        message_editor: WeakEntity<MessageEditor>,
+        project: &Entity<Project>,
         label_max_chars: usize,
         cx: &mut App,
     ) -> Option<Completion> {
@@ -694,15 +644,12 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             match_start: None,
             snippet_deduplication_key: None,
             insert_text_mode: None,
-            confirm: Some(confirm_completion_callback(
+            confirm: Some(MessageEditor::confirm_completion_callback(
+                message_editor,
                 file_name,
                 source_range.start,
                 new_text_len - 1,
                 uri,
-                source,
-                editor,
-                mention_set,
-                workspace,
             )),
             group: None,
         })
@@ -711,15 +658,11 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
     fn completion_for_symbol(
         symbol: Symbol,
         source_range: Range<Anchor>,
-        source: Arc<T>,
-        editor: WeakEntity<Editor>,
-        mention_set: WeakEntity<MentionSet>,
-        workspace: Entity<Workspace>,
+        message_editor: WeakEntity<MessageEditor>,
+        project: &Entity<Project>,
         label_max_chars: usize,
         cx: &mut App,
     ) -> Option<Completion> {
-        let project = workspace.read(cx).project().clone();
-
         let (abs_path, file_name) = match &symbol.path {
             SymbolLocation::InProject(project_path) => (
                 project.read(cx).absolute_path(&project_path, cx)?,
@@ -761,15 +704,12 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             match_start: None,
             snippet_deduplication_key: None,
             insert_text_mode: None,
-            confirm: Some(confirm_completion_callback(
+            confirm: Some(MessageEditor::confirm_completion_callback(
+                message_editor,
                 symbol.name.into(),
                 source_range.start,
                 new_text_len - 1,
                 uri,
-                source,
-                editor,
-                mention_set,
-                workspace,
             )),
             group: None,
         })
@@ -778,10 +718,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
     fn completion_for_fetch(
         source_range: Range<Anchor>,
         url_to_fetch: SharedString,
-        source: Arc<T>,
-        editor: WeakEntity<Editor>,
-        mention_set: WeakEntity<MentionSet>,
-        workspace: Entity<Workspace>,
+        message_editor: WeakEntity<MessageEditor>,
         cx: &mut App,
     ) -> Option<Completion> {
         let new_text = format!("@fetch {} ", url_to_fetch);
@@ -803,82 +740,24 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             match_start: None,
             snippet_deduplication_key: None,
             insert_text_mode: None,
-            confirm: Some(confirm_completion_callback(
+            confirm: Some(MessageEditor::confirm_completion_callback(
+                message_editor,
                 url_to_fetch.to_string().into(),
                 source_range.start,
                 new_text.len() - 1,
                 mention_uri,
-                source,
-                editor,
-                mention_set,
-                workspace,
             )),
-            group: None,
-        })
-    }
-
-    pub(crate) fn completion_for_action(
-        action: PromptContextAction,
-        source_range: Range<Anchor>,
-        editor: WeakEntity<Editor>,
-        mention_set: WeakEntity<MentionSet>,
-        workspace: WeakEntity<Workspace>,
-        selection: Option<AgentContextSelection>,
-    ) -> Option<Completion> {
-        let (new_text, on_action) = match action {
-            PromptContextAction::AddSelections => match selection? {
-                AgentContextSelection::Editor(editor_selections) => {
-                    completion_text_for_editor_selections(
-                        source_range.clone(),
-                        editor,
-                        mention_set,
-                        workspace,
-                        editor_selections,
-                    )
-                }
-                AgentContextSelection::Terminal(terminal_selections) => {
-                    completion_text_for_terminal_selections(
-                        source_range.clone(),
-                        editor,
-                        mention_set,
-                        terminal_selections,
-                    )
-                }
-            },
-        };
-
-        Some(Completion {
-            replace_range: source_range,
-            new_text,
-            label: CodeLabel::plain(action.label().to_string(), None),
-            icon_path: Some(action.icon().path().into()),
-            icon_color: None,
-            documentation: None,
-            source: project::CompletionSource::Custom,
-            match_start: None,
-            snippet_deduplication_key: None,
-            insert_text_mode: None,
-            // This ensures that when a user accepts this completion, the
-            // completion menu will still be shown after "@category " is
-            // inserted
-            confirm: Some(on_action),
             group: None,
         })
     }
 
     fn completion_for_diagnostics(
         source_range: Range<Anchor>,
-        source: Arc<T>,
-        editor: WeakEntity<Editor>,
-        mention_set: WeakEntity<MentionSet>,
-        workspace: Entity<Workspace>,
+        message_editor: WeakEntity<MessageEditor>,
+        project: &Entity<Project>,
         cx: &mut App,
     ) -> Vec<Completion> {
-        let summary = workspace
-            .read(cx)
-            .project()
-            .read(cx)
-            .diagnostic_summary(false, cx);
+        let summary = project.read(cx).diagnostic_summary(false, cx);
         if summary.error_count == 0 && summary.warning_count == 0 {
             return Vec::new();
         }
@@ -905,10 +784,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
                 completions.push(Self::build_diagnostics_completion(
                     diagnostics_submenu_label(summary, include_errors, include_warnings),
                     source_range.clone(),
-                    source.clone(),
-                    editor.clone(),
-                    mention_set.clone(),
-                    workspace.clone(),
+                    message_editor.clone(),
                     icon_path.clone(),
                     include_errors,
                     include_warnings,
@@ -923,10 +799,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
     fn build_diagnostics_completion(
         menu_label: String,
         source_range: Range<Anchor>,
-        source: Arc<T>,
-        editor: WeakEntity<Editor>,
-        mention_set: WeakEntity<MentionSet>,
-        workspace: Entity<Workspace>,
+        message_editor: WeakEntity<MessageEditor>,
         icon_path: SharedString,
         include_errors: bool,
         include_warnings: bool,
@@ -951,15 +824,12 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             match_start: None,
             snippet_deduplication_key: None,
             insert_text_mode: None,
-            confirm: Some(confirm_completion_callback(
+            confirm: Some(MessageEditor::confirm_completion_callback(
+                message_editor,
                 crease_text,
                 source_range.start,
                 new_text_len - 1,
                 uri,
-                source,
-                editor,
-                mention_set,
-                workspace,
             )),
             group: None,
         }
@@ -968,10 +838,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
     fn build_branch_diff_completion(
         base_ref: SharedString,
         source_range: Range<Anchor>,
-        source: Arc<T>,
-        editor: WeakEntity<Editor>,
-        mention_set: WeakEntity<MentionSet>,
-        workspace: Entity<Workspace>,
+        message_editor: WeakEntity<MessageEditor>,
         cx: &mut App,
     ) -> Completion {
         let uri = MentionUri::GitDiff {
@@ -994,17 +861,105 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             match_start: None,
             snippet_deduplication_key: None,
             insert_text_mode: None,
-            confirm: Some(confirm_completion_callback(
+            confirm: Some(MessageEditor::confirm_completion_callback(
+                message_editor,
                 crease_text,
                 source_range.start,
                 new_text_len - 1,
                 uri,
-                source,
-                editor,
-                mention_set,
-                workspace,
             )),
             group: None,
+        }
+    }
+
+    fn completion_for_slash_candidate(
+        candidate: SlashCompletionCandidate,
+        source_range: Range<Anchor>,
+        message_editor: WeakEntity<MessageEditor>,
+        argument: Option<&str>,
+        cx: &mut App,
+    ) -> Completion {
+        // Group the results while the user is completing a command name.
+        let show_section_headers = argument.is_none();
+        match candidate {
+            SlashCompletionCandidate::Skill(skill) => Completion {
+                group: show_section_headers.then(|| CompletionGroup {
+                    key: "skills".into(),
+                    label: Some("Skills".into()),
+                }),
+                ..Self::completion_for_skill(skill, source_range, message_editor, cx)
+            },
+            SlashCompletionCandidate::Command(command) => {
+                let label = CodeLabel::plain(command.name.to_string(), None);
+                let new_text = format!("/{} {}", command.name, argument.unwrap_or_default());
+
+                let is_missing_argument = command.requires_argument && argument.is_none();
+                let group = show_section_headers.then(|| command.group());
+
+                let icon_path = (command.category == Some(acp_thread::CommandCategory::Native)
+                    && command.name.as_ref() == agent::COMPACT_COMMAND_NAME)
+                    .then(|| IconName::Compact.path().into());
+
+                Completion {
+                    replace_range: source_range,
+                    new_text,
+                    label,
+                    documentation: Some(command.documentation),
+                    source: project::CompletionSource::Custom,
+                    icon_path,
+                    icon_color: None,
+                    match_start: None,
+                    snippet_deduplication_key: None,
+                    insert_text_mode: None,
+                    confirm: Some(Arc::new(move |intent, _window, cx| {
+                        if !is_missing_argument
+                            && !intent.is_compose()
+                            && let Some(editor) = message_editor.upgrade()
+                        {
+                            cx.defer(move |cx| editor.update(cx, |editor, cx| editor.send(cx)));
+                        }
+                        false
+                    })),
+                    group,
+                }
+            }
+            SlashCompletionCandidate::LocalCommand(command) => {
+                let group = show_section_headers.then(|| CompletionGroup {
+                    key: "local-commands".into(),
+                    label: Some("Actions".into()),
+                });
+
+                Completion {
+                    replace_range: source_range,
+                    // Local commands aren't part of the prompt;
+                    // confirming one clears the typed text
+                    // rather than leaving `/keyword` behind.
+                    new_text: String::new(),
+                    label: CodeLabel::plain(command.label().to_string(), None),
+                    documentation: Some(CompletionDocumentation::MultiLinePlainText(
+                        command.description().into(),
+                    )),
+                    source: project::CompletionSource::Custom,
+                    icon_path: Some(command.icon().path().into()),
+                    icon_color: None,
+                    match_start: None,
+                    snippet_deduplication_key: None,
+                    insert_text_mode: None,
+                    confirm: Some(Arc::new(move |intent, _window, cx| {
+                        if !intent.is_compose()
+                            && let Some(editor) = message_editor.upgrade()
+                        {
+                            cx.defer(move |cx| {
+                                editor.update(cx, |_, cx| {
+                                    cx.emit(MessageEditorEvent::LocalCommandInvoked(command))
+                                })
+                            });
+                        }
+                        false
+                    })),
+                    group,
+                }
+            }
         }
     }
 
@@ -1013,32 +968,35 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
         query: String,
         cx: &mut App,
     ) -> Task<Vec<SlashCompletionCandidate>> {
-        // Notify the delegate that slash autocomplete is being
-        // invoked, so it can lazily kick off any work that produces
-        // additional commands or skills. Whatever it produces won't be
-        // visible in the current autocomplete pass (we read available
-        // items synchronously below), but will appear on the next
-        // invocation.
-        self.source.slash_autocomplete_invoked(cx);
-
-        let mut candidates = self
-            .source
-            .available_commands(cx)
+        // A paste can trigger completions from inside a message-editor update.
+        // Defer the event that starts the skill scan until that update finishes.
+        if let Some(editor) = self.message_editor.upgrade() {
+            cx.defer(move |cx| {
+                editor.update(cx, |_, cx| {
+                    cx.emit(MessageEditorEvent::SlashAutocompleteOpened)
+                });
+            });
+        }
+        let capabilities = self.session_capabilities.read();
+        let candidates: Vec<_> = capabilities
+            .completion_commands()
             .into_iter()
             .map(SlashCompletionCandidate::Command)
-            .collect::<Vec<_>>();
-        candidates.extend(
-            self.source
-                .available_skills(cx)
-                .into_iter()
-                .map(SlashCompletionCandidate::Skill),
-        );
-        candidates.extend(
-            self.source
-                .available_local_commands(cx)
-                .into_iter()
-                .map(SlashCompletionCandidate::LocalCommand),
-        );
+            .chain(
+                capabilities
+                    .available_skills()
+                    .iter()
+                    .cloned()
+                    .map(SlashCompletionCandidate::Skill),
+            )
+            .chain(
+                self.local_commands
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .map(SlashCompletionCandidate::LocalCommand),
+            )
+            .collect();
         if candidates.is_empty() {
             return Task::ready(Vec::new());
         }
@@ -1144,7 +1102,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             }
 
             Some(PromptContextType::Skill) => {
-                let skills = self.source.available_skills(cx);
+                let skills = self.session_capabilities.read().available_skills().to_vec();
                 let search_skills_task = search_skills(query, cancellation_flag, skills, cx);
                 cx.background_spawn(async move {
                     search_skills_task
@@ -1172,10 +1130,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
                     })
                     .collect::<Vec<_>>();
 
-                let branch_diff_task = if self
-                    .source
-                    .supports_context(PromptContextType::BranchDiff, cx)
-                {
+                let branch_diff_task = if self.supports_context(PromptContextType::BranchDiff, cx) {
                     self.fetch_branch_diff_match(&workspace, cx)
                 } else {
                     None
@@ -1207,10 +1162,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
                     .map(|(ix, entry)| StringMatchCandidate::new(ix, entry.keyword()))
                     .collect::<Vec<_>>();
 
-                let branch_diff_task = if self
-                    .source
-                    .supports_context(PromptContextType::BranchDiff, cx)
-                {
+                let branch_diff_task = if self.supports_context(PromptContextType::BranchDiff, cx) {
                     self.fetch_branch_diff_match(&workspace, cx)
                 } else {
                     None
@@ -1333,7 +1285,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
                 }),
         );
 
-        if !self.source.supports_context(PromptContextType::Thread, cx) {
+        if !self.supports_context(PromptContextType::Thread, cx) {
             return Task::ready(recent);
         }
 
@@ -1366,7 +1318,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             PromptContextEntry::Mode(PromptContextType::Symbol),
         ];
 
-        if self.source.supports_context(PromptContextType::Thread, cx) {
+        if self.supports_context(PromptContextType::Thread, cx) {
             entries.push(PromptContextEntry::Mode(PromptContextType::Thread));
         }
 
@@ -1376,25 +1328,24 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
                 .is_some()
         });
         if has_active_selection {
-            entries.push(PromptContextEntry::Action(
-                PromptContextAction::AddSelections,
-            ));
+            entries.push(PromptContextEntry::Selection);
         }
 
-        if self.source.supports_context(PromptContextType::Skill, cx)
-            && !self.source.available_skills(cx).is_empty()
+        if self.supports_context(PromptContextType::Skill, cx)
+            && !self
+                .session_capabilities
+                .read()
+                .available_skills()
+                .is_empty()
         {
             entries.push(PromptContextEntry::Mode(PromptContextType::Skill));
         }
 
-        if self.source.supports_context(PromptContextType::Fetch, cx) {
+        if self.supports_context(PromptContextType::Fetch, cx) {
             entries.push(PromptContextEntry::Mode(PromptContextType::Fetch));
         }
 
-        if self
-            .source
-            .supports_context(PromptContextType::Diagnostics, cx)
-        {
+        if self.supports_context(PromptContextType::Diagnostics, cx) {
             let summary = workspace
                 .read(cx)
                 .project()
@@ -1409,7 +1360,7 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
     }
 }
 
-impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletionProvider<T> {
+impl CompletionProvider for PromptCompletionProvider {
     fn completions(
         &self,
         buffer: &Entity<Buffer>,
@@ -1418,14 +1369,19 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
-        let state = buffer.update(cx, |buffer, cx| {
-            let position = buffer_position.to_point(buffer);
-            let line_start = Point::new(position.row, 0);
-            let offset_to_line = buffer.point_to_offset(line_start);
-            let mut lines = buffer.text_for_range(line_start..position).lines();
-            let line = lines.next()?;
-            PromptCompletion::try_parse(line, offset_to_line, &self.source.supported_modes(cx))
-        });
+        let buffer = buffer.read(cx);
+        let position = buffer_position.to_point(buffer);
+        let line_start = Point::new(position.row, 0);
+        let offset_to_line = buffer.point_to_offset(line_start);
+        let state = buffer
+            .text_for_range(line_start..position)
+            .lines()
+            .next()
+            .and_then(|line| {
+                PromptCompletion::try_parse(line, offset_to_line, |mode| {
+                    self.supports_context(mode, cx)
+                })
+            });
         let Some(state) = state else {
             return Task::ready(Ok(Vec::new()));
         };
@@ -1435,228 +1391,35 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
         };
 
         let project = workspace.read(cx).project().clone();
-        let snapshot = buffer.read(cx).snapshot();
+        let snapshot = buffer.snapshot();
         let source_range = snapshot.anchor_before(state.source_range().start)
             ..snapshot.anchor_after(state.source_range().end);
 
-        let source = self.source.clone();
-        let editor = self.editor.clone();
-        let mention_set = self.mention_set.downgrade();
+        let message_editor = self.message_editor.clone();
         match state {
             PromptCompletion::SlashCommand(SlashCommandCompletion {
                 command, argument, ..
             }) => {
                 let search_task = self.search_slash_commands(command.unwrap_or_default(), cx);
-                // Keep the category section headers visible while the user is
-                // still narrowing the command name (`/c`); only drop them once
-                // they've moved on to typing the command's argument, where
-                // grouping no longer applies.
-                let show_section_headers = argument.is_none();
-
-                let source_highlight_id = cx
-                    .theme()
-                    .syntax()
-                    .highlight_id("variable")
-                    .map(HighlightId::new);
-
-                type SkillInfo = (
-                    String,
-                    SharedString,
-                    Option<Hsla>,
-                    Arc<dyn Fn(CompletionIntent, &mut Window, &mut App) -> bool + Send + Sync>,
-                );
-                let slash_candidates: Task<Vec<(SlashCompletionCandidate, Option<SkillInfo>)>> = {
-                    let source = source.clone();
-                    cx.spawn(async move |_this, cx| {
-                        let candidates = search_task.await;
-                        cx.update(|cx| {
-                            candidates
-                                .into_iter()
-                                .map(|candidate| match &candidate {
-                                    SlashCompletionCandidate::Skill(skill) => {
-                                        let uri = MentionUri::Skill {
-                                            name: skill.name.to_string(),
-                                            source: skill.source.to_string(),
-                                            skill_file_path: skill.skill_file_path.clone(),
-                                        };
-                                        let new_text = format!("{} ", uri.as_link());
-                                        let new_text_len = new_text.len();
-                                        let icon_path = skill_completion_icon_path(skill, &uri, cx);
-                                        let icon_color = skill_completion_icon_color(skill, cx);
-                                        let crease_text: SharedString = uri.name().into();
-                                        let confirm = confirm_completion_callback(
-                                            crease_text,
-                                            source_range.start,
-                                            new_text_len - 1,
-                                            uri,
-                                            source.clone(),
-                                            editor.clone(),
-                                            mention_set.clone(),
-                                            workspace.clone(),
-                                        );
-                                        (
-                                            candidate,
-                                            Some((new_text, icon_path, icon_color, confirm)),
-                                        )
-                                    }
-                                    SlashCompletionCandidate::Command(_)
-                                    | SlashCompletionCandidate::LocalCommand(_) => {
-                                        (candidate, None)
-                                    }
-                                })
-                                .collect::<Vec<(SlashCompletionCandidate, Option<SkillInfo>)>>()
-                        })
-                    })
-                };
-
-                cx.background_spawn(async move {
-                    let mut slash_candidates = slash_candidates.await;
-                    // `slash_candidates` arrives in fuzzy-match order (best
-                    // first). Keep each group's items contiguous so section
-                    // headers render once, but order the groups by their
-                    // best-scoring member. That way an exact/prefix match (e.g.
-                    // `/compa` -> `compact`) floats its whole section to the top
-                    // and becomes the default selection, instead of being
-                    // buried under a less relevant skill. Within a group, the
-                    // fuzzy-match order is preserved (the sort is stable).
-                    group_by_relevance(&mut slash_candidates, |(candidate, _)| {
-                        slash_completion_group_key(candidate)
+                cx.spawn(async move |_editor, cx| {
+                    let mut slash_candidates = search_task.await;
+                    // Rank the groups by their best fuzzy match so that the first item
+                    // stays selected when the menu adds section headers.
+                    group_by_relevance(&mut slash_candidates, slash_completion_group_key);
+                    let completions = cx.update(|cx| {
+                        slash_candidates
+                            .into_iter()
+                            .map(|candidate| {
+                                Self::completion_for_slash_candidate(
+                                    candidate,
+                                    source_range.clone(),
+                                    message_editor.clone(),
+                                    argument.as_deref(),
+                                    cx,
+                                )
+                            })
+                            .collect()
                     });
-                    let completions = slash_candidates
-                        .into_iter()
-                        .map(|(candidate, skill_info)| match candidate {
-                            SlashCompletionCandidate::Skill(skill) => {
-                                let label = build_slash_item_label(
-                                    &skill.name,
-                                    Some(&skill.source),
-                                    source_highlight_id,
-                                );
-                                let Some((new_text, icon_path, icon_color, confirm)) = skill_info
-                                else {
-                                    unreachable!("skill candidates always have confirm callbacks")
-                                };
-                                Completion {
-                                    replace_range: source_range.clone(),
-                                    new_text,
-                                    label,
-                                    documentation: Some(skill_completion_documentation(&skill)),
-                                    source: project::CompletionSource::Custom,
-                                    icon_path: Some(icon_path),
-                                    icon_color,
-                                    match_start: None,
-                                    snippet_deduplication_key: None,
-                                    insert_text_mode: None,
-                                    confirm: Some(confirm),
-                                    group: show_section_headers.then(|| CompletionGroup {
-                                        key: "skills".into(),
-                                        label: Some("Skills".into()),
-                                    }),
-                                }
-                            }
-                            SlashCompletionCandidate::Command(command) => {
-                                let label =
-                                    build_slash_command_label(&command, source_highlight_id);
-                                let new_text = match (command.source.as_ref(), argument.as_ref()) {
-                                    (Some(source), Some(argument)) => {
-                                        format!("/{}:{} {}", source, command.name, argument)
-                                    }
-                                    (Some(source), None) => {
-                                        format!("/{}:{} ", source, command.name)
-                                    }
-                                    (None, Some(argument)) => {
-                                        format!("/{} {}", command.name, argument)
-                                    }
-                                    (None, None) => format!("/{} ", command.name),
-                                };
-
-                                let is_missing_argument =
-                                    command.requires_argument && argument.is_none();
-                                let group = show_section_headers.then(|| command.group());
-
-                                let icon_path = (command.category
-                                    == Some(acp_thread::CommandCategory::Native)
-                                    && command.name.as_ref() == agent::COMPACT_COMMAND_NAME)
-                                    .then(|| IconName::Compact.path().into());
-
-                                Completion {
-                                    replace_range: source_range.clone(),
-                                    new_text,
-                                    label,
-                                    documentation: Some(command.documentation),
-                                    source: project::CompletionSource::Custom,
-                                    icon_path,
-                                    icon_color: None,
-                                    match_start: None,
-                                    snippet_deduplication_key: None,
-                                    insert_text_mode: None,
-                                    confirm: Some(Arc::new({
-                                        let source = source.clone();
-                                        move |intent, _window, cx| {
-                                            if !is_missing_argument {
-                                                cx.defer({
-                                                    let source = source.clone();
-                                                    move |cx| match intent {
-                                                        CompletionIntent::Complete
-                                                        | CompletionIntent::CompleteWithInsert
-                                                        | CompletionIntent::CompleteWithReplace => {
-                                                            source.confirm_command(cx);
-                                                        }
-                                                        CompletionIntent::Compose => {}
-                                                    }
-                                                });
-                                            }
-                                            false
-                                        }
-                                    })),
-                                    group,
-                                }
-                            }
-                            SlashCompletionCandidate::LocalCommand(command) => {
-                                let group = show_section_headers.then(|| CompletionGroup {
-                                    key: "local-commands".into(),
-                                    label: Some("Actions".into()),
-                                });
-
-                                Completion {
-                                    replace_range: source_range.clone(),
-                                    // Local commands aren't part of the prompt;
-                                    // confirming one clears the typed text
-                                    // rather than leaving `/keyword` behind.
-                                    new_text: String::new(),
-                                    label: CodeLabel::plain(command.label().to_string(), None),
-                                    documentation: Some(
-                                        CompletionDocumentation::MultiLinePlainText(
-                                            command.description().into(),
-                                        ),
-                                    ),
-                                    source: project::CompletionSource::Custom,
-                                    icon_path: Some(command.icon().path().into()),
-                                    icon_color: None,
-                                    match_start: None,
-                                    snippet_deduplication_key: None,
-                                    insert_text_mode: None,
-                                    confirm: Some(Arc::new({
-                                        let source = source.clone();
-                                        move |intent, _window, cx| {
-                                            cx.defer({
-                                                let source = source.clone();
-                                                move |cx| match intent {
-                                                    CompletionIntent::Complete
-                                                    | CompletionIntent::CompleteWithInsert
-                                                    | CompletionIntent::CompleteWithReplace => {
-                                                        source.run_local_command(command, cx);
-                                                    }
-                                                    CompletionIntent::Compose => {}
-                                                }
-                                            });
-                                            false
-                                        }
-                                    })),
-                                    group,
-                                }
-                            }
-                        })
-                        .collect();
 
                     Ok(vec![CompletionResponse {
                         completions,
@@ -1675,10 +1438,8 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
 
                     let completions = Self::completion_for_diagnostics(
                         source_range.clone(),
-                        source.clone(),
-                        editor.clone(),
-                        mention_set.clone(),
-                        workspace.clone(),
+                        message_editor.clone(),
+                        &project,
                         cx,
                     );
                     if !completions.is_empty() {
@@ -1782,11 +1543,8 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                                             is_recent,
                                             mat.is_dir,
                                             source_range.clone(),
-                                            source.clone(),
-                                            editor.clone(),
-                                            mention_set.clone(),
-                                            workspace.clone(),
-                                            project.clone(),
+                                            message_editor.clone(),
+                                            &project,
                                             label_max_chars,
                                             cx,
                                         )
@@ -1795,10 +1553,8 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                                         Self::completion_for_symbol(
                                             symbol,
                                             source_range.clone(),
-                                            source.clone(),
-                                            editor.clone(),
-                                            mention_set.clone(),
-                                            workspace.clone(),
+                                            message_editor.clone(),
+                                            &project,
                                             label_max_chars,
                                             cx,
                                         )
@@ -1808,10 +1564,7 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                                         Some(thread.title),
                                         source_range.clone(),
                                         false,
-                                        source.clone(),
-                                        editor.clone(),
-                                        mention_set.clone(),
-                                        workspace.clone(),
+                                        message_editor.clone(),
                                         cx,
                                     )),
                                     Match::RecentThread(thread) => {
@@ -1820,37 +1573,27 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                                             Some(thread.title),
                                             source_range.clone(),
                                             true,
-                                            source.clone(),
-                                            editor.clone(),
-                                            mention_set.clone(),
-                                            workspace.clone(),
+                                            message_editor.clone(),
                                             cx,
                                         ))
                                     }
                                     Match::Skill(skill) => Some(Self::completion_for_skill(
                                         skill,
                                         source_range.clone(),
-                                        source.clone(),
-                                        editor.clone(),
-                                        mention_set.clone(),
-                                        workspace.clone(),
+                                        message_editor.clone(),
                                         cx,
                                     )),
                                     Match::Fetch(url) => Self::completion_for_fetch(
                                         source_range.clone(),
                                         url,
-                                        source.clone(),
-                                        editor.clone(),
-                                        mention_set.clone(),
-                                        workspace.clone(),
+                                        message_editor.clone(),
                                         cx,
                                     ),
                                     Match::Entry(EntryMatch { entry, .. }) => {
                                         Self::completion_for_entry(
                                             entry,
                                             source_range.clone(),
-                                            editor.clone(),
-                                            mention_set.clone(),
+                                            &message_editor,
                                             &workspace,
                                             cx,
                                         )
@@ -1859,10 +1602,7 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                                         Some(Self::build_branch_diff_completion(
                                             branch_diff.base_ref,
                                             source_range.clone(),
-                                            source.clone(),
-                                            editor.clone(),
-                                            mention_set.clone(),
-                                            workspace.clone(),
+                                            message_editor.clone(),
                                             cx,
                                         ))
                                     }
@@ -1903,24 +1643,25 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
         let offset_to_line = buffer.point_to_offset(line_start);
         let mut lines = buffer.text_for_range(line_start..position).lines();
         if let Some(line) = lines.next() {
-            PromptCompletion::try_parse(line, offset_to_line, &self.source.supported_modes(cx))
-                .filter(|completion| {
-                    // Right now we don't support completing arguments of slash commands
-                    let is_slash_command_with_argument = matches!(
-                        completion,
-                        PromptCompletion::SlashCommand(SlashCommandCompletion {
-                            argument: Some(_),
-                            ..
-                        })
-                    );
-                    !is_slash_command_with_argument
-                })
-                .map(|completion| {
-                    completion.source_range().start <= offset_to_line + position.column as usize
-                        && completion.source_range().end
-                            >= offset_to_line + position.column as usize
-                })
-                .unwrap_or(false)
+            PromptCompletion::try_parse(line, offset_to_line, |mode| {
+                self.supports_context(mode, cx)
+            })
+            .filter(|completion| {
+                // Right now we don't support completing arguments of slash commands
+                let is_slash_command_with_argument = matches!(
+                    completion,
+                    PromptCompletion::SlashCommand(SlashCommandCompletion {
+                        argument: Some(_),
+                        ..
+                    })
+                );
+                !is_slash_command_with_argument
+            })
+            .map(|completion| {
+                completion.source_range().start <= offset_to_line + position.column as usize
+                    && completion.source_range().end >= offset_to_line + position.column as usize
+            })
+            .unwrap_or(false)
         } else {
             false
         }
@@ -1933,49 +1674,6 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
     fn filter_completions(&self) -> bool {
         false
     }
-}
-
-fn confirm_completion_callback<T: PromptCompletionProviderDelegate>(
-    crease_text: SharedString,
-    start: Anchor,
-    content_len: usize,
-    mention_uri: MentionUri,
-    source: Arc<T>,
-    editor: WeakEntity<Editor>,
-    mention_set: WeakEntity<MentionSet>,
-    workspace: Entity<Workspace>,
-) -> Arc<dyn Fn(CompletionIntent, &mut Window, &mut App) -> bool + Send + Sync> {
-    Arc::new(move |_, window, cx| {
-        let source = source.clone();
-        let editor = editor.clone();
-        let mention_set = mention_set.clone();
-        let crease_text = crease_text.clone();
-        let mention_uri = mention_uri.clone();
-        let workspace = workspace.clone();
-        window.defer(cx, move |window, cx| {
-            if let Some(editor) = editor.upgrade() {
-                mention_set
-                    .clone()
-                    .update(cx, |mention_set, cx| {
-                        mention_set
-                            .confirm_mention_completion(
-                                crease_text,
-                                start,
-                                content_len,
-                                mention_uri,
-                                source.supports_images(cx),
-                                editor,
-                                &workspace,
-                                window,
-                                cx,
-                            )
-                            .detach();
-                    })
-                    .ok();
-            }
-        });
-        false
-    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -1995,11 +1693,11 @@ impl PromptCompletion {
     fn try_parse(
         line: &str,
         offset_to_line: usize,
-        supported_modes: &[PromptContextType],
+        supports_context: impl FnOnce(PromptContextType) -> bool,
     ) -> Option<Self> {
         if line.contains('@') {
             if let Some(mention) =
-                MentionCompletion::try_parse(line, offset_to_line, supported_modes)
+                MentionCompletion::try_parse(line, offset_to_line, supports_context)
             {
                 return Some(Self::Mention(mention));
             }
@@ -2078,7 +1776,7 @@ impl MentionCompletion {
     fn try_parse(
         line: &str,
         offset_to_line: usize,
-        supported_modes: &[PromptContextType],
+        supports_context: impl FnOnce(PromptContextType) -> bool,
     ) -> Option<Self> {
         // Find the rightmost '@' that has a boundary before it and no whitespace immediately after.
         // A boundary is the start of the line, whitespace, or an opening bracket.
@@ -2121,7 +1819,7 @@ impl MentionCompletion {
             end += mode_text.len();
 
             if let Some(parsed_mode) = PromptContextType::try_from(mode_text).ok()
-                && supported_modes.contains(&parsed_mode)
+                && supports_context(parsed_mode)
             {
                 mode = Some(parsed_mode);
             } else {
@@ -2560,26 +2258,19 @@ pub fn extract_file_name_and_directory(
     )
 }
 
-fn build_slash_command_label(
-    command: &AvailableCommand,
-    source_highlight_id: Option<HighlightId>,
-) -> CodeLabel {
-    build_slash_item_label(&command.name, command.source.as_ref(), source_highlight_id)
-}
-
 /// Build the autocomplete-popup label for a slash menu item, appending
 /// the item origin after the name when one is present and non-empty.
 /// The suffix is styled with the muted `variable` highlight and excluded
 /// from the fuzzy filter range so typing the source doesn't match the entry.
-fn build_slash_item_label(
-    name: &Arc<str>,
-    source: Option<&SharedString>,
+fn build_skill_label(
+    skill: &AvailableSkill,
     source_highlight_id: Option<HighlightId>,
 ) -> CodeLabel {
-    let source = source.filter(|source| !source.is_empty());
-    let Some(source) = source else {
+    let name = &skill.name;
+    let source = &skill.source;
+    if source.is_empty() {
         return CodeLabel::plain(name.to_string(), None);
-    };
+    }
     let mut builder = CodeLabelBuilder::default();
     builder.push_str(name, None);
     builder.push_str(" ", None);
@@ -2706,146 +2397,6 @@ fn editor_selection_ranges(
     })
 }
 
-type ConfirmCallback = Arc<dyn Fn(CompletionIntent, &mut Window, &mut App) -> bool + Send + Sync>;
-
-fn completion_text_for_editor_selections(
-    source_range: Range<Anchor>,
-    editor: WeakEntity<Editor>,
-    mention_set: WeakEntity<MentionSet>,
-    workspace: WeakEntity<Workspace>,
-    editor_selections: Vec<(Entity<Buffer>, Range<text::Anchor>)>,
-) -> (String, ConfirmCallback) {
-    const EDITOR_PLACEHOLDER: &str = "selection ";
-
-    let selections = editor_selections
-        .into_iter()
-        .enumerate()
-        .map(|(ix, (buffer, range))| {
-            (
-                buffer,
-                range,
-                (EDITOR_PLACEHOLDER.len() * ix)..(EDITOR_PLACEHOLDER.len() * (ix + 1) - 1),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let new_text = EDITOR_PLACEHOLDER.repeat(selections.len());
-
-    let callback: ConfirmCallback = Arc::new({
-        move |_: CompletionIntent, window: &mut Window, cx: &mut App| {
-            let editor = editor.clone();
-            let selections = selections.clone();
-            let mention_set = mention_set.clone();
-            let workspace = workspace.clone();
-            let source_range = source_range.clone();
-            window.defer(cx, move |window, cx| {
-                if let Some(editor) = editor.upgrade()
-                    && !selections.is_empty()
-                {
-                    mention_set
-                        .update(cx, |store, cx| {
-                            store.confirm_mention_for_selection(
-                                source_range.clone(),
-                                selections,
-                                editor.clone(),
-                                workspace,
-                                window,
-                                cx,
-                            )
-                        })
-                        .ok();
-                }
-            });
-            false
-        }
-    });
-
-    (new_text, callback)
-}
-
-fn completion_text_for_terminal_selections(
-    source_range: Range<Anchor>,
-    editor: WeakEntity<Editor>,
-    mention_set: WeakEntity<MentionSet>,
-    terminal_selections: Vec<String>,
-) -> (String, ConfirmCallback) {
-    const TERMINAL_PLACEHOLDER: &str = "terminal ";
-
-    let mut new_text = String::new();
-    let terminal_ranges: Vec<(String, std::ops::Range<usize>)> = terminal_selections
-        .into_iter()
-        .map(|text| {
-            let start = new_text.len();
-            new_text.push_str(TERMINAL_PLACEHOLDER);
-            (text, start..(new_text.len() - 1))
-        })
-        .collect();
-
-    let callback: ConfirmCallback = Arc::new({
-        move |_: CompletionIntent, window: &mut Window, cx: &mut App| {
-            let editor = editor.clone();
-            let mention_set = mention_set.clone();
-            let source_range = source_range.clone();
-            let terminal_ranges = terminal_ranges.clone();
-            window.defer(cx, move |window, cx| {
-                let Some(editor) = editor.upgrade() else {
-                    return;
-                };
-                for (terminal_text, terminal_range) in terminal_ranges {
-                    let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
-                    let Some(start) = snapshot.anchor_in_excerpt(source_range.start) else {
-                        return;
-                    };
-                    let offset = start.to_offset(&snapshot);
-
-                    let line_count = terminal_text.lines().count() as u32;
-                    let mention_uri = MentionUri::TerminalSelection { line_count };
-                    let range = snapshot.anchor_after(offset + terminal_range.start)
-                        ..snapshot.anchor_after(offset + terminal_range.end);
-
-                    let crease = crate::mention_set::crease_for_mention(
-                        mention_uri.name().into(),
-                        mention_uri.icon_path(cx),
-                        None,
-                        None,
-                        None,
-                        range,
-                        editor.downgrade(),
-                    );
-
-                    let Some(crease_id) = editor.update(cx, |editor, cx| {
-                        let crease_ids = editor.insert_creases(vec![crease.clone()], cx);
-                        editor.fold_creases(vec![crease], false, window, cx);
-                        crease_ids.first().copied()
-                    }) else {
-                        log::error!("insert_creases returned no ids for terminal selection");
-                        continue;
-                    };
-
-                    mention_set
-                        .update(cx, |mention_set, cx| {
-                            mention_set.insert_mention(
-                                crease_id,
-                                mention_uri.clone(),
-                                Task::ready(Ok(crate::mention_set::Mention::Text {
-                                    content: terminal_text,
-                                    tracked_buffers: vec![],
-                                }))
-                                .shared(),
-                                None,
-                                cx,
-                            );
-                        })
-                        .ok();
-                }
-            });
-            false
-        }
-    });
-
-    (new_text, callback)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2853,10 +2404,11 @@ mod tests {
 
     #[test]
     fn test_prompt_completion_parse() {
-        let supported_modes = vec![PromptContextType::File, PromptContextType::Symbol];
+        let supports_context =
+            |mode| matches!(mode, PromptContextType::File | PromptContextType::Symbol);
 
         assert_eq!(
-            PromptCompletion::try_parse("/", 0, &supported_modes),
+            PromptCompletion::try_parse("/", 0, supports_context),
             Some(PromptCompletion::SlashCommand(SlashCommandCompletion {
                 source_range: 0..1,
                 command: None,
@@ -2865,7 +2417,7 @@ mod tests {
         );
 
         assert_eq!(
-            PromptCompletion::try_parse("@", 0, &supported_modes),
+            PromptCompletion::try_parse("@", 0, supports_context),
             Some(PromptCompletion::Mention(MentionCompletion {
                 source_range: 0..1,
                 mode: None,
@@ -2874,7 +2426,7 @@ mod tests {
         );
 
         assert_eq!(
-            PromptCompletion::try_parse("/test @file", 0, &supported_modes),
+            PromptCompletion::try_parse("/test @file", 0, supports_context),
             Some(PromptCompletion::Mention(MentionCompletion {
                 source_range: 6..11,
                 mode: Some(PromptContextType::File),
@@ -3029,20 +2581,18 @@ mod tests {
 
     #[test]
     fn test_mention_completion_parse() {
-        let supported_modes = vec![PromptContextType::File, PromptContextType::Symbol];
-        let supported_modes_with_diagnostics = vec![
-            PromptContextType::File,
-            PromptContextType::Symbol,
-            PromptContextType::Diagnostics,
-        ];
+        let supports_context =
+            |mode| matches!(mode, PromptContextType::File | PromptContextType::Symbol);
+        let supports_diagnostics =
+            |mode| supports_context(mode) || mode == PromptContextType::Diagnostics;
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem Ipsum", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem Ipsum", 0, supports_context),
             None
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 6..7,
                 mode: None,
@@ -3051,7 +2601,7 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @file", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @file", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 6..11,
                 mode: Some(PromptContextType::File),
@@ -3060,7 +2610,7 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @file ", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @file ", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 6..12,
                 mode: Some(PromptContextType::File),
@@ -3069,7 +2619,7 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @file main.rs", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @file main.rs", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 6..19,
                 mode: Some(PromptContextType::File),
@@ -3078,7 +2628,7 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @file main.rs ", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @file main.rs ", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 6..19,
                 mode: Some(PromptContextType::File),
@@ -3087,7 +2637,7 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @file main.rs Ipsum", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @file main.rs Ipsum", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 6..19,
                 mode: Some(PromptContextType::File),
@@ -3096,7 +2646,7 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @main", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @main", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 6..11,
                 mode: None,
@@ -3105,7 +2655,7 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @main ", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @main ", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 6..12,
                 mode: None,
@@ -3114,19 +2664,19 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @main m", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @main m", 0, supports_context),
             None
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("test@", 0, &supported_modes),
+            MentionCompletion::try_parse("test@", 0, supports_context),
             None
         );
 
         // Allowed non-file mentions
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @symbol main", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @symbol main", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 6..18,
                 mode: Some(PromptContextType::Symbol),
@@ -3138,7 +2688,7 @@ mod tests {
             MentionCompletion::try_parse(
                 "Lorem @symbol agent_ui::completion_provider",
                 0,
-                &supported_modes
+                supports_context
             ),
             Some(MentionCompletion {
                 source_range: 6..43,
@@ -3148,11 +2698,7 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse(
-                "Lorem @diagnostics",
-                0,
-                &supported_modes_with_diagnostics
-            ),
+            MentionCompletion::try_parse("Lorem @diagnostics", 0, supports_diagnostics),
             Some(MentionCompletion {
                 source_range: 6..18,
                 mode: Some(PromptContextType::Diagnostics),
@@ -3162,24 +2708,25 @@ mod tests {
 
         // Disallowed non-file mentions
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @symbol main", 0, &[PromptContextType::File]),
+            MentionCompletion::try_parse("Lorem @symbol main", 0, |mode| mode
+                == PromptContextType::File),
             None
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem@symbol", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem@symbol", 0, supports_context),
             None,
             "Should not parse mention inside word"
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("Lorem @ file", 0, &supported_modes),
+            MentionCompletion::try_parse("Lorem @ file", 0, supports_context),
             None,
             "Should not parse with a space after @"
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("@ file", 0, &supported_modes),
+            MentionCompletion::try_parse("@ file", 0, supports_context),
             None,
             "Should not parse with a space after @ at the start of the line"
         );
@@ -3188,7 +2735,7 @@ mod tests {
             MentionCompletion::try_parse(
                 "@fetch https://www.npmjs.com/package/@matterport/sdk",
                 0,
-                &[PromptContextType::Fetch]
+                |mode| mode == PromptContextType::Fetch
             ),
             Some(MentionCompletion {
                 source_range: 0..52,
@@ -3199,11 +2746,9 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse(
-                "@fetch https://example.com/@org/@repo/file",
-                0,
-                &[PromptContextType::Fetch]
-            ),
+            MentionCompletion::try_parse("@fetch https://example.com/@org/@repo/file", 0, |mode| {
+                mode == PromptContextType::Fetch
+            }),
             Some(MentionCompletion {
                 source_range: 0..42,
                 mode: Some(PromptContextType::Fetch),
@@ -3213,11 +2758,8 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse(
-                "@fetch https://example.com/@",
-                0,
-                &[PromptContextType::Fetch]
-            ),
+            MentionCompletion::try_parse("@fetch https://example.com/@", 0, |mode| mode
+                == PromptContextType::Fetch),
             Some(MentionCompletion {
                 source_range: 0..28,
                 mode: Some(PromptContextType::Fetch),
@@ -3230,7 +2772,7 @@ mod tests {
         // typing `(@`, `[@`, or `{@` still opens the completion menu.
 
         assert_eq!(
-            MentionCompletion::try_parse("(@", 0, &supported_modes),
+            MentionCompletion::try_parse("(@", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 1..2,
                 mode: None,
@@ -3240,7 +2782,7 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("[@", 0, &supported_modes),
+            MentionCompletion::try_parse("[@", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 1..2,
                 mode: None,
@@ -3250,7 +2792,7 @@ mod tests {
         );
 
         assert_eq!(
-            MentionCompletion::try_parse("{@", 0, &supported_modes),
+            MentionCompletion::try_parse("{@", 0, supports_context),
             Some(MentionCompletion {
                 source_range: 1..2,
                 mode: None,
