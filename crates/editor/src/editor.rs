@@ -9789,27 +9789,41 @@ impl Editor {
                 .iter()
                 .position(|range| range.start.cmp(&search_range.end, buffer_snapshot).is_ge())
                 .map_or(ranges.len(), |index| start_ix + index);
-            let mut index = start_ix;
+
+            let visible_ranges = &ranges[start_ix..end_ix];
+            results.reserve(visible_ranges.len());
+
             // Forward traversal requires ordered endpoints both within and between ranges.
             // Zero-width search matches can have a right-biased start and left-biased end.
-            for ranges in ranges[start_ix..end_ix].chunk_by(|previous, next| {
-                previous.end.cmp(&next.start, buffer_snapshot).is_le()
-                    && previous.start.cmp(&previous.end, buffer_snapshot).is_le()
-                    && next.start.cmp(&next.end, buffer_snapshot).is_le()
-            }) {
-                if let [range] = ranges
-                    && range.start.cmp(&range.end, buffer_snapshot).is_gt()
-                {
-                    let start = range.start.to_display_point(display_snapshot);
-                    let end = range.end.to_display_point(display_snapshot);
-                    results.push((start..end, color_fetcher(&index, theme)));
-                    index += 1;
+            let mut batch_start = 0;
+            while batch_start < visible_ranges.len() {
+                let first = &visible_ranges[batch_start];
+                if first.start.cmp(&first.end, buffer_snapshot).is_gt() {
+                    let start = first.start.to_display_point(display_snapshot);
+                    let end = first.end.to_display_point(display_snapshot);
+                    results.push((start..end, color_fetcher(&(start_ix + batch_start), theme)));
+                    batch_start += 1;
                     continue;
                 }
 
+                let mut batch_end = batch_start + 1;
+                while batch_end < visible_ranges.len() {
+                    let previous = &visible_ranges[batch_end - 1];
+                    let next = &visible_ranges[batch_end];
+                    if previous.end.cmp(&next.start, buffer_snapshot).is_gt()
+                        || next.start.cmp(&next.end, buffer_snapshot).is_gt()
+                    {
+                        break;
+                    }
+                    batch_end += 1;
+                }
+
+                let mut index = start_ix + batch_start;
                 let mut start = None;
                 buffer_snapshot.summaries_for_anchors_cb(
-                    ranges.iter().flat_map(|range| [&range.start, &range.end]),
+                    visible_ranges[batch_start..batch_end]
+                        .iter()
+                        .flat_map(|range| [&range.start, &range.end]),
                     |point: Point| {
                         let point = point.to_display_point(display_snapshot);
                         if let Some(start) = start.take() {
@@ -9821,6 +9835,7 @@ impl Editor {
                         }
                     },
                 );
+                batch_start = batch_end;
             }
         }
         results

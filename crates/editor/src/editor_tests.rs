@@ -27908,11 +27908,10 @@ fn test_background_highlights_batched_anchor_resolution(cx: &mut TestAppContext)
                 let length = offsets.len();
                 let mut ranges = [
                     (0, 1),
-                    (1, 0),
                     (1, 3),
                     (2, 6),
                     (6, 6),
-                    (6, 8),
+                    (7, 7),
                     (8, 10),
                     (10, 12),
                     (12, length - 8),
@@ -27923,12 +27922,13 @@ fn test_background_highlights_batched_anchor_resolution(cx: &mut TestAppContext)
                     buffer.anchor_before(offsets[start])..buffer.anchor_after(offsets[end])
                 });
                 ranges[0].start = Anchor::Min;
+                ranges[4] = buffer.anchor_after(offsets[7])..buffer.anchor_before(offsets[7]);
                 ranges.last_mut().expect("fixture ranges").end = Anchor::Max;
                 editor.splice_inlays(
                     &[],
                     vec![
-                        inlays::Inlay::mock_hint(0, ranges[2].start, "hint"),
-                        inlays::Inlay::mock_hint(1, ranges[3].end, "hint"),
+                        inlays::Inlay::mock_hint(0, ranges[1].start, "hint"),
+                        inlays::Inlay::mock_hint(1, ranges[2].end, "hint"),
                     ],
                     cx,
                 );
@@ -27968,6 +27968,18 @@ fn test_background_highlights_batched_anchor_resolution(cx: &mut TestAppContext)
                         expected,
                     );
                 }
+                assert_eq!(
+                    editor.background_highlights_in_range(
+                        buffer.anchor_after(offsets[6])..buffer.anchor_before(offsets[8]),
+                        display_snapshot,
+                        theme,
+                    ),
+                    vec![(
+                        ranges[4].start.to_display_point(display_snapshot)
+                            ..ranges[4].end.to_display_point(display_snapshot),
+                        color(&4, theme),
+                    )],
+                );
             })
             .unwrap();
     }
