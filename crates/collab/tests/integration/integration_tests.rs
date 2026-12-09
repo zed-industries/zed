@@ -6896,6 +6896,102 @@ async fn test_project_symbols(
 }
 
 #[gpui::test(iterations = 10)]
+async fn test_project_symbols_in_single_file_worktree(
+    executor: BackgroundExecutor,
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(executor.clone()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+    let active_call_a = cx_a.read(ActiveCall::global);
+
+    client_a.language_registry().add(rust_lang());
+    let mut fake_language_servers = client_a.language_registry().register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                workspace_symbol_provider: Some(OneOf::Left(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+
+    client_a
+        .fs()
+        .insert_tree(path!("/project"), json!({ "foo.rs": "" }))
+        .await;
+    let (project_a, worktree_id) = client_a
+        .build_local_project(path!("/project/foo.rs"), cx_a)
+        .await;
+    let project_id = active_call_a
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+
+    // Cause the language server to start.
+    let _buffer = project_b
+        .update(cx_b, |p, cx| {
+            p.open_buffer_with_lsp((worktree_id, rel_path("")), cx)
+        })
+        .await
+        .unwrap();
+
+    let fake_language_server = fake_language_servers.next().await.unwrap();
+    executor.run_until_parked();
+    fake_language_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
+        |_, _| async move {
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+                #[allow(deprecated)]
+                lsp::SymbolInformation {
+                    name: "MySymbol".into(),
+                    location: lsp::Location {
+                        uri: lsp::Uri::from_file_path(path!("/project/foo.rs")).unwrap(),
+                        range: lsp::Range::new(lsp::Position::new(0, 6), lsp::Position::new(0, 9)),
+                    },
+                    kind: lsp::SymbolKind::CONSTANT,
+                    tags: None,
+                    container_name: None,
+                    deprecated: None,
+                },
+            ])))
+        },
+    );
+
+    let symbols = project_b
+        .update(cx_b, |p, cx| p.symbols("MySymbol", cx))
+        .await
+        .unwrap();
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(symbols[0].name, "MySymbol");
+    assert_eq!(symbols[0].kind, language::SymbolKind::Constant);
+    assert!(matches!(
+        &symbols[0].path,
+        SymbolLocation::InProject(path) if path.path.is_empty()
+    ));
+
+    // Open one of the returned symbols.
+    let buffer_b_2 = project_b
+        .update(cx_b, |project, cx| {
+            project.open_buffer_for_symbol(&symbols[0], cx)
+        })
+        .await
+        .unwrap();
+
+    buffer_b_2.read_with(cx_b, |buffer, cx| {
+        assert_eq!(
+            buffer.file().unwrap().full_path(cx),
+            Path::new(path!("foo.rs"))
+        );
+    });
+}
+
+#[gpui::test(iterations = 10)]
 async fn test_open_buffer_while_getting_definition_pointing_to_it(
     executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,

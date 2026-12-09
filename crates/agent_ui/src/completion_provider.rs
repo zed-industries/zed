@@ -720,19 +720,17 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
     ) -> Option<Completion> {
         let project = workspace.read(cx).project().clone();
 
-        let (abs_path, file_name) = match &symbol.path {
-            SymbolLocation::InProject(project_path) => (
-                project.read(cx).absolute_path(&project_path, cx)?,
-                project_path.path.file_name()?.to_string().into(),
-            ),
+        let abs_path = match &symbol.path {
+            SymbolLocation::InProject(project_path) => {
+                project.read(cx).absolute_path(&project_path, cx)?
+            }
             SymbolLocation::OutsideProject {
                 abs_path,
                 signature: _,
-            } => (
-                PathBuf::from(abs_path.as_ref()),
-                abs_path.file_name().map(|f| f.to_string_lossy())?,
-            ),
+            } => PathBuf::from(abs_path.as_ref()),
         };
+
+        let file_name = abs_path.file_name()?.to_string_lossy();
 
         let label = build_code_label_for_path(
             &symbol.name,
@@ -3460,6 +3458,136 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>(),
             expected_worktree_ids,
             "visible project and opened single-file matches should appear, but hidden directory matches should not"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_search_symbols_visible_single_file_worktree_not_crowded_out(
+        cx: &mut TestAppContext,
+    ) {
+        use futures::StreamExt;
+        use language::{FakeLspAdapter, rust_lang};
+        use serde_json::json;
+        use util::path;
+        use workspace::{AppState, MultiWorkspace};
+
+        let app_state = cx.update(|cx| {
+            let state = AppState::test(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            state
+        });
+
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/project"), json!({ "bar.rs": "" }))
+            .await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/dir"), json!({ "lib.rs": "" }))
+            .await;
+
+        let project = Project::test(
+            app_state.fs.clone(),
+            [path!("/project/bar.rs").as_ref(), path!("/dir").as_ref()],
+            cx,
+        )
+        .await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(rust_lang());
+        let mut fake_servers =
+            language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/bar.rs"), cx)
+            })
+            .await
+            .unwrap();
+        let _handle = project.update(cx, |project, cx| {
+            project.register_buffer_with_language_servers(&buffer, cx)
+        });
+        cx.run_until_parked();
+
+        let worktree_id = buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+        project.read_with(cx, |project, cx| {
+            let worktree = project.worktree_for_id(worktree_id, cx).unwrap();
+            assert!(worktree.read(cx).is_visible());
+            assert!(worktree.read(cx).is_single_file());
+        });
+
+        let fake_server = fake_servers.next().await.unwrap();
+        fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
+            move |_, _| async move {
+                let mut workspace_symbols = (0..200)
+                    .map(|i| {
+                        #[allow(deprecated)]
+                        lsp::SymbolInformation {
+                            name: format!("MySymbolLessRelevant{}", i),
+                            location: lsp::Location {
+                                uri: lsp::Uri::from_file_path(path!("/dir/lib.rs")).unwrap(),
+                                range: lsp::Range::new(
+                                    lsp::Position::new(0, 0),
+                                    lsp::Position::new(0, 1),
+                                ),
+                            },
+                            kind: lsp::SymbolKind::CONSTANT,
+                            tags: None,
+                            container_name: None,
+                            deprecated: None,
+                        }
+                    })
+                    .collect::<Vec<lsp::SymbolInformation>>();
+
+                workspace_symbols.push(
+                    #[allow(deprecated)]
+                    lsp::SymbolInformation {
+                        name: "MySymbol".into(),
+                        location: lsp::Location {
+                            uri: lsp::Uri::from_file_path(path!("/project/bar.rs")).unwrap(),
+                            range: lsp::Range::new(
+                                lsp::Position::new(0, 0),
+                                lsp::Position::new(0, 1),
+                            ),
+                        },
+                        kind: lsp::SymbolKind::CONSTANT,
+                        tags: None,
+                        container_name: None,
+                        deprecated: None,
+                    },
+                );
+                Ok(Some(lsp::WorkspaceSymbolResponse::Flat(workspace_symbols)))
+            },
+        );
+        cx.run_until_parked();
+
+        project.read_with(cx, |project, cx| {
+            let lsp_store = project.lsp_store().read(cx);
+            assert_eq!(lsp_store.language_server_statuses().count(), 1);
+        });
+
+        let symbols = cx
+            .update(|_, cx| {
+                search_symbols(
+                    "MySymbol".into(),
+                    Arc::new(AtomicBool::default()),
+                    &workspace,
+                    cx,
+                )
+            })
+            .await;
+        let symbol = &symbols[0];
+
+        assert_eq!(
+            symbol.symbol.name, "MySymbol",
+            "exact match in the visible single-file worktree should not be crowded out by weaker in-project matches"
         );
     }
 

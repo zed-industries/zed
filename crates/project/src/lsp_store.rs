@@ -4783,6 +4783,7 @@ struct CoreSymbol {
     pub source_worktree_id: WorktreeId,
     pub source_language_server_id: LanguageServerId,
     pub path: SymbolLocation,
+    pub abs_path: Option<Arc<Path>>,
     pub name: String,
     pub kind: language::SymbolKind,
     pub range: Range<Unclipped<PointUtf16>>,
@@ -9462,14 +9463,28 @@ impl LspStore {
                 project_id: *project_id,
                 query: query.to_string(),
             });
-            cx.foreground_executor().spawn(async move {
+            let worktree_store = self.worktree_store();
+            cx.spawn(async move |_, cx| {
                 let response = request.await?;
-                let mut symbols = Vec::new();
-                let core_symbols = response
+                let mut core_symbols = response
                     .symbols
                     .into_iter()
                     .filter_map(|symbol| Self::deserialize_symbol(symbol).log_err())
                     .collect::<Vec<_>>();
+
+                worktree_store.read_with(cx, |worktree_store, cx| {
+                    for symbol in &mut core_symbols {
+                        if let SymbolLocation::InProject(project_path) = &symbol.path
+                            && project_path.path.is_empty()
+                            && let Some(worktree) =
+                                worktree_store.worktree_for_id(project_path.worktree_id, cx)
+                        {
+                            symbol.abs_path = Some(worktree.read(cx).abs_path());
+                        }
+                    }
+                });
+
+                let mut symbols = Vec::new();
                 populate_labels_for_symbols(core_symbols, &language_registry, None, &mut symbols)
                     .await;
                 Ok(symbols)
@@ -9621,13 +9636,15 @@ impl LspStore {
                             .into_iter()
                             .filter_map(
                                 |(symbol_name, symbol_kind, symbol_location, container_name)| {
-                                    let abs_path = symbol_location.uri.to_file_path().ok()?;
+                                    let abs_path: Arc<Path> =
+                                        symbol_location.uri.to_file_path().ok()?.into();
                                     let source_worktree = result.worktree.upgrade()?;
                                     let source_worktree_id = source_worktree.read(cx).id();
 
                                     let path = if let Some((tree, rel_path)) =
                                         this.worktree_store.read(cx).find_worktree(&abs_path, cx)
-                                        && !tree.read(cx).is_single_file()
+                                        && (tree.read(cx).is_visible()
+                                            || !tree.read(cx).is_single_file())
                                     {
                                         let worktree_id = tree.read(cx).id();
                                         SymbolLocation::InProject(ProjectPath {
@@ -9637,7 +9654,7 @@ impl LspStore {
                                     } else {
                                         SymbolLocation::OutsideProject {
                                             signature: this.symbol_signature(&abs_path),
-                                            abs_path: abs_path.into(),
+                                            abs_path: abs_path.clone(),
                                         }
                                     };
 
@@ -9646,6 +9663,7 @@ impl LspStore {
                                         language_server_name: result.lsp_adapter.name.clone(),
                                         source_worktree_id,
                                         path,
+                                        abs_path: Some(abs_path),
                                         kind: symbol_kind,
                                         name: collapse_newlines(&symbol_name, "↵ "),
                                         range: range_from_lsp(symbol_location.range),
@@ -14234,6 +14252,7 @@ impl LspStore {
                 serialized_symbol.language_server_id,
             ),
             path,
+            abs_path: None,
             name: serialized_symbol.name,
             range: Unclipped(PointUtf16::new(start.row, start.column))
                 ..Unclipped(PointUtf16::new(end.row, end.column)),
@@ -17232,7 +17251,12 @@ async fn populate_labels_for_symbols(
 
     let mut unknown_paths = BTreeSet::<Arc<str>>::new();
     for symbol in symbols {
-        let Some(file_name) = symbol.path.file_name() else {
+        let Some(file_name) = symbol
+            .abs_path
+            .as_deref()
+            .and_then(|path| path.file_name()?.to_str())
+            .or_else(|| symbol.path.file_name())
+        else {
             continue;
         };
         let language = language_registry
