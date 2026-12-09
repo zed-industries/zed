@@ -1227,7 +1227,7 @@ fn open_mcp_server_tools_page(
 fn render_mcp_server_tools_page(
     settings_window: &SettingsWindow,
     scroll_handle: &ScrollHandle,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let Some(server_id) = settings_window.mcp_tools_page_server.clone() else {
@@ -1240,22 +1240,31 @@ fn render_mcp_server_tools_page(
 
     load_running_server_tools(&store, std::slice::from_ref(&server_id), cx);
 
-    let store = store.read(cx);
-    let content = if store.get_running_server(&server_id).is_none() {
+    let (is_running, tools) = {
+        let store = store.read(cx);
+        (
+            store.get_running_server(&server_id).is_some(),
+            store.tools_for_server(&server_id).cloned(),
+        )
+    };
+    let content = if !is_running {
         render_tools_message("This server is not running. Start the server to see its tools.")
     } else {
-        match store.tools_for_server(&server_id).cloned() {
+        match tools {
             None | Some(ContextServerTools::Loading) => render_tools_message("Loading tools…"),
-            Some(ContextServerTools::Loaded(tools)) => v_flex()
-                .w_full()
-                .gap_1()
-                .children(itertools::intersperse_with(
-                    tools
-                        .iter()
-                        .map(|tool| render_server_tool(&server_id, tool, cx)),
-                    || Divider::horizontal_dashed().into_any_element(),
-                ))
-                .into_any_element(),
+            Some(ContextServerTools::Loaded(tools)) => {
+                let tool_rows = tools
+                    .iter()
+                    .map(|tool| render_server_tool(&server_id, tool, window, cx))
+                    .collect::<Vec<_>>();
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .children(itertools::intersperse_with(tool_rows, || {
+                        Divider::horizontal_dashed().into_any_element()
+                    }))
+                    .into_any_element()
+            }
             Some(ContextServerTools::Error(error)) => {
                 render_form_error(format!("Zed could not get the tool list: {error}").into())
                     .into_any_element()
@@ -1283,10 +1292,15 @@ fn render_tools_message(message: &'static str) -> AnyElement {
         .into_any_element()
 }
 
+/// Descriptions longer than this, or with more than one line, start collapsed
+/// with a toggle to show the full text.
+const COLLAPSED_TOOL_DESCRIPTION_LENGTH: usize = 160;
+
 fn render_server_tool(
     server_id: &ContextServerId,
     tool: &context_server::types::Tool,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let tool_id = agent::mcp_tool_id(&server_id.0, &tool.name);
     let tool_permissions = &AgentSettings::get_global(cx).tool_permissions;
@@ -1304,42 +1318,78 @@ fn render_server_tool(
         .filter(|description| !description.is_empty())
         .map(|description| description.to_string());
 
+    let description = description.map(|description| {
+        let is_collapsible = description.contains('\n')
+            || description.chars().count() > COLLAPSED_TOOL_DESCRIPTION_LENGTH;
+
+        if !is_collapsible {
+            return Label::new(description)
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .into_any_element();
+        }
+
+        let is_expanded_state = window.use_keyed_state(
+            SharedString::from(format!("{tool_id}-description-expanded")),
+            cx,
+            |_, _| false,
+        );
+        let is_expanded = *is_expanded_state.read(cx);
+
+        v_flex()
+            .items_start()
+            .child(
+                Label::new(description)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .when(!is_expanded, |label| label.line_clamp(2)),
+            )
+            .child(
+                Button::new(
+                    SharedString::from(format!("{tool_id}-description-toggle")),
+                    if is_expanded {
+                        "Show less"
+                    } else {
+                        "Show more"
+                    },
+                )
+                .style(ButtonStyle::Subtle)
+                .size(ButtonSize::None)
+                .label_size(LabelSize::Small)
+                .tab_index(0_isize)
+                .on_click(move |_, _, cx| {
+                    is_expanded_state.update(cx, |is_expanded, cx| {
+                        *is_expanded = !*is_expanded;
+                        cx.notify();
+                    });
+                }),
+            )
+            .into_any_element()
+    });
+
     h_flex()
         .w_full()
         .min_w_0()
         .py_1()
         .gap_4()
+        .items_start()
         .justify_between()
         .child(
             v_flex()
-                .id(SharedString::from(format!("{tool_id}-details")))
                 .min_w_0()
                 .flex_1()
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .gap_1p5()
-                        .child(Label::new(display_name).truncate())
-                        .when(tool.title.is_some(), |this| {
-                            this.child(
-                                Label::new(tool.name.clone())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .buffer_font(cx)
-                                    .truncate(),
-                            )
-                        }),
-                )
-                .when_some(description, |this, description| {
+                .gap_0p5()
+                .child(Label::new(display_name).truncate())
+                .when(tool.title.is_some(), |this| {
                     this.child(
-                        Label::new(description.clone())
-                            .size(LabelSize::Small)
+                        Label::new(tool.name.clone())
+                            .size(LabelSize::XSmall)
                             .color(Color::Muted)
-                            .single_line()
+                            .buffer_font(cx)
                             .truncate(),
                     )
-                    .tooltip(Tooltip::text(description))
-                }),
+                })
+                .children(description),
         )
         .child(render_tool_mode_dropdown(tool_id, mode))
         .into_any_element()
