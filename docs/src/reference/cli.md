@@ -108,15 +108,15 @@ zed --diff old.rs new.rs --diff old2.rs new2.rs
 
 ### `--focus-terminal <PID>`
 
-Bring the terminal tab in which a process runs to the front: its window, workspace and tab are activated. The terminal is found by its shell or foreground process, which may be the given PID or one of its ancestors. This lets a program running in a Zed terminal call the user back to it, for example when a long task finishes:
+Bring the terminal tab in which a process runs to the front: its window, workspace and tab are activated, and keyboard focus moves into the terminal. The terminal is found by its shell, or on macOS and Linux by its foreground process, which may be the given PID or one of its ancestors. The tab of a finished task is not matched. This lets a program running in a Zed terminal call the user back to it, for example when a long task finishes:
 
 ```sh
 zed --focus-terminal $$
 ```
 
-Zed looks up the PID on the machine where Zed is running.
+Give the PID as Zed's own process sees it. A PID from inside a container, a sandbox or WSL is not translated, so it does not find the terminal it belongs to.
 
-If Zed is not running, it is started without opening a window, and the command exits with status 1.
+On Linux, if Zed is not running, it is started without opening a window, and the command exits with status 1.
 
 Exits with status 1 when no open terminal runs the process.
 
