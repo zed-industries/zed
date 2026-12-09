@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use terminal::TaskStatus;
 use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 use ui::SharedString;
 use util::ResultExt;
@@ -772,9 +773,17 @@ fn find_terminal(
     pids: &[sysinfo::Pid],
     cx: &App,
 ) -> Option<TerminalLocation> {
-    // `pid` is the terminal's foreground process and `fallback_pid` its shell.
+    // `pid` is the terminal's foreground process and `fallback_pid` its shell. A finished task's
+    // tab stays open after its PTY is closed, and `pid` then asks whichever later PTY reuses the
+    // descriptor, so such a tab is never a match.
     let runs_one_of = |terminal_view: &Entity<TerminalView>| {
         let terminal = terminal_view.read(cx).terminal().read(cx);
+        if terminal
+            .task()
+            .is_some_and(|task| task.status != TaskStatus::Running)
+        {
+            return false;
+        }
         terminal.pid().is_some_and(|pid| pids.contains(&pid))
             || terminal
                 .pid_getter()
@@ -4134,6 +4143,62 @@ mod tests {
             "the window without terminals is the active one before the request"
         );
         assert_test_process_request_fails_without_moving_focus(&app_state, cx);
+    }
+
+    #[gpui::test]
+    async fn test_focus_terminal_skips_finished_tasks(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let app_state = init_test(cx);
+        let fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
+
+        let finished_task = task::SpawnInTerminal {
+            id: task::TaskId("finished".to_string()),
+            full_label: "finished".to_string(),
+            label: "finished".to_string(),
+            command: Some("true".to_string()),
+            hide: task::HideStrategy::Never,
+            ..task::SpawnInTerminal::default()
+        };
+        let task_terminal = fixture
+            .window
+            .update(cx, |_, window, cx| {
+                fixture
+                    .panel
+                    .update(cx, |panel, cx| panel.spawn_task(&finished_task, window, cx))
+            })
+            .expect("the window is open")
+            .await
+            .expect("the task starts")
+            .upgrade()
+            .expect("the task's terminal is open");
+        let task_pid = run_until(cx, "the task finishes", |cx| {
+            task_terminal.read_with(cx, |terminal, _| {
+                if terminal.task()?.status == TaskStatus::Running {
+                    return None;
+                }
+                Some(terminal.pid_getter()?.fallback_pid().as_u32())
+            })
+        })
+        .await;
+        let task_tab_is_open = fixture.panel.read_with(cx, |panel, cx| {
+            panel.panes().into_iter().any(|pane| {
+                pane.read(cx)
+                    .items_of_type::<TerminalView>()
+                    .any(|terminal_view| terminal_view.read(cx).terminal() == &task_terminal)
+            })
+        });
+        assert!(task_tab_is_open, "the finished task's tab stays open");
+
+        let responses = run_focus_terminal(app_state.clone(), task_pid, cx);
+        cx.run_until_parked();
+
+        assert!(
+            matches!(
+                responses.as_slice(),
+                [CliResponse::Stderr { .. }, CliResponse::Exit { status: 1 }]
+            ),
+            "the finished task's tab does not match the pid its process had: {responses:?}"
+        );
     }
 
     #[cfg(unix)]
