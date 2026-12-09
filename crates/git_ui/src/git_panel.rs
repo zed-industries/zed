@@ -4963,8 +4963,6 @@ impl GitPanel {
                         .unwrap_or_default()
                 })?;
 
-                let text_empty = subject.trim().is_empty();
-
                 let content = Self::build_commit_message_prompt(
                     &prompt,
                     user_agents_md.as_deref(),
@@ -5000,24 +4998,18 @@ impl GitPanel {
                 let stream = provider.stream_completion_text(&model, request, cx);
                 match stream.await {
                     Ok(mut messages) => {
-                        if !text_empty {
-                            this.update(cx, |this, cx| {
-                                this.commit_message_buffer(cx).update(cx, |buffer, cx| {
-                                    let insert_position = buffer.anchor_before(buffer.len());
-                                    buffer.edit(
-                                        [(insert_position..insert_position, "\n")],
-                                        None,
-                                        cx,
-                                    )
-                                });
-                            })?;
-                        }
-
+                        let mut is_first_chunk = true;
                         while let Some(message) = messages.stream.next().await {
                             match message {
-                                Ok(text) => {
+                                Ok(mut text) => {
+                                    if text.is_empty() {
+                                        continue;
+                                    }
                                     this.update(cx, |this, cx| {
                                         this.commit_message_buffer(cx).update(cx, |buffer, cx| {
+                                            if is_first_chunk && !buffer.is_line_blank(0) {
+                                                text.insert(0, '\n');
+                                            }
                                             let insert_position =
                                                 buffer.anchor_before(buffer.len());
                                             buffer.edit(
@@ -5027,6 +5019,7 @@ impl GitPanel {
                                             );
                                         });
                                     })?;
+                                    is_first_chunk = false;
                                 }
                                 Err(e) => {
                                     Self::show_commit_message_error(&this, &e, cx);
@@ -15390,6 +15383,68 @@ mod tests {
         );
 
         assert!(!prompt.contains("<commit_message_instructions>"));
+    }
+
+    #[gpui::test]
+    async fn test_generate_commit_message_preserves_draft_until_first_text(
+        cx: &mut TestAppContext,
+    ) {
+        use language_model::fake_provider::FakeLanguageModelProvider;
+
+        init_test(cx);
+        let (_, _, _workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "file": "modified"}),
+            &[("file", StatusCode::Modified)],
+        )
+        .await;
+        let provider = Arc::new(FakeLanguageModelProvider::default());
+        let model = provider.model("fake");
+        cx.update(|_, cx| {
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(provider.clone(), cx);
+                registry.set_commit_message_model(Some(model.clone()), cx);
+            });
+        });
+        let buffer = panel.read_with(&cx, |panel, cx| panel.commit_message_buffer(cx));
+        buffer.update(&mut cx, |buffer, cx| buffer.set_text("Draft subject", cx));
+
+        panel.update(&mut cx, |panel, cx| panel.generate_commit_message(cx));
+        cx.executor().run_until_parked();
+        provider.send_last_error(&model, anyhow::anyhow!("provider unavailable"));
+        provider.end_last(&model);
+        cx.executor().run_until_parked();
+        assert_eq!(
+            buffer.read_with(&cx, |buffer, _| buffer.text()),
+            "Draft subject"
+        );
+
+        for (initial_draft, current_draft, expected) in [
+            (
+                "Draft subject",
+                "Draft subject",
+                "Draft subject\nFirst line",
+            ),
+            ("Draft subject", "", "First line"),
+            ("", "New subject", "New subject\nFirst line"),
+        ] {
+            buffer.update(&mut cx, |buffer, cx| buffer.set_text(initial_draft, cx));
+            panel.update(&mut cx, |panel, cx| panel.generate_commit_message(cx));
+            cx.executor().run_until_parked();
+            provider.send_last_text(&model, "");
+            cx.executor().run_until_parked();
+            assert_eq!(
+                buffer.read_with(&cx, |buffer, _| buffer.text()),
+                initial_draft
+            );
+
+            buffer.update(&mut cx, |buffer, cx| buffer.set_text(current_draft, cx));
+            provider.send_last_text(&model, "First");
+            provider.send_last_text(&model, " line");
+            provider.end_last(&model);
+            cx.executor().run_until_parked();
+            assert_eq!(buffer.read_with(&cx, |buffer, _| buffer.text()), expected);
+        }
     }
 
     #[gpui::test]

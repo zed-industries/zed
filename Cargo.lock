@@ -484,7 +484,6 @@ dependencies = [
  "context_server",
  "db",
  "editor",
- "eval_utils",
  "extension",
  "extension_host",
  "feature_flags",
@@ -496,7 +495,6 @@ dependencies = [
  "git",
  "git_ui_core",
  "gpui",
- "gpui_tokio",
  "heapless",
  "html_to_markdown",
  "http_client",
@@ -508,8 +506,6 @@ dependencies = [
  "language",
  "language_model",
  "language_model_selector",
- "language_models",
- "languages",
  "log",
  "lru 0.16.4",
  "lsp",
@@ -527,11 +523,9 @@ dependencies = [
  "project",
  "prompt_store",
  "proto",
- "rand 0.9.4",
  "release_channel",
  "remote",
  "remote_connection",
- "reqwest_client",
  "rope",
  "sandbox",
  "schemars 1.0.4",
@@ -542,7 +536,6 @@ dependencies = [
  "serde_json_lenient",
  "settings",
  "shlex 2.0.1",
- "streaming_diff",
  "task",
  "telemetry",
  "tempfile",
@@ -4981,7 +4974,6 @@ dependencies = [
 name = "diagnostics"
 version = "0.1.0"
 dependencies = [
- "agent_settings",
  "anyhow",
  "collections",
  "ctor",
@@ -5958,7 +5950,6 @@ dependencies = [
  "managed_resources",
  "paths",
  "project",
- "prompt_store",
  "release_channel",
  "reqwest_client",
  "serde",
@@ -14650,18 +14641,14 @@ version = "0.1.0"
 dependencies = [
  "agent_skills",
  "anyhow",
- "assets",
  "chrono",
  "collections",
  "db",
  "fs",
  "futures 0.3.34",
  "gpui",
- "handlebars 4.5.0",
  "heed",
- "language",
  "log",
- "parking_lot",
  "paths",
  "serde",
  "serde_json",
@@ -17861,7 +17848,6 @@ dependencies = [
  "criterion",
  "ordered-float 5.5.0",
  "rand 0.9.4",
- "rope",
  "util",
 ]
 
@@ -18597,6 +18583,7 @@ dependencies = [
 name = "terminal_view"
 version = "0.1.0"
 dependencies = [
+ "agent_settings",
  "anyhow",
  "async-recursion",
  "breadcrumbs",
@@ -23184,7 +23171,6 @@ dependencies = [
  "project_bookmarks",
  "project_panel",
  "project_symbols",
- "prompt_store",
  "proto",
  "rayon",
  "recent_projects",
