@@ -20908,6 +20908,86 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_flat_question_options_render_as_wrapping_cards(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+
+        // Antigravity asks `ask_question` questions through a permission request
+        // whose options are the answers: every option is `allow_once` and there is
+        // no way to reject. Those should render as wrapping question cards, not as
+        // single-line allow buttons.
+        let long_answer = "Answer with enough detail that the option has to wrap across \
+            several lines inside the agent panel";
+        let (request_id, response) = request_test_tool_authorization_with_options(
+            &thread,
+            "ask_question",
+            PermissionOptions::Flat(vec![
+                acp_v2::PermissionOption::new(
+                    acp_v2::PermissionOptionId::new("1"),
+                    "First answer",
+                    acp_v2::PermissionOptionKind::AllowOnce,
+                ),
+                acp_v2::PermissionOption::new(
+                    acp_v2::PermissionOptionId::new("2"),
+                    format!("{long_answer} {long_answer}"),
+                    acp_v2::PermissionOptionKind::AllowOnce,
+                ),
+            ]),
+            cx,
+        );
+        cx.run_until_parked();
+
+        let selector: &'static str =
+            Box::leak(format!("flat-question-option-{request_id:?}-2").into_boxed_str());
+        let bounds = cx.debug_bounds(selector).expect("question option card");
+        // A single line of small label text is far shorter than this; a clipped
+        // label would stay at one line instead of growing to fit the full answer.
+        assert!(
+            bounds.size.height > px(40.),
+            "expected the answer to wrap onto multiple lines, but the card was only {:?} tall",
+            bounds.size.height
+        );
+
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let acp_thread::RequestPermissionOutcome::Selected(outcome) = response.await else {
+            panic!("clicking an answer should select it");
+        };
+        assert_eq!(outcome.option_id, acp_v2::PermissionOptionId::new("2"));
+    }
+
+    #[gpui::test]
+    async fn test_flat_permission_options_with_reject_stay_action_buttons(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+
+        // A prompt that offers a way to reject is a permission grant, not a
+        // question, and keeps its allow/deny controls.
+        let (request_id, _response) = request_test_tool_authorization_with_options(
+            &thread,
+            "write_file",
+            flat_allow_deny_options(),
+            cx,
+        );
+        cx.run_until_parked();
+
+        let selector: &'static str =
+            Box::leak(format!("flat-question-option-{request_id:?}-allow").into_boxed_str());
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "allow/deny permissions should not render as question cards"
+        );
+    }
+
+    #[gpui::test]
     async fn test_generic_subagent_permissions_are_visible_and_session_scoped(
         cx: &mut TestAppContext,
     ) {
