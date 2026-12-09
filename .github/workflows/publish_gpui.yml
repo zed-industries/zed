@@ -7,7 +7,14 @@ on:
       bump:
         description: 'Version component to bump: major, minor, or patch'
         type: string
-        default: patch
+        default: minor
+      version:
+        description: Explicit version to publish (optional; overrides bump)
+        type: string
+      dry_run:
+        description: Generate and upload the release plan without making release changes
+        type: boolean
+        default: 'false'
 permissions:
   contents: read
 jobs:
@@ -45,11 +52,18 @@ jobs:
       name: publish_gpui::plan
       run: |
         gpui_sha=$(git -C ../gpui rev-parse HEAD)
-        cargo xtask gpui plan --sha "$gpui_sha" --bump "$BUMP" --workflow-output "$GITHUB_OUTPUT"
+        registry_args=()
+        if [[ "$DRY_RUN" == false ]]; then
+            registry_args=(--update-registry)
+        fi
+        cargo xtask gpui plan --sha "$gpui_sha" --bump "$BUMP" ${VERSION:+--version "$VERSION"} \
+            "${registry_args[@]}" --workflow-output "$GITHUB_OUTPUT"
         sed -n 's/^release_plan=//p' "$GITHUB_OUTPUT" > ../release.json
         test -s ../release.json
       env:
         BUMP: ${{ inputs.bump }}
+        VERSION: ${{ inputs.version }}
+        DRY_RUN: ${{ inputs.dry_run }}
         GH_TOKEN: ${{ steps.generate-token.outputs.token }}
         CARGO_REGISTRY_TOKEN: ${{ secrets.GPUI_CRATES_IO_TOKEN }}
       working-directory: zed
@@ -64,6 +78,7 @@ jobs:
   prepare:
     needs:
     - plan
+    if: '!inputs.dry_run'
     runs-on: namespace-profile-16x32-ubuntu-2204
     strategy:
       matrix:
@@ -113,24 +128,24 @@ jobs:
         name: gpui-release
     - name: publish_gpui::prepare
       run: |
-        mkdir prepared
-        refs=$(git -C source ls-remote origin refs/heads/GPUI "refs/tags/$TAG")
-        if grep -Fq "refs/tags/$TAG" <<< "$refs"; then
-            echo "Tag $TAG already exists in $REPOSITORY" >&2
-            exit 1
+        if git -C source fetch --depth 2 origin "refs/tags/$TAG" 2>/dev/null; then
+            if [[ $(git -C source rev-parse FETCH_HEAD^) != "$REVISION" ]]; then
+                echo "Tag $TAG already exists in $REPOSITORY for a different revision" >&2
+                exit 1
+            fi
         fi
-        awk '$2 == "refs/heads/GPUI" { print $1 }' <<< "$refs" > prepared/previous
         cargo xtask gpui prepare --plan release.json --repository "$REPOSITORY" --checkout source
-        git -C source diff --binary HEAD > prepared/release.patch
-        test -s prepared/release.patch
+        git -C source diff --binary HEAD > release.patch
+        test -s release.patch
       env:
         TAG: ${{ matrix.release.tag }}
+        REVISION: ${{ matrix.release.revision }}
         REPOSITORY: ${{ matrix.release.repository }}
     - name: publish_gpui::prepare
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: gpui-prepared-${{ matrix.release.repo }}
-        path: prepared/
+        path: release.patch
   publish:
     needs:
     - plan
@@ -197,20 +212,29 @@ jobs:
       with:
         name: gpui-prepared-${{ matrix.release.repo }}
         path: prepared
-    - name: publish_gpui::update_refs
+    - id: update-refs
+      name: publish_gpui::update_refs
       if: matrix.release.prepare_ref
       run: |
-        previous=$(cat ../prepared/previous)
-        git switch -c GPUI
+        git config core.autocrlf false
+        if git fetch --depth 1 origin "refs/tags/$TAG" 2>/dev/null; then
+            git reset --hard FETCH_HEAD
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+            exit 0
+        fi
+        echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+        git reset --hard
+        previous=$(git ls-remote origin refs/heads/GPUI | awk '{ print $1 }')
         git apply --index ../prepared/release.patch
         cargo update --workspace
-        git add -u
         git add -f Cargo.lock
         git push --force-with-lease="refs/heads/GPUI:$previous" origin HEAD:refs/heads/GPUI
+      env:
+        TAG: ${{ matrix.release.tag }}
       working-directory: source
     - id: commit
       name: steps::bot_commit
-      if: matrix.release.prepare_ref
+      if: steps.update-refs.outputs.tag_exists == 'false'
       uses: IAreKyleW00t/verified-bot-commit@126a6a11889ab05bcff72ec2403c326cd249b84c
       with:
         message: Prepare ${{ matrix.release.tag }} release
@@ -223,7 +247,7 @@ jobs:
         update-local: false
         if-no-commit: error
     - name: steps::create_tag
-      if: matrix.release.prepare_ref
+      if: steps.update-refs.outputs.tag_exists == 'false'
       uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
       with:
         script: |
@@ -237,7 +261,7 @@ jobs:
       env:
         TARGET_REPOSITORY: ${{ matrix.release.repository }}
     - name: publish_gpui::checkout_commit
-      if: matrix.release.prepare_ref
+      if: steps.update-refs.outputs.tag_exists == 'false'
       run: |
         git fetch --depth 1 origin "$COMMIT"
         git reset --hard "$COMMIT"
@@ -249,8 +273,19 @@ jobs:
       if: '!matrix.release.first_publish'
       uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
     - name: publish_gpui::publish_crate
-      run: cargo publish --manifest-path "$MANIFEST" -p "$CRATE_NAME"
+      run: |
+        version=${TAG#gpui-}
+        version=${version#v}
+        if curl --fail --silent --output /dev/null -A "Zed GPUI releases" \
+            "https://crates.io/api/v1/crates/$CRATE_NAME/$version"; then
+            echo "$CRATE_NAME@$version is already published on crates.io; skipping"
+            exit 0
+        fi
+        read -ra publish_args <<< "$PUBLISH_ARGS"
+        cargo publish --manifest-path "$MANIFEST" -p "$CRATE_NAME" "${publish_args[@]}"
       env:
+        TAG: ${{ matrix.release.tag }}
+        PUBLISH_ARGS: ${{ matrix.release.publish_args }}
         MANIFEST: ${{ matrix.release.manifest }}
         CRATE_NAME: ${{ matrix.release.name }}
         CARGO_REGISTRY_TOKEN: ${{ matrix.release.first_publish && secrets.GPUI_CRATES_IO_TOKEN || steps.crates-io.outputs.token }}

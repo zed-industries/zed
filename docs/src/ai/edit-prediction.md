@@ -423,4 +423,3 @@ Your OpenAI-compatible server must implement the OpenAI `/v1/completions` endpoi
 ## See also
 
 - [Agent Panel](./agent-panel.md): Agentic editing with file read/write and terminal access
-- [Inline Assistant](./inline-assistant.md): Prompt-driven transformations on selected code
