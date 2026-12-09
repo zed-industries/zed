@@ -26,7 +26,8 @@ use markdown::{
     MarkdownOptions, MarkdownStyle, filter_non_rendered_matches,
 };
 use project::search::SearchQuery;
-use project::{Project, ProjectPath, image_store};
+use project::trusted_worktrees::TrustedWorktrees;
+use project::{Project, ProjectPath, WorktreeId, image_store};
 use settings::{SeedQuerySetting, Settings, update_settings_file};
 use theme::{SystemAppearance, Theme, ThemeRegistry};
 use theme_settings::ThemeSettings;
@@ -1098,6 +1099,7 @@ impl MarkdownPreviewView {
         let source_project_path = active_editor
             .as_ref()
             .and_then(|editor| Self::project_path_for_active_editor(editor.read(cx), cx));
+        let source_worktree_id = source_project_path.as_ref().map(|path| path.worktree_id);
 
         let mut project = None;
         let mut workspace_directory = None;
@@ -1143,6 +1145,7 @@ impl MarkdownPreviewView {
                     handle_url_click(
                         url,
                         &view_handle,
+                        source_worktree_id,
                         base_directory.clone(),
                         &workspace,
                         window,
@@ -1242,11 +1245,43 @@ impl MarkdownPreviewView {
 fn handle_url_click(
     url: SharedString,
     view: &WeakEntity<MarkdownPreviewView>,
+    source_worktree_id: Option<WorktreeId>,
     base_directory: Option<PathBuf>,
     workspace: &WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let Some(worktree_id) = source_worktree_id else {
+        return;
+    };
+    let Ok(Some(worktree_store)) = view.read_with(cx, |view, cx| {
+        // A following preview can still be showing the previous document while parsing.
+        if view.pending_update_task.is_some() || view.markdown_parse_pending {
+            return None;
+        }
+        let editor = view.active_editor.as_ref()?.editor.read(cx);
+        let source = MarkdownPreviewView::project_path_for_active_editor(editor, cx)?;
+        if source.worktree_id != worktree_id {
+            return None;
+        }
+        let project = editor.project()?.read(cx);
+        let worktree = project.worktree_for_id(worktree_id, cx)?;
+        // Trust checks skip invisible worktrees, which can be created by opening individual files.
+        worktree
+            .read(cx)
+            .is_visible()
+            .then(|| project.worktree_store())
+    }) else {
+        return;
+    };
+    if !TrustedWorktrees::try_get_global(cx).is_some_and(|trusted_worktrees| {
+        trusted_worktrees.update(cx, |trusted_worktrees, cx| {
+            trusted_worktrees.can_trust(&worktree_store, worktree_id, cx)
+        })
+    }) {
+        return;
+    }
+
     let (path_part, fragment) = split_local_url_fragment(url.as_ref());
 
     if path_part.is_empty() {
@@ -2345,6 +2380,7 @@ mod tests {
         MouseUpEvent, TestAppContext, VisualTestContext, WindowHandle, px,
     };
     use language::{Buffer, DiskState, Point};
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
     use project::{Project, ProjectPath};
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -2362,7 +2398,9 @@ mod tests {
         WorkspaceId, open_paths,
     };
 
-    use super::{MarkdownPreviewView, open_preview_url, reset_persisted_font_size};
+    use super::{
+        MarkdownPreviewView, handle_url_click, open_preview_url, reset_persisted_font_size,
+    };
 
     #[gpui::test]
     async fn preview_tab_tooltip_matches_source_file_path(cx: &mut TestAppContext) {
@@ -2685,6 +2723,52 @@ mod tests {
                 path: rel_path("images/root.png").into(),
             })
         );
+    }
+
+    #[gpui::test]
+    async fn preview_links_require_source_worktree_trust(cx: &mut TestAppContext) {
+        let url = "https://example.com/guide";
+        let (project, workspace, window) =
+            markdown_workspace(cx, json!({"guide.md": format!("[Guide]({url})")}), false).await;
+        cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+        open_project_file(cx, &project, &window, "guide.md", None, true).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+
+        let worktree_id = cx.update(|cx| test_project_path(&project, "guide.md", cx).worktree_id);
+        let click_link = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    handle_url_click(
+                        url.into(),
+                        &preview.downgrade(),
+                        Some(worktree_id),
+                        preview.read(cx).base_directory.clone(),
+                        &workspace.downgrade(),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+        };
+
+        click_link(cx);
+        assert_eq!(cx.opened_url(), None);
+
+        cx.update(|cx| {
+            let worktree_store = project.read(cx).worktree_store();
+            TrustedWorktrees::try_get_global(cx)
+                .unwrap()
+                .update(cx, |trusted_worktrees, cx| {
+                    trusted_worktrees.trust(
+                        &worktree_store,
+                        [PathTrust::Worktree(worktree_id)].into_iter().collect(),
+                        cx,
+                    );
+                });
+        });
+        click_link(cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
     }
 
     #[gpui::test]
