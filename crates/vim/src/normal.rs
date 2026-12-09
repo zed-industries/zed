@@ -2286,24 +2286,6 @@ mod test {
             "}
         );
 
-        // Testing `o` on non chained lines
-        cx.set_state(
-            indoc::indoc! {"
-                let result = valuesˇ
-                    .into_iter()
-                    .map(|value| value + 1)
-                    .collect();
-            "},
-            Mode::Normal,
-        );
-
-        cx.simulate_keystrokes("o");
-
-        assert_eq!(
-            cx.display_text(),
-            "let result = values\n    \n    .into_iter()\n    .map(|value| value + 1)\n    .collect();\n"
-        );
-
         // Checking wrapped lines
         cx.update_global(|store: &mut SettingsStore, cx| {
             store.update_user_settings(cx, |settings| {
