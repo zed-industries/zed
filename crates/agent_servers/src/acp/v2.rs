@@ -1564,6 +1564,45 @@ impl AgentConnection for AcpV2Connection {
         self.open_session(session_id, project, work_dirs, title, false, cx)
     }
 
+    fn supports_fork_session(&self) -> bool {
+        self.initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.fork.is_some())
+    }
+
+    fn fork_session(
+        &self,
+        session_id: acp::SessionId,
+        cursor_id: Option<acp::CursorId>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        cx: &mut App,
+    ) -> Task<Result<acp::SessionId>> {
+        let path_style = project.read(cx).path_style(cx);
+        let context = match self.session_context(
+            mcp_configurations_for_project(&project, cx),
+            &work_dirs,
+            |path| path_style.is_absolute(path),
+        ) {
+            Ok(context) => context,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        // Updates for the new session are dropped until Zed opens it. Opening resumes it
+        // with a replay, which sends its history and current state again.
+        let response = Self::scoped_request(
+            &self.connection,
+            &self.dispatch_tx,
+            acp::ForkSessionRequest::new(session_id, context.cwd)
+                .cursor_id(cursor_id)
+                .additional_directories(context.additional_directories)
+                .mcp_servers(context.mcp_servers),
+        );
+        cx.foreground_executor()
+            .spawn(async move { Ok(response.await?.session_id) })
+    }
+
     fn supports_close_session(&self) -> bool {
         self.initialize_response.capabilities.session.is_some()
     }
@@ -2228,6 +2267,8 @@ mod tests {
             acp::ResumeSessionRequest,
             Responder<acp::ResumeSessionResponse>,
         )>,
+        fork_requests:
+            async_channel::Receiver<(acp::ForkSessionRequest, Responder<acp::ForkSessionResponse>)>,
         agent: V2ConnectionTo<Client>,
         _agent_task: Task<Result<(), agent_client_protocol::Error>>,
     }
@@ -2270,6 +2311,7 @@ mod tests {
             let hold_closes = Arc::new(Mutex::new(false));
             let deferred_closes = hold_closes.clone();
             let (resume_sender, resume_requests) = async_channel::unbounded();
+            let (fork_sender, fork_requests) = async_channel::unbounded();
             let (prompt_sender, prompts) = async_channel::unbounded();
             let (cancel_sender, cancellations) = async_channel::unbounded();
             let (sender, received) = futures::channel::oneshot::channel();
@@ -2408,6 +2450,15 @@ mod tests {
                         agent_client_protocol::on_receive_request!(),
                     )
                     .on_receive_request(
+                        async move |request: acp::ForkSessionRequest, responder, _| {
+                            fork_sender
+                                .try_send((request, responder))
+                                .expect("fork receiver");
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
                         async move |request: acp::PromptRequest, responder, _| {
                             prompt_sender
                                 .try_send((request, responder))
@@ -2464,6 +2515,7 @@ mod tests {
                 close_requests,
                 hold_closes,
                 resume_requests,
+                fork_requests,
                 agent: received.await.expect("agent"),
                 _agent_task: agent_task,
             }
@@ -2644,6 +2696,57 @@ mod tests {
                 cx,
             );
         });
+    }
+
+    #[gpui::test]
+    async fn v2_fork_sends_the_cursor_after_the_last_entity(cx: &mut TestAppContext) {
+        let harness = SessionHarness::new(
+            acp::AgentCapabilities::new()
+                .session(acp::SessionCapabilities::new().fork(acp::SessionForkCapabilities::new())),
+            vec![],
+            vec![],
+            cx,
+        )
+        .await;
+        let thread = harness.thread(cx).await;
+        harness.send_update(
+            "session",
+            acp::SessionUpdate::AgentMessage(
+                acp::AgentMessage::new("reply").content(vec!["Done".into()]),
+            ),
+        );
+        harness.send_update(
+            "session",
+            acp::SessionUpdate::CursorUpdate(
+                acp::CursorUpdate::new("end")
+                    .capabilities(
+                        acp::CursorCapabilities::new().fork(acp::CursorForkCapabilities::new()),
+                    )
+                    .anchor(acp::CursorAnchor::AgentMessage(
+                        acp::CursorMessageAnchor::new("reply", acp::CursorAnchorPosition::After),
+                    )),
+            ),
+        );
+        harness.drain_updates(cx).await;
+
+        let fork = cx.update(|cx| {
+            harness.client.fork_session(
+                "session".into(),
+                thread.read(cx).fork_cursor_at_end(),
+                harness.project.clone(),
+                PathList::new(&[session_path("a")]),
+                cx,
+            )
+        });
+        let (request, responder) = bounded(harness.fork_requests.recv(), cx)
+            .await
+            .expect("fork request");
+        assert_eq!(request.session_id, "session".into());
+        assert_eq!(request.cursor_id, Some("end".into()));
+        responder
+            .respond(acp::ForkSessionResponse::new("fork"))
+            .expect("fork response");
+        assert_eq!(bounded(fork, cx).await.expect("fork"), "fork".into());
     }
 
     #[gpui::test]

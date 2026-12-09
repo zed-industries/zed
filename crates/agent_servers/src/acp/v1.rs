@@ -534,7 +534,8 @@ fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities 
                 .boolean(acp::BooleanConfigOptionCapabilities::new()),
         )
         .compaction(acp::CompactionCapabilities::new())
-        .notices(acp::NoticeCapabilities::new());
+        .notices(acp::NoticeCapabilities::new())
+        .cursors(acp::SessionCursorsCapabilities::new());
 
     acp::ClientCapabilities::new()
         .fs(acp::FileSystemCapabilities::new()
@@ -1324,6 +1325,16 @@ impl SessionDirectories {
             .additional_directories(self.additional_directories)
             .mcp_servers(mcp_servers)
     }
+
+    fn into_fork_session_request(
+        self,
+        session_id: acp_v2::SessionId,
+        mcp_servers: Vec<acp::McpServer>,
+    ) -> acp::ForkSessionRequest {
+        acp::ForkSessionRequest::new(acp::SessionId::new(session_id.0), self.cwd)
+            .additional_directories(self.additional_directories)
+            .mcp_servers(mcp_servers)
+    }
 }
 
 fn session_directories_from_work_dirs(
@@ -1682,6 +1693,36 @@ impl AgentConnection for AcpConnection {
             },
             cx,
         )
+    }
+
+    fn supports_fork_session(&self) -> bool {
+        self.agent_capabilities.session_capabilities.fork.is_some()
+    }
+
+    fn fork_session(
+        &self,
+        session_id: acp_v2::SessionId,
+        cursor_id: Option<acp_v2::CursorId>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        let directories = match self.session_directories_from_work_dirs(&work_dirs) {
+            Ok(directories) => directories,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let request = directories
+            .into_fork_session_request(session_id, self.mcp_servers_for_project(&project, cx))
+            .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)));
+        let connection = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            let response = connection
+                .send_request(request)
+                .block_task()
+                .await
+                .map_err(map_acp_error)?;
+            Ok(acp_v2::SessionId::new(response.session_id.0))
+        })
     }
 
     fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
@@ -5942,14 +5983,14 @@ mod tests {
     }
 
     #[test]
-    fn client_capabilities_include_compaction_and_notices() {
+    fn client_capabilities_include_compaction_notices_and_cursors() {
         let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"));
         let capabilities =
             serde_json::to_value(capabilities).expect("client capabilities should serialize");
         let session = capabilities
             .get("session")
             .expect("session capabilities should be advertised");
-        for capability in ["compaction", "notices"] {
+        for capability in ["compaction", "notices", "cursors"] {
             assert_eq!(
                 session.get(capability),
                 Some(&serde_json::json!({})),
