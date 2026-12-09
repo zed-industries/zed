@@ -3317,6 +3317,70 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_selections_persist_under_serialization_item_id(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "file.rs": "fn main() {}" }))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let workspace_id = workspace.update(cx, |workspace, _| {
+            workspace.set_random_database_id();
+            workspace.database_id().unwrap()
+        });
+        // Editor rows reference the workspace row, so it has to be written first.
+        let flush = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.flush_all_serialization(window, cx)
+        });
+        for task in flush {
+            task.await;
+        }
+
+        let host_item_id = 4242 as ItemId;
+        let editor_db = cx.update(|_, cx| EditorDb::global(cx));
+        editor_db
+            .save_serialized_editor(
+                host_item_id,
+                workspace_id,
+                SerializedEditor {
+                    abs_path: Some(PathBuf::from(path!("/root/file.rs"))),
+                    contents: None,
+                    language: None,
+                    mtime: None,
+                },
+            )
+            .await
+            .unwrap();
+        let editor =
+            deserialize_editor(host_item_id, workspace_id, workspace.clone(), project, cx).await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            editor.update(cx, |editor, _| {
+                editor.set_serialization_item_id(Some(host_item_id))
+            });
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([MultiBufferOffset(3)..MultiBufferOffset(7)])
+            });
+        });
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+
+        assert_eq!(
+            editor_db
+                .get_editor_selections(host_item_id, workspace_id)
+                .unwrap(),
+            vec![(3, 7)]
+        );
+    }
+
+    #[gpui::test]
     async fn test_open_resolved_target_at_non_ascii_column(cx: &mut gpui::TestAppContext) {
         init_test(cx, |_| {});
 

@@ -1367,6 +1367,11 @@ impl SerializableItemRegistry {
     }
 }
 
+/// Every kind whose rows are stored under the item's id: its own and those of items embedded in it.
+fn serialized_item_kinds(item: &dyn SerializableItemHandle) -> impl Iterator<Item = &'static str> {
+    std::iter::once(item.serialized_item_kind()).chain(item.also_serialized_as().iter().copied())
+}
+
 pub fn register_serializable_item<I: SerializableItem>(cx: &mut App) {
     let serialized_item_kind = I::serialized_item_kind();
 
@@ -8285,10 +8290,13 @@ impl Workspace {
             cx.update(|_, cx| {
                 for item in center_items.unwrap_or_default().into_iter().flatten() {
                     if let Some(serializable_item_handle) = item.to_serializable_item_handle(cx) {
-                        item_ids_by_kind
-                            .entry(serializable_item_handle.serialized_item_kind())
-                            .or_insert(Vec::new())
-                            .push(item.item_id().as_u64() as ItemId);
+                        let item_id = item.item_id().as_u64() as ItemId;
+                        for kind in serialized_item_kinds(serializable_item_handle.as_ref()) {
+                            item_ids_by_kind
+                                .entry(kind)
+                                .or_insert(Vec::new())
+                                .push(item_id);
+                        }
                     }
 
                     if let Some(project_path) = item.project_path(cx) {
@@ -8363,10 +8371,13 @@ impl Workspace {
                             None => {
                                 if let Some(serializable_item) =
                                     item.to_serializable_item_handle(cx)
-                                    && let Some(item_ids) = item_ids_by_kind
-                                        .get_mut(&serializable_item.serialized_item_kind())
                                 {
-                                    item_ids.push(item.item_id().as_u64() as ItemId);
+                                    let item_id = item.item_id().as_u64() as ItemId;
+                                    for kind in serialized_item_kinds(serializable_item.as_ref()) {
+                                        if let Some(item_ids) = item_ids_by_kind.get_mut(&kind) {
+                                            item_ids.push(item_id);
+                                        }
+                                    }
                                 }
                                 restored_pane.update(cx, |pane, cx| {
                                     let end = pane.items_len();
@@ -21575,6 +21586,140 @@ mod tests {
         });
 
         assert_eq!(history, vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")]);
+    }
+
+    #[gpui::test]
+    async fn test_restoring_keeps_rows_stored_under_an_item_by_other_kinds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // `KIND` 0 is the host item; kind 1 stands for something embedded in it, such as an
+        // editor inside a file preview, which stores its rows under the host's id.
+        struct KindItem<const KIND: usize> {
+            focus_handle: FocusHandle,
+        }
+
+        const KINDS: [&str; 2] = ["HostItem", "EmbeddedItem"];
+
+        #[derive(Default)]
+        struct AliveItems(HashMap<&'static str, Vec<ItemId>>);
+
+        impl Global for AliveItems {}
+
+        impl<const KIND: usize> EventEmitter<()> for KindItem<KIND> {}
+
+        impl<const KIND: usize> Focusable for KindItem<KIND> {
+            fn focus_handle(&self, _: &App) -> FocusHandle {
+                self.focus_handle.clone()
+            }
+        }
+
+        impl<const KIND: usize> Render for KindItem<KIND> {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        impl<const KIND: usize> Item for KindItem<KIND> {
+            type Event = ();
+
+            fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
+                KINDS[KIND].into()
+            }
+        }
+
+        impl<const KIND: usize> SerializableItem for KindItem<KIND> {
+            fn serialized_item_kind() -> &'static str {
+                KINDS[KIND]
+            }
+
+            fn deserialize(
+                _: Entity<Project>,
+                _: WeakEntity<Workspace>,
+                _: WorkspaceId,
+                _: ItemId,
+                _: &mut Window,
+                cx: &mut App,
+            ) -> Task<Result<Entity<Self>>> {
+                Task::ready(Ok(cx.new(|cx| KindItem {
+                    focus_handle: cx.focus_handle(),
+                })))
+            }
+
+            fn cleanup(
+                _: WorkspaceId,
+                alive_items: Vec<ItemId>,
+                _: &mut Window,
+                cx: &mut App,
+            ) -> Task<Result<()>> {
+                cx.default_global::<AliveItems>()
+                    .0
+                    .insert(KINDS[KIND], alive_items);
+                Task::ready(Ok(()))
+            }
+
+            fn serialize(
+                &mut self,
+                _: &mut Workspace,
+                _: ItemId,
+                _: bool,
+                _: &mut Context<Self>,
+            ) -> Option<Task<Result<()>>> {
+                Some(Task::ready(Ok(())))
+            }
+
+            fn should_serialize(&self, _: &()) -> bool {
+                false
+            }
+
+            fn also_serialized_as() -> &'static [&'static str] {
+                if KIND == 0 { &KINDS[1..] } else { &[] }
+            }
+        }
+
+        type HostItem = KindItem<0>;
+
+        init_test(cx);
+        cx.update(|cx| {
+            register_serializable_item::<HostItem>(cx);
+            register_serializable_item::<KindItem<1>>(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let database = cx.update(|_, cx| WorkspaceDb::global(cx));
+        let workspace_id = database.next_id().await.unwrap();
+        workspace.update(cx, |workspace, _| workspace.set_database_id(workspace_id));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(|cx| HostItem {
+                focus_handle: cx.focus_handle(),
+            });
+            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+        });
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+
+        let serialized_workspace = database.workspace_for_id(workspace_id).unwrap();
+        workspace
+            .update_in(cx, |_, window, cx| {
+                Workspace::load_workspace(serialized_workspace, Vec::new(), window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let restored_item_id = workspace.read_with(cx, |workspace, cx| {
+            let restored_items = workspace.items_of_type::<HostItem>(cx).collect::<Vec<_>>();
+            assert_eq!(restored_items.len(), 1);
+            restored_items[0].entity_id().as_u64() as ItemId
+        });
+        let alive_items = cx.update(|_, cx| cx.global::<AliveItems>().0.clone());
+        assert_eq!(
+            alive_items.get("EmbeddedItem"),
+            Some(&vec![restored_item_id]),
+            "{alive_items:?}"
+        );
     }
 
     #[gpui::test]

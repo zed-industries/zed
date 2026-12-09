@@ -436,6 +436,12 @@ pub trait SerializableItem: Item {
     ) -> Option<Task<Result<()>>>;
 
     fn should_serialize(&self, event: &Self::Event) -> bool;
+
+    /// Other kinds that store rows under this item's id, such as an editor embedded in this item,
+    /// so restoring a workspace keeps those rows too.
+    fn also_serialized_as() -> &'static [&'static str] {
+        &[]
+    }
 }
 
 pub trait SerializableItemHandle: ItemHandle {
@@ -447,6 +453,7 @@ pub trait SerializableItemHandle: ItemHandle {
         cx: &mut App,
     ) -> Option<Task<Result<()>>>;
     fn should_serialize(&self, event: &dyn Any, cx: &App) -> bool;
+    fn also_serialized_as(&self) -> &'static [&'static str];
 }
 
 impl<T> SerializableItemHandle for Entity<T>
@@ -472,6 +479,10 @@ where
         event
             .downcast_ref::<T::Event>()
             .is_some_and(|event| self.read(cx).should_serialize(event))
+    }
+
+    fn also_serialized_as(&self) -> &'static [&'static str] {
+        T::also_serialized_as()
     }
 }
 

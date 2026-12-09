@@ -1,6 +1,7 @@
 use gpui::{App, actions};
 use workspace::Workspace;
 
+pub mod markdown_file_view;
 pub mod markdown_preview_settings;
 pub mod markdown_preview_view;
 
@@ -37,6 +38,13 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    init_standalone_previews(cx);
+    file_preview::register::<markdown_file_view::MarkdownPreview>(cx);
+}
+
+/// Previews in tabs of their own. Without the Markdown file view, Markdown files open in a plain
+/// editor, which the tests of these previews rely on.
+pub(crate) fn init_standalone_previews(cx: &mut App) {
     workspace::register_serializable_item::<MarkdownPreviewView>(cx);
 
     cx.observe_new(|workspace: &mut Workspace, window, cx| {

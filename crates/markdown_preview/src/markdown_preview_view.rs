@@ -2,25 +2,28 @@ use std::any::TypeId;
 use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::HashSet;
+use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use editor::display_map::DisplaySnapshot;
 use editor::items::open_resolved_target;
 use editor::scroll::Autoscroll;
 use editor::{
     Editor, EditorEvent, EditorSettingsScrollbarProxy, MAX_TAB_TITLE_LEN, MultiBufferOffset,
     SelectionEffects,
 };
+use file_preview::PreviewRequest;
 use gpui::{
     Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, Pixels, Render,
     Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription, Task,
     WeakEntity, Window, point, px,
 };
-use language::{Buffer, LanguageRegistry};
+use language::{Bias, Buffer, LanguageRegistry};
 use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
     MarkdownOptions, MarkdownStyle, filter_non_rendered_matches,
@@ -86,6 +89,10 @@ pub struct MarkdownPreviewView {
     /// background parse is in flight. Tracked so matches can be invalidated once it lands.
     markdown_parse_pending: bool,
     nav_history: Option<ItemNavHistory>,
+    /// An embedded preview whose tab shows only the source puts off parsing edits until shown.
+    hidden: bool,
+    /// The source changed while the preview was hidden.
+    stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,12 +101,16 @@ pub enum MarkdownPreviewMode {
     Default,
     /// The preview will "follow" the currently active editor.
     Follow,
+    /// The preview is part of a Markdown file's tab, next to or instead of its editor,
+    /// rather than a tab of its own.
+    Embedded,
 }
 
 impl MarkdownPreviewMode {
     fn to_db(self) -> i64 {
         match self {
-            Self::Default => 0,
+            // Embedded previews are restored with the tab that hosts them, never on their own.
+            Self::Default | Self::Embedded => 0,
             Self::Follow => 1,
         }
     }
@@ -429,6 +440,8 @@ impl MarkdownPreviewView {
                 mode,
                 markdown_parse_pending: false,
                 nav_history: None,
+                hidden: false,
+                stale: false,
             };
 
             this.set_editor(active_editor, window, cx);
@@ -460,6 +473,8 @@ impl MarkdownPreviewView {
                             .detach();
                     }
                 }
+                // The hosting tab owns the editor, so there's nothing to follow or rebind.
+                MarkdownPreviewMode::Embedded => {}
             }
 
             this
@@ -550,6 +565,18 @@ impl MarkdownPreviewView {
         languages.language_for_file(file, None, cx) == Some(markdown.id())
     }
 
+    #[cfg(test)]
+    pub(crate) fn rendered_source(&self, cx: &App) -> String {
+        self.markdown.read(cx).source().to_string()
+    }
+
+    pub fn set_hidden(&mut self, hidden: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.hidden = hidden;
+        if !hidden && mem::take(&mut self.stale) {
+            self.update_markdown_from_active_editor(false, false, window, cx);
+        }
+    }
+
     fn set_editor(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(active) = &self.active_editor
             && active.editor == editor
@@ -567,7 +594,11 @@ impl MarkdownPreviewView {
                     | EditorEvent::BufferEdited { .. }
                     | EditorEvent::DirtyChanged
                     | EditorEvent::BuffersEdited { .. } => {
-                        this.update_markdown_from_active_editor(true, false, window, cx);
+                        if this.hidden {
+                            this.stale = true;
+                        } else {
+                            this.update_markdown_from_active_editor(true, false, window, cx);
+                        }
                     }
                     EditorEvent::FileHandleChanged => {
                         this.base_directory =
@@ -727,6 +758,23 @@ impl MarkdownPreviewView {
             .last::<MultiBufferOffset>(&display_snapshot)
             .range()
             .start;
+        Self::source_index_for_offset(editor, &display_snapshot, source_offset, cx)
+    }
+
+    fn top_visible_source_index(editor: &Editor, cx: &mut App) -> Option<usize> {
+        let display_snapshot = editor.display_snapshot(cx);
+        let source_offset = editor
+            .scroll_top_display_point(&display_snapshot, cx)
+            .to_offset(&display_snapshot, Bias::Left);
+        Self::source_index_for_offset(editor, &display_snapshot, source_offset, cx)
+    }
+
+    fn source_index_for_offset(
+        editor: &Editor,
+        display_snapshot: &DisplaySnapshot,
+        source_offset: MultiBufferOffset,
+        cx: &App,
+    ) -> Option<usize> {
         let buffer = editor.buffer().read(cx).as_singleton()?;
         let buffer_id = buffer.read(cx).remote_id();
         let (buffer_snapshot, buffer_offset) = display_snapshot
@@ -752,6 +800,32 @@ impl MarkdownPreviewView {
             if reveal {
                 markdown.request_autoscroll_to_source_index(source_index, cx);
             }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> gpui::Point<Pixels> {
+        self.scroll_handle.offset()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_bounds(&self) -> gpui::Bounds<Pixels> {
+        self.scroll_handle.bounds()
+    }
+
+    /// Scrolls so the line at the top of `editor` is at the top of the preview.
+    pub fn sync_to_editor_scroll_position(
+        &mut self,
+        editor: &Entity<Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source_index) =
+            editor.update(cx, |editor, cx| Self::top_visible_source_index(editor, cx))
+        else {
+            return;
+        };
+        self.markdown.update(cx, |markdown, cx| {
+            markdown.request_scroll_to_source_index_at_top(source_index, cx);
         });
     }
 
@@ -1021,6 +1095,10 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mode == MarkdownPreviewMode::Embedded {
+            cx.emit(PreviewRequest::ShowText);
+            return;
+        }
         let Some(editor) = self
             .active_editor
             .as_ref()
@@ -1430,26 +1508,37 @@ fn open_markdown_link_in_preview(
             .await
             .context("resolving Markdown preview link worktree")?;
         let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+        let project_path = ProjectPath {
+            worktree_id,
+            path: relative_path,
+        };
         let buffer = project
             .update(cx, |project, cx| {
-                project.open_buffer(
-                    ProjectPath {
-                        worktree_id,
-                        path: relative_path,
-                    },
-                    cx,
-                )
+                project.open_buffer(project_path.clone(), cx)
             })
             .await
             .context("opening Markdown preview link buffer")?;
 
         workspace.update_in(cx, |workspace, window, cx| {
-            if let Some(source_view) = source_view.as_ref().and_then(|view| view.upgrade())
+            let source_view = source_view.as_ref().and_then(|view| view.upgrade());
+            if let Some(source_view) = &source_view
                 && source_view.read(cx).is_previewing(&buffer, cx)
             {
                 source_view.update(cx, |view, cx| {
                     view.navigate_to_link_target(link_target, window, cx);
                 });
+                return;
+            }
+
+            // A preview inside a file's tab opens other files the way the rest of Zed does,
+            // as tabs of their own, instead of as standalone previews.
+            if source_view
+                .as_ref()
+                .is_some_and(|view| view.read(cx).mode == MarkdownPreviewMode::Embedded)
+            {
+                workspace
+                    .open_path(project_path, None, true, window, cx)
+                    .detach_and_log_err(cx);
                 return;
             }
 
@@ -1467,8 +1556,7 @@ fn open_markdown_link_in_preview(
             let preview = MarkdownPreviewView::create_markdown_view(workspace, editor, window, cx);
             let pane = source_view
                 .as_ref()
-                .and_then(|view| view.upgrade())
-                .and_then(|view| workspace.pane_for(&view))
+                .and_then(|view| workspace.pane_for(view))
                 .unwrap_or_else(|| workspace.active_pane().clone());
             pane.update(cx, |pane, cx| {
                 pane.add_item(Box::new(preview.clone()), true, true, None, window, cx);
@@ -1634,6 +1722,7 @@ impl Focusable for MarkdownPreviewView {
 }
 
 impl EventEmitter<MarkdownPreviewEvent> for MarkdownPreviewView {}
+impl EventEmitter<PreviewRequest> for MarkdownPreviewView {}
 impl EventEmitter<SearchEvent> for MarkdownPreviewView {}
 
 impl Item for MarkdownPreviewView {
@@ -5082,7 +5171,7 @@ mod tests {
             cx.set_global(db::AppDatabase::test_new());
             let state = AppState::test(cx);
             editor::init(cx);
-            crate::init(cx);
+            crate::init_standalone_previews(cx);
             state
         })
     }

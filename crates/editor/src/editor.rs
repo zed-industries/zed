@@ -3451,6 +3451,17 @@ impl Editor {
         })
     }
 
+    /// Stores the editor's session state (selections, scroll position) under `item_id` instead of
+    /// the editor's own entity id. For an editor embedded in another item, which serializes the
+    /// editor under its own id.
+    pub fn set_serialization_item_id(&mut self, item_id: Option<ItemId>) {
+        self.scroll_manager.serialization_item_id = item_id;
+    }
+
+    fn serialization_item_id(&self, cx: &Context<Self>) -> ItemId {
+        self.scroll_manager.serialization_item_id(cx)
+    }
+
     fn should_serialize_buffer(&self) -> bool {
         self.buffer_serialization.is_some()
     }
