@@ -792,7 +792,8 @@ impl Vim {
         self.switch_mode(Mode::Insert, false, window, cx);
         self.update_editor(cx, |_, editor, cx| {
             editor.transact(window, cx, |editor, window, cx| {
-                let selections = editor.selections.all::<Point>(&editor.display_snapshot(cx));
+                let display_snapshot = editor.display_snapshot(cx);
+                let selections = editor.selections.all::<Point>(&display_snapshot);
                 let snapshot = editor.buffer().read(cx).snapshot(cx);
 
                 let selection_end_rows: BTreeSet<u32> = selections
@@ -818,7 +819,9 @@ impl Vim {
                     } else {
                         snapshot.indent_and_comment_for_line(MultiBufferRow(row), cx)
                     };
-                    let end_of_line = Point::new(row, snapshot.line_len(MultiBufferRow(row)));
+
+                    let (end_of_line, _) = display_snapshot.next_line_boundary(Point::new(row, 0));
+
                     let edit = (end_of_line..end_of_line, "\n".to_string() + &indent);
                     if auto_indent_mode == AutoIndentMode::None {
                         plain_edits.push(edit);
@@ -2212,6 +2215,119 @@ mod test {
         cx.set_state("fooˇ\n\nbar", Mode::Normal);
         cx.simulate_keystrokes("j o");
         cx.assert_state("foo\n\nˇ\nbar", Mode::Insert);
+    }
+
+    #[gpui::test]
+    async fn test_o_on_folded_lines(cx: &mut gpui::TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+
+        cx.set_state(
+            indoc::indoc! {"
+                fn foo() ˇ{
+                    bar();
+                }
+            "},
+            Mode::Normal,
+        );
+
+        cx.update_editor(|editor, window, cx| {
+            editor.fold(&editor::actions::Fold, window, cx);
+        });
+
+        assert_eq!(
+            cx.display_text(),
+            indoc::indoc! {"
+                fn foo() {⋯}
+            "}
+        );
+
+        cx.simulate_keystrokes("o");
+
+        // Checking mode
+        cx.assert_state("fn foo() {\n    bar();\n}\nˇ\n", Mode::Insert);
+
+        assert_eq!(
+            cx.display_text(),
+            indoc::indoc! {"
+                fn foo() {⋯}
+
+            "}
+        );
+
+        // Testing `o` on chained folded lines
+        cx.set_state(
+            indoc::indoc! {"
+                let result = valuesˇ
+                    .into_iter()
+                    .map(|value| value + 1)
+                    .collect();
+            "},
+            Mode::Normal,
+        );
+
+        cx.update_editor(|editor, window, cx| {
+            editor.fold(&editor::actions::Fold, window, cx);
+        });
+
+        assert_eq!(
+            cx.display_text(),
+            indoc::indoc! {"
+                let result = values⋯
+            "}
+        );
+
+        cx.simulate_keystrokes("o");
+
+        assert_eq!(
+            cx.display_text(),
+            indoc::indoc! {"
+                let result = values⋯
+
+            "}
+        );
+
+        // Testing `o` on non chained lines
+        cx.set_state(
+            indoc::indoc! {"
+                let result = valuesˇ
+                    .into_iter()
+                    .map(|value| value + 1)
+                    .collect();
+            "},
+            Mode::Normal,
+        );
+
+        cx.simulate_keystrokes("o");
+
+        assert_eq!(
+            cx.display_text(),
+            "let result = values\n    \n    .into_iter()\n    .map(|value| value + 1)\n    .collect();\n"
+        );
+
+        // Checking wrapped lines
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.all_languages.defaults.soft_wrap =
+                    Some(language::language_settings::SoftWrap::Bounded);
+                settings
+                    .project
+                    .all_languages
+                    .defaults
+                    .preferred_line_length = Some(12);
+            });
+        });
+
+        cx.set_state(
+            "let result = ˇa_very_long_expression + another_expression;",
+            Mode::Normal,
+        );
+
+        cx.simulate_keystrokes("o");
+
+        cx.assert_state(
+            "let result = a_very_long_expression + another_expression;\nˇ",
+            Mode::Insert,
+        );
     }
 
     #[gpui::test]
