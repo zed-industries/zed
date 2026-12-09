@@ -4,7 +4,8 @@ use collections::HashMap;
 use gpui::AsyncApp;
 use language::{LanguageName, LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain};
 use lsp::{LanguageServerBinary, LanguageServerName, Uri};
-use node_runtime::{NodeRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
 use project::lsp_store::language_server_settings;
 use semver::Version;
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ fn server_binary_arguments(server_path: &Path) -> Vec<OsString> {
 }
 
 pub struct TailwindLspAdapter {
-    node: NodeRuntime,
+    node: gpui::Entity<ManagedResourceStore>,
 }
 
 impl TailwindLspAdapter {
@@ -35,7 +36,7 @@ impl TailwindLspAdapter {
         LanguageServerName::new_static("tailwindcss-language-server");
     const PACKAGE_NAME: &str = "@tailwindcss/language-server";
 
-    pub fn new(node: NodeRuntime) -> Self {
+    pub fn new(node: gpui::Entity<ManagedResourceStore>) -> Self {
         TailwindLspAdapter { node }
     }
 }
@@ -45,11 +46,11 @@ impl LspInstaller for TailwindLspAdapter {
 
     async fn fetch_latest_server_version(
         &self,
-        _: &Arc<dyn LspAdapterDelegate>,
+        delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
-        _: &mut AsyncApp,
+        cx: &mut AsyncApp,
     ) -> Result<Self::BinaryVersion> {
-        self.node
+        crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx.clone())
             .npm_package_latest_version(Self::PACKAGE_NAME)
             .await
     }
@@ -74,9 +75,10 @@ impl LspInstaller for TailwindLspAdapter {
         &self,
         _latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
-        let node = self.node.clone();
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
 
         async move {
             let server_path = container_dir.join(SERVER_PATH);
@@ -96,9 +98,10 @@ impl LspInstaller for TailwindLspAdapter {
         &self,
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
-        _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<LanguageServerBinary>> + use<> {
-        let node = self.node.clone();
+        delegate: &Arc<dyn LspAdapterDelegate>,
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let version = version.clone();
         let container_dir = container_dir.clone();
 
@@ -112,16 +115,16 @@ impl LspInstaller for TailwindLspAdapter {
                     &container_dir,
                     VersionStrategy::Latest(&version),
                 )
-                .await;
+                .await?;
 
             if should_install_language_server {
-                None
+                Ok(None)
             } else {
-                Some(LanguageServerBinary {
-                    path: node.binary_path().await.ok()?,
+                Ok(Some(LanguageServerBinary {
+                    path: node.binary_path().await?,
                     env: None,
                     arguments: server_binary_arguments(&server_path),
-                })
+                }))
             }
         }
     }
@@ -129,9 +132,14 @@ impl LspInstaller for TailwindLspAdapter {
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
-        _: &dyn LspAdapterDelegate,
+        delegate: &dyn LspAdapterDelegate,
+        cx: AsyncApp,
     ) -> Option<LanguageServerBinary> {
-        get_cached_server_binary(container_dir, &self.node).await
+        get_cached_server_binary(
+            container_dir,
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
+        )
+        .await
     }
 }
 
@@ -163,6 +171,10 @@ impl LspAdapter for TailwindLspAdapter {
                 .and_then(|s| s.settings.clone())
                 .unwrap_or_default()
         });
+
+        if !tailwind_user_settings.is_object() {
+            tailwind_user_settings = json!({});
+        }
 
         if tailwind_user_settings.get("emmetCompletions").is_none() {
             tailwind_user_settings["emmetCompletions"] = Value::Bool(true);
@@ -214,7 +226,7 @@ impl LspAdapter for TailwindLspAdapter {
 
 async fn get_cached_server_binary(
     container_dir: PathBuf,
-    node: &NodeRuntime,
+    node: &crate::npm::NpmInstaller,
 ) -> Option<LanguageServerBinary> {
     maybe!(async {
         let server_path = container_dir.join(SERVER_PATH);
@@ -230,4 +242,74 @@ async fn get_cached_server_binary(
     })
     .await
     .log_err()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs::FakeFs;
+    use gpui::{AppContext as _, TestAppContext, UpdateGlobal};
+    use project::{Project, lsp_store::LocalLspAdapterDelegate};
+    use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
+    use std::path::Path;
+    use util::{path, rel_path::RelPath};
+
+    #[gpui::test]
+    async fn test_workspace_configuration_defaults(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        fs.insert_tree(root, json!({"index.html": ""})).await;
+        let project = Project::test(fs, [root], cx).await;
+        let (worktree_id, delegate) = project.update(cx, |project, cx| {
+            let worktree = project.worktrees(cx).next().expect("test worktree");
+            let worktree_id = worktree.read(cx).id();
+            let delegate: Arc<dyn LspAdapterDelegate> =
+                project.lsp_store().update(cx, |store, cx| {
+                    LocalLspAdapterDelegate::from_local_lsp(
+                        store.as_local().expect("local test project"),
+                        &worktree,
+                        cx,
+                    )
+                });
+            (worktree_id, delegate)
+        });
+        let adapter = Arc::new(TailwindLspAdapter::new(
+            cx.new(|_| ManagedResourceStore::default()),
+        ));
+
+        for (settings, expected_emmet) in [
+            (json!(false), true),
+            (json!([]), true),
+            (json!({"emmetCompletions": false}), false),
+        ] {
+            let contents =
+                json!({"lsp": {"tailwindcss-language-server": {"settings": settings}}}).to_string();
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store
+                        .set_local_settings(
+                            worktree_id,
+                            LocalSettingsPath::InWorktree(RelPath::empty().into()),
+                            LocalSettingsKind::Settings,
+                            Some(&contents),
+                            cx,
+                        )
+                        .expect("valid local settings");
+                });
+            });
+
+            let config = adapter
+                .clone()
+                .workspace_configuration(&delegate, None, None, &mut cx.to_async())
+                .await
+                .expect("Tailwind workspace configuration");
+            assert_eq!(config["tailwindCSS"]["emmetCompletions"], expected_emmet);
+            assert_eq!(config["tailwindCSS"]["includeLanguages"]["html"], "html");
+        }
+    }
 }

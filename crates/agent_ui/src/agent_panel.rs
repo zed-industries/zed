@@ -4117,13 +4117,6 @@ impl AgentPanel {
         }
     }
 
-    pub fn visible_terminal_view(&self) -> Option<&Entity<TerminalView>> {
-        match self.visible_surface() {
-            VisibleSurface::Terminal(terminal_view) => Some(terminal_view),
-            _ => None,
-        }
-    }
-
     fn toggle_terminal_thread_search(
         &mut self,
         _: &crate::ToggleSearch,
@@ -6390,7 +6383,7 @@ impl AgentPanel {
         }
 
         let has_configured_non_zed_providers = LanguageModelRegistry::read_global(cx)
-            .visible_providers()
+            .providers()
             .iter()
             .any(|provider| {
                 provider.is_authenticated(cx)

@@ -1,5 +1,9 @@
 use crate::{AcpThread, ElicitationStore, ReceiptSubmission};
-use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
+use agent_client_protocol::{
+    schema::{MaybeUndefined, ProtocolVersion},
+    v1::schema as acp_v1,
+    v2::schema as acp_v2,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use collections::{HashMap, HashSet, IndexMap};
@@ -101,6 +105,14 @@ pub enum AgentDescriptionFormat {
 
 pub trait AgentConnection {
     fn agent_id(&self) -> AgentId;
+
+    fn agent_display_name(&self) -> Option<&str> {
+        None
+    }
+
+    fn protocol_version(&self) -> Option<ProtocolVersion> {
+        None
+    }
 
     fn telemetry_id(&self) -> SharedString;
 
