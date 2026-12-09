@@ -5,11 +5,11 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use guppy::graph::{ExternalSource, PackageGraph, PackageMetadata};
+use guppy::graph::{PackageGraph, PackageMetadata};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    publish_plan::{PublishPlanEntry, Repository},
+    publish_plan::PublishPlanEntry,
     registry::{CheckedCrate, PublishState},
 };
 use crate::tasks::workflows::GitSha;
@@ -36,7 +36,7 @@ pub(super) struct CrateRelease {
     pub(super) original_name: String,
     pub(super) name: String,
     pub(super) manifest: PathBuf,
-    first_publish: bool,
+    pub(super) first_publish: bool,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -129,7 +129,12 @@ pub(super) fn build(
     for (entry, checked) in plan.iter().zip(checked) {
         let (name, first_publish) = match &checked.state {
             PublishState::NotPublished { target_crate_name } => (target_crate_name, true),
-            PublishState::ReadyForUpdate => (&checked.name, false),
+            PublishState::ReadyForUpdate
+            | PublishState::RequiresCratesIoUpdates {
+                missing_workflow: false,
+                enable_trusted_only: false,
+                ..
+            } => (&checked.name, false),
             PublishState::RequiresCratesIoUpdates { .. } => anyhow::bail!(
                 "{} is not ready for trusted publishing: {:?}. Run `gpui plan --update-registry` to configure it.",
                 checked.name,
@@ -161,36 +166,11 @@ pub(super) fn build(
         targets.insert(entry.package.id(), (repository, name));
     }
 
-    for package in graph.packages() {
-        let repository = if package.in_workspace() {
-            Repository::Workspace
-        } else if let Some(ExternalSource::Git {
-            repository,
-            resolved,
-            ..
-        }) = package.source().parse_external()
-        {
-            match Repository::fork(repository, resolved) {
-                Ok(repository) => repository,
-                Err(_) => continue,
-            }
-        } else {
-            continue;
-        };
-        let repository_name = repository.name();
-        let destination = repositories
-            .values()
-            .find(|group| {
-                group.upstream.as_deref().unwrap_or(&group.repository) == repository_name
-                    && repository.revision(sha).as_ref() == group.revision
-            })
-            .map(|group| group.repository.clone());
-        let Some(group) = destination
-            .as_ref()
-            .and_then(|destination| repositories.get_mut(destination))
-        else {
-            continue;
-        };
+    for entry in plan {
+        let package = entry.package;
+        let group = repositories
+            .get_mut(&entry.repository.name())
+            .context("missing release repository")?;
         for link in package.direct_links() {
             let dependency = link.to();
             let Some((target_repository, name)) = targets.get(dependency.id()) else {
@@ -198,6 +178,9 @@ pub(super) fn build(
             };
             let same_repository = *target_repository == group.repository;
             if !same_repository {
+                if link.dev_only() {
+                    continue;
+                }
                 group.prerequisites.insert(target_repository.clone());
             }
             let edits = group

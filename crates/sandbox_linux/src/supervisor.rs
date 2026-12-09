@@ -15,7 +15,8 @@
 //! The process exits when Zed shuts down the control socket. Listeners close
 //! with it, after which every trapped syscall fails with `ENOSYS`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -31,7 +32,7 @@ use crate::policy::{HandlerId, Permission, RequestedAccess, WireAccess, WirePoli
 use crate::process::ProcessTree;
 use crate::protocol::{
     AttachInfo, Denial, OpenFile, PromptId, PromptRequest, Request, Response, SandboxId,
-    SupervisorMessage, ZedMessage, receive_message, send_message,
+    SupervisorMessage, TerminalIdentity, ZedMessage, receive_message, send_message,
 };
 use crate::sys;
 
@@ -46,6 +47,9 @@ const SPARE_RECEIVERS: usize = 2;
 // From <linux/seccomp.h>.
 const SECCOMP_IOCTL_NOTIF_SET_FLAGS: libc::c_ulong = 0x4008_2104;
 const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: libc::c_ulong = 1;
+// From <asm-generic/ioctls.h> (`_IOR('T', 0x30, unsigned int)`): the pty
+// index of a `/dev/ptmx` master.
+const TIOCGPTN: libc::c_ulong = 0x8004_5430;
 
 pub(crate) struct SandboxState {
     pub id: SandboxId,
@@ -83,7 +87,43 @@ pub(crate) struct Execution {
     pub network: Network,
     /// The root of its mount namespace, once opened.
     pub root: OnceLock<OwnedFd>,
+    /// The terminal on the command's standard input, if it has one.
+    given_terminal: OnceLock<Option<TerminalIdentity>>,
+    /// The ptys this execution created through `/dev/ptmx`, by device and
+    /// inode. Bounded by the pty capacity of the devpts instance.
+    created_terminals: Mutex<HashSet<(u64, u64)>>,
     receivers: Receivers,
+}
+
+impl Execution {
+    /// Whether `stat` is a terminal this execution owns: the one its command
+    /// was given on standard input, or a pty it created through `/dev/ptmx`.
+    /// Owned by device *and* inode: a freed pty's index can be reused, its
+    /// inode can't.
+    pub fn owns_terminal(&self, stat: &libc::stat) -> bool {
+        let identity = (stat.st_rdev, stat.st_ino);
+        match self.given_terminal.get() {
+            Some(Some(terminal)) if (terminal.device, terminal.inode) == identity => true,
+            _ => net::lock(&self.created_terminals).contains(&identity),
+        }
+    }
+
+    /// Record the pty `master` created, so the slave it hands out is this
+    /// execution's own terminal when the command opens it by path.
+    pub fn record_created_terminal(&self, master: BorrowedFd<'_>) -> io::Result<()> {
+        let mut index: libc::c_uint = 0;
+        // SAFETY: ioctl filling in an unsigned int we own.
+        sys::cvt(unsafe {
+            libc::ioctl(master.as_raw_fd(), TIOCGPTN as _, &mut index) as libc::c_int
+        })?;
+        let slave = sys::open(
+            Path::new(&format!("/dev/pts/{index}")),
+            libc::O_PATH | libc::O_NOFOLLOW,
+        )?;
+        let stat = sys::fstat(slave.as_fd())?;
+        net::lock(&self.created_terminals).insert((stat.st_rdev, stat.st_ino));
+        Ok(())
+    }
 }
 
 /// The threads answering one execution's notifications, as leader and
@@ -497,6 +537,8 @@ impl Supervisor {
                             // on the attach socket.
                             network: Network::new(socket),
                             root: OnceLock::new(),
+                            given_terminal: OnceLock::from(info.given_terminal),
+                            created_terminals: Mutex::new(HashSet::new()),
                             receivers: Receivers::default(),
                         });
                         start_receiver(&self.shared, &execution);

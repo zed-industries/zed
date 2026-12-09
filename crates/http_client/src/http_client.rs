@@ -48,6 +48,9 @@ pub trait HttpRequestExt {
     fn follow_redirects(self, follow: RedirectPolicy) -> Self;
 
     /// Sets a deadline for the complete HTTP request, including its response body.
+    ///
+    /// The deadline is measured from when the client starts the request, so time
+    /// the request spends waiting to be started is not counted.
     fn timeout(self, timeout: Duration) -> Self;
 }
 

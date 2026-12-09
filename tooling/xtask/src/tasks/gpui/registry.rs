@@ -17,6 +17,7 @@ const REQUIRED_OWNERS: &[OwnerLogin] = &[
     OwnerLogin::CratesIoUser(Cow::Borrowed("maxbrunsfeld")),
     OwnerLogin::CratesIoUser(Cow::Borrowed("mikayla-maki")),
     OwnerLogin::CratesIoUser(Cow::Borrowed("MrSubidubi")),
+    OwnerLogin::CratesIoUser(Cow::Borrowed("Veykril")),
     OwnerLogin::GitHubTeam {
         organization: Cow::Borrowed("zed-industries"),
         team: Cow::Borrowed("crates-io"),
@@ -51,20 +52,44 @@ pub enum PublishState {
 
 pub struct CheckedCrate {
     pub name: CrateName,
+    pub version: Option<semver::Version>,
     pub state: PublishState,
 }
 
 pub(super) async fn next_version(
     client: &dyn CratesIoClient,
     bump: ReleaseBump,
+    plan: &[PublishPlanEntry<'_>],
+    checked: &[CheckedCrate],
 ) -> Result<semver::Version> {
-    let current = client
+    let details = client
         .get_crate(&CrateName::new("gpui"))
         .await
-        .context("failed to fetch the current GPUI version")?
-        .krate
-        .default_version
-        .context("gpui has no default version on crates.io")?;
+        .context("failed to fetch the current GPUI version")?;
+    let current = details
+        .versions
+        .iter()
+        .map(|version| &version.num)
+        .chain(details.krate.default_version.iter())
+        .max()
+        .context("gpui has no versions on crates.io")?;
+    if details.krate.default_version.as_ref() == Some(current)
+        && let Some(gpui_index) = plan
+            .iter()
+            .position(|entry| entry.package.in_workspace() && entry.package.name() == "gpui")
+        && plan[gpui_index + 1..]
+            .iter()
+            .zip(&checked[gpui_index + 1..])
+            .any(|(entry, krate)| {
+                entry.package.in_workspace()
+                    && krate
+                        .version
+                        .as_ref()
+                        .is_some_and(|version| version < current)
+            })
+    {
+        return Ok(current.clone());
+    }
     let increment = |component: u64| component.checked_add(1).context("GPUI version overflow");
     let (major, minor, patch) = match bump {
         ReleaseBump::Major => (increment(current.major)?, 0, 0),
@@ -127,6 +152,7 @@ async fn check_crates(
             PublishTarget::NewCrate(target_crate_name) => {
                 checked.push(CheckedCrate {
                     name,
+                    version: None,
                     state: PublishState::NotPublished { target_crate_name },
                 });
                 continue;
@@ -134,6 +160,7 @@ async fn check_crates(
             PublishTarget::ExistingCrate { krate, owners } => (krate, owners),
         };
         let name = krate.name.clone();
+        let version = krate.default_version.clone();
         let missing_owners: Vec<_> = REQUIRED_OWNERS
             .iter()
             .filter(|required| !owners.iter().any(|owner| owner_matches(required, owner)))
@@ -159,7 +186,11 @@ async fn check_crates(
                 enable_trusted_only: !krate.trustpub_only,
             }
         };
-        checked.push(CheckedCrate { name, state });
+        checked.push(CheckedCrate {
+            name,
+            version,
+            state,
+        });
     }
     let mut targets = BTreeSet::new();
     for krate in &checked {
@@ -314,11 +345,11 @@ mod tests {
                 missing_owners,
                 missing_workflow: false,
                 enable_trusted_only: false,
-            } if missing_owners.len() == 3
+            } if missing_owners.len() == 4
         ));
         update_crates(client.as_ref(), &checked).await?;
         assert_eq!(client.list_github_configs(&name).await?.len(), 1);
-        assert_eq!(client.invited_owners(&name)?.len(), 3);
+        assert_eq!(client.invited_owners(&name)?.len(), 4);
         Ok(())
     }
 
@@ -337,7 +368,7 @@ mod tests {
             assert!(
                 matches!(&checked[0].state, PublishState::RequiresCratesIoUpdates {
                 missing_owners, missing_workflow: true, enable_trusted_only: true,
-            } if missing_owners.len() == 3)
+            } if missing_owners.len() == 4)
             );
             update_crates(client.as_ref(), &checked).await?;
             assert!(client.get_crate(&name).await?.krate.trustpub_only);

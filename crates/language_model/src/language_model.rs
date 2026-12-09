@@ -147,6 +147,11 @@ pub struct LanguageModel {
     pub prompt_compaction_strategy: PromptCompactionStrategy,
     pub supports_images: bool,
     pub supports_tools: bool,
+    /// Whether the provider's request conversion acts on
+    /// `LanguageModelToolLoading` and `LanguageModelToolResult::loaded_tools`,
+    /// loading deferred tools without changing the cached prompt prefix.
+    /// Callers check it before deferring tools; the conversions do not.
+    pub supports_tool_search: bool,
     pub tool_choice_support: LanguageModelToolChoiceSupport,
     /// Whether this model or provider supports streaming tool calls.
     pub supports_streaming_tools: bool,
@@ -233,6 +238,7 @@ impl LanguageModel {
             prompt_compaction_strategy: PromptCompactionStrategy::default(),
             supports_images: false,
             supports_tools: false,
+            supports_tool_search: false,
             tool_choice_support: LanguageModelToolChoiceSupport::default(),
             supports_streaming_tools: false,
             supports_split_token_display: false,
@@ -504,40 +510,6 @@ pub trait LanguageModelClient: 'static {
                 stream,
                 last_token_usage,
             })
-        }
-        .boxed()
-    }
-
-    /// Completes `request` from `model`, resolving to its first complete tool use.
-    fn stream_completion_tool(
-        &self,
-        model: &LanguageModel,
-        request: LanguageModelRequest,
-        cx: &AsyncApp,
-    ) -> BoxFuture<'static, Result<LanguageModelToolUse, LanguageModelCompletionError>> {
-        let future = self.stream_completion(model, request, cx);
-
-        async move {
-            let events = future.await?;
-            let mut events = events.fuse();
-
-            while let Some(event) = events.next().await {
-                match event {
-                    Ok(LanguageModelCompletionEvent::ToolUse(tool_use))
-                        if tool_use.is_input_complete =>
-                    {
-                        return Ok(tool_use);
-                    }
-                    Err(err) => {
-                        return Err(err);
-                    }
-                    _ => {}
-                }
-            }
-
-            Err(LanguageModelCompletionError::Other(anyhow::anyhow!(
-                "Stream ended without receiving a complete tool use"
-            )))
         }
         .boxed()
     }

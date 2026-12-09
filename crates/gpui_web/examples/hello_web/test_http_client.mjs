@@ -128,13 +128,49 @@ try {
             } finally {
                 globalThis.fetch = originalFetch;
             }
-            return { chunksPerResponse: 32768, workerResponses: responses };
+            // Like the browser, this stub only settles a stalled request once its
+            // signal aborts, so the fixture hangs unless the client aborts it.
+            const signals = new Map();
+            globalThis.fetch = request => {
+                const { pathname } = new URL(request.url);
+                const { signal } = request;
+                signals.set(pathname, signal);
+                if (pathname === "/stalled-body") {
+                    return Promise.resolve(new Response(new ReadableStream({
+                        start(controller) {
+                            controller.enqueue(new Uint8Array([1]));
+                            // WebKit fails the body with a generic AbortError, not the signal's reason.
+                            signal.addEventListener("abort", () => controller.error(new DOMException("Fetch is aborted", "AbortError")));
+                        },
+                    })));
+                }
+                return new Promise((_, reject) => {
+                    signal.addEventListener("abort", () => reject(signal.reason));
+                });
+            };
+            try {
+                await fixture.test_fetch_abort(location.origin);
+                const expectedReasons = {
+                    "/stalled-headers": "TimeoutError",
+                    "/stalled-body": "TimeoutError",
+                    "/dropped": "AbortError",
+                };
+                for (const [pathname, reason] of Object.entries(expectedReasons)) {
+                    check(signals.get(pathname)?.reason?.name === reason, pathname + " must be aborted with " + reason);
+                }
+                check(!signals.has("/dropped-before-fetch"), "A request dropped before it starts must not reach Fetch");
+            } finally {
+                globalThis.fetch = originalFetch;
+            }
+            return { chunksPerResponse: 32768, workerResponses: responses, abortedRequests: signals.size };
         })()`,
     });
     assert.equal(result.exceptionDetails, undefined, JSON.stringify(result.exceptionDetails));
     assert.deepEqual(errors, [], JSON.stringify(errors));
     assert.equal(result.result.value.workerResponses, 8);
+    assert.equal(result.result.value.abortedRequests, 3);
     console.log("PASS: Fetch response-body contention between browser main thread and workers", result.result.value);
+    console.log("PASS: Fetch timeouts and dropped requests abort the browser request");
 } finally {
     socket?.close();
     browser.kill();
