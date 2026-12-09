@@ -1810,7 +1810,6 @@ async fn test_symlinked_file_outside_worktree_follows_replaced_target(cx: &mut T
     fs.create_symlink("/root/project/note.md".as_ref(), "../real/note.md".into())
         .await
         .unwrap();
-    // A second symlink to the same target.
     fs.create_symlink(
         "/root/project/docs/alias.md".as_ref(),
         "../../real/note.md".into(),
@@ -1847,9 +1846,6 @@ async fn test_symlinked_file_outside_worktree_follows_replaced_target(cx: &mut T
         );
     }
 
-    // Replace the target the way editors and tools save atomically: write a
-    // temporary file next to it, then rename it over the target. Do it twice,
-    // so the watch has to survive a replacement.
     for contents in ["v2", "v3"] {
         let previous = entry_for("note.md", cx);
         fs.insert_file("/root/real/note.tmp", contents.as_bytes().to_vec())
@@ -1890,8 +1886,6 @@ async fn test_symlinked_file_outside_worktree_follows_replaced_target(cx: &mut T
         }
     }
 
-    // Point the symlink somewhere else. It follows the new target, and later
-    // changes to the old target don't affect it.
     fs.remove_file(Path::new("/root/project/note.md"), Default::default())
         .await
         .unwrap();
@@ -2052,7 +2046,6 @@ async fn test_symlinked_file_outside_worktree_follows_replaced_intermediate_link
         Some(Path::new(path!("/root/real/v1")))
     );
 
-    // Replace the intermediate link with a regular file.
     fs.insert_file(path!("/root/real/note.tmp"), b"v2".to_vec())
         .await;
     fs.rename(
@@ -2261,7 +2254,8 @@ async fn test_symlinked_file_outside_worktree_releases_watch_with_last_symlink(
     cx.run_until_parked();
 
     let target = PathBuf::from(path!("/work/real/note"));
-    assert!(fs.registered_watch_paths().contains(&target));
+    let target_dir = PathBuf::from(path!("/work/real"));
+    assert!(fs.registered_watch_paths().contains(&target_dir));
 
     fs.remove_file(Path::new(path!("/work/project/first")), Default::default())
         .await
@@ -2272,12 +2266,8 @@ async fn test_symlinked_file_outside_worktree_releases_watch_with_last_symlink(
         })
     })
     .await;
-    assert!(
-        fs.registered_watch_paths().contains(&target),
-        "the target is still watched while another symlink points at it"
-    );
+    assert!(fs.registered_watch_paths().contains(&target_dir));
 
-    // The remaining symlink still follows its target.
     fs.write(&target, b"note 2").await.unwrap();
     wait_for_condition(cx, |cx| {
         tree.read_with(cx, |tree, _| {
@@ -2295,15 +2285,12 @@ async fn test_symlinked_file_outside_worktree_releases_watch_with_last_symlink(
         })
     })
     .await;
-    assert!(
-        !fs.registered_watch_paths().contains(&target),
-        "the target is no longer watched once its last symlink is gone"
-    );
+    assert!(!fs.registered_watch_paths().contains(&target_dir));
 }
 
 #[cfg(target_os = "linux")]
 #[gpui::test]
-async fn test_real_fs_symlinked_file_outside_worktree_rearms_watch_on_new_inode(
+async fn test_real_fs_symlinked_file_outside_worktree_follows_hard_linked_target(
     cx: &mut TestAppContext,
 ) {
     use std::os::unix::fs::MetadataExt as _;
@@ -2338,8 +2325,6 @@ async fn test_real_fs_symlinked_file_outside_worktree_rearms_watch_on_new_inode(
     tree.flush_fs_events(cx).await;
 
     let target = temp_root.path().join("real/note.md");
-    // A backup hard link keeps the old inode alive, so replacing the target
-    // only delivers IN_ATTRIB to the watch on the old inode.
     std::fs::hard_link(&target, temp_root.path().join("real/note.md.bak")).unwrap();
     let temp = temp_root.path().join("real/note.tmp");
     std::fs::write(&temp, "v2").unwrap();
@@ -2352,7 +2337,6 @@ async fn test_real_fs_symlinked_file_outside_worktree_rearms_watch_on_new_inode(
     })
     .await;
 
-    // A later in-place write to the replacement must still be seen.
     std::fs::write(&target, "a longer v3").unwrap();
     wait_for_real_fs_condition(cx, |cx| {
         tree.read_with(cx, |tree, _| {
@@ -2362,7 +2346,7 @@ async fn test_real_fs_symlinked_file_outside_worktree_rearms_watch_on_new_inode(
     .await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[gpui::test]
 async fn test_real_fs_symlinked_file_outside_worktree_follows_replaced_intermediate_link(
     cx: &mut TestAppContext,
@@ -2411,7 +2395,409 @@ async fn test_real_fs_symlinked_file_outside_worktree_follows_replaced_intermedi
     .await;
 }
 
+#[gpui::test]
+async fn test_symlinked_file_outside_worktree_survives_target_recreation(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "project": {
+                "a.txt": "",
+            },
+            "real": {
+                "note.md": "v1",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(
+        path!("/root/project/note.md").as_ref(),
+        "../real/note.md".into(),
+    )
+    .await
+    .unwrap();
+
+    let tree = Worktree::local(
+        Path::new(path!("/root/project")),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+
+    fs.remove_file(Path::new(path!("/root/real/note.md")), Default::default())
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    fs.insert_file(path!("/root/real/note.md"), b"v2 recreated".to_vec())
+        .await;
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("note.md"))
+                .is_some_and(|entry| entry.size == 12)
+        })
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn test_symlinked_file_outside_worktree_keeps_watch_shared_with_removed_directory_symlink(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "project": {
+                "a.txt": "",
+            },
+            "outside": {},
+            "other": {
+                "v1": "1",
+                "v2": "22",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(
+        path!("/root/outside/link").as_ref(),
+        path!("/root/other/v1").into(),
+    )
+    .await
+    .unwrap();
+    fs.create_symlink(
+        path!("/root/project/directory").as_ref(),
+        path!("/root/outside").into(),
+    )
+    .await
+    .unwrap();
+    fs.create_symlink(
+        path!("/root/project/alias").as_ref(),
+        path!("/root/outside/link").into(),
+    )
+    .await
+    .unwrap();
+
+    let tree = Worktree::local(
+        Path::new(path!("/root/project")),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.read_with(cx, |tree, _| {
+        tree.as_local()
+            .unwrap()
+            .refresh_entries_for_paths(vec![rel_path("directory").into()])
+    })
+    .recv()
+    .await;
+
+    fs.remove_file(
+        Path::new(path!("/root/project/directory")),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("directory")).is_none()
+        })
+    })
+    .await;
+    assert!(
+        fs.registered_watch_paths()
+            .contains(&PathBuf::from(path!("/root/outside")))
+    );
+
+    fs.remove_file(Path::new(path!("/root/outside/link")), Default::default())
+        .await
+        .unwrap();
+    fs.create_symlink(
+        path!("/root/outside/link").as_ref(),
+        path!("/root/other/v2").into(),
+    )
+    .await
+    .unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("alias"))
+                .is_some_and(|entry| entry.size == 2)
+        })
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn test_symlinked_file_outside_worktree_keeps_git_subdirectory_watches(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "repo": {
+                ".git": {
+                    "refs": {
+                        "heads": {
+                            "main": "sha-1",
+                        },
+                    },
+                },
+                "sub": {
+                    "a.txt": "",
+                },
+            },
+            "other": {
+                "note": "note",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(
+        path!("/root/repo/.git/refs/heads/link").as_ref(),
+        path!("/root/other/note").into(),
+    )
+    .await
+    .unwrap();
+    fs.create_symlink(
+        path!("/root/repo/sub/alias").as_ref(),
+        "../.git/refs/heads/link".into(),
+    )
+    .await
+    .unwrap();
+
+    let tree = Worktree::local(
+        Path::new(path!("/root/repo/sub")),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    cx.run_until_parked();
+    let refs_dir = PathBuf::from(path!("/root/repo/.git/refs/heads"));
+    assert!(fs.registered_watch_paths().contains(&refs_dir));
+
+    fs.remove_file(Path::new(path!("/root/repo/sub/alias")), Default::default())
+        .await
+        .unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("alias")).is_none()
+        })
+    })
+    .await;
+    assert!(fs.registered_watch_paths().contains(&refs_dir));
+}
+
+#[gpui::test]
+async fn test_symlinked_file_outside_worktree_follows_retargeted_directory_link(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "project": {
+                "a.txt": "",
+            },
+            "v1": {
+                "note.md": "1",
+            },
+            "v2": {
+                "note.md": "22",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(path!("/root/current").as_ref(), "v1".into())
+        .await
+        .unwrap();
+    fs.create_symlink(
+        path!("/root/project/alias.md").as_ref(),
+        "../current/note.md".into(),
+    )
+    .await
+    .unwrap();
+
+    let tree = Worktree::local(
+        Path::new(path!("/root/project")),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+
+    fs.remove_file(Path::new(path!("/root/current")), Default::default())
+        .await
+        .unwrap();
+    fs.create_symlink(path!("/root/current").as_ref(), "v2".into())
+        .await
+        .unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("alias.md"))
+                .is_some_and(|entry| entry.size == 2)
+        })
+    })
+    .await;
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            tree.entry_for_path(rel_path("alias.md"))
+                .unwrap()
+                .canonical_path
+                .as_deref(),
+            Some(Path::new(path!("/root/v2/note.md")))
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_symlinked_file_outside_worktree_refreshes_on_rescan(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "project": {
+                "a.txt": "",
+            },
+            "real": {
+                "note": "1",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(path!("/root/project/alias").as_ref(), "../real/note".into())
+        .await
+        .unwrap();
+
+    let tree = Worktree::local(
+        Path::new(path!("/root/project")),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+
+    fs.pause_events();
+    fs.write(Path::new(path!("/root/real/note")), b"22")
+        .await
+        .unwrap();
+    fs.simulate_watcher_overflow(path!("/root/real"));
+    fs.unpause_events_and_flush();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("alias")).unwrap().size == 2
+        })
+    })
+    .await;
+}
+
 #[cfg(target_os = "linux")]
+#[gpui::test]
+async fn test_real_fs_symlinked_file_outside_worktrees_follows_hard_linked_target(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    init_test(cx);
+
+    let temp_root = TempTree::new(json!({
+        "first": {
+            "a.txt": "",
+        },
+        "second": {
+            "a.txt": "",
+        },
+        "real": {
+            "note.md": "v1",
+        },
+    }));
+    let fs = RealFs::new(None, cx.executor());
+    let mut trees = Vec::new();
+    for project in ["first", "second"] {
+        std::os::unix::fs::symlink(
+            "../real/note.md",
+            temp_root.path().join(project).join("note.md"),
+        )
+        .unwrap();
+        let tree = Worktree::local(
+            temp_root.path().join(project).as_path(),
+            true,
+            fs.clone(),
+            Default::default(),
+            true,
+            WorktreeId::from_proto(0),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+            .await;
+        tree.flush_fs_events(cx).await;
+        trees.push(tree);
+    }
+
+    let target = temp_root.path().join("real/note.md");
+    std::fs::hard_link(&target, temp_root.path().join("real/note.md.bak")).unwrap();
+    let temp = temp_root.path().join("real/note.tmp");
+    std::fs::write(&temp, "version 2").unwrap();
+    std::fs::rename(&temp, &target).unwrap();
+    for tree in &trees {
+        wait_for_real_fs_condition(cx, |cx| {
+            tree.read_with(cx, |tree, _| {
+                tree.entry_for_path(rel_path("note.md")).unwrap().size == 9
+            })
+        })
+        .await;
+    }
+    std::fs::write(&target, "a longer v3").unwrap();
+    for tree in &trees {
+        wait_for_real_fs_condition(cx, |cx| {
+            tree.read_with(cx, |tree, _| {
+                tree.entry_for_path(rel_path("note.md")).unwrap().size == 11
+            })
+        })
+        .await;
+    }
+}
+
+#[cfg(unix)]
 async fn wait_for_real_fs_condition(
     cx: &mut TestAppContext,
     mut condition: impl FnMut(&mut TestAppContext) -> bool,
