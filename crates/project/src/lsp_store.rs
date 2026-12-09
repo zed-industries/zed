@@ -29,7 +29,7 @@ use self::code_lens::CodeLensData;
 use self::document_colors::DocumentColorData;
 use self::document_links::DocumentLinksData;
 use self::document_symbols::DocumentSymbolsData;
-use self::dynamic_registration::DynamicRegistrations;
+use self::dynamic_registration::{DynamicRegistrations, register_server_capabilities};
 use self::inlay_hints::BufferInlayHints;
 use crate::{
     CodeAction, Completion, CompletionDisplayOptions, CompletionResponse, CompletionSource,
@@ -64,11 +64,11 @@ use collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
 use futures::{
     AsyncWriteExt, Future, FutureExt, StreamExt,
     channel::oneshot,
-    future::{Shared, join_all},
+    future::{Shared, join_all, try_join_all},
     select, select_biased,
     stream::FuturesUnordered,
 };
-use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobMatcher};
 use gpui::{
     App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, PromptLevel,
     SharedString, Subscription, Task, TaskExt, WeakEntity,
@@ -343,6 +343,663 @@ fn path_with_slashes(path: &str, path_style: PathStyle) -> String {
         PathStyle::Windows => path.replace('\\', "/"),
         PathStyle::Unix => path.to_string(),
     }
+}
+
+pub fn glob_literal_prefix(glob: &Path) -> PathBuf {
+    glob.components()
+        .take_while(|component| match component {
+            path::Component::Normal(part) => !part
+                .to_string_lossy()
+                .contains(['*', '?', '{', '}', '[', ']', '\\']),
+            _ => true,
+        })
+        .collect()
+}
+
+fn parse_watch_glob(pattern: &Path) -> Option<Glob> {
+    GlobBuilder::new(&pattern.to_string_lossy())
+        .literal_separator(true)
+        .build()
+        .log_err()
+}
+
+// TODO: Use a globset API for the separator bound if one becomes available.
+fn max_glob_separators(glob: &Glob) -> Option<usize> {
+    use regex_syntax::hir::{Class, Hir, HirKind};
+
+    fn max_separators(hir: &Hir) -> Option<usize> {
+        match hir.kind() {
+            HirKind::Empty | HirKind::Look(_) => Some(0),
+            HirKind::Literal(literal) => {
+                Some(literal.0.iter().filter(|&&byte| byte == b'/').count())
+            }
+            HirKind::Class(Class::Bytes(class)) => Some(usize::from(
+                class
+                    .iter()
+                    .any(|range| range.start() <= b'/' && b'/' <= range.end()),
+            )),
+            HirKind::Class(Class::Unicode(class)) => Some(usize::from(
+                class
+                    .iter()
+                    .any(|range| range.start() <= '/' && '/' <= range.end()),
+            )),
+            HirKind::Capture(capture) => max_separators(&capture.sub),
+            HirKind::Concat(parts) => parts.iter().try_fold(0usize, |total, part| {
+                total.checked_add(max_separators(part)?)
+            }),
+            HirKind::Alternation(parts) => parts
+                .iter()
+                .try_fold(0, |maximum, part| Some(maximum.max(max_separators(part)?))),
+            HirKind::Repetition(repetition) => match max_separators(&repetition.sub)? {
+                0 => Some(0),
+                count => count.checked_mul(usize::try_from(repetition.max?).ok()?),
+            },
+        }
+    }
+
+    let hir = regex_syntax::ParserBuilder::new()
+        .utf8(false)
+        .dot_matches_new_line(true)
+        .build()
+        .parse(glob.regex())
+        .log_err()?;
+    max_separators(&hir)
+}
+
+fn infer_watch_scope(pattern: &Path, prefix: &Path, glob: &Glob) -> WatchScope {
+    let Ok(suffix) = pattern.strip_prefix(prefix) else {
+        return WatchScope::Unbounded;
+    };
+    let suffix = suffix.as_os_str().as_encoded_bytes();
+    if suffix.is_empty() {
+        return WatchScope::UpTo(0);
+    }
+
+    // Analyze the complete regex: removing the prefix can change how globset
+    // interprets `**`. Match `strip_prefix`'s trailing normalization so we can
+    // count the original separators before the suffix, including redundant ones.
+    pattern
+        .components()
+        .as_path()
+        .as_os_str()
+        .as_encoded_bytes()
+        .strip_suffix(suffix)
+        .and_then(|literal_prefix| {
+            let prefix_separators = literal_prefix
+                .iter()
+                .filter(|&&byte| path::is_separator(char::from(byte)))
+                .count();
+            max_glob_separators(glob)?
+                .checked_sub(prefix_separators)?
+                .checked_add(1)
+        })
+        .map_or(WatchScope::Unbounded, WatchScope::UpTo)
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WatchCoverage {
+    root: Arc<Path>,
+    scope: WatchScope,
+}
+
+impl WatchCoverage {
+    fn scope_at(root: &Path, scope: WatchScope, path: &Path) -> Option<WatchScope> {
+        let relative = path.strip_prefix(root).ok()?;
+        match scope {
+            WatchScope::UpTo(maximum) => maximum
+                .checked_sub(relative.components().count())
+                .map(WatchScope::UpTo),
+            WatchScope::Unbounded => Some(WatchScope::Unbounded),
+        }
+    }
+
+    fn covers(
+        source_root: &Path,
+        source_scope: WatchScope,
+        requested_root: &Path,
+        requested_scope: WatchScope,
+    ) -> bool {
+        match Self::scope_at(source_root, source_scope, requested_root) {
+            Some(WatchScope::Unbounded) => true,
+            Some(remaining) => match requested_scope {
+                WatchScope::UpTo(depth) => remaining.includes_depth(depth),
+                WatchScope::Unbounded => false,
+            },
+            None => false,
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        Self::scope_at(&self.root, self.scope, &other.root).is_some()
+            || Self::scope_at(&other.root, other.scope, &self.root).is_some()
+    }
+}
+
+struct WatchRule {
+    source_worktree_id: Option<WorktreeId>,
+    base: Option<Arc<Path>>,
+    glob: GlobMatcher,
+    kinds: lsp::WatchKind,
+}
+
+impl WatchRule {
+    fn matches(&self, path: &Path, kind: lsp::WatchKind) -> bool {
+        if !self.kinds.contains(kind) {
+            return false;
+        }
+        match &self.base {
+            Some(base) => path
+                .strip_prefix(base)
+                .is_ok_and(|path| self.glob.is_match(path)),
+            None => self.glob.is_match(path),
+        }
+    }
+}
+
+fn resolve_watcher_pattern(
+    worktrees: &[Entity<Worktree>],
+    watcher: &FileSystemWatcher,
+    cx: &App,
+) -> Option<Vec<(WatchCoverage, WatchRule)>> {
+    let (pattern, base) = match &watcher.glob_pattern {
+        lsp::GlobPattern::String(pattern) => (SanitizedPath::new(pattern).as_path(), None),
+        lsp::GlobPattern::Relative(relative) => {
+            let base = match &relative.base_uri {
+                lsp::OneOf::Left(workspace_folder) => &workspace_folder.uri,
+                lsp::OneOf::Right(base_uri) => base_uri,
+            }
+            .to_file_path()
+            .ok()?;
+            (Path::new(&relative.pattern), Some(base))
+        }
+    };
+
+    let is_absolute = pattern.is_absolute();
+    if let Some(path) = base.as_deref().or_else(|| is_absolute.then_some(pattern))
+        && worktrees.iter().any(|worktree| {
+            let worktree = worktree.read(cx);
+            worktree.is_remote() && path.starts_with(worktree.abs_path())
+        })
+    {
+        return None;
+    }
+
+    if is_absolute && base.as_ref().is_some_and(|base| !pattern.starts_with(base)) {
+        return None;
+    }
+    // The literal prefix limits the scan, not the match: `src/**` excludes `src` itself.
+    let glob = parse_watch_glob(pattern)?;
+    let prefix = glob_literal_prefix(pattern);
+    let scope = infer_watch_scope(pattern, &prefix, &glob);
+    let glob = glob.compile_matcher();
+    let kinds = watcher.kind.unwrap_or_else(lsp::WatchKind::all);
+    let bind = |root, scope, source_worktree_id, base| {
+        (
+            WatchCoverage { root, scope },
+            WatchRule {
+                source_worktree_id,
+                base,
+                glob: glob.clone(),
+                kinds,
+            },
+        )
+    };
+    let local_worktrees = worktrees
+        .iter()
+        .map(|worktree| worktree.read(cx))
+        .filter(|worktree| worktree.is_local());
+    if !is_absolute && base.is_none() {
+        return Some(
+            local_worktrees
+                .map(|worktree| {
+                    let base = worktree.abs_path();
+                    bind(
+                        base.join(&prefix).into(),
+                        scope,
+                        Some(worktree.id()),
+                        Some(base),
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    let base: Option<Arc<Path>> = base.filter(|_| !is_absolute).map(Into::into);
+    let scan_root = if let Some(base) = &base {
+        base.join(prefix)
+    } else {
+        prefix
+    };
+    if scan_root.parent().is_none() {
+        // A glob such as `/**/*.proto` must not recursively scan the entire volume.
+        Some(
+            local_worktrees
+                .filter_map(|worktree| {
+                    let root = worktree.abs_path();
+                    let scope = WatchCoverage::scope_at(&scan_root, scope, &root)?;
+                    Some(bind(root, scope, Some(worktree.id()), base.clone()))
+                })
+                .collect(),
+        )
+    } else {
+        Some(vec![bind(scan_root.into(), scope, None, base)])
+    }
+}
+
+type WatchStartupReceiver = oneshot::Receiver<Result<(), Arc<anyhow::Error>>>;
+
+enum WatchRegistrationState {
+    Pending {
+        waiter: Option<oneshot::Sender<Result<(), Arc<anyhow::Error>>>>,
+    },
+    Published,
+}
+
+struct WatchRegistration {
+    rules: Vec<WatchRule>,
+    state: WatchRegistrationState,
+}
+
+impl WatchRegistration {
+    fn published_rules(&self) -> Option<&[WatchRule]> {
+        matches!(self.state, WatchRegistrationState::Published).then_some(self.rules.as_slice())
+    }
+
+    fn notify_startup_waiter(&mut self, root: &Path, result: &Result<(), Arc<anyhow::Error>>) {
+        if let WatchRegistrationState::Pending { waiter } = &mut self.state
+            && let Some(waiter) = waiter.take()
+            && waiter.send(result.clone()).is_err()
+        {
+            log::trace!("watch registration request no longer waiting for {root:?}");
+        }
+    }
+}
+
+enum WatchStreamState {
+    Starting,
+    Ready(u64),
+    Failed(Arc<anyhow::Error>),
+}
+
+enum WatchStreamMessage {
+    Started,
+    Events(Vec<PathEvent>),
+    Failed(Arc<anyhow::Error>),
+}
+
+struct WatchStream {
+    state: WatchStreamState,
+    _task: Task<()>,
+}
+
+impl WatchStream {
+    fn spawn(
+        coverage: WatchCoverage,
+        fs: Arc<dyn Fs>,
+        server_id: LanguageServerId,
+        cx: &mut Context<LspStore>,
+    ) -> Self {
+        let task = cx.spawn(async move |lsp_store, cx| {
+            run_watch_stream(lsp_store, server_id, coverage, fs, cx).await;
+        });
+        Self {
+            state: WatchStreamState::Starting,
+            _task: task,
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        matches!(self.state, WatchStreamState::Failed(_))
+    }
+}
+
+#[derive(Default)]
+struct LanguageServerWatchedPaths {
+    registered_roots: HashMap<Arc<Path>, HashMap<WatchScope, HashMap<String, WatchRegistration>>>,
+    streams: HashMap<Arc<Path>, HashMap<WatchScope, WatchStream>>,
+    next_ready_order: u64,
+}
+
+impl LanguageServerWatchedPaths {
+    fn remove_registration(&mut self, registration_id: &str) {
+        self.registered_roots.retain(|_, scopes| {
+            scopes.retain(|_, registrations_by_id| {
+                registrations_by_id.remove(registration_id);
+                !registrations_by_id.is_empty()
+            });
+            !scopes.is_empty()
+        });
+    }
+
+    fn oldest_ready_stream<'a>(
+        streams: &'a HashMap<Arc<Path>, HashMap<WatchScope, WatchStream>>,
+        path: &Path,
+        requested_scope: WatchScope,
+    ) -> Option<(&'a Arc<Path>, WatchScope, u64)> {
+        path.ancestors()
+            .filter_map(|ancestor| streams.get_key_value(ancestor))
+            .flat_map(|(root, scopes)| {
+                scopes
+                    .iter()
+                    .filter_map(move |(&scope, stream)| match stream.state {
+                        WatchStreamState::Ready(order) => Some((root, scope, order)),
+                        _ => None,
+                    })
+            })
+            .filter(|(root, scope, _)| WatchCoverage::covers(root, *scope, path, requested_scope))
+            .min_by_key(|(_, _, order)| *order)
+    }
+
+    fn reconcile_streams(
+        &mut self,
+        fs: &Arc<dyn Fs>,
+        server_id: LanguageServerId,
+        cx: &mut Context<LspStore>,
+    ) {
+        let mut serving_streams = HashSet::default();
+        let mut served_watches = HashMap::default();
+        let mut required_startups = HashSet::default();
+        for (root, scopes) in &self.registered_roots {
+            for &scope in scopes.keys() {
+                let coverage = WatchCoverage {
+                    root: root.clone(),
+                    scope,
+                };
+                if let Some((source_root, source_scope, order)) =
+                    Self::oldest_ready_stream(&self.streams, root, scope)
+                {
+                    serving_streams.insert(WatchCoverage {
+                        root: source_root.clone(),
+                        scope: source_scope,
+                    });
+                    served_watches.insert(coverage, order);
+                    continue;
+                }
+
+                let stream = self.streams.get(root).and_then(|scopes| scopes.get(&scope));
+                if stream.is_some_and(WatchStream::is_failed) {
+                    continue;
+                }
+                // Coalesce unbounded scans at ancestors, but let bounded
+                // registrations start without waiting for a broader scan.
+                if scope == WatchScope::Unbounded
+                    && stream.is_none()
+                    && root.ancestors().skip(1).any(|ancestor| {
+                        self.registered_roots
+                            .get(ancestor)
+                            .is_some_and(|scopes| scopes.contains_key(&scope))
+                            && !self
+                                .streams
+                                .get(ancestor)
+                                .and_then(|scopes| scopes.get(&scope))
+                                .is_some_and(WatchStream::is_failed)
+                    })
+                {
+                    continue;
+                }
+                required_startups.insert(coverage);
+            }
+        }
+
+        for coverage in &required_startups {
+            self.streams
+                .entry(coverage.root.clone())
+                .or_default()
+                .entry(coverage.scope)
+                .or_insert_with(|| WatchStream::spawn(coverage.clone(), fs.clone(), server_id, cx));
+        }
+
+        let starting_unbounded_roots: HashSet<_> = required_startups
+            .iter()
+            .filter(|coverage| coverage.scope == WatchScope::Unbounded)
+            .map(|coverage| coverage.root.as_ref())
+            .collect();
+        for (root, scopes) in &mut self.registered_roots {
+            for (&scope, registrations_by_id) in scopes {
+                let coverage = WatchCoverage {
+                    root: root.clone(),
+                    scope,
+                };
+                let result = if served_watches.contains_key(&coverage) {
+                    Ok(())
+                } else if let Some(WatchStreamState::Failed(error)) = self
+                    .streams
+                    .get(root)
+                    .and_then(|scopes| scopes.get(&scope))
+                    .map(|stream| &stream.state)
+                    && !(scope == WatchScope::Unbounded
+                        && root
+                            .ancestors()
+                            .skip(1)
+                            .any(|ancestor| starting_unbounded_roots.contains(ancestor)))
+                {
+                    Err(error.clone())
+                } else {
+                    continue;
+                };
+
+                for registration in registrations_by_id.values_mut() {
+                    registration.notify_startup_waiter(root, &result);
+                }
+            }
+        }
+
+        self.streams.retain(|root, scopes| {
+            scopes.retain(|&scope, stream| {
+                let coverage = WatchCoverage {
+                    root: root.clone(),
+                    scope,
+                };
+                match stream.state {
+                    WatchStreamState::Starting => required_startups.contains(&coverage),
+                    WatchStreamState::Failed(_) => self
+                        .registered_roots
+                        .get(root)
+                        .is_some_and(|scopes| scopes.contains_key(&scope)),
+                    WatchStreamState::Ready(order) => {
+                        // Older queues still own the overlap, even after the
+                        // registration that started them goes away.
+                        serving_streams.contains(&coverage)
+                            || served_watches.iter().any(|(required, source_order)| {
+                                order < *source_order && coverage.overlaps(required)
+                            })
+                    }
+                }
+            });
+            !scopes.is_empty()
+        });
+    }
+
+    fn remove_worktree(
+        &mut self,
+        worktree_id: WorktreeId,
+        fs: &Arc<dyn Fs>,
+        server_id: LanguageServerId,
+        cx: &mut Context<LspStore>,
+    ) {
+        let mut lost_watch_demand = false;
+        self.registered_roots.retain(|root, scopes| {
+            scopes.retain(|_, registrations_by_id| {
+                registrations_by_id.retain(|_, registration| {
+                    registration
+                        .rules
+                        .retain(|rule| rule.source_worktree_id != Some(worktree_id));
+                    if registration.rules.is_empty() {
+                        // Obsolete rules must not fail startup for the remaining coverages.
+                        registration.notify_startup_waiter(root, &Ok(()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let has_registrations = !registrations_by_id.is_empty();
+                lost_watch_demand |= !has_registrations;
+                has_registrations
+            });
+            !scopes.is_empty()
+        });
+        if lost_watch_demand {
+            self.reconcile_streams(fs, server_id, cx);
+        }
+    }
+
+    fn matching_file_events(
+        &self,
+        source: &WatchCoverage,
+        events: Vec<PathEvent>,
+    ) -> Vec<lsp::FileEvent> {
+        events
+            .into_iter()
+            .filter_map(|event| {
+                let (kind, change_type) = match event.kind? {
+                    PathEventKind::Created => {
+                        (lsp::WatchKind::Create, lsp::FileChangeType::CREATED)
+                    }
+                    PathEventKind::Changed => {
+                        (lsp::WatchKind::Change, lsp::FileChangeType::CHANGED)
+                    }
+                    PathEventKind::Removed => {
+                        (lsp::WatchKind::Delete, lsp::FileChangeType::DELETED)
+                    }
+                    PathEventKind::Rescan => return None,
+                };
+
+                // Different streams can flush the same event at different
+                // times. Keep the oldest queue that actually covers this path.
+                let (root, scope, _) =
+                    Self::oldest_ready_stream(&self.streams, &event.path, WatchScope::UpTo(0))?;
+                if root != &source.root || scope != source.scope {
+                    return None;
+                }
+
+                let matches_rule = event.path.ancestors().any(|root| {
+                    let Some(scopes) = self.registered_roots.get(root) else {
+                        return false;
+                    };
+                    scopes.iter().any(|(&scope, registrations_by_id)| {
+                        WatchCoverage::scope_at(root, scope, &event.path).is_some()
+                            && registrations_by_id
+                                .values()
+                                .filter_map(WatchRegistration::published_rules)
+                                .flatten()
+                                .any(|rule| rule.matches(&event.path, kind))
+                    })
+                });
+                if !matches_rule {
+                    return None;
+                }
+
+                Some(lsp::FileEvent {
+                    uri: file_path_to_lsp_url(&event.path).log_err()?,
+                    typ: change_type,
+                })
+            })
+            .collect()
+    }
+}
+
+async fn run_watch_stream(
+    lsp_store: WeakEntity<LspStore>,
+    server_id: LanguageServerId,
+    coverage: WatchCoverage,
+    fs: Arc<dyn Fs>,
+    cx: &mut AsyncApp,
+) -> Option<()> {
+    const LSP_ABS_PATH_OBSERVE: Duration = Duration::from_millis(100);
+
+    let set_state = |error, cx: &mut AsyncApp| {
+        lsp_store
+            .update(cx, |this, cx| {
+                let local = this.as_local_mut()?;
+                let watched = local.language_server_watched_paths.get_mut(&server_id)?;
+                let stream = watched
+                    .streams
+                    .get_mut(&coverage.root)?
+                    .get_mut(&coverage.scope)?;
+                stream.state = if let Some(error) = error {
+                    WatchStreamState::Failed(error)
+                } else {
+                    let order = watched.next_ready_order;
+                    watched.next_ready_order += 1;
+                    WatchStreamState::Ready(order)
+                };
+                watched.reconcile_streams(&local.fs, server_id, cx);
+                Some(())
+            })
+            .ok()?
+    };
+
+    let (sender, receiver) = async_channel::bounded(1);
+    // The retained task cancels even a scan that's still in progress. The
+    // filesystem watcher itself never crosses into the foreground task.
+    let _watch_task = cx.background_spawn({
+        let WatchCoverage { root, scope } = coverage.clone();
+        async move {
+            let mut events = match fs.watch_changes(&root, scope, LSP_ABS_PATH_OBSERVE).await {
+                Ok(events) => events,
+                Err(error) => {
+                    let error =
+                        error.context(format!("failed to watch {} ({scope:?})", root.display()));
+                    log::warn!("{error:#}");
+                    sender
+                        .send(WatchStreamMessage::Failed(Arc::new(error)))
+                        .await
+                        .ok();
+                    return;
+                }
+            };
+            if sender.send(WatchStreamMessage::Started).await.is_err() {
+                return;
+            }
+            while let Some(events) = events.next().await {
+                if sender
+                    .send(WatchStreamMessage::Events(events))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+
+    while let Ok(message) = receiver.recv().await {
+        match message {
+            WatchStreamMessage::Started => set_state(None, cx)?,
+            WatchStreamMessage::Failed(error) => {
+                return set_state(Some(error), cx);
+            }
+            WatchStreamMessage::Events(events) => {
+                lsp_store
+                    .update(cx, |this, _| {
+                        let local = this.as_local_mut()?;
+                        let watched = local.language_server_watched_paths.get(&server_id)?;
+                        watched.streams.get(&coverage.root)?.get(&coverage.scope)?;
+
+                        if let Some(server) = local.language_server_for_id(server_id) {
+                            let changes = watched.matching_file_events(&coverage, events);
+                            if !changes.is_empty() {
+                                server
+                                    .notify::<lsp::notification::DidChangeWatchedFiles>(
+                                        lsp::DidChangeWatchedFilesParams { changes },
+                                    )
+                                    .ok();
+                            }
+                        }
+                        Some(())
+                    })
+                    .ok()??;
+            }
+        }
+    }
+
+    let error = anyhow!(
+        "LSP filesystem watcher stopped for {} ({:?})",
+        coverage.root.display(),
+        coverage.scope
+    );
+    log::warn!("{error}");
+    set_state(Some(Arc::new(error)), cx)
 }
 
 pub struct LocalLspStore {
@@ -1105,19 +1762,7 @@ impl LocalLspStore {
             .on_request::<lsp::request::RegisterCapability, _, _>({
                 let lsp_store = lsp_store.clone();
                 move |params, cx| {
-                    let lsp_store = lsp_store.clone();
-                    let mut cx = cx.clone();
-                    async move {
-                        lsp_store.update(&mut cx, |lsp_store, cx| {
-                            if lsp_store.as_local().is_some() {
-                                lsp_store
-                                    .register_server_capabilities(server_id, params, cx)
-                                    .inspect_err(|error| log::error!("{error:#}"))
-                            } else {
-                                Ok(())
-                            }
-                        })?
-                    }
+                    register_server_capabilities(lsp_store.clone(), server_id, params, cx.clone())
                 }
             })
             .detach();
@@ -1131,7 +1776,7 @@ impl LocalLspStore {
                     async move {
                         lsp_store
                             .update(&mut cx, |lsp_store, cx| {
-                                if lsp_store.as_local().is_some() {
+                                if lsp_store.mode.is_local() {
                                     match lsp_store
                                         .unregister_server_capabilities(server_id, params, cx)
                                     {
@@ -4494,174 +5139,20 @@ impl LocalLspStore {
             }
             cx.emit(LspStoreEvent::LanguageServerRemoved(*server_id_to_remove));
         }
+        // Server seeds can change independently of the worktree that supplied a watch rule.
+        for (server_id, watched) in &mut self.language_server_watched_paths {
+            watched.remove_worktree(id_to_remove, &self.fs, *server_id, cx);
+        }
         servers_to_remove.into_iter().collect()
-    }
-
-    fn register_watcher(
-        &mut self,
-        worktrees: &[Entity<Worktree>],
-        watcher: &FileSystemWatcher,
-        registration_id: &str,
-        language_server_id: LanguageServerId,
-        cx: &mut Context<LspStore>,
-    ) {
-        let watched = self
-            .language_server_watched_paths
-            .entry(language_server_id)
-            .or_default();
-
-        if let Some((worktree, literal_prefix, pattern)) =
-            Self::worktree_and_path_for_file_watcher(worktrees, watcher, cx)
-        {
-            if worktree.read(cx).as_local().is_some() {
-                if let Some(glob) = Glob::new(&pattern).log_err() {
-                    let worktree_id = worktree.read(cx).id();
-                    watched
-                        .worktree_paths
-                        .entry(worktree_id)
-                        .or_default()
-                        .add(registration_id, glob);
-                    worktree.update(cx, |worktree, _| {
-                        if let Some(tree) = worktree.as_local_mut() {
-                            tree.add_path_prefix_to_scan(literal_prefix);
-                        }
-                    });
-                }
-            }
-
-            return;
-        }
-
-        let (path, pattern) = match &watcher.glob_pattern {
-            lsp::GlobPattern::String(s) => {
-                let watcher_path = SanitizedPath::new(s);
-                let path = glob_literal_prefix(watcher_path.as_path());
-                let pattern = watcher_path
-                    .as_path()
-                    .strip_prefix(&path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|e| {
-                        debug_panic!(
-                            "Failed to strip prefix for string pattern: {}, with prefix: {}, with error: {}",
-                            s,
-                            path.display(),
-                            e
-                        );
-                        watcher_path.as_path().to_string_lossy().into_owned()
-                    });
-                (path, pattern)
-            }
-            lsp::GlobPattern::Relative(rp) => {
-                let Ok(mut base_uri) = match &rp.base_uri {
-                    lsp::OneOf::Left(workspace_folder) => &workspace_folder.uri,
-                    lsp::OneOf::Right(base_uri) => base_uri,
-                }
-                .to_file_path() else {
-                    return;
-                };
-
-                let path = glob_literal_prefix(Path::new(&rp.pattern));
-                let pattern = Path::new(&rp.pattern)
-                    .strip_prefix(&path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|e| {
-                        debug_panic!(
-                            "Failed to strip prefix for relative pattern: {}, with prefix: {}, with error: {}",
-                            rp.pattern,
-                            path.display(),
-                            e
-                        );
-                        rp.pattern.clone()
-                    });
-                base_uri.push(path);
-                (base_uri, pattern)
-            }
-        };
-
-        if let Some(glob) = Glob::new(&pattern).log_err() {
-            if !path
-                .components()
-                .any(|c| matches!(c, path::Component::Normal(_)))
-            {
-                // For an unrooted glob like `**/Cargo.toml`, watch it within each worktree,
-                // rather than adding a new watcher for `/`.
-                for worktree in worktrees {
-                    watched
-                        .worktree_paths
-                        .entry(worktree.read(cx).id())
-                        .or_default()
-                        .add(registration_id, glob.clone());
-                }
-            } else {
-                let abs_path: Arc<Path> = path.into();
-                let fs = self.fs.clone();
-                let entry = watched
-                    .abs_paths
-                    .entry(abs_path.clone())
-                    .or_insert_with(|| {
-                        let task = LanguageServerWatchedPaths::spawn_abs_path_watcher(
-                            abs_path,
-                            fs,
-                            language_server_id,
-                            cx,
-                        );
-                        (LazyGlobSet::default(), task)
-                    });
-                entry.0.add(registration_id, glob);
-            }
-        }
-    }
-
-    fn worktree_and_path_for_file_watcher(
-        worktrees: &[Entity<Worktree>],
-        watcher: &FileSystemWatcher,
-        cx: &App,
-    ) -> Option<(Entity<Worktree>, Arc<RelPath>, String)> {
-        worktrees.iter().find_map(|worktree| {
-            let tree = worktree.read(cx);
-            let worktree_root_path = tree.abs_path();
-            let path_style = tree.path_style();
-            match &watcher.glob_pattern {
-                lsp::GlobPattern::String(s) => {
-                    let watcher_path = SanitizedPath::new(s);
-                    let relative = watcher_path
-                        .as_path()
-                        .strip_prefix(&worktree_root_path)
-                        .ok()?;
-                    let literal_prefix = glob_literal_prefix(relative);
-                    Some((
-                        worktree.clone(),
-                        RelPath::new(&literal_prefix, path_style).ok()?.into_arc(),
-                        relative.to_string_lossy().into_owned(),
-                    ))
-                }
-                lsp::GlobPattern::Relative(rp) => {
-                    let base_uri = match &rp.base_uri {
-                        lsp::OneOf::Left(workspace_folder) => &workspace_folder.uri,
-                        lsp::OneOf::Right(base_uri) => base_uri,
-                    }
-                    .to_file_path()
-                    .ok()?;
-                    let relative = base_uri.strip_prefix(&worktree_root_path).ok()?;
-                    let mut literal_prefix = relative.to_owned();
-                    literal_prefix.push(glob_literal_prefix(Path::new(&rp.pattern)));
-                    Some((
-                        worktree.clone(),
-                        RelPath::new(&literal_prefix, path_style).ok()?.into_arc(),
-                        rp.pattern.clone(),
-                    ))
-                }
-            }
-        })
     }
 
     fn on_lsp_did_change_watched_files(
         &mut self,
         language_server_id: LanguageServerId,
-        registration_id: &str,
+        registration_id: String,
         params: DidChangeWatchedFilesRegistrationOptions,
         cx: &mut Context<LspStore>,
-    ) {
+    ) -> WatchStartupReceiver {
         log::trace!(
             "Processing new watcher paths for language server with id {}",
             language_server_id
@@ -4671,26 +5162,160 @@ impl LocalLspStore {
             .worktree_store
             .read(cx)
             .worktrees()
-            .filter_map(|worktree| {
+            .filter(|worktree| {
                 self.language_servers_for_worktree(worktree.read(cx).id())
-                    .find(|server| server.server_id() == language_server_id)
-                    .map(|_| worktree)
+                    .any(|server| server.server_id() == language_server_id)
             })
             .collect();
 
-        for watcher in &params.watchers {
-            self.register_watcher(&worktrees, watcher, registration_id, language_server_id, cx);
+        let mut rules_by_coverage = HashMap::<WatchCoverage, Vec<WatchRule>>::default();
+        for (coverage, rule) in params
+            .watchers
+            .iter()
+            .filter_map(|watcher| resolve_watcher_pattern(&worktrees, watcher, cx))
+            .flatten()
+        {
+            rules_by_coverage.entry(coverage).or_default().push(rule);
         }
 
         let registrations = self
             .language_server_dynamic_registrations
             .entry(language_server_id)
             .or_default();
+        let generation = registrations.next_watch_generation;
+        registrations.next_watch_generation += 1;
         registrations
             .did_change_watched_files
-            .insert(registration_id.to_string());
+            .insert(registration_id.clone(), generation);
 
+        let watched = self
+            .language_server_watched_paths
+            .entry(language_server_id)
+            .or_default();
+        let mut startups = Vec::with_capacity(rules_by_coverage.len());
+        watched.remove_registration(&registration_id);
+        for (WatchCoverage { root, scope }, rules) in rules_by_coverage {
+            if let Some(scopes) = watched.streams.get_mut(&root)
+                && scopes.get(&scope).is_some_and(WatchStream::is_failed)
+            {
+                scopes.remove(&scope);
+            }
+            let (sender, receiver) = oneshot::channel();
+            watched
+                .registered_roots
+                .entry(root.clone())
+                .or_default()
+                .entry(scope)
+                .or_default()
+                .insert(
+                    registration_id.clone(),
+                    WatchRegistration {
+                        rules,
+                        state: WatchRegistrationState::Pending {
+                            waiter: Some(sender),
+                        },
+                    },
+                );
+            startups.push(async move {
+                receiver.await.unwrap_or_else(|_| {
+                    Err(anyhow!("{}: watch removed before initialization", root.display()).into())
+                })
+            });
+        }
+        watched.reconcile_streams(&self.fs, language_server_id, cx);
+
+        let (mut response, receiver) = oneshot::channel();
+        // A blocked registration must not delay the publication or rollback of its siblings.
+        // If the RPC drops its receiver before startup completes, roll back instead.
+        cx.spawn(async move |lsp_store, cx| {
+            let startup = select_biased! {
+                () = std::future::poll_fn(|cx| response.poll_canceled(cx)).fuse() => None,
+                result = try_join_all(startups).fuse() => Some(result.map(|_| ())),
+            };
+            let result = lsp_store.update(cx, |this, cx| {
+                let local = this
+                    .as_local_mut()
+                    .ok_or_else(|| anyhow!("local LSP store removed"))?;
+                local.finish_watch_registration(
+                    language_server_id,
+                    &registration_id,
+                    generation,
+                    startup,
+                    cx,
+                )
+            });
+            let result = result.unwrap_or_else(|error| Err(error.into()));
+            if let Err(Err(error)) = response.send(result) {
+                log::trace!(
+                    "watcher registration {registration_id:?} has no response listener: {error:#}"
+                );
+            }
+        })
+        .detach();
         cx.notify();
+        receiver
+    }
+
+    fn finish_watch_registration(
+        &mut self,
+        server_id: LanguageServerId,
+        registration_id: &str,
+        generation: u64,
+        startup: Option<Result<(), Arc<anyhow::Error>>>,
+        cx: &mut Context<LspStore>,
+    ) -> Result<(), Arc<anyhow::Error>> {
+        let result =
+            startup.unwrap_or_else(|| Err(anyhow!("watch registration request canceled").into()));
+        if self
+            .language_server_dynamic_registrations
+            .get(&server_id)
+            .and_then(|registrations| registrations.did_change_watched_files.get(registration_id))
+            != Some(&generation)
+        {
+            return result.and_then(|()| {
+                Err(anyhow!("watch registration removed before publication").into())
+            });
+        }
+
+        let result = result.and_then(|()| {
+            let watched = self
+                .language_server_watched_paths
+                .get_mut(&server_id)
+                .ok_or_else(|| anyhow!("watched paths removed before publication"))?;
+            for (root, scopes) in &watched.registered_roots {
+                for (&scope, registrations_by_id) in scopes {
+                    // A stream can stop after signaling startup but before publication.
+                    if registrations_by_id.contains_key(registration_id)
+                        && LanguageServerWatchedPaths::oldest_ready_stream(
+                            &watched.streams,
+                            root,
+                            scope,
+                        )
+                        .is_none()
+                    {
+                        return Err(anyhow!(
+                            "{} ({scope:?}): watch stopped before publication",
+                            root.display()
+                        )
+                        .into());
+                    }
+                }
+            }
+            for scopes in watched.registered_roots.values_mut() {
+                for registrations_by_id in scopes.values_mut() {
+                    if let Some(registration) = registrations_by_id.get_mut(registration_id) {
+                        registration.state = WatchRegistrationState::Published;
+                    }
+                }
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.on_lsp_unregister_did_change_watched_files(server_id, registration_id, cx);
+        } else {
+            cx.notify();
+        }
+        result
     }
 
     fn on_lsp_unregister_did_change_watched_files(
@@ -4709,6 +5334,7 @@ impl LocalLspStore {
         if registrations
             .did_change_watched_files
             .remove(registration_id)
+            .is_some()
         {
             log::info!(
                 "language server {}: unregistered workspace/DidChangeWatchedFiles capability with id {}",
@@ -4728,14 +5354,8 @@ impl LocalLspStore {
             .language_server_watched_paths
             .get_mut(&language_server_id)
         {
-            watched.worktree_paths.retain(|_, glob_set| {
-                glob_set.remove(registration_id);
-                !glob_set.is_empty()
-            });
-            watched.abs_paths.retain(|_, (glob_set, _)| {
-                glob_set.remove(registration_id);
-                !glob_set.is_empty()
-            });
+            watched.remove_registration(registration_id);
+            watched.reconcile_streams(&self.fs, language_server_id, cx);
         }
 
         cx.notify();
@@ -5514,7 +6134,7 @@ impl LspStore {
     ) {
         match event {
             WorktreeStoreEvent::WorktreeAdded(worktree) => {
-                if !worktree.read(cx).is_local() {
+                if worktree.read(cx).is_remote() {
                     return;
                 }
                 cx.subscribe(worktree, |this, worktree, event, cx| match event {
@@ -7290,7 +7910,7 @@ impl LspStore {
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<ProjectTransaction>> {
-        if self.as_local().is_some() {
+        if self.mode.is_local() {
             cx.spawn(async move |lsp_store, cx| {
                 let buffers = buffers.into_iter().collect::<Vec<_>>();
                 let result = LocalLspStore::execute_code_action_kind_locally(
@@ -9588,7 +10208,7 @@ impl LspStore {
                 }
             };
             lsp_store.update(cx, |lsp_store, cx| {
-                if lsp_store.as_local().is_none() {
+                if !lsp_store.mode.is_local() {
                     return;
                 }
 
@@ -12468,40 +13088,6 @@ impl LspStore {
         })
     }
 
-    fn lsp_notify_abs_paths_changed(
-        &mut self,
-        server_id: LanguageServerId,
-        changes: Vec<PathEvent>,
-    ) {
-        maybe!({
-            let server = self.language_server_for_id(server_id)?;
-            let changes = changes
-                .into_iter()
-                .filter_map(|event| {
-                    let typ = match event.kind? {
-                        PathEventKind::Created => lsp::FileChangeType::CREATED,
-                        PathEventKind::Removed => lsp::FileChangeType::DELETED,
-                        PathEventKind::Changed | PathEventKind::Rescan => {
-                            lsp::FileChangeType::CHANGED
-                        }
-                    };
-                    Some(lsp::FileEvent {
-                        uri: file_path_to_lsp_url(&event.path).log_err()?,
-                        typ,
-                    })
-                })
-                .collect::<Vec<_>>();
-            if !changes.is_empty() {
-                server
-                    .notify::<lsp::notification::DidChangeWatchedFiles>(
-                        lsp::DidChangeWatchedFilesParams { changes },
-                    )
-                    .ok();
-            }
-            Some(())
-        });
-    }
-
     pub fn language_server_for_id(&self, id: LanguageServerId) -> Option<Arc<LanguageServer>> {
         self.as_local()?.language_server_for_id(id)
     }
@@ -13165,7 +13751,7 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<ProjectTransaction>> {
         let logger = zlog::scoped!("format");
-        if self.as_local().is_some() {
+        if self.mode.is_local() {
             zlog::trace!(logger => "Formatting locally");
             let logger = zlog::scoped!(logger => "local");
             let buffers = buffers
@@ -14455,53 +15041,6 @@ impl LspStore {
             prettier_store.update_prettier_settings(worktree_handle, changes, cx)
         });
 
-        let worktree_id = worktree_handle.read(cx).id();
-        let mut language_server_ids = local
-            .language_server_ids
-            .iter()
-            .filter_map(|(seed, v)| seed.worktree_id.eq(&worktree_id).then(|| v.id))
-            .collect::<Vec<_>>();
-        language_server_ids.sort_unstable();
-        language_server_ids.dedup();
-
-        // let abs_path = worktree_handle.read(cx).abs_path();
-        for server_id in &language_server_ids {
-            if let Some(LanguageServerState::Running { server, .. }) =
-                local.language_servers.get(server_id)
-                && let Some(watched_paths) = local
-                    .language_server_watched_paths
-                    .get_mut(server_id)
-                    .and_then(|paths| paths.worktree_paths.get_mut(&worktree_id))
-            {
-                let params = lsp::DidChangeWatchedFilesParams {
-                    changes: changes
-                        .iter()
-                        .filter_map(|(path, _, change)| {
-                            let typ = match change {
-                                PathChange::Loaded => return None,
-                                PathChange::Added => lsp::FileChangeType::CREATED,
-                                PathChange::Removed => lsp::FileChangeType::DELETED,
-                                PathChange::Updated => lsp::FileChangeType::CHANGED,
-                                PathChange::AddedOrUpdated => lsp::FileChangeType::CHANGED,
-                            };
-                            if !watched_paths.is_match(path.as_std_path()) {
-                                return None;
-                            }
-                            let uri = lsp::Uri::from_file_path(
-                                worktree_handle.read(cx).absolutize(&path),
-                            )
-                            .ok()?;
-                            Some(lsp::FileEvent { uri, typ })
-                        })
-                        .collect(),
-                };
-                if !params.changes.is_empty() {
-                    server
-                        .notify::<lsp::notification::DidChangeWatchedFiles>(params)
-                        .ok();
-                }
-            }
-        }
         for (path, _, _) in changes {
             if let Some(file_name) = path.file_name()
                 && local.watched_manifest_filenames.contains(file_name)
@@ -16888,109 +17427,6 @@ impl RenameActionPredicate {
     }
 }
 
-#[derive(Default)]
-struct LanguageServerWatchedPaths {
-    worktree_paths: HashMap<WorktreeId, LazyGlobSet>,
-    abs_paths: HashMap<Arc<Path>, (LazyGlobSet, Task<()>)>,
-}
-
-#[derive(Default)]
-struct LazyGlobSet {
-    /// Globs keyed by registration ID.
-    globs: HashMap<String, Vec<Glob>>,
-    /// Compiled from `globs`, lazily on `is_match`. `None` when stale.
-    compiled: Option<GlobSet>,
-}
-
-impl LazyGlobSet {
-    fn add(&mut self, registration_id: &str, glob: Glob) {
-        self.globs
-            .entry(registration_id.to_string())
-            .or_default()
-            .push(glob);
-        self.compiled = None;
-    }
-
-    fn remove(&mut self, registration_id: &str) {
-        if self.globs.remove(registration_id).is_some() {
-            self.compiled = None;
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.globs.is_empty()
-    }
-
-    fn is_match<P: AsRef<Path>>(&mut self, path: P) -> bool {
-        let compiled = self.compiled.get_or_insert_with(|| {
-            let mut builder = GlobSetBuilder::new();
-            for glob in self.globs.values().flatten() {
-                builder.add(glob.clone());
-            }
-            builder.build().log_err().unwrap_or_default()
-        });
-        compiled.is_match(path)
-    }
-}
-
-impl LanguageServerWatchedPaths {
-    fn spawn_abs_path_watcher(
-        abs_path: Arc<Path>,
-        fs: Arc<dyn Fs>,
-        language_server_id: LanguageServerId,
-        cx: &mut Context<LspStore>,
-    ) -> Task<()> {
-        let lsp_store = cx.weak_entity();
-        const LSP_ABS_PATH_OBSERVE: Duration = Duration::from_millis(100);
-
-        cx.spawn({
-            async move |_, cx| {
-                maybe!(async move {
-                    let mut push_updates = cx
-                        .background_spawn({
-                            let abs_path = abs_path.clone();
-                            async move { fs.watch(&abs_path, LSP_ABS_PATH_OBSERVE).await }
-                        })
-                        .await;
-                    while let Some(update) = push_updates.0.next().await {
-                        let action = lsp_store
-                            .update(cx, |this, _| {
-                                let Some(local) = this.as_local_mut() else {
-                                    return ControlFlow::Break(());
-                                };
-                                let Some(watcher) = local
-                                    .language_server_watched_paths
-                                    .get_mut(&language_server_id)
-                                else {
-                                    return ControlFlow::Break(());
-                                };
-                                let Some((globs, _)) = watcher.abs_paths.get_mut(&abs_path) else {
-                                    return ControlFlow::Break(());
-                                };
-                                let matching_entries = update
-                                    .into_iter()
-                                    .filter(|event| globs.is_match(&event.path))
-                                    .collect::<Vec<_>>();
-                                this.lsp_notify_abs_paths_changed(
-                                    language_server_id,
-                                    matching_entries,
-                                );
-                                ControlFlow::Continue(())
-                            })
-                            .ok()?;
-
-                        if action.is_break() {
-                            break;
-                        }
-                    }
-                    Some(())
-                })
-                .await;
-            }
-        })
-    }
-}
-
 struct LspBufferSnapshot {
     version: i32,
     snapshot: TextBufferSnapshot,
@@ -17343,15 +17779,6 @@ impl From<lsp::Documentation> for CompletionDocumentation {
 pub enum ResolvedHint {
     Resolved(InlayHint),
     Resolving(Shared<Task<Option<InlayHint>>>),
-}
-
-pub fn glob_literal_prefix(glob: &Path) -> PathBuf {
-    glob.components()
-        .take_while(|component| match component {
-            path::Component::Normal(part) => !part.to_string_lossy().contains(['*', '?', '{', '}']),
-            _ => true,
-        })
-        .collect()
 }
 
 pub fn language_server_settings<'a>(
@@ -17925,6 +18352,188 @@ mod tests {
     use gpui::TestAppContext;
     use settings::SettingsStore;
     use text::Point;
+
+    #[test]
+    fn test_watch_scope_from_glob() {
+        use WatchScope::{Unbounded, UpTo};
+
+        let cases = [
+            ("dir/file", UpTo(0)),
+            ("dir/[a-z].rs", UpTo(1)),
+            ("dir/a[--0]b.rs", UpTo(2)),
+            ("dir/{[**],é}?.rs", UpTo(1)),
+            ("dir/*/*.rs", UpTo(2)),
+            ("dir/{a/b,c/d/e}/[/-0]x/*.rs", UpTo(6)),
+            ("dir//./*/*.rs", UpTo(2)),
+            ("dir/**.rs", UpTo(1)),
+            ("dir/**", Unbounded),
+            ("dir/**/file", Unbounded),
+            ("dir/{sub/**/file,file}", Unbounded),
+            ("**", Unbounded),
+            #[cfg(unix)]
+            (r"/dir/\*\*.rs", UpTo(1)),
+            #[cfg(windows)]
+            (r"C:\dir\é[**]?.rs", UpTo(1)),
+            #[cfg(windows)]
+            (r"C:\dir\*\*.rs", UpTo(2)),
+        ];
+        let scope = |pattern: &str| {
+            let path = Path::new(pattern);
+            let prefix = glob_literal_prefix(path);
+            let glob = parse_watch_glob(path).expect("valid glob");
+            infer_watch_scope(path, &prefix, &glob)
+        };
+        for (pattern, expected) in cases {
+            assert_eq!(scope(pattern), expected, "{pattern}");
+        }
+
+        // Ignoring the trailing separator gives a tighter bound, which is also valid.
+        assert!(matches!(scope("dir/*/"), UpTo(1..=2)));
+    }
+
+    #[test]
+    fn test_watch_coverage_accounts_for_distance_between_roots() {
+        use WatchScope::{Unbounded, UpTo};
+
+        let source = Path::new("root");
+        let child = Path::new("root/child");
+        let grandchild = Path::new("root/child/grandchild");
+        for (source_scope, requested_root, requested_scope, covered) in [
+            (UpTo(3), child, UpTo(2), true),
+            (UpTo(3), child, UpTo(3), false),
+            (UpTo(3), grandchild, UpTo(1), true),
+            (UpTo(1), grandchild, UpTo(0), false),
+            (UpTo(usize::MAX), child, UpTo(usize::MAX), false),
+            (UpTo(usize::MAX), child, Unbounded, false),
+            (Unbounded, child, Unbounded, true),
+            (Unbounded, Path::new("root-other/child"), UpTo(0), false),
+        ] {
+            assert_eq!(
+                WatchCoverage::covers(source, source_scope, requested_root, requested_scope),
+                covered,
+                "{source_scope:?} over {requested_root:?} ({requested_scope:?})",
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_watched_files_removing_a_worktree_drops_only_rules_derived_from_it(
+        cx: &mut TestAppContext,
+    ) {
+        use serde_json::json;
+        use util::path;
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            release_channel::init(Version::new(0, 0, 0), cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/a"), json!({ "main.rs": "" })).await;
+        fs.create_dir(path!("/b").as_ref())
+            .await
+            .expect("create the second root");
+        let project = Project::test(fs.clone(), [path!("/a").as_ref()], cx).await;
+        let (languages, lsp_store) = project.read_with(cx, |project, _| {
+            (project.languages().clone(), project.lsp_store())
+        });
+        languages.add(language::rust_lang());
+        let mut fake_servers = languages.register_fake_lsp("Rust", Default::default());
+        let _buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path!("/a/main.rs"), cx)
+            })
+            .await
+            .expect("open a Rust buffer");
+        let server = fake_servers.next().await.expect("start the Rust server");
+        cx.run_until_parked();
+
+        let second_worktree = project
+            .update(cx, |project, cx| {
+                project.create_worktree(path!("/b"), false, cx)
+            })
+            .await
+            .expect("create the invisible worktree");
+        let second_worktree_id = second_worktree.read_with(cx, |worktree, _| worktree.id());
+        let server_id = server.server.server_id();
+        lsp_store.update(cx, |store, cx| {
+            let local = store.as_local_mut().expect("local project");
+            // Use the same association as opening an external file via LSP, but
+            // with a directory root so both kinds of rule can watch its children.
+            local.register_language_server_for_invisible_worktree(&second_worktree, server_id, cx);
+        });
+
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        server.handle_notification::<lsp::notification::DidChangeWatchedFiles, _>({
+            let changes = changes.clone();
+            move |params, _| changes.lock().extend(params.changes)
+        });
+        server
+            .request::<lsp::request::RegisterCapability>(
+                lsp::RegistrationParams {
+                    registrations: vec![lsp::Registration {
+                        id: "watched-files".into(),
+                        method: "workspace/didChangeWatchedFiles".into(),
+                        register_options: Some(json!({
+                            "watchers": [
+                                { "globPattern": "*.rs" },
+                                { "globPattern": path!("/b/*.json") },
+                            ],
+                        })),
+                    }],
+                },
+                DEFAULT_LSP_REQUEST_TIMEOUT,
+            )
+            .await
+            .into_response()
+            .expect("register the relative and explicit watches");
+
+        let create_files = async |paths: [&str; 3]| {
+            for path in paths {
+                fs.create_file(path.as_ref(), Default::default())
+                    .await
+                    .expect("create watched file");
+            }
+        };
+        let take_changes = || {
+            let mut changes = std::mem::take(&mut *changes.lock());
+            changes.sort_by(|left, right| left.uri.cmp(&right.uri));
+            changes
+        };
+        let created = |path: &str| lsp::FileEvent {
+            uri: Uri::from_file_path(path).expect("valid file URI"),
+            typ: lsp::FileChangeType::CREATED,
+        };
+        let initial_files = [
+            path!("/a/before.rs"),
+            path!("/b/before.json"),
+            path!("/b/before.rs"),
+        ];
+        create_files(initial_files).await;
+        cx.run_until_parked();
+        assert_eq!(take_changes(), initial_files.map(created));
+
+        project.update(cx, |project, cx| {
+            project.remove_worktree(second_worktree_id, cx)
+        });
+        cx.run_until_parked();
+
+        create_files([
+            path!("/a/after.rs"),
+            path!("/b/after.json"),
+            path!("/b/after.rs"),
+        ])
+        .await;
+        cx.run_until_parked();
+        assert_eq!(
+            take_changes(),
+            [
+                created(path!("/a/after.rs")),
+                created(path!("/b/after.json")),
+            ],
+            "removing /b must drop only the rule derived from that worktree",
+        );
+    }
 
     #[gpui::test]
     fn test_inlay_hint_server_removal_retires_ids_and_resolves(cx: &mut TestAppContext) {
@@ -18662,7 +19271,7 @@ mod tests {
                 cx,
             )
             .expect("valid remote file");
-            assert!(worktree.read(cx).as_remote().is_some());
+            assert!(worktree.read(cx).is_remote());
             assert!(!file.is_local);
             assert_eq!(
                 file.abs_path(cx),

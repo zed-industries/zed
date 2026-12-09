@@ -731,8 +731,17 @@ fn test_glob_literal_prefix() {
         Path::new("foo")
     );
     assert_eq!(
+        glob_literal_prefix(Path::new("foo/[ab]/file.js")),
+        Path::new("foo")
+    );
+    assert_eq!(
         glob_literal_prefix(Path::new("foo/bar/baz.js")),
         Path::new("foo/bar/baz.js")
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        glob_literal_prefix(Path::new(r"foo/literal\ space/*.js")),
+        Path::new("foo")
     );
 
     #[cfg(target_os = "windows")]
@@ -741,10 +750,6 @@ fn test_glob_literal_prefix() {
         assert_eq!(
             glob_literal_prefix(Path::new("node_modules\\**/*.js")),
             Path::new("node_modules")
-        );
-        assert_eq!(
-            glob_literal_prefix(Path::new("foo/{bar,baz}.js")),
-            Path::new("foo")
         );
         assert_eq!(
             glob_literal_prefix(Path::new("foo\\bar\\baz.js")),

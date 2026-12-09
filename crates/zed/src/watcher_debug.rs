@@ -781,7 +781,7 @@ mod tests {
         let fs = app_state.fs.clone();
         let root = std::path::Path::new(util::path!("/watched"));
         fs.create_dir(root).await.unwrap();
-        let (_events, _watcher) = fs.watch(root, Duration::ZERO).await;
+        let (_events, _watcher) = fs.watch_events(root, Duration::ZERO).await;
         cx.update(|cx| {
             init(app_state, cx);
             cx.dispatch_action(&DebugFilesystemWatching);
@@ -891,7 +891,7 @@ mod tests {
         let fs = app_state.fs.clone();
         let root = std::path::Path::new(util::path!("/exports"));
         fs.create_dir(root).await.unwrap();
-        let (_events, _watcher) = fs.watch(root, Duration::ZERO).await;
+        let (_events, _watcher) = fs.watch_events(root, Duration::ZERO).await;
         cx.update(|cx| {
             init(app_state, cx);
             cx.dispatch_action(&DebugFilesystemWatching);

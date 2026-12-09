@@ -1,5 +1,6 @@
 pub mod fs_watcher;
 mod git_clone_progress;
+mod recursive_watcher;
 
 use parking_lot::Mutex;
 use slotmap::{KeyData, SlotMap};
@@ -31,13 +32,15 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::mem::MaybeUninit;
 
 use async_tar::Archive;
-use futures::{AsyncRead, FutureExt as _, Stream, StreamExt, future::BoxFuture};
+use futures::{AsyncRead, FutureExt as _, Stream, StreamExt, future::BoxFuture, stream::BoxStream};
 use git::repository::{GitRepository, RealGitRepository, untrusted_git_command};
 #[cfg(windows)]
 use is_executable::IsExecutable;
 use rope::Rope;
 use serde::{Deserialize, Serialize};
 use smol::io::AsyncWriteExt;
+#[cfg(feature = "test-support")]
+use std::collections::HashSet;
 #[cfg(feature = "test-support")]
 use std::path::Component;
 use std::{
@@ -64,12 +67,25 @@ use git::{
     status::{FileStatus, StatusCode, TrackedStatus, UnmergedStatus},
 };
 #[cfg(feature = "test-support")]
-use util::paths::normalize_path;
+use util::paths::{SanitizedPath, normalize_path};
 
 #[cfg(feature = "test-support")]
 use smol::io::AsyncReadExt;
 #[cfg(feature = "test-support")]
 use std::ffi::OsStr;
+
+fn is_unresolved_path(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ) || cfg_select! {
+        unix => error.raw_os_error() == Some(libc::ELOOP),
+        windows => error.raw_os_error() == Some(
+            windows::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME.0 as i32
+        ),
+        _ => false,
+    }
+}
 
 pub trait Watcher: Send + Sync {
     fn add(&self, path: &Path) -> Result<()>;
@@ -97,6 +113,22 @@ pub struct PathEvent {
 impl From<PathEvent> for PathBuf {
     fn from(event: PathEvent) -> Self {
         event.path
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum WatchScope {
+    /// The maximum depth, inclusive.
+    UpTo(usize),
+    Unbounded,
+}
+
+impl WatchScope {
+    pub fn includes_depth(self, depth: usize) -> bool {
+        match self {
+            Self::UpTo(max_depth) => depth <= max_depth,
+            Self::Unbounded => true,
+        }
     }
 }
 
@@ -191,7 +223,7 @@ pub trait Fs: Send + Sync {
     /// deliver events (network mounts, some FUSE and WSL mounts), so it must be polled.
     fn requires_poll_watcher(&self, path: &Path) -> bool;
 
-    async fn watch(
+    async fn watch_events(
         &self,
         path: &Path,
         latency: Duration,
@@ -199,6 +231,20 @@ pub trait Fs: Send + Sync {
         Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
         Arc<dyn Watcher>,
     );
+
+    /// Reports changes within `scope` of an absolute path, following symlinks.
+    ///
+    /// A rescan may report `Changed` even for unchanged files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` is relative or watch setup or the initial scan fails.
+    async fn watch_changes(
+        self: Arc<Self>,
+        path: &Path,
+        scope: WatchScope,
+        latency: Duration,
+    ) -> Result<BoxStream<'static, Vec<PathEvent>>>;
 
     fn open_repo(
         &self,
@@ -511,8 +557,7 @@ pub struct RealFs {
     this: std::sync::Weak<Self>,
     bundled_git_binary_path: Option<PathBuf>,
     executor: BackgroundExecutor,
-    native_watcher: Arc<fs_watcher::OsWatcher>,
-    poll_watcher: Arc<fs_watcher::OsWatcher>,
+    watchers: fs_watcher::Watchers,
     next_job_id: Arc<AtomicUsize>,
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Arc<Mutex<SlotMap<TrashId, TrashedEntry>>>,
@@ -623,14 +668,7 @@ impl RealFs {
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
             bundled_git_binary_path: git_binary_path,
-            native_watcher: fs_watcher::OsWatcher::new(
-                fs_watcher::OsWatcherKind::Native,
-                executor.clone(),
-            ),
-            poll_watcher: fs_watcher::OsWatcher::new(
-                fs_watcher::OsWatcherKind::Poll,
-                executor.clone(),
-            ),
+            watchers: fs_watcher::Watchers::new(&executor),
             executor,
             next_job_id: Arc::new(AtomicUsize::new(0)),
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
@@ -831,6 +869,23 @@ fn read_dir_entries(path: PathBuf) -> Result<impl Send + Iterator<Item = Result<
             .map(|entry| entry.path())
             .with_context(|| format!("failed to read directory entry in {path:?}"))
     }))
+}
+
+impl RealFs {
+    fn create_watch(
+        &self,
+        latency: Duration,
+        backends: fs_watcher::Watchers,
+    ) -> (
+        Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
+        Arc<fs_watcher::FsWatcher>,
+    ) {
+        let this = self
+            .this
+            .upgrade()
+            .expect("RealFs is only constructed inside an Arc");
+        fs_watcher::watch_events(this, backends, self.executor.clone(), latency)
+    }
 }
 
 #[async_trait::async_trait]
@@ -1252,7 +1307,7 @@ impl Fs for RealFs {
         let inode = metadata.ino();
 
         #[cfg(windows)]
-        let inode = file_id(path).await?;
+        let inode = file_id(path, !metadata.file_type().is_symlink()).await?;
 
         #[cfg(windows)]
         let is_fifo = false;
@@ -1314,14 +1369,11 @@ impl Fs for RealFs {
     }
 
     fn start_native_watcher(&self) -> Result<()> {
-        self.native_watcher.ensure_backend()
+        self.watchers.native.ensure_backend()
     }
 
     fn record_watcher_diagnostics(&self) -> Option<fs_watcher::WatchRecording> {
-        Some(fs_watcher::WatchRecording::new([
-            self.native_watcher.clone(),
-            self.poll_watcher.clone(),
-        ]))
+        Some(self.watchers.record_diagnostics())
     }
 
     fn path_exists(&self, path: &Path) -> bool {
@@ -1336,7 +1388,7 @@ impl Fs for RealFs {
         fs_watcher::requires_poll_watcher(path)
     }
 
-    async fn watch(
+    async fn watch_events(
         &self,
         path: &Path,
         latency: Duration,
@@ -1344,17 +1396,23 @@ impl Fs for RealFs {
         Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
         Arc<dyn Watcher>,
     ) {
-        let this = self
-            .this
-            .upgrade()
-            .expect("RealFs is only constructed inside an Arc");
-        fs_watcher::watch(
-            this,
-            self.native_watcher.clone(),
-            self.poll_watcher.clone(),
-            self.executor.clone(),
+        let (events, watcher) = self.create_watch(latency, self.watchers.clone());
+        watcher.add_root(path).await;
+        (events, watcher)
+    }
+
+    async fn watch_changes(
+        self: Arc<Self>,
+        path: &Path,
+        scope: WatchScope,
+        latency: Duration,
+    ) -> Result<BoxStream<'static, Vec<PathEvent>>> {
+        recursive_watcher::start(
+            self.clone(),
             path,
-            latency,
+            scope,
+            &self.executor,
+            std::future::ready(self.create_watch(latency, self.watchers.for_snapshot())),
         )
         .await
     }
@@ -1595,8 +1653,7 @@ pub struct FakeFs {
     // Use an unfair lock to ensure tests are deterministic.
     state: Arc<Mutex<FakeFsState>>,
     executor: gpui::BackgroundExecutor,
-    native_watcher: Arc<fs_watcher::OsWatcher>,
-    poll_watcher: Arc<fs_watcher::OsWatcher>,
+    watchers: fs_watcher::Watchers,
 }
 
 #[cfg(feature = "test-support")]
@@ -1604,18 +1661,20 @@ struct FakeFsState {
     root: FakeFsEntry,
     next_inode: u64,
     next_mtime: SystemTime,
-    watch_roots: Vec<(PathBuf, std::sync::Weak<dyn Watcher>)>,
+    watch_roots: Vec<(PathBuf, std::sync::Weak<fs_watcher::FsWatcher>)>,
     watches: FakeWatches,
     events_paused: bool,
     buffered_events: Vec<PathEvent>,
     metadata_call_count: usize,
     read_dir_call_count: usize,
     read_dir_hooks: BTreeMap<PathBuf, BoxFuture<'static, ()>>,
+    unreadable_directories: HashSet<PathBuf>,
     path_write_counts: std::collections::HashMap<PathBuf, usize>,
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
     remove_dir_errors: std::collections::HashMap<PathBuf, String>,
     case_sensitive: bool,
+    path_case_sensitivity: std::collections::HashMap<PathBuf, bool>,
     // Keyed by inode because, as on a real file system, a lock belongs to the file
     // rather than its path: a file created in place of a removed one is unlocked.
     file_locks: std::collections::HashMap<u64, FakeFileLockHolders>,
@@ -1643,17 +1702,56 @@ impl Drop for FakeFileLock {
     }
 }
 
-/// The kernel's side of file watching, as far as the real watcher code above
-/// notify can tell: the paths the backend has registered and the callback that
-/// delivers events for them into the native `OsWatcher`.
+#[cfg(feature = "test-support")]
+enum FakeWatchCoverage {
+    Subtree,
+    Directory,
+}
+
+#[cfg(feature = "test-support")]
+struct FakeWatchRegistrations {
+    coverage: FakeWatchCoverage,
+    // Indices into the append-only FakeWatches::watch_calls, in registration order.
+    active_calls: Mutex<Vec<usize>>,
+    event_sink: std::sync::OnceLock<Box<dyn Fn(notify::Result<notify::Event>) + Send + Sync>>,
+}
+
+#[cfg(feature = "test-support")]
+impl FakeWatchRegistrations {
+    fn covers(&self, path: &Path, state: &FakeFsState) -> bool {
+        let depth = path.components().count();
+        let path = SanitizedPath::new(path);
+        self.active_calls.lock().iter().any(|&index| {
+            let root = &state.watches.watch_calls[index];
+            if matches!(self.coverage, FakeWatchCoverage::Directory)
+                && depth > root.components().count() + 1
+            {
+                return false;
+            }
+            fs_watcher::path_is_under(
+                path,
+                SanitizedPath::new(root),
+                !state.is_path_case_sensitive(root),
+            )
+        })
+    }
+}
+
 #[cfg(feature = "test-support")]
 #[derive(Default)]
 struct FakeWatches {
-    registered_paths: Vec<PathBuf>,
+    // Keeping these weak lets each backend drop its paths and sink together.
+    backends: Vec<std::sync::Weak<FakeWatchRegistrations>>,
     watch_calls: Vec<PathBuf>,
-    event_sink: Option<Box<dyn Fn(notify::Result<notify::Event>) + Send + Sync>>,
     /// A file to create, without an event, when the given path is next watched.
     file_to_create_on_watch: Option<(PathBuf, PathBuf)>,
+}
+
+#[cfg(feature = "test-support")]
+impl FakeWatches {
+    fn live_backends(&self) -> impl Iterator<Item = Arc<FakeWatchRegistrations>> + '_ {
+        self.backends.iter().filter_map(std::sync::Weak::upgrade)
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -1675,6 +1773,8 @@ enum FakeFsEntry {
         git_repo_state: Option<Arc<Mutex<FakeGitRepositoryState>>>,
     },
     Symlink {
+        inode: u64,
+        mtime: MTime,
         target: PathBuf,
     },
 }
@@ -1732,9 +1832,14 @@ impl PartialEq for FakeFsEntry {
                     && l_entries == r_entries
                     && same_repo_state
             }
-            (Self::Symlink { target: l_target }, Self::Symlink { target: r_target }) => {
-                l_target == r_target
-            }
+            (
+                Self::Symlink {
+                    target: l_target, ..
+                },
+                Self::Symlink {
+                    target: r_target, ..
+                },
+            ) => l_target == r_target,
             _ => false,
         }
     }
@@ -1742,6 +1847,12 @@ impl PartialEq for FakeFsEntry {
 
 #[cfg(feature = "test-support")]
 impl FakeFsState {
+    fn is_path_case_sensitive(&self, path: &Path) -> bool {
+        path.ancestors()
+            .find_map(|ancestor| self.path_case_sensitivity.get(ancestor).copied())
+            .unwrap_or(self.case_sensitive)
+    }
+
     fn get_and_increment_mtime(&mut self) -> MTime {
         let mtime = self.next_mtime;
         self.next_mtime += FakeFs::SYSTEMTIME_INTERVAL;
@@ -1752,6 +1863,14 @@ impl FakeFsState {
         let inode = self.next_inode;
         self.next_inode += 1;
         inode
+    }
+
+    fn new_symlink(&mut self, target: PathBuf) -> FakeFsEntry {
+        FakeFsEntry::Symlink {
+            inode: self.get_and_increment_inode(),
+            mtime: self.get_and_increment_mtime(),
+            target,
+        }
     }
 
     fn canonicalize(&self, target: &Path, follow_symlink: bool) -> Option<PathBuf> {
@@ -1789,7 +1908,7 @@ impl FakeFsState {
                             let (canonical_name, entry) = match entries.get(name_str) {
                                 Some(entry) => (name_str, entry),
                                 None => {
-                                    if !self.case_sensitive {
+                                    if !self.is_path_case_sensitive(&canonical_path.join(name)) {
                                         entries
                                             .iter()
                                             .find(|(key, _)| key.eq_ignore_ascii_case(name_str))
@@ -1902,7 +2021,7 @@ impl FakeFsState {
 
         // Like opening one, locking a symlink whose target doesn't exist creates the target.
         let mut file_path = path.to_path_buf();
-        while let Some((FakeFsEntry::Symlink { target }, symlink_path)) =
+        while let Some((FakeFsEntry::Symlink { target, .. }, symlink_path)) =
             self.try_entry(&file_path, false)
         {
             file_path = match symlink_path.parent() {
@@ -1998,22 +2117,7 @@ impl FakeFsState {
 
         count = count.min(self.buffered_events.len());
         let events = self.buffered_events.drain(0..count).collect::<Vec<_>>();
-        let Some(event_sink) = &self.watches.event_sink else {
-            return;
-        };
         for event in events {
-            let is_registered = self.watches.registered_paths.iter().any(|registered_path| {
-                if self.case_sensitive {
-                    event.path.starts_with(registered_path)
-                } else {
-                    let event_path = event.path.to_string_lossy().to_lowercase();
-                    let registered_path = registered_path.to_string_lossy().to_lowercase();
-                    Path::new(&event_path).starts_with(Path::new(&registered_path))
-                }
-            });
-            if !is_registered {
-                continue;
-            }
             let notify_event = match event.kind {
                 Some(PathEventKind::Created) => {
                     notify::Event::new(notify::EventKind::Create(CreateKind::Any))
@@ -2029,7 +2133,15 @@ impl FakeFsState {
                 }
                 None => notify::Event::new(notify::EventKind::Any),
             };
-            event_sink(Ok(notify_event.add_path(event.path)));
+            for backend in self.watches.live_backends() {
+                if backend.covers(&event.path, self) {
+                    let event_sink = backend
+                        .event_sink
+                        .get()
+                        .expect("fake backend is published only after its sink is installed");
+                    event_sink(Ok(notify_event.clone().add_path(event.path.clone())));
+                }
+            }
         }
     }
 }
@@ -2039,6 +2151,41 @@ impl FakeFsState {
 #[cfg(feature = "test-support")]
 struct FakeWatchBackend {
     state: Arc<Mutex<FakeFsState>>,
+    registrations: Arc<FakeWatchRegistrations>,
+}
+
+#[cfg(feature = "test-support")]
+impl FakeWatchBackend {
+    fn new_watcher(
+        state: &Arc<Mutex<FakeFsState>>,
+        coverage: FakeWatchCoverage,
+        executor: gpui::BackgroundExecutor,
+    ) -> Arc<fs_watcher::OsWatcher> {
+        let registrations = Arc::new(FakeWatchRegistrations {
+            coverage,
+            active_calls: Mutex::default(),
+            event_sink: std::sync::OnceLock::new(),
+        });
+        let backend: Box<dyn fs_watcher::WatchBackend> = Box::new(Self {
+            state: state.clone(),
+            registrations: registrations.clone(),
+        });
+        let mode = match registrations.coverage {
+            FakeWatchCoverage::Subtree => notify::RecursiveMode::Recursive,
+            FakeWatchCoverage::Directory => notify::RecursiveMode::NonRecursive,
+        };
+        let watcher = fs_watcher::OsWatcher::native(mode, executor);
+        watcher.set_test_backend(backend);
+        registrations
+            .event_sink
+            .get_or_init(|| Box::new(watcher.event_sink()));
+        state
+            .lock()
+            .watches
+            .backends
+            .push(Arc::downgrade(&registrations));
+        watcher
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -2048,12 +2195,13 @@ impl fs_watcher::WatchBackend for FakeWatchBackend {
         let mut state = self.state.try_lock().expect(
             "fake filesystem state is locked; this execution would have caused a test hang",
         );
-        state.watches.watch_calls.push(path.clone());
-        if let Some((_, file_path)) = state
+        let call_index = state.watches.watch_calls.len();
+        let create_on_watch = state
             .watches
             .file_to_create_on_watch
-            .take_if(|(watch_path, _)| *watch_path == path)
-        {
+            .take_if(|(watch_path, _)| *watch_path == path);
+        state.watches.watch_calls.push(path);
+        if let Some((_, file_path)) = create_on_watch {
             let inode = state.get_and_increment_inode();
             let mtime = state.get_and_increment_mtime();
             state
@@ -2072,17 +2220,18 @@ impl fs_watcher::WatchBackend for FakeWatchBackend {
                 })
                 .map_err(|error| notify::Error::generic(&error.to_string()))?;
         }
-        state.watches.registered_paths.push(path);
+        self.registrations.active_calls.lock().push(call_index);
         Ok(())
     }
 
     fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
         let path = normalize_path(path);
-        self.state
+        // Serialize registration changes with FakeFs event flushing.
+        let state = self.state.lock();
+        self.registrations
+            .active_calls
             .lock()
-            .watches
-            .registered_paths
-            .retain(|registered_path| *registered_path != path);
+            .retain(|&index| state.watches.watch_calls[index] != path);
         Ok(())
     }
 }
@@ -2115,6 +2264,7 @@ impl FakeFs {
             read_dir_call_count: 0,
             metadata_call_count: 0,
             read_dir_hooks: Default::default(),
+            unreadable_directories: Default::default(),
             path_write_counts: Default::default(),
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
             trash: Mutex::new(SlotMap::with_key()),
@@ -2122,30 +2272,45 @@ impl FakeFs {
             case_sensitive: true,
             file_locks: Default::default(),
             file_lock_waiters: Vec::new(),
+            path_case_sensitivity: Default::default(),
         }));
-        let native_watcher = fs_watcher::OsWatcher::with_backend(
-            fs_watcher::OsWatcherKind::Native,
-            executor.clone(),
-            Some(Box::new(FakeWatchBackend {
-                state: state.clone(),
-            })),
-        );
-        state.lock().watches.event_sink = Some(Box::new(native_watcher.event_sink()));
+        // The primary fake backend supplies subtree events even when the native
+        // watcher requests nonrecursive registrations (e.g. inotify on Linux).
+        let native_watcher =
+            FakeWatchBackend::new_watcher(&state, FakeWatchCoverage::Subtree, executor.clone());
+        let native_children = if native_watcher.is_recursive() {
+            FakeWatchBackend::new_watcher(&state, FakeWatchCoverage::Directory, executor.clone())
+        } else {
+            native_watcher.clone()
+        };
         let poll_watcher =
             fs_watcher::OsWatcher::new(fs_watcher::OsWatcherKind::Poll, executor.clone());
+        let watchers = fs_watcher::Watchers::for_test(
+            native_watcher,
+            poll_watcher,
+            native_children,
+            &executor,
+        );
 
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
             executor: executor.clone(),
             state,
-            native_watcher,
-            poll_watcher,
+            watchers,
         })
     }
 
     /// Configures whether the fake filesystem reports as case-sensitive.
     pub fn set_case_sensitive(&self, case_sensitive: bool) {
         self.state.lock().case_sensitive = case_sensitive;
+    }
+
+    /// The setting also applies to descendants of `root`.
+    pub fn set_path_case_sensitive(&self, root: &Path, case_sensitive: bool) {
+        self.state
+            .lock()
+            .path_case_sensitivity
+            .insert(root.to_path_buf(), case_sensitive);
     }
 
     pub fn set_next_mtime(&self, next_mtime: SystemTime) {
@@ -2194,7 +2359,7 @@ impl FakeFs {
     pub async fn insert_symlink(&self, path: impl AsRef<Path>, target: PathBuf) {
         let mut state = self.state.lock();
         let path = path.as_ref();
-        let file = FakeFsEntry::Symlink { target };
+        let file = state.new_symlink(target);
         state
             .write_path(path.as_ref(), move |e| match e {
                 btree_map::Entry::Vacant(e) => {
@@ -2304,6 +2469,17 @@ impl FakeFs {
         self.state.lock().buffered_events.clear();
     }
 
+    /// Controls whether `read_dir` succeeds, without emitting watch events.
+    pub fn set_directory_readable(&self, path: &Path, readable: bool) {
+        let mut state = self.state.lock();
+        let path = normalize_path(path);
+        if readable {
+            state.unreadable_directories.remove(&path);
+        } else {
+            state.unreadable_directories.insert(path);
+        }
+    }
+
     /// Simulates the kernel's watch queue overflowing: all buffered
     /// (undelivered) events are lost, and the watcher reports only a single
     /// `Rescan` event for `root`, mirroring how the native backends report
@@ -2326,7 +2502,16 @@ impl FakeFs {
 
     /// The paths currently registered with the watcher backend.
     pub fn registered_watch_paths(&self) -> Vec<PathBuf> {
-        self.state.lock().watches.registered_paths.clone()
+        let state = self.state.lock();
+        let mut active_calls = Vec::new();
+        for backend in state.watches.live_backends() {
+            active_calls.extend_from_slice(&backend.active_calls.lock());
+        }
+        active_calls.sort_unstable();
+        active_calls
+            .into_iter()
+            .map(|index| state.watches.watch_calls[index].clone())
+            .collect()
     }
 
     /// Runs once, immediately before the next `read_dir` resolves `path`.
@@ -3028,7 +3213,7 @@ impl FakeFs {
         self.state.lock().read_dir_call_count
     }
 
-    /// The roots passed to `Fs::watch` whose watchers are still alive.
+    /// Returns the requested roots of live watches.
     pub fn watched_paths(&self) -> Vec<PathBuf> {
         let state = self.state.lock();
         state
@@ -3155,6 +3340,29 @@ impl FakeFs {
 
         state.emit_event([(path, Some(PathEventKind::Removed))]);
         Ok(removed)
+    }
+
+    async fn create_watch(
+        &self,
+        path: &Path,
+    ) -> (
+        Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
+        Arc<fs_watcher::FsWatcher>,
+    ) {
+        self.simulate_random_delay().await;
+        // Zero latency: the deterministic executor doesn't advance time on its
+        // own, so a real debounce would stall every test until `advance_clock`.
+        let (events, watcher) = fs_watcher::watch_events(
+            self.this.upgrade().unwrap(),
+            self.watchers.clone(),
+            self.executor.clone(),
+            Duration::ZERO,
+        );
+        self.state
+            .lock()
+            .watch_roots
+            .push((normalize_path(path), Arc::downgrade(&watcher)));
+        (events, watcher)
     }
 
     pub fn trashed_paths(&self) -> Vec<PathBuf> {
@@ -3314,7 +3522,7 @@ impl Fs for FakeFs {
 
     async fn create_symlink(&self, path: &Path, target: PathBuf) -> Result<()> {
         let mut state = self.state.lock();
-        let file = FakeFsEntry::Symlink { target };
+        let file = state.new_symlink(target);
         state
             .write_path(path.as_ref(), move |e| match e {
                 btree_map::Entry::Vacant(e) => {
@@ -3613,6 +3821,7 @@ impl Fs for FakeFs {
         let state = self.state.lock();
         let canonical_path = state
             .canonicalize(&path, true)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
             .with_context(|| format!("path does not exist: {path:?}"))?;
         Ok(canonical_path)
     }
@@ -3641,11 +3850,26 @@ impl Fs for FakeFs {
         state.metadata_call_count += 1;
         if let Some((mut entry, _)) = state.try_entry(&path, false) {
             let is_symlink = entry.is_symlink();
-            if is_symlink {
+            if let FakeFsEntry::Symlink {
+                inode,
+                mtime,
+                target,
+            } = entry
+            {
+                let link_metadata = Metadata {
+                    inode: *inode,
+                    mtime: *mtime,
+                    len: target.as_os_str().len() as u64,
+                    is_dir: false,
+                    is_symlink: true,
+                    is_fifo: false,
+                    is_executable: false,
+                    is_writable: true,
+                };
                 if let Some(e) = state.try_entry(&path, true).map(|e| e.0) {
                     entry = e;
                 } else {
-                    return Ok(None);
+                    return Ok(Some(link_metadata));
                 }
             }
 
@@ -3698,7 +3922,7 @@ impl Fs for FakeFs {
         let (entry, _) = state
             .try_entry(&path, false)
             .with_context(|| format!("path does not exist: {path:?}"))?;
-        if let FakeFsEntry::Symlink { target } = entry {
+        if let FakeFsEntry::Symlink { target, .. } = entry {
             Ok(target.clone())
         } else {
             anyhow::bail!("not a symlink: {path:?}")
@@ -3717,6 +3941,9 @@ impl Fs for FakeFs {
         }
         let mut state = self.state.lock();
         state.read_dir_call_count += 1;
+        if state.unreadable_directories.contains(&path) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
         let entry = state.entry(&path)?;
         let children = entry.dir_entries(&path)?;
         let paths = children
@@ -3726,7 +3953,7 @@ impl Fs for FakeFs {
         Ok(Box::pin(futures::stream::iter(paths)))
     }
 
-    async fn watch(
+    async fn watch_events(
         &self,
         path: &Path,
         _: Duration,
@@ -3734,23 +3961,25 @@ impl Fs for FakeFs {
         Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
         Arc<dyn Watcher>,
     ) {
-        self.simulate_random_delay().await;
-        // Zero latency: the deterministic executor doesn't advance time on its
-        // own, so a real debounce would stall every test until `advance_clock`.
-        let (events, watcher) = fs_watcher::watch(
-            self.this.upgrade().unwrap(),
-            self.native_watcher.clone(),
-            self.poll_watcher.clone(),
-            self.executor.clone(),
-            path,
-            Duration::ZERO,
-        )
-        .await;
-        self.state
-            .lock()
-            .watch_roots
-            .push((normalize_path(path), Arc::downgrade(&watcher)));
+        let (events, watcher) = self.create_watch(path).await;
+        watcher.add_root(path).await;
         (events, watcher)
+    }
+
+    async fn watch_changes(
+        self: Arc<Self>,
+        path: &Path,
+        scope: WatchScope,
+        _: Duration,
+    ) -> Result<BoxStream<'static, Vec<PathEvent>>> {
+        recursive_watcher::start(
+            self.clone(),
+            path,
+            scope,
+            &self.executor,
+            self.create_watch(path),
+        )
+        .await
     }
 
     fn open_repo(
@@ -3801,10 +4030,7 @@ impl Fs for FakeFs {
     }
 
     fn record_watcher_diagnostics(&self) -> Option<fs_watcher::WatchRecording> {
-        Some(fs_watcher::WatchRecording::new([
-            self.native_watcher.clone(),
-            self.poll_watcher.clone(),
-        ]))
+        Some(self.watchers.record_diagnostics())
     }
 
     fn path_exists(&self, path: &Path) -> bool {
@@ -3814,8 +4040,8 @@ impl Fs for FakeFs {
             .is_some()
     }
 
-    fn is_path_case_sensitive(&self, _path: &Path) -> bool {
-        self.state.lock().case_sensitive
+    fn is_path_case_sensitive(&self, path: &Path) -> bool {
+        self.state.lock().is_path_case_sensitive(path)
     }
 
     fn requires_poll_watcher(&self, _path: &Path) -> bool {
@@ -3969,20 +4195,26 @@ fn read_recursive<'a>(
 // can we get file id not open the file twice?
 // https://github.com/rust-lang/rust/issues/63010
 #[cfg(target_os = "windows")]
-async fn file_id(path: impl AsRef<Path>) -> Result<u64> {
+async fn file_id(path: impl AsRef<Path>, follow_symlink: bool) -> Result<u64> {
     use std::os::windows::io::AsRawHandle;
 
     use smol::fs::windows::OpenOptionsExt;
     use windows::Win32::{
         Foundation::HANDLE,
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            GetFileInformationByHandle,
         },
     };
 
+    let flags = if follow_symlink {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    };
     let file = smol::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .access_mode(0)
+        .custom_flags(flags.0)
         .open(path)
         .await?;
 

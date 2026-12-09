@@ -1388,7 +1388,7 @@ impl LocalWorktree {
                     force_defer_watch || (scanning_enabled && fs.requires_poll_watcher(&abs_path));
 
                 let (events, watcher) = if scanning_enabled && !defer_watch {
-                    fs.watch(&abs_path, FS_WATCH_LATENCY).await
+                    fs.watch_events(&abs_path, FS_WATCH_LATENCY).await
                 } else {
                     (Box::pin(stream::pending()) as _, Arc::new(NullWatcher) as _)
                 };
@@ -4599,7 +4599,7 @@ impl BackgroundScanner {
             };
             if is_file {
                 self.fs
-                    .watch(global_gitignore_path, FS_WATCH_LATENCY)
+                    .watch_events(global_gitignore_path, FS_WATCH_LATENCY)
                     .await
                     .0
             } else {
@@ -4664,7 +4664,7 @@ impl BackgroundScanner {
         if self.defer_watch {
             let (events, watcher) = self
                 .fs
-                .watch(root_abs_path.as_path(), FS_WATCH_LATENCY)
+                .watch_events(root_abs_path.as_path(), FS_WATCH_LATENCY)
                 .await;
             self.watcher = watcher;
             fs_events_rx = Box::pin(events.map(|events| events.into_iter().collect()));

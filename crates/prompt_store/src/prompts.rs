@@ -269,7 +269,7 @@ impl PromptBuilder {
                     }
 
                     if params.fs.is_dir(parent_dir).await {
-                        let (mut changes, _watcher) = params.fs.watch(parent_dir, Duration::from_secs(1)).await;
+                        let (mut changes, _watcher) = params.fs.watch_events(parent_dir, Duration::from_secs(1)).await;
                         while let Some(changed_paths) = changes.next().await {
                             if changed_paths.iter().any(|p| &p.path == &templates_dir) {
                                 let mut log_message = format!("Prompt template overrides directory detected at {}", templates_dir.display());
@@ -304,8 +304,8 @@ impl PromptBuilder {
                 // - Monitor the parent directory to detect if the template overrides directory is deleted.
                 // - Monitor the template overrides directory to re-register templates when they change.
                 // Combine both watch streams into a single stream.
-                let (parent_changes, parent_watcher) = params.fs.watch(parent_dir, Duration::from_secs(1)).await;
-                let (changes, watcher) = params.fs.watch(&templates_dir, Duration::from_secs(1)).await;
+                let (parent_changes, parent_watcher) = params.fs.watch_events(parent_dir, Duration::from_secs(1)).await;
+                let (changes, watcher) = params.fs.watch_events(&templates_dir, Duration::from_secs(1)).await;
                 let mut combined_changes = futures::stream::select(changes, parent_changes);
 
                 while let Some(changed_paths) = combined_changes.next().await {
