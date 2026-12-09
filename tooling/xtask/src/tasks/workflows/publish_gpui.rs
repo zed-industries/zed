@@ -18,7 +18,7 @@ const CHECKOUT: &str = "source";
 const TAG: &str = "${{ matrix.release.tag }}";
 
 pub fn publish_gpui() -> Workflow {
-    let bump = WorkflowInput::string("bump", Some("patch".to_owned()))
+    let bump = WorkflowInput::string("bump", Some("minor".to_owned()))
         .description("Version component to bump: major, minor, or patch");
     let version = WorkflowInput::string("version", None)
         .optional()
@@ -289,7 +289,8 @@ fn checkout_commit(commit: &StepOutput) -> Step<Run> {
 
 fn publish_crate(token: &StepOutput) -> Step<Run> {
     named::bash(indoc! {r#"
-        version=${TAG#gpui-v}
+        version=${TAG#gpui-}
+        version=${version#v}
         if curl --fail --silent --output /dev/null -A "Zed GPUI releases" \
             "https://crates.io/api/v1/crates/$CRATE_NAME/$version"; then
             echo "$CRATE_NAME@$version is already published on crates.io; skipping"

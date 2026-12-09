@@ -20,7 +20,7 @@ pub fn load_workspace_graph(manifest_path: &Path) -> Result<PackageGraph> {
 }
 
 /// Returns all GPUI crates in the current workspace
-pub fn gpui_crates(graph: &PackageGraph) -> Result<PackageSet<'_>> {
+fn gpui_crates(graph: &PackageGraph) -> Result<PackageSet<'_>> {
     Ok(
         release_dependencies(graph)?.filter(DependencyDirection::Reverse, |package| {
             package.in_workspace() || is_zed_fork(package.source())
@@ -36,23 +36,9 @@ pub(super) fn release_dependencies(graph: &PackageGraph) -> Result<PackageSet<'_
         .collect::<Vec<_>>();
     ensure!(!roots.is_empty(), "no GPUI crates found in the workspace");
 
-    let all_non_dev = graph
-        .query_forward(roots.iter().copied())?
-        .resolve_with_fn(|_, link| !link.dev_only());
-    // Published crates.io packages have immutable manifests, so anything in their
-    // transitive closure (including `[patch.crates-io]` Git overrides) must remain
-    // on its upstream crates.io identity rather than being renamed to `zed-*`.
-    let crates_io = all_non_dev
-        .filter(DependencyDirection::Forward, |package| {
-            package.source().is_crates_io()
-        })
-        .to_package_query(DependencyDirection::Forward)
-        .resolve_with_fn(|_, link| !link.dev_only());
-
-    Ok(graph.query_forward(roots)?.resolve_with_fn(|_, link| {
-        !link.dev_only()
-            && (link.to().in_workspace() || !crates_io.contains(link.to().id()).unwrap_or(false))
-    }))
+    Ok(graph
+        .query_forward(roots)?
+        .resolve_with_fn(|_, link| !link.dev_only() && !link.to().source().is_crates_io()))
 }
 
 pub fn explain_crate<'graph>(

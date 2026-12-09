@@ -70,7 +70,8 @@ impl Release {
     pub(super) fn write_workflow_output(&self, output: &Path) -> Result<()> {
         use std::io::Write as _;
 
-        let tag = format!("gpui-v{}", self.version);
+        let gpui_tag = format!("v{}", self.version);
+        let fork_tag = format!("gpui-v{}", self.version);
         let mut repositories = Vec::new();
         let mut crates = Vec::new();
         for group in &self.repositories {
@@ -78,12 +79,17 @@ impl Release {
                 .repository
                 .split_once('/')
                 .context("missing repository owner")?;
+            let tag = if group.repository == super::GPUI_REPOSITORY {
+                &gpui_tag
+            } else {
+                &fork_tag
+            };
             let repository = RepositoryMatrixEntry {
                 repository: &group.repository,
                 repo,
                 revision: &group.revision,
                 upstream: group.upstream.as_deref(),
-                tag: &tag,
+                tag,
             };
             repositories.push(repository);
             for (index, krate) in group.crates.iter().enumerate() {

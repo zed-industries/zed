@@ -7,7 +7,7 @@ on:
       bump:
         description: 'Version component to bump: major, minor, or patch'
         type: string
-        default: patch
+        default: minor
       version:
         description: Explicit version to publish (optional; overrides bump)
         type: string
@@ -264,7 +264,8 @@ jobs:
       uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
     - name: publish_gpui::publish_crate
       run: |
-        version=${TAG#gpui-v}
+        version=${TAG#gpui-}
+        version=${version#v}
         if curl --fail --silent --output /dev/null -A "Zed GPUI releases" \
             "https://crates.io/api/v1/crates/$CRATE_NAME/$version"; then
             echo "$CRATE_NAME@$version is already published on crates.io; skipping"
