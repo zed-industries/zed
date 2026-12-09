@@ -8907,6 +8907,7 @@ impl GitPanel {
                                                 entry,
                                                 has_write_access,
                                                 show_checkbox,
+                                                repo,
                                                 window,
                                                 cx,
                                             ));
@@ -9461,10 +9462,13 @@ impl GitPanel {
             )
         };
 
-        let dragged_paths = self.dragged_paths(ix, &entry.repo_path, repo);
-        let entry_count = dragged_paths.len();
-        let dragged_icon = file_icon.clone();
-        let dragged_filename: SharedString = display_name.clone().into();
+        let id_for_diff_stat = id.clone();
+        let row = Self::draggable_row(
+            id,
+            self.dragged_paths(ix, &entry.repo_path, repo),
+            file_icon.clone(),
+            display_name.clone().into(),
+        );
 
         let folder_indicator = settings.folder_indicator;
         let name_row = h_flex()
@@ -9519,11 +9523,7 @@ impl GitPanel {
                 }
             });
 
-        let id_for_diff_stat = id.clone();
-
-        h_flex()
-            .id(id)
-            .h(self.list_item_height())
+        row.h(self.list_item_height())
             .w_full()
             .pl_2p5()
             .pr_1()
@@ -9613,17 +9613,6 @@ impl GitPanel {
                         ),
                 )
             })
-            .on_drag(
-                DraggedProjectItems::Paths(dragged_paths),
-                move |_, click_offset, _, cx| {
-                    cx.new(|_| DraggedGitEntryView {
-                        icon: dragged_icon.clone(),
-                        filename: dragged_filename.clone(),
-                        entry_count,
-                        click_offset,
-                    })
-                },
-            )
             .on_click({
                 cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.modifiers().shift {
@@ -9665,6 +9654,7 @@ impl GitPanel {
         entry: &GitTreeDirEntry,
         has_write_access: bool,
         show_checkbox: bool,
+        repo: &Repository,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -9719,14 +9709,13 @@ impl GitPanel {
             IconName::Folder
         };
 
-        let stage_status = if let Some(repo) = &self.active_repository {
-            self.stage_status_for_directory(entry, repo.read(cx))
-        } else {
-            util::debug_panic!(
-                "Won't have entries to render without an active repository in Git Panel"
-            );
-            StageStatus::PartiallyStaged
-        };
+        let row = Self::draggable_row(
+            id,
+            self.dragged_paths(ix, &entry.key.path, repo),
+            folder_indicators.icon.clone(),
+            entry.name.clone(),
+        );
+        let stage_status = self.stage_status_for_directory(entry, repo);
 
         let stage_intent = StageIntent::for_section(entry.key.section);
         let resolved_conflict = self.is_resolved_conflict(ix, cx);
@@ -9765,9 +9754,7 @@ impl GitPanel {
                 indicators
             }))
             .child(self.entry_label(entry.name.clone(), label_color).truncate());
-        h_flex()
-            .id(id)
-            .h(self.list_item_height())
+        row.h(self.list_item_height())
             .min_w_0()
             .w_full()
             .pl_2p5()
@@ -9850,6 +9837,26 @@ impl GitPanel {
                 }),
             )
             .into_any_element()
+    }
+
+    fn draggable_row(
+        id: ElementId,
+        paths: Vec<PathBuf>,
+        icon: Option<SharedString>,
+        filename: SharedString,
+    ) -> gpui::Stateful<Div> {
+        let entry_count = paths.len();
+        h_flex().id(id).on_drag(
+            DraggedProjectItems::Paths(paths),
+            move |_, click_offset, _, cx| {
+                cx.new(|_| DraggedGitEntryView {
+                    icon: icon.clone(),
+                    filename: filename.clone(),
+                    entry_count,
+                    click_offset,
+                })
+            },
+        )
     }
 
     fn path_formatted(
@@ -19078,13 +19085,6 @@ mod tests {
         .unwrap();
         settle_git_panel(&project, &panel, &mut cx).await;
 
-        fn dragged_paths(panel: &GitPanel, path: &str, cx: &App) -> Vec<PathBuf> {
-            let index = entry_index_for_repo_path(panel, &repo_path(path)).unwrap();
-            let entry = panel.entries[index].status_entry().unwrap();
-            let repo = panel.active_repository.as_ref().unwrap().read(cx);
-            panel.dragged_paths(index, &entry.repo_path, repo)
-        }
-
         panel.update_in(&mut cx, |panel, _window, cx| {
             let live = PathBuf::from(path!("/project/a.txt"));
             let deleted = PathBuf::from(path!("/project/deleted file.txt"));
@@ -19109,6 +19109,95 @@ mod tests {
                 "dragging an unmarked row should carry only that row",
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_dragged_directory_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().tree_view = Some(true);
+                });
+            });
+        });
+        let (fs, project, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "src": {"lib.rs": ""}, "top.txt": ""}),
+            &[
+                ("src/lib.rs", StatusCode::Modified),
+                ("top.txt", StatusCode::Modified),
+            ],
+        )
+        .await;
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            let deleted_path = repo_path("gone/file.txt");
+            state
+                .head_contents
+                .insert(deleted_path.clone(), b"gone".to_vec());
+            state.index_contents.insert(deleted_path, b"gone".to_vec());
+        })
+        .unwrap();
+        settle_git_panel(&project, &panel, &mut cx).await;
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let index = directory_index_for_repo_path(panel, &repo_path("src")).unwrap();
+            let directory = panel.entries[index].directory_entry().unwrap();
+            assert!(directory.expanded);
+            assert_eq!(
+                dragged_paths(panel, "src", cx),
+                [PathBuf::from(path!("/project/src"))]
+            );
+            let key = directory.key.clone();
+            panel.toggle_directory(&key, window, cx);
+        });
+        await_git_panel_entries(&panel, &mut cx).await;
+
+        panel.update_in(&mut cx, |panel, _, cx| {
+            let index = directory_index_for_repo_path(panel, &repo_path("src")).unwrap();
+            assert!(!panel.entries[index].directory_entry().unwrap().expanded);
+            mark_file(panel, "top.txt");
+            assert_eq!(
+                dragged_paths(panel, "src", cx),
+                [PathBuf::from(path!("/project/src"))]
+            );
+            panel.mark_row(index);
+            assert_eq!(
+                dragged_paths(panel, "src", cx),
+                [
+                    PathBuf::from(path!("/project/src")),
+                    PathBuf::from(path!("/project/top.txt"))
+                ],
+            );
+
+            let missing = directory_index_for_repo_path(panel, &repo_path("gone")).unwrap();
+            assert_eq!(
+                dragged_paths(panel, "gone", cx),
+                [PathBuf::from(path!("/project/gone"))]
+            );
+            panel.mark_row(missing);
+            let paths = dragged_paths(panel, "gone", cx);
+            assert_eq!(paths.first(), Some(&PathBuf::from(path!("/project/gone"))));
+            assert_eq!(
+                paths.into_iter().collect::<HashSet<_>>(),
+                HashSet::from_iter([
+                    PathBuf::from(path!("/project/gone")),
+                    PathBuf::from(path!("/project/src")),
+                    PathBuf::from(path!("/project/top.txt"))
+                ])
+            );
+        });
+    }
+
+    fn dragged_paths(panel: &GitPanel, path: &str, cx: &App) -> Vec<PathBuf> {
+        let path = repo_path(path);
+        let index = panel
+            .entries
+            .iter()
+            .position(|entry| entry.repo_path() == Some(&path))
+            .unwrap();
+        let repo = panel.active_repository.as_ref().unwrap().read(cx);
+        panel.dragged_paths(index, &path, repo)
     }
 
     #[gpui::test]
