@@ -759,7 +759,6 @@ fn process_ancestors(pid: u32) -> Vec<sysinfo::Pid> {
     ancestors
 }
 
-/// Where a terminal view lives in a workspace.
 enum TerminalLocation {
     Center(Entity<TerminalView>),
     Dock {
@@ -768,12 +767,12 @@ enum TerminalLocation {
     },
 }
 
-/// The terminal of `workspace` whose shell or foreground process is one of `pids`.
 fn find_terminal(
     workspace: &Entity<Workspace>,
     pids: &[sysinfo::Pid],
     cx: &App,
 ) -> Option<TerminalLocation> {
+    // `pid` is the terminal's foreground process and `fallback_pid` its shell.
     let runs_one_of = |terminal_view: &Entity<TerminalView>| {
         let terminal = terminal_view.read(cx).terminal().read(cx);
         terminal.pid().is_some_and(|pid| pids.contains(&pid))
@@ -3757,7 +3756,6 @@ mod tests {
             .expect("the window is open");
     }
 
-    /// Each pane of `workspace`, in the center and in the terminal panel, with its active item.
     fn active_item_of_each_pane(
         workspace: &Entity<Workspace>,
         cx: &App,
@@ -3776,7 +3774,6 @@ mod tests {
             .collect()
     }
 
-    /// The active window and the focused element of each window.
     fn window_focus_state(
         cx: &mut TestAppContext,
     ) -> (Option<AnyWindowHandle>, Vec<Option<FocusHandle>>) {
@@ -4119,8 +4116,8 @@ mod tests {
         );
         assert_test_process_request_fails_without_moving_focus(&app_state, cx);
 
-        // The window without terminals stays the active one, so a lookup that activated the
-        // window with terminals before finding no match would show.
+        // The window without terminals stays the active one, so a lookup that activates the
+        // window with terminals before it finds no match fails the check of the active window.
         let fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
         focus_center_pane(fixture.window, cx);
         window_without_terminals
