@@ -2,6 +2,8 @@
 
 #[path = "example_support/fonts.rs"]
 mod example_support;
+#[path = "example_support/image_http.rs"]
+mod image_http;
 
 use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, ImageCache,
@@ -9,14 +11,12 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, hash, image_cache, img,
     prelude::*, px, rgb, size,
 };
-#[cfg(not(target_family = "wasm"))]
-use reqwest_client::ReqwestClient;
-use std::{collections::HashMap, sync::Arc};
+use gpui_util::collections::FxHashMap;
+use std::sync::Arc;
 
 const IMAGES_IN_GALLERY: usize = 30;
 
 struct ImageGallery {
-    image_key: String,
     items_count: usize,
     total_count: usize,
     image_cache: Entity<RetainAllImageCache>,
@@ -27,12 +27,6 @@ impl ImageGallery {
         self.image_cache
             .update(cx, |image_cache, cx| image_cache.clear(window, cx));
 
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-
-        self.image_key = format!("{}", t);
         self.total_count += self.items_count;
         cx.notify();
     }
@@ -40,8 +34,14 @@ impl ImageGallery {
 
 impl Render for ImageGallery {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let image_url: SharedString =
-            format!("https://picsum.photos/400/200?t={}", self.image_key).into();
+        let gallery_image = |index| {
+            let id = self.total_count + index;
+            #[cfg(not(target_family = "wasm"))]
+            let url = image_http::fixture_url(id);
+            #[cfg(target_family = "wasm")]
+            let url = format!("https://picsum.photos/400/200?t={id}");
+            img(url).size_20()
+        };
 
         div()
             .flex()
@@ -96,7 +96,7 @@ impl Render for ImageGallery {
                             .justify_around()
                             .children(
                                 (0..self.items_count)
-                                    .map(|ix| img(format!("{}-{}", image_url, ix)).size_20()),
+                                    .map(gallery_image),
                             ),
                     ),
             )
@@ -126,7 +126,7 @@ impl Render for ImageGallery {
                             .justify_around()
                             .children(
                                 (0..self.items_count)
-                                    .map(|ix| img(format!("{}-{}", image_url, ix)).size_20()),
+                                    .map(gallery_image),
                             ),
                     )
             ))
@@ -169,7 +169,7 @@ impl ImageCacheProvider for SimpleLruCacheProvider {
 struct SimpleLruCache {
     max_items: usize,
     usages: Vec<u64>,
-    cache: HashMap<u64, gpui::ImageCacheItem>,
+    cache: FxHashMap<u64, gpui::ImageCacheItem>,
 }
 
 impl SimpleLruCache {
@@ -186,7 +186,7 @@ impl SimpleLruCache {
         Self {
             max_items,
             usages: Vec::with_capacity(max_items),
-            cache: HashMap::with_capacity(max_items),
+            cache: FxHashMap::with_capacity_and_hasher(max_items, Default::default()),
         }
     }
 }
@@ -241,14 +241,7 @@ fn run_example() {
     let app = gpui_platform::application();
     #[cfg(target_family = "wasm")]
     let app = gpui_platform::single_threaded_web();
-    #[cfg(not(target_family = "wasm"))]
-    let http_client =
-        ReqwestClient::user_agent("gpui example").expect("failed to create HTTP client");
-    #[cfg(target_family = "wasm")]
-    let http_client = gpui_web::FetchHttpClient::new(app.foreground_executor().to_send());
-    let app = app.with_http_client(Arc::new(http_client));
-
-    app.run(move |cx: &mut App| {
+    image_http::with_client(app).run(move |cx: &mut App| {
         if !example_support::load_fonts(cx) {
             return;
         }
@@ -276,13 +269,12 @@ fn run_example() {
 
         cx.open_window(window_options, |_, cx| {
             cx.new(|ctx| ImageGallery {
-                image_key: "".into(),
                 items_count: IMAGES_IN_GALLERY,
                 total_count: 0,
                 image_cache: RetainAllImageCache::new(ctx),
             })
         })
-        .unwrap();
+        .detach_and_log_err(cx);
     });
 }
 

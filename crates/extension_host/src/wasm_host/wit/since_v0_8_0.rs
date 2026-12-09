@@ -1,4 +1,3 @@
-use crate::wasm_host::wit::since_v0_6_0::slash_command::SlashCommandOutputSection;
 use crate::wasm_host::wit::{CompletionKind, CompletionLabelDetails, InsertTextFormat, SymbolKind};
 use crate::wasm_host::{
     WasmState,
@@ -142,6 +141,7 @@ impl From<dap::TcpArguments> for extension::TcpArguments {
             host: value.host.into(),
             port: value.port,
             timeout: value.timeout,
+            stdio_proxy: None,
         }
     }
 }
@@ -490,45 +490,6 @@ impl From<extension::SymbolKind> for SymbolKind {
     }
 }
 
-impl From<extension::SlashCommand> for SlashCommand {
-    fn from(value: extension::SlashCommand) -> Self {
-        Self {
-            name: value.name,
-            description: value.description,
-            tooltip_text: value.tooltip_text,
-            requires_argument: value.requires_argument,
-        }
-    }
-}
-
-impl From<SlashCommandOutput> for extension::SlashCommandOutput {
-    fn from(value: SlashCommandOutput) -> Self {
-        Self {
-            text: value.text,
-            sections: value.sections.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<SlashCommandOutputSection> for extension::SlashCommandOutputSection {
-    fn from(value: SlashCommandOutputSection) -> Self {
-        Self {
-            range: value.range.start as usize..value.range.end as usize,
-            label: value.label,
-        }
-    }
-}
-
-impl From<SlashCommandArgumentCompletion> for extension::SlashCommandArgumentCompletion {
-    fn from(value: SlashCommandArgumentCompletion) -> Self {
-        Self {
-            label: value.label,
-            new_text: value.new_text,
-            run_command: value.run_command,
-        }
-    }
-}
-
 impl TryFrom<ContextServerConfiguration> for extension::ContextServerConfiguration {
     type Error = anyhow::Error;
 
@@ -756,9 +717,7 @@ async fn convert_response(
 
 impl nodejs::Host for WasmState {
     async fn node_binary_path(&mut self) -> wasmtime::Result<Result<String, String>> {
-        self.host
-            .node_runtime
-            .binary_path()
+        self.execute_node_command(node_runtime::NodeBinaryPath, "Locate Node.js".into())
             .await
             .map(|path| path.to_string_lossy().into_owned())
             .to_wasmtime_result()
@@ -768,24 +727,55 @@ impl nodejs::Host for WasmState {
         &mut self,
         package_name: String,
     ) -> wasmtime::Result<Result<String, String>> {
-        self.host
-            .node_runtime
-            .npm_package_latest_version(&package_name)
-            .await
-            .map(|v| v.to_string())
-            .to_wasmtime_result()
+        let reason = format!("Find the latest version of {package_name}");
+        self.execute_node_command(
+            node_runtime::LatestNpmPackageVersion {
+                package: package_name,
+                requirement: None,
+            },
+            reason,
+        )
+        .await
+        .map(|v| v.to_string())
+        .to_wasmtime_result()
     }
 
     async fn npm_package_installed_version(
         &mut self,
         package_name: String,
     ) -> wasmtime::Result<Result<Option<String>, String>> {
-        self.host
-            .node_runtime
-            .npm_package_installed_version(&self.work_dir(), &package_name)
-            .await
-            .map(|option| option.map(|version| version.to_string()))
-            .to_wasmtime_result()
+        let store = self.host.managed_resources.clone();
+        let bill = managed_resources::ResourceExecutionBill {
+            root: managed_resources::ExecutionBillRoot::Extension {
+                id: self.manifest.id.clone().into(),
+            },
+            reasoning: vec![format!("Find the installed version of {package_name}").into()],
+            source: self.language_server_status_source,
+        };
+        #[expect(
+            clippy::async_yields_async,
+            reason = "Await acquisition outside the shared main-thread message queue so approvals do not block other calls"
+        )]
+        let acquisition = self
+            .on_main_thread(async move |cx| {
+                managed_resources::ManagedResourceStore::acquire::<node_runtime::Npm>(
+                    &store,
+                    "node".into(),
+                    bill,
+                    cx,
+                )
+            })
+            .await;
+        let directory = self.work_dir();
+        async move {
+            acquisition
+                .await?
+                .installed_package_version(&directory, &package_name)
+                .await
+        }
+        .await
+        .map(|option| option.map(|version| version.to_string()))
+        .to_wasmtime_result()
     }
 
     async fn npm_install_package(
@@ -797,16 +787,304 @@ impl nodejs::Host for WasmState {
             .grant_npm_install_package(&package_name)
             .into_wasmtime_result()?;
 
-        self.host
-            .node_runtime
-            .npm_install_packages(&self.work_dir(), &[(&package_name, &version)])
-            .await
-            .to_wasmtime_result()
+        let reason = format!("Install npm package {package_name}@{version}");
+        self.execute_node_command(
+            node_runtime::InstallNpmPackages {
+                directory: self.work_dir(),
+                packages: vec![(package_name, version)],
+            },
+            reason,
+        )
+        .await
+        .to_wasmtime_result()
+    }
+}
+
+impl WasmState {
+    async fn execute_node_command<Output: Send + 'static>(
+        &mut self,
+        command: impl managed_resources::ManagedResourceCommand<
+            node_runtime::Npm,
+            Output = Result<Output>,
+        > + Send,
+        reason: String,
+    ) -> Result<Output> {
+        let store = self.host.managed_resources.clone();
+        let bill = managed_resources::ResourceExecutionBill {
+            root: managed_resources::ExecutionBillRoot::Extension {
+                id: self.manifest.id.clone().into(),
+            },
+            reasoning: vec![reason.into()],
+            source: self.language_server_status_source,
+        };
+        #[expect(
+            clippy::async_yields_async,
+            reason = "Await execution outside the shared main-thread message queue so approvals do not block other calls"
+        )]
+        let task = self
+            .on_main_thread(async move |cx| {
+                managed_resources::ManagedResourceStore::execute::<node_runtime::Npm, _>(
+                    &store,
+                    "node".into(),
+                    command,
+                    bill,
+                    cx,
+                )
+            })
+            .await;
+        task.await?
     }
 }
 
 #[async_trait]
 impl lsp::Host for WasmState {}
+
+#[cfg(all(test, unix))]
+mod npm_tests {
+    use super::*;
+    use crate::{capability_granter::CapabilityGranter, wasm_host::WasmHost};
+    use gpui::{AppContext as _, Task, TestAppContext, UpdateGlobal as _};
+    use managed_resources::{
+        ExecutionBillRoot, ManagedResourceStore, ResourcePermission, ResourcePermissionRequest,
+    };
+    use node_runtime::Npm;
+    use serde_json::json;
+    use std::{cell::Cell, os::unix::fs::PermissionsExt, rc::Rc};
+
+    #[gpui::test]
+    async fn node_operations_check_host_permissions(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = util::test::TempTree::new(json!({"test-extension": {
+            "node_modules": {"test-package": {"package.json": "{\"version\":\"1.0.7\"}"}}
+        }}));
+        let node = directory.path().join("node");
+        let npm = directory.path().join("npm");
+        for path in [&node, &npm] {
+            std::fs::write(
+                path,
+                r#"#!/bin/sh
+echo called >> "$0.calls"
+for arg in "$@"; do
+  case "$arg" in
+    install) printf '%s\n' "$@" > "$0.args"; exit 0;;
+    info) echo '{"dist-tags":{"latest":"2.3.4"},"versions":["2.3.4"]}'; exit 0;;
+    config) echo '{}'; exit 0;;
+  esac
+done
+echo v22.0.0
+"#,
+            )
+            .expect("write executable");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("make executable");
+        }
+        let allow = Rc::new(Cell::new(false));
+        let approvals = Rc::new(Cell::new(0));
+        let host = cx.update(|cx| {
+            let settings = ::settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            release_channel::init(Version::new(0, 0, 0), cx);
+            extension::init(cx);
+            gpui_tokio::init(cx);
+            let store = cx.new(|_| {
+                let allow = allow.clone();
+                let approvals = approvals.clone();
+                ManagedResourceStore::new(Default::default(), move |request, _| {
+                    let ResourcePermissionRequest::ExecuteCommand { bill, .. } = request else {
+                        panic!("configured Node must not require management");
+                    };
+                    assert_eq!(
+                        bill.root,
+                        ExecutionBillRoot::Extension {
+                            id: "test-extension".into()
+                        }
+                    );
+                    approvals.set(approvals.get() + 1);
+                    Task::ready(if allow.get() {
+                        ResourcePermission::Allowed
+                    } else {
+                        ResourcePermission::Denied
+                    })
+                })
+            });
+            cx.set_http_client(Arc::new(::http_client::BlockedHttpClient));
+            WasmHost::new(
+                fs::FakeFs::new(cx.background_executor().clone()),
+                Arc::new(::http_client::BlockedHttpClient),
+                store,
+                Arc::new(extension::ExtensionHostProxy::default()),
+                directory.path().to_path_buf(),
+                cx,
+            )
+        });
+        let configure = |cx: &mut TestAppContext, node: &std::path::Path, npm: &std::path::Path| {
+            cx.update(|cx| {
+                ::settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.node = Some(::settings::NodeBinarySettings {
+                            path: Some(node.to_string_lossy().into_owned()),
+                            npm_path: Some(npm.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        });
+                    });
+                })
+            });
+        };
+        configure(cx, &directory.path().join("missing-node"), &npm);
+        let manifest: Arc<extension::ExtensionManifest> = Arc::new(
+            serde_json::from_value(json!({
+                "id": "test-extension", "name": "Test", "version": "1.0.0", "schema_version": 1
+            }))
+            .expect("manifest"),
+        );
+        let mut state = WasmState {
+            capability_granter: CapabilityGranter::new(Vec::new(), manifest.clone()),
+            manifest: manifest.clone(),
+            host,
+            table: wasmtime::component::ResourceTable::new(),
+            ctx: wasmtime_wasi::WasiCtxBuilder::new().build(),
+            language_server_status_source: None,
+        };
+        assert!(
+            ManagedResourceStore::acquire::<Npm>(
+                &cx.new(|_| ManagedResourceStore::default()),
+                "node".into(),
+                managed_resources::ResourceExecutionBill {
+                    root: ExecutionBillRoot::Extension {
+                        id: "test-extension".into()
+                    },
+                    reasoning: vec![],
+                    source: None,
+                },
+                &mut cx.to_async(),
+            )
+            .await
+            .is_err(),
+            "an installed package must not bypass runtime acquisition"
+        );
+        assert!(
+            nodejs::Host::npm_package_installed_version(&mut state, "test-package".into())
+                .await
+                .expect("host response")
+                .is_err(),
+            "the host must acquire a runtime even when the package exists"
+        );
+        assert_eq!(approvals.get(), 0);
+        configure(cx, &node, &npm);
+        let rejected =
+            nodejs::Host::npm_install_package(&mut state, "test-package".into(), "1.2.3".into())
+                .await;
+        assert!(rejected.is_err());
+        assert_eq!(approvals.get(), 0);
+        state.capability_granter = CapabilityGranter::new(
+            vec![
+                serde_json::from_value(json!({
+                    "kind": "npm:install", "package": "test-package"
+                }))
+                .expect("capability"),
+            ],
+            manifest,
+        );
+        let rejected =
+            nodejs::Host::npm_install_package(&mut state, "test-package".into(), "1.2.3".into())
+                .await
+                .expect("host response");
+        assert!(rejected.is_err());
+        assert_eq!(approvals.get(), 1);
+        assert!(!directory.path().join("npm.args").exists());
+        allow.set(true);
+        nodejs::Host::npm_install_package(&mut state, "test-package".into(), "1.2.3".into())
+            .await
+            .expect("host response")
+            .expect("installation");
+        assert_eq!(approvals.get(), 2);
+        let arguments =
+            std::fs::read_to_string(directory.path().join("npm.args")).expect("npm ran");
+        assert!(
+            arguments
+                .lines()
+                .any(|argument| argument == "test-package@1.2.3")
+        );
+        assert!(
+            arguments
+                .lines()
+                .any(|argument| argument == state.work_dir().to_str().expect("path"))
+        );
+        allow.set(false);
+        assert!(
+            nodejs::Host::node_binary_path(&mut state)
+                .await
+                .expect("host response")
+                .is_err()
+        );
+        let calls = std::fs::read_to_string(directory.path().join("npm.calls")).expect("npm calls");
+        assert!(
+            nodejs::Host::npm_package_latest_version(&mut state, "test-package".into())
+                .await
+                .expect("host response")
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("npm.calls")).expect("npm calls"),
+            calls
+        );
+        assert_eq!(approvals.get(), 4);
+        allow.set(true);
+        assert_eq!(
+            nodejs::Host::node_binary_path(&mut state)
+                .await
+                .expect("host response")
+                .expect("node path"),
+            directory.path().join("node").to_string_lossy()
+        );
+        assert_eq!(
+            nodejs::Host::npm_package_latest_version(&mut state, "test-package".into())
+                .await
+                .expect("host response")
+                .expect("registry lookup"),
+            "2.3.4"
+        );
+        assert_eq!(approvals.get(), 6);
+        allow.set(false);
+        assert_eq!(
+            nodejs::Host::npm_package_installed_version(&mut state, "test-package".into())
+                .await
+                .expect("host response")
+                .expect("runtime lookup"),
+            Some("1.0.7".into())
+        );
+        assert_eq!(
+            nodejs::Host::npm_package_installed_version(&mut state, "missing-package".into())
+                .await
+                .expect("host response")
+                .expect("runtime lookup"),
+            None
+        );
+        assert_eq!(approvals.get(), 6, "metadata needs no command approval");
+        std::fs::write(
+            state
+                .work_dir()
+                .join("node_modules/test-package/package.json"),
+            "not JSON",
+        )
+        .expect("corrupt metadata");
+        assert!(
+            nodejs::Host::npm_package_installed_version(&mut state, "test-package".into())
+                .await
+                .expect("host response")
+                .is_err()
+        );
+        configure(cx, &directory.path().join("missing-node"), &npm);
+        assert!(
+            nodejs::Host::npm_package_installed_version(&mut state, "missing-package".into())
+                .await
+                .expect("host response")
+                .is_err(),
+            "cached runtime must not bypass new settings"
+        );
+        assert_eq!(approvals.get(), 6);
+    }
+}
 
 impl From<::github_releases::GithubRelease> for github::GithubRelease {
     fn from(value: ::github_releases::GithubRelease) -> Self {

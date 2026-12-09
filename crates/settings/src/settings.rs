@@ -1,6 +1,5 @@
 mod base_keymap_setting;
 mod content_into_gpui;
-mod editable_setting_control;
 mod editorconfig_store;
 mod granted_write_path;
 mod keymap_file;
@@ -34,7 +33,6 @@ use util::asset_str;
 pub use ::settings_content::*;
 pub use base_keymap_setting::*;
 pub use content_into_gpui::IntoGpui;
-pub use editable_setting_control::*;
 pub use editorconfig_store::{
     Editorconfig, EditorconfigEvent, EditorconfigProperties, EditorconfigStore,
 };
@@ -48,7 +46,7 @@ pub use settings_json::*;
 pub use settings_store::{
     DefaultSemanticTokenRules, InvalidSettingsError, LSP_SETTINGS_SCHEMA_URL_PREFIX,
     LocalSettingsKind, LocalSettingsPath, MigrationStatus, Settings, SettingsFile,
-    SettingsJsonSchemaParams, SettingsKey, SettingsLocation, SettingsParseResult, SettingsStore,
+    SettingsJsonSchemaParams, SettingsLocation, SettingsParseResult, SettingsStore,
 };
 
 pub use vscode_import::{VsCodeSettings, VsCodeSettingsSource};

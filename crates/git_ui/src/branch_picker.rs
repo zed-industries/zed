@@ -49,45 +49,6 @@ actions!(
     ]
 );
 
-pub fn checkout_branch(
-    workspace: &mut Workspace,
-    _: &zed_actions::git::CheckoutBranch,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    open(workspace, &zed_actions::git::Branch, window, cx);
-}
-
-pub fn switch(
-    workspace: &mut Workspace,
-    _: &zed_actions::git::Switch,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    open(workspace, &zed_actions::git::Branch, window, cx);
-}
-
-pub fn open(
-    workspace: &mut Workspace,
-    _: &zed_actions::git::Branch,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let workspace_handle = workspace.weak_handle();
-    let repository = workspace.project().read(cx).active_repository(cx);
-
-    workspace.toggle_modal(window, cx, |window, cx| {
-        BranchList::new(
-            workspace_handle,
-            repository,
-            BranchListStyle::Modal,
-            rems(34.),
-            window,
-            cx,
-        )
-    })
-}
-
 pub fn popover(
     workspace: WeakEntity<Workspace>,
     modal_style: bool,
@@ -389,7 +350,10 @@ impl BranchList {
         let load_remote_provider_icons = remote_urls_request.map(|remote_urls_request| {
             cx.spawn(async move |this, cx| {
                 maybe!(async move {
-                    let remote_urls = remote_urls_request.await??;
+                    let Ok(remote_urls) = remote_urls_request.await else {
+                        return Ok(());
+                    };
+                    let remote_urls = remote_urls?;
                     let remote_provider_icons =
                         cx.update(|cx| remote_provider_icons(&remote_urls, cx));
                     this.update(cx, |this, cx| {
@@ -499,7 +463,6 @@ impl BranchList {
             picker.delegate.branch_filter = branch_filter;
             picker.update_matches(picker.query(cx), window, cx);
             picker.refresh_placeholder(window, cx);
-            cx.notify();
         });
     }
 
