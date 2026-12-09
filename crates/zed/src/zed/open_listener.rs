@@ -3604,19 +3604,21 @@ mod tests {
         panic!("timed out waiting until {description}");
     }
 
-    fn shell_pid(pane: &Entity<Pane>, index: usize, cx: &App) -> u32 {
+    fn terminal_view_at(pane: &Entity<Pane>, index: usize, cx: &App) -> Entity<TerminalView> {
         pane.read(cx)
             .item_for_index(index)
             .and_then(|item| item.downcast::<TerminalView>())
-            .and_then(|terminal_view| {
-                terminal_view
-                    .read(cx)
-                    .terminal()
-                    .read(cx)
-                    .pid_getter()
-                    .map(|pid_getter| pid_getter.fallback_pid().as_u32())
-            })
-            .expect("the tab is a terminal running a shell")
+            .expect("the tab is a terminal")
+    }
+
+    fn shell_pid(terminal_view: &Entity<TerminalView>, cx: &App) -> u32 {
+        terminal_view
+            .read(cx)
+            .terminal()
+            .read(cx)
+            .pid_getter()
+            .map(|pid_getter| pid_getter.fallback_pid().as_u32())
+            .expect("the terminal runs a shell")
     }
 
     fn terminal_dock_is_open(workspace: &Workspace, cx: &App) -> bool {
@@ -3693,13 +3695,8 @@ mod tests {
             .expect("the window is open");
         cx.run_until_parked();
 
-        let target_pid = cx.update(|cx| shell_pid(first_pane, 1, cx));
-        let target_view = first_pane
-            .read_with(cx, |pane, _| {
-                pane.item_for_index(1)
-                    .and_then(|item| item.downcast::<TerminalView>())
-            })
-            .expect("tab 1 of the first pane is a terminal");
+        let target_view = cx.update(|cx| terminal_view_at(first_pane, 1, cx));
+        let target_pid = cx.update(|cx| shell_pid(&target_view, cx));
         fixture
             .window
             .update(cx, |_, window, cx| {
@@ -3760,13 +3757,6 @@ mod tests {
             .expect("the window is open");
     }
 
-    fn terminal_view_at(pane: &Entity<Pane>, index: usize, cx: &App) -> Entity<TerminalView> {
-        pane.read(cx)
-            .item_for_index(index)
-            .and_then(|item| item.downcast::<TerminalView>())
-            .expect("the tab is a terminal")
-    }
-
     /// Each pane of `workspace`, in the center and in the terminal panel, with its active item.
     fn active_item_of_each_pane(
         workspace: &Entity<Workspace>,
@@ -3800,6 +3790,35 @@ mod tests {
             })
             .collect();
         (cx.update(|cx| cx.active_window()), focused_elements)
+    }
+
+    fn focus_center_pane(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) {
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                let center_focus_handle = multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .active_pane()
+                    .focus_handle(cx);
+                window.focus(&center_focus_handle, cx);
+            })
+            .expect("the window is open");
+    }
+
+    fn center_pane_has_keyboard(
+        window: WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .active_pane()
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            })
+            .expect("the window is open")
     }
 
     /// Asks for the terminal of this test process, which runs in no terminal, and checks the
@@ -3866,17 +3885,12 @@ mod tests {
         let center_pane = fixture
             .workspace
             .read_with(cx, |workspace, _| workspace.active_pane().clone());
-        let (target_view, target_pid) = cx.update(|cx| {
-            let pane = center_pane.read(cx);
-            let target_view = pane
-                .items_of_type::<TerminalView>()
+        let target_view = center_pane.read_with(cx, |pane, _| {
+            pane.items_of_type::<TerminalView>()
                 .next()
-                .expect("the center pane holds a terminal");
-            let target_index = pane
-                .index_for_item(&target_view)
-                .expect("the terminal is a tab of the center pane");
-            (target_view, shell_pid(&center_pane, target_index, cx))
+                .expect("the center pane holds a terminal")
         });
+        let target_pid = cx.update(|cx| shell_pid(&target_view, cx));
         fixture
             .window
             .update(cx, |_, window, cx| {
@@ -3930,13 +3944,13 @@ mod tests {
         let first_fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
         let second_fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
 
-        for (this, other) in [
-            (&first_fixture, &second_fixture),
-            (&second_fixture, &first_fixture),
+        for (target_window, this, other) in [
+            ("first", &first_fixture, &second_fixture),
+            ("second", &second_fixture, &first_fixture),
         ] {
             let target_pane = this.panes.first().expect("the fixture has terminal panes");
             let target_view = cx.update(|cx| terminal_view_at(target_pane, 0, cx));
-            let target_pid = cx.update(|cx| shell_pid(target_pane, 0, cx));
+            let target_pid = cx.update(|cx| shell_pid(&target_view, cx));
 
             other
                 .window
@@ -3946,7 +3960,8 @@ mod tests {
             assert_eq!(
                 cx.update(|cx| cx.active_window()),
                 Some(AnyWindowHandle::from(other.window)),
-                "the other window is the active one before the request"
+                "target in the {target_window} window: \
+                 the other window is the active one before the request"
             );
             let target_focused_before = this
                 .window
@@ -3956,7 +3971,8 @@ mod tests {
                 .expect("the window is open");
             assert!(
                 !target_focused_before,
-                "the target terminal does not have the keyboard before the request"
+                "target in the {target_window} window: \
+                 the target terminal does not have the keyboard before the request"
             );
             let other_active_items_before =
                 cx.update(|cx| active_item_of_each_pane(&other.workspace, cx));
@@ -3966,12 +3982,13 @@ mod tests {
 
             assert!(
                 matches!(responses.as_slice(), [CliResponse::Exit { status: 0 }]),
-                "unexpected responses: {responses:?}"
+                "target in the {target_window} window: unexpected responses: {responses:?}"
             );
             assert_eq!(
                 cx.update(|cx| cx.active_window()),
                 Some(AnyWindowHandle::from(this.window)),
-                "the window that holds the target becomes the active one"
+                "target in the {target_window} window: \
+                 the window that holds the target becomes the active one"
             );
             let target_focused = this
                 .window
@@ -3979,11 +3996,15 @@ mod tests {
                     target_view.focus_handle(cx).is_focused(window)
                 })
                 .expect("the window is open");
-            assert!(target_focused, "the target terminal has the keyboard");
+            assert!(
+                target_focused,
+                "target in the {target_window} window: the target terminal has the keyboard"
+            );
             assert_eq!(
                 cx.update(|cx| active_item_of_each_pane(&other.workspace, cx)),
                 other_active_items_before,
-                "no pane of the other window changes its active item"
+                "target in the {target_window} window: \
+                 no pane of the other window changes its active item"
             );
         }
     }
@@ -4000,7 +4021,7 @@ mod tests {
             .first()
             .expect("the fixture has terminal panes");
         let target_view = cx.update(|cx| terminal_view_at(target_pane, 0, cx));
-        let target_pid = cx.update(|cx| shell_pid(target_pane, 0, cx));
+        let target_pid = cx.update(|cx| shell_pid(&target_view, cx));
 
         let shown_workspace = fixture
             .window
@@ -4083,30 +4104,14 @@ mod tests {
             .expect("a workspace window opens");
 
         window_without_terminals
-            .update(cx, |multi_workspace, window, cx| {
-                window.activate_window();
-                let center_focus_handle = multi_workspace
-                    .workspace()
-                    .read(cx)
-                    .active_pane()
-                    .focus_handle(cx);
-                window.focus(&center_focus_handle, cx);
-            })
+            .update(cx, |_, window, _| window.activate_window())
             .expect("the window is open");
+        focus_center_pane(window_without_terminals, cx);
         cx.run_until_parked();
-        window_without_terminals
-            .update(cx, |multi_workspace, window, cx| {
-                assert!(
-                    multi_workspace
-                        .workspace()
-                        .read(cx)
-                        .active_pane()
-                        .focus_handle(cx)
-                        .contains_focused(window, cx),
-                    "the center pane has the keyboard before the request"
-                );
-            })
-            .expect("the window is open");
+        assert!(
+            center_pane_has_keyboard(window_without_terminals, cx),
+            "the center pane has the keyboard before the request"
+        );
         assert_eq!(
             cx.update(|cx| cx.active_window()),
             Some(AnyWindowHandle::from(window_without_terminals)),
@@ -4117,31 +4122,15 @@ mod tests {
         // The window without terminals stays the active one, so a lookup that activated the
         // window with terminals before finding no match would show.
         let fixture = open_window_with_split_terminal_panel(&app_state, cx).await;
-        fixture
-            .window
-            .update(cx, |_, window, cx| {
-                let center_focus_handle = fixture.workspace.read(cx).active_pane().focus_handle(cx);
-                window.focus(&center_focus_handle, cx);
-            })
-            .expect("the window is open");
+        focus_center_pane(fixture.window, cx);
         window_without_terminals
             .update(cx, |_, window, _| window.activate_window())
             .expect("the window is open");
         cx.run_until_parked();
-        fixture
-            .window
-            .update(cx, |_, window, cx| {
-                assert!(
-                    fixture
-                        .workspace
-                        .read(cx)
-                        .active_pane()
-                        .focus_handle(cx)
-                        .contains_focused(window, cx),
-                    "the center pane of the window with terminals has the keyboard"
-                );
-            })
-            .expect("the window is open");
+        assert!(
+            center_pane_has_keyboard(fixture.window, cx),
+            "the center pane of the window with terminals has the keyboard"
+        );
         assert_eq!(
             cx.update(|cx| cx.active_window()),
             Some(AnyWindowHandle::from(window_without_terminals)),
