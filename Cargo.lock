@@ -15550,6 +15550,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "util",
+ "uuid",
  "which",
 ]
 
@@ -15595,6 +15596,7 @@ dependencies = [
  "clock",
  "collections",
  "crashes",
+ "ctor",
  "dap_adapters",
  "debug_adapter_extension",
  "editor",
@@ -15620,6 +15622,8 @@ dependencies = [
  "lsp",
  "managed_resources",
  "net",
+ "nix 0.30.1",
+ "parking_lot",
  "paths",
  "pretty_assertions",
  "project",

@@ -4,14 +4,17 @@ use anyhow::{Context as _, Result};
 use collections::HashMap;
 use futures::{AsyncReadExt as _, AsyncWriteExt as _, future};
 use remote::command::{
-    RemoteCommand, home_relative_path, home_stdio_launcher_command, stdio_launcher_command,
+    RemoteCommand, home_relative_path, home_staged_launcher_command, home_stdio_launcher_command,
+    stdio_launcher_command,
 };
+use remote_server::StagedCommands;
 use smol::net::TcpListener;
 use smol::process::{Command, Stdio};
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::sync::Arc;
 use std::time::Duration;
 use util::shell::{Shell, ShellKind};
@@ -218,6 +221,29 @@ fn test_remote_command_working_directory_and_exit_status() -> Result<()> {
             format!("{}\n", project.canonicalize()?.display()).as_bytes()
         );
         assert_eq!(output.stderr, b"");
+
+        let not_executable = home.path().join("not-executable");
+        std::fs::write(&not_executable, "")?;
+        let mut exit_codes = Vec::new();
+        for program in [home.path().join("missing"), not_executable] {
+            let env_output = Command::new("/usr/bin/env").arg(&program).output().await?;
+            let descriptor = RemoteCommand {
+                program: program.display().to_string(),
+                args: Vec::new(),
+                env: HashMap::default(),
+                working_dir: None,
+            };
+            let mut child = launcher().spawn()?;
+            child
+                .stdin
+                .take()
+                .context("missing stdin")?
+                .write_all(&descriptor.encode()?)
+                .await?;
+            let output = child.output().await?;
+            exit_codes.push((env_output.status.code(), output.status.code()));
+        }
+        assert_eq!(exit_codes, [(Some(127), Some(127)), (Some(126), Some(126))]);
         Ok(())
     })
 }
@@ -821,6 +847,175 @@ fn test_remote_command_launcher_survives_local_nushell() -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[test]
+fn test_staged_remote_command() -> Result<()> {
+    let executor = gpui::BackgroundExecutor::new(Arc::new(gpui::ThreadedDispatcher::new()));
+    smol::block_on(async {
+        let home = tempfile::tempdir()?;
+        install_helper(home.path())?;
+        let state_dir = home.path().join(format!("state dir {}", "s".repeat(120)));
+        let working_dir = home.path().join("work dir");
+        std::fs::create_dir(&state_dir)?;
+        std::fs::create_dir(&working_dir)?;
+        let short_state_dir = home.path().join("s");
+        std::os::unix::fs::symlink(&state_dir, &short_state_dir)?;
+        let socket_path = state_dir.join("exec.sock");
+        let staged_commands = Arc::new(StagedCommands::default());
+        let _server = executor.spawn({
+            let listener = smol::net::unix::UnixListener::bind(short_state_dir.join("exec.sock"))?;
+            let staged_commands = staged_commands.clone();
+            let executor = executor.clone();
+            async move { staged_commands.serve(listener, &executor).await }
+        });
+        let exec_command = |socket: &std::path::Path, token: &str| -> Result<String> {
+            Ok(format!(
+                "cd {} && {}",
+                ShellKind::Posix
+                    .try_quote(&working_dir.display().to_string())
+                    .context("shell quoting")?,
+                home_staged_launcher_command(
+                    ShellKind::Posix,
+                    None,
+                    ".local/share/zed/remote server",
+                    &hex_path(socket),
+                    token,
+                )?
+            ))
+        };
+        let canary = RemoteCommand {
+            program: String::from("/bin/sh"),
+            args: vec![
+                String::from("-c"),
+                String::from(r#"printf '%s|%s|' "$ZED_ENV_TEST" "$PWD"; exec cat"#),
+            ],
+            env: HashMap::from_iter([(
+                String::from("ZED_ENV_TEST"),
+                String::from("zed-terminal-canary"),
+            )]),
+            working_dir: None,
+        };
+        staged_commands.stage("canary", &canary)?;
+
+        let mut child =
+            shell_launcher(home.path(), &exec_command(&socket_path, "canary")?).spawn()?;
+        let mut stdin = child.stdin.take().context("missing stdin")?;
+        stdin.write_all(b"terminal input").await?;
+        drop(stdin);
+        let output = child.output().await?;
+        assert_eq!(
+            (output.status.code(), String::from_utf8(output.stdout)?),
+            (
+                Some(0),
+                format!(
+                    "zed-terminal-canary|{}|terminal input",
+                    working_dir.display()
+                ),
+            ),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let output = shell_launcher(home.path(), &exec_command(&socket_path, "canary")?)
+            .output()
+            .await?;
+        assert_eq!((output.status.code(), output.stdout), (Some(1), Vec::new()));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|line| line == "Error: Failed to fetch the staged command"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        staged_commands.stage(
+            "missing",
+            &RemoteCommand {
+                program: String::from("/nonexistent/zed-shell"),
+                args: Vec::new(),
+                env: HashMap::default(),
+                working_dir: None,
+            },
+        )?;
+        let output = shell_launcher(home.path(), &exec_command(&socket_path, "missing")?)
+            .output()
+            .await?;
+        assert_eq!(
+            (output.status.code(), output.stdout),
+            (Some(127), Vec::new())
+        );
+
+        staged_commands.stage("unreachable", &canary)?;
+        let unreachable_socket = home.path().join("unreachable.sock");
+        let output = shell_launcher(
+            home.path(),
+            &exec_command(&unreachable_socket, "unreachable")?,
+        )
+        .output()
+        .await?;
+        assert_eq!((output.status.code(), output.stdout), (Some(1), Vec::new()));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|line| line == format!("Error: Failed to connect to {unreachable_socket:?}")),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn helper_keeps_inherited_sigpipe_disposition() -> Result<()> {
+    smol::block_on(async {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_remote-server"));
+        command.arg("exec");
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                Ok(())
+            })
+        };
+        let mut child = Command::from(command)
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .context("missing stdin")?
+            .write_all(
+                &RemoteCommand {
+                    program: String::from("/bin/sh"),
+                    args: vec![String::from("-c"), String::from("printf x; exit 42")],
+                    env: HashMap::default(),
+                    working_dir: None,
+                }
+                .encode()?,
+            )
+            .await?;
+        let output = child.output().await?;
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "{:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    })
+}
+
+fn hex_path(path: &std::path::Path) -> String {
+    path.as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn launcher() -> Command {

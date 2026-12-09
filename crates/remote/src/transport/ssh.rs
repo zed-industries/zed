@@ -1,6 +1,9 @@
 use crate::{
     RemoteArch, RemoteClientDelegate, RemoteOs, RemotePlatform,
-    command::{RemoteCommand, home_relative_path, home_stdio_launcher_command},
+    command::{
+        RemoteCommand, home_relative_path, home_staged_launcher_command,
+        home_stdio_launcher_command,
+    },
     remote_client::{CommandTemplate, Interactive, RemoteConnection, RemoteConnectionOptions},
     transport::{HOME_DIR_ARGS, HOME_DIR_PROGRAM, parse_home_dir, parse_platform, parse_shell},
 };
@@ -542,6 +545,36 @@ impl RemoteConnection for SshRemoteConnection {
             self.socket.envs.clone(),
         );
         Ok((template, command.encode()?))
+    }
+
+    fn build_staged_command(
+        &self,
+        working_dir: Option<String>,
+        socket_path: &str,
+        token: &str,
+        interactive: Interactive,
+    ) -> Result<CommandTemplate> {
+        let remote_binary_path = self
+            .remote_binary_path
+            .as_ref()
+            .context("Remote binary path not set")?;
+        let mut exec =
+            posix_working_dir_prefix(working_dir, self.ssh_path_style, self.ssh_shell_kind)?;
+        exec.push_str(&home_staged_launcher_command(
+            self.ssh_shell_kind,
+            self.ssh_home_dir.as_deref(),
+            &remote_binary_path.display(PathStyle::Unix),
+            socket_path,
+            token,
+        )?);
+        Ok(ssh_command_template(
+            self.socket.ssh_command_options(),
+            None,
+            interactive,
+            self.socket.connection_options.ssh_destination_args(),
+            exec,
+            self.socket.envs.clone(),
+        ))
     }
 
     fn build_forward_ports_command(
@@ -2493,6 +2526,36 @@ mod tests {
             assert_eq!(template.env, connection.socket.envs);
             assert_eq!(payload, expected_payload);
         }
+
+        connection.ssh_home_dir = Some(String::from("/home/user"));
+        connection.ssh_shell_kind = ShellKind::Posix;
+        let template = connection.build_staged_command(
+            Some(String::from("~/work dir")),
+            "/home/user/.local/share/zed/server_state/id 1/exec.sock",
+            "0123abcd",
+            Interactive::Yes,
+        )?;
+        assert_eq!(template.program, "ssh");
+        assert_eq!(
+            template.args,
+            [
+                "-p",
+                "2222",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=/tmp/zed-test.sock",
+                "-o",
+                "LogLevel=ERROR",
+                "-t",
+                "-l",
+                "user",
+                "--",
+                "host",
+                "cd \"$HOME\"/'work dir' && exec '/home/user/.local/share/zed/remote server' exec --socket '/home/user/.local/share/zed/server_state/id 1/exec.sock' --token 0123abcd",
+            ]
+        );
+        assert_eq!(template.env, connection.socket.envs);
 
         connection.ssh_platform.os = RemoteOs::Windows;
         connection.ssh_path_style = PathStyle::Windows;
