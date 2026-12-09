@@ -150,7 +150,15 @@ struct Args {
     /// The terminal is found by its shell or foreground process: the PID itself or one of its
     /// ancestors. Lets a program running in a Zed terminal bring the user back to it, e.g. from
     /// a desktop notification.
-    #[arg(long, value_name = "PID", conflicts_with_all = ["wait", "diff", "paths_with_position", "debug_state", "foreground"])]
+    // `--wsl` is not refused: the WSL launcher script (`zed.sh`) passes it on every call.
+    #[arg(
+        long,
+        value_name = "PID",
+        conflicts_with_all = [
+            "wait", "add", "new", "reuse", "existing", "classic", "paths_with_position",
+            "foreground", "debug_state", "dev_container", "diff",
+        ]
+    )]
     focus_terminal: Option<u32>,
     /// Uninstall Zed from user system
     #[cfg(all(
@@ -395,12 +403,18 @@ mod tests {
 
     #[test]
     fn test_focus_terminal_conflicts() {
-        let conflicting_argument_lists: [&[&str]; 5] = [
+        let conflicting_argument_lists: [&[&str]; 11] = [
             &["zed", "--focus-terminal", "42", "some/path"],
             &["zed", "--focus-terminal", "42", "--wait"],
             &["zed", "--focus-terminal", "42", "--diff", "a", "b"],
             &["zed", "--focus-terminal", "42", "--debug-state"],
             &["zed", "--focus-terminal", "42", "--foreground"],
+            &["zed", "--focus-terminal", "42", "--add"],
+            &["zed", "--focus-terminal", "42", "--new"],
+            &["zed", "--focus-terminal", "42", "--reuse"],
+            &["zed", "--focus-terminal", "42", "--existing"],
+            &["zed", "--focus-terminal", "42", "--classic"],
+            &["zed", "--focus-terminal", "42", "--dev-container"],
         ];
         for arguments in conflicting_argument_lists {
             assert_eq!(
