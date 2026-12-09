@@ -15,6 +15,7 @@ use crate::{
     HandleInput, HoveredCursor, InlayHintRefreshReason, LineDown, LineHighlight, LineUp,
     MAX_LINE_LEN, MINIMAP_FONT_SIZE, PageDown, PageUp, Point, RowExt, RowRangeExt, Selection,
     SelectionDragState, SizingBehavior, SoftWrap, ToPoint,
+    bracket_pair_guides::BracketPairGuide,
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
     cursor_animation::{CursorViewport, LogicalCursorPosition, animated_corners_overlap_target},
@@ -2496,6 +2497,102 @@ impl EditorElement {
                 })
                 .collect(),
         )
+    }
+
+    fn layout_bracket_pair_guides(
+        &self,
+        content_origin: gpui::Point<Pixels>,
+        text_origin: gpui::Point<Pixels>,
+        visible_display_row_range: Range<DisplayRow>,
+        scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
+        line_height: Pixels,
+        snapshot: &DisplaySnapshot,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Vec<BracketPairGuideLayout>> {
+        let guides = self
+            .editor
+            .update(cx, |editor, cx| editor.bracket_pair_guides(snapshot, cx))?;
+
+        let text_origin_x = text_origin.x;
+        let mut layouts = Vec::with_capacity(guides.len());
+
+        let last_visible_row = DisplayRow(visible_display_row_range.end.0.saturating_sub(1));
+        let column_x = |column: u32, window: &Window| {
+            Pixels::from(
+                ScrollOffset::from(
+                    content_origin.x + column_pixels(&self.style, column as usize, window),
+                ) - scroll_pixel_position.x,
+            )
+        };
+
+        for BracketPairGuide {
+            depth,
+            active,
+            column,
+            width,
+            vertical_rows,
+            horizontal_guides,
+        } in guides
+        {
+            let guide_width = px(width as f32);
+            let guide_x = column_x(column, window);
+
+            if let Some((start_row, end_row)) = vertical_rows {
+                let start_display_row = Point::new(start_row.0, 0).to_display_point(snapshot).row();
+                let end_display_row = Point::new(end_row.0, 0).to_display_point(snapshot).row();
+                let visible_start_row = visible_display_row_range.start.max(start_display_row);
+                let visible_end_row = last_visible_row.min(end_display_row);
+
+                if guide_x >= text_origin_x && visible_start_row <= visible_end_row {
+                    let offset_y = f64::from(visible_start_row.0) * f64::from(line_height);
+                    let length = (visible_end_row.0 + 1 - visible_start_row.0) as f32 * line_height;
+                    let start_y = Pixels::from(
+                        ScrollOffset::from(content_origin.y) + offset_y - scroll_pixel_position.y,
+                    );
+
+                    layouts.push(BracketPairGuideLayout {
+                        origin: point(guide_x, start_y),
+                        size: size(guide_width, length),
+                        depth,
+                        active,
+                    });
+                }
+            }
+
+            for horizontal_guide in horizontal_guides {
+                let display_row = Point::new(horizontal_guide.row.0, 0)
+                    .to_display_point(snapshot)
+                    .row();
+                if display_row < visible_display_row_range.start || display_row > last_visible_row {
+                    continue;
+                }
+
+                let guide_start_x = guide_x.max(text_origin_x);
+                let guide_end_x = column_x(horizontal_guide.end_column, window).max(text_origin_x);
+                let length = (guide_end_x - guide_start_x).max(Pixels::ZERO);
+                if length <= Pixels::ZERO {
+                    continue;
+                }
+
+                let offset_y = f64::from(display_row.0) * f64::from(line_height);
+                let mut start_y = Pixels::from(
+                    ScrollOffset::from(content_origin.y) + offset_y - scroll_pixel_position.y,
+                );
+                if !horizontal_guide.at_top {
+                    start_y += line_height - guide_width;
+                }
+
+                layouts.push(BracketPairGuideLayout {
+                    origin: point(guide_start_x, start_y),
+                    size: size(length, guide_width),
+                    depth,
+                    active,
+                });
+            }
+        }
+
+        Some(layouts)
     }
 
     fn depth_zero_indent_guide_padding_for_row(
@@ -5430,6 +5527,31 @@ impl EditorElement {
                     color,
                 ));
             }
+        }
+    }
+
+    fn paint_bracket_pair_guides(&mut self, layout: &EditorLayout, window: &mut Window, cx: &App) {
+        const BRACKET_PAIR_GUIDE_ALPHA: f32 = 0.2;
+        const BRACKET_PAIR_GUIDE_ACTIVE_ALPHA: f32 = 0.5;
+
+        let Some(bracket_pair_guides) = &layout.bracket_pair_guides else {
+            return;
+        };
+
+        for guide in bracket_pair_guides {
+            let mut color = cx.theme().accents().color_for_index(guide.depth);
+            color.a = if guide.active {
+                BRACKET_PAIR_GUIDE_ACTIVE_ALPHA
+            } else {
+                BRACKET_PAIR_GUIDE_ALPHA
+            };
+            window.paint_quad(fill(
+                window.pixel_snap_bounds(Bounds {
+                    origin: guide.origin,
+                    size: guide.size,
+                }),
+                color,
+            ));
         }
     }
 
@@ -9645,6 +9767,17 @@ impl Element for EditorElement {
                             indent_guides
                         };
 
+                    let bracket_pair_guides = self.layout_bracket_pair_guides(
+                        content_origin,
+                        text_hitbox.origin,
+                        start_row..end_row,
+                        scroll_pixel_position,
+                        line_height,
+                        &snapshot,
+                        window,
+                        cx,
+                    );
+
                     let crease_trailers =
                         window.with_element_namespace("crease_trailers", |window| {
                             self.prepaint_crease_trailers(
@@ -10246,6 +10379,7 @@ impl Element for EditorElement {
                         visible_display_row_range: start_row..end_row,
                         wrap_guides,
                         indent_guides,
+                        bracket_pair_guides,
                         hitbox,
                         gutter_hitbox,
                         display_hunks,
@@ -10356,6 +10490,8 @@ impl Element for EditorElement {
 
                         self.paint_indent_guides(layout, window, cx);
 
+                        self.paint_bracket_pair_guides(layout, window, cx);
+
                         if layout.gutter_hitbox.size.width > Pixels::ZERO {
                             self.paint_blamed_display_rows(layout, window, cx);
                             self.paint_line_numbers(layout, window, cx);
@@ -10462,6 +10598,7 @@ pub struct EditorLayout {
     mode: EditorMode,
     wrap_guides: SmallVec<[(Pixels, bool); 2]>,
     indent_guides: Option<Vec<IndentGuideLayout>>,
+    bracket_pair_guides: Option<Vec<BracketPairGuideLayout>>,
     visible_display_row_range: Range<DisplayRow>,
     active_rows: BTreeMap<DisplayRow, LineHighlightSpec>,
     highlighted_rows: BTreeMap<DisplayRow, LineHighlight>,
@@ -11199,6 +11336,13 @@ pub struct IndentGuideLayout {
     depth: u32,
     active: bool,
     settings: IndentGuideSettings,
+}
+
+struct BracketPairGuideLayout {
+    origin: gpui::Point<Pixels>,
+    size: Size<Pixels>,
+    depth: u32,
+    active: bool,
 }
 
 enum NavigationOverlayPaintCommand {

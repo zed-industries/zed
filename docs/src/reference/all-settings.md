@@ -7442,6 +7442,42 @@ You can define these in user or project settings; project settings are merged on
 
 The colors that are used for different indentation levels are defined in the theme (theme key: `accents`). They can be customized by using theme overrides.
 
+## Bracket Pair Guides
+
+- Description: Whether to draw vertical and horizontal guides connecting the brackets of a pair. The vertical guide is placed at the indentation of the enclosed code, and its color follows the nesting depth using the theme's `accents`. These settings mirror VS Code's `editor.guides.bracketPairs`, `editor.guides.bracketPairsHorizontal` and `editor.guides.highlightActiveBracketPair`; guides are off until `bracket_pairs` is enabled.
+- Setting: `bracket_pair_guides`
+- Default:
+
+```json [settings]
+{
+  "bracket_pair_guides": {
+    "bracket_pairs": false,
+    "bracket_pairs_horizontal": "active",
+    "highlight_active_bracket_pair": true
+  }
+}
+```
+
+**Options**
+
+- `bracket_pairs`: Whether to draw vertical guides. `true` shows all multi-line bracket pairs, `"active"` shows only the pair containing the cursor, and `false` disables bracket pair guides entirely (the default).
+- `bracket_pairs_horizontal`: Whether to draw the horizontal segments that connect brackets to the vertical guide. Pairs closed on the line they open are underlined between their brackets instead, and that underline also follows this setting. It accepts the same three values as `bracket_pairs`, defaults to `"active"`, and is ignored when `bracket_pairs` is `false`.
+- `highlight_active_bracket_pair`: Whether the bracket pair containing the cursor is highlighted.
+
+When a bracket pair guide and an indent guide would occupy the same position, the bracket pair guide is drawn.
+
+**Example**
+
+```json [settings]
+{
+  "bracket_pair_guides": {
+    "bracket_pairs": "active",
+    "bracket_pairs_horizontal": "active",
+    "highlight_active_bracket_pair": true
+  }
+}
+```
+
 ## Unnecessary Code Fade
 
 - Description: How much to fade out unused code.

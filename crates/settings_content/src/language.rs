@@ -592,6 +592,8 @@ pub struct LanguageSettingsContent {
     pub wrap_guides: Option<Vec<usize>>,
     /// Indent guide related settings.
     pub indent_guides: Option<IndentGuideSettingsContent>,
+    /// Bracket pair guide related settings.
+    pub bracket_pair_guides: Option<BracketPairGuidesSettingsContent>,
     /// Whether or not to perform a buffer format before saving.
     ///
     /// Default: off
@@ -1369,12 +1371,158 @@ pub enum IndentGuideBackgroundColoring {
     IndentAware,
 }
 
+/// The settings for bracket pair guides.
+#[with_fallible_options]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct BracketPairGuidesSettingsContent {
+    /// Controls whether vertical bracket pair guides are shown.
+    ///
+    /// `true` shows guides for all multi-line bracket pairs, `"active"` only
+    /// shows the guide for the bracket pair containing the cursor, and `false`
+    /// disables bracket pair guides entirely.
+    ///
+    /// Default: false
+    pub bracket_pairs: Option<BracketPairGuidesMode>,
+    /// Controls whether horizontal bracket pair guides are shown.
+    ///
+    /// Horizontal guides connect the brackets of a pair to its vertical guide, and
+    /// underline pairs that are closed on the line they open. This setting is
+    /// ignored when `bracket_pairs` is `false`.
+    ///
+    /// Default: active
+    pub bracket_pairs_horizontal: Option<BracketPairGuidesMode>,
+    /// Whether the bracket pair containing the cursor is highlighted.
+    ///
+    /// Default: true
+    pub highlight_active_bracket_pair: Option<bool>,
+}
+
+/// Controls which bracket pair guides are rendered.
+#[derive(
+    Default, Debug, Copy, Clone, PartialEq, Eq, MergeFrom, strum::VariantArray, strum::VariantNames,
+)]
+pub enum BracketPairGuidesMode {
+    /// Do not render bracket pair guides.
+    #[default]
+    Disabled,
+    /// Only render the guide of the bracket pair containing the cursor.
+    Active,
+    /// Render the guides of all bracket pairs.
+    All,
+}
+
+impl Serialize for BracketPairGuidesMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Disabled => serializer.serialize_bool(false),
+            Self::Active => serializer.serialize_str("active"),
+            Self::All => serializer.serialize_bool(true),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BracketPairGuidesMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BracketPairGuidesMode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str(r#"a boolean or the string "active""#)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    BracketPairGuidesMode::All
+                } else {
+                    BracketPairGuidesMode::Disabled
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "active" => Ok(BracketPairGuidesMode::Active),
+                    "all" | "true" => Ok(BracketPairGuidesMode::All),
+                    "disabled" | "false" => Ok(BracketPairGuidesMode::Disabled),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(value), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl JsonSchema for BracketPairGuidesMode {
+    fn schema_name() -> Cow<'static, str> {
+        "BracketPairGuidesMode".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        use schemars::json_schema;
+        json_schema!({
+            "type": ["boolean", "string"],
+            "enum": [true, false, "active"],
+        })
+    }
+}
+
 #[cfg(test)]
 mod test {
 
     use crate::{ParseStatus, fallible_options, merge_from::MergeFrom};
 
     use super::*;
+
+    #[test]
+    fn test_bracket_pair_guides_mode_deserialization() {
+        // The documented values are a boolean or the string "active".
+        let settings: LanguageSettingsContent =
+            serde_json::from_str(r#"{"bracket_pair_guides": {"bracket_pairs": true}}"#).unwrap();
+        let bracket_pair_guides = settings.bracket_pair_guides.unwrap();
+        assert_eq!(
+            bracket_pair_guides.bracket_pairs,
+            Some(BracketPairGuidesMode::All)
+        );
+
+        let settings: LanguageSettingsContent = serde_json::from_str(
+            r#"{"bracket_pair_guides": {"bracket_pairs": "active", "bracket_pairs_horizontal": false, "highlight_active_bracket_pair": false}}"#,
+        )
+        .unwrap();
+        let bracket_pair_guides = settings.bracket_pair_guides.unwrap();
+        assert_eq!(
+            bracket_pair_guides.bracket_pairs,
+            Some(BracketPairGuidesMode::Active)
+        );
+        assert_eq!(
+            bracket_pair_guides.bracket_pairs_horizontal,
+            Some(BracketPairGuidesMode::Disabled)
+        );
+        assert_eq!(
+            bracket_pair_guides.highlight_active_bracket_pair,
+            Some(false)
+        );
+
+        // These are the defaults documented in `assets/settings/default.json`.
+        let settings: LanguageSettingsContent = serde_json::from_str(
+            r#"{"bracket_pair_guides": {"bracket_pairs": false, "bracket_pairs_horizontal": "active", "highlight_active_bracket_pair": true}}"#,
+        )
+        .unwrap();
+        let bracket_pair_guides = settings.bracket_pair_guides.unwrap();
+        assert_eq!(
+            bracket_pair_guides.bracket_pairs,
+            Some(BracketPairGuidesMode::Disabled)
+        );
+        assert_eq!(
+            bracket_pair_guides.bracket_pairs_horizontal,
+            Some(BracketPairGuidesMode::Active)
+        );
+        assert_eq!(
+            bracket_pair_guides.highlight_active_bracket_pair,
+            Some(true)
+        );
+    }
 
     #[test]
     fn test_formatter_deserialization() {
