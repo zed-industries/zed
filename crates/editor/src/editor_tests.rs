@@ -27986,6 +27986,96 @@ fn test_background_highlights_batched_anchor_resolution(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn test_background_highlights_in_deleted_diff_text_after_edit(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("ˇaaa\nbbb\nccc\n");
+    cx.set_head_text("aaa\nDEL\nccc\n");
+    cx.update_editor(|editor, _, cx| {
+        editor.set_expand_all_diff_hunks(cx);
+    });
+    cx.run_until_parked();
+
+    let ranges = cx.update_editor(|editor, _, cx| {
+        let buffer = editor.buffer.read(cx).snapshot(cx);
+        assert_eq!(buffer.text(), "aaa\nDEL\nbbb\nccc\n");
+        let ranges = [
+            Point::new(0, 2)..Point::new(0, 3),
+            Point::new(1, 1)..Point::new(1, 2),
+        ]
+        .map(|range| buffer.anchor_after(range.start)..buffer.anchor_before(range.end));
+        editor.highlight_background(
+            HighlightKey::ProjectSearchView,
+            &ranges,
+            |_, _| Hsla::red(),
+            cx,
+        );
+        ranges
+    });
+
+    cx.update_buffer(|buffer, cx| buffer.edit([(0..4, "")], None, cx));
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, _, cx| {
+        let display_snapshot = editor.display_snapshot(cx);
+        let buffer = display_snapshot.buffer_snapshot();
+        assert_eq!(buffer.text(), "aaa\nDEL\nbbb\nccc\n");
+        let anchors = ranges.iter().flat_map(|range| [&range.start, &range.end]);
+        assert!(
+            anchors
+                .clone()
+                .zip(anchors.skip(1))
+                .all(|(previous, next)| previous.cmp(next, buffer).is_lt())
+        );
+        assert_eq!(
+            ranges
+                .each_ref()
+                .map(|range| range.start.to_point(buffer)..range.end.to_point(buffer)),
+            [
+                Point::new(2, 0)..Point::new(2, 0),
+                Point::new(1, 1)..Point::new(1, 2),
+            ],
+        );
+        assert_eq!(
+            buffer.summaries_for_anchors::<Point, _>(
+                ranges.iter().flat_map(|range| [&range.start, &range.end])
+            ),
+            ranges
+                .iter()
+                .flat_map(|range| [range.start.to_point(buffer), range.end.to_point(buffer)])
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            buffer.summaries_for_anchors::<MultiBufferOffset, _>(
+                ranges.iter().flat_map(|range| [&range.start, &range.end])
+            ),
+            ranges
+                .iter()
+                .flat_map(|range| [range.start.to_offset(buffer), range.end.to_offset(buffer)])
+                .collect::<Vec<_>>(),
+        );
+        let expected = ranges
+            .iter()
+            .map(|range| {
+                (
+                    range.start.to_display_point(&display_snapshot)
+                        ..range.end.to_display_point(&display_snapshot),
+                    Hsla::red(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            editor.background_highlights_in_range(
+                Anchor::Min..Anchor::Max,
+                &display_snapshot,
+                cx.theme(),
+            ),
+            expected,
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_copy_highlight_json(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
