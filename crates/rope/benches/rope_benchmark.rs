@@ -267,6 +267,20 @@ fn rope_benchmarks(c: &mut Criterion) {
 
     group.finish();
 
+    let mut group = c.benchmark_group("push_empty_shared");
+    for size in sizes.iter() {
+        group.bench_with_input(BenchmarkId::from_parameter(size), size, |b, &size| {
+            let mut rng = StdRng::seed_from_u64(SEED);
+            let rope = generate_random_rope(&mut rng, size);
+            b.iter(|| {
+                let mut cloned = rope.clone();
+                cloned.push(black_box(""));
+                black_box(cloned);
+            });
+        });
+    }
+    group.finish();
+
     let to_string_sizes = [4 * KB, 64 * KB, 1024 * KB + 64];
     let mut group = c.benchmark_group("to_string");
     for size in &to_string_sizes {

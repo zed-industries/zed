@@ -1674,7 +1674,6 @@ mod tests {
             editor::init(cx);
             release_channel::init(semver::Version::new(0, 0, 0), cx);
             language_model::LanguageModelRegistry::test(cx);
-            prompt_store::init(cx);
         });
     }
 
