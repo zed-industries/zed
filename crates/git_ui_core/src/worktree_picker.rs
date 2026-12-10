@@ -41,8 +41,8 @@ use workspace::{
 use crate::notifications::show_error_toast;
 use crate::worktree_labels::workspace_menu_worktree_labels;
 use crate::worktree_service::{
-    RemoteBranchName, WorktreeCreateTarget, classify_worktrees, switch_worktree_paths,
-    worktree_create_targets,
+    BranchTips, RemoteBranchName, WorktreeCreateTarget, classify_worktrees, remote_branch_tip,
+    switch_worktree_paths, worktree_create_targets,
 };
 use zed_actions::{
     CreateWorktree, NewWorktreeBranchTarget, OpenWorktreeInNewWindow, OpenWorktreeSetupTasks,
@@ -167,6 +167,23 @@ impl WorktreePicker {
                 .and_then(RemoteBranchName::parse)
         });
 
+        let branch_tips = repository
+            .as_ref()
+            .map(|repository| {
+                let repository = repository.read(cx);
+                BranchTips {
+                    current_branch: repository
+                        .branch
+                        .as_ref()
+                        .and_then(|branch| branch.most_recent_commit.as_ref())
+                        .map(|commit| commit.sha.clone()),
+                    default_branch: snapshot_default_branch.as_ref().and_then(|default_branch| {
+                        remote_branch_tip(&repository.branch_list, default_branch)
+                    }),
+                }
+            })
+            .unwrap_or_default();
+
         let all_worktrees_request = repository
             .clone()
             .map(|repository| repository.update(cx, |repository, _| repository.worktrees()));
@@ -201,6 +218,7 @@ impl WorktreePicker {
             focused_dock,
             current_branch_name,
             default_branch: snapshot_default_branch,
+            branch_tips,
             has_multiple_repositories,
             focus_handle: cx.focus_handle(),
             show_footer,
@@ -543,6 +561,7 @@ struct WorktreePickerDelegate {
     focused_dock: Option<DockPosition>,
     current_branch_name: Option<String>,
     default_branch: Option<RemoteBranchName>,
+    branch_tips: BranchTips,
     has_multiple_repositories: bool,
     focus_handle: FocusHandle,
     show_footer: bool,
@@ -1196,6 +1215,7 @@ impl WorktreePickerDelegate {
             self.has_multiple_repositories,
             self.default_branch.clone(),
             self.current_branch_name.as_deref(),
+            self.branch_tips.clone(),
         )
         .into_iter()
         .map(|target| match target {

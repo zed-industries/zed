@@ -97,13 +97,43 @@ impl WorktreeCreateTarget {
     }
 }
 
+/// The tips of the current branch and of the remote default branch, as reported
+/// by the repository's branch scan.
+///
+/// Either tip is `None` until the branches have been scanned, so callers must
+/// treat missing tips as "unknown" rather than "equal".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchTips {
+    pub current_branch: Option<SharedString>,
+    pub default_branch: Option<SharedString>,
+}
+
+/// Finds the tip commit of a remote-tracking branch in a scanned branch list.
+pub fn remote_branch_tip(
+    branches: &[git::repository::Branch],
+    remote_branch: &RemoteBranchName,
+) -> Option<SharedString> {
+    let remote_ref_name = remote_branch.display_name();
+    branches
+        .iter()
+        .find(|branch| branch.is_remote() && branch.name() == remote_ref_name)
+        .and_then(|branch| branch.most_recent_commit.as_ref())
+        .map(|commit| commit.sha.clone())
+}
+
 /// Determines which "create new worktree" options to surface for the given
 /// repository state: prefer the remote default branch when it differs from the
 /// current branch, and otherwise offer the current branch.
+///
+/// A local branch and its remote counterpart can share a name while pointing at
+/// different commits, so the current branch is only dropped when the scanned
+/// tips prove the two entries would create the same base. When the tips are
+/// unknown, both targets are offered.
 pub fn worktree_create_targets(
     has_multiple_repositories: bool,
     default_branch: Option<RemoteBranchName>,
     current_branch_name: Option<&str>,
+    branch_tips: BranchTips,
 ) -> Vec<WorktreeCreateTarget> {
     if has_multiple_repositories {
         return vec![WorktreeCreateTarget::CurrentBranch];
@@ -111,10 +141,12 @@ pub fn worktree_create_targets(
     let Some(default_branch) = default_branch else {
         return vec![WorktreeCreateTarget::CurrentBranch];
     };
-    let is_different =
-        current_branch_name.is_none_or(|current| current != default_branch.branch_name);
+    let same_branch_name =
+        current_branch_name.is_some_and(|current| current == default_branch.branch_name);
+    let same_tip = branch_tips.current_branch.is_some()
+        && branch_tips.current_branch == branch_tips.default_branch;
     let mut targets = vec![WorktreeCreateTarget::DefaultBranch(default_branch)];
-    if is_different {
+    if !(same_branch_name && same_tip) {
         targets.push(WorktreeCreateTarget::CurrentBranch);
     }
     targets
@@ -1840,32 +1872,133 @@ mod tests {
             remote_name: "origin".to_string(),
             branch_name: "main".to_string(),
         };
+        let same_tip = BranchTips {
+            current_branch: Some("abc123".into()),
+            default_branch: Some("abc123".into()),
+        };
+        let diverged_tips = BranchTips {
+            current_branch: Some("def456".into()),
+            default_branch: Some("abc123".into()),
+        };
 
         // Multiple repositories: only the current branch, regardless of default.
         assert_eq!(
-            worktree_create_targets(true, Some(origin_main.clone()), Some("feature")),
+            worktree_create_targets(
+                true,
+                Some(origin_main.clone()),
+                Some("feature"),
+                BranchTips::default(),
+            ),
             vec![WorktreeCreateTarget::CurrentBranch]
         );
 
         // Default branch differs from current: offer both, default first.
         assert_eq!(
-            worktree_create_targets(false, Some(origin_main.clone()), Some("feature")),
+            worktree_create_targets(
+                false,
+                Some(origin_main.clone()),
+                Some("feature"),
+                same_tip.clone(),
+            ),
             vec![
                 WorktreeCreateTarget::DefaultBranch(origin_main.clone()),
                 WorktreeCreateTarget::CurrentBranch,
             ]
         );
 
-        // Current branch matches the default: only the default branch entry.
+        // Current branch matches the default and points at the same commit:
+        // only the default branch entry.
         assert_eq!(
-            worktree_create_targets(false, Some(origin_main.clone()), Some("main")),
-            vec![WorktreeCreateTarget::DefaultBranch(origin_main)]
+            worktree_create_targets(false, Some(origin_main.clone()), Some("main"), same_tip,),
+            vec![WorktreeCreateTarget::DefaultBranch(origin_main.clone())]
+        );
+
+        // Matching names but different commits: both targets, so worktrees can
+        // still be based on the local branch's unpushed commits.
+        assert_eq!(
+            worktree_create_targets(
+                false,
+                Some(origin_main.clone()),
+                Some("main"),
+                diverged_tips,
+            ),
+            vec![
+                WorktreeCreateTarget::DefaultBranch(origin_main.clone()),
+                WorktreeCreateTarget::CurrentBranch,
+            ]
+        );
+
+        // Matching names but unscanned tips: both targets, since equivalence is
+        // unproven.
+        assert_eq!(
+            worktree_create_targets(
+                false,
+                Some(origin_main.clone()),
+                Some("main"),
+                BranchTips::default(),
+            ),
+            vec![
+                WorktreeCreateTarget::DefaultBranch(origin_main),
+                WorktreeCreateTarget::CurrentBranch,
+            ]
         );
 
         // No default branch resolved: fall back to the current branch.
         assert_eq!(
-            worktree_create_targets(false, None, Some("feature")),
+            worktree_create_targets(false, None, Some("feature"), BranchTips::default()),
             vec![WorktreeCreateTarget::CurrentBranch]
+        );
+    }
+
+    #[test]
+    fn test_remote_branch_tip() {
+        let origin_main = RemoteBranchName {
+            remote_name: "origin".to_string(),
+            branch_name: "main".to_string(),
+        };
+        let commit = |sha: &str| git::repository::CommitSummary {
+            sha: sha.into(),
+            subject: "".into(),
+            commit_timestamp: 0,
+            author_name: "".into(),
+            has_parent: false,
+        };
+        let branch = |ref_name: &str, sha: &str| git::repository::Branch {
+            is_head: false,
+            ref_name: ref_name.into(),
+            upstream: None,
+            most_recent_commit: Some(commit(sha)),
+        };
+
+        let branches = vec![
+            branch("refs/heads/main", "local-main"),
+            branch("refs/remotes/origin/main", "remote-main"),
+            branch("refs/remotes/upstream/main", "upstream-main"),
+        ];
+
+        assert_eq!(
+            remote_branch_tip(&branches, &origin_main),
+            Some("remote-main".into())
+        );
+        assert_eq!(
+            remote_branch_tip(
+                &branches,
+                &RemoteBranchName {
+                    remote_name: "upstream".to_string(),
+                    branch_name: "main".to_string(),
+                }
+            ),
+            Some("upstream-main".into())
+        );
+        assert_eq!(
+            remote_branch_tip(
+                &branches,
+                &RemoteBranchName {
+                    remote_name: "origin".to_string(),
+                    branch_name: "release".to_string(),
+                }
+            ),
+            None
         );
     }
 

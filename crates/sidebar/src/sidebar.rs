@@ -76,7 +76,9 @@ use workspace::{
 
 use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
 use git_ui_core::worktree_picker::WorktreePicker;
-use git_ui_core::worktree_service::{RemoteBranchName, worktree_create_targets};
+use git_ui_core::worktree_service::{
+    BranchTips, RemoteBranchName, remote_branch_tip, worktree_create_targets,
+};
 use zed_actions::editor::{MoveDown, MoveUp};
 use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, OpenRecent};
 
@@ -2954,24 +2956,45 @@ impl Sidebar {
                                 let project_ref = project.read(submenu_cx);
                                 let has_multiple_repositories =
                                     project_ref.repositories(submenu_cx).len() > 1;
-                                let current_branch =
-                                    project_ref.active_repository(submenu_cx).and_then(|repo| {
-                                        repo.read(submenu_cx)
-                                            .branch
-                                            .as_ref()
-                                            .map(|branch| branch.name().to_string())
-                                    });
                                 let default_branch = this
                                     .read_with(submenu_cx, |sidebar, cx| {
                                         sidebar.worktree_default_branch(&base_workspace, cx)
                                     })
                                     .ok()
                                     .flatten();
+                                let (current_branch, branch_tips) = match project_ref
+                                    .active_repository(submenu_cx)
+                                {
+                                    Some(repository) => {
+                                        let repository = repository.read(submenu_cx);
+                                        let current_branch = repository.branch.as_ref();
+                                        (
+                                            current_branch.map(|branch| branch.name().to_string()),
+                                            BranchTips {
+                                                current_branch: current_branch
+                                                    .and_then(|branch| {
+                                                        branch.most_recent_commit.as_ref()
+                                                    })
+                                                    .map(|commit| commit.sha.clone()),
+                                                default_branch: default_branch.as_ref().and_then(
+                                                    |default_branch| {
+                                                        remote_branch_tip(
+                                                            &repository.branch_list,
+                                                            default_branch,
+                                                        )
+                                                    },
+                                                ),
+                                            },
+                                        )
+                                    }
+                                    None => (None, BranchTips::default()),
+                                };
 
                                 let targets = worktree_create_targets(
                                     has_multiple_repositories,
                                     default_branch,
                                     current_branch.as_deref(),
+                                    branch_tips,
                                 );
                                 for target in targets {
                                     let label = format!(
