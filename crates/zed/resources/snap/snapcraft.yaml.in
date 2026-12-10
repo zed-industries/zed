@@ -68,6 +68,24 @@ parts:
     build-attributes:
       - enable-patchelf
 
+    build-packages:
+      - patchelf
+
+    override-build: |
+      craftctl default
+      # snapcraft's patchelf pass points the bundled Vulkan loader's RPATH at
+      # the base runtime instead of the directory it lives in, so the loader
+      # cannot find the ICD libraries staged next to it: it dlopens them by the
+      # bare sonames in their manifests, and DF_1_NODEFLIB stops it from
+      # falling back to /etc/ld.so.cache. Prepending $ORIGIN keeps the bundled
+      # ICDs reachable without LD_LIBRARY_PATH, which a classic snap should not
+      # set (see the classic confinement documentation).
+      loader="$CRAFT_PART_INSTALL/usr/lib/$ARCH_TRIPLET/libvulkan.so.1"
+      if [ -e "$loader" ]; then
+          patchelf --force-rpath \
+              --set-rpath "\$ORIGIN:$(patchelf --print-rpath "$loader")" "$loader"
+      fi
+
     prime:
       # Omit unneeded files from the tarball. The tarball's share/ stays: it
       # holds the desktop entry and hicolor icons used for menu integration
@@ -113,10 +131,9 @@ apps:
       # The Vulkan loader only discovers ICD manifests under the host's XDG
       # paths, never $SNAP/usr/share/vulkan/icd.d, so without this the bundled
       # Mesa ICDs would be invisible on hosts without Vulkan drivers (e.g.
-      # containers) and the software fallback would be lost. The bundled ICD
-      # libraries sit next to the loader and are dlopen'd by bare soname; they
-      # resolve through the RPATH snapcraft injects into zed-editor, which
-      # names that directory. Host Mesa manifests are omitted on purpose;
+      # containers) and the software fallback would be lost. Bundled ICD
+      # libraries are found through the loader's $ORIGIN RPATH (see the
+      # override-build above). Host Mesa manifests are omitted on purpose;
       # they would only shadow the bundled ones. Missing files in the list
       # are ignored, and both NVIDIA manifest locations are listed because
       # the driver package may install either.

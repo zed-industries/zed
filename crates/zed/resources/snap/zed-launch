@@ -4,9 +4,9 @@
 # Zed renders through Vulkan; the snap ships Mesa's graphics stack whole (the
 # EGL and GLX loaders, libgallium, the DRI driver entry points, and the Vulkan
 # loader with its drivers) so that no part of it has to come from the host.
-# Staged libraries are found through the RPATHs snapcraft injects; the ICD
-# libraries sit next to the Vulkan loader and resolve through the same
-# entries.
+# Staged libraries are found through the RPATHs snapcraft injects; the bundled
+# Vulkan loader additionally gets $ORIGIN prepended at build time so it can
+# dlopen the ICD libraries staged next to it.
 #
 # Nothing here may add directories to LD_LIBRARY_PATH. It outranks the whole
 # linker cache, so on a host that registers a second Mesa build through
