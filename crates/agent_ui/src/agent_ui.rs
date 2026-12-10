@@ -627,7 +627,10 @@ pub(crate) fn humanize_token_count(count: u64) -> String {
                 format!("{}.{}M", millions, hundred_thousands)
             }
         }
-        10_000_000.. => format!("{}M", (count + 500_000) / 1_000_000),
+        10_000_000.. => {
+            let millions = count / 1_000_000 + u64::from(count % 1_000_000 >= 500_000);
+            format!("{millions}M")
+        }
     }
 }
 
