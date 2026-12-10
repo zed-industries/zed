@@ -93,7 +93,7 @@ struct LineFragmentBuilder {
     text_system: Arc<TextSystem>,
     font_id: FontId,
     font_size: Pixels,
-    cached_replacement_widths: HashMap<char, Pixels>,
+    cached_char_widths: HashMap<char, Pixels>,
 }
 
 impl LineFragmentBuilder {
@@ -103,7 +103,7 @@ impl LineFragmentBuilder {
             text_system,
             font_id,
             font_size,
-            cached_replacement_widths: HashMap::default(),
+            cached_char_widths: HashMap::default(),
         }
     }
 
@@ -131,25 +131,19 @@ impl LineFragmentBuilder {
         }
     }
 
-    fn text_width(&self, text: &str) -> Pixels {
-        text.chars()
-            .map(|ch| {
-                self.text_system
-                    .layout_width(self.font_id, self.font_size, ch)
-            })
-            .sum()
+    fn text_width(&mut self, text: &str) -> Pixels {
+        text.chars().map(|ch| self.char_width(ch)).sum()
     }
 
     fn replacement_width(&mut self, ch: char) -> Option<Pixels> {
-        let replacement_char = replacement(ch)?;
-        let width = *self
-            .cached_replacement_widths
-            .entry(replacement_char)
-            .or_insert_with(|| {
-                self.text_system
-                    .layout_width(self.font_id, self.font_size, replacement_char)
-            });
-        Some(width)
+        Some(self.char_width(replacement(ch)?))
+    }
+
+    fn char_width(&mut self, ch: char) -> Pixels {
+        *self.cached_char_widths.entry(ch).or_insert_with(|| {
+            self.text_system
+                .layout_width(self.font_id, self.font_size, ch)
+        })
     }
 }
 
