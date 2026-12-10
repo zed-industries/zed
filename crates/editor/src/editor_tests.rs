@@ -2036,6 +2036,162 @@ async fn test_fold_preserves_top_level_comments_between_rust_functions(cx: &mut 
     });
 }
 
+const FOLD_REWRITE_OLD_TEXT: &str = indoc! {"
+    fn process(items: &[i32]) -> i32 {
+        let mut total = 0;
+        for item in items {
+            total += item;
+        }
+        let mut counts = HashMap::new();
+        for item in items {
+            *counts.entry(item).or_insert(0) += 1;
+        }
+        let max = counts.values().max().copied().unwrap_or(0);
+        total + max
+    }
+
+    fn main() {}
+"};
+
+fn fold_first_function(cx: &mut EditorTestContext) {
+    cx.set_state(&format!("ˇ{FOLD_REWRITE_OLD_TEXT}"));
+    cx.update_editor(|editor, window, cx| {
+        editor.fold(&Fold, window, cx);
+        assert_eq!(
+            editor.display_text(cx),
+            indoc! {"
+                fn process(items: &[i32]) -> i32 {⋯}
+
+                fn main() {}
+            "},
+        );
+    });
+}
+
+/// Applies `new_text` the way the agent and file reloads do: as a minimal diff
+/// against the current buffer text.
+fn apply_as_diff(cx: &mut EditorTestContext, new_text: &str) {
+    cx.update_buffer(|buffer, cx| {
+        let edits = language::text_diff(&buffer.text(), new_text);
+        buffer.edit(edits, None, cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_fold_follows_its_block_when_an_edit_overwrites_its_start(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    fold_first_function(&mut cx);
+
+    // Rewrite the signature and the first lines of the folded body. The hunk is
+    // too large for a word diff, so the text at the fold's start is replaced.
+    let new_text = indoc! {"
+        /// Sums the items and adds the highest frequency.
+        ///
+        /// Returns 0 for an empty slice.
+        pub fn process(
+            items: &[i32],
+            weight: i32,
+        ) -> i32 {
+            if items.is_empty() {
+                return 0;
+            }
+            let total: i32 = items.iter().sum::<i32>() * weight;
+            let mut counts = HashMap::new();
+            for item in items {
+                *counts.entry(item).or_insert(0) += 1;
+            }
+            let max = counts.values().max().copied().unwrap_or(0);
+            total + max
+        }
+
+        fn main() {}
+    "};
+    apply_as_diff(&mut cx, new_text);
+
+    // The fold's end survived, so it moves to the block that still ends there.
+    cx.update_editor(|editor, _, cx| {
+        assert_eq!(
+            editor.display_text(cx),
+            indoc! {"
+                /// Sums the items and adds the highest frequency.
+                ///
+                /// Returns 0 for an empty slice.
+                pub fn process(
+                    items: &[i32],
+                    weight: i32,
+                ) -> i32 {⋯}
+
+                fn main() {}
+            "},
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_fold_without_a_matching_block_is_removed_when_overwritten(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state(&format!("ˇ{FOLD_REWRITE_OLD_TEXT}"));
+
+    // A fold over an arbitrary range, from the first statement to the end of
+    // the first loop, which no foldable block ends at.
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_ranges(vec![Point::new(1, 4)..Point::new(4, 5)], false, window, cx);
+        assert_eq!(
+            editor.display_text(cx),
+            FOLD_REWRITE_OLD_TEXT.replace(
+                "let mut total = 0;\n    for item in items {\n        total += item;\n    }",
+                "⋯",
+            ),
+        );
+    });
+
+    let new_text = FOLD_REWRITE_OLD_TEXT.replace(
+        "fn process(items: &[i32]) -> i32 {\n    let mut total = 0;",
+        "pub fn process(items: &[i32]) -> i32 {\n    let mut total = 1;",
+    );
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit(
+            [(
+                Point::new(0, 0)..Point::new(1, 22),
+                new_text.lines().take(2).collect::<Vec<_>>().join("\n"),
+            )],
+            None,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, _, cx| {
+        assert_eq!(editor.display_text(cx), new_text);
+    });
+}
+
+#[gpui::test]
+async fn test_fold_is_kept_when_an_edit_stays_inside_it(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    fold_first_function(&mut cx);
+
+    apply_as_diff(
+        &mut cx,
+        &FOLD_REWRITE_OLD_TEXT.replace("let mut total = 0;", "let mut total = 10;"),
+    );
+
+    cx.update_editor(|editor, _, cx| {
+        assert_eq!(
+            editor.display_text(cx),
+            indoc! {"
+                fn process(items: &[i32]) -> i32 {⋯}
+
+                fn main() {}
+            "},
+        );
+    });
+}
+
 #[gpui::test]
 async fn test_fold_terminates_at_top_level_multiline_string_between_python_classes(
     cx: &mut TestAppContext,

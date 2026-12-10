@@ -1,5 +1,46 @@
 use super::*;
 
+/// How many rows above an overwritten fold's start to search for the block
+/// that still ends where the fold ends. Enough for a rewritten header, such as
+/// a signature split over several lines, without scanning large files.
+const MAX_ROWS_TO_SEARCH_FOR_BLOCK_START: u32 = 64;
+
+/// A fold that an edit has partially overwritten. See
+/// [`Fold::is_partially_overwritten`].
+struct OverwrittenFold {
+    range: Range<Anchor>,
+    start: Point,
+    end: Point,
+    start_survived: bool,
+    end_survived: bool,
+}
+
+impl OverwrittenFold {
+    /// The foldable block that still starts or ends at this fold's surviving
+    /// edge. That edge belongs to the block that was folded, wherever the
+    /// edit moved the rest of it.
+    fn block_at_surviving_edge(&self, snapshot: &DisplaySnapshot) -> Option<Crease<Point>> {
+        if self.start_survived {
+            snapshot
+                .crease_for_buffer_row(MultiBufferRow(self.start.row))
+                .filter(|crease| crease.range().start == self.start)
+        } else if self.end_survived {
+            // The overwritten start slid to the end of the replacement text, so
+            // the block's new first row is at or above it. The nearest match is
+            // the innermost block ending there.
+            let last_row = self.start.row.min(self.end.row);
+            let first_row = last_row.saturating_sub(MAX_ROWS_TO_SEARCH_FOR_BLOCK_START);
+            (first_row..=last_row).rev().find_map(|row| {
+                snapshot
+                    .crease_for_buffer_row(MultiBufferRow(row))
+                    .filter(|crease| crease.range().end == self.end)
+            })
+        } else {
+            None
+        }
+    }
+}
+
 impl GutterDimensions {
     /// The width of the space reserved for the fold indicators,
     /// use alongside 'justify_end' and `gutter_width` to
@@ -962,6 +1003,59 @@ impl Editor {
                     .log_err();
             }
         });
+    }
+
+    /// Repairs folds whose edges were deleted by an edit that kept the rest of
+    /// the folded text, such as an agent or an external change rewriting the
+    /// first lines of a folded function. Such a fold would otherwise slide to
+    /// wherever the replacement text ends and hide an unrelated part of the
+    /// block.
+    ///
+    /// When one edge survived, the fold moves to the foldable block that still
+    /// starts or ends at that edge, so the block stays folded. Otherwise the
+    /// fold is removed.
+    pub(super) fn repair_partially_overwritten_folds(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.display_snapshot(cx);
+        let buffer = snapshot.buffer_snapshot();
+        let overwritten = snapshot
+            .folds_in_range(MultiBufferOffset(0)..buffer.len())
+            .filter(|fold| fold.is_partially_overwritten(buffer))
+            .map(|fold| OverwrittenFold {
+                range: fold.range.start..fold.range.end,
+                start: fold.range.start.to_point(buffer),
+                end: fold.range.end.to_point(buffer),
+                start_survived: fold.range.start.is_valid(buffer),
+                end_survived: fold.range.end.is_valid(buffer),
+            })
+            .collect::<Vec<_>>();
+        if overwritten.is_empty() {
+            return;
+        }
+
+        let ranges = overwritten
+            .iter()
+            .map(|fold| fold.range.clone())
+            .collect::<Vec<_>>();
+        self.remove_folds_with(&ranges, false, cx, |map, cx| {
+            map.remove_partially_overwritten_folds(ranges.iter().cloned(), cx);
+        });
+
+        // Look up blocks only after removing the folds: indentation-based
+        // creases aren't reported for folded rows.
+        let snapshot = self.display_snapshot(cx);
+        let creases = overwritten
+            .iter()
+            .filter_map(|fold| fold.block_at_surviving_edge(&snapshot))
+            .collect::<Vec<_>>();
+        if creases.is_empty() {
+            self.folds_did_change(cx);
+        } else {
+            self.fold_creases(creases, false, window, cx);
+        }
     }
 
     pub(super) fn refresh_single_line_folds(

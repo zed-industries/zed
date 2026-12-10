@@ -809,6 +809,36 @@ impl DisplayMap {
             .write(self_new_wrap_snapshot, self_new_wrap_edits, None);
     }
 
+    /// Removes any folds that intersect the given ranges and that an edit has
+    /// partially overwritten.
+    #[instrument(skip_all)]
+    pub fn remove_partially_overwritten_folds<T: ToOffset>(
+        &mut self,
+        ranges: impl IntoIterator<Item = Range<T>>,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let edits = self.buffer_subscription.consume().into_inner();
+        let tab_size = Self::tab_size(&self.buffer, cx);
+
+        let (snapshot, edits) = self.inlay_map.sync(snapshot, edits);
+        let (mut fold_map, snapshot, edits) = self.fold_map.write(snapshot, edits);
+        let (snapshot, edits) = self.tab_map.sync(snapshot, edits, tab_size);
+        let (snapshot, edits) = self
+            .wrap_map
+            .update(cx, |map, cx| map.sync(snapshot, edits, cx));
+        self.block_map.read(snapshot, edits, None);
+
+        let (snapshot, edits) = fold_map.remove_partially_overwritten_folds(ranges);
+        let (snapshot, edits) = self.tab_map.sync(snapshot, edits, tab_size);
+        let (self_new_wrap_snapshot, self_new_wrap_edits) = self
+            .wrap_map
+            .update(cx, |map, cx| map.sync(snapshot, edits, cx));
+
+        self.block_map
+            .write(self_new_wrap_snapshot, self_new_wrap_edits, None);
+    }
+
     /// Removes any folds whose ranges intersect any of the given ranges.
     #[instrument(skip_all)]
     pub fn unfold_intersecting<T: ToOffset>(
