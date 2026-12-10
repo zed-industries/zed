@@ -415,10 +415,9 @@ impl Model {
             | Self::SixLuna
             | Self::SixPointOneSol
             | Self::SixPointOneTerra => true,
-            Self::FourOmniMini
-            | Self::FivePointOne
-            | Self::FivePointTwo
-            | Self::Custom { .. } => false,
+            Self::FourOmniMini | Self::FivePointOne | Self::FivePointTwo | Self::Custom { .. } => {
+                false
+            }
         }
     }
 
