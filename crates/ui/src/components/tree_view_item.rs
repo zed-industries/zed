@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui::{AnyElement, AnyView, ClickEvent, MouseButton, MouseDownEvent};
+use gpui::{AnyElement, AnyView, ClickEvent, MouseButton, MouseDownEvent, Role};
 
 use crate::{Disclosure, prelude::*};
 
@@ -13,7 +13,6 @@ pub struct TreeViewItem {
     selected: bool,
     disabled: bool,
     focused: bool,
-    default_expanded: bool,
     root_item: bool,
     tooltip: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>>,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
@@ -34,7 +33,6 @@ impl TreeViewItem {
             selected: false,
             disabled: false,
             focused: false,
-            default_expanded: false,
             root_item: false,
             tooltip: None,
             on_click: None,
@@ -87,11 +85,6 @@ impl TreeViewItem {
         self
     }
 
-    pub fn default_expanded(mut self, default_expanded: bool) -> Self {
-        self.default_expanded = default_expanded;
-        self
-    }
-
     pub fn on_toggle(
         mut self,
         on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -138,7 +131,7 @@ impl RenderOnce for TreeViewItem {
         let selected_border = cx.theme().colors().border.opacity(0.4);
         let focused_border = cx.theme().colors().border_focused;
 
-        let item_size = rems_from_px(28.);
+        let item_size = rems_from_px(28_f32);
         let indentation_line = h_flex()
             .h(item_size)
             .w(px(22.))
@@ -151,6 +144,11 @@ impl RenderOnce for TreeViewItem {
                     .bg(cx.theme().colors().border.opacity(0.5)),
             );
 
+        let aria_label = self.label.clone();
+        let root_item = self.root_item;
+        let expanded = self.expanded;
+        let selected = self.selected;
+
         h_flex()
             .id(self.id)
             .when_some(self.group_name, |this, group| this.group(group))
@@ -158,6 +156,15 @@ impl RenderOnce for TreeViewItem {
             .child(
                 h_flex()
                     .id("inner_tree_view_item")
+                    // The accessible role and state live on this element
+                    // because it also carries the click handler and focus, so
+                    // assistive technology reports a single actionable tree
+                    // item rather than an inert container.
+                    .role(Role::TreeItem)
+                    .aria_label(aria_label)
+                    .aria_selected(selected)
+                    .aria_level(if root_item { 1 } else { 2 })
+                    .when(root_item, |this| this.aria_expanded(expanded))
                     .cursor_pointer()
                     .size_full()
                     .h(item_size)

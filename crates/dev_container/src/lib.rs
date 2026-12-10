@@ -1,11 +1,11 @@
 use std::path::Path;
 
+use anyhow::anyhow;
 use fs::Fs;
 use gpui::AppContext;
 use gpui::Entity;
 use gpui::Task;
 use gpui::WeakEntity;
-use http_client::anyhow;
 use picker::Picker;
 use picker::PickerDelegate;
 use project::ProjectEnvironment;
@@ -98,6 +98,7 @@ fn get_safe_id(input: &str) -> String {
 pub struct DevContainerContext {
     pub project_directory: Arc<Path>,
     pub use_podman: bool,
+    pub use_buildkit: Option<bool>,
     pub fs: Arc<dyn Fs>,
     pub http_client: Arc<dyn HttpClient>,
     pub environment: WeakEntity<ProjectEnvironment>,
@@ -106,13 +107,16 @@ pub struct DevContainerContext {
 impl DevContainerContext {
     pub fn from_workspace(workspace: &Workspace, cx: &App) -> Option<Self> {
         let project_directory = workspace.project().read(cx).active_project_directory(cx)?;
-        let use_podman = DevContainerSettings::get_global(cx).use_podman;
+        let settings = DevContainerSettings::get_global(cx);
+        let use_podman = settings.use_podman;
+        let use_buildkit = settings.use_buildkit;
         let http_client = cx.http_client().clone();
         let fs = workspace.app_state().fs.clone();
         let environment = workspace.project().read(cx).environment().downgrade();
         Some(Self {
             project_directory,
             use_podman,
+            use_buildkit,
             fs,
             http_client,
             environment,
@@ -120,20 +124,30 @@ impl DevContainerContext {
     }
 
     pub async fn environment(&self, cx: &mut impl AppContext) -> HashMap<String, String> {
-        let Ok(task) = self.environment.update(cx, |this, cx| {
-            this.local_directory_environment(&Shell::System, self.project_directory.clone(), cx)
-        }) else {
-            return HashMap::default();
+        let project_environment = match self.environment.update(cx, |environment, cx| {
+            environment.local_directory_environment(
+                &Shell::System,
+                self.project_directory.clone(),
+                cx,
+            )
+        }) {
+            Ok(task) => task.await,
+            Err(_) => None,
         };
-        task.await
-            .map(|env| env.into_iter().collect::<std::collections::HashMap<_, _>>())
-            .unwrap_or_default()
+        // `localEnv` is resolved from this map alone. Layer the project environment over
+        //  Zed's process environment, so variables stay available when the project
+        //  environment is partial or missing.
+        std::env::vars_os()
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+            .chain(project_environment.into_iter().flatten())
+            .collect()
     }
 }
 
 #[derive(RegisterSetting)]
 struct DevContainerSettings {
     use_podman: bool,
+    use_buildkit: Option<bool>,
 }
 
 pub fn use_podman(cx: &App) -> bool {
@@ -144,6 +158,7 @@ impl Settings for DevContainerSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         Self {
             use_podman: content.remote.use_podman.unwrap_or(false),
+            use_buildkit: content.remote.dev_container_use_buildkit,
         }
     }
 }
@@ -297,6 +312,10 @@ impl TemplatePickerDelegate {
 impl PickerDelegate for TemplatePickerDelegate {
     type ListItem = AnyElement;
 
+    fn name() -> &'static str {
+        "dev container template picker"
+    }
+
     fn match_count(&self) -> usize {
         self.matching_indices.len()
     }
@@ -422,7 +441,7 @@ impl PickerDelegate for TemplatePickerDelegate {
                     Button::new("run-action", "Continue")
                         .key_binding(
                             KeyBinding::for_action(&menu::Confirm, cx)
-                                .map(|kb| kb.size(rems_from_px(12.))),
+                                .map(|kb| kb.size(rems_from_px(12_f32))),
                         )
                         .on_click(|_, window, cx| {
                             window.dispatch_action(menu::Confirm.boxed_clone(), cx)
@@ -479,6 +498,10 @@ impl FeaturePickerDelegate {
 
 impl PickerDelegate for FeaturePickerDelegate {
     type ListItem = AnyElement;
+
+    fn name() -> &'static str {
+        "dev container feature picker"
+    }
 
     fn match_count(&self) -> usize {
         self.matching_indices.len()
@@ -615,7 +638,7 @@ impl PickerDelegate for FeaturePickerDelegate {
                     Button::new("run-action", "Select Feature")
                         .key_binding(
                             KeyBinding::for_action(&menu::Confirm, cx)
-                                .map(|kb| kb.size(rems_from_px(12.))),
+                                .map(|kb| kb.size(rems_from_px(12_f32))),
                         )
                         .on_click(|_, window, cx| {
                             window.dispatch_action(menu::Confirm.boxed_clone(), cx)
@@ -625,7 +648,7 @@ impl PickerDelegate for FeaturePickerDelegate {
                     Button::new("run-action-secondary", "Confirm Selections")
                         .key_binding(
                             KeyBinding::for_action(&menu::SecondaryConfirm, cx)
-                                .map(|kb| kb.size(rems_from_px(12.))),
+                                .map(|kb| kb.size(rems_from_px(12_f32))),
                         )
                         .on_click(|_, window, cx| {
                             window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx)
@@ -1170,8 +1193,7 @@ impl StatefulModal for DevContainerModal {
                         }),
                     );
 
-                    let picker =
-                        cx.new(|cx| Picker::uniform_list(delegate, window, cx).modal(false));
+                    let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded());
                     self.picker = Some(picker);
                     Some(DevContainerState::TemplateQueryReturned(Ok(items)))
                 } else {
@@ -1302,8 +1324,7 @@ impl StatefulModal for DevContainerModal {
                         }),
                     );
 
-                    let picker =
-                        cx.new(|cx| Picker::uniform_list(delegate, window, cx).modal(false));
+                    let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded());
                     self.features_picker = Some(picker);
                     Some(DevContainerState::FeaturesQueryReturned(template_entry))
                 } else {
@@ -1567,11 +1588,12 @@ fn dispatch_apply_templates(
             };
 
             if files.project_files.contains(&Arc::from(
-                RelPath::unix(".devcontainer/devcontainer.json").unwrap(),
+                RelPath::from_unix_str(".devcontainer/devcontainer.json").unwrap(),
             )) {
                 let Some(workspace_task) = workspace
                     .update_in(cx, |workspace, window, cx| {
-                        let Ok(path) = RelPath::unix(".devcontainer/devcontainer.json") else {
+                        let Ok(path) = RelPath::from_unix_str(".devcontainer/devcontainer.json")
+                        else {
                             return Task::ready(Err(anyhow!(
                                 "Couldn't create path for .devcontainer/devcontainer.json"
                             )));
@@ -1671,12 +1693,34 @@ async fn get_ghcr_features(
 
 #[cfg(test)]
 mod tests {
-    use http_client::{FakeHttpClient, anyhow};
+    use std::{path::Path, sync::Arc};
+
+    use anyhow::anyhow;
+    use fs::FakeFs;
+    use gpui::{TestAppContext, WeakEntity};
+    use http_client::FakeHttpClient;
 
     use crate::{
-        DevContainerTemplatesResponse, devcontainer_templates_repository,
+        DevContainerContext, DevContainerTemplatesResponse, devcontainer_templates_repository,
         get_deserializable_oci_blob, ghcr_registry,
     };
+
+    #[gpui::test]
+    async fn test_environment_falls_back_to_process_environment(cx: &mut TestAppContext) {
+        let context = DevContainerContext {
+            project_directory: Arc::from(Path::new("/project")),
+            use_podman: false,
+            use_buildkit: None,
+            fs: FakeFs::new(cx.executor()),
+            http_client: FakeHttpClient::with_404_response(),
+            environment: WeakEntity::new_invalid(),
+        };
+
+        let environment = context.environment(cx).await;
+
+        assert!(!environment.is_empty());
+        assert_eq!(environment, std::env::vars().collect());
+    }
 
     #[gpui::test]
     async fn test_get_devcontainer_templates() {

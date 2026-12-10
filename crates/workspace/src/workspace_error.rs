@@ -15,8 +15,8 @@ impl ErrorSeverity {
     pub fn auto_dismiss_delay(&self) -> Option<Duration> {
         match self {
             ErrorSeverity::Critical => None,
-            ErrorSeverity::Error => Some(Duration::from_secs(20)),
-            ErrorSeverity::Warning => Some(Duration::from_secs(10)),
+            ErrorSeverity::Error => Some(Duration::from_secs(30)),
+            ErrorSeverity::Warning => Some(Duration::from_secs(20)),
         }
     }
 }
@@ -100,11 +100,6 @@ impl ErrorAction {
     /// `⇗` produced by [`Self::link`].
     pub fn with_end_icon(mut self, icon: IconName) -> Self {
         self.icon = Some(ActionIcon::end(icon));
-        self
-    }
-
-    pub fn with_tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
-        self.tooltip = Some(tooltip.into());
         self
     }
 

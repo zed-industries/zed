@@ -1,9 +1,49 @@
 use anyhow::Context as _;
 
 use git::repository::{Remote, RemoteCommandOutput};
-use linkify::{LinkFinder, LinkKind};
 use ui::SharedString;
 use util::ResultExt as _;
+
+/// Whether a pull request link printed by the remote points at a page for
+/// creating a new pull request or at an already existing one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PullRequestLinkKind {
+    Create,
+    View,
+}
+
+struct PullRequestHint {
+    needle: &'static str,
+    label: &'static str,
+    kind: PullRequestLinkKind,
+}
+
+const PULL_REQUEST_HINTS: &[PullRequestHint] = &[
+    // GitHub: "Create a pull request for 'branch' on GitHub by visiting:"
+    PullRequestHint {
+        needle: "Create a pull request",
+        label: "Create Pull Request",
+        kind: PullRequestLinkKind::Create,
+    },
+    // Bitbucket: "Create pull request for branch:"
+    PullRequestHint {
+        needle: "Create pull request",
+        label: "Create Pull Request",
+        kind: PullRequestLinkKind::Create,
+    },
+    // GitLab: "To create a merge request for branch, visit:"
+    PullRequestHint {
+        needle: "create a merge request",
+        label: "Create Merge Request",
+        kind: PullRequestLinkKind::Create,
+    },
+    // GitLab: "View merge request for branch:"
+    PullRequestHint {
+        needle: "View merge request",
+        label: "View Merge Request",
+        kind: PullRequestLinkKind::View,
+    },
+];
 
 #[derive(Clone)]
 pub enum RemoteAction {
@@ -24,13 +64,75 @@ impl RemoteAction {
 
 pub enum SuccessStyle {
     Toast,
-    ToastWithLog { output: RemoteCommandOutput },
-    PushPrLink { text: String, link: String },
+    ToastWithLog {
+        output: RemoteCommandOutput,
+    },
+    /// The push created a branch for which a new pull request can be opened.
+    /// The URL is built from the git hosting provider, the same way the
+    /// `git: create pull request` command does, and `fallback_url` (the link
+    /// printed by the remote) is only used if that fails.
+    CreatePullRequest {
+        label: &'static str,
+        fallback_url: String,
+    },
+    /// The push references an existing pull request, which can only be reached
+    /// via the link printed by the remote.
+    OpenPullRequest {
+        label: &'static str,
+        url: String,
+    },
 }
 
 pub struct SuccessMessage {
     pub message: String,
     pub style: SuccessStyle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PullRequestLink {
+    label: &'static str,
+    url: String,
+    kind: PullRequestLinkKind,
+}
+
+fn extract_pull_request_link(output: &RemoteCommandOutput) -> Option<PullRequestLink> {
+    let mut pending_hint: Option<&'static PullRequestHint> = None;
+
+    for line in output.stderr.lines() {
+        let Some(remote_line) = line.trim_start().strip_prefix("remote:") else {
+            pending_hint = None;
+            continue;
+        };
+
+        if let Some(hint) = PULL_REQUEST_HINTS
+            .iter()
+            .find(|hint| remote_line.contains(hint.needle))
+        {
+            pending_hint = Some(hint);
+        }
+
+        if let Some(url) = extract_url(remote_line)
+            && let Some(hint) = pending_hint
+        {
+            return Some(PullRequestLink {
+                label: hint.label,
+                url,
+                kind: hint.kind,
+            });
+        }
+    }
+
+    None
+}
+
+fn extract_url(line: &str) -> Option<String> {
+    let http_index = line.find("https://").or_else(|| line.find("http://"))?;
+    let url = line[http_index..]
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(|character| matches!(character, ',' | '.' | ')' | ']' | '>'));
+
+    Some(url.to_string())
 }
 
 pub fn format_output(action: &RemoteAction, output: RemoteCommandOutput) -> SuccessMessage {
@@ -119,47 +221,30 @@ pub fn format_output(action: &RemoteAction, output: RemoteCommandOutput) -> Succ
             }
         }
         RemoteAction::Push(branch_name, remote_ref) => {
-            let message = if output.stderr.ends_with("Everything up-to-date\n") {
-                "Push: Everything is up-to-date".to_string()
+            if output.stderr.ends_with("Everything up-to-date\n") {
+                SuccessMessage {
+                    message: "Push: Everything is up-to-date".to_string(),
+                    style: SuccessStyle::Toast,
+                }
+            } else if let Some(PullRequestLink { label, url, kind }) =
+                extract_pull_request_link(&output)
+            {
+                let style = match kind {
+                    PullRequestLinkKind::Create => SuccessStyle::CreatePullRequest {
+                        label,
+                        fallback_url: url,
+                    },
+                    PullRequestLinkKind::View => SuccessStyle::OpenPullRequest { label, url },
+                };
+                SuccessMessage {
+                    message: format!("Pushed {} to {}", branch_name, remote_ref.name),
+                    style,
+                }
             } else {
-                format!("Pushed {} to {}", branch_name, remote_ref.name)
-            };
-
-            let style = if output.stderr.ends_with("Everything up-to-date\n") {
-                Some(SuccessStyle::Toast)
-            } else if output.stderr.contains("\nremote: ") {
-                let pr_hints = [
-                    ("Create a pull request", "Create Pull Request"), // GitHub
-                    ("Create pull request", "Create Pull Request"),   // Bitbucket
-                    ("create a merge request", "Create Merge Request"), // GitLab
-                    ("View merge request", "View Merge Request"),     // GitLab
-                ];
-                pr_hints
-                    .iter()
-                    .find(|(indicator, _)| output.stderr.contains(indicator))
-                    .and_then(|(_, mapped)| {
-                        let finder = LinkFinder::new();
-
-                        output
-                            .stderr
-                            .lines()
-                            .filter(|line| line.trim_start().starts_with("remote:"))
-                            .find_map(|line| {
-                                finder
-                                    .links(line)
-                                    .find(|link| *link.kind() == LinkKind::Url)
-                                    .map(|link| SuccessStyle::PushPrLink {
-                                        text: mapped.to_string(),
-                                        link: link.as_str().to_string(),
-                                    })
-                            })
-                    })
-            } else {
-                None
-            };
-            SuccessMessage {
-                message,
-                style: style.unwrap_or(SuccessStyle::ToastWithLog { output }),
+                SuccessMessage {
+                    message: format!("Pushed {} to {}", branch_name, remote_ref.name),
+                    style: SuccessStyle::ToastWithLog { output },
+                }
             }
         }
     }
@@ -194,12 +279,16 @@ mod tests {
         };
 
         let msg = format_output(&action, output);
-
-        if let SuccessStyle::PushPrLink { text: hint, link } = &msg.style {
-            assert_eq!(hint, "Create Pull Request");
-            assert_eq!(link, "https://example.com/test/test/pull/new/test");
+        if let SuccessStyle::CreatePullRequest {
+            label,
+            fallback_url,
+        } = msg.style
+        {
+            assert_eq!(msg.message, "Pushed test_branch to test_remote");
+            assert_eq!(label, "Create Pull Request");
+            assert_eq!(fallback_url, "https://example.com/test/test/pull/new/test");
         } else {
-            panic!("Expected PushPrLink variant");
+            panic!("Expected CreatePullRequest variant");
         }
     }
 
@@ -228,15 +317,42 @@ mod tests {
 
         let msg = format_output(&action, output);
 
-        if let SuccessStyle::PushPrLink { text, link } = &msg.style {
-            assert_eq!(text, "Create Merge Request");
+        if let SuccessStyle::CreatePullRequest {
+            label,
+            fallback_url,
+        } = msg.style
+        {
+            assert_eq!(msg.message, "Pushed test_branch to test_remote");
+            assert_eq!(label, "Create Merge Request");
             assert_eq!(
-                link,
+                fallback_url,
                 "https://example.com/test/test/-/merge_requests/new?merge_request%5Bsource_branch%5D=test"
-            );
+            )
         } else {
-            panic!("Expected PushPrLink variant");
+            panic!("Expected CreatePullRequest variant")
         }
+    }
+
+    #[test]
+    fn test_push_new_branch_bitbucket_pull_request() {
+        let output = RemoteCommandOutput {
+            stdout: String::new(),
+            stderr: indoc! {"
+                remote:
+                remote: Create pull request for test:
+                remote:   https://bitbucket.example.com/projects/TEST/repos/test/pull-requests?create&sourceBranch=refs/heads/test
+                "}
+            .to_string(),
+        };
+
+        assert_eq!(
+            extract_pull_request_link(&output),
+            Some(PullRequestLink {
+                label: "Create Pull Request",
+                url: "https://bitbucket.example.com/projects/TEST/repos/test/pull-requests?create&sourceBranch=refs/heads/test".to_string(),
+                kind: PullRequestLinkKind::Create,
+            })
+        );
     }
 
     #[test]
@@ -250,7 +366,9 @@ mod tests {
 
         let output = RemoteCommandOutput {
             stdout: String::new(),
-            // Simulate an extraneous link that should not be found in top 3 lines
+            // Include an unrelated URL outside of the `remote:` lines, in this
+            // case, an OpenSSH warning, to ensure that it is not mistaken for
+            // the merge request link.
             stderr: indoc! {"
                 ** WARNING: connection is not using a post-quantum key exchange algorithm.
                 ** This session may be vulnerable to \"store now, decrypt later\" attacks.
@@ -268,11 +386,12 @@ mod tests {
 
         let msg = format_output(&action, output);
 
-        if let SuccessStyle::PushPrLink { text, link } = &msg.style {
-            assert_eq!(text, "View Merge Request");
-            assert_eq!(link, "https://example.com/test/test/-/merge_requests/99999");
+        if let SuccessStyle::OpenPullRequest { label, url } = msg.style {
+            assert_eq!(msg.message, "Pushed test_branch to test_remote");
+            assert_eq!(label, "View Merge Request");
+            assert_eq!(url, "https://example.com/test/test/-/merge_requests/99999");
         } else {
-            panic!("Expected PushPrLink variant");
+            panic!("Expected OpenPullRequest variant")
         }
     }
 
@@ -302,6 +421,7 @@ mod tests {
                 output.stderr,
                 "To http://example.com/test/test.git\n * [new branch]      test -> test\n"
             );
+            assert_eq!(extract_pull_request_link(output), None);
         } else {
             panic!("Expected ToastWithLog variant");
         }

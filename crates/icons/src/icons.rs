@@ -17,11 +17,13 @@ pub enum IconName {
     AiEdit,
     AiGemini,
     AiGoogle,
+    AiLlamaCpp,
     AiLmStudio,
     AiMistral,
     AiOllama,
     AiOpenAi,
     AiOpenAiCompat,
+    AiOpenAiGptSub,
     AiOpenCode,
     AiOpenRouter,
     AiVercel,
@@ -38,7 +40,6 @@ pub enum IconName {
     ArrowUp,
     ArrowUpRight,
     AtSign,
-    Attach,
     AudioOff,
     AudioOn,
     Backspace,
@@ -53,7 +54,6 @@ pub enum IconName {
     BoltFilled,
     BoltOutlined,
     Book,
-    BookCopy,
     Box,
     BoxOpen,
     CaseSensitive,
@@ -85,10 +85,10 @@ pub enum IconName {
     Crosshair,
     CursorIBeam,
     Dash,
-    DatabaseZap,
     Debug,
     DebugBreakpoint,
     DebugContinue,
+    DebugContinueThread,
     DebugDetach,
     DebugDisabledBreakpoint,
     DebugDisabledLogBreakpoint,
@@ -98,6 +98,7 @@ pub enum IconName {
     DebugStepInto,
     DebugStepOut,
     DebugStepOver,
+    Delete,
     Diff,
     DiffSplit,
     DiffSplitAuto,
@@ -122,25 +123,31 @@ pub enum IconName {
     EyeOff,
     FastForward,
     FastForwardOff,
+    FastForwardUltrafast,
     File,
     FileCode,
+    FileCodeOff,
     FileDiff,
     FileDoc,
     FileGeneric,
     FileGit,
+    FileIgnored,
     FileLock,
     FileMarkdown,
+    FileMultiple,
     FileRust,
     FileTextFilled,
     FileTextOutlined,
     FileToml,
     FileTree,
     Filter,
+    FilterFunnel,
     Flame,
     FoldVertical,
     Folder,
+    FolderAdd,
+    FolderInclude,
     FolderOpen,
-    FolderOpenAdd,
     FolderSearch,
     FolderShare,
     FolderShared,
@@ -168,33 +175,29 @@ pub enum IconName {
     HistoryRerun,
     Image,
     Inception,
-    Indicator,
     Info,
     Json,
     Keyboard,
-    Library,
     LineHeight,
     Link,
     Linux,
     ListCollapse,
-    ListFilter,
     ListTodo,
     ListTree,
     ListX,
     LoadCircle,
     LocationEdit,
-    LockOutlined,
+    Lock,
+    LockOff,
     MagnifyingGlass,
     Maximize,
     MaximizeAlt,
     Menu,
-    MenuAltTemp,
     Mic,
     MicMute,
     Minimize,
-    NewThread,
     Notepad,
-    OpenFolder,
+    OnCall,
     Option,
     PageDown,
     PageUp,
@@ -235,7 +238,6 @@ pub enum IconName {
     SignalLow,
     SignalMedium,
     Slash,
-    Sliders,
     Sourcehut,
     Space,
     Sparkle,
@@ -244,13 +246,14 @@ pub enum IconName {
     SquareDot,
     SquareMinus,
     SquarePlus,
+    SquareR,
     Star,
     StarFilled,
     Stop,
     Tab,
+    Table,
     Terminal,
     TerminalAlt,
-    TextSnippet,
     TextWrap,
     TextUnwrap,
     ThinkingMode,
@@ -267,12 +270,9 @@ pub enum IconName {
     TodoComplete,
     TodoPending,
     TodoProgress,
-    ToolCopy,
     ToolDeleteFile,
     ToolDiagnostics,
-    ToolFolder,
     ToolHammer,
-    ToolNotification,
     ToolPencil,
     ToolSearch,
     ToolTerminal,
@@ -280,9 +280,9 @@ pub enum IconName {
     ToolWeb,
     Trash,
     Triangle,
-    TriangleRight,
     Undo,
     Unpin,
+    UserArrowUp,
     UserCheck,
     UserGroup,
     UserRoundPen,
@@ -307,5 +307,47 @@ impl IconName {
     pub fn path(&self) -> Arc<str> {
         let file_stem: &'static str = self.into();
         format!("icons/{file_stem}.svg").into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use strum::{IntoEnumIterator as _, ParseError};
+
+    use crate::IconName;
+
+    #[test]
+    fn test_all_icons_exist() {
+        let asset_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+
+        for icon in IconName::iter() {
+            let icon_path = asset_path.join(&*icon.path());
+            assert!(
+                icon_path.exists(),
+                "Icon {icon:?} does not exist at {icon_path:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_dangling_icons() -> Result<(), ParseError> {
+        let icons_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons");
+
+        for entry in std::fs::read_dir(&icons_dir).expect("failed to read icons directory") {
+            let path = entry.expect("failed to read icons directory entry").path();
+            if path.extension().is_none_or(|extension| extension != "svg") {
+                continue;
+            }
+            let file_stem = path
+                .file_stem()
+                .and_then(|file_stem| file_stem.to_str())
+                .expect("icon file name is not valid UTF-8");
+
+            file_stem.parse::<IconName>()?;
+        }
+
+        Ok(())
     }
 }

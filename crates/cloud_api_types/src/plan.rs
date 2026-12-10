@@ -10,7 +10,10 @@ pub enum Plan {
     ZedPro,
     ZedProTrial,
     ZedBusiness,
+    ZedVip,
     ZedStudent,
+    DeltaTrial,
+    DeltaPayAsYouGo,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -63,5 +66,11 @@ mod tests {
 
         let plan = serde_json::from_value::<Plan>(json!("zed_student")).unwrap();
         assert_eq!(plan, Plan::ZedStudent);
+
+        let plan = serde_json::from_value::<Plan>(json!("delta_trial")).unwrap();
+        assert_eq!(plan, Plan::DeltaTrial);
+
+        let plan = serde_json::from_value::<Plan>(json!("delta_pay_as_you_go")).unwrap();
+        assert_eq!(plan, Plan::DeltaPayAsYouGo);
     }
 }

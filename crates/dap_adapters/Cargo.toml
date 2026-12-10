@@ -29,11 +29,11 @@ dotenvy.workspace = true
 futures.workspace = true
 fs.workspace = true
 gpui.workspace = true
-json_dotpath.workspace = true
 language.workspace = true
 log.workspace = true
+managed_resources.workspace = true
+node_runtime.workspace = true
 paths.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 smol.workspace = true
 task.workspace = true
@@ -44,7 +44,6 @@ dap = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 http_client.workspace = true
-node_runtime.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 task = { workspace = true, features = ["test-support"] }
 util = { workspace = true, features = ["test-support"] }

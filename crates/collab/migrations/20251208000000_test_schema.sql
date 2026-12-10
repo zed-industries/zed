@@ -189,7 +189,9 @@ CREATE TABLE public.extensions (
     name text NOT NULL,
     external_id text NOT NULL,
     latest_version text NOT NULL,
-    total_download_count bigint DEFAULT 0 NOT NULL
+    total_download_count bigint DEFAULT 0 NOT NULL,
+    description text,
+    search_text text GENERATED ALWAYS AS (((name || ' '::text) || COALESCE(description, ''::text))) STORED
 );
 
 CREATE SEQUENCE public.extensions_id_seq
@@ -410,15 +412,6 @@ CREATE SEQUENCE public.servers_id_seq
 
 ALTER SEQUENCE public.servers_id_seq OWNED BY public.servers.id;
 
-CREATE TABLE public.shared_threads (
-    id uuid NOT NULL,
-    user_id integer NOT NULL,
-    title text NOT NULL,
-    data bytea NOT NULL,
-    created_at timestamp without time zone DEFAULT now() NOT NULL,
-    updated_at timestamp without time zone DEFAULT now() NOT NULL
-);
-
 CREATE TABLE public.users (
     id integer NOT NULL,
     admin boolean NOT NULL,
@@ -468,7 +461,8 @@ CREATE TABLE public.worktree_entries (
     is_external boolean DEFAULT false NOT NULL,
     is_fifo boolean DEFAULT false NOT NULL,
     canonical_path text,
-    is_hidden boolean DEFAULT false NOT NULL
+    is_hidden boolean DEFAULT false NOT NULL,
+    is_unloaded boolean DEFAULT false NOT NULL
 );
 
 CREATE TABLE public.worktree_settings_files (
@@ -598,9 +592,6 @@ ALTER TABLE ONLY public.rooms
 ALTER TABLE ONLY public.servers
     ADD CONSTRAINT servers_pkey PRIMARY KEY (id);
 
-ALTER TABLE ONLY public.shared_threads
-    ADD CONSTRAINT shared_threads_pkey PRIMARY KEY (id);
-
 ALTER TABLE ONLY public.users
     ADD CONSTRAINT users_pkey PRIMARY KEY (id);
 
@@ -615,8 +606,6 @@ ALTER TABLE ONLY public.worktree_settings_files
 
 ALTER TABLE ONLY public.worktrees
     ADD CONSTRAINT worktrees_pkey PRIMARY KEY (project_id, id);
-
-CREATE INDEX idx_shared_threads_user_id ON public.shared_threads USING btree (user_id);
 
 CREATE INDEX index_breakpoints_on_project_id ON public.breakpoints USING btree (project_id);
 
@@ -711,6 +700,8 @@ CREATE INDEX index_worktree_entries_on_project_id_and_worktree_id ON public.work
 CREATE INDEX index_worktrees_on_project_id ON public.worktrees USING btree (project_id);
 
 CREATE INDEX trigram_index_extensions_name ON public.extensions USING gin (name public.gin_trgm_ops);
+
+CREATE INDEX trigram_index_extensions_search_text ON public.extensions USING gin (search_text public.gin_trgm_ops);
 
 CREATE INDEX trigram_index_users_on_name ON public.users USING gin (name public.gin_trgm_ops);
 
@@ -829,9 +820,6 @@ ALTER TABLE ONLY public.room_participants
 
 ALTER TABLE ONLY public.rooms
     ADD CONSTRAINT rooms_channel_id_fkey FOREIGN KEY (channel_id) REFERENCES public.channels(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.shared_threads
-    ADD CONSTRAINT shared_threads_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.worktree_diagnostic_summaries
     ADD CONSTRAINT worktree_diagnostic_summaries_project_id_worktree_id_fkey FOREIGN KEY (project_id, worktree_id) REFERENCES public.worktrees(project_id, id) ON DELETE CASCADE;

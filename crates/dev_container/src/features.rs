@@ -36,9 +36,18 @@ pub(crate) struct DevContainerFeatureJson {
     #[serde(default)]
     pub(crate) options: HashMap<String, FeatureOptionDefinition>,
     pub(crate) mounts: Option<Vec<MountDefinition>>,
+    pub(crate) init: Option<bool>,
     pub(crate) privileged: Option<bool>,
     pub(crate) entrypoint: Option<String>,
     pub(crate) container_env: Option<HashMap<String, String>>,
+    pub(crate) cap_add: Option<Vec<String>>,
+    pub(crate) security_opt: Option<Vec<String>>,
+    pub(crate) customizations: Option<Value>,
+    pub(crate) on_create_command: Option<Value>,
+    pub(crate) update_content_command: Option<Value>,
+    pub(crate) post_create_command: Option<Value>,
+    pub(crate) post_start_command: Option<Value>,
+    pub(crate) post_attach_command: Option<Value>,
 }
 
 /// A single option definition inside `devcontainer-feature.json`.
@@ -48,20 +57,28 @@ pub(crate) struct FeatureOptionDefinition {
     pub(crate) default: Option<Value>,
 }
 
+fn option_value_to_env(value: &Value) -> String {
+    match value {
+        Value::String(string) => string.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(option_value_to_env)
+            .collect::<Vec<_>>()
+            .join(","),
+        other => other.to_string(),
+    }
+}
+
 impl FeatureOptionDefinition {
     fn serialize_default(&self) -> Option<String> {
-        self.default.as_ref().map(|some_value| match some_value {
-            Value::Bool(b) => b.to_string(),
-            Value::String(s) => s.to_string(),
-            Value::Number(n) => n.to_string(),
-            other => other.to_string(),
-        })
+        self.default.as_ref().map(option_value_to_env)
     }
 }
 
 #[derive(Debug, Eq, PartialEq, Default)]
 pub(crate) struct FeatureManifest {
     consecutive_id: String,
+    user_feature_id: String,
     file_path: PathBuf,
     feature_json: DevContainerFeatureJson,
 }
@@ -69,11 +86,13 @@ pub(crate) struct FeatureManifest {
 impl FeatureManifest {
     pub(crate) fn new(
         consecutive_id: String,
+        user_feature_id: String,
         file_path: PathBuf,
         feature_json: DevContainerFeatureJson,
     ) -> Self {
         Self {
             consecutive_id,
+            user_feature_id,
             file_path,
             feature_json,
         }
@@ -85,13 +104,15 @@ impl FeatureManifest {
     pub(crate) fn generate_dockerfile_feature_layer(
         &self,
         use_buildkit: bool,
+        use_podman: bool,
         dest: &str,
     ) -> String {
         let id = &self.consecutive_id;
         if use_buildkit {
+            let relabel = if use_podman { ",Z" } else { "" };
             format!(
                 r#"
-RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./{id},target=/tmp/build-features-src/{id} \
+RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./{id},target=/tmp/build-features-src/{id}{relabel} \
 cp -ar /tmp/build-features-src/{id} {dest} \
 && chmod -R 0755 {dest}/{id} \
 && cd {dest}/{id} \
@@ -146,7 +167,7 @@ RUN chmod -R 0755 {full_dest} \
             }
             FeatureOptions::Options(map) => {
                 for (key, value) in map {
-                    merged.insert(safe_id_upper(key), value.to_string());
+                    merged.insert(safe_id_upper(key), option_value_to_env(value));
                 }
             }
         }
@@ -188,6 +209,10 @@ RUN chmod -R 0755 {full_dest} \
         }
     }
 
+    pub(crate) fn init(&self) -> bool {
+        self.feature_json.init.unwrap_or(false)
+    }
+
     pub(crate) fn privileged(&self) -> bool {
         self.feature_json.privileged.unwrap_or(false)
     }
@@ -196,8 +221,87 @@ RUN chmod -R 0755 {full_dest} \
         self.feature_json.entrypoint.clone()
     }
 
+    pub(crate) fn cap_add(&self) -> Vec<String> {
+        self.feature_json.cap_add.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn security_opt(&self) -> Vec<String> {
+        self.feature_json.security_opt.clone().unwrap_or_default()
+    }
+
     pub(crate) fn file_path(&self) -> PathBuf {
         self.file_path.clone()
+    }
+
+    pub(crate) fn build_metadata_entry(
+        &self,
+    ) -> serde_json_lenient::Map<String, serde_json_lenient::Value> {
+        use serde_json_lenient::Value;
+        let mut entry = serde_json_lenient::Map::new();
+        entry.insert(
+            "id".to_string(),
+            Value::String(self.user_feature_id.clone()),
+        );
+        if let Some(true) = self.feature_json.init {
+            entry.insert("init".to_string(), Value::Bool(true));
+        }
+        if let Some(true) = self.feature_json.privileged {
+            entry.insert("privileged".to_string(), Value::Bool(true));
+        }
+        if let Some(caps) = &self.feature_json.cap_add {
+            if !caps.is_empty() {
+                entry.insert(
+                    "capAdd".to_string(),
+                    Value::Array(caps.iter().map(|s| Value::String(s.clone())).collect()),
+                );
+            }
+        }
+        if let Some(opts) = &self.feature_json.security_opt {
+            if !opts.is_empty() {
+                entry.insert(
+                    "securityOpt".to_string(),
+                    Value::Array(opts.iter().map(|s| Value::String(s.clone())).collect()),
+                );
+            }
+        }
+        if let Some(ep) = &self.feature_json.entrypoint {
+            entry.insert("entrypoint".to_string(), Value::String(ep.clone()));
+        }
+        if let Some(mounts) = &self.feature_json.mounts {
+            if !mounts.is_empty() {
+                entry.insert(
+                    "mounts".to_string(),
+                    Value::Array(
+                        mounts
+                            .iter()
+                            .filter_map(|mount| serde_json_lenient::to_value(mount).ok())
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        if let Some(customizations) = &self.feature_json.customizations {
+            if !customizations.is_null() {
+                entry.insert("customizations".to_string(), customizations.clone());
+            }
+        }
+        for (key, value) in [
+            ("onCreateCommand", &self.feature_json.on_create_command),
+            (
+                "updateContentCommand",
+                &self.feature_json.update_content_command,
+            ),
+            ("postCreateCommand", &self.feature_json.post_create_command),
+            ("postStartCommand", &self.feature_json.post_start_command),
+            ("postAttachCommand", &self.feature_json.post_attach_command),
+        ] {
+            if let Some(value) = value {
+                if !value.is_null() {
+                    entry.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        entry
     }
 }
 
@@ -251,4 +355,66 @@ pub(crate) fn parse_oci_feature_ref(input: &str) -> Option<OciFeatureRef> {
         path,
         version,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json_lenient::json;
+
+    #[test]
+    fn test_merged_env_formats_user_and_default_option_values() {
+        let manifest = FeatureManifest::new(
+            "apt-packages_0".to_string(),
+            "ghcr.io/rocker-org/devcontainer-features/apt-packages:1".to_string(),
+            PathBuf::new(),
+            DevContainerFeatureJson {
+                options: HashMap::from([
+                    (
+                        "packages".to_string(),
+                        FeatureOptionDefinition {
+                            default: Some(json!("")),
+                        },
+                    ),
+                    (
+                        "upgradePackages".to_string(),
+                        FeatureOptionDefinition {
+                            default: Some(json!(false)),
+                        },
+                    ),
+                    (
+                        "extraPackages".to_string(),
+                        FeatureOptionDefinition {
+                            default: Some(json!(["curl", "nano"])),
+                        },
+                    ),
+                ]),
+                ..DevContainerFeatureJson::default()
+            },
+        );
+        let options = serde_json_lenient::from_value::<FeatureOptions>(json!({
+            "packages": ["libsnappy-dev", "libvips-dev", "xauth"],
+            "emptyPackages": [],
+            "timeout": 30,
+            "extraConfig": null,
+            "settings": {"b": 1, "a": 2},
+        }))
+        .unwrap();
+
+        assert_eq!(
+            manifest.generate_merged_env(&options),
+            HashMap::from([
+                (
+                    "PACKAGES".to_string(),
+                    "libsnappy-dev,libvips-dev,xauth".to_string()
+                ),
+                ("EMPTYPACKAGES".to_string(), "".to_string()),
+                ("UPGRADEPACKAGES".to_string(), "false".to_string()),
+                ("EXTRAPACKAGES".to_string(), "curl,nano".to_string()),
+                ("TIMEOUT".to_string(), "30".to_string()),
+                ("EXTRACONFIG".to_string(), "null".to_string()),
+                ("SETTINGS".to_string(), r#"{"b":1,"a":2}"#.to_string()),
+            ])
+        );
+    }
 }

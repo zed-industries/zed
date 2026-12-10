@@ -1,21 +1,44 @@
 #!/usr/bin/env node --redirect-warnings=/dev/null
 
 const { execFileSync } = require("child_process");
+const { parseArgs } = require("util");
+const { releaseNotesSection, releaseNotesEntries } = require("./lib/release-notes");
 
-main();
+const USAGE = "Usage: draft-release-notes <version> {stable|preview}";
 
-async function main() {
-  let version = process.argv[2];
-  let channel = process.argv[3];
-  let parts = version.split(".");
+function parseArguments() {
+  let positionals;
+  try {
+    ({ positionals } = parseArgs({
+      allowPositionals: true,
+    }));
+  } catch (e) {
+    return { error: e.message };
+  }
 
-  if (
-    process.argv.length != 4 ||
-    parts.length != 3 ||
-    parts.find((part) => isNaN(part)) != null ||
-    (channel != "stable" && channel != "preview")
-  ) {
-    console.log("Usage: draft-release-notes <version> {stable|preview}");
+  let [version, channel, ...rest] = positionals;
+  if (version == null || channel == null || rest.length > 0) {
+    return { error: "Expected exactly two positional arguments: <version> {stable|preview}" };
+  }
+
+  let parts = version.split(".").map((part) => Number(part));
+  if (parts.length != 3 || parts.some((part) => !Number.isInteger(part))) {
+    return { error: `Invalid version "${version}", expected <major>.<minor>.<patch>` };
+  }
+
+  if (channel != "stable" && channel != "preview") {
+    return { error: `Invalid channel "${channel}", expected "stable" or "preview"` };
+  }
+
+  return { version, channel, parts };
+}
+
+function main() {
+  let { error, version, channel, parts } = parseArguments();
+  if (error) {
+    console.error(error);
+    console.error("");
+    console.error(USAGE);
     process.exit(1);
   }
 
@@ -98,10 +121,7 @@ function getCommits(oldTag, newTag) {
       let [hash, firstLine] = commit.split("\n")[0].split("|||");
       let cherryPick = firstLine.match(/\(cherry-pick #([0-9]+)\)/)?.[1] || "";
       let pr = firstLine.match(/\(#(\d+)\)$/)?.[1] || "";
-      let releaseNotes = (commit.split(/Release notes:.*\n/i)[1] || "")
-        .split("\n\n")[0]
-        .trim()
-        .replace(/\n(?![\n-])/g, " ");
+      let releaseNotes = releaseNotesEntries(releaseNotesSection(commit)).join("\n");
 
       if (releaseNotes.includes("<public_issue_number_if_exists>")) {
         releaseNotes = "";
@@ -117,4 +137,8 @@ function getCommits(oldTag, newTag) {
     });
 
   return pullRequestNumbers;
+}
+
+if (require.main === module) {
+  main();
 }

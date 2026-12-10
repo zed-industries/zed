@@ -5,16 +5,17 @@ use indoc::formatdoc;
 use indoc::indoc;
 use serde_json::json;
 
+use crate::tasks::workflows::steps::GitRef;
+use crate::tasks::workflows::steps::RefSha;
 use crate::tasks::workflows::steps::{
-    CheckoutStep, DownloadArtifactStep, IfNoFilesFound, ResultEncoding, TokenPermissions,
-    UploadArtifactStep, cache_rust_dependencies_namespace,
+    CheckoutStep, CommonPermissionSets, DownloadArtifactStep, IfNoFilesFound, ResultEncoding,
+    TokenPermissions, UploadArtifactStep, cache_rust_dependencies_namespace,
 };
 use crate::tasks::workflows::vars::JobOutput;
 use crate::tasks::workflows::{
     runners,
     steps::{
-        self, DEFAULT_REPOSITORY_OWNER_GUARD, NamedJob, RepositoryTarget, ZippyGitIdentity,
-        generate_token, named,
+        self, DEFAULT_REPOSITORY_OWNER_GUARD, NamedJob, RepositoryTarget, generate_token, named,
     },
     vars::{self, StepOutput, WorkflowInput},
 };
@@ -41,6 +42,7 @@ pub(crate) fn extension_workflow_rollout() -> Workflow {
     let create_tag = create_rollout_tag(&rollout_workflows, &filter_repos_input);
 
     named::workflow()
+        .with_minimal_permissions()
         .on(Event::default().workflow_dispatch(
             WorkflowDispatch::default()
                 .add_input(filter_repos_input.name, filter_repos_input.input())
@@ -65,7 +67,7 @@ fn fetch_extension_repos(filter_repos_input: &WorkflowInput) -> (NamedJob, JobOu
                     .filter(repo => !repo.archived)
                     .map(repo => repo.name);
 
-                const filterInput = `{filter_repos_input}`.trim();
+                const filterInput = process.env.FILTER_REPOS.trim();
                 if (filterInput.length > 0) {{
                     const allowedNames = filterInput.split(',').map(s => s.trim()).filter(s => s.length > 0);
                     filteredRepos = filteredRepos.filter(name => allowedNames.includes(name));
@@ -78,6 +80,7 @@ fn fetch_extension_repos(filter_repos_input: &WorkflowInput) -> (NamedJob, JobOu
             .result_encoding(ResultEncoding::Json)
             .custom_name("get_repositories")
             .id("list-repos")
+            .env("FILTER_REPOS", filter_repos_input.to_string())
             .into();
 
         let filtered_repos = StepOutput::new(&step, "result");
@@ -155,8 +158,7 @@ fn fetch_extension_repos(filter_repos_input: &WorkflowInput) -> (NamedJob, JobOu
 
     let job = Job::default()
         .cond(Expression::new(format!(
-            "{DEFAULT_REPOSITORY_OWNER_GUARD} && github.ref == 'refs/heads/main'"
-        )))
+            "{DEFAULT_REPOSITORY_OWNER_GUARD} && (github.ref == 'refs/tags/{ROLLOUT_TAG_NAME}' || github.ref == 'refs/heads/main')")))
         .runs_on(runners::LINUX_SMALL)
         .timeout_minutes(10u32)
         .outputs([
@@ -252,7 +254,7 @@ fn rollout_workflows_to_extension(
         short_sha: &StepOutput,
         context_input: &WorkflowInput,
         filter_repos_input: &WorkflowInput,
-    ) -> Step<Use> {
+    ) -> (Step<Use>, Step<gh_workflow::Run>) {
         let title = format!("Update CI workflows to `{short_sha}`");
 
         let body = formatdoc! {r#"
@@ -263,7 +265,7 @@ fn rollout_workflows_to_extension(
         "#,
         };
 
-        let pr_step: Step<Use> = steps::CreatePrStep::new(title, "update-workflows", token)
+        steps::CreatePrStep::new(title, "update-workflows", token)
             .with_body(body)
             .with_path("extension")
             // Save my inbox from exploding on rollout
@@ -271,22 +273,7 @@ fn rollout_workflows_to_extension(
                 "${{{{ {repos_expr} != '' && github.actor || '' }}}}",
                 repos_expr = filter_repos_input.expr()
             ))
-            .into();
-        pr_step.id("create-pr")
-    }
-
-    fn enable_auto_merge(token: &StepOutput) -> Step<gh_workflow::Run> {
-        named::bash(indoc! {r#"
-            if [ -n "$PR_NUMBER" ]; then
-                gh pr merge "$PR_NUMBER" --auto --squash
-            fi
-        "#})
-        .working_directory("extension")
-        .add_env(("GH_TOKEN", token.to_string()))
-        .add_env((
-            "PR_NUMBER",
-            "${{ steps.create-pr.outputs.pull-request-number }}",
-        ))
+            .with_auto_merge()
     }
 
     let (authenticate, token) =
@@ -296,13 +283,16 @@ fn rollout_workflows_to_extension(
                 &["${{ matrix.repo }}"],
             ))
             .with_permissions([
-                (TokenPermissions::PullRequests, Level::Write),
                 (TokenPermissions::Contents, Level::Write),
+                (TokenPermissions::Issues, Level::Write),
+                (TokenPermissions::PullRequests, Level::Write),
                 (TokenPermissions::Workflows, Level::Write),
             ])
             .into();
 
     let (calculate_short_sha, short_sha) = get_short_sha();
+    let (create_pr, enable_auto_merge) =
+        create_pull_request(&token, &short_sha, extra_context_input, filter_repos_input);
 
     let job = Job::default()
         .needs([fetch_repos_job.name.clone()])
@@ -325,8 +315,8 @@ fn rollout_workflows_to_extension(
         .add_step(download_workflow_files())
         .add_step(sync_workflow_files(removed_ci, removed_shared))
         .add_step(calculate_short_sha)
-        .add_step(create_pull_request(&token, &short_sha, extra_context_input, filter_repos_input))
-        .add_step(enable_auto_merge(&token));
+        .add_step(create_pr)
+        .add_step(enable_auto_merge);
 
     named::job(job)
 }
@@ -334,19 +324,6 @@ fn rollout_workflows_to_extension(
 fn create_rollout_tag(rollout_job: &NamedJob, filter_repos_input: &WorkflowInput) -> NamedJob {
     fn checkout_zed_repo(token: &StepOutput) -> CheckoutStep {
         steps::checkout_repo().with_full_history().with_token(token)
-    }
-
-    fn update_rollout_tag() -> Step<Run> {
-        named::bash(formatdoc! {r#"
-            if git rev-parse "{ROLLOUT_TAG_NAME}" >/dev/null 2>&1; then
-                git tag -d "{ROLLOUT_TAG_NAME}"
-                git push origin ":refs/tags/{ROLLOUT_TAG_NAME}" || true
-            fi
-
-            echo "Creating new tag '{ROLLOUT_TAG_NAME}' at $(git rev-parse --short HEAD)"
-            git tag "{ROLLOUT_TAG_NAME}"
-            git push origin "{ROLLOUT_TAG_NAME}"
-        "#})
     }
 
     let (authenticate, token) =
@@ -365,7 +342,12 @@ fn create_rollout_tag(rollout_job: &NamedJob, filter_repos_input: &WorkflowInput
         .timeout_minutes(1u32)
         .add_step(authenticate)
         .add_step(checkout_zed_repo(&token))
-        .add_step(update_rollout_tag().with_zippy_git_identity());
+        .add_step(steps::update_ref(
+            GitRef::Tag(ROLLOUT_TAG_NAME.to_owned()),
+            RefSha::Context,
+            &token,
+            true,
+        ));
 
     named::job(job)
 }

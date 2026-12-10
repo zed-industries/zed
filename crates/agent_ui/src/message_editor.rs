@@ -4,19 +4,18 @@ use crate::{
     ChatWithFollow,
     completion_provider::{
         AgentContextSelection, AvailableCommand, AvailableSkill, PromptCompletionProvider,
-        PromptCompletionProviderDelegate, PromptContextAction, PromptContextType,
-        SlashCommandCompletion,
+        PromptLocalCommand, SlashCommandCompletion,
     },
     mention_set::{Mention, MentionImage, MentionSet, insert_crease_for_mention},
 };
-use acp_thread::MentionUri;
+use acp_thread::{AgentDescriptionFormat, MentionUri};
 use agent::ThreadStore;
-use agent_client_protocol::schema as acp;
+use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use editor::{
-    Addon, AnchorRangeExt, ContextMenuOptions, Editor, EditorElement, EditorEvent, EditorMode,
-    EditorStyle, Inlay, MultiBuffer, MultiBufferOffset, MultiBufferSnapshot, ToOffset,
+    Addon, AnchorRangeExt, Editor, EditorElement, EditorEvent, EditorMode, EditorStyle, Inlay,
+    MultiBuffer, MultiBufferOffset, MultiBufferSnapshot, ToOffset,
     actions::{Copy, Cut, Paste},
     code_context_menus::CodeContextMenu,
     display_map::{CreaseId, CreaseSnapshot},
@@ -28,11 +27,13 @@ use gpui::{
     Focusable, Image, ImageFormat, KeyContext, SharedString, Subscription, Task, TaskExt,
     TextStyle, WeakEntity,
 };
-use language::{Buffer, language_settings::InlayHintKind};
+use language::{Buffer, CodeLabel, language_settings::InlayHintKind};
 use parking_lot::RwLock;
 use project::AgentId;
+use project::lsp_store::CompletionDocumentation;
 use project::{
-    CompletionIntent, InlayHint, InlayHintLabel, InlayId, Project, ProjectPath, Worktree,
+    Completion, CompletionIntent, InlayHint, InlayHintLabel, InlayId, Project, ProjectPath,
+    Worktree,
 };
 use rope::Point;
 use settings::Settings;
@@ -47,40 +48,52 @@ use zed_actions::agent::{Chat, PasteRaw};
 
 #[derive(Default)]
 pub struct SessionCapabilities {
-    prompt_capabilities: acp::PromptCapabilities,
-    available_commands: Vec<acp::AvailableCommand>,
+    description_format: AgentDescriptionFormat,
+    prompt_capabilities: acp_v2::PromptCapabilities,
+    available_commands: Vec<acp_v2::AvailableCommand>,
     available_skills: Vec<AvailableSkill>,
 }
 
 impl SessionCapabilities {
     pub fn new(
-        prompt_capabilities: acp::PromptCapabilities,
-        available_commands: Vec<acp::AvailableCommand>,
+        description_format: AgentDescriptionFormat,
+        prompt_capabilities: acp_v2::PromptCapabilities,
+        available_commands: Vec<acp_v2::AvailableCommand>,
         available_skills: Vec<AvailableSkill>,
     ) -> Self {
         Self {
+            description_format,
             prompt_capabilities,
-            available_commands,
+            available_commands: slash_commands(available_commands),
             available_skills,
         }
     }
 
     pub fn from_acp_commands(
-        prompt_capabilities: acp::PromptCapabilities,
-        available_commands: Vec<acp::AvailableCommand>,
+        prompt_capabilities: acp_v2::PromptCapabilities,
+        available_commands: Vec<acp_v2::AvailableCommand>,
     ) -> Self {
-        Self::new(prompt_capabilities, available_commands, Vec::new())
+        Self::new(
+            AgentDescriptionFormat::PlainText,
+            prompt_capabilities,
+            available_commands,
+            Vec::new(),
+        )
+    }
+
+    pub fn prompt_capabilities(&self) -> &acp_v2::PromptCapabilities {
+        &self.prompt_capabilities
     }
 
     pub fn supports_images(&self) -> bool {
-        self.prompt_capabilities.image
+        self.prompt_capabilities.image.is_some()
     }
 
     pub fn supports_embedded_context(&self) -> bool {
-        self.prompt_capabilities.embedded_context
+        self.prompt_capabilities.embedded_context.is_some()
     }
 
-    pub fn available_commands(&self) -> &[acp::AvailableCommand] {
+    pub fn available_commands(&self) -> &[acp_v2::AvailableCommand] {
         &self.available_commands
     }
 
@@ -92,31 +105,26 @@ impl SessionCapabilities {
         !self.available_commands.is_empty() || !self.available_skills.is_empty()
     }
 
-    fn supported_modes(&self, has_thread_store: bool) -> Vec<PromptContextType> {
-        let mut supported = vec![PromptContextType::File, PromptContextType::Symbol];
-        if self.prompt_capabilities.embedded_context {
-            if has_thread_store {
-                supported.push(PromptContextType::Thread);
-            }
-            supported.extend(&[
-                PromptContextType::Diagnostics,
-                PromptContextType::Fetch,
-                PromptContextType::Skill,
-                PromptContextType::BranchDiff,
-            ]);
-        }
-        supported
-    }
-
     pub fn completion_commands(&self) -> Vec<AvailableCommand> {
         self.available_commands
             .iter()
             .map(|command| AvailableCommand {
-                name: command.name.clone().into(),
-                description: command.description.clone().into(),
-                requires_argument: command.input.is_some(),
-                source: None,
-                category: acp_thread::command_category_from_meta(&command.meta),
+                name: command.name().to_owned().into(),
+                documentation: match self.description_format {
+                    AgentDescriptionFormat::PlainText => {
+                        CompletionDocumentation::MultiLinePlainText(command.description().into())
+                    }
+                    AgentDescriptionFormat::Markdown => {
+                        CompletionDocumentation::NonInteractiveMarkdown(
+                            command.description().into(),
+                        )
+                    }
+                },
+                requires_argument: matches!(
+                    command_input(command),
+                    Some(acp_v2::AvailableCommandInput::Text(_))
+                ),
+                category: acp_thread::command_category_from_meta(command.meta()),
             })
             .collect()
     }
@@ -125,12 +133,12 @@ impl SessionCapabilities {
         self.available_skills.clone()
     }
 
-    pub fn set_prompt_capabilities(&mut self, prompt_capabilities: acp::PromptCapabilities) {
+    pub fn set_prompt_capabilities(&mut self, prompt_capabilities: acp_v2::PromptCapabilities) {
         self.prompt_capabilities = prompt_capabilities;
     }
 
-    pub fn set_available_commands(&mut self, available_commands: Vec<acp::AvailableCommand>) {
-        self.available_commands = available_commands;
+    pub fn set_available_commands(&mut self, available_commands: Vec<acp_v2::AvailableCommand>) {
+        self.available_commands = slash_commands(available_commands);
     }
 
     pub fn set_available_skills(&mut self, available_skills: Vec<AvailableSkill>) {
@@ -140,57 +148,13 @@ impl SessionCapabilities {
 
 pub type SharedSessionCapabilities = Arc<RwLock<SessionCapabilities>>;
 
-struct MessageEditorCompletionDelegate {
-    session_capabilities: SharedSessionCapabilities,
-    has_thread_store: bool,
-    message_editor: WeakEntity<MessageEditor>,
-}
-
-impl PromptCompletionProviderDelegate for MessageEditorCompletionDelegate {
-    fn supports_images(&self, _cx: &App) -> bool {
-        self.session_capabilities.read().supports_images()
-    }
-
-    fn supported_modes(&self, _cx: &App) -> Vec<PromptContextType> {
-        self.session_capabilities
-            .read()
-            .supported_modes(self.has_thread_store)
-    }
-
-    fn available_commands(&self, _cx: &App) -> Vec<AvailableCommand> {
-        self.session_capabilities.read().completion_commands()
-    }
-
-    fn available_skills(&self, _cx: &App) -> Vec<AvailableSkill> {
-        self.session_capabilities.read().completion_skills()
-    }
-
-    fn slash_autocomplete_invoked(&self, cx: &mut App) {
-        // This may be called synchronously from inside a `MessageEditor`
-        // update (e.g. when pasting a slash command triggers completions),
-        // so we defer the emit to avoid a reentrant update panic.
-        let Some(editor) = self.message_editor.upgrade() else {
-            return;
-        };
-        cx.defer(move |cx| {
-            editor.update(cx, |_editor, cx| {
-                cx.emit(MessageEditorEvent::SlashAutocompleteOpened);
-            });
-        });
-    }
-
-    fn confirm_command(&self, cx: &mut App) {
-        let _ = self.message_editor.update(cx, |this, cx| this.send(cx));
-    }
-}
-
 pub struct MessageEditor {
     mention_set: Entity<MentionSet>,
     editor: Entity<Editor>,
     workspace: WeakEntity<Workspace>,
     session_capabilities: SharedSessionCapabilities,
+    completion_provider: Rc<PromptCompletionProvider>,
     agent_id: AgentId,
-    thread_store: Option<Entity<ThreadStore>>,
     _subscriptions: Vec<Subscription>,
     _parse_slash_command_task: Task<()>,
 }
@@ -213,6 +177,11 @@ pub enum MessageEditorEvent {
     /// editor. Used by `ThreadView` to fire the global-skills scan
     /// trigger; see `NativeAgent::ensure_skills_scan_started`.
     SlashAutocompleteOpened,
+    /// Emitted when the user confirms a local slash command (scrolling,
+    /// exporting, feedback) in this editor's completion popup. `ThreadView`
+    /// handles it by running the corresponding action; see
+    /// `handle_message_editor_event`.
+    LocalCommandInvoked(PromptLocalCommand),
     InputAttempted {
         attempt: InputAttempt,
         cursor_offset: usize,
@@ -221,16 +190,27 @@ pub enum MessageEditorEvent {
 
 impl EventEmitter<MessageEditorEvent> for MessageEditor {}
 
-const COMMAND_HINT_INLAY_ID: InlayId = InlayId::Hint(0);
-
-enum MentionInsertPosition {
-    AtCursor,
-    EndOfBuffer,
+/// Each command type defines how its entries are invoked, and only `command` entries are
+/// invoked as `/name`. ACP forbids showing any other type as a slash command, including
+/// types Zed doesn't know. `AcpThread` keeps the complete list.
+fn slash_commands(commands: Vec<acp_v2::AvailableCommand>) -> Vec<acp_v2::AvailableCommand> {
+    commands
+        .into_iter()
+        .filter(|command| matches!(command, acp_v2::AvailableCommand::Command(_)))
+        .collect()
 }
+
+fn command_input(command: &acp_v2::AvailableCommand) -> Option<&acp_v2::AvailableCommandInput> {
+    match command {
+        acp_v2::AvailableCommand::Command(command) => command.input.as_ref(),
+        _ => None,
+    }
+}
+
+const COMMAND_HINT_INLAY_ID: InlayId = InlayId::Hint(0);
 
 fn insert_mention_for_project_path(
     project_path: &ProjectPath,
-    position: MentionInsertPosition,
     editor: &Entity<Editor>,
     mention_set: &Entity<MentionSet>,
     project: &Entity<Project>,
@@ -261,38 +241,20 @@ fn insert_mention_for_project_path(
     let mention_text = mention_uri.as_link().to_string();
     let content_len = mention_text.len();
 
-    let text_anchor = match position {
-        MentionInsertPosition::AtCursor => editor.update(cx, |editor, cx| {
-            let buffer = editor.buffer().read(cx);
-            let snapshot = buffer.snapshot(cx);
-            let buffer_snapshot = snapshot.as_singleton()?;
-            let text_anchor = snapshot
-                .anchor_to_buffer_anchor(editor.selections.newest_anchor().start)?
-                .0
-                .bias_left(&buffer_snapshot);
+    let text_anchor = editor.update(cx, |editor, cx| {
+        let buffer = editor.buffer().read(cx);
+        let snapshot = buffer.snapshot(cx);
+        let buffer_snapshot = snapshot.as_singleton()?;
+        let text_anchor = snapshot
+            .anchor_to_buffer_anchor(editor.selections.newest_anchor().start)?
+            .0
+            .bias_left(&buffer_snapshot);
 
-            editor.insert(&mention_text, window, cx);
-            editor.insert(" ", window, cx);
+        editor.insert(&mention_text, window, cx);
+        editor.insert(" ", window, cx);
 
-            Some(text_anchor)
-        }),
-        MentionInsertPosition::EndOfBuffer => {
-            let multi_buffer = editor.read(cx).buffer().clone();
-            let buffer = multi_buffer.read(cx).as_singleton()?;
-            let anchor = buffer.update(cx, |buffer, _cx| buffer.anchor_before(buffer.len()));
-            let new_text = format!("{mention_text} ");
-            editor.update(cx, |editor, cx| {
-                editor.edit(
-                    [(
-                        multi_buffer::Anchor::Max..multi_buffer::Anchor::Max,
-                        new_text,
-                    )],
-                    cx,
-                );
-            });
-            Some(anchor)
-        }
-    }?;
+        Some(text_anchor)
+    })?;
 
     Some(mention_set.update(cx, |mention_set, cx| {
         mention_set.confirm_mention_completion(
@@ -307,6 +269,136 @@ fn insert_mention_for_project_path(
             cx,
         )
     }))
+}
+
+type ConfirmCallback = Arc<dyn Fn(CompletionIntent, &mut Window, &mut App) -> bool + Send + Sync>;
+
+fn on_mention_confirmed(
+    message_editor: WeakEntity<MessageEditor>,
+    confirm: impl FnOnce(&MessageEditor, &mut Window, &mut Context<MessageEditor>)
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+) -> ConfirmCallback {
+    Arc::new(move |_, window, cx| {
+        let message_editor = message_editor.clone();
+        let confirm = confirm.clone();
+        window.defer(cx, move |window, cx| {
+            if let Some(editor) = message_editor.upgrade() {
+                editor.update(cx, |this, cx| confirm(this, window, cx));
+            }
+        });
+        false
+    })
+}
+
+fn completion_text_for_editor_selections(
+    source_range: Range<text::Anchor>,
+    message_editor: WeakEntity<MessageEditor>,
+    editor_selections: Vec<(Entity<Buffer>, Range<text::Anchor>)>,
+) -> (String, ConfirmCallback) {
+    const EDITOR_PLACEHOLDER: &str = "selection ";
+
+    let selections = editor_selections
+        .into_iter()
+        .enumerate()
+        .map(|(ix, (buffer, range))| {
+            (
+                buffer,
+                range,
+                (EDITOR_PLACEHOLDER.len() * ix)..(EDITOR_PLACEHOLDER.len() * (ix + 1) - 1),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let new_text = EDITOR_PLACEHOLDER.repeat(selections.len());
+
+    let callback = on_mention_confirmed(message_editor, move |this, window, cx| {
+        if !selections.is_empty() {
+            this.mention_set.update(cx, |store, cx| {
+                store.confirm_mention_for_selection(
+                    source_range,
+                    selections,
+                    this.editor.clone(),
+                    this.workspace.clone(),
+                    window,
+                    cx,
+                );
+            });
+        }
+    });
+
+    (new_text, callback)
+}
+
+fn completion_text_for_terminal_selections(
+    source_range: Range<text::Anchor>,
+    message_editor: WeakEntity<MessageEditor>,
+    terminal_selections: Vec<String>,
+) -> (String, ConfirmCallback) {
+    const TERMINAL_PLACEHOLDER: &str = "terminal ";
+
+    let mut new_text = String::new();
+    let terminal_ranges: Vec<(String, std::ops::Range<usize>)> = terminal_selections
+        .into_iter()
+        .map(|text| {
+            let start = new_text.len();
+            new_text.push_str(TERMINAL_PLACEHOLDER);
+            (text, start..(new_text.len() - 1))
+        })
+        .collect();
+
+    let callback = on_mention_confirmed(message_editor, move |this, window, cx| {
+        let editor = &this.editor;
+        for (terminal_text, terminal_range) in terminal_ranges {
+            let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+            let Some(start) = snapshot.anchor_in_excerpt(source_range.start) else {
+                return;
+            };
+            let offset = start.to_offset(&snapshot);
+
+            let line_count = terminal_text.lines().count() as u32;
+            let mention_uri = MentionUri::TerminalSelection { line_count };
+            let range = snapshot.anchor_after(offset + terminal_range.start)
+                ..snapshot.anchor_after(offset + terminal_range.end);
+
+            let crease = crate::mention_set::crease_for_mention(
+                mention_uri.name().into(),
+                mention_uri.icon_path(cx),
+                None,
+                None,
+                None,
+                range,
+                editor.downgrade(),
+            );
+
+            let Some(crease_id) = editor.update(cx, |editor, cx| {
+                let crease_ids = editor.insert_creases(vec![crease.clone()], cx);
+                editor.fold_creases(vec![crease], false, window, cx);
+                crease_ids.first().copied()
+            }) else {
+                log::error!("insert_creases returned no ids for terminal selection");
+                continue;
+            };
+
+            this.mention_set.update(cx, |mention_set, cx| {
+                mention_set.insert_mention(
+                    crease_id,
+                    mention_uri,
+                    Task::ready(Ok(Mention::Text {
+                        content: terminal_text,
+                        tracked_buffers: vec![],
+                    }))
+                    .shared(),
+                    None,
+                    cx,
+                );
+            });
+        }
+    });
+
+    (new_text, callback)
 }
 
 enum ResolvedPastedContextItem {
@@ -324,6 +416,11 @@ async fn resolve_pasted_context_items(
     let mut items = Vec::new();
     let mut added_worktrees = Vec::new();
     let default_image_name: SharedString = "Image".into();
+    // A bitmap and image files in the clipboard are usually the same image (e.g. a
+    // screenshot saved to a temporary file), so skip image files when there's a bitmap.
+    let has_clipboard_image = entries
+        .iter()
+        .any(|entry| matches!(entry, ClipboardEntry::Image(_)));
 
     for entry in entries {
         match entry {
@@ -351,7 +448,7 @@ async fn resolve_pasted_context_items(
                         })
                         .await
                     {
-                        if supports_images {
+                        if supports_images && !has_clipboard_image {
                             items.push(ResolvedPastedContextItem::Image(image, name));
                         }
                         continue;
@@ -395,7 +492,6 @@ fn insert_project_path_as_context(
         let project = workspace.read(cx).project().clone();
         insert_mention_for_project_path(
             &project_path,
-            MentionInsertPosition::AtCursor,
             &editor,
             &mention_set,
             &project,
@@ -480,15 +576,12 @@ impl MessageEditor {
             let mut editor = Editor::new(mode, buffer, None, window, cx);
             editor.set_placeholder_text(placeholder, window, cx);
             editor.set_show_indent_guides(false, cx);
+            editor.set_show_wrap_guides(false, cx);
             editor.set_show_completions_on_input(Some(true));
             editor.set_soft_wrap();
             editor.disable_mouse_wheel_zoom();
             editor.set_use_modal_editing(true);
-            editor.set_context_menu_options(ContextMenuOptions {
-                min_entries_visible: 12,
-                max_entries_visible: 12,
-                placement: None,
-            });
+            editor.set_context_menu_entry_range(12..=12);
             editor.register_addon(MessageEditorAddon::new());
 
             editor.set_custom_context_menu(|editor, _point, window, cx| {
@@ -508,14 +601,10 @@ impl MessageEditor {
 
             editor
         });
-        let mention_set = cx.new(|_cx| MentionSet::new(project, thread_store.clone()));
+        let mention_set = cx.new(|_cx| MentionSet::new(project, thread_store));
         let completion_provider = Rc::new(PromptCompletionProvider::new(
-            MessageEditorCompletionDelegate {
-                session_capabilities: session_capabilities.clone(),
-                has_thread_store: thread_store.is_some(),
-                message_editor: cx.weak_entity(),
-            },
-            editor.downgrade(),
+            cx.weak_entity(),
+            session_capabilities.clone(),
             mention_set.clone(),
             workspace.clone(),
         ));
@@ -608,19 +697,15 @@ impl MessageEditor {
             mention_set,
             workspace,
             session_capabilities,
+            completion_provider,
             agent_id,
-            thread_store,
             _subscriptions: subscriptions,
             _parse_slash_command_task: Task::ready(()),
         }
     }
 
-    pub fn set_session_capabilities(
-        &mut self,
-        session_capabilities: SharedSessionCapabilities,
-        _cx: &mut Context<Self>,
-    ) {
-        self.session_capabilities = session_capabilities;
+    pub fn set_local_commands(&self, commands: Vec<PromptLocalCommand>) {
+        self.completion_provider.set_local_commands(commands);
     }
 
     fn command_hint(&self, snapshot: &MultiBufferSnapshot) -> Option<Inlay> {
@@ -638,15 +723,12 @@ impl MessageEditor {
         let command_name = parsed_command.command?;
         let available_command = available_commands
             .iter()
-            .find(|available_command| available_command.name == command_name)?;
+            .find(|available_command| available_command.name() == command_name)?;
 
-        let acp::AvailableCommandInput::Unstructured(acp::UnstructuredCommandInput {
-            mut hint,
-            ..
-        }) = available_command.input.clone()?
-        else {
+        let acp_v2::AvailableCommandInput::Text(input) = command_input(available_command)? else {
             return None;
         };
+        let mut hint = input.hint.clone();
 
         let mut hint_pos = MultiBufferOffset(parsed_command.source_range.end) + 1usize;
         if hint_pos > snapshot.len() {
@@ -666,6 +748,7 @@ impl MessageEditor {
                 padding_left: false,
                 padding_right: false,
                 tooltip: None,
+                text_edits: None,
                 resolve_state: project::ResolveState::Resolved,
             },
         ))
@@ -673,12 +756,12 @@ impl MessageEditor {
 
     pub fn insert_thread_summary(
         &mut self,
-        session_id: acp::SessionId,
+        session_id: acp_v2::SessionId,
         title: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.thread_store.is_none() {
+        if !self.mention_set.read(cx).has_thread_store() {
             return;
         }
         let Some(workspace) = self.workspace.upgrade() else {
@@ -704,18 +787,53 @@ impl MessageEditor {
                 .0
         });
 
+        self.confirm_mention(
+            thread_title,
+            start,
+            content_len,
+            uri,
+            &workspace,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn confirm_completion_callback(
+        message_editor: WeakEntity<Self>,
+        crease_text: SharedString,
+        start: text::Anchor,
+        content_len: usize,
+        uri: MentionUri,
+    ) -> ConfirmCallback {
+        on_mention_confirmed(message_editor, move |this, window, cx| {
+            if let Some(workspace) = this.workspace.upgrade() {
+                this.confirm_mention(crease_text, start, content_len, uri, &workspace, window, cx);
+            }
+        })
+    }
+
+    fn confirm_mention(
+        &self,
+        crease_text: SharedString,
+        start: text::Anchor,
+        content_len: usize,
+        uri: MentionUri,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let supports_images = self.session_capabilities.read().supports_images();
 
         self.mention_set
             .update(cx, |mention_set, cx| {
                 mention_set.confirm_mention_completion(
-                    thread_title,
+                    crease_text,
                     start,
                     content_len,
                     uri,
                     supports_images,
                     self.editor.clone(),
-                    &workspace,
+                    workspace,
                     window,
                     cx,
                 )
@@ -723,32 +841,23 @@ impl MessageEditor {
             .detach();
     }
 
-    #[cfg(test)]
     pub(crate) fn editor(&self) -> &Entity<Editor> {
         &self.editor
     }
 
     pub fn is_empty(&self, cx: &App) -> bool {
-        self.editor.read(cx).text(cx).trim().is_empty()
-    }
-
-    pub fn is_completions_menu_visible(&self, cx: &App) -> bool {
         self.editor
             .read(cx)
-            .context_menu()
-            .borrow()
-            .as_ref()
-            .is_some_and(|menu| matches!(menu, CodeContextMenu::Completions(_)) && menu.visible())
-    }
-
-    #[cfg(test)]
-    pub fn mention_set(&self) -> &Entity<MentionSet> {
-        &self.mention_set
+            .buffer()
+            .read(cx)
+            .read(cx)
+            .chars_at(MultiBufferOffset(0))
+            .all(char::is_whitespace)
     }
 
     fn validate_slash_commands(
         text: &str,
-        available_commands: &[acp::AvailableCommand],
+        available_commands: &[acp_v2::AvailableCommand],
         available_skills: &[AvailableSkill],
         agent_id: &AgentId,
     ) -> Result<()> {
@@ -785,7 +894,7 @@ impl MessageEditor {
                 //    before reaching the resolver.
                 let direct_match = available_commands
                     .iter()
-                    .any(|available_command| available_command.name == command_name)
+                    .any(|available_command| available_command.name() == command_name)
                     || available_skills
                         .iter()
                         .any(|skill| skill.name.as_ref() == command_name);
@@ -822,7 +931,7 @@ impl MessageEditor {
     /// when both a global and a project-local skill share a name.
     /// Globals carry an empty scope and so render as `/:<name>`.
     fn format_available_commands(
-        commands: &[acp::AvailableCommand],
+        commands: &[acp_v2::AvailableCommand],
         skills: &[AvailableSkill],
     ) -> String {
         if commands.is_empty() && skills.is_empty() {
@@ -831,7 +940,11 @@ impl MessageEditor {
         skills
             .iter()
             .map(|skill| format!("/{}:{}", skill.source, skill.name))
-            .chain(commands.iter().map(|command| format!("/{}", command.name)))
+            .chain(
+                commands
+                    .iter()
+                    .map(|command| format!("/{}", command.name())),
+            )
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -840,7 +953,7 @@ impl MessageEditor {
         &self,
         full_mention_content: bool,
         cx: &mut Context<Self>,
-    ) -> Task<Result<(Vec<acp::ContentBlock>, Vec<Entity<Buffer>>)>> {
+    ) -> Task<Result<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>> {
         let text = self.editor.read(cx).text(cx);
         let (available_commands, available_skills) = {
             let session_capabilities = self.session_capabilities.read();
@@ -863,7 +976,10 @@ impl MessageEditor {
         })
     }
 
-    pub fn draft_contents(&self, cx: &mut Context<Self>) -> Task<Result<Vec<acp::ContentBlock>>> {
+    pub fn draft_contents(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<acp_v2::ContentBlock>>> {
         let build_task = self.build_content_blocks(false, cx);
         cx.spawn(async move |_, _cx| {
             let (blocks, _tracked_buffers) = build_task.await?;
@@ -875,7 +991,7 @@ impl MessageEditor {
         &self,
         full_mention_content: bool,
         cx: &mut Context<Self>,
-    ) -> Task<Result<(Vec<acp::ContentBlock>, Vec<Entity<Buffer>>)>> {
+    ) -> Task<Result<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>> {
         let contents = self
             .mention_set
             .update(cx, |store, cx| store.contents(full_mention_content, cx));
@@ -906,7 +1022,7 @@ impl MessageEditor {
 
     /// Snapshots the editor's current draft into a list of `ContentBlock`s
     /// without awaiting any pending mention resolution.
-    pub fn draft_content_blocks_snapshot(&self, cx: &App) -> Vec<acp::ContentBlock> {
+    pub fn draft_content_blocks_snapshot(&self, cx: &App) -> Vec<acp_v2::ContentBlock> {
         let editor = self.editor.read(cx);
         let crease_snapshot = editor.display_map.read(cx).crease_snapshot();
         let buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
@@ -927,13 +1043,15 @@ impl MessageEditor {
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| {
             editor.clear(window, cx);
+        });
+        self.clear_mentions(cx);
+    }
+
+    fn clear_mentions(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
             editor.remove_creases(
-                self.mention_set.update(cx, |mention_set, _cx| {
-                    mention_set
-                        .clear()
-                        .map(|(crease_id, _)| crease_id)
-                        .collect::<Vec<_>>()
-                }),
+                self.mention_set
+                    .update(cx, |mention_set, _cx| mention_set.clear()),
                 cx,
             )
         });
@@ -946,10 +1064,6 @@ impl MessageEditor {
             });
         }
         cx.emit(MessageEditorEvent::Send)
-    }
-
-    pub fn trigger_completion_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.insert_context_prefix("@", window, cx);
     }
 
     pub fn insert_context_type(
@@ -1162,7 +1276,11 @@ impl MessageEditor {
                                     .update(cx, |project, cx| {
                                         project.project_path_for_absolute_path(&file_path, cx)
                                     })
-                                    .ok_or_else(|| "project path not found".to_string())?;
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "project path not found for pasted selection {file_path:?}"
+                                        )
+                                    })?;
 
                                 let buffer = project
                                     .update(cx, |project, cx| project.open_buffer(project_path, cx))
@@ -1412,7 +1530,6 @@ impl MessageEditor {
         for path in paths {
             if let Some(task) = insert_mention_for_project_path(
                 &path,
-                MentionInsertPosition::EndOfBuffer,
                 &self.editor,
                 &self.mention_set,
                 &project,
@@ -1555,21 +1672,15 @@ impl MessageEditor {
             return;
         };
 
-        self.mention_set
-            .update(cx, |mention_set, cx| {
-                mention_set.confirm_mention_completion(
-                    crease_text,
-                    start_anchor,
-                    content_len,
-                    mention_uri,
-                    false,
-                    self.editor.clone(),
-                    &workspace,
-                    window,
-                    cx,
-                )
-            })
-            .detach();
+        self.confirm_mention(
+            crease_text,
+            start_anchor,
+            content_len,
+            mention_uri,
+            &workspace,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn insert_selections(
@@ -1588,17 +1699,8 @@ impl MessageEditor {
         let anchor = buffer.update(cx, |buffer, _cx| {
             buffer.anchor_before(cursor_offset.0.min(buffer.len()))
         });
-        let Some(completion) =
-            PromptCompletionProvider::<MessageEditorCompletionDelegate>::completion_for_action(
-                PromptContextAction::AddSelections,
-                anchor..anchor,
-                self.editor.downgrade(),
-                self.mention_set.downgrade(),
-                Some(selection),
-            )
-        else {
-            return;
-        };
+        let completion =
+            Self::completion_for_selection(cx.weak_entity(), anchor..anchor, selection);
 
         self.editor.update(cx, |message_editor, cx| {
             message_editor.edit([(cursor_anchor..cursor_anchor, completion.new_text)], cx);
@@ -1606,6 +1708,39 @@ impl MessageEditor {
         });
         if let Some(confirm) = completion.confirm {
             confirm(CompletionIntent::Complete, window, cx);
+        }
+    }
+
+    pub(super) fn completion_for_selection(
+        message_editor: WeakEntity<Self>,
+        source_range: Range<text::Anchor>,
+        selection: AgentContextSelection,
+    ) -> Completion {
+        let (new_text, confirm) = match selection {
+            AgentContextSelection::Editor(selections) => completion_text_for_editor_selections(
+                source_range.clone(),
+                message_editor,
+                selections,
+            ),
+            AgentContextSelection::Terminal(selections) => completion_text_for_terminal_selections(
+                source_range.clone(),
+                message_editor,
+                selections,
+            ),
+        };
+        Completion {
+            replace_range: source_range,
+            new_text,
+            label: CodeLabel::plain("Selection".into(), None),
+            icon_path: Some(IconName::Reader.path().into()),
+            icon_color: None,
+            documentation: None,
+            source: project::CompletionSource::Custom,
+            match_start: None,
+            snippet_deduplication_key: None,
+            insert_text_mode: None,
+            confirm: Some(confirm),
+            group: None,
         }
     }
 
@@ -1678,17 +1813,49 @@ impl MessageEditor {
 
     pub fn set_message(
         &mut self,
-        message: Vec<acp::ContentBlock>,
+        message: Vec<acp_v2::ContentBlock>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.clear(window, cx);
+        // This also replaces read-only transcript content; input actions such as
+        // Editor::clear intentionally cannot modify those buffers.
+        self.editor
+            .update(cx, |editor, cx| editor.set_text("", window, cx));
+        self.clear_mentions(cx);
         self.insert_message_blocks(message, false, window, cx);
+    }
+
+    pub fn set_source_message(
+        &mut self,
+        source_blocks: Vec<acp_v2::ContentBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if source_blocks
+            .iter()
+            .all(acp_thread::content::can_convert_to_v1)
+        {
+            self.set_message(source_blocks, window, cx);
+            return;
+        }
+
+        let mut visible = Vec::new();
+        for block in source_blocks {
+            if acp_thread::content::can_convert_to_v1(&block)
+                || matches!(&block, acp_v2::ContentBlock::Text(_))
+            {
+                visible.push(block);
+            }
+        }
+        visible.push(acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+            "\n[Unsupported message content — this message cannot be edited or resent]",
+        )));
+        self.set_message(visible, window, cx);
     }
 
     pub fn append_message(
         &mut self,
-        message: Vec<acp::ContentBlock>,
+        message: Vec<acp_v2::ContentBlock>,
         separator: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1711,7 +1878,7 @@ impl MessageEditor {
 
     fn insert_message_blocks(
         &mut self,
-        message: Vec<acp::ContentBlock>,
+        message: Vec<acp_v2::ContentBlock>,
         append_to_existing: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1730,11 +1897,11 @@ impl MessageEditor {
 
         for chunk in message {
             match chunk {
-                acp::ContentBlock::Text(text_content) => {
+                acp_v2::ContentBlock::Text(text_content) => {
                     append_normalized(&mut text, text_content.text);
                 }
-                acp::ContentBlock::Resource(acp::EmbeddedResource {
-                    resource: acp::EmbeddedResourceResource::TextResourceContents(resource),
+                acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource {
+                    resource: acp_v2::EmbeddedResourceResource::TextResourceContents(resource),
                     ..
                 }) => {
                     let Some(mention_uri) = MentionUri::parse(&resource.uri, path_style).log_err()
@@ -1753,7 +1920,7 @@ impl MessageEditor {
                         },
                     ));
                 }
-                acp::ContentBlock::ResourceLink(resource) => {
+                acp_v2::ContentBlock::ResourceLink(resource) => {
                     if let Some(mention_uri) =
                         MentionUri::parse(&resource.uri, path_style).log_err()
                     {
@@ -1763,7 +1930,7 @@ impl MessageEditor {
                         mentions.push((start..end, mention_uri, Mention::Link));
                     }
                 }
-                acp::ContentBlock::Image(acp::ImageContent {
+                acp_v2::ContentBlock::Image(acp_v2::ImageContent {
                     uri,
                     data,
                     mime_type,
@@ -1779,7 +1946,7 @@ impl MessageEditor {
                     let Some(mention_uri) = mention_uri.log_err() else {
                         continue;
                     };
-                    let Some(format) = ImageFormat::from_mime_type(&mime_type) else {
+                    let Some(format) = ImageFormat::from_mime_type(&mime_type.0) else {
                         log::error!("failed to parse MIME type for image: {mime_type:?}");
                         continue;
                     };
@@ -2013,7 +2180,7 @@ impl Render for MessageEditor {
 
                 let text_style = TextStyle {
                     color: cx.theme().colors().text,
-                    font_family: settings.buffer_font.family.clone(),
+                    font_family: settings.agent_buffer_font_family().clone(),
                     font_fallbacks: settings.buffer_font.fallbacks.clone(),
                     font_features: settings.buffer_font.features.clone(),
                     font_size: settings.agent_buffer_font_size(cx).into(),
@@ -2070,7 +2237,7 @@ fn build_chunks_from_creases(
     buffer_snapshot: &MultiBufferSnapshot,
     supports_embedded_context: bool,
     mut resolve: impl FnMut(&CreaseId) -> Option<(MentionUri, Option<Mention>)>,
-) -> (Vec<acp::ContentBlock>, Vec<Entity<Buffer>>) {
+) -> (Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>) {
     let mut ix = text
         .char_indices()
         .find(|(_, c)| !c.is_whitespace())
@@ -2134,7 +2301,7 @@ fn mention_to_content_block(
     mention: Option<&Mention>,
     supports_embedded_context: bool,
     tracked_buffers: &mut Vec<Entity<Buffer>>,
-) -> acp::ContentBlock {
+) -> acp_v2::ContentBlock {
     match mention {
         Some(Mention::Text {
             content,
@@ -2142,20 +2309,23 @@ fn mention_to_content_block(
         }) => {
             tracked_buffers.extend(mention_tracked_buffers.iter().cloned());
             if supports_embedded_context {
-                acp::ContentBlock::Resource(acp::EmbeddedResource::new(
-                    acp::EmbeddedResourceResource::TextResourceContents(
-                        acp::TextResourceContents::new(content.clone(), uri.to_uri().to_string()),
+                acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
+                    acp_v2::EmbeddedResourceResource::TextResourceContents(
+                        acp_v2::TextResourceContents::new(
+                            content.clone(),
+                            uri.to_uri().to_string(),
+                        ),
                     ),
                 ))
             } else {
-                acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
+                acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
                     uri.name(),
                     uri.to_uri().to_string(),
                 ))
             }
         }
-        Some(Mention::Image(mention_image)) => acp::ContentBlock::Image(
-            acp::ImageContent::new(mention_image.data.clone(), mention_image.format.mime_type())
+        Some(Mention::Image(mention_image)) => acp_v2::ContentBlock::Image(
+            acp_v2::ImageContent::new(mention_image.data.clone(), mention_image.format.mime_type())
                 .uri(match uri {
                     MentionUri::File { .. } | MentionUri::PastedImage { .. } => {
                         Some(uri.to_uri().to_string())
@@ -2166,7 +2336,7 @@ fn mention_to_content_block(
                     }
                 }),
         ),
-        _ => acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
+        _ => acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
             uri.name(),
             uri.to_uri().to_string(),
         )),
@@ -2238,11 +2408,12 @@ fn find_matching_bracket(text: &str, open: char, close: char) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::{ops::Range, path::Path, path::PathBuf, sync::Arc};
+    use std::{ops::Range, path::Path, path::PathBuf, rc::Rc, sync::Arc};
 
-    use acp_thread::MentionUri;
+    use super::PromptLocalCommand;
+    use acp_thread::{AgentDescriptionFormat, MentionUri};
     use agent::{ThreadStore, outline};
-    use agent_client_protocol::schema as acp;
+    use agent_client_protocol::v2::schema as acp_v2;
     use base64::Engine as _;
     use editor::{
         AnchorRangeExt as _, Editor, EditorMode, MultiBufferOffset, SelectionEffects,
@@ -2253,7 +2424,7 @@ mod tests {
     use futures::{FutureExt as _, StreamExt as _};
     use gpui::{
         AppContext, ClipboardEntry, ClipboardItem, Entity, EventEmitter, ExternalPaths,
-        FocusHandle, Focusable, Task, TestAppContext, VisualTestContext,
+        FocusHandle, Focusable, Task, TestAppContext, VisualContext, VisualTestContext,
     };
     use language_model::LanguageModelRegistry;
     use lsp::{CompletionContext, CompletionTriggerKind};
@@ -2286,8 +2457,11 @@ mod tests {
             warning: None,
         };
         let session_capabilities = SessionCapabilities::new(
-            acp::PromptCapabilities::default(),
-            vec![acp::AvailableCommand::new("help", "Get help")],
+            AgentDescriptionFormat::PlainText,
+            acp_v2::PromptCapabilities::default(),
+            vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new(
+                "help", "Get help",
+            ))],
             vec![skill],
         );
 
@@ -2299,19 +2473,54 @@ mod tests {
     }
 
     #[test]
+    fn replaced_command_descriptions_keep_the_connections_format() {
+        use project::lsp_store::CompletionDocumentation;
+
+        for format in [
+            AgentDescriptionFormat::PlainText,
+            AgentDescriptionFormat::Markdown,
+        ] {
+            let mut capabilities =
+                SessionCapabilities::new(format, Default::default(), vec![], vec![]);
+            let source = "**Read** [docs](https://example.org)";
+            capabilities.set_available_commands(vec![acp_v2::AvailableCommand::Command(
+                acp_v2::Command::new("read", source),
+            )]);
+            let commands = capabilities.completion_commands();
+            let [command] = commands.as_slice() else {
+                panic!("one command")
+            };
+            match (format, &command.documentation) {
+                (
+                    AgentDescriptionFormat::Markdown,
+                    CompletionDocumentation::NonInteractiveMarkdown(text),
+                )
+                | (
+                    AgentDescriptionFormat::PlainText,
+                    CompletionDocumentation::MultiLinePlainText(text),
+                ) => assert_eq!(text, source),
+                _ => panic!("incorrect completion documentation format"),
+            }
+        }
+    }
+
+    #[test]
     fn test_completion_commands_derive_category_from_meta() {
         let session_capabilities = SessionCapabilities::new(
-            acp::PromptCapabilities::default(),
+            AgentDescriptionFormat::PlainText,
+            acp_v2::PromptCapabilities::default(),
             vec![
-                acp::AvailableCommand::new("compact", "Built-in").meta(
-                    acp_thread::meta_with_command_category(acp_thread::CommandCategory::Native),
+                acp_v2::AvailableCommand::Command(
+                    acp_v2::Command::new("compact", "Built-in").meta(
+                        acp_thread::meta_with_command_category(acp_thread::CommandCategory::Native),
+                    ),
                 ),
-                acp::AvailableCommand::new("deploy", "MCP").meta(
+                acp_v2::AvailableCommand::Command(acp_v2::Command::new("deploy", "MCP").meta(
                     acp_thread::meta_with_command_category(acp_thread::CommandCategory::Mcp),
-                ),
+                )),
                 // No category meta: this is how external ACP agents' commands
                 // arrive, and they should group on their own.
-                acp::AvailableCommand::new("help", "External"),
+                acp_v2::AvailableCommand::Command(acp_v2::Command::new("help", "External")),
             ],
             Vec::new(),
         );
@@ -2333,6 +2542,42 @@ mod tests {
     }
 
     #[test]
+    fn test_only_command_entries_are_slash_commands() {
+        let commands: Vec<acp_v2::AvailableCommand> = serde_json::from_value(json!([
+            {"type": "command", "name": "help", "description": "Get help"},
+            {"type": "_future_kind", "name": "future", "description": "Future command",
+                "input": {"type": "text", "hint": "not a known input"}},
+            {"type": "skill", "name": "pdf", "description": "Read PDFs"},
+        ]))
+        .expect("unknown command kinds parse");
+        let mut session_capabilities = SessionCapabilities::new(
+            AgentDescriptionFormat::Markdown,
+            acp_v2::PromptCapabilities::default(),
+            commands.clone(),
+            Vec::new(),
+        );
+
+        let [command] = session_capabilities
+            .completion_commands()
+            .try_into()
+            .unwrap_or_else(|commands: Vec<_>| {
+                panic!("expected one command, got {}", commands.len())
+            });
+        assert_eq!(command.name.as_ref(), "help");
+
+        session_capabilities.set_available_commands(commands[1..].to_vec());
+        assert!(session_capabilities.completion_commands().is_empty());
+        assert!(!session_capabilities.has_slash_completions());
+        MessageEditor::validate_slash_commands(
+            "/future",
+            session_capabilities.available_commands(),
+            session_capabilities.available_skills(),
+            &AgentId::from("Zed"),
+        )
+        .expect_err("other command kinds are not invoked as slash commands");
+    }
+
+    #[test]
     fn test_validate_slash_commands_accepts_scope_qualified_skill() {
         let agent_id = AgentId::from("Zed");
         let make_skill = |name: &str, source: &str| AvailableSkill {
@@ -2347,7 +2592,9 @@ mod tests {
         // `/:<name>`); project-local skills carry their worktree root
         // name. The empty-scope encoding means a worktree literally
         // named `global` no longer collides with the global source.
-        let commands = vec![acp::AvailableCommand::new("help", "Get help")];
+        let commands = vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new(
+            "help", "Get help",
+        ))];
         let skills = vec![make_skill("deploy", ""), make_skill("deploy", "zed")];
         let no_skills = Vec::new();
 
@@ -2606,7 +2853,7 @@ mod tests {
             .unwrap();
 
         // We don't send a resource link for the deleted crease.
-        pretty_assertions::assert_matches!(content.as_slice(), [acp::ContentBlock::Text { .. }]);
+        pretty_assertions::assert_matches!(content.as_slice(), [acp_v2::ContentBlock::Text { .. }]);
     }
 
     #[gpui::test]
@@ -2629,7 +2876,7 @@ mod tests {
         let project = Project::test(fs.clone(), ["/test".as_ref()], cx).await;
         let thread_store = None;
         let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
-            acp::PromptCapabilities::default(),
+            acp_v2::PromptCapabilities::default(),
             vec![],
         )));
 
@@ -2673,9 +2920,9 @@ mod tests {
         assert!(error_message.contains("Available commands for Claude Agent: none"));
 
         // Now simulate Claude providing its list of available commands (which doesn't include file)
-        session_capabilities
-            .write()
-            .set_available_commands(vec![acp::AvailableCommand::new("help", "Get help")]);
+        session_capabilities.write().set_available_commands(vec![
+            acp_v2::AvailableCommand::Command(acp_v2::Command::new("help", "Get help")),
+        ]);
 
         // Test that unsupported slash commands trigger an error when we have a list of available commands
         editor.update_in(cx, |editor, window, cx| {
@@ -2715,7 +2962,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(content.len(), 1);
-        if let acp::ContentBlock::Text(text) = &content[0] {
+        if let acp_v2::ContentBlock::Text(text) = &content[0] {
             assert_eq!(text.text, "Hello Claude!");
         } else {
             panic!("Expected ContentBlock::Text");
@@ -2733,7 +2980,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(content.len(), 1);
-        if let acp::ContentBlock::Text(text) = &content[0] {
+        if let acp_v2::ContentBlock::Text(text) = &content[0] {
             assert_eq!(text.text, "Check this @");
         } else {
             panic!("Expected ContentBlock::Text");
@@ -2790,13 +3037,18 @@ mod tests {
 
         let thread_store = None;
         let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
-            acp::PromptCapabilities::default(),
+            acp_v2::PromptCapabilities::default(),
             vec![
-                acp::AvailableCommand::new("quick-math", "2 + 2 = 4 - 1 = 3"),
-                acp::AvailableCommand::new("say-hello", "Say hello to whoever you want").input(
-                    acp::AvailableCommandInput::Unstructured(acp::UnstructuredCommandInput::new(
-                        "<name>",
-                    )),
+                acp_v2::AvailableCommand::Command(acp_v2::Command::new(
+                    "quick-math",
+                    "2 + 2 = 4 - 1 = 3",
+                )),
+                acp_v2::AvailableCommand::Command(
+                    acp_v2::Command::new("say-hello", "Say hello to whoever you want").input(
+                        acp_v2::AvailableCommandInput::Text(acp_v2::TextCommandInput::new(
+                            "<name>",
+                        )),
+                    ),
                 ),
             ],
         )));
@@ -2936,6 +3188,118 @@ mod tests {
         });
     }
 
+    /// Local commands set via `set_local_commands` must surface in the
+    /// slash-command popup, and confirming one must emit
+    /// `MessageEditorEvent::LocalCommandInvoked` (so `ThreadView` can run the
+    /// corresponding action) without leaving the `/keyword` in the editor.
+    #[gpui::test]
+    async fn test_local_commands_complete_and_emit_event(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let app_state = cx.update(AppState::test);
+
+        cx.update(|cx| {
+            editor::init(cx);
+            workspace::init(app_state.clone(), cx);
+        });
+
+        let project = Project::test(app_state.fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+
+        let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
+            acp_v2::PromptCapabilities::default(),
+            Vec::new(),
+        )));
+
+        let (message_editor, editor) = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let workspace_handle = cx.weak_entity();
+            let message_editor = cx.new(|cx| {
+                MessageEditor::new(
+                    workspace_handle,
+                    project.downgrade(),
+                    None,
+                    session_capabilities.clone(),
+                    "Test Agent".into(),
+                    "Test",
+                    EditorMode::AutoHeight {
+                        max_lines: None,
+                        min_lines: 1,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.add_item(
+                    Box::new(cx.new(|_| MessageEditorItem(message_editor.clone()))),
+                    true,
+                    true,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+            message_editor.read(cx).focus_handle(cx).focus(window, cx);
+            let editor = message_editor.read(cx).editor().clone();
+            (message_editor, editor)
+        });
+
+        message_editor.read_with(&cx, |message_editor, _| {
+            message_editor.set_local_commands(vec![
+                PromptLocalCommand::ThumbsUp,
+                PromptLocalCommand::ThumbsDown,
+            ]);
+        });
+
+        let invoked = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&message_editor, {
+                let invoked = invoked.clone();
+                move |_editor, event, _cx| {
+                    if let MessageEditorEvent::LocalCommandInvoked(command) = event {
+                        invoked.borrow_mut().push(*command);
+                    }
+                }
+            })
+        });
+
+        // `/helpful` would fuzzy-match both commands ("helpful" is a
+        // subsequence of "not-helpful"), so drive the unambiguous keyword.
+        cx.simulate_input("/not-helpful");
+        cx.run_until_parked();
+
+        editor.read_with(&cx, |editor, _| {
+            assert!(editor.has_visible_completions_menu());
+            assert_eq!(
+                current_completion_labels(editor),
+                &[PromptLocalCommand::ThumbsDown.label().to_string()],
+            );
+        });
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.confirm_completion(&editor::actions::ConfirmCompletion::default(), window, cx);
+        });
+
+        cx.run_until_parked();
+
+        editor.read_with(&cx, |editor, cx| {
+            // The `/keyword` text is removed when a local command is confirmed.
+            assert_eq!(editor.text(cx), "");
+            assert!(!editor.has_visible_completions_menu());
+        });
+
+        assert_eq!(
+            invoked.borrow().as_slice(),
+            &[PromptLocalCommand::ThumbsDown],
+        );
+    }
+
     /// Opening slash-command autocomplete must emit
     /// [`MessageEditorEvent::SlashAutocompleteOpened`]. `ThreadView`
     /// subscribes to that event to fire the global-skills scan trigger
@@ -2963,8 +3327,11 @@ mod tests {
         let mut cx = VisualTestContext::from_window(window.into(), cx);
 
         let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
-            acp::PromptCapabilities::default(),
-            vec![acp::AvailableCommand::new("hello", "Say hello")],
+            acp_v2::PromptCapabilities::default(),
+            vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new(
+                "hello",
+                "Say hello",
+            ))],
         )));
 
         // Track every event emitted by the message editor across the
@@ -3117,7 +3484,7 @@ mod tests {
 
         let thread_store = cx.new(|cx| ThreadStore::new(cx));
         let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
-            acp::PromptCapabilities::default(),
+            acp_v2::PromptCapabilities::default(),
             vec![],
         )));
 
@@ -3176,10 +3543,10 @@ mod tests {
 
         message_editor.update(&mut cx, |editor, _cx| {
             editor.session_capabilities.write().set_prompt_capabilities(
-                acp::PromptCapabilities::new()
-                    .image(true)
-                    .audio(true)
-                    .embedded_context(true),
+                acp_v2::PromptCapabilities::new()
+                    .image(acp_v2::PromptImageCapabilities::new())
+                    .audio(acp_v2::PromptAudioCapabilities::new())
+                    .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
             );
         });
 
@@ -3258,7 +3625,7 @@ mod tests {
         let contents = message_editor
             .update(&mut cx, |message_editor, cx| {
                 message_editor
-                    .mention_set()
+                    .mention_set
                     .update(cx, |mention_set, cx| mention_set.contents(false, cx))
             })
             .await
@@ -3313,7 +3680,7 @@ mod tests {
         let contents = message_editor
             .update(&mut cx, |message_editor, cx| {
                 message_editor
-                    .mention_set()
+                    .mention_set
                     .update(cx, |mention_set, cx| mention_set.contents(false, cx))
             })
             .await
@@ -3350,10 +3717,11 @@ mod tests {
         let plain_text_language = Arc::new(language::Language::new(
             language::LanguageConfig {
                 name: "Plain Text".into(),
-                matcher: language::LanguageMatcher {
-                    path_suffixes: vec!["txt".to_string()],
+                matcher: (language::LanguageMatcher {
+                    path_suffixes: vec!["txt".into()],
                     ..Default::default()
-                },
+                })
+                .into(),
                 ..Default::default()
             },
             None,
@@ -3436,7 +3804,7 @@ mod tests {
         let contents = message_editor
             .update(&mut cx, |message_editor, cx| {
                 message_editor
-                    .mention_set()
+                    .mention_set
                     .update(cx, |mention_set, cx| mention_set.contents(false, cx))
             })
             .await
@@ -3484,7 +3852,7 @@ mod tests {
         message_editor
             .update(&mut cx, |message_editor, cx| {
                 message_editor
-                    .mention_set()
+                    .mention_set
                     .update(cx, |mention_set, cx| mention_set.contents(false, cx))
             })
             .await
@@ -3537,7 +3905,7 @@ mod tests {
         let contents = message_editor
             .update(&mut cx, |message_editor, cx| {
                 message_editor
-                    .mention_set()
+                    .mention_set
                     .update(cx, |mention_set, cx| mention_set.contents(false, cx))
             })
             .await
@@ -3630,10 +3998,10 @@ mod tests {
                     cx,
                 );
                 // Enable embedded context so files are actually included
-                editor
-                    .session_capabilities
-                    .write()
-                    .set_prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true));
+                editor.session_capabilities.write().set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new()
+                        .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+                );
                 editor
             })
         });
@@ -3646,7 +4014,7 @@ mod tests {
             worktree_root.join("large_file.txt")
         });
         let large_file_task = message_editor.update(cx, |editor, cx| {
-            editor.mention_set().update(cx, |set, cx| {
+            editor.mention_set.update(cx, |set, cx| {
                 set.confirm_mention_for_file(large_file_abs_path, true, cx)
             })
         });
@@ -3680,7 +4048,7 @@ mod tests {
             worktree_root.join("small_file.txt")
         });
         let small_file_task = message_editor.update(cx, |editor, cx| {
-            editor.mention_set().update(cx, |set, cx| {
+            editor.mention_set.update(cx, |set, cx| {
                 set.confirm_mention_for_file(small_file_abs_path, true, cx)
             })
         });
@@ -3710,7 +4078,7 @@ mod tests {
 
         let thread_store = Some(cx.new(|cx| ThreadStore::new(cx)));
 
-        let session_id = acp::SessionId::new("thread-123");
+        let session_id = acp_v2::SessionId::new("thread-123");
         let title = Some("Previous Conversation".into());
 
         let message_editor = cx.update(|window, cx| {
@@ -3752,7 +4120,7 @@ mod tests {
                 text
             );
 
-            let mentions = editor.mention_set().read(cx).mentions();
+            let mentions = editor.mention_set.read(cx).mentions();
             assert_eq!(
                 mentions.len(),
                 1,
@@ -3798,7 +4166,7 @@ mod tests {
                     cx,
                 );
                 editor.insert_thread_summary(
-                    acp::SessionId::new("thread-123"),
+                    acp_v2::SessionId::new("thread-123"),
                     Some("Previous Conversation".into()),
                     window,
                     cx,
@@ -3813,7 +4181,7 @@ mod tests {
                 "Expected thread summary to be skipped for external agents"
             );
             assert!(
-                editor.mention_set().read(cx).mentions().is_empty(),
+                editor.mention_set.read(cx).mentions().is_empty(),
                 "Expected no mentions when thread summary is skipped"
             );
         });
@@ -3853,24 +4221,19 @@ mod tests {
         });
 
         message_editor.update(cx, |editor, _cx| {
-            editor
-                .session_capabilities
-                .write()
-                .set_prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true));
+            editor.session_capabilities.write().set_prompt_capabilities(
+                acp_v2::PromptCapabilities::new()
+                    .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+            );
         });
 
-        let supported_modes = {
-            let app = cx.app.borrow();
-            let _ = &app;
-            message_editor
-                .read(&app)
-                .session_capabilities
-                .read()
-                .supported_modes(false)
-        };
-
+        let supports_threads = message_editor.read_with(cx, |editor, cx| {
+            editor
+                .completion_provider
+                .supports_context(PromptContextType::Thread, cx)
+        });
         assert!(
-            !supported_modes.contains(&PromptContextType::Thread),
+            !supports_threads,
             "Expected thread mode to be hidden when thread mentions are disabled"
         );
     }
@@ -3909,24 +4272,19 @@ mod tests {
         });
 
         message_editor.update(cx, |editor, _cx| {
-            editor
-                .session_capabilities
-                .write()
-                .set_prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true));
+            editor.session_capabilities.write().set_prompt_capabilities(
+                acp_v2::PromptCapabilities::new()
+                    .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+            );
         });
 
-        let supported_modes = {
-            let app = cx.app.borrow();
-            let _ = &app;
-            message_editor
-                .read(&app)
-                .session_capabilities
-                .read()
-                .supported_modes(true)
-        };
-
+        let supports_threads = message_editor.read_with(cx, |editor, cx| {
+            editor
+                .completion_provider
+                .supports_context(PromptContextType::Thread, cx)
+        });
         assert!(
-            supported_modes.contains(&PromptContextType::Thread),
+            supports_threads,
             "Expected thread mode to be visible when enabled"
         );
     }
@@ -4064,15 +4422,18 @@ mod tests {
             content,
             vec![
                 "What is in ".into(),
-                acp::ContentBlock::ResourceLink(acp::ResourceLink::new("main.rs", main_rs_uri))
+                acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
+                    "main.rs",
+                    main_rs_uri
+                ))
             ]
         );
 
         message_editor.update(cx, |editor, _cx| {
-            editor
-                .session_capabilities
-                .write()
-                .set_prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true))
+            editor.session_capabilities.write().set_prompt_capabilities(
+                acp_v2::PromptCapabilities::new()
+                    .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+            )
         });
 
         let content = message_editor
@@ -4086,9 +4447,9 @@ mod tests {
             content,
             vec![
                 "What is in ".into(),
-                acp::ContentBlock::Resource(acp::EmbeddedResource::new(
-                    acp::EmbeddedResourceResource::TextResourceContents(
-                        acp::TextResourceContents::new(file_content, main_rs_uri)
+                acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
+                    acp_v2::EmbeddedResourceResource::TextResourceContents(
+                        acp_v2::TextResourceContents::new(file_content, main_rs_uri)
                     )
                 ))
             ]
@@ -4768,30 +5129,29 @@ mod tests {
         let (fixture, mut cx) = setup_selection_mention_fixture(cx).await;
 
         let blocks = fixture.message_editor.update(&mut cx, |editor, cx| {
-            editor
-                .session_capabilities
-                .write()
-                .set_prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true));
+            editor.session_capabilities.write().set_prompt_capabilities(
+                acp_v2::PromptCapabilities::new()
+                    .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+            );
             editor.draft_content_blocks_snapshot(cx)
         });
 
         // Each selection mention must round-trip as a `Resource` block carrying
         // its URI and content, not as a `Text` block containing the fold
         // placeholder string.
-        let resource_uris: Vec<&str> =
-            blocks
-                .iter()
-                .filter_map(|block| match block {
-                    acp::ContentBlock::Resource(acp::EmbeddedResource {
-                        resource:
-                            acp::EmbeddedResourceResource::TextResourceContents(
-                                acp::TextResourceContents { uri, .. },
-                            ),
-                        ..
-                    }) => Some(uri.as_str()),
-                    _ => None,
-                })
-                .collect();
+        let resource_uris: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource {
+                    resource:
+                        acp_v2::EmbeddedResourceResource::TextResourceContents(
+                            acp_v2::TextResourceContents { uri, .. },
+                        ),
+                    ..
+                }) => Some(uri.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
             resource_uris.len(),
             2,
@@ -4799,7 +5159,7 @@ mod tests {
         );
         assert!(resource_uris.contains(&fixture.first_uri.to_uri().to_string().as_str()));
         for block in &blocks {
-            if let acp::ContentBlock::Text(text) = block {
+            if let acp_v2::ContentBlock::Text(text) = block {
                 assert!(
                     !text.text.split_whitespace().any(|word| word == "selection"),
                     "text block must not contain bare fold placeholder: {:?}",
@@ -5034,6 +5394,40 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_paste_external_file_path_with_line_breaks_in_name(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message_editor, editor, mut cx) =
+            setup_paste_test_message_editor(json!({"a\r\nb.txt": "content"}), cx).await;
+        paste_external_paths(
+            &message_editor,
+            vec![PathBuf::from(path!("/project/a\r\nb.txt"))],
+            &mut cx,
+        );
+
+        let expected_uri = MentionUri::File {
+            abs_path: path!("/project/a\r\nb.txt").into(),
+        }
+        .to_uri()
+        .to_string();
+
+        editor.update(&mut cx, |editor, cx| {
+            assert_eq!(editor.text(cx), format!("[@a\nb.txt]({expected_uri}) "));
+        });
+
+        let contents = mention_contents(&message_editor, &mut cx).await;
+        let [(uri, Mention::Text { content, .. })] = contents.as_slice() else {
+            panic!("Unexpected mentions");
+        };
+        assert_eq!(content, "content");
+        assert_eq!(
+            uri,
+            &MentionUri::File {
+                abs_path: path!("/project/a\r\nb.txt").into(),
+            }
+        );
+    }
+
+    #[gpui::test]
     async fn test_paste_external_directory_path_inserts_directory_mention(cx: &mut TestAppContext) {
         init_test(cx);
         let (message_editor, editor, mut cx) = setup_paste_test_message_editor(
@@ -5108,6 +5502,88 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_dragged_file_path_inserts_at_cursor(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message_editor, editor, mut cx) =
+            setup_paste_test_message_editor(json!({"file.txt": "content"}), cx).await;
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("Hello world", window, cx);
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([MultiBufferOffset(6)..MultiBufferOffset(6)]);
+            });
+        });
+
+        insert_dragged_project_paths(&message_editor, vec!["file.txt"], &mut cx);
+
+        let expected_uri = MentionUri::File {
+            abs_path: path!("/project/file.txt").into(),
+        }
+        .to_uri()
+        .to_string();
+
+        editor.update(&mut cx, |editor, cx| {
+            assert_eq!(
+                editor.text(cx),
+                format!("Hello [@file.txt]({expected_uri}) world")
+            );
+        });
+
+        let contents = mention_contents(&message_editor, &mut cx).await;
+
+        let [(uri, Mention::Text { content, .. })] = contents.as_slice() else {
+            panic!("Unexpected mentions");
+        };
+        assert_eq!(content, "content");
+        assert_eq!(
+            uri,
+            &MentionUri::File {
+                abs_path: path!("/project/file.txt").into(),
+            }
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dragged_file_paths_insert_in_order_at_cursor(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message_editor, editor, mut cx) = setup_paste_test_message_editor(
+            json!({
+                "one.txt": "one",
+                "two.txt": "two",
+            }),
+            cx,
+        )
+        .await;
+
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("Hello world", window, cx);
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([MultiBufferOffset(6)..MultiBufferOffset(6)]);
+            });
+        });
+
+        insert_dragged_project_paths(&message_editor, vec!["one.txt", "two.txt"], &mut cx);
+
+        let first_uri = MentionUri::File {
+            abs_path: path!("/project/one.txt").into(),
+        }
+        .to_uri()
+        .to_string();
+        let second_uri = MentionUri::File {
+            abs_path: path!("/project/two.txt").into(),
+        }
+        .to_uri()
+        .to_string();
+
+        editor.update(&mut cx, |editor, cx| {
+            assert_eq!(
+                editor.text(cx),
+                format!("Hello [@one.txt]({first_uri}) [@two.txt]({second_uri}) world")
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_paste_mixed_external_image_without_extension_and_file_path(
         cx: &mut TestAppContext,
     ) {
@@ -5119,7 +5595,9 @@ mod tests {
             message_editor
                 .session_capabilities
                 .write()
-                .set_prompt_capabilities(acp::PromptCapabilities::new().image(true));
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new().image(acp_v2::PromptImageCapabilities::new()),
+                );
         });
 
         let temporary_image_path = write_test_png_file(None);
@@ -5174,6 +5652,146 @@ mod tests {
                 } if content == "content"
             )
         }));
+    }
+
+    #[gpui::test]
+    async fn test_paste_raw_image_takes_priority_over_image_files(cx: &mut TestAppContext) {
+        init_test(cx);
+        let directory = tempfile::tempdir().expect("create image directory");
+        let (image, raw_image) = paste_test_image();
+        let paths = ["first.png", "second.png"].map(|name| directory.path().join(name));
+        for path in &paths {
+            image
+                .save_with_format(path, image::ImageFormat::Png)
+                .expect("write png");
+        }
+
+        for raw_first in [false, true] {
+            for image_count in [1, 2] {
+                let (message_editor, editor, mut cx) =
+                    setup_paste_test_message_editor(json!({"file.txt": "content"}), cx).await;
+                let image_paths = paths.iter().take(image_count).cloned().collect();
+                let mut entries = vec![
+                    ClipboardEntry::ExternalPaths(ExternalPaths(image_paths)),
+                    ClipboardEntry::Image(raw_image.clone()),
+                ];
+                if raw_first {
+                    entries.reverse();
+                }
+                paste_image_context(&message_editor, entries, &mut cx);
+
+                let image_uri = MentionUri::PastedImage {
+                    name: "Image".into(),
+                };
+                editor.update(&mut cx, |editor, cx| {
+                    assert_eq!(editor.text(cx), format!("{} ", image_uri.as_link()));
+                });
+                let contents = mention_contents(&message_editor, &mut cx).await;
+                assert_eq!(contents.len(), 1);
+                assert!(matches!(
+                    contents.first(),
+                    Some((uri, Mention::Image(_))) if uri == &image_uri
+                ));
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_paste_raw_image_keeps_non_image_files(cx: &mut TestAppContext) {
+        init_test(cx);
+        let directory = tempfile::tempdir().expect("create clipboard directory");
+        std::fs::write(directory.path().join("notes.txt"), "plain text")
+            .expect("write non-image file");
+        let (image, raw_image) = paste_test_image();
+
+        let path = directory.path().join("notes.txt");
+
+        let (message_editor, editor, mut cx) =
+            setup_paste_test_message_editor(json!({"file.txt": "content"}), cx).await;
+        let fs = message_editor.read_with(&cx, |message_editor, cx| {
+            message_editor
+                .workspace
+                .upgrade()
+                .expect("workspace")
+                .read(cx)
+                .project()
+                .read(cx)
+                .fs()
+                .clone()
+        });
+        fs.as_fake()
+            .insert_tree(directory.path(), json!({"notes.txt": "plain text"}))
+            .await;
+        paste_image_context(
+            &message_editor,
+            vec![
+                ClipboardEntry::ExternalPaths(ExternalPaths(vec![path.clone()].into())),
+                ClipboardEntry::Image(raw_image),
+            ],
+            &mut cx,
+        );
+
+        let image_uri = MentionUri::PastedImage {
+            name: "Image".into(),
+        };
+        let contents = mention_contents(&message_editor, &mut cx).await;
+        let Some((_, Mention::Image(pasted_image))) =
+            contents.iter().find(|(uri, _)| uri == &image_uri)
+        else {
+            panic!("Expected raw image");
+        };
+        let bytes = base64::prelude::BASE64_STANDARD
+            .decode(pasted_image.data.as_ref())
+            .expect("decode pasted image");
+        assert_eq!(
+            image::load_from_memory(&bytes)
+                .expect("load pasted image")
+                .to_rgb8(),
+            image.to_rgb8(),
+        );
+
+        let file_uri = MentionUri::File { abs_path: path };
+        assert!(contents.iter().any(|(uri, mention)| {
+            uri == &file_uri
+                && matches!(mention, Mention::Text { content, .. } if content == "plain text")
+        }));
+        assert_eq!(contents.len(), 2);
+        let expected_text = format!("{} {} ", file_uri.as_link(), image_uri.as_link());
+        editor.update(&mut cx, |editor, cx| {
+            assert_eq!(editor.text(cx), expected_text);
+        });
+    }
+
+    fn paste_test_image() -> (image::DynamicImage, gpui::Image) {
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2,
+            2,
+            image::Rgb([32, 96, 160]),
+        ));
+        let mut bitmap = std::io::Cursor::new(Vec::new());
+        image
+            .write_to(&mut bitmap, image::ImageFormat::Bmp)
+            .expect("encode clipboard bitmap");
+        let raw_image = gpui::Image::from_bytes(gpui::ImageFormat::Bmp, bitmap.into_inner());
+        (image, raw_image)
+    }
+
+    fn paste_image_context(
+        message_editor: &Entity<MessageEditor>,
+        entries: Vec<ClipboardEntry>,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.write_to_clipboard(ClipboardItem { entries });
+        message_editor.update_in(cx, |message_editor, window, cx| {
+            message_editor
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new().image(acp_v2::PromptImageCapabilities::new()),
+                );
+            message_editor.paste(&Paste, window, cx);
+        });
+        cx.run_until_parked();
     }
 
     async fn setup_paste_test_message_editor(
@@ -5255,6 +5873,36 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn insert_dragged_project_paths(
+        message_editor: &Entity<MessageEditor>,
+        paths: Vec<&str>,
+        cx: &mut VisualTestContext,
+    ) {
+        message_editor.update_in(cx, |message_editor, window, cx| {
+            let workspace = message_editor
+                .workspace
+                .upgrade()
+                .expect("message editor should keep workspace alive");
+            let project = workspace.read(cx).project().clone();
+            let worktree_id = project.update(cx, |project, cx| {
+                let mut worktrees = project.worktrees(cx).collect::<Vec<_>>();
+                assert_eq!(worktrees.len(), 1, "expected a single worktree");
+                worktrees.pop().unwrap().read(cx).id()
+            });
+
+            let paths = paths
+                .into_iter()
+                .map(|path| ProjectPath {
+                    worktree_id,
+                    path: rel_path(path).into(),
+                })
+                .collect();
+
+            message_editor.insert_dragged_files(paths, vec![], window, cx);
+        });
+        cx.run_until_parked();
+    }
+
     async fn mention_contents(
         message_editor: &Entity<MessageEditor>,
         cx: &mut VisualTestContext,
@@ -5262,7 +5910,7 @@ mod tests {
         message_editor
             .update(cx, |message_editor, cx| {
                 message_editor
-                    .mention_set()
+                    .mention_set
                     .update(cx, |mention_set, cx| mention_set.contents(false, cx))
             })
             .await
@@ -5327,7 +5975,7 @@ mod tests {
 
         message_editor.update_in(cx, |editor, window, cx| {
             editor.set_message(
-                vec![acp::ContentBlock::Text(acp::TextContent::new(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     "hello world".to_string(),
                 ))],
                 window,
@@ -5341,6 +5989,89 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_source_message_known_text_remains_editable(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message_editor, cx) = setup_message_editor(cx).await;
+
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_source_message(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                    "original",
+                ))],
+                window,
+                cx,
+            );
+        });
+        let workspace = message_editor.read_with(cx, |editor, _| {
+            editor.workspace.upgrade().expect("message workspace")
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.add_item(
+                    Box::new(cx.new(|_| MessageEditorItem(message_editor.clone()))),
+                    true,
+                    true,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.focus(&message_editor);
+        cx.simulate_input("edited");
+        assert!(
+            message_editor
+                .update(cx, |editor, cx| editor.text(cx))
+                .contains("edited")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_source_message_unknown_content_indicated_with_known_text(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (message_editor, cx) = setup_message_editor(cx).await;
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_read_only(true, cx);
+            editor.set_source_message(
+                vec![
+                    acp_v2::ContentBlock::Text(acp_v2::TextContent::new("visible text")),
+                    acp_v2::ContentBlock::Other(acp_v2::OtherContentBlock::new(
+                        "_future",
+                        Default::default(),
+                    )),
+                ],
+                window,
+                cx,
+            );
+            assert!(editor.text(cx).contains("visible text"));
+            assert!(editor.text(cx).contains("Unsupported message content"));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_source_message_unknown_annotation_indicated_with_text(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message_editor, cx) = setup_message_editor(cx).await;
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_read_only(true, cx);
+            editor.set_source_message(
+                vec![acp_v2::ContentBlock::Text(
+                    acp_v2::TextContent::new("annotated text").annotations(
+                        acp_v2::Annotations::new()
+                            .audience(vec![acp_v2::Role::Other("_future".into())]),
+                    ),
+                )],
+                window,
+                cx,
+            );
+            assert!(editor.text(cx).contains("annotated text"));
+            assert!(editor.text(cx).contains("Unsupported message content"));
+        });
+    }
+
+    #[gpui::test]
     async fn test_set_message_normalizes_crlf_before_mention(cx: &mut TestAppContext) {
         init_test(cx);
         let (message_editor, cx) = setup_message_editor(cx).await;
@@ -5348,8 +6079,8 @@ mod tests {
         message_editor.update_in(cx, |editor, window, cx| {
             editor.set_message(
                 vec![
-                    acp::ContentBlock::Text(acp::TextContent::new("before\r\n".to_string())),
-                    acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
+                    acp_v2::ContentBlock::Text(acp_v2::TextContent::new("before\r\n".to_string())),
+                    acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
                         "file.txt",
                         "file:///project/file.txt",
                     )),
@@ -5375,7 +6106,7 @@ mod tests {
         // Set initial content.
         message_editor.update_in(cx, |editor, window, cx| {
             editor.set_message(
-                vec![acp::ContentBlock::Text(acp::TextContent::new(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     "old content".to_string(),
                 ))],
                 window,
@@ -5386,7 +6117,7 @@ mod tests {
         // Replace with new content.
         message_editor.update_in(cx, |editor, window, cx| {
             editor.set_message(
-                vec![acp::ContentBlock::Text(acp::TextContent::new(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     "new content".to_string(),
                 ))],
                 window,
@@ -5408,7 +6139,7 @@ mod tests {
 
         message_editor.update_in(cx, |editor, window, cx| {
             editor.append_message(
-                vec![acp::ContentBlock::Text(acp::TextContent::new(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     "appended".to_string(),
                 ))],
                 Some("\n\n"),
@@ -5432,7 +6163,7 @@ mod tests {
         // Seed initial content.
         message_editor.update_in(cx, |editor, window, cx| {
             editor.set_message(
-                vec![acp::ContentBlock::Text(acp::TextContent::new(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     "initial".to_string(),
                 ))],
                 window,
@@ -5443,7 +6174,7 @@ mod tests {
         // Append with separator.
         message_editor.update_in(cx, |editor, window, cx| {
             editor.append_message(
-                vec![acp::ContentBlock::Text(acp::TextContent::new(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     "appended".to_string(),
                 ))],
                 Some("\n\n"),
@@ -5496,7 +6227,7 @@ mod tests {
         // Seed plain-text prefix so the editor is non-empty before appending.
         message_editor.update_in(cx, |editor, window, cx| {
             editor.set_message(
-                vec![acp::ContentBlock::Text(acp::TextContent::new(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     "prefix text".to_string(),
                 ))],
                 window,
@@ -5507,10 +6238,9 @@ mod tests {
         // Append a message that contains a ResourceLink mention.
         message_editor.update_in(cx, |editor, window, cx| {
             editor.append_message(
-                vec![acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
-                    "file.txt",
-                    "file:///project/file.txt",
-                ))],
+                vec![acp_v2::ContentBlock::ResourceLink(
+                    acp_v2::ResourceLink::new("file.txt", "file:///project/file.txt"),
+                )],
                 Some("\n\n"),
                 window,
                 cx,
