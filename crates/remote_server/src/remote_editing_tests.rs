@@ -53,8 +53,9 @@ use project::{
     agent_server_store::AgentServerCommand,
     buffer_store::BufferStoreEvent,
     image_store,
-    lsp_store::log_store::{
-        GlobalLogStore, LanguageServerKind, LanguageServerLogKey, LogKind, LogStore,
+    lsp_store::{
+        FormatTrigger, LspFormatTarget,
+        log_store::{GlobalLogStore, LanguageServerKind, LanguageServerLogKey, LogKind, LogStore},
     },
     search::{SearchQuery, SearchResult},
     worktree_store::WorktreeStoreEvent,
@@ -65,8 +66,9 @@ use remote::{MOCK_STDIO_FRAME_HEX, command::RemoteCommand};
 use rpc::{ErrorCode, ErrorExt as _, proto};
 use serde_json::json;
 use settings::{
-    LocalSettingsKind, LocalSettingsPath, Settings, SettingsLocation, SettingsStore, SplicingVec,
-    WorktreeId, initial_server_settings_content,
+    Formatter, FormatterList, LanguageServerFormatterSpecifier, LocalSettingsKind,
+    LocalSettingsPath, Settings, SettingsLocation, SettingsStore, SplicingVec, WorktreeId,
+    initial_server_settings_content,
 };
 use smol::stream::StreamExt;
 use std::{
@@ -1805,6 +1807,133 @@ async fn test_remote_lsp(cx: &mut TestAppContext, server_cx: &mut TestAppContext
     buffer.update(cx, |buffer, _| {
         assert_eq!(buffer.text(), "fn two() -> usize { 1 }")
     })
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_remote_format_failure_keeps_completed_edits(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    // Whether the server's user undoes the whitespace trim during the first request, instead of
+    // the client typing.
+    for undo_on_server in [false, true] {
+        let fs = FakeFs::new(server_cx.executor());
+        fs.insert_tree(path!("/code/project"), json!({ "lib.rs": "abc  \ndef\n" }))
+            .await;
+        let (project, headless) = init_test(&fs, cx, server_cx).await;
+        server_cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let server =
+                        Formatter::LanguageServer(LanguageServerFormatterSpecifier::Current);
+                    settings.project.all_languages.defaults.formatter =
+                        Some(FormatterList::Vec(vec![server.clone(), server]));
+                });
+            });
+        });
+        let capabilities = lsp::ServerCapabilities {
+            document_formatting_provider: Some(lsp::OneOf::Left(true)),
+            ..lsp::ServerCapabilities::default()
+        };
+        project.update(cx, |project, _| {
+            project.languages().add(rust_lang());
+            project.languages().register_fake_lsp_adapter(
+                "Rust",
+                FakeLspAdapter {
+                    name: "rust-analyzer",
+                    capabilities: capabilities.clone(),
+                    ..FakeLspAdapter::default()
+                },
+            );
+        });
+        let mut fake_servers = server_cx.update(|cx| {
+            headless.read(cx).languages.register_fake_lsp_server(
+                LanguageServerName(SharedString::from("rust-analyzer")),
+                capabilities,
+                None,
+            )
+        });
+        let worktree_id = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/code/project"), true, cx)
+            })
+            .await
+            .expect("worktree should open")
+            .0
+            .read_with(cx, |worktree, _| worktree.id());
+        let (buffer, _handle) = project
+            .update(cx, |project, cx| {
+                project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
+            })
+            .await
+            .expect("buffer should open with LSP");
+        let fake_server = fake_servers.next().await.expect("LSP should start");
+        cx.run_until_parked();
+
+        // The test holds this until the buffer has changed during the first request.
+        let first_request = Arc::new(futures::lock::Mutex::new(()));
+        let formatting_requests = Arc::new(AtomicUsize::new(0));
+        fake_server.set_request_handler::<lsp::request::Formatting, _, _>({
+            let (first_request, requests) = (first_request.clone(), formatting_requests.clone());
+            move |_, _| {
+                let first_request = first_request.clone();
+                let first = requests.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    drop(first_request.lock().await);
+                    anyhow::ensure!(!first, "the first formatter failed");
+                    Ok(None)
+                }
+            }
+        });
+        let first_request = first_request.lock().await;
+        let format = project.update(cx, |project, cx| {
+            project.format(
+                HashSet::from_iter([buffer.clone()]),
+                LspFormatTarget::Buffers,
+                true,
+                FormatTrigger::Manual,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        if undo_on_server {
+            let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+            let server_buffer = headless.read_with(server_cx, |headless, cx| {
+                headless.buffer_store.read(cx).get(buffer_id).unwrap()
+            });
+            server_buffer.update(server_cx, |buffer, cx| buffer.undo(cx));
+        } else {
+            buffer.update(cx, |buffer, cx| buffer.edit([(1..1, "X")], None, cx));
+        }
+        cx.run_until_parked();
+        drop(first_request);
+
+        let error = format
+            .await
+            .expect_err("the failure should reach the client");
+        assert!(
+            format!("{error:#}").contains("the first formatter failed"),
+            "{error:#}"
+        );
+        let failure = project.read_with(cx, |project, cx| {
+            project.last_formatting_failure(cx).map(str::to_string)
+        });
+        assert!(failure.is_some());
+        // The edit during the first formatter skips the second one.
+        assert_eq!(formatting_requests.load(Ordering::SeqCst), 1);
+        // The server made the whitespace trim before the failure, and the client can undo it,
+        // unless the server undid it.
+        let (text, undone_text) = if undo_on_server {
+            ("abc  \ndef\n", "abc  \ndef\n")
+        } else {
+            ("aXbc\ndef\n", "aXbc  \ndef\n")
+        };
+        buffer.update(cx, |buffer, cx| {
+            assert_eq!(buffer.text(), text);
+            buffer.undo(cx);
+            assert_eq!(buffer.text(), undone_text);
+        });
+    }
 }
 
 #[gpui::test]

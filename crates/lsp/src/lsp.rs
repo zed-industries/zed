@@ -24,7 +24,7 @@ use util::command::{Child, Stdio};
 use gpui_util::{ResultExt, TryFutureExt};
 use std::path::Path;
 use std::{
-    any::TypeId,
+    any::{Any, TypeId},
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     fmt,
@@ -76,10 +76,40 @@ pub fn workspace_folder_for_uri(uri: Uri) -> WorkspaceFolder {
     WorkspaceFolder { uri, name }
 }
 
-type NotificationHandler = Box<dyn Send + FnMut(Option<RequestId>, Value, &mut AsyncApp)>;
+type NotificationHandler =
+    Box<dyn Send + FnMut(Option<RequestId>, Value, Vec<RequestContext>, &mut AsyncApp)>;
 type PendingRespondTasks = Arc<Mutex<HashMap<RequestId, Task<()>>>>;
-type ResponseHandler = Box<dyn Send + FnOnce(Result<String, ResponseError>) -> Task<()>>;
 type IoHandler = Box<dyn Send + FnMut(IoKind, &str)>;
+
+/// A value that [`LanguageServer::request_with_context`] passes to the handlers of the server's
+/// requests.
+pub type RequestContext = Arc<dyn Any + Send + Sync>;
+
+struct ResponseHandler {
+    respond: Box<dyn Send + FnOnce(Result<String, ResponseError>) -> Task<()>>,
+    /// The context to pass to the server's requests, and when it expires.
+    context: Option<(RequestContext, Option<Instant>)>,
+}
+
+impl ResponseHandler {
+    fn new(
+        context: Option<(RequestContext, Option<Instant>)>,
+        respond: impl 'static + Send + FnOnce(Result<String, ResponseError>) -> Task<()>,
+    ) -> Self {
+        Self {
+            respond: Box::new(respond),
+            context,
+        }
+    }
+
+    /// The context to pass to a request that Zed reads at `now`.
+    fn context(&self, now: Instant) -> Option<RequestContext> {
+        let (context, expires_at) = self.context.as_ref()?;
+        expires_at
+            .is_none_or(|expires_at| now < expires_at)
+            .then(|| context.clone())
+    }
+}
 
 /// Kind of language server stdio given to an IO handler.
 #[derive(Debug, Clone, Copy)]
@@ -753,7 +783,11 @@ impl LanguageServer {
             cx.background_executor().clone(),
         );
 
-        while let Some(msg) = input_handler.incoming_messages.next().await {
+        while let Some(input_handler::IncomingMessage {
+            message: msg,
+            contexts,
+        }) = input_handler.incoming_messages.next().await
+        {
             if msg.method == <notification::Cancel as notification::Notification>::METHOD {
                 if let Some(params) = msg.params {
                     if let Ok(cancel_params) = serde_json::from_value::<CancelParams>(params) {
@@ -770,7 +804,7 @@ impl LanguageServer {
             let unhandled_message = {
                 let mut notification_handlers = notification_handlers.lock();
                 if let Some(handler) = notification_handlers.get_mut(msg.method.as_str()) {
-                    handler(msg.id, msg.params.unwrap_or(Value::Null), cx);
+                    handler(msg.id, msg.params.unwrap_or(Value::Null), contexts, cx);
                     None
                 } else {
                     Some(msg)
@@ -1287,11 +1321,24 @@ impl LanguageServer {
     ///
     /// [LSP Specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#requestMessage)
     #[must_use]
-    pub fn on_request<T, F, Fut>(&self, f: F) -> Subscription
+    pub fn on_request<T, F, Fut>(&self, mut f: F) -> Subscription
     where
         T: request::Request,
         T::Params: 'static + Send,
         F: 'static + FnMut(T::Params, &mut AsyncApp) -> Fut + Send,
+        Fut: 'static + Future<Output = Result<T::Result>>,
+    {
+        self.on_custom_request(T::METHOD, move |params, _, cx| f(params, cx))
+    }
+
+    /// Registers a handler like [`Self::on_request`], which also gets the contexts that
+    /// [`Self::request_with_context`] attached to the request.
+    #[must_use]
+    pub fn on_request_with_contexts<T, F, Fut>(&self, f: F) -> Subscription
+    where
+        T: request::Request,
+        T::Params: 'static + Send,
+        F: 'static + FnMut(T::Params, Vec<RequestContext>, &mut AsyncApp) -> Fut + Send,
         Fut: 'static + Future<Output = Result<T::Result>>,
     {
         self.on_custom_request(T::METHOD, f)
@@ -1329,7 +1376,7 @@ impl LanguageServer {
     {
         let prev_handler = self.notification_handlers.lock().insert(
             method,
-            Box::new(move |_, params, cx| {
+            Box::new(move |_, params, _, cx| {
                 if let Some(params) = deserialize_params(params).log_err() {
                     f(params, cx);
                 }
@@ -1348,7 +1395,7 @@ impl LanguageServer {
     #[must_use]
     fn on_custom_request<Params, Res, Fut, F>(&self, method: &'static str, mut f: F) -> Subscription
     where
-        F: 'static + FnMut(Params, &mut AsyncApp) -> Fut + Send,
+        F: 'static + FnMut(Params, Vec<RequestContext>, &mut AsyncApp) -> Fut + Send,
         Fut: 'static + Future<Output = Result<Res>>,
         Params: DeserializeOwned + Send + 'static,
         Res: Serialize,
@@ -1357,11 +1404,11 @@ impl LanguageServer {
         let pending_respond_tasks = self.pending_respond_tasks.clone();
         let prev_handler = self.notification_handlers.lock().insert(
             method,
-            Box::new(move |id, params, cx| {
+            Box::new(move |id, params, contexts, cx| {
                 if let Some(id) = id {
                     match deserialize_params(params) {
                         Ok(params) => {
-                            let response = f(params, cx);
+                            let response = f(params, contexts, cx);
                             let task = cx.foreground_executor().spawn({
                                 let outbound_tx = outbound_tx.clone();
                                 let pending_respond_tasks = pending_respond_tasks.clone();
@@ -1521,6 +1568,35 @@ impl LanguageServer {
         )
     }
 
+    /// Sends a request like [`Self::request`]. Until Zed reads the response, the server's requests
+    /// get `context` in the handlers registered with [`Self::on_request_with_contexts`], even if
+    /// they're handled after the response. Requests read after the timeout don't get it, even if
+    /// this request was dropped and so didn't time out.
+    pub fn request_with_context<T: request::Request>(
+        &self,
+        params: T::Params,
+        request_timeout: Duration,
+        context: RequestContext,
+    ) -> impl LspRequestFuture<T::Result> + use<T>
+    where
+        T::Result: 'static + Send,
+    {
+        let expires_at = if request_timeout == Duration::MAX || request_timeout.is_zero() {
+            None
+        } else {
+            self.executor.now().checked_add(request_timeout)
+        };
+        Self::request_internal_with_timer::<T, _>(
+            &self.next_id,
+            &self.response_handlers,
+            &self.outbound_tx,
+            &self.executor,
+            Self::request_timeout_future(self.executor.clone(), request_timeout),
+            params,
+            Some((context, expires_at)),
+        )
+    }
+
     fn request_internal_with_timer<T, U>(
         next_id: &AtomicI32,
         response_handlers: &Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
@@ -1528,6 +1604,7 @@ impl LanguageServer {
         executor: &BackgroundExecutor,
         timer: U,
         params: T::Params,
+        context: Option<(RequestContext, Option<Instant>)>,
     ) -> impl LspRequestFuture<T::Result> + use<T, U>
     where
         T::Result: 'static + Send,
@@ -1552,7 +1629,7 @@ impl LanguageServer {
                 let executor = executor.clone();
                 handlers.insert(
                     RequestId::Int(id),
-                    Box::new(move |result| {
+                    ResponseHandler::new(context, move |result| {
                         executor
                             .spawn(async move {
                                 let response = match result {
@@ -1649,6 +1726,7 @@ impl LanguageServer {
             executor,
             Self::request_timeout_future(executor.clone(), request_timeout),
             params,
+            None,
         )
     }
 
@@ -2319,6 +2397,80 @@ mod tests {
         );
         cx.run_until_parked();
         assert_eq!(output.lock().bytes, expected);
+    }
+
+    #[gpui::test]
+    async fn test_request_context(cx: &mut TestAppContext) {
+        let (server, mut stdout, _) = shutdown_test_server(None, cx);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        server
+            .on_request_with_contexts::<request::ApplyWorkspaceEdit, _, _>({
+                let received = received.clone();
+                move |params, contexts, _| {
+                    let contexts = contexts.into_iter();
+                    let contexts = contexts.map(|context| *context.downcast::<&str>().unwrap());
+                    received
+                        .lock()
+                        .push((params.label.unwrap(), contexts.collect::<Vec<_>>()));
+                    future::ready(Ok(ApplyWorkspaceEditResponse {
+                        applied: true,
+                        failure_reason: None,
+                        failed_change: None,
+                    }))
+                }
+            })
+            .detach();
+        // The foreground task that handles the messages starts the reader.
+        cx.run_until_parked();
+        let (messages, mut messages_rx) = futures::channel::mpsc::unbounded::<String>();
+        cx.executor()
+            .spawn(async move {
+                while let Some(message) = messages_rx.next().await {
+                    let message = framed_test_message(&message);
+                    stdout.write_all(&message).await.unwrap();
+                }
+            })
+            .detach();
+        let scheduler = cx.dispatcher.scheduler().clone();
+        // The reader reads the message, but the foreground thread doesn't handle it yet.
+        let read = |message: serde_json::Value| {
+            messages.unbounded_send(message.to_string()).unwrap();
+            while scheduler.tick_background_only() {}
+        };
+        let request = |label: &str| {
+            let params = serde_json::json!({ "label": label, "edit": {} });
+            let method = "workspace/applyEdit";
+            serde_json::json!({ "jsonrpc": "2.0", "id": label, "method": method, "params": params })
+        };
+
+        let timeout = Duration::from_secs(10);
+        read(request("before"));
+        let _request = server.request_with_context::<request::Shutdown>((), timeout, Arc::new("a"));
+        read(request("pending"));
+        scheduler.clock().advance(timeout);
+        read(request("after timeout"));
+        let request_b =
+            server.request_with_context::<request::Shutdown>((), timeout, Arc::new("b"));
+        drop(request_b);
+        read(request("dropped"));
+        read(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null }));
+        read(request("after response"));
+        let _request_c =
+            server.request_with_context::<request::Shutdown>((), Duration::ZERO, Arc::new("c"));
+        scheduler.clock().advance(timeout);
+        read(request("without timeout"));
+        cx.run_until_parked();
+        assert_eq!(
+            *received.lock(),
+            [
+                ("before".to_string(), vec![]),
+                ("pending".into(), vec!["a"]),
+                ("after timeout".into(), vec![]),
+                ("dropped".into(), vec!["b"]),
+                ("after response".into(), vec![]),
+                ("without timeout".into(), vec!["c"]),
+            ]
+        );
     }
 
     #[gpui::test]

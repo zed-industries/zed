@@ -924,10 +924,15 @@ message FormatBuffers {
   FormatTrigger trigger = 2;
   repeated uint64 buffer_ids = 3;
   repeated BufferFormatRanges buffer_ranges = 4;
+  // The buffers' versions when formatting was requested. The host waits for them, because the
+  // requester's earlier edits can arrive after the request.
+  repeated BufferVersion buffer_versions = 5;
 }
 
 message FormatBuffersResponse {
   ProjectTransaction transaction = 1;
+  // Set when formatting failed after making the edits in `transaction`.
+  optional string error = 2;
 }
 
 message GetCompletions {

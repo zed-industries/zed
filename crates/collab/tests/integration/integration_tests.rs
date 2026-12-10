@@ -5557,6 +5557,93 @@ async fn test_formatting_buffer(
 }
 
 #[gpui::test(iterations = 10)]
+async fn test_formatting_waits_for_guest_edits(
+    executor: BackgroundExecutor,
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(executor.clone()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+    let active_call_a = cx_a.read(ActiveCall::global);
+
+    client_a.language_registry().add(rust_lang());
+    let mut fake_language_servers = client_a
+        .language_registry()
+        .register_fake_lsp("Rust", FakeLspAdapter::default());
+    client_a
+        .fs()
+        .insert_tree(path!("/dir"), json!({ "a.rs": "abc\n" }))
+        .await;
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/dir"), cx_a).await;
+    let project_id = active_call_a
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    let buffer_a = project_a
+        .update(cx_a, |p, cx| {
+            p.open_buffer((worktree_id, rel_path("a.rs")), cx)
+        })
+        .await
+        .unwrap();
+    let buffer_b = project_b
+        .update(cx_b, |p, cx| {
+            p.open_buffer((worktree_id, rel_path("a.rs")), cx)
+        })
+        .await
+        .unwrap();
+    let _handle = project_b.update(cx_b, |project, cx| {
+        project.register_buffer_with_language_servers(&buffer_b, cx)
+    });
+    let fake_language_server = fake_language_servers.next().await.unwrap();
+    executor.run_until_parked();
+
+    // The formatter replies once the guest's edits have arrived, so if the host doesn't wait for
+    // them, they arrive while it formats.
+    let (reply_tx, reply_rx) = oneshot::channel::<()>();
+    let reply_rx = Arc::new(Mutex::new(Some(reply_rx)));
+    fake_language_server.set_request_handler::<lsp::request::Formatting, _, _>(move |_, _| {
+        let reply_rx = reply_rx.lock().take();
+        async move {
+            if let Some(reply_rx) = reply_rx {
+                reply_rx.await.ok();
+            }
+            Ok(Some(vec![lsp::TextEdit::new(
+                lsp::Range::new(lsp::Position::new(1, 0), lsp::Position::new(1, 0)),
+                "// f\n".to_string(),
+            )]))
+        }
+    });
+
+    // The guest sends `Y` only once the host acknowledges `X`, so it follows the format request.
+    buffer_b.update(cx_b, |buffer, cx| buffer.edit([(0..0, "X")], None, cx));
+    while buffer_a.read_with(cx_a, |buffer, _| buffer.text()) != "Xabc\n" {
+        assert!(executor.tick());
+    }
+    buffer_b.update(cx_b, |buffer, cx| buffer.edit([(1..1, "Y")], None, cx));
+    let format = project_b.update(cx_b, |project, cx| {
+        project.format(
+            HashSet::from_iter([buffer_b.clone()]),
+            LspFormatTarget::Buffers,
+            true,
+            FormatTrigger::Save,
+            cx,
+        )
+    });
+    executor.run_until_parked();
+    reply_tx.send(()).unwrap();
+    format.await.unwrap();
+    assert_eq!(
+        buffer_b.read_with(cx_b, |buffer, _| buffer.text()),
+        "XYabc\n// f\n"
+    );
+}
+
+#[gpui::test(iterations = 10)]
 async fn test_range_formatting_buffer(
     executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
