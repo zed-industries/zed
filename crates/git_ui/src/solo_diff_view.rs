@@ -3,7 +3,7 @@ use crate::{
     staged_diff::StagedDiffHunkRenderer, unstaged_diff::UnstagedDiffHunkRenderer,
 };
 use anyhow::{Context as _, Result};
-use buffer_diff::DiffHunkSecondaryStatus;
+use buffer_diff::{BufferDiffEvent, DiffHunkSecondaryStatus};
 use editor::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
     EditorSettings, SplittableEditor, ToggleSplitDiff,
@@ -18,7 +18,7 @@ use gpui::{
     Action, App, AppContext as _, AsyncApp, Context, Empty, Entity, EventEmitter, FocusHandle,
     Focusable, HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
 };
-use language::{Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point};
+use language::{Anchor, Buffer, BufferEvent, HighlightedText, OffsetRangeExt as _, Point};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
 use project::{
     Project, ProjectPath,
@@ -67,6 +67,7 @@ pub struct SoloDiffView {
     showing_full_file: bool,
     load_diff_base_task: Option<LoadDiffTask>,
     _settings_subscription: Subscription,
+    _diff_subscriptions: Vec<Subscription>,
 }
 
 impl SoloDiffView {
@@ -253,6 +254,8 @@ impl SoloDiffView {
                 }
             });
 
+        let diff_subscriptions = Self::diff_subscriptions(&loaded_diff_buffer, cx);
+
         Self {
             repository,
             repository_id,
@@ -264,7 +267,63 @@ impl SoloDiffView {
             showing_full_file,
             load_diff_base_task: None,
             _settings_subscription: settings_subscription,
+            _diff_subscriptions: diff_subscriptions,
         }
+    }
+
+    fn diff_subscriptions(
+        loaded_diff_buffer: &LoadedDiffBuffer,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            cx.subscribe(
+                &loaded_diff_buffer.diff,
+                |this, _, event: &BufferDiffEvent, cx| {
+                    if let BufferDiffEvent::DiffChanged(_) = event {
+                        this.refresh_excerpts(cx);
+                    }
+                },
+            ),
+            cx.subscribe(
+                &loaded_diff_buffer.display_buffer,
+                |this, buffer, event: &BufferEvent, cx| {
+                    if matches!(event, BufferEvent::Saved | BufferEvent::DirtyChanged)
+                        && !buffer.read(cx).is_dirty()
+                    {
+                        this.refresh_excerpts(cx);
+                    }
+                },
+            ),
+        ]
+    }
+
+    fn refresh_excerpts(&mut self, cx: &mut Context<Self>) {
+        if self.showing_full_file {
+            cx.notify();
+            return;
+        }
+
+        let display_buffer = self.loaded_diff_buffer.display_buffer.clone();
+        if display_buffer.read(cx).is_dirty() {
+            return;
+        }
+
+        let diff = self.loaded_diff_buffer.diff.clone();
+        let (ranges, context_line_count) = Self::excerpt_ranges(&display_buffer, &diff, false, cx);
+
+        self.editor.update(cx, |editor, cx| {
+            let path = PathKey::for_buffer(&display_buffer, cx);
+            editor.update_excerpts_for_path(
+                path,
+                display_buffer,
+                ranges,
+                context_line_count,
+                diff,
+                cx,
+            );
+        });
+
+        cx.notify();
     }
 
     fn build_multibuffer(
@@ -561,6 +620,7 @@ impl SoloDiffView {
 
         self.diff_base = diff_base;
         self.loaded_diff_buffer = loaded_diff_buffer;
+        self._diff_subscriptions = Self::diff_subscriptions(&self.loaded_diff_buffer, cx);
 
         cx.notify();
     }
@@ -1369,6 +1429,276 @@ mod tests {
             assert_eq!(pane.index_for_item(&view), Some(0));
             assert_eq!(pane.pinned_count(), 1);
         });
+    }
+
+    struct SoloDiffTestFixture {
+        fs: Arc<project::FakeFs>,
+        project: Entity<Project>,
+        view: Entity<SoloDiffView>,
+    }
+
+    async fn open_changes_only_solo_diff<'a>(
+        style: editor::DiffViewStyle,
+        head_text: &str,
+        index_text: &str,
+        worktree_text: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (SoloDiffTestFixture, &'a mut gpui::VisualTestContext) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(style);
+                    settings
+                        .git
+                        .get_or_insert_default()
+                        .file_diff
+                        .get_or_insert_default()
+                        .show_full_file = Some(false);
+                });
+            });
+        });
+
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({ ".git": {}, "file.rs": worktree_text }),
+        )
+        .await;
+        let status: git::status::FileStatus = TrackedStatus {
+            index_status: if index_text != head_text {
+                StatusCode::Modified
+            } else {
+                StatusCode::Unmodified
+            },
+            worktree_status: StatusCode::Modified,
+        }
+        .into();
+        fs.set_status_for_repo(Path::new(path!("/project/.git")), &[("file.rs", status)]);
+        fs.with_git_state(Path::new(path!("/project/.git")), true, |state| {
+            state
+                .head_contents
+                .insert(repo_path("file.rs"), head_text.as_bytes().to_vec());
+            state
+                .index_contents
+                .insert(repo_path("file.rs"), index_text.as_bytes().to_vec());
+        })
+        .expect("fake repository should exist");
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.read(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .as_local()
+                .unwrap()
+                .scan_complete()
+        })
+        .await;
+        cx.run_until_parked();
+
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("file.rs"),
+            status,
+            staging: status.staging(),
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        (SoloDiffTestFixture { fs, project, view }, cx)
+    }
+
+    fn solo_diff_text(
+        view: &Entity<SoloDiffView>,
+        lhs: bool,
+        cx: &mut gpui::VisualTestContext,
+    ) -> String {
+        view.read_with(cx, |view, cx| {
+            let splittable = view.editor.read(cx);
+            let editor = if lhs {
+                splittable
+                    .lhs_editor()
+                    .expect("split diff should have lhs editor")
+            } else {
+                splittable.rhs_editor()
+            };
+            editor.read(cx).buffer().read(cx).snapshot(cx).text()
+        })
+    }
+
+    async fn save_file_and_settle(
+        fs: &Arc<project::FakeFs>,
+        text: &str,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        use project::Fs as _;
+        use std::path::Path;
+        use std::time::Duration;
+        use util::path;
+
+        fs.save(
+            Path::new(path!("/project/file.rs")),
+            &text.into(),
+            language::LineEnding::Unix,
+        )
+        .await
+        .unwrap();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_solo_diff_view_updates_on_disk_changes(cx: &mut TestAppContext) {
+        let base_text = format!(
+            "{}\n",
+            (0..30)
+                .map(|index| format!("line {index}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let initial_text = base_text.replace("line 2\n", "changed line 2\n");
+
+        let (fixture, cx) = open_changes_only_solo_diff(
+            editor::DiffViewStyle::Split,
+            &base_text,
+            &base_text,
+            &initial_text,
+            cx,
+        )
+        .await;
+
+        assert!(solo_diff_text(&fixture.view, false, cx).contains("changed line 2"));
+        assert!(!solo_diff_text(&fixture.view, false, cx).contains("line 25"));
+
+        // Adding a hunk outside the initial excerpt updates both split sides.
+        let two_hunks = initial_text.replace("line 25\n", "changed line 25\n");
+        save_file_and_settle(&fixture.fs, &two_hunks, cx).await;
+        assert!(solo_diff_text(&fixture.view, false, cx).contains("changed line 25"));
+        assert!(solo_diff_text(&fixture.view, true, cx).contains("line 25"));
+
+        // Reverting the first hunk drops its excerpt while keeping the second.
+        let second_hunk = base_text.replace("line 25\n", "changed line 25\n");
+        save_file_and_settle(&fixture.fs, &second_hunk, cx).await;
+        assert!(!solo_diff_text(&fixture.view, false, cx).contains("line 2\n"));
+        assert!(solo_diff_text(&fixture.view, false, cx).contains("changed line 25"));
+        assert!(!solo_diff_text(&fixture.view, true, cx).contains("line 2\n"));
+
+        // Reverting all hunks clears excerpts, and a later edit repopulates them.
+        save_file_and_settle(&fixture.fs, &base_text, cx).await;
+        assert!(solo_diff_text(&fixture.view, false, cx).is_empty());
+        assert!(solo_diff_text(&fixture.view, true, cx).is_empty());
+
+        let new_hunk = base_text.replace("line 15\n", "changed line 15\n");
+        save_file_and_settle(&fixture.fs, &new_hunk, cx).await;
+        assert!(solo_diff_text(&fixture.view, false, cx).contains("changed line 15"));
+        assert!(solo_diff_text(&fixture.view, true, cx).contains("line 15"));
+    }
+
+    #[gpui::test]
+    async fn test_solo_diff_view_updates_after_save_and_diff_base_switch(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use std::path::Path;
+        use std::time::Duration;
+        use util::path;
+
+        let head_text = format!(
+            "{}\n",
+            (0..30)
+                .map(|index| format!("line {index}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let index_text = head_text.replace("line 2\n", "staged line 2\n");
+        let worktree_text = index_text.replace("line 12\n", "unstaged line 12\n");
+
+        let (fixture, cx) = open_changes_only_solo_diff(
+            editor::DiffViewStyle::Unified,
+            &head_text,
+            &index_text,
+            &worktree_text,
+            cx,
+        )
+        .await;
+
+        // Unsaved local edits do not churn excerpts until the buffer is saved.
+        let main_buffer = fixture
+            .view
+            .read_with(cx, |view, _| view.loaded_diff_buffer.main_buffer.clone());
+        main_buffer.update(cx, |buffer, cx| {
+            let start = Point::new(25, 0);
+            let end = Point::new(25, buffer.line_len(25));
+            buffer.edit([(start..end, "dirty line 25")], None, cx);
+        });
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(!solo_diff_text(&fixture.view, false, cx).contains("dirty line 25"));
+
+        fixture
+            .project
+            .update(cx, |project, cx| {
+                project.save_buffer(main_buffer.clone(), cx)
+            })
+            .await
+            .unwrap();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(solo_diff_text(&fixture.view, false, cx).contains("dirty line 25"));
+
+        // Switching diff bases keeps live updates working for Unstaged and Staged.
+        cx.update(|window, cx| {
+            SoloDiffView::switch_diff_base(&fixture.view, DiffBase::Index, window, cx);
+        });
+        cx.run_until_parked();
+        let updated_worktree = main_buffer
+            .read_with(cx, |buffer, _| buffer.text())
+            .replace("line 20\n", "unstaged line 20\n");
+        save_file_and_settle(&fixture.fs, &updated_worktree, cx).await;
+        assert!(solo_diff_text(&fixture.view, false, cx).contains("unstaged line 20"));
+
+        cx.update(|window, cx| {
+            SoloDiffView::switch_diff_base(&fixture.view, DiffBase::Staged, window, cx);
+        });
+        cx.run_until_parked();
+        let updated_index = index_text.replace("line 22\n", "staged line 22\n");
+        fixture
+            .fs
+            .with_git_state(Path::new(path!("/project/.git")), true, |state| {
+                state
+                    .index_contents
+                    .insert(repo_path("file.rs"), updated_index.into_bytes());
+            })
+            .expect("fake repository should exist");
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(solo_diff_text(&fixture.view, false, cx).contains("staged line 22"));
     }
 }
 
