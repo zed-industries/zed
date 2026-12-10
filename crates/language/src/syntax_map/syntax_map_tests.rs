@@ -80,7 +80,7 @@ fn test_query_text_inside_multibyte_character() -> anyhow::Result<()> {
             let mut cursor = QueryCursor::new();
             let mut matches = cursor.matches(&query, tree.root_node(), TextProvider(&text));
             let query_match = matches.next().expect("predicate matches the error node");
-            let node = query_match.captures.first().expect("error capture").node;
+            let node = query_match.captures().first().expect("error capture").node;
             assert_eq!(node.start_byte(), range.start_byte);
             assert!(!source.is_char_boundary(node.start_byte()));
             assert_eq!(
@@ -341,6 +341,59 @@ fn test_syntax_map_languages_match_layers_for_range(cx: &mut App) {
             .iter()
             .any(|language_name| language_name == "Rust")
     );
+}
+
+#[gpui::test]
+fn test_contains_wrap_characters(cx: &mut App) {
+    let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+    let markdown = markdown_lang();
+    registry.add(markdown.clone());
+    registry.add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "Ruby".into(),
+            matcher: (LanguageMatcher {
+                path_suffixes: vec!["rb".into()],
+                ..Default::default()
+            })
+            .into(),
+            wrap_characters: Some(crate::WrapCharactersConfig {
+                start_prefix: "<".into(),
+                start_suffix: ">".into(),
+                end_prefix: "</".into(),
+                end_suffix: ">".into(),
+            }),
+            ..Default::default()
+        },
+        Some(tree_sitter_ruby::LANGUAGE.into()),
+    )));
+
+    let mut buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        r#"
+            This is a code block:
+
+            ```txt
+            a = 1
+            ```
+        "#
+        .unindent(),
+    );
+
+    let mut syntax_map = SyntaxMap::new(&buffer);
+    syntax_map.set_language_registry(registry);
+    syntax_map.reparse(markdown.clone(), &buffer);
+    assert!(!syntax_map.contains_wrap_characters());
+
+    buffer.edit([(range_for_text(&buffer, "txt"), "rb")]);
+    syntax_map.interpolate(&buffer);
+    syntax_map.reparse(markdown.clone(), &buffer);
+    assert!(syntax_map.contains_wrap_characters());
+
+    buffer.edit([(range_for_text(&buffer, "rb"), "txt")]);
+    syntax_map.interpolate(&buffer);
+    syntax_map.reparse(markdown, &buffer);
+    assert!(!syntax_map.contains_wrap_characters());
 }
 
 #[gpui::test]
@@ -1345,6 +1398,40 @@ fn test_injection_grouped_by_host(cx: &mut App) {
                 &["INSERT INTO tbl VALUES ('", "')"],
             ],
         ),
+        (
+            indoc! {r#"
+                class Queries:
+                    # sql
+                    FIRST = "SELECT first FROM tbl"
+                    # sql
+                    SECOND = "SELECT second FROM tbl"
+            "#},
+            &[&["SELECT first FROM tbl"], &["SELECT second FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                def query():
+                    # sql
+                    cmd = "SELECT col1 FROM tbl"
+            "#},
+            &[&["SELECT col1 FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                if condition:
+                    # sql
+                    cmd = "SELECT col1 FROM tbl"
+            "#},
+            &[&["SELECT col1 FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                class Queries:
+                    # not sql
+                    FIRST = "SELECT first FROM tbl"
+            "#},
+            &[],
+        ),
     ];
 
     let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
@@ -1383,6 +1470,34 @@ fn test_injection_grouped_by_host(cx: &mut App) {
 
         assert_eq!(sql_layers, *expected_layers, "buffer text:\n{text}");
     }
+}
+
+#[gpui::test]
+fn test_max_start_depth_does_not_carry_over_to_later_queries(cx: &mut App) {
+    fn highlights_query(grammar: &Grammar) -> Option<&Query> {
+        grammar
+            .highlights_config
+            .as_ref()
+            .map(|config| &config.query)
+    }
+
+    let (buffer, syntax_map) = test_edit_sequence("Rust", &["fn a() { b(c); }"], cx);
+    let capture_count = || {
+        syntax_map
+            .captures(0..buffer.len(), &buffer, highlights_query)
+            .count()
+    };
+
+    let expected_capture_count = capture_count();
+    assert!(expected_capture_count > 0);
+
+    drop(syntax_map.matches_with_options(
+        0..buffer.len(),
+        &buffer,
+        TreeSitterOptions::max_start_depth(1),
+        highlights_query,
+    ));
+    assert_eq!(capture_count(), expected_capture_count);
 }
 
 #[gpui::test]

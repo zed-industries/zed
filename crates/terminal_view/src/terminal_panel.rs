@@ -38,7 +38,6 @@ use workspace::{
 };
 
 use anyhow::{Result, anyhow};
-use zed_actions::assistant::InlineAssist;
 
 const TERMINAL_PANEL_KEY: &str = "TerminalPanel";
 
@@ -85,7 +84,6 @@ pub struct TerminalPanel {
     restoring: bool,
     _restoration: Task<()>,
     deferred_tasks: HashMap<TaskId, Task<()>>,
-    assistant_enabled: bool,
     active: bool,
 }
 
@@ -105,18 +103,10 @@ impl TerminalPanel {
             restoring: false,
             _restoration: Task::ready(()),
             deferred_tasks: HashMap::default(),
-            assistant_enabled: false,
             active: false,
         };
         terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
         terminal_panel
-    }
-
-    pub fn set_assistant_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.assistant_enabled = enabled;
-        for pane in self.center.panes() {
-            self.apply_tab_bar_buttons(pane, cx);
-        }
     }
 
     pub(crate) fn apply_tab_bar_buttons(
@@ -124,7 +114,6 @@ impl TerminalPanel {
         terminal_pane: &Entity<Pane>,
         cx: &mut Context<Self>,
     ) {
-        let assistant_enabled = self.assistant_enabled;
         terminal_pane.update(cx, |pane, cx| {
             pane.set_render_tab_bar_buttons(cx, move |pane, window, cx| {
                 let split_context = pane
@@ -172,11 +161,6 @@ impl TerminalPanel {
                                 Some(menu)
                             }),
                     )
-                    .when(assistant_enabled, |this| {
-                        this.when_some(split_context.clone(), |this, focus_handle| {
-                            this.child(InlineAssistTabBarButton { focus_handle })
-                        })
-                    })
                     .child(
                         PopoverMenu::new("terminal-pane-tab-bar-split")
                             .trigger_with_tooltip(
@@ -434,10 +418,22 @@ impl TerminalPanel {
     ) {
         match event {
             pane::Event::ActivateItem { .. } => self.serialize(cx),
-            pane::Event::RemovedItem { .. } => self.serialize(cx),
+            pane::Event::RemovedItem { item } => {
+                // The workspace only emits item events for its center panes, so
+                // forward them for the terminal panel's panes too, letting
+                // listeners like the tab switcher see terminals being closed.
+                if let Some(workspace) = self.workspace.upgrade() {
+                    workspace.update(cx, |_, cx| {
+                        cx.emit(workspace::Event::ItemRemoved {
+                            item_id: item.item_id(),
+                        })
+                    });
+                }
+                self.serialize(cx);
+            }
             pane::Event::Remove { focus_on_pane } => {
                 let pane_count_before_removal = self.center.panes().len();
-                let _removal_result = self.center.remove(pane, cx);
+                let _removal_result = self.center.remove(pane);
                 if pane_count_before_removal == 1 {
                     self.center.first_pane().update(cx, |pane, cx| {
                         pane.set_zoomed(false, cx);
@@ -470,7 +466,10 @@ impl TerminalPanel {
             pane::Event::AddItem { item } => {
                 if let Some(workspace) = self.workspace.upgrade() {
                     workspace.update(cx, |workspace, cx| {
-                        item.added_to_pane(workspace, pane.clone(), window, cx)
+                        item.added_to_pane(workspace, pane.clone(), window, cx);
+                        cx.emit(workspace::Event::ItemAdded {
+                            item: item.boxed_clone(),
+                        });
                     })
                 }
                 self.serialize(cx);
@@ -487,7 +486,7 @@ impl TerminalPanel {
                             };
                             panel
                                 .update_in(cx, |panel, window, cx| {
-                                    panel.center.split(&pane, &new_pane, direction, cx);
+                                    panel.center.split(&pane, &new_pane, direction);
                                     window.focus(&new_pane.focus_handle(cx), cx);
                                 })
                                 .ok();
@@ -511,7 +510,7 @@ impl TerminalPanel {
                         new_pane.update(cx, |pane, cx| {
                             pane.add_item(item, true, true, None, window, cx);
                         });
-                        self.center.split(&pane, &new_pane, direction, cx);
+                        self.center.split(&pane, &new_pane, direction);
                         window.focus(&new_pane.focus_handle(cx), cx);
                     }
                 };
@@ -1202,10 +1201,6 @@ impl TerminalPanel {
         self.active_pane.read(cx).items_len() == 0 && self.pending_terminals_to_add == 0
     }
 
-    pub fn assistant_enabled(&self) -> bool {
-        self.assistant_enabled
-    }
-
     /// Returns all panes in the terminal panel.
     pub fn panes(&self) -> Vec<&Entity<Pane>> {
         self.center.panes()
@@ -1223,10 +1218,9 @@ impl TerminalPanel {
                         .read(cx)
                         .terminal()
                         .read(cx)
-                        .last_content
-                        .selection_text
-                        .clone()
+                        .selection_text()
                         .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
                 })
             })
             .collect()
@@ -1264,7 +1258,7 @@ impl TerminalPanel {
             .find_pane_in_direction(&self.active_pane, direction, cx)
             .cloned()
         {
-            self.center.swap(&self.active_pane, &to, cx);
+            self.center.swap(&self.active_pane, &to);
             cx.notify();
         }
     }
@@ -1272,7 +1266,7 @@ impl TerminalPanel {
     fn move_pane_to_border(&mut self, direction: SplitDirection, cx: &mut Context<Self>) {
         if self
             .center
-            .move_to_border(&self.active_pane, direction, cx)
+            .move_to_border(&self.active_pane, direction)
             .unwrap()
         {
             cx.notify();
@@ -1324,7 +1318,6 @@ pub fn new_terminal_pane(
             cx,
         );
         pane.set_zoomed(zoomed, cx);
-        pane.set_can_navigate(false, cx);
         pane.display_nav_history_buttons(None);
         pane.set_should_display_tab_bar(|_, _| true);
         pane.set_zoom_out_on_close(false);
@@ -1592,7 +1585,6 @@ impl Render for TerminalPanel {
                                                 &terminal_panel.active_pane,
                                                 &new_pane,
                                                 SplitDirection::Right,
-                                                cx,
                                             );
                                             let new_pane = new_pane.read(cx);
                                             window.focus(&new_pane.focus_handle(cx), cx);
@@ -1850,39 +1842,17 @@ impl workspace::TerminalProvider for TerminalProvider {
     }
 }
 
-#[derive(IntoElement)]
-struct InlineAssistTabBarButton {
-    focus_handle: FocusHandle,
-}
-
-impl RenderOnce for InlineAssistTabBarButton {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let focus_handle = self.focus_handle;
-        IconButton::new("terminal_inline_assistant", IconName::ZedAssistant)
-            .icon_size(IconSize::Small)
-            .on_click({
-                let focus_handle = focus_handle.clone();
-                move |_, window, cx| {
-                    focus_handle.dispatch_action(&InlineAssist::default(), window, cx);
-                }
-            })
-            .tooltip(move |_window, cx| {
-                Tooltip::for_action_in("Inline Assist", &InlineAssist::default(), &focus_handle, cx)
-            })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::num::NonZero;
+    use std::{cell::RefCell, num::NonZero, rc::Rc};
 
     use super::*;
     use crate::persistence::{SerializedPane, SerializedPaneGroup};
-    use gpui::{Modifiers, TestAppContext, UpdateGlobal as _, VisualTestContext};
+    use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
     use pretty_assertions::assert_eq;
     use project::FakeFs;
     use settings::SettingsStore;
-    use workspace::{MultiWorkspace, WorkspaceId};
+    use workspace::{MultiWorkspace, SaveIntent, WorkspaceId};
 
     #[test]
     fn test_prepare_empty_task() {
@@ -2829,47 +2799,6 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    async fn test_inline_assist_tooltip_shows_keybinding_of_active_terminal(
-        cx: &mut TestAppContext,
-    ) {
-        cx.executor().allow_parking();
-        init_test(cx);
-
-        cx.update(|cx| {
-            cx.bind_keys([gpui::KeyBinding::new(
-                "ctrl-enter",
-                InlineAssist::default(),
-                Some("Terminal"),
-            )])
-        });
-
-        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
-        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
-
-        terminal_panel.update(cx, |panel, cx| panel.set_assistant_enabled(true, cx));
-        terminal_panel
-            .update_in(cx, |panel, window, cx| {
-                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
-            })
-            .await
-            .unwrap();
-        cx.run_until_parked();
-
-        let button_bounds = cx
-            .debug_bounds("ICON-ZedAssistant")
-            .expect("inline assist button should be rendered in the terminal tab bar");
-        cx.simulate_mouse_move(button_bounds.center(), None, Modifiers::default());
-
-        cx.executor().advance_clock(Duration::from_millis(600));
-        cx.run_until_parked();
-
-        assert!(
-            cx.debug_bounds("KEY_BINDING-enter").is_some(),
-            "tooltip should show the InlineAssist keybinding resolved in the terminal's context"
-        );
-    }
-
     // On Windows `echo` is a shell builtin rather than an executable, so spawning it directly fails.
     fn echo_task() -> SpawnInTerminal {
         let (command, args) = if cfg!(windows) {
@@ -2903,6 +2832,69 @@ mod tests {
             .expect("Failed to initialize workspace with terminal panel");
 
         (window_handle, terminal_panel)
+    }
+
+    #[gpui::test]
+    async fn test_panel_terminals_emit_workspace_item_events(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .expect("Failed to read workspace");
+
+        let added_items = Rc::new(RefCell::new(Vec::new()));
+        let removed_items = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let added_items = added_items.clone();
+            let removed_items = removed_items.clone();
+            cx.subscribe(
+                &workspace,
+                move |_, event: &workspace::Event, _| match event {
+                    workspace::Event::ItemAdded { item } => {
+                        added_items.borrow_mut().push(item.item_id())
+                    }
+                    workspace::Event::ItemRemoved { item_id } => {
+                        removed_items.borrow_mut().push(*item_id)
+                    }
+                    _ => {}
+                },
+            )
+        });
+
+        for _ in 0..2 {
+            window_handle
+                .update(cx, |_, window, cx| {
+                    terminal_panel.update(cx, |panel, cx| {
+                        panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+                    })
+                })
+                .expect("Failed to update workspace")
+                .await
+                .expect("Failed to create panel terminal");
+        }
+        cx.run_until_parked();
+
+        let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+        let item_ids = pane.read_with(cx, |pane, _| {
+            pane.items().map(|item| item.item_id()).collect::<Vec<_>>()
+        });
+        assert_eq!(item_ids.len(), 2);
+        assert_eq!(*added_items.borrow(), item_ids);
+
+        window_handle
+            .update(cx, |_, window, cx| {
+                pane.update(cx, |pane, cx| {
+                    pane.close_item_by_id(item_ids[0], SaveIntent::Skip, window, cx)
+                })
+            })
+            .expect("Failed to update workspace")
+            .await
+            .expect("Failed to close panel terminal");
+        cx.run_until_parked();
+
+        assert_eq!(*removed_items.borrow(), vec![item_ids[0]]);
     }
 
     #[gpui::test]

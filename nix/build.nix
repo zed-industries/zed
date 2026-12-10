@@ -4,7 +4,7 @@
   lib,
   stdenv,
 
-  apple-sdk_15,
+  apple-sdk_26,
   darwin,
   darwinMinVersionHook,
 
@@ -79,10 +79,6 @@ let
     in
     builtins.elem firstComp topLevelIncludes;
 
-  corgiPatches = builtins.path {
-    path = ../tooling/corgi/patches;
-    name = "corgi-patches";
-  };
   craneLib = crane.overrideToolchain rustToolchain;
   gpu-lib = if withGLES then libglvnd else vulkan-loader;
   commonArgs =
@@ -206,8 +202,8 @@ let
         libxrandr
       ]
       ++ lib.optionals stdenv'.hostPlatform.isDarwin [
-        apple-sdk_15
-        (darwinMinVersionHook "10.15")
+        apple-sdk_26
+        (darwinMinVersionHook "12.0")
       ];
 
       cargoExtraArgs = "-p zed -p cli --locked --features=gpui_platform/runtime_shaders";
@@ -320,21 +316,7 @@ let
             drv;
       };
     };
-  cargoArtifacts = craneLib.buildDepsOnly (
-    builtins.removeAttrs commonArgs [ "src" ]
-    // {
-      dummySrc = craneLib.mkDummySrc {
-        inherit (commonArgs) src cargoLock;
-        # `scratch` is a local dependency of `cxx-build`, so its API is needed
-        # while Crane builds third-party dependencies.
-        extraDummyScript = ''
-          rm -rf $out/tooling/corgi/patches
-          mkdir -p $out/tooling/corgi
-          cp --recursive ${corgiPatches} $out/tooling/corgi/patches
-        '';
-      };
-    }
-  );
+  cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 in
 craneLib.buildPackage (
   lib.recursiveUpdate commonArgs {

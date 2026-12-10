@@ -67,6 +67,7 @@ impl Drop for SyntaxSnapshot {
                 last_layer_range: Anchor::min_min_range_for_buffer(BufferId::new(1).unwrap()),
                 last_layer_language: Default::default(),
                 contains_unknown_injections: Default::default(),
+                contains_wrap_characters: Default::default(),
             }),
         ));
     }
@@ -264,6 +265,7 @@ struct SyntaxLayerSummary {
     last_layer_range: Range<Anchor>,
     last_layer_language: Option<LanguageId>,
     contains_unknown_injections: bool,
+    contains_wrap_characters: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1188,6 +1190,11 @@ impl SyntaxSnapshot {
         self.layers.summary().contains_unknown_injections
     }
 
+    /// Whether the language of any parsed layer has wrap characters.
+    pub fn contains_wrap_characters(&self) -> bool {
+        self.layers.summary().contains_wrap_characters
+    }
+
     pub fn language_registry_version(&self) -> usize {
         self.language_registry_version
     }
@@ -1466,7 +1473,7 @@ impl<'a> SyntaxMapMatches<'a> {
 
 impl SyntaxMapCapturesLayer<'_> {
     fn advance(&mut self) {
-        self.next_capture = self.captures.next().map(|(mat, ix)| mat.captures[*ix]);
+        self.next_capture = self.captures.next().map(|(mat, ix)| mat.captures()[*ix]);
     }
 
     fn sort_key(&self) -> (usize, Reverse<usize>, usize) {
@@ -1487,7 +1494,7 @@ impl SyntaxMapMatchesLayer<'_> {
                     continue;
                 }
                 self.next_captures.clear();
-                self.next_captures.extend_from_slice(mat.captures);
+                self.next_captures.extend_from_slice(mat.captures());
                 self.next_pattern_index = mat.pattern_index;
                 self.has_next = true;
                 return;
@@ -1546,7 +1553,7 @@ fn has_parent(args: &[QueryPredicateArg], mat: &QueryMatch) -> bool {
         return false;
     };
 
-    let Some(capture) = mat.captures.iter().find(|c| c.index == *capture_ix) else {
+    let Some(capture) = mat.captures().iter().find(|c| c.index == *capture_ix) else {
         return false;
     };
 
@@ -2002,7 +2009,7 @@ impl<'a> SyntaxLayer<'a> {
         let mut smallest_match: Option<(u32, Range<usize>)> = None;
         let mut matches = query_cursor.matches(&config.query, self.node(), text);
         while let Some(mat) = matches.next() {
-            for capture in mat.captures {
+            for capture in mat.captures() {
                 let Some(override_entry) = config.values.get(&capture.index) else {
                     continue;
                 };
@@ -2156,6 +2163,7 @@ impl sum_tree::Summary for SyntaxLayerSummary {
                 ..Anchor::max_for_buffer(buffer.remote_id()),
             last_layer_language: None,
             contains_unknown_injections: false,
+            contains_wrap_characters: false,
         }
     }
 
@@ -2174,6 +2182,7 @@ impl sum_tree::Summary for SyntaxLayerSummary {
         self.last_layer_range = other.last_layer_range.clone();
         self.last_layer_language = other.last_layer_language;
         self.contains_unknown_injections |= other.contains_unknown_injections;
+        self.contains_wrap_characters |= other.contains_wrap_characters;
     }
 }
 
@@ -2223,6 +2232,11 @@ impl sum_tree::Item for SyntaxLayerEntry {
             last_layer_range: self.range.clone(),
             last_layer_language: self.content.language_id(),
             contains_unknown_injections: matches!(self.content, SyntaxLayerContent::Pending { .. }),
+            contains_wrap_characters: matches!(
+                &self.content,
+                SyntaxLayerContent::Parsed { language, .. }
+                    if language.config.wrap_characters.is_some()
+            ),
         }
     }
 }
@@ -2274,6 +2288,7 @@ impl Drop for QueryCursorHandle {
         cursor.set_point_range(Point::zero().to_ts_point()..Point::MAX.to_ts_point());
         cursor.set_containing_byte_range(0..usize::MAX);
         cursor.set_containing_point_range(Point::zero().to_ts_point()..Point::MAX.to_ts_point());
+        cursor.set_max_start_depth(None);
         QUERY_CURSORS.lock().push(cursor)
     }
 }

@@ -32,6 +32,7 @@ self-hosted-runner:
     - namespace-profile-8x32-ubuntu-2004-arm-m4
     # Namespace mac
     - namespace-profile-mac-large
+    - namespace-profile-mac-large-xcode26
     - namespace-profile-mac-small
     # Self Hosted Runners
     - self-mini-macos
@@ -45,6 +46,6 @@ self-hosted-runner:
 # unknown bug in actionlint where parsing of `runs-on: [ ]`
 # breaks something else. (yuck)
 paths:
-  .github/workflows/{ci,release_nightly}.yml:
+  .github/workflows/release_nightly.yml:
     ignore:
       - "shellcheck"
