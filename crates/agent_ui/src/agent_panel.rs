@@ -9745,6 +9745,149 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_add_git_diff_selection_to_thread(cx: &mut TestAppContext) {
+        use buffer_diff::BufferDiff;
+        use editor::{SplittableEditor, ToggleSplitDiff};
+        use language::{Buffer, Capability};
+        use multi_buffer::{MultiBuffer, PathKey};
+        use settings::DiffViewStyle;
+        use text::Point;
+
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let (workspace, message_editor) = panel.read_with(&cx, |panel, cx| {
+            let conversation = panel
+                .active_conversation_view()
+                .expect("active conversation");
+            let thread = conversation
+                .read(cx)
+                .active_thread()
+                .expect("active thread");
+            (
+                panel.workspace.upgrade().expect("workspace must exist"),
+                thread.read(cx).message_editor.clone(),
+            )
+        });
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                    settings.editor.minimum_split_diff_width = Some(0.);
+                });
+            });
+        });
+        let diff_editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let workspace_handle = cx.entity();
+            let project = workspace.project().clone();
+            let buffer = cx.new(|cx| Buffer::local("new text\n", cx));
+            let diff = cx.new(|cx| {
+                BufferDiff::new_with_base_text("old text\n", &buffer.read(cx).text_snapshot(), cx)
+            });
+            let multibuffer = cx.new(|cx| {
+                let mut multibuffer = MultiBuffer::without_headers(Capability::ReadWrite);
+                multibuffer.set_all_diff_hunks_expanded(cx);
+                multibuffer
+            });
+            let editor = cx.new(|cx| {
+                SplittableEditor::new(
+                    DiffViewStyle::Split,
+                    multibuffer,
+                    project,
+                    workspace_handle,
+                    window,
+                    cx,
+                )
+            });
+            editor.update(cx, |editor, cx| {
+                editor.update_excerpts_for_path(
+                    PathKey::sorted(0),
+                    buffer,
+                    [Point::new(0, 0)..Point::new(1, 0)],
+                    0,
+                    diff,
+                    cx,
+                );
+            });
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            editor
+        });
+        cx.run_until_parked();
+
+        let (left, right) = diff_editor.read_with(&cx, |editor, _| {
+            (
+                editor
+                    .lhs_editor()
+                    .expect("split diff has a left editor")
+                    .clone(),
+                editor.rhs_editor().clone(),
+            )
+        });
+        for (editor, unify, range, expected) in [
+            (
+                &right,
+                false,
+                Point::new(0, 0)..Point::new(0, 3),
+                &["new"][..],
+            ),
+            (
+                &left,
+                false,
+                Point::new(0, 0)..Point::new(0, 3),
+                &["old"][..],
+            ),
+            (
+                &right,
+                true,
+                Point::new(0, 0)..Point::new(0, 3),
+                &["old"][..],
+            ),
+            (
+                &right,
+                false,
+                Point::new(0, 0)..Point::new(1, 3),
+                &["old text\n", "new"][..],
+            ),
+        ] {
+            if unify {
+                diff_editor.update_in(&mut cx, |editor, window, cx| {
+                    editor.toggle_split(&ToggleSplitDiff, window, cx);
+                });
+            }
+            message_editor.update_in(&mut cx, |editor, window, cx| editor.clear(window, cx));
+            cx.focus(editor);
+            editor.update_in(&mut cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([range]);
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+            });
+            cx.run_until_parked();
+
+            let (contents, _) = message_editor
+                .update(&mut cx, |editor, cx| editor.contents(true, cx))
+                .await
+                .expect("selection must resolve");
+            let selections = contents
+                .iter()
+                .filter_map(|block| match block {
+                    acp_v2::ContentBlock::Resource(resource) => match &resource.resource {
+                        acp_v2::EmbeddedResourceResource::TextResourceContents(content) => {
+                            Some(content.text.as_str())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(selections, expected);
+        }
+    }
+
+    #[gpui::test]
     async fn test_loading_selection_survives_draft_retention(cx: &mut TestAppContext) {
         assert_loading_selection_removal(cx, false).await;
     }

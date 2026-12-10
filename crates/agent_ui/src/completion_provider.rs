@@ -10,13 +10,16 @@ use crate::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
 use acp_thread::MentionUri;
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Result;
-use editor::{CompletionProvider, Editor, code_context_menus::COMPLETION_MENU_MAX_WIDTH};
+use editor::{
+    CompletionProvider, Editor, SplittableEditor, code_context_menus::COMPLETION_MENU_MAX_WIDTH,
+};
 use fuzzy::{PathMatch, StringMatch, StringMatchCandidate};
 use gpui::{
     App, BackgroundExecutor, Entity, Focusable, Hsla, SharedString, Task, WeakEntity, Window,
 };
 use language::{Buffer, CodeLabel, CodeLabelBuilder, HighlightId};
 use lsp::CompletionContext;
+use multi_buffer::MultiBufferRow;
 use ordered_float::OrderedFloat;
 use project::lsp_store::{CompletionDocumentation, SymbolLocation};
 use project::{
@@ -35,7 +38,7 @@ use util::ResultExt as _;
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
 use util::truncate_and_remove_front;
-use workspace::Workspace;
+use workspace::{ItemHandle, Workspace};
 
 use crate::AgentPanel;
 use crate::mention_set::MentionSet;
@@ -88,7 +91,7 @@ impl AgentContextSource {
         }
 
         if let Some(active_item) = workspace.active_item(cx) {
-            if let Some(editor) = active_item.act_as::<Editor>(cx) {
+            if let Some(editor) = context_editor(active_item.as_ref(), cx) {
                 if editor.focus_handle(cx).is_focused(window) {
                     return Some(Self::Editor(editor.downgrade()));
                 }
@@ -110,7 +113,7 @@ impl AgentContextSource {
 
     pub(crate) fn from_active(workspace: &Workspace, cx: &App) -> Option<Self> {
         if let Some(active_item) = workspace.active_item(cx) {
-            if let Some(editor) = active_item.act_as::<Editor>(cx) {
+            if let Some(editor) = context_editor(active_item.as_ref(), cx) {
                 return Some(Self::Editor(editor.downgrade()));
             } else if let Some(terminal_view) = active_item.act_as::<TerminalView>(cx) {
                 return Some(Self::TerminalView(terminal_view.downgrade()));
@@ -129,6 +132,13 @@ impl AgentContextSource {
             Self::TerminalPanel => terminal_panel_dock_is_open(workspace, cx),
         }
     }
+}
+
+fn context_editor(item: &dyn ItemHandle, cx: &App) -> Option<Entity<Editor>> {
+    item.to_searchable_item_handle(cx)
+        .and_then(|item| item.to_any_view().downcast::<SplittableEditor>().ok())
+        .map(|editor| editor.read(cx).focused_editor().clone())
+        .or_else(|| item.act_as::<Editor>(cx))
 }
 
 fn terminal_panel_dock_is_open(workspace: &Workspace, cx: &App) -> bool {
@@ -2348,47 +2358,67 @@ fn editor_selection_ranges(
         let mut seen_current_line_rows = collections::HashSet::default();
         let mut results = Vec::new();
 
-        for s in selections {
-            if s.is_empty() {
+        for selection in selections {
+            let range = if selection.is_empty() {
+                let row = selection.start.row;
                 if !include_current_line
-                    || non_empty_rows.contains(&s.start.row)
-                    || !seen_current_line_rows.insert(s.start.row)
+                    || non_empty_rows.contains(&row)
+                    || !seen_current_line_rows.insert(row)
                 {
                     continue;
                 }
-                let Some((buffer, anchor)) = multi_buffer.text_anchor_for_position(s.start, cx)
-                else {
-                    continue;
-                };
-                let buffer_snapshot = buffer.read(cx).snapshot();
-                let row = anchor.to_point(&buffer_snapshot).row;
-                let line_start = text::Point::new(row, 0);
-                let line_end = text::Point::new(row, buffer_snapshot.line_len(row));
-                let start = buffer_snapshot.anchor_after(line_start);
-                let end = buffer_snapshot.anchor_before(line_end);
-                if start.to_offset(&buffer_snapshot) == end.to_offset(&buffer_snapshot) {
-                    continue;
-                }
-                results.push((buffer, start..end));
+                Point::new(row, 0)
+                    ..Point::new(row, multi_buffer_snapshot.line_len(MultiBufferRow(row)))
             } else {
-                let mb_start = multi_buffer_snapshot.anchor_after(s.start);
-                let mb_end = multi_buffer_snapshot.anchor_before(s.end);
-                let Some((start_buffer, start)) =
-                    multi_buffer.text_anchor_for_position(mb_start, cx)
-                else {
-                    continue;
-                };
-                let Some((end_buffer, end)) = multi_buffer.text_anchor_for_position(mb_end, cx)
-                else {
-                    continue;
-                };
-                if start_buffer != end_buffer {
-                    continue;
-                }
-                let buffer_snapshot = start_buffer.read(cx).snapshot();
-                if start.to_offset(&buffer_snapshot) == end.to_offset(&buffer_snapshot) {
-                    continue;
-                }
+                selection.range()
+            };
+            if range.is_empty() {
+                continue;
+            }
+
+            let mut buffer_ranges =
+                multi_buffer_snapshot.range_to_buffer_ranges_with_deleted_hunks(range.clone());
+            if buffer_ranges.any(|(_, _, deleted_hunk)| deleted_hunk.is_some()) {
+                // A deleted hunk's offsets refer to the base version of the file.
+                results.extend(
+                    multi_buffer_snapshot
+                        .range_to_buffer_ranges_with_deleted_hunks(range)
+                        .filter_map(|(snapshot, range, deleted_hunk)| {
+                            if range.is_empty() {
+                                return None;
+                            }
+                            let buffer = if let Some(anchor) = deleted_hunk {
+                                let (anchor, _) =
+                                    multi_buffer_snapshot.anchor_to_buffer_anchor(anchor)?;
+                                let diff = multi_buffer.diff_for(anchor.buffer_id)?;
+                                diff.read(cx).base_text_buffer().clone()
+                            } else {
+                                multi_buffer.buffer(snapshot.remote_id())?
+                            };
+                            Some((
+                                buffer,
+                                snapshot.anchor_after(range.start)
+                                    ..snapshot.anchor_before(range.end),
+                            ))
+                        }),
+                );
+                continue;
+            }
+
+            let Some((start_buffer, start)) = multi_buffer
+                .text_anchor_for_position(multi_buffer_snapshot.anchor_after(range.start), cx)
+            else {
+                continue;
+            };
+            let Some((end_buffer, end)) = multi_buffer
+                .text_anchor_for_position(multi_buffer_snapshot.anchor_before(range.end), cx)
+            else {
+                continue;
+            };
+            let buffer_snapshot = start_buffer.read(cx).snapshot();
+            if start_buffer == end_buffer
+                && start.to_offset(&buffer_snapshot) < end.to_offset(&buffer_snapshot)
+            {
                 results.push((start_buffer, start..end));
             }
         }
