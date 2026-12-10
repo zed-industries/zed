@@ -99,6 +99,44 @@ mod conflict_set_tests {
     }
 
     #[test]
+    fn test_parse_conflicts_with_empty_sides() {
+        let test_content = r#"
+            <<<<<<< HEAD
+            =======
+            their version
+            >>>>>>> branch
+            <<<<<<< HEAD
+            our version
+            =======
+            >>>>>>> branch
+        "#
+        .unindent();
+
+        let mut buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), test_content);
+        let conflict_snapshot = ConflictSet::parse(&buffer.snapshot());
+        assert_eq!(conflict_snapshot.conflicts.len(), 2);
+
+        for conflict in conflict_snapshot.conflicts.iter() {
+            for side in [&conflict.ours, &conflict.theirs] {
+                assert!(side.start.cmp(&side.end, &buffer).is_le(), "{side:?}");
+            }
+        }
+        assert_eq!(
+            conflict_snapshot.conflicts[0].ours.to_point(&buffer),
+            Point::new(1, 0)..Point::new(1, 0)
+        );
+        assert_eq!(
+            conflict_snapshot.conflicts[1].theirs.to_point(&buffer),
+            Point::new(7, 0)..Point::new(7, 0)
+        );
+
+        // Text typed into an empty side becomes part of that side.
+        let ours = conflict_snapshot.conflicts[0].ours.clone();
+        buffer.edit([(Point::new(1, 0)..Point::new(1, 0), "resolution\n")]);
+        assert_eq!(ours.to_point(&buffer), Point::new(1, 0)..Point::new(2, 0));
+    }
+
+    #[test]
     fn test_nested_conflict_markers() {
         // Create a buffer with nested conflict markers
         let test_content = r#"
@@ -1252,14 +1290,75 @@ mod git_worktrees {
 
     #[test]
     fn test_worktree_directory_uses_remote_path_style() {
-        let work_dir = Path::new("/home/user/dev/lsp-tests");
-
-        let directory =
-            worktrees_directory_for_repo(work_dir, "../worktrees", PathStyle::Unix).unwrap();
+        // Unix remote
+        let anchor = Path::new("/home/user/dev/lsp-tests");
 
         assert_eq!(
-            directory,
+            worktrees_directory_for_repo(anchor, "../worktrees", PathStyle::Unix).unwrap(),
             PathBuf::from("/home/user/dev/worktrees/lsp-tests")
+        );
+
+        // Windows remote: the anchor intentionally mixes `/` and `\` separators.
+        let anchor = Path::new(r"C:\Users/user/dev\lsp-tests");
+
+        assert_eq!(
+            worktrees_directory_for_repo(anchor, "../worktrees", PathStyle::Windows).unwrap(),
+            PathBuf::from(r"C:\Users\user\dev\worktrees\lsp-tests")
+        );
+
+        assert_eq!(
+            worktrees_directory_for_repo(anchor, ".git\\zed-worktrees", PathStyle::Windows)
+                .unwrap(),
+            PathBuf::from(r"C:\Users\user\dev\lsp-tests\.git\zed-worktrees")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_new_worktree_paths_use_bare_repository_identity(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/zed"),
+            json!({
+                ".bare": {
+                    "worktrees": {
+                        "main": {
+                            "commondir": "../..",
+                        },
+                    },
+                },
+                "main": {
+                    ".git": "gitdir: /zed/.bare/worktrees/main",
+                    "file.txt": "content",
+                },
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/zed/main").as_ref()], cx).await;
+        cx.executor().run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project.repositories(cx).values().next().unwrap().clone()
+        });
+        let default_path = repository.read_with(cx, |repository, _| {
+            repository
+                .path_for_new_linked_worktree("plum-warbler", "../worktrees")
+                .unwrap()
+        });
+        let repository_relative_path = repository.read_with(cx, |repository, _| {
+            repository
+                .path_for_new_linked_worktree("plum-warbler", "worktrees")
+                .unwrap()
+        });
+
+        assert_eq!(
+            default_path,
+            PathBuf::from(path!("/worktrees/zed/plum-warbler/zed"))
+        );
+        assert_eq!(
+            repository_relative_path,
+            PathBuf::from(path!("/zed/worktrees/plum-warbler/zed"))
         );
     }
 
@@ -1388,6 +1487,87 @@ mod git_worktrees {
         let worktree_parent = PathBuf::from(path!("/worktrees/root/feature/nested"));
         let worktree_intermediate_parent = PathBuf::from(path!("/worktrees/root/feature"));
         let worktree_base = PathBuf::from(path!("/worktrees/root"));
+
+        cx.update(|cx| {
+            repository.update(cx, |repository, _| {
+                repository.create_worktree(
+                    git::repository::CreateWorktreeTarget::NewBranch {
+                        branch_name: "feature/nested".to_string(),
+                        base_sha: Some("abc123".to_string()),
+                    },
+                    worktree_path.clone(),
+                )
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(Fs::is_dir(fs.as_ref(), &worktree_path).await);
+        assert!(Fs::is_dir(fs.as_ref(), &worktree_parent).await);
+        assert!(Fs::is_dir(fs.as_ref(), &worktree_intermediate_parent).await);
+        assert!(Fs::is_dir(fs.as_ref(), &worktree_base).await);
+
+        cx.update(|cx| {
+            repository.update(cx, |repository, _| {
+                repository.remove_worktree(worktree_path.clone(), false)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        cx.executor().run_until_parked();
+
+        assert!(!Fs::is_dir(fs.as_ref(), &worktree_path).await);
+        assert!(!Fs::is_dir(fs.as_ref(), &worktree_parent).await);
+        assert!(!Fs::is_dir(fs.as_ref(), &worktree_intermediate_parent).await);
+        assert!(Fs::is_dir(fs.as_ref(), &worktree_base).await);
+    }
+
+    #[gpui::test]
+    async fn test_remove_worktree_uses_bare_repository_identity_for_managed_parent_directories(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/zed"),
+            json!({
+                ".bare": {
+                    "worktrees": {
+                        "main": {
+                            "commondir": "../..",
+                        },
+                    },
+                },
+                "main": {
+                    ".git": "gitdir: /zed/.bare/worktrees/main",
+                    "file.txt": "content",
+                },
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/zed/main").as_ref()], cx).await;
+        cx.executor().run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project.repositories(cx).values().next().unwrap().clone()
+        });
+        let worktree_path = repository.read_with(cx, |repository, _| {
+            repository
+                .path_for_new_linked_worktree("feature/nested", "../worktrees")
+                .unwrap()
+        });
+        let worktree_parent = PathBuf::from(path!("/worktrees/zed/feature/nested"));
+        let worktree_intermediate_parent = PathBuf::from(path!("/worktrees/zed/feature"));
+        let worktree_base = PathBuf::from(path!("/worktrees/zed"));
+
+        assert_eq!(
+            worktree_path,
+            PathBuf::from(path!("/worktrees/zed/feature/nested/zed"))
+        );
 
         cx.update(|cx| {
             repository.update(cx, |repository, _| {
@@ -1637,6 +1817,7 @@ mod trust_tests {
 mod resolve_worktree_tests {
     use fs::FakeFs;
     use gpui::TestAppContext;
+    use path::PathStyle;
     use project::{
         git_store::resolve_git_worktree_to_main_repo, linked_worktree_short_name,
         repo_identity_path,
@@ -1761,7 +1942,24 @@ mod resolve_worktree_tests {
         ];
         for (common_dir, expected) in examples {
             assert_eq!(
-                repo_identity_path(Path::new(common_dir)),
+                repo_identity_path(Path::new(common_dir), PathStyle::local()),
+                Path::new(expected),
+                "identity path for common_dir {common_dir:?} should be {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_windows_remote_identity_path() {
+        let examples = [
+            (r"C:\Users\zed\.git", r"C:\Users\zed"),
+            (r"C:\Users\project\.bare", r"C:\Users\project"),
+            (r"C:\Users\zed.git", r"C:\Users\zed.git"),
+            (r"C:\Users\zed", r"C:\Users\zed"),
+        ];
+        for (common_dir, expected) in examples {
+            assert_eq!(
+                repo_identity_path(Path::new(common_dir), PathStyle::Windows),
                 Path::new(expected),
                 "identity path for common_dir {common_dir:?} should be {expected:?}"
             );
@@ -1774,20 +1972,40 @@ mod resolve_worktree_tests {
             (
                 "/home/bob/zed",
                 "/home/bob/worktrees/olivetti/zed",
+                PathStyle::Unix,
                 Some("olivetti".into()),
             ),
-            ("/home/bob/zed", "/home/bob/zed2", Some("zed2".into())),
+            (
+                "/home/bob/zed",
+                "/home/bob/zed2",
+                PathStyle::Unix,
+                Some("zed2".into()),
+            ),
             (
                 "/home/bob/zed",
                 "/home/bob/worktrees/zed/selectric",
+                PathStyle::Unix,
                 Some("selectric".into()),
             ),
-            ("/home/bob/zed", "/home/bob/zed", None),
+            ("/home/bob/zed", "/home/bob/zed", PathStyle::Unix, None),
+            (
+                r"C:\Users\bob\dev\zed",
+                r"C:\Users\bob\dev\worktrees\zed\olivetti\zed",
+                PathStyle::Windows,
+                Some("olivetti".into()),
+            ),
+            (
+                r"C:\Users\bob\dev\zed",
+                r"C:\Users\bob\dev\zed2",
+                PathStyle::Windows,
+                Some("zed2".into()),
+            ),
         ];
-        for (main_worktree_path, linked_worktree_path, expected) in examples {
+        for (main_worktree_path, linked_worktree_path, path_style, expected) in examples {
             let short_name = linked_worktree_short_name(
                 Path::new(main_worktree_path),
                 Path::new(linked_worktree_path),
+                path_style,
             );
             assert_eq!(
                 short_name, expected,
@@ -1795,16 +2013,137 @@ mod resolve_worktree_tests {
             );
         }
     }
+
+    #[test]
+    fn test_delta_checkout_short_name() {
+        let examples = [
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                false,
+                "/home/bob/zed/.delta/worktrees/olivetti/zed",
+                "olivetti",
+            ),
+            (
+                "/data/repositories/1/clones/olivetti/zed.git",
+                false,
+                "/data/repositories/1/worktrees/olivetti/zed",
+                "olivetti",
+            ),
+            (
+                "/storage/clones/olivetti/My_Project.git",
+                false,
+                "/storage/worktrees/olivetti/My_Project",
+                "olivetti",
+            ),
+            (
+                "/home/runner/.delta/clones/zed.git",
+                false,
+                "/home/runner/zed",
+                "clones/zed",
+            ),
+            (
+                "/home/runner/.delta/clones/zed-2.git",
+                false,
+                "/home/runner/zed-2",
+                "clones/zed-2",
+            ),
+            (
+                "/mounts/olivetti/zed.git",
+                false,
+                "/mounts/olivetti/zed",
+                "olivetti",
+            ),
+            (
+                "/storage/clones/olivetti/zed.git",
+                false,
+                "/storage/worktrees/olivetti/zed/crates/gpui",
+                "olivetti",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                false,
+                "/home/bob/zed/.delta/worktrees/review-olivetti/zed",
+                "olivetti/zed",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/lettera/zed.git",
+                false,
+                "/home/bob/zed/.delta/worktrees/review-lettera/zed",
+                "lettera/zed",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                true,
+                "/tmp/review/zed",
+                "olivetti/zed/review/zed",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                true,
+                "/tmp/other/zed",
+                "olivetti/zed/other/zed",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                true,
+                "/tmp/feature",
+                "olivetti/zed/feature",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/lettera/zed.git",
+                true,
+                "/tmp/review/zed",
+                "lettera/zed/review/zed",
+            ),
+            (
+                "/home/bob/zed/.delta/clones/olivetti/zed.git",
+                true,
+                "/checkouts/olivetti/zed.git",
+                "olivetti/zed/olivetti/zed.git",
+            ),
+            (
+                "/storage/clones/olivetti/repo.git",
+                false,
+                "/storage/worktrees/olivetti/repo",
+                "olivetti",
+            ),
+            (
+                "/storage/clones/olivetti/repo-2.git",
+                false,
+                "/storage/worktrees/olivetti/repo-2",
+                "olivetti/repo-2",
+            ),
+        ];
+        let short_names = examples.map(|(clone_path, is_linked_worktree, folder_path, _)| {
+            project::delta_checkout_short_name(
+                &project::DeltaClone {
+                    path: PathBuf::from(clone_path),
+                    is_linked_worktree,
+                    checkout_path: Some(PathBuf::from(folder_path)),
+                },
+                Path::new(folder_path),
+                PathStyle::Unix,
+            )
+        });
+
+        assert_eq!(
+            short_names,
+            examples.map(|(_, _, _, short_name)| Some(short_name.into()))
+        );
+    }
 }
 
 mod repository_activation_tests {
     use std::{
+        cell::RefCell,
         path::{Path, PathBuf},
+        rc::Rc,
         sync::Arc,
     };
 
     use fs::{FakeFs, Fs, RemoveOptions};
     use gpui::{BorrowAppContext, Entity, TestAppContext};
+    use project::git_store::GitStoreEvent;
     use serde_json::json;
     use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
     use util::{
@@ -2187,6 +2526,77 @@ mod repository_activation_tests {
         cx.executor().run_until_parked();
 
         assert_repositories(&project, cx, &[path!("/root/nested/repo")], &[]);
+    }
+
+    #[gpui::test]
+    async fn test_removing_worktree_emits_repository_removed(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "first": { ".git": {}, "a.txt": "" },
+                "second": { ".git": {}, "b.txt": "" },
+            }),
+        )
+        .await;
+        let project = Project::test(
+            fs.clone(),
+            [
+                path!("/root/first").as_ref(),
+                path!("/root/second").as_ref(),
+            ],
+            cx,
+        )
+        .await;
+        cx.executor().run_until_parked();
+        assert_repositories(
+            &project,
+            cx,
+            &[path!("/root/first"), path!("/root/second")],
+            &[],
+        );
+
+        let (second_worktree_id, second_repository_id) = project.read_with(cx, |project, cx| {
+            let worktree_id = project
+                .worktrees(cx)
+                .find(|worktree| {
+                    worktree.read(cx).abs_path().as_ref() == Path::new(path!("/root/second"))
+                })
+                .map(|worktree| worktree.read(cx).id())
+                .expect("second worktree should exist");
+            let repository_id = project
+                .repositories(cx)
+                .values()
+                .find(|repository| {
+                    repository.read(cx).work_directory_abs_path.as_ref()
+                        == Path::new(path!("/root/second"))
+                })
+                .map(|repository| repository.read(cx).id)
+                .expect("second repository should exist");
+            (worktree_id, repository_id)
+        });
+
+        let removed_repository_ids = Rc::new(RefCell::new(Vec::new()));
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let _subscription = cx.update({
+            let removed_repository_ids = removed_repository_ids.clone();
+            |cx| {
+                cx.subscribe(&git_store, move |_, event, _| {
+                    if let GitStoreEvent::RepositoryRemoved(id) = event {
+                        removed_repository_ids.borrow_mut().push(*id);
+                    }
+                })
+            }
+        });
+
+        project.update(cx, |project, cx| {
+            project.remove_worktree(second_worktree_id, cx);
+        });
+        cx.executor().run_until_parked();
+
+        assert_repositories(&project, cx, &[path!("/root/first")], &[]);
+        assert_eq!(*removed_repository_ids.borrow(), vec![second_repository_id]);
     }
 
     #[gpui::test]

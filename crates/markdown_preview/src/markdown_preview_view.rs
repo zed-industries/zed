@@ -1,6 +1,7 @@
 use std::any::TypeId;
 use std::borrow::Cow;
 use std::cmp::min;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,17 +11,19 @@ use anyhow::{Context as _, Result};
 use editor::items::open_resolved_target;
 use editor::scroll::Autoscroll;
 use editor::{
-    Editor, EditorEvent, EditorSettingsScrollbarProxy, MultiBufferOffset, SelectionEffects,
+    Editor, EditorEvent, EditorSettingsScrollbarProxy, MAX_TAB_TITLE_LEN, MultiBufferOffset,
+    SelectionEffects,
 };
 use gpui::{
-    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, ImageSource,
-    InteractiveElement, IntoElement, IsZero, Pixels, Render, Resource, RetainAllImageCache,
-    ScrollHandle, SharedString, SharedUri, Subscription, Task, WeakEntity, Window, point, px,
+    Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, Pixels, Render,
+    Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription, Task,
+    WeakEntity, Window, point, px,
 };
 use language::{Buffer, LanguageRegistry};
 use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
-    MarkdownOptions, MarkdownStyle,
+    MarkdownOptions, MarkdownStyle, filter_non_rendered_matches,
 };
 use project::search::SearchQuery;
 use project::{Project, ProjectPath, image_store};
@@ -37,13 +40,17 @@ use util::{
     paths::{PathStyle, PathWithPosition},
     rel_path::RelPath,
 };
-use workspace::item::{Item, ItemBufferKind, ItemHandle, SaveOptions, SerializableItem};
+use workspace::item::{
+    Item, ItemBufferKind, ItemHandle, SaveOptions, SerializableItem, TabContentParams,
+};
 use workspace::notifications::{NotifyResultExt, NotifyTaskExt};
 use workspace::path_link::{PathMatching, resolve_open_target};
 use workspace::searchable::{
     Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
 };
-use workspace::{ItemId, Pane, SaveIntent, Workspace, WorkspaceId, delete_unloaded_items};
+use workspace::{
+    ItemId, ItemNavHistory, Pane, SaveIntent, Workspace, WorkspaceId, delete_unloaded_items,
+};
 use zed_actions::{DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFontSize};
 
 use crate::markdown_preview_settings::MarkdownPreviewSettings;
@@ -55,8 +62,15 @@ use crate::{ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp,
 
 const REPARSE_DEBOUNCE: Duration = Duration::from_millis(200);
 
+fn reset_persisted_font_size(settings: &mut settings::SettingsContent) {
+    if let Some(markdown_preview) = settings.markdown_preview.as_mut() {
+        markdown_preview.font_size = None;
+    }
+}
+
 pub struct MarkdownPreviewView {
     workspace: WeakEntity<Workspace>,
+    self_handle: WeakEntity<Self>,
     active_editor: Option<EditorState>,
     focus_handle: FocusHandle,
     markdown: Entity<Markdown>,
@@ -68,6 +82,10 @@ pub struct MarkdownPreviewView {
     pending_update_task: Option<Task<Result<()>>>,
     hovered_url: Option<SharedString>,
     mode: MarkdownPreviewMode,
+    /// Search results depend on the parsed markdown, which lags behind the source while a
+    /// background parse is in flight. Tracked so matches can be invalidated once it lands.
+    markdown_parse_pending: bool,
+    nav_history: Option<ItemNavHistory>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,6 +117,11 @@ struct EditorState {
     _subscription: Subscription,
 }
 
+#[derive(Default)]
+struct SuppressedAutoPreviews(HashSet<EntityId>);
+
+impl Global for SuppressedAutoPreviews {}
+
 #[derive(Clone, Copy, Debug)]
 pub enum MarkdownPreviewEvent {
     SourceEditorChanged,
@@ -111,10 +134,75 @@ enum PreviewLinkTarget {
 }
 
 impl MarkdownPreviewView {
-    pub fn register(workspace: &mut Workspace, _window: &mut Window, _cx: &mut Context<Workspace>) {
+    pub fn register(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+        cx.default_global::<SuppressedAutoPreviews>();
+        let workspace_entity = cx.entity();
+        cx.subscribe_in(
+            &workspace_entity,
+            window,
+            |workspace, _, event: &workspace::Event, window, cx| {
+                let workspace::Event::ItemAdded { item } = event else {
+                    return;
+                };
+                if cx
+                    .global_mut::<SuppressedAutoPreviews>()
+                    .0
+                    .contains(&item.item_id())
+                {
+                    return;
+                }
+                if !MarkdownPreviewSettings::get_global(cx).open_markdown_files_in_preview
+                    || workspace.is_restoring()
+                {
+                    return;
+                }
+                let Some(editor) = item.downcast::<Editor>() else {
+                    return;
+                };
+                if !Self::is_markdown_editor(workspace, &editor, cx) {
+                    return;
+                }
+                let Some(pane) = workspace.pane_for_item_id(item.item_id()) else {
+                    return;
+                };
+                let replaces_editor = !item.is_dirty(cx);
+                let replaces_temporary_editor =
+                    replaces_editor && pane.read(cx).is_active_preview_item(item.item_id());
+                let activate = workspace.active_pane() == &pane
+                    && pane
+                        .read(cx)
+                        .active_item()
+                        .is_some_and(|active_item| active_item.item_id() == item.item_id());
+                let focus = editor.focus_handle(cx).contains_focused(window, cx);
+                let preview = Self::activate_or_add_preview(
+                    workspace,
+                    editor,
+                    pane.clone(),
+                    activate,
+                    focus,
+                    window,
+                    cx,
+                );
+                if !replaces_editor {
+                    return;
+                }
+                pane.update(cx, |pane, cx| {
+                    if replaces_temporary_editor {
+                        pane.replace_preview_item_id(preview.entity_id(), window, cx);
+                    } else {
+                        pane.remove_item(item.item_id(), false, false, window, cx);
+                    }
+                });
+            },
+        )
+        .detach();
+
         workspace.register_action(move |workspace, _: &OpenPreview, window, cx| {
-            if let Some(editor) = Self::resolve_active_item_as_markdown_editor(workspace, cx) {
-                let pane = workspace.active_pane().clone();
+            if let Some(item) = workspace.item_for_action(window, cx)
+                && let Some(editor) = item.act_as::<Editor>(cx)
+                && Self::is_markdown_file(&editor, cx)
+                && let Some(pane) = workspace.pane_for_item_id(item.item_id())
+            {
                 Self::open_preview_in_pane(workspace, editor, pane, window, cx);
             }
         });
@@ -159,7 +247,7 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::activate_or_add_preview(workspace, editor, pane, true, window, cx);
+        Self::activate_or_add_preview(workspace, editor, pane, true, true, window, cx);
     }
 
     pub fn open_preview_to_the_side_of_pane(
@@ -170,7 +258,15 @@ impl MarkdownPreviewView {
         cx: &mut Context<Workspace>,
     ) {
         let target_pane = workspace.adjacent_pane_of(&origin_pane, window, cx);
-        Self::activate_or_add_preview(workspace, editor.clone(), target_pane, false, window, cx);
+        Self::activate_or_add_preview(
+            workspace,
+            editor.clone(),
+            target_pane,
+            false,
+            false,
+            window,
+            cx,
+        );
         editor.focus_handle(cx).focus(window, cx);
     }
 
@@ -178,42 +274,46 @@ impl MarkdownPreviewView {
         workspace: &mut Workspace,
         editor: Entity<Editor>,
         pane: Entity<Pane>,
+        activate: bool,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Workspace>,
-    ) {
-        let existing_view_idx =
+    ) -> Entity<MarkdownPreviewView> {
+        let existing_view =
             Self::find_existing_independent_preview_item_idx(pane.read(cx), &editor, cx);
-        if let Some(existing_view_idx) = existing_view_idx {
+        let view = if let Some((existing_view, existing_view_idx)) = existing_view {
             pane.update(cx, |pane, cx| {
-                pane.activate_item(existing_view_idx, focus, focus, window, cx);
+                pane.activate_item(existing_view_idx, activate, focus, window, cx);
             });
+            existing_view
         } else {
             let view = Self::create_markdown_view(workspace, editor, window, cx);
             pane.update(cx, |pane, cx| {
-                pane.add_item(Box::new(view), focus, focus, None, window, cx)
+                pane.add_item(Box::new(view.clone()), activate, focus, None, window, cx)
             });
-        }
+            view
+        };
         cx.notify();
+        view
     }
 
     fn find_existing_independent_preview_item_idx(
         pane: &Pane,
         editor: &Entity<Editor>,
         cx: &App,
-    ) -> Option<usize> {
+    ) -> Option<(Entity<MarkdownPreviewView>, usize)> {
         let target_buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
-        pane.items_of_type::<MarkdownPreviewView>()
-            .find(|view| {
-                // Only look for independent (Default mode) previews, not Follow previews.
-                // Match by buffer entity rather than editor entity so the lookup survives
-                // workspace restoration, where the preview's bound editor may differ from
-                // the editor the user is currently invoking the action on even though both
-                // wrap the same source buffer.
-                view.read(cx).mode == MarkdownPreviewMode::Default
-                    && view.read(cx).is_previewing(&target_buffer, cx)
-            })
-            .and_then(|view| pane.index_for_item(&view))
+        let view = pane.items_of_type::<MarkdownPreviewView>().find(|view| {
+            // Only look for independent (Default mode) previews, not Follow previews.
+            // Match by buffer entity rather than editor entity so the lookup survives
+            // workspace restoration, where the preview's bound editor may differ from
+            // the editor the user is currently invoking the action on even though both
+            // wrap the same source buffer.
+            view.read(cx).mode == MarkdownPreviewMode::Default
+                && view.read(cx).is_previewing(&target_buffer, cx)
+        })?;
+        let index = pane.index_for_item(&view)?;
+        Some((view, index))
     }
 
     fn is_previewing(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
@@ -307,10 +407,16 @@ impl MarkdownPreviewView {
                 active_editor: None,
                 focus_handle: cx.focus_handle(),
                 workspace: workspace.clone(),
+                self_handle: cx.weak_entity(),
                 _markdown_subscription: cx.observe(
                     &markdown,
-                    |this: &mut Self, _: Entity<Markdown>, cx| {
+                    |this: &mut Self, markdown: Entity<Markdown>, cx| {
                         this.sync_active_root_block(cx);
+                        let is_parsing = markdown.read(cx).is_parsing();
+                        if this.markdown_parse_pending && !is_parsing {
+                            cx.emit(SearchEvent::MatchesInvalidated);
+                        }
+                        this.markdown_parse_pending = is_parsing;
                     },
                 ),
                 markdown,
@@ -321,6 +427,8 @@ impl MarkdownPreviewView {
                 pending_update_task: None,
                 hovered_url: None,
                 mode,
+                markdown_parse_pending: false,
+                nav_history: None,
             };
 
             this.set_editor(active_editor, window, cx);
@@ -424,6 +532,24 @@ impl MarkdownPreviewView {
         false
     }
 
+    fn is_markdown_editor(workspace: &Workspace, editor: &Entity<Editor>, cx: &App) -> bool {
+        let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
+            return false;
+        };
+        let buffer = buffer.read(cx);
+        if let Some(language) = buffer.language() {
+            return language.name() == "Markdown";
+        }
+        let Some(file) = buffer.file() else {
+            return false;
+        };
+        let languages = workspace.project().read(cx).languages().clone();
+        let Some(markdown) = languages.available_language_for_name("Markdown") else {
+            return false;
+        };
+        languages.language_for_file(file, None, cx) == Some(markdown.id())
+    }
+
     fn set_editor(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(active) = &self.active_editor
             && active.editor == editor
@@ -457,11 +583,8 @@ impl MarkdownPreviewView {
                                 (index, focused)
                             });
                         if let Some(selection_start) = selection_start {
-                            this.sync_preview_to_source_index(
-                                selection_start,
-                                editor_is_focused,
-                                cx,
-                            );
+                            let reveal = editor_is_focused || this.focus_handle.is_focused(window);
+                            this.sync_preview_to_source_index(selection_start, reveal, cx);
                             cx.notify();
                         }
                     }
@@ -587,6 +710,7 @@ impl MarkdownPreviewView {
                     view.markdown.update(cx, |markdown, cx| {
                         markdown.reset(contents, cx);
                     });
+                    view.markdown_parse_pending = view.markdown.read(cx).is_parsing();
                     view.sync_preview_to_source_index(selection_start, should_reveal_selection, cx);
                     cx.emit(SearchEvent::MatchesInvalidated);
                 }
@@ -748,7 +872,7 @@ impl MarkdownPreviewView {
             };
             update_settings_file(fs, cx, move |settings, cx| {
                 let size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx) + delta;
-                settings.theme.markdown_preview_font_size =
+                settings.markdown_preview.get_or_insert_default().font_size =
                     Some(f32::from(theme_settings::clamp_font_size(size)).into());
             });
         } else {
@@ -770,7 +894,7 @@ impl MarkdownPreviewView {
                 return;
             };
             update_settings_file(fs, cx, move |settings, _| {
-                settings.theme.markdown_preview_font_size = None;
+                reset_persisted_font_size(settings);
             });
         } else {
             theme_settings::reset_markdown_preview_font_size(cx);
@@ -911,32 +1035,59 @@ impl MarkdownPreviewView {
 
         window.defer(cx, move |window, cx| {
             workspace.update(cx, |workspace, cx| {
+                let Some(pane) = workspace.pane_for_item_id(preview_id) else {
+                    return;
+                };
                 if !workspace.activate_item(&editor, true, true, window, cx) {
-                    workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+                    let editor_entity_id = editor.entity_id();
+                    // Re-adding the source emits `ItemAdded`; suppress its automatic preview for the editor's lifetime.
+                    cx.global_mut::<SuppressedAutoPreviews>()
+                        .0
+                        .insert(editor_entity_id);
+
+                    App::observe_release(cx, &editor, move |_, cx| {
+                        cx.global_mut::<SuppressedAutoPreviews>()
+                            .0
+                            .remove(&editor_entity_id);
+                    })
+                    .detach();
+
+                    workspace.add_item(
+                        pane.clone(),
+                        Box::new(editor),
+                        None,
+                        true,
+                        true,
+                        window,
+                        cx,
+                    );
                 }
 
-                if let Some(pane) = workspace.pane_for_item_id(preview_id) {
-                    pane.update(cx, |pane, cx| {
-                        pane.close_item_by_id(preview_id, SaveIntent::Skip, window, cx)
-                    })
-                    .detach_and_log_err(cx);
-                }
+                pane.update(cx, |pane, cx| {
+                    pane.close_item_by_id(preview_id, SaveIntent::Skip, window, cx)
+                })
+                .detach_and_log_err(cx);
             });
         });
     }
 
-    /// Returns the theme chosen in `markdown_preview_theme`, or `None` if the
-    /// user hasn't set one or it can't be resolved.
-    fn resolve_preview_theme(&self, cx: &App) -> Option<Arc<Theme>> {
+    /// Returns the theme chosen in `markdown_preview.theme`, or falls back to
+    /// the active theme when unset or missing.
+    fn resolve_preview_theme(&self, cx: &App) -> Arc<Theme> {
         let theme_settings = ThemeSettings::get_global(cx);
-        let theme_selection = theme_settings.markdown_preview_theme.as_ref()?;
-        let theme_name = theme_selection.name(SystemAppearance::global(cx).0);
-        ThemeRegistry::global(cx).get(&theme_name.0).ok()
+        theme_settings
+            .markdown_preview_theme
+            .as_ref()
+            .and_then(|theme_selection| {
+                let theme_name = theme_selection.name(SystemAppearance::global(cx).0);
+                ThemeRegistry::global(cx).get(&theme_name.0).ok()
+            })
+            .unwrap_or_else(|| cx.theme().clone())
     }
 
     fn render_markdown_element(
         &self,
-        preview_theme: &Option<Arc<Theme>>,
+        theme: &Arc<Theme>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> MarkdownElement {
@@ -958,19 +1109,11 @@ impl MarkdownPreviewView {
             project = Some(project_entity);
         }
 
-        let markdown_style = if let Some(theme) = preview_theme {
-            MarkdownStyle::themed_with_overrides(
-                MarkdownFont::Preview,
-                theme.colors(),
-                theme.syntax(),
-                window,
-                cx,
-            )
-        } else {
-            MarkdownStyle::themed(MarkdownFont::Preview, window, cx)
-        };
+        let markdown_style =
+            MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, theme, window, cx);
 
         let mut markdown_element = MarkdownElement::new(self.markdown.clone(), markdown_style)
+            .input_focus_handle(self.focus_handle.clone())
             .code_block_renderer(CodeBlockRenderer::Default {
                 copy_button_visibility: CopyButtonVisibility::VisibleOnHover,
                 wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
@@ -1109,7 +1252,7 @@ fn handle_url_click(
     if path_part.is_empty() {
         if let Some(fragment) = fragment {
             let view = view.clone();
-            let slug = SharedString::from(fragment.to_string());
+            let slug = SharedString::from(fragment);
             window.defer(cx, move |window, cx| {
                 if let Some(view) = view.upgrade() {
                     let markdown = view.read(cx).markdown.clone();
@@ -1138,8 +1281,8 @@ fn handle_url_click(
         }
     } else {
         open_preview_url(
-            SharedString::from(path_part.to_string()),
-            fragment.map(|fragment| SharedString::from(fragment.to_string())),
+            SharedString::from(path_part),
+            fragment.map(SharedString::from),
             base_directory,
             Some(view.clone()),
             workspace,
@@ -1433,11 +1576,16 @@ fn resolve_preview_image(
 
     let path = if let (Some(stripped), Some(root)) = (workspace_relative_path, workspace_directory)
     {
-        client_path_style.join_path(root, stripped).ok()?
-    } else if client_path_style.is_absolute(&decoded) {
+        // A second leading separator leaves a rooted path, which would replace
+        // the workspace root when joined.
+        if client_path_style.has_root(Path::new(stripped)) {
+            return None;
+        }
+        client_path_style.normalize_lexically(client_path_style.join(root, stripped))
+    } else if client_path_style.has_root(Path::new(&decoded)) {
         PathBuf::from(decoded)
     } else {
-        client_path_style.join_path(base_directory?, decoded).ok()?
+        client_path_style.normalize_lexically(client_path_style.join(base_directory?, decoded))
     };
 
     path.exists()
@@ -1456,7 +1604,7 @@ fn resolve_project_path_for_preview_image(
         .worktree_for_id(source_project_path.worktree_id, cx)?;
     let path_style = worktree.read(cx).path_style();
 
-    if workspace_relative_path.is_none() && path_style.is_absolute(decoded_path) {
+    if workspace_relative_path.is_none() && path_style.is_absolute(Path::new(decoded_path)) {
         return project
             .read(cx)
             .project_path_for_absolute_path(Path::new(decoded_path), cx);
@@ -1469,8 +1617,7 @@ fn resolve_project_path_for_preview_image(
             .into_owned()
     } else {
         let joined_path = path_style
-            .join_path(source_directory.as_std_path(), decoded_path)
-            .ok()?;
+            .normalize_lexically(path_style.join(source_directory.as_std_path(), decoded_path));
         RelPath::new(&joined_path, path_style).ok()?.into_owned()
     };
 
@@ -1513,19 +1660,102 @@ impl Item for MarkdownPreviewView {
         Some(Icon::new(IconName::FileDoc))
     }
 
-    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
+    fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
+        let preview = self.self_handle.clone();
+        let editor = self
+            .active_editor
+            .as_ref()
+            .map(|editor_state| editor_state.editor.read(cx));
+        let max_title_len = params.max_title_len.unwrap_or(MAX_TAB_TITLE_LEN);
+
+        // Like editor tabs, the title is only the file name, since `tab_content_text` can be a
+        // full path for files outside the project. The directories needed to tell apart files
+        // with the same name are shown in the description.
+        let title = match editor {
+            Some(editor) if params.truncate_title_middle => format!("Preview {}", editor.title(cx)),
+            Some(editor) => format!(
+                "Preview {}",
+                util::truncate_and_trailoff(&editor.title(cx), max_title_len)
+            ),
+            None => "Markdown Preview".to_string(),
+        };
+        let description = editor
+            .zip(params.detail)
+            .and_then(|(editor, detail)| editor.tab_description(detail, cx))
+            .map(|description| util::truncate_and_trailoff(&description, max_title_len));
+
+        h_flex()
+            .gap_1()
+            .when(!params.selected, |tab| tab.track_focus(&self.focus_handle))
+            .when(params.truncate_title_middle, |this| {
+                this.w_full().min_w_0().overflow_hidden()
+            })
+            .on_action(move |action: &CloseAndReturnToEditor, window, cx| {
+                preview
+                    .update(cx, |preview, cx| {
+                        preview.close_and_return_to_editor(action, window, cx);
+                    })
+                    .ok();
+            })
+            .child(
+                Label::new(title)
+                    .single_line()
+                    .color(params.text_color())
+                    .when(params.truncate_title_middle, |this| {
+                        this.truncate_middle().flex_1()
+                    }),
+            )
+            .when_some(description, |this, description| {
+                this.child(
+                    Label::new(description)
+                        .single_line()
+                        .size(LabelSize::XSmall)
+                        .when(params.truncate_title_middle, |this| {
+                            this.truncate_start().flex_shrink()
+                        })
+                        .color(Color::Muted),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn tab_content_text(&self, detail: usize, cx: &App) -> SharedString {
         self.active_editor
             .as_ref()
             .map(|editor_state| {
-                let buffer = editor_state.editor.read(cx).buffer().read(cx);
-                let title = buffer.title(cx);
-                format!("Preview {}", title).into()
+                let title = editor_state.editor.read(cx).tab_content_text(detail, cx);
+                format!("Preview {title}").into()
             })
             .unwrap_or_else(|| SharedString::from("Markdown Preview"))
     }
 
+    // Save As writes the source file, so suggest its name rather than the tab text, which can be a
+    // full path for files outside the project.
+    fn suggested_filename(&self, cx: &App) -> SharedString {
+        self.active_editor
+            .as_ref()
+            .map(|editor_state| editor_state.editor.read(cx).suggested_filename(cx))
+            .unwrap_or_else(|| SharedString::from("Markdown Preview"))
+    }
+
+    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
+        self.active_editor
+            .as_ref()?
+            .editor
+            .read(cx)
+            .tab_tooltip_text(cx)
+    }
+
     fn telemetry_event_text(&self) -> Option<&'static str> {
         Some("Markdown Preview Opened")
+    }
+
+    fn tab_extra_context_menu_actions(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Vec<(SharedString, Box<dyn Action>)> {
+        vec![("Show Source".into(), Box::new(CloseAndReturnToEditor))]
     }
 
     fn added_to_workspace(
@@ -1624,15 +1854,60 @@ impl Item for MarkdownPreviewView {
     ) -> Option<Box<dyn SearchableItemHandle>> {
         Some(Box::new(handle.clone()))
     }
+
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn clone_on_split(
+        &self,
+        _workspace_id: Option<WorkspaceId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>>
+    where
+        Self: Sized,
+    {
+        let Some(active_editor) = self.active_editor.as_ref() else {
+            return Task::ready(None);
+        };
+
+        let Some(project) = active_editor.editor.read(cx).project() else {
+            return Task::ready(None);
+        };
+
+        let language_registry = project.read(cx).languages().clone();
+
+        Task::ready(Some(MarkdownPreviewView::new(
+            MarkdownPreviewMode::Default,
+            active_editor.editor.clone(),
+            self.workspace.clone(),
+            language_registry,
+            window,
+            cx,
+        )))
+    }
+
+    fn set_nav_history(
+        &mut self,
+        history: ItemNavHistory,
+        _window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.nav_history = Some(history);
+    }
+
+    fn deactivated(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(nav_history) = self.nav_history.as_mut() {
+            nav_history.push::<()>(None, None, cx);
+        }
+    }
 }
 
 impl Render for MarkdownPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let preview_theme = self.resolve_preview_theme(cx);
-        let bg_color = preview_theme
-            .as_ref()
-            .map(|theme| theme.colors().editor_background)
-            .unwrap_or_else(|| cx.theme().colors().editor_background);
+        let theme = self.resolve_preview_theme(cx);
+        let bg_color = theme.colors().editor_background;
         let preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
         let hovered_url = self.hovered_url.clone();
         div()
@@ -1672,8 +1947,7 @@ impl Render for MarkdownPreviewView {
                         .restrict_scroll_to_axis()
                         .p_4()
                         .child({
-                            let markdown_element =
-                                self.render_markdown_element(&preview_theme, window, cx);
+                            let markdown_element = self.render_markdown_element(&theme, window, cx);
                             let markdown = self.markdown.clone();
                             let max_width = MarkdownPreviewSettings::get_global(cx).max_width;
                             let content = right_click_menu("markdown-preview-context-menu")
@@ -1869,8 +2143,12 @@ impl SearchableItem for MarkdownPreviewView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Vec<Self::Match>> {
-        let source = self.markdown.read(cx).source().to_string();
-        cx.background_spawn(async move { query.search_str(&source) })
+        let markdown = self.markdown.read(cx);
+        let source = markdown.source().to_string();
+        let non_rendered_ranges = markdown.non_rendered_source_ranges();
+        cx.background_spawn(async move {
+            filter_non_rendered_matches(query.search_str(&source), &non_rendered_ranges)
+        })
     }
 
     fn active_match_index(
@@ -1967,7 +2245,6 @@ impl SerializableItem for MarkdownPreviewView {
         workspace: &mut Workspace,
         item_id: ItemId,
         _closing: bool,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
         let workspace_id = workspace.database_id()?;
@@ -2060,9 +2337,12 @@ mod tests {
     use crate::markdown_preview_view::resolve_project_path_for_preview_image;
     use buffer_diff::BufferDiff;
     use editor::Editor;
+    use editor::items::open_resolved_target;
     use fs::FakeFs;
+    use gpui::UpdateGlobal as _;
     use gpui::{
-        App, AppContext as _, Entity, Focusable as _, Modifiers, TestAppContext, WindowHandle, px,
+        App, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, MouseDownEvent,
+        MouseUpEvent, TestAppContext, VisualTestContext, WindowHandle, px,
     };
     use language::{Buffer, DiskState, Point};
     use project::{Project, ProjectPath};
@@ -2071,15 +2351,164 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use util::path;
-    use util::paths::PathStyle;
+    use util::paths::{PathStyle, PathWithPosition};
     use util::rel_path::{RelPath, rel_path};
     use util::test::TempTree;
-    use workspace::item::SerializableItem;
+    use workspace::SplitDirection;
+    use workspace::item::{Item, ItemHandle, SerializableItem};
+    use workspace::path_link::{OpenTarget, OpenTargetFoundBy};
     use workspace::{
-        AppState, ItemId, MultiWorkspace, SaveIntent, Workspace, WorkspaceId, open_paths,
+        AppState, ItemId, MultiWorkspace, OpenOptions, OpenVisible, Pane, SaveIntent, Workspace,
+        WorkspaceId, open_paths,
     };
 
-    use super::{MarkdownPreviewView, open_preview_url};
+    use super::{MarkdownPreviewView, open_preview_url, reset_persisted_font_size};
+
+    #[gpui::test]
+    async fn preview_tab_tooltip_matches_source_file_path(cx: &mut TestAppContext) {
+        let (project, _, multi_workspace) = markdown_workspace(
+            cx,
+            json!({
+                "docs": {
+                    "guide.md": "# Guide"
+                }
+            }),
+            false,
+        )
+        .await;
+        let source_item =
+            open_project_file(cx, &project, &multi_workspace, "docs/guide.md", None, true).await;
+        let source_editor = cx.update(|cx| source_item.act_as::<Editor>(cx).unwrap());
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+
+        let source_tooltip = source_editor.read_with(cx, |editor, cx| editor.tab_tooltip_text(cx));
+        assert!(source_tooltip.is_some());
+        assert_eq!(
+            preview.read_with(cx, |preview, cx| preview.tab_tooltip_text(cx)),
+            source_tooltip
+        );
+    }
+
+    #[gpui::test]
+    async fn preview_tabs_for_files_with_the_same_name_show_their_directory(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, _, multi_workspace) = markdown_workspace(
+            cx,
+            json!({
+                "docs": { "README.md": "# Docs\n" },
+                "guide": { "README.md": "# Guide\n" },
+            }),
+            false,
+        )
+        .await;
+        open_project_file(cx, &project, &multi_workspace, "docs/README.md", None, true).await;
+        let docs_preview = open_preview_for_active_editor(cx, &multi_workspace);
+        open_project_file(
+            cx,
+            &project,
+            &multi_workspace,
+            "guide/README.md",
+            None,
+            true,
+        )
+        .await;
+        open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        assert_eq!(
+            docs_preview.read_with(cx, |preview, cx| preview.tab_content_text(0, cx)),
+            "Preview README.md"
+        );
+
+        let mut preview_titles = multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                let items = multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .active_pane()
+                    .read(cx)
+                    .items()
+                    .map(|item| item.boxed_clone())
+                    .collect::<Vec<_>>();
+                let details = workspace::tab_details(&items, window, cx);
+                items
+                    .iter()
+                    .zip(details)
+                    .filter(|(item, _)| item.downcast::<MarkdownPreviewView>().is_some())
+                    .map(|(item, detail)| item.tab_content_text(detail, cx).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        preview_titles.sort();
+
+        assert_eq!(
+            preview_titles,
+            [
+                format!("Preview {}", path!("docs/README.md")),
+                format!("Preview {}", path!("guide/README.md")),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn preview_suggests_source_file_name_for_file_outside_the_project(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace, multi_workspace) = markdown_workspace(cx, json!({}), false).await;
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree(path!("/outside"), json!({ "README.md": "# Readme\n" }))
+            .await;
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_abs_path(
+                        PathBuf::from(path!("/outside/README.md")),
+                        OpenOptions {
+                            visible: Some(OpenVisible::None),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+
+        assert_eq!(
+            preview.read_with(cx, |preview, cx| preview.suggested_filename(cx)),
+            "README.md"
+        );
+    }
+
+    #[gpui::test]
+    fn resetting_persisted_font_size_preserves_unrelated_settings(cx: &mut App) {
+        let settings_store = settings::SettingsStore::test(cx);
+        cx.set_global(settings_store);
+        let without_markdown_preview = "{\n  \"buffer_font_size\": 14\n}\n".to_string();
+        assert_eq!(
+            cx.global::<settings::SettingsStore>()
+                .new_text_for_update(without_markdown_preview.clone(), reset_persisted_font_size)
+                .unwrap(),
+            without_markdown_preview
+        );
+
+        let updated = cx
+            .global::<settings::SettingsStore>()
+            .new_text_for_update(
+                r#"{"markdown_preview":{"font_size":18,"open_markdown_files_in_preview":true}}"#
+                    .into(),
+                reset_persisted_font_size,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&updated).unwrap(),
+            json!({"markdown_preview": {"open_markdown_files_in_preview": true}})
+        );
+    }
 
     #[gpui::test]
     fn resolves_workspace_absolute_preview_image_path_and_rejects_missing(cx: &mut App) {
@@ -2114,6 +2543,21 @@ mod tests {
             cx,
         );
         assert!(missing.is_none());
+
+        let outside_tree = TempTree::new(json!({ "outside.svg": "mock data" }));
+        let outside_image = outside_tree.path().join("outside.svg");
+        for workspace_root_prefix in ["/", "\\"] {
+            let outside_workspace = resolve_preview_image(
+                &format!("{workspace_root_prefix}{}", outside_image.display()),
+                Some(&base_directory),
+                Some(workspace_directory),
+                None,
+                None,
+                PathStyle::local(),
+                cx,
+            );
+            assert!(outside_workspace.is_none());
+        }
     }
 
     #[gpui::test]
@@ -2689,6 +3133,49 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn preview_does_not_offer_read_only_toggle(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/dir"), json!({ "notes.md": "# Notes\n" }))
+            .await;
+
+        cx.update(|cx| {
+            open_paths(
+                &[PathBuf::from(path!("/dir/notes.md"))],
+                app_state.clone(),
+                workspace::OpenOptions::default(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+
+        let multi_workspace = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
+        multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                let editor = workspace
+                    .read(cx)
+                    .active_item(cx)
+                    .and_then(|item| item.act_as::<Editor>(cx))
+                    .unwrap();
+                let preview = workspace.update(cx, |workspace, cx| {
+                    MarkdownPreviewView::create_markdown_view(workspace, editor.clone(), window, cx)
+                });
+
+                assert_eq!(preview.read_only_toggle_buffer(cx), None);
+                preview.toggle_read_only(window, cx);
+                assert_eq!(
+                    editor.read(cx).capability(cx),
+                    language::Capability::ReadWrite
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn toggles_task_checkbox_and_saves_when_preview_is_active(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         app_state
@@ -2929,6 +3416,171 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn double_click_editor_and_preview_tabs(cx: &mut TestAppContext) {
+        let (multi_workspace, _) = open_markdown_file(cx, "note.md", "# Note\n").await;
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        click_tab_menu_target(cx, "TAB-0", MouseButton::Left, 2);
+
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        click_tab_menu_target(cx, "TAB-1", MouseButton::Left, 2);
+        multi_workspace
+            .update(cx, |multi_workspace, _, cx| {
+                let pane = multi_workspace.workspace().read(cx).active_pane().read(cx);
+                assert_eq!(pane.active_item().unwrap().item_id(), preview.entity_id());
+                assert_eq!(pane.preview_item_id(), None);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn tab_context_menu_targets_inactive_items(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({ "plain.txt": "Plain", "note.md": "# Note", "other.md": "# Other" }),
+            false,
+        )
+        .await;
+        open_project_file(cx, &project, &multi_workspace, "plain.txt", None, true).await;
+        let editor = open_project_file(cx, &project, &multi_workspace, "note.md", None, true)
+            .await
+            .downcast::<Editor>()
+            .unwrap();
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let other_pane = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.split_pane(pane.clone(), workspace::SplitDirection::Right, window, cx)
+                })
+            })
+            .unwrap();
+        let other_editor = open_project_file(
+            cx,
+            &project,
+            &multi_workspace,
+            "other.md",
+            Some(&other_pane),
+            true,
+        )
+        .await
+        .downcast::<Editor>()
+        .unwrap();
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        pane.update_in(cx, |pane, window, cx| {
+            assert_eq!(pane.index_for_item(&editor), Some(1));
+            pane.activate_item(0, false, false, window, cx);
+        });
+        click_tab_menu_target(cx, "TAB-1", MouseButton::Right, 1);
+        click_tab_menu_target(cx, "MENU_ITEM-Open Markdown Preview", MouseButton::Left, 1);
+        cx.run_until_parked();
+        let preview = cx.update(|_, cx| {
+            assert_eq!(workspace.read(cx).active_pane(), &pane);
+            let preview = pane
+                .read(cx)
+                .active_item()
+                .unwrap()
+                .downcast::<MarkdownPreviewView>()
+                .unwrap();
+            assert_eq!(
+                preview.read(cx).active_editor.as_ref().unwrap().editor,
+                editor
+            );
+            preview
+        });
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| {
+                pane.remove_item(editor.entity_id(), false, false, window, cx);
+                assert_eq!(pane.index_for_item(&preview), Some(1));
+                pane.activate_item(0, false, false, window, cx);
+            });
+            workspace.update(cx, |workspace, cx| {
+                assert!(workspace.activate_item(&other_editor, true, true, window, cx));
+            });
+        });
+        click_tab_menu_target(cx, "TAB-1", MouseButton::Right, 1);
+        click_tab_menu_target(cx, "MENU_ITEM-Show Source", MouseButton::Left, 1);
+        cx.run_until_parked();
+        assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
+        assert_no_markdown_preview_items(cx, &multi_workspace);
+        cx.update(|_, cx| {
+            assert_eq!(
+                workspace.read(cx).pane_for_item_id(editor.entity_id()),
+                Some(pane)
+            );
+            assert_eq!(
+                other_pane.read(cx).active_item().unwrap().item_id(),
+                other_editor.entity_id()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn splitting_preview_clones_into_new_pane(cx: &mut TestAppContext) {
+        let (multi_workspace, _) = open_markdown_file(cx, "note.md", "# Note\n\nBody text\n").await;
+        let _preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        let new_pane = multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                workspace.update(cx, |workspace, cx| {
+                    workspace.split_and_clone(
+                        workspace.active_pane().clone(),
+                        workspace::SplitDirection::Right,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        new_pane.read_with(cx, |pane, _| {
+            assert!(
+                pane.active_item()
+                    .and_then(|item| item.downcast::<MarkdownPreviewView>())
+                    .is_some(),
+                "splitting a preview should clone it into a new pane"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn go_back_returns_to_preview_after_opening_another_file(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({ "note.md": "# Note\n", "other.txt": "Other File\n" }),
+            false,
+        )
+        .await;
+
+        open_project_file(cx, &project, &multi_workspace, "note.md", None, true).await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        open_project_file(cx, &project, &multi_workspace, "other.txt", None, true).await;
+
+        let go_back = multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let pane = workspace.active_pane().downgrade();
+                    workspace.go_back(pane, window, cx)
+                })
+            })
+            .unwrap();
+
+        go_back.await.unwrap();
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.active_item_as::<MarkdownPreviewView>(cx),
+                Some(preview.clone()),
+                "going back should return to the preview"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn close_and_return_to_editor_closes_preview_and_focuses_source_editor(
         cx: &mut TestAppContext,
     ) {
@@ -2988,6 +3640,146 @@ mod tests {
         cx.run_until_parked();
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
+        assert_no_markdown_preview_items(cx, &multi_workspace);
+    }
+
+    #[gpui::test]
+    async fn close_and_return_to_editor_returns_to_source_when_auto_preview_is_enabled(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace, multi_workspace) =
+            markdown_workspace(cx, json!({ "note.md": "# Note\n" }), false).await;
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+
+        open_project_file(cx, &project, &multi_workspace, "note.md", None, true).await;
+
+        let preview = cx.update(|cx| {
+            assert_eq!(workspace.read(cx).items_of_type::<Editor>(cx).count(), 0);
+            workspace
+                .read(cx)
+                .active_item_as::<MarkdownPreviewView>(cx)
+                .unwrap()
+        });
+        let editor = preview.read_with(cx, |preview, _| {
+            preview.active_editor.as_ref().unwrap().editor.clone()
+        });
+
+        dispatch_close_and_return_to_editor(cx, &multi_workspace, &preview);
+        cx.run_until_parked();
+
+        assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
+        assert_no_markdown_preview_items(cx, &multi_workspace);
+    }
+
+    #[gpui::test]
+    async fn reordering_editor_tab_after_returning_to_editor_does_not_reopen_preview(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({ "note.md": "# Note\n", "plain.txt": "plain" }),
+            false,
+        )
+        .await;
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+
+        open_project_file(cx, &project, &multi_workspace, "plain.txt", None, false).await;
+        open_project_file(cx, &project, &multi_workspace, "note.md", None, true).await;
+
+        let preview = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .active_item_as::<MarkdownPreviewView>(cx)
+                .unwrap()
+        });
+        let editor = preview.read_with(cx, |preview, _| {
+            preview.active_editor.as_ref().unwrap().editor.clone()
+        });
+
+        dispatch_close_and_return_to_editor(cx, &multi_workspace, &preview);
+        cx.run_until_parked();
+
+        assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
+        assert_no_markdown_preview_items(cx, &multi_workspace);
+
+        let pane = cx.update(|cx| workspace.read(cx).active_pane().clone());
+        let (editor_index_before_move, destination_index) = cx.update(|cx| {
+            let pane = pane.read(cx);
+            assert_eq!(pane.items_len(), 2);
+            let editor_index = pane.index_for_item(&editor).unwrap();
+            let other_index = if editor_index == 0 { 1 } else { 0 };
+            (editor_index, other_index)
+        });
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace::move_item(
+                    &pane,
+                    &pane,
+                    editor.entity_id(),
+                    destination_index,
+                    true,
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let editor_index_after_move = pane.read(cx).index_for_item(&editor).unwrap();
+            assert_ne!(editor_index_after_move, editor_index_before_move);
+        });
+
+        assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
+        assert_no_markdown_preview_items(cx, &multi_workspace);
+    }
+
+    #[gpui::test]
+    async fn moving_editor_tab_to_new_pane_after_returning_to_editor_does_not_reopen_preview(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({ "note.md": "# Note\n", "plain.txt": "plain" }),
+            false,
+        )
+        .await;
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+
+        open_project_file(cx, &project, &multi_workspace, "plain.txt", None, false).await;
+        open_project_file(cx, &project, &multi_workspace, "note.md", None, true).await;
+
+        let preview = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .active_item_as::<MarkdownPreviewView>(cx)
+                .unwrap()
+        });
+        let editor = preview.read_with(cx, |preview, _| {
+            preview.active_editor.as_ref().unwrap().editor.clone()
+        });
+
+        dispatch_close_and_return_to_editor(cx, &multi_workspace, &preview);
+        cx.run_until_parked();
+
+        assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
+        assert_no_markdown_preview_items(cx, &multi_workspace);
+
+        let pane_1 = cx.update(|cx| workspace.read(cx).active_pane().clone());
+        let pane_2 = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.split_pane(pane_1.clone(), SplitDirection::Right, window, cx)
+                })
+            })
+            .unwrap();
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace::move_item(&pane_1, &pane_2, editor.entity_id(), 0, false, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
         assert_no_markdown_preview_items(cx, &multi_workspace);
     }
 
@@ -3067,12 +3859,12 @@ mod tests {
         }
 
         let serialize_task = multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
+            .update(cx, |multi_workspace, _window, cx| {
                 let workspace = multi_workspace.workspace().clone();
                 workspace.update(cx, |workspace, cx| {
                     preview
                         .update(cx, |preview, cx| {
-                            preview.serialize(workspace, cx.entity_id().as_u64(), false, window, cx)
+                            preview.serialize(workspace, cx.entity_id().as_u64(), false, cx)
                         })
                         .unwrap()
                 })
@@ -3215,12 +4007,12 @@ mod tests {
         wait_for_preview_serialization(cx).await;
 
         let serialize_task = multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
+            .update(cx, |multi_workspace, _window, cx| {
                 let workspace = multi_workspace.workspace().clone();
                 workspace.update(cx, |workspace, cx| {
                     preview
                         .update(cx, |preview, cx| {
-                            preview.serialize(workspace, cx.entity_id().as_u64(), false, window, cx)
+                            preview.serialize(workspace, cx.entity_id().as_u64(), false, cx)
                         })
                         .unwrap()
                 })
@@ -3338,6 +4130,307 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_markdown_preview_theme_overrides_editor_theme(cx: &mut TestAppContext) {
+        use gpui::{Background, point};
+        use theme::{ActiveTheme as _, ThemeRegistry};
+
+        let long_code_line = "x".repeat(300);
+        let wide_table_headers = " w |".repeat(60);
+        let wide_table_separators = " --- |".repeat(60);
+        let contents = format!(
+            "---\n\
+             MetaKey: MetaValue\n\
+             ---\n\n\
+             | a | b |{wide_table_headers}\n\
+             | --- | --- |{wide_table_separators}\n\
+             | c | |\n\
+             | d | e |\n\n\
+             <table><thead><tr><th>HtmlHeaderLeft</th><th>HtmlHeaderRight</th></tr></thead>\
+             <tbody><tr><td>HtmlFirst</td></tr><tr><td>HtmlSecond</td><td>HtmlValue</td></tr></tbody></table>\n\n\
+             > [!NOTE]\n> note\n\n\
+             > [!TIP]\n> tip\n\n\
+             > [!IMPORTANT]\n> important\n\n\
+             > [!WARNING]\n> warning\n\n\
+             > [!CAUTION]\n> caution\n\n\
+             ```\n{long_code_line}\n```"
+        );
+
+        let (multi_workspace, _editor) = open_markdown_file(cx, "test.md", &contents).await;
+        cx.update(|cx| cx.set_reduce_motion(true));
+
+        let preview_theme = cx.update(|cx| {
+            let editor_theme = cx.theme().as_ref().clone();
+            let editor_bg = editor_theme.colors().editor_background;
+
+            let mut preview_theme = editor_theme;
+            preview_theme.id = "preview-test-theme".into();
+            preview_theme.name = "PreviewTestTheme".into();
+            preview_theme.appearance = theme::Appearance::Light;
+            preview_theme.styles.colors = theme::ThemeColors {
+                editor_background: gpui::white(),
+                border: gpui::blue(),
+                border_variant: gpui::hsla(0.6, 0.8, 0.4, 1.0),
+                title_bar_background: gpui::red(),
+                panel_background: gpui::green(),
+                ghost_element_background: gpui::hsla(0.8, 0.7, 0.95, 1.0),
+                ghost_element_hover: gpui::hsla(0.8, 0.7, 0.85, 1.0),
+                ghost_element_active: gpui::hsla(0.8, 0.7, 0.75, 1.0),
+                scrollbar_thumb_background: gpui::hsla(0.11, 1.0, 0.5, 1.0),
+                scrollbar_thumb_hover_background: gpui::hsla(0.44, 1.0, 0.5, 1.0),
+                scrollbar_thumb_active_background: gpui::hsla(0.77, 1.0, 0.5, 1.0),
+                text_muted: gpui::yellow(),
+                ..theme::ThemeColors::light()
+            };
+            preview_theme.styles.status.info = gpui::hsla(0.55, 0.9, 0.5, 1.0);
+            preview_theme.styles.status.success = gpui::hsla(0.35, 0.9, 0.4, 1.0);
+            preview_theme.styles.status.warning = gpui::hsla(0.12, 0.9, 0.5, 1.0);
+            preview_theme.styles.status.error = gpui::hsla(0.95, 0.9, 0.5, 1.0);
+
+            assert_ne!(editor_bg, preview_theme.colors().editor_background);
+            ThemeRegistry::global(cx).insert_themes([preview_theme.clone()]);
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.markdown_preview.get_or_insert_default().theme =
+                        Some(settings::ThemeSelection::Static(settings::ThemeName(
+                            "PreviewTestTheme".into(),
+                        )));
+                });
+            });
+            preview_theme
+        });
+
+        let _preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        let code_block_start = contents.find("```").expect("code block start");
+        let code_block_selector: &'static str =
+            format!("markdown_code_block_{code_block_start}").leak();
+        let button_selector: &'static str =
+            format!("markdown_code_block_buttons_{}", contents.len()).leak();
+
+        fn bounds_for(
+            cx: &mut VisualTestContext,
+            selector: &'static str,
+        ) -> gpui::Bounds<gpui::Pixels> {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing element: {selector}"))
+        }
+        let visual_cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let code_block_center = bounds_for(visual_cx, code_block_selector).center();
+        visual_cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::default());
+        visual_cx.simulate_mouse_move(code_block_center, None, Modifiers::default());
+        visual_cx.run_until_parked();
+
+        let button_bounds = bounds_for(visual_cx, button_selector);
+        let preview_colors = preview_theme.colors();
+        let assert_button_background = |cx: &mut VisualTestContext, expected| {
+            cx.update(|window, _| {
+                let bounds = button_bounds.scale(window.scale_factor());
+                let mut backgrounds = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.bounds == bounds && !quad.background.is_transparent())
+                    .map(|quad| quad.background)
+                    .collect::<Vec<_>>();
+                backgrounds.dedup();
+                assert_eq!(
+                    backgrounds,
+                    [
+                        Background::from(preview_colors.editor_background),
+                        Background::from(expected)
+                    ]
+                );
+            });
+        };
+        assert_button_background(visual_cx, preview_colors.ghost_element_background);
+        visual_cx.simulate_mouse_move(button_bounds.center(), None, Modifiers::default());
+        visual_cx.run_until_parked();
+        assert_button_background(visual_cx, preview_colors.ghost_element_hover);
+
+        let code_block_bounds = bounds_for(visual_cx, code_block_selector);
+        let md_table_bounds = bounds_for(visual_cx, "markdown_table");
+        let md_header = bounds_for(visual_cx, "markdown_table_header_cell_0");
+        let md_row1 = bounds_for(visual_cx, "markdown_table_cell_0_0");
+        let md_row2 = bounds_for(visual_cx, "markdown_table_cell_1_0");
+        let html_table_bounds = bounds_for(visual_cx, "html_table");
+        let html_header = bounds_for(visual_cx, "html_table_header_cell_0");
+        let html_row1 = bounds_for(visual_cx, "html_table_cell_1_0");
+        let html_row1_missing = bounds_for(visual_cx, "html_table_cell_1_1");
+        let html_row2 = bounds_for(visual_cx, "html_table_cell_2_0");
+        let metadata_table_bounds = bounds_for(visual_cx, "markdown_metadata_block");
+        let metadata_key = bounds_for(visual_cx, "markdown_metadata_cell_0_key");
+        let metadata_value = bounds_for(visual_cx, "markdown_metadata_cell_0_value");
+
+        let preview_status = preview_theme.status();
+
+        visual_cx.simulate_mouse_move(code_block_center, None, Modifiers::default());
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: code_block_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let thumb_bounds = visual_cx.update(|window, _| {
+            let scale_factor = window.scale_factor();
+            let quads = window.painted_quads();
+            let preview_bg = Background::from(preview_colors.editor_background);
+            let header_bg = Background::from(preview_colors.title_bar_background);
+            let striped_bg = Background::from(preview_colors.panel_background);
+
+            // One cell per distinct paint path (keeping the missing HTML cell branch).
+            for (bounds, expected) in [
+                (md_header, header_bg),
+                (md_row1, preview_bg),
+                (md_row2, striped_bg),
+                (html_header, header_bg),
+                (html_row1, striped_bg),
+                (html_row1_missing, striped_bg),
+                (html_row2, preview_bg),
+                (metadata_key, striped_bg),
+                (metadata_value, preview_bg),
+            ] {
+                let position = bounds.center().scale(scale_factor);
+                let visible_bg = quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.bounds.contains(&position)
+                            && quad.content_mask.bounds.contains(&position)
+                            && !quad.background.is_transparent()
+                    })
+                    .map(|quad| quad.background)
+                    .next_back();
+                assert_eq!(visible_bg, Some(expected), "bounds={bounds:?}");
+            }
+
+            // Identify each outer table border quad by its exact bounds.
+            for table_bounds in [md_table_bounds, html_table_bounds, metadata_table_bounds] {
+                let scaled_table = table_bounds.scale(scale_factor);
+                let mut border_colors = quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.bounds == scaled_table && !quad.border_color.is_transparent()
+                    })
+                    .map(|quad| quad.border_color)
+                    .collect::<Vec<_>>();
+                border_colors.dedup();
+                assert_eq!(border_colors, vec![preview_colors.border]);
+            }
+
+            // Alert blockquotes use the preview theme's status colors.
+            let alert_border_colors = quads
+                .iter()
+                .filter(|quad| {
+                    !quad.border_color.is_transparent()
+                        && quad.bounds.intersect(&quad.content_mask.bounds).size.width
+                            == px(4.).scale(scale_factor)
+                })
+                .map(|quad| quad.border_color)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                alert_border_colors,
+                vec![
+                    preview_status.info,
+                    preview_status.success,
+                    preview_status.info,
+                    preview_status.warning,
+                    preview_status.error,
+                ],
+            );
+
+            let scaled_code_block = code_block_bounds.scale(scale_factor);
+            let thumb = quads
+                .iter()
+                .find(|quad| {
+                    quad.bounds.is_contained_within(&scaled_code_block)
+                        && quad.background
+                            == Background::from(preview_colors.scrollbar_thumb_background)
+                })
+                .expect("the overflowing code block should paint the preview theme's idle thumb");
+            let tracks = quads
+                .iter()
+                .filter(|quad| {
+                    let mask = quad.content_mask.bounds;
+                    quad.bounds.is_contained_within(&scaled_code_block)
+                        && mask.contains(&thumb.bounds.center())
+                        && mask.size.width > thumb.bounds.size.width
+                        && mask.size.height < scaled_code_block.size.height
+                        && !quad.background.is_transparent()
+                })
+                .collect::<Vec<_>>();
+            let [track] = tracks.as_slice() else {
+                panic!(
+                    "expected one horizontal scrollbar track, got {}",
+                    tracks.len()
+                )
+            };
+            assert_eq!(track.background, preview_bg);
+            thumb
+                .bounds
+                .map(|coordinate| px(coordinate.as_f32() / scale_factor))
+        });
+        let assert_thumb_interaction =
+            |cx: &mut VisualTestContext, thumb_bounds: gpui::Bounds<gpui::Pixels>| {
+                let assert_thumb = |cx: &mut VisualTestContext, expected| {
+                    cx.update(|window, _| {
+                        let colors = window
+                            .painted_quads()
+                            .into_iter()
+                            .filter(|quad| {
+                                quad.bounds == thumb_bounds.scale(window.scale_factor())
+                                    && quad.content_mask.bounds.contains(&quad.bounds.center())
+                            })
+                            .map(|quad| quad.background)
+                            .collect::<Vec<_>>();
+                        assert_eq!(colors, [Background::from(expected)]);
+                    })
+                };
+                let thumb_center = thumb_bounds.center();
+                cx.simulate_mouse_move(thumb_center, None, Modifiers::default());
+                assert_thumb(cx, preview_colors.scrollbar_thumb_hover_background);
+                cx.simulate_mouse_down(thumb_center, MouseButton::Left, Modifiers::default());
+                assert_thumb(cx, preview_colors.scrollbar_thumb_active_background);
+                cx.simulate_mouse_up(thumb_center, MouseButton::Left, Modifiers::default());
+                assert_thumb(cx, preview_colors.scrollbar_thumb_hover_background);
+            };
+        assert_thumb_interaction(visual_cx, thumb_bounds);
+
+        let md_table_center = md_table_bounds.center();
+        visual_cx.simulate_mouse_move(md_table_center, None, Modifiers::default());
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: md_table_center,
+            delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        let table_thumb_bounds = visual_cx.update(|window, _| {
+            let scale_factor = window.scale_factor();
+            let scaled_table = md_table_bounds.scale(scale_factor);
+            let thumbs = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    quad.bounds.is_contained_within(&scaled_table)
+                        && quad.content_mask.bounds.contains(&quad.bounds.center())
+                        && quad.background
+                            == Background::from(preview_colors.scrollbar_thumb_background)
+                })
+                .collect::<Vec<_>>();
+            let [thumb] = thumbs.as_slice() else {
+                panic!(
+                    "expected the overflowing table to paint one preview-theme idle thumb, got {}",
+                    thumbs.len()
+                )
+            };
+            thumb
+                .bounds
+                .map(|coordinate| px(coordinate.as_f32() / scale_factor))
+        });
+        assert_thumb_interaction(visual_cx, table_thumb_bounds);
+    }
+
     async fn open_markdown_file(
         cx: &mut TestAppContext,
         file_name: &str,
@@ -3446,6 +4539,391 @@ mod tests {
                         .items_of_type::<MarkdownPreviewView>(cx)
                         .count(),
                     0
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn opens_markdown_files_in_preview_when_enabled(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({
+                "automatic.md": "# Automatic\n",
+                "plain.txt": "Plain text\n",
+                "targeted.md": "# Targeted\n",
+            }),
+            false,
+        )
+        .await;
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+
+        let automatic_editor =
+            open_project_file(cx, &project, &multi_workspace, "automatic.md", None, true).await;
+        cx.update(|cx| {
+            assert_editor_replaced_by_preview(workspace.read(cx), automatic_editor.as_ref(), cx);
+        });
+
+        open_project_file(cx, &project, &multi_workspace, "plain.txt", None, true).await;
+        cx.update(|cx| {
+            assert!(workspace.read(cx).active_item_as::<Editor>(cx).is_some());
+        });
+
+        let (target_pane, other_pane) = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let target_pane = workspace.active_pane().clone();
+                    let other_pane = workspace.split_pane(
+                        target_pane.clone(),
+                        workspace::SplitDirection::Right,
+                        window,
+                        cx,
+                    );
+                    (target_pane, other_pane)
+                })
+            })
+            .unwrap();
+        open_project_file(
+            cx,
+            &project,
+            &multi_workspace,
+            "targeted.md",
+            Some(&target_pane),
+            true,
+        )
+        .await;
+        let preview = cx.update(|cx| {
+            let preview = target_pane
+                .read(cx)
+                .active_item()
+                .and_then(|item| item.downcast::<MarkdownPreviewView>())
+                .expect("the Markdown preview should open in the requested pane");
+            assert_eq!(
+                other_pane
+                    .read(cx)
+                    .items_of_type::<MarkdownPreviewView>()
+                    .count(),
+                0
+            );
+            preview
+        });
+        assert_eq!(
+            preview_source_path(cx, &preview).as_ref(),
+            rel_path("targeted.md")
+        );
+    }
+
+    #[gpui::test]
+    async fn first_markdown_file_opens_in_preview_before_language_load(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) =
+            markdown_workspace(cx, json!({ "note.md": "# Note\n" }), true).await;
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+        let editor = open_project_file(cx, &project, &multi_workspace, "note.md", None, true)
+            .await
+            .downcast::<Editor>()
+            .unwrap();
+
+        cx.update(|cx| {
+            assert_editor_replaced_by_preview(workspace.read(cx), &editor, cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn workspace_restore_does_not_auto_preview_markdown(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({
+                "restored.md": "# Restored\n",
+                "ordinary.md": "# Ordinary\n",
+            }),
+            false,
+        )
+        .await;
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+        workspace.update(cx, |workspace, _| workspace.set_restoring_workspace(true));
+
+        let restored_editor =
+            open_project_file(cx, &project, &multi_workspace, "restored.md", None, true)
+                .await
+                .downcast::<Editor>()
+                .unwrap();
+        cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            assert_eq!(
+                workspace.active_item_as::<Editor>(cx),
+                Some(restored_editor)
+            );
+            assert_eq!(
+                workspace.items_of_type::<MarkdownPreviewView>(cx).count(),
+                0
+            );
+        });
+
+        workspace.update(cx, |workspace, _| workspace.set_restoring_workspace(false));
+        let ordinary_editor =
+            open_project_file(cx, &project, &multi_workspace, "ordinary.md", None, true)
+                .await
+                .downcast::<Editor>()
+                .unwrap();
+        cx.update(|cx| {
+            assert_editor_replaced_by_preview(workspace.read(cx), &ordinary_editor, cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn dirty_markdown_editor_is_retained_when_auto_preview_runs(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) =
+            markdown_workspace(cx, json!({ "note.md": "# Note\n" }), false).await;
+        let editor = open_project_file(cx, &project, &multi_workspace, "note.md", None, true)
+            .await
+            .downcast::<Editor>()
+            .unwrap();
+        editor.update(cx, |editor, cx| {
+            let end = editor.buffer().read(cx).snapshot(cx).len();
+            editor.edit([(end..end, "dirty\n")], cx);
+        });
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+        let (target_pane, other_pane) = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let target_pane = workspace.active_pane().clone();
+                    let other_pane = workspace.split_pane(
+                        target_pane.clone(),
+                        workspace::SplitDirection::Right,
+                        window,
+                        cx,
+                    );
+                    (target_pane, other_pane)
+                })
+            })
+            .unwrap();
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace::move_item(
+                    &target_pane,
+                    &other_pane,
+                    editor.entity_id(),
+                    1,
+                    true,
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            assert!(
+                workspace
+                    .panes()
+                    .iter()
+                    .any(|pane| pane.read(cx).index_for_item(&editor).is_some())
+            );
+            assert_eq!(workspace.items_of_type::<Editor>(cx).count(), 1);
+            assert_eq!(
+                workspace.items_of_type::<MarkdownPreviewView>(cx).count(),
+                1
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn automatic_previews_preserve_temporary_tab_semantics(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({
+                "first.md": "# First\n",
+                "second.md": "# Second\n",
+            }),
+            false,
+        )
+        .await;
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+
+        for path in ["first.md", "second.md"] {
+            let open = multi_workspace
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_path_preview(
+                            test_project_path(&project, path, cx),
+                            None,
+                            true,
+                            true,
+                            true,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .unwrap();
+            open.await.unwrap();
+            cx.run_until_parked();
+
+            let preview = cx.update(|cx| {
+                let pane = workspace.read(cx).active_pane().read(cx);
+                let preview = pane
+                    .preview_item()
+                    .and_then(|item| item.downcast::<MarkdownPreviewView>())
+                    .unwrap();
+                assert_eq!(pane.items_len(), 1);
+                preview
+            });
+            assert_eq!(preview_source_path(cx, &preview).as_ref(), rel_path(path));
+        }
+    }
+
+    #[gpui::test]
+    async fn automatic_preview_preserves_pane_activation_and_focus(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({
+                "plain.txt": "Plain\n",
+                "active.md": "# Active\n",
+                "background.md": "# Background\n",
+            }),
+            false,
+        )
+        .await;
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+        let plain_editor =
+            open_project_file(cx, &project, &multi_workspace, "plain.txt", None, true)
+                .await
+                .downcast::<Editor>()
+                .unwrap();
+
+        let (plain_pane, target_pane) = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let plain_pane = workspace.active_pane().clone();
+                    let target_pane = workspace.split_pane(
+                        plain_pane.clone(),
+                        workspace::SplitDirection::Right,
+                        window,
+                        cx,
+                    );
+                    plain_editor.focus_handle(cx).focus(window, cx);
+                    (plain_pane, target_pane)
+                })
+            })
+            .unwrap();
+        open_project_file(
+            cx,
+            &project,
+            &multi_workspace,
+            "active.md",
+            Some(&target_pane),
+            false,
+        )
+        .await;
+
+        let target_preview = multi_workspace
+            .update(cx, |_, window, cx| {
+                assert_eq!(workspace.read(cx).active_pane(), &target_pane);
+                let target_preview = target_pane
+                    .read(cx)
+                    .active_item()
+                    .and_then(|item| item.downcast::<MarkdownPreviewView>())
+                    .unwrap();
+                assert!(plain_editor.focus_handle(cx).contains_focused(window, cx));
+                target_preview
+            })
+            .unwrap();
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                target_preview.focus_handle(cx).focus(window, cx);
+            })
+            .unwrap();
+
+        let open_background = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_path_preview(
+                        test_project_path(&project, "background.md", cx),
+                        Some(plain_pane.downgrade()),
+                        false,
+                        false,
+                        false,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        open_background.await.unwrap();
+        cx.run_until_parked();
+
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                assert_eq!(workspace.read(cx).active_pane(), &target_pane);
+                assert!(
+                    plain_pane
+                        .read(cx)
+                        .active_item()
+                        .and_then(|item| item.downcast::<MarkdownPreviewView>())
+                        .is_some()
+                );
+                assert!(target_preview.focus_handle(cx).contains_focused(window, cx));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn targeted_markdown_open_reveals_the_source_position(cx: &mut TestAppContext) {
+        let (_project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({ "note.md": "# Heading\n\nFirst line\nTarget line\n" }),
+            false,
+        )
+        .await;
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+        let open_target = OpenTarget::Path(
+            PathWithPosition {
+                path: PathBuf::from(path!("/project/note.md")),
+                row: Some(4),
+                column: Some(3),
+            },
+            false,
+            OpenTargetFoundBy::BackgroundPathResolution,
+        );
+        let open = multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |_, cx| {
+                    cx.spawn_in(window, async move |workspace, cx| {
+                        open_resolved_target(&workspace, &open_target, cx).await
+                    })
+                })
+            })
+            .unwrap();
+        assert!(open.await.unwrap());
+        cx.run_until_parked();
+
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                let preview = workspace
+                    .read(cx)
+                    .active_item_as::<MarkdownPreviewView>(cx)
+                    .unwrap();
+                let editor = preview
+                    .read(cx)
+                    .active_editor
+                    .as_ref()
+                    .unwrap()
+                    .editor
+                    .clone();
+                let source_index = editor
+                    .update(cx, |editor, cx| {
+                        MarkdownPreviewView::selected_source_index(editor, cx)
+                    })
+                    .unwrap();
+                assert_eq!(preview.read(cx).active_source_index, Some(source_index));
+                assert!(preview.read(cx).focus_handle.is_focused(window));
+                assert!(
+                    workspace
+                        .read(cx)
+                        .panes()
+                        .iter()
+                        .all(|pane| { pane.read(cx).index_for_item(&editor).is_none() })
                 );
             })
             .unwrap();
@@ -3601,6 +5079,7 @@ mod tests {
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
             let state = AppState::test(cx);
             editor::init(cx);
             crate::init(cx);
@@ -3608,19 +5087,116 @@ mod tests {
         })
     }
 
+    async fn markdown_workspace(
+        cx: &mut TestAppContext,
+        files: serde_json::Value,
+        lazy_language: bool,
+    ) -> (
+        Entity<Project>,
+        Entity<Workspace>,
+        WindowHandle<MultiWorkspace>,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), files).await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        if lazy_language {
+            register_lazy_markdown_language(&project, cx);
+        } else {
+            register_markdown_language(&project, cx);
+        }
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .update(cx, |multi_workspace, _, _| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        (project, workspace, multi_workspace)
+    }
+
+    async fn open_project_file(
+        cx: &mut TestAppContext,
+        project: &Entity<Project>,
+        multi_workspace: &WindowHandle<MultiWorkspace>,
+        path: &str,
+        pane: Option<&Entity<Pane>>,
+        focus_item: bool,
+    ) -> Box<dyn ItemHandle> {
+        let open = multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.open_path(
+                        test_project_path(project, path, cx),
+                        pane.map(Entity::downgrade),
+                        focus_item,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        let item = open.await.unwrap();
+        cx.run_until_parked();
+        item
+    }
+
+    fn assert_editor_replaced_by_preview(workspace: &Workspace, editor: &dyn ItemHandle, cx: &App) {
+        assert!(
+            workspace
+                .active_item_as::<MarkdownPreviewView>(cx)
+                .is_some()
+        );
+        assert!(
+            workspace
+                .panes()
+                .iter()
+                .all(|pane| pane.read(cx).index_for_item(editor).is_none())
+        );
+    }
+
+    fn set_auto_preview_enabled(cx: &mut App, enabled: bool) {
+        settings::SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .markdown_preview
+                    .get_or_insert_default()
+                    .open_markdown_files_in_preview = Some(enabled);
+            });
+        });
+    }
+
+    fn test_project_path(project: &Entity<Project>, path: &str, cx: &App) -> ProjectPath {
+        let worktree_id = project.read(cx).worktrees(cx).next().unwrap().read(cx).id();
+        ProjectPath {
+            worktree_id,
+            path: rel_path(path).into(),
+        }
+    }
+
+    fn markdown_language_config() -> language::LanguageConfig {
+        language::LanguageConfig {
+            name: "Markdown".into(),
+            matcher: Arc::new(language::LanguageMatcher {
+                path_suffixes: vec!["md".into(), "markdown".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     fn register_markdown_language(project: &Entity<Project>, cx: &mut TestAppContext) {
         let languages = project.read_with(cx, |project, _| project.languages().clone());
         languages.add(Arc::new(language::Language::new(
-            language::LanguageConfig {
-                name: "Markdown".into(),
-                matcher: Arc::new(language::LanguageMatcher {
-                    path_suffixes: vec!["md".to_string(), "markdown".to_string()],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            markdown_language_config(),
             None,
         )));
+    }
+
+    fn register_lazy_markdown_language(project: &Entity<Project>, cx: &mut TestAppContext) {
+        project
+            .read_with(cx, |project, _| project.languages().clone())
+            .register_test_language(markdown_language_config());
     }
 
     async fn wait_for_preview_serialization(cx: &mut TestAppContext) {
@@ -3658,6 +5234,32 @@ mod tests {
             let buffer = editor.buffer().read(cx).as_singleton().unwrap();
             buffer.read(cx).file().unwrap().path().clone()
         })
+    }
+
+    fn click_tab_menu_target(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+        button: MouseButton,
+        click_count: usize,
+    ) {
+        cx.run_until_parked();
+        let position = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing click target: {selector}"))
+            .center();
+        cx.simulate_event(MouseDownEvent {
+            position,
+            button,
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position,
+            button,
+            modifiers: Modifiers::default(),
+            click_count,
+        });
     }
 
     fn markdown_fixture_directory(tree: &TempTree) -> PathBuf {

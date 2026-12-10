@@ -167,13 +167,13 @@ impl ZedAiOnboarding {
             .gap_1()
             .child(Headline::new("Welcome to Zed AI"))
             .child(
-                Label::new("Sign in to try Zed Pro free for 14 days.")
+                Label::new("Sign in to try GPT Luna. Your 14 days begin when you start the trial.")
                     .color(Color::Muted)
                     .mb_2(),
             )
             .child(PlanDefinitions.sign_in_upsell())
             .child(
-                Button::new("sign_in", "Try Zed Pro for Free")
+                Button::new("sign_in", "Sign In to Try GPT Luna")
                     .disabled(signing_in)
                     .full_width()
                     .style(ButtonStyle::Tinted(ui::TintColor::Accent))
@@ -292,6 +292,29 @@ impl ZedAiOnboarding {
         }
     }
 
+    fn render_delta_plan_state(&self) -> AnyElement {
+        v_flex()
+            .w_full()
+            .relative()
+            .gap_1()
+            .child(Headline::new("Welcome to Zed AI"))
+            .child(
+                Label::new(
+                    "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.",
+                )
+                .color(Color::Muted)
+                .mb_2(),
+            )
+            .child(
+                Button::new("manage_subscription", "Manage Subscription")
+                    .full_width()
+                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                    .on_click(|_, _window, cx| cx.open_url(&zed_urls::account_url(cx))),
+            )
+            .children(self.render_dismiss_button())
+            .into_any_element()
+    }
+
     fn render_trial_state(&self, cx: &mut App) -> AnyElement {
         v_flex()
             .w_full()
@@ -300,7 +323,7 @@ impl ZedAiOnboarding {
             .child(Self::pro_trial_stamp(cx))
             .child(Headline::new("Welcome to the Zed Pro Trial"))
             .child(
-                Label::new("Here's what you get for the next 14 days:")
+                Label::new("Included for 14 days from when your trial started:")
                     .color(Color::Muted)
                     .mb_2(),
             )
@@ -384,6 +407,7 @@ impl RenderOnce for ZedAiOnboarding {
             match self.plan {
                 None => self.render_free_plan_state(cx),
                 Some(Plan::ZedFree) => self.render_free_plan_state(cx),
+                Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo) => self.render_delta_plan_state(),
                 Some(Plan::ZedProTrial) => self.render_trial_state(cx),
                 Some(Plan::ZedPro) => self.render_pro_plan_state(cx),
                 Some(Plan::ZedBusiness) => self.render_business_plan_state(cx),

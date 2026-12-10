@@ -8,9 +8,6 @@ license = "GPL-3.0-or-later"
 [lints]
 workspace = true
 
-[lib]
-path = "src/lib.rs"
-
 [[bin]]
 name = "ep"
 path = "src/main.rs"
@@ -41,36 +38,32 @@ language_models.workspace = true
 languages = { workspace = true, features = ["load-grammars"] }
 libc.workspace = true
 log.workspace = true
-node_runtime.workspace = true
+managed_resources.workspace = true
 open_ai.workspace = true
 
 paths.workspace = true
 project.workspace = true
-prompt_store.workspace = true
 release_channel.workspace = true
 reqwest_client.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
-shellexpand.workspace = true
 smol.workspace = true
 sqlez.workspace = true
 strum.workspace = true
 sqlez_macros.workspace = true
 terminal_view.workspace = true
 util.workspace = true
-watch.workspace = true
 edit_prediction = { workspace = true, features = ["cli-support"] }
 edit_prediction_context.workspace = true
-edit_prediction_metrics = { workspace = true, features = ["tree-sitter"] }
+edit_prediction_metrics.workspace = true
 telemetry_events.workspace = true
 wasmtime.workspace = true
 zeta_prompt.workspace = true
 rand.workspace = true
-similar = "2.7.0"
+similar.workspace = true
 flate2 = "1.1.8"
 toml.workspace = true
-rust-embed.workspace = true
 gaoya = "0.2.0"
 
 # Wasmtime is included as a dependency in order to enable the same
@@ -81,8 +74,8 @@ gaoya = "0.2.0"
 [features]
 dynamic_prompts = []
 
-[package.metadata.cargo-machete]
-ignored = ["wasmtime"]
+[package.metadata.cargo-shear]
+ignored = ["wasmtime", "workspace"]
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

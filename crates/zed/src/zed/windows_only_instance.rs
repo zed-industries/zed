@@ -1,10 +1,13 @@
 use std::{sync::Arc, thread::JoinHandle};
 
 use anyhow::Context;
-use cli::{CliRequest, CliResponse, IpcHandshake, ipc::IpcOneShotServer};
+use cli::{
+    CliRequest, CliResponse, IpcHandshake,
+    ipc::{IpcOneShotServer, IpcReceiver, IpcSender},
+};
 use parking_lot::Mutex;
 use release_channel::app_identifier;
-use util::ResultExt;
+use util::{ResultExt, paths::parse_path_with_position};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError, HANDLE},
@@ -107,6 +110,27 @@ fn retrieve_message_from_pipe_inner(pipe: HANDLE) -> anyhow::Result<String> {
     Ok(message.to_string_lossy().into_owned())
 }
 
+fn split_paths_and_urls(paths_or_urls: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut paths = vec![];
+    let mut urls = vec![];
+    for path in paths_or_urls {
+        if path.starts_with("zed://")
+            || path.starts_with("http://")
+            || path.starts_with("https://")
+            || path.starts_with("file://")
+            || path.starts_with("ssh://")
+        {
+            urls.push(path.clone());
+        } else {
+            match parse_path_with_position(path) {
+                Ok(path) => paths.push(path),
+                Err(error) => log::error!("error parsing path argument: {}", error),
+            }
+        }
+    }
+    (paths, urls)
+}
+
 // This part of code is mostly from crates/cli/src/main.rs
 fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
     if let Some(dock_menu_action_idx) = args.dock_action {
@@ -119,27 +143,8 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
     let url = format!("zed-cli://{server_name}");
 
     let request = {
-        let mut paths = vec![];
-        let mut urls = vec![];
+        let (paths, urls) = split_paths_and_urls(&args.paths_or_urls);
         let mut diff_paths = vec![];
-        for path in args.paths_or_urls.iter() {
-            match std::fs::canonicalize(&path) {
-                Ok(path) => paths.push(path.to_string_lossy().into_owned()),
-                Err(error) => {
-                    if path.starts_with("zed://")
-                        || path.starts_with("http://")
-                        || path.starts_with("https://")
-                        || path.starts_with("file://")
-                        || path.starts_with("ssh://")
-                    {
-                        urls.push(path.clone());
-                    } else {
-                        log::error!("error parsing path argument: {}", error);
-                    }
-                }
-            }
-        }
-
         for path in args.diff.chunks(2) {
             let old = std::fs::canonicalize(&path[0]).log_err();
             let new = std::fs::canonicalize(&path[1]).log_err();
@@ -173,25 +178,10 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
             let exit_status = exit_status.clone();
             move || {
                 let (_, handshake) = server.accept().context("Handshake after Zed spawn")?;
-                let (tx, rx) = (handshake.requests, handshake.responses);
-
-                tx.send(request)?;
-
-                while let Ok(response) = rx.recv() {
-                    match response {
-                        CliResponse::Ping => {}
-                        CliResponse::Stdout { message } => log::info!("{message}"),
-                        CliResponse::Stderr { message } => log::error!("{message}"),
-                        CliResponse::Exit { status } => {
-                            exit_status.lock().replace(status);
-                            return Ok(());
-                        }
-                        CliResponse::PromptOpenBehavior => {
-                            tx.send(CliRequest::SetOpenBehavior {
-                                behavior: cli::CliBehaviorSetting::ExistingWindow,
-                            })?;
-                        }
-                    }
+                if let Some(status) =
+                    forward_cli_request(request, handshake.requests, handshake.responses)?
+                {
+                    exit_status.lock().replace(status);
                 }
                 Ok(())
             }
@@ -204,6 +194,29 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
         std::process::exit(exit_status);
     }
     Ok(())
+}
+
+/// Sends `request` to the running instance and relays its responses.
+/// Returns the exit status, if the instance sent one.
+fn forward_cli_request(
+    request: CliRequest,
+    requests: IpcSender<CliRequest>,
+    responses: IpcReceiver<CliResponse>,
+) -> anyhow::Result<Option<i32>> {
+    requests.send(request)?;
+    // Zed.exe has no terminal to ask the first-run open behavior question in.
+    // Closing the channel leaves it unanswered, so nothing is saved to settings.
+    drop(requests);
+
+    while let Ok(response) = responses.recv() {
+        match response {
+            CliResponse::Ping | CliResponse::PromptOpenBehavior => {}
+            CliResponse::Stdout { message } => log::info!("{message}"),
+            CliResponse::Stderr { message } => log::error!("{message}"),
+            CliResponse::Exit { status } => return Ok(Some(status)),
+        }
+    }
+    Ok(None)
 }
 
 fn write_message_to_instance_pipe(message: &[u8]) -> anyhow::Result<()> {
@@ -221,4 +234,42 @@ fn write_message_to_instance_pipe(message: &[u8]) -> anyhow::Result<()> {
         CloseHandle(pipe)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{forward_cli_request, split_paths_and_urls};
+    use cli::{CliRequest, CliResponse, ipc};
+
+    #[test]
+    fn test_forward_cli_request_leaves_open_behavior_prompt_unanswered() {
+        let (request_tx, request_rx) = ipc::channel::<CliRequest>().unwrap();
+        let (response_tx, response_rx) = ipc::channel::<CliResponse>().unwrap();
+        let forwarder = std::thread::spawn(move || {
+            forward_cli_request(CliRequest::DebugState, request_tx, response_rx)
+        });
+
+        assert!(matches!(request_rx.recv(), Ok(CliRequest::DebugState)));
+        response_tx.send(CliResponse::PromptOpenBehavior).unwrap();
+        // An answer here would be saved to settings as if the user had chosen it.
+        assert!(
+            request_rx.recv().is_err(),
+            "the request channel should close without a SetOpenBehavior answer"
+        );
+
+        response_tx.send(CliResponse::Exit { status: 0 }).unwrap();
+        assert_eq!(forwarder.join().unwrap().unwrap(), Some(0));
+    }
+
+    #[test]
+    fn test_split_paths_and_urls() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let canonical = std::fs::canonicalize(file).unwrap();
+        let url = "zed://file/C:/project/main.rs:3";
+
+        let (paths, urls) = split_paths_and_urls(&[format!("{file}:2:5"), url.to_string()]);
+
+        assert_eq!(paths, [format!("{}:2:5", canonical.display())]);
+        assert_eq!(urls, [url]);
+    }
 }

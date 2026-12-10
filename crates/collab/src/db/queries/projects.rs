@@ -53,14 +53,14 @@ impl Database {
                 .await?
                 .context("could not find participant")?;
             if participant.room_id != room_id {
-                return Err(anyhow!("shared project on unexpected room"))?;
+                Err(anyhow!("shared project on unexpected room"))?;
             }
             if !participant
                 .role
                 .unwrap_or(ChannelRole::Member)
                 .can_edit_projects()
             {
-                return Err(anyhow!("guests cannot share projects"))?;
+                Err(anyhow!("guests cannot share projects"))?;
             }
 
             let project = project::ActiveModel {
@@ -135,20 +135,14 @@ impl Database {
         connection: ConnectionId,
     ) -> Result<TransactionGuard<(bool, Option<proto::Room>, Vec<ConnectionId>)>> {
         self.project_transaction(project_id, |tx| async move {
+            let project = self.check_project_host(project_id, connection, &tx).await?;
             let guest_connection_ids = self.project_guest_connection_ids(project_id, &tx).await?;
-            let project = project::Entity::find_by_id(project_id)
-                .one(&*tx)
-                .await?
-                .context("project not found")?;
             let room = if let Some(room_id) = project.room_id {
                 Some(self.get_room(room_id, &tx).await?)
             } else {
                 None
             };
-            if project.host_connection()? == connection {
-                return Ok((true, room, guest_connection_ids));
-            }
-            Err(anyhow!("cannot unshare a project hosted by another user"))?
+            Ok((true, room, guest_connection_ids))
         })
         .await
     }
@@ -161,17 +155,7 @@ impl Database {
         worktrees: &[proto::WorktreeMetadata],
     ) -> Result<TransactionGuard<(Option<proto::Room>, Vec<ConnectionId>)>> {
         self.project_transaction(project_id, |tx| async move {
-            let project = project::Entity::find_by_id(project_id)
-                .filter(
-                    Condition::all()
-                        .add(project::Column::HostConnectionId.eq(connection.id as i32))
-                        .add(
-                            project::Column::HostConnectionServerId.eq(connection.owner_id as i32),
-                        ),
-                )
-                .one(&*tx)
-                .await?
-                .context("no such project")?;
+            let project = self.check_project_host(project_id, connection, &tx).await?;
 
             self.update_project_worktrees(project.id, worktrees, &tx)
                 .await?;
@@ -233,7 +217,7 @@ impl Database {
         if update.removed_entries.len() > proto::MAX_WORKTREE_UPDATE_MAX_CHUNK_SIZE
             || update.updated_entries.len() > proto::MAX_WORKTREE_UPDATE_MAX_CHUNK_SIZE
         {
-            return Err(anyhow!(
+            Err(anyhow!(
                 "invalid worktree update. removed entries: {}, updated entries: {}",
                 update.removed_entries.len(),
                 update.updated_entries.len()
@@ -243,18 +227,7 @@ impl Database {
         let project_id = ProjectId::from_proto(update.project_id);
         let worktree_id = update.worktree_id as i64;
         self.project_transaction(project_id, |tx| async move {
-            // Ensure the update comes from the host.
-            let _project = project::Entity::find_by_id(project_id)
-                .filter(
-                    Condition::all()
-                        .add(project::Column::HostConnectionId.eq(connection.id as i32))
-                        .add(
-                            project::Column::HostConnectionServerId.eq(connection.owner_id as i32),
-                        ),
-                )
-                .one(&*tx)
-                .await?
-                .with_context(|| format!("no such project: {project_id}"))?;
+            self.check_project_host(project_id, connection, &tx).await?;
 
             // Update metadata.
             worktree::Entity::update(worktree::ActiveModel {
@@ -276,7 +249,7 @@ impl Database {
 
             if !update.updated_entries.is_empty() {
                 worktree_entry::Entity::insert_many(update.updated_entries.iter().map(|entry| {
-                    let mtime = entry.mtime.clone().unwrap_or_default();
+                    let mtime = entry.mtime.unwrap_or_default();
                     worktree_entry::ActiveModel {
                         project_id: ActiveValue::set(project_id),
                         worktree_id: ActiveValue::set(worktree_id),
@@ -524,14 +497,7 @@ impl Database {
         self.project_transaction(project_id, |tx| async move {
             let summary = update.summary.as_ref().context("invalid summary")?;
 
-            // Ensure the update comes from the host.
-            let project = project::Entity::find_by_id(project_id)
-                .one(&*tx)
-                .await?
-                .context("no such project")?;
-            if project.host_connection()? != connection {
-                return Err(anyhow!("can't update a project hosted by someone else"))?;
-            }
+            self.check_project_host(project_id, connection, &tx).await?;
 
             // Update summary.
             worktree_diagnostic_summary::Entity::insert(worktree_diagnostic_summary::ActiveModel {
@@ -574,14 +540,7 @@ impl Database {
         self.project_transaction(project_id, |tx| async move {
             let server = update.server.as_ref().context("invalid language server")?;
 
-            // Ensure the update comes from the host.
-            let project = project::Entity::find_by_id(project_id)
-                .one(&*tx)
-                .await?
-                .context("no such project")?;
-            if project.host_connection()? != connection {
-                return Err(anyhow!("can't update a project hosted by someone else"))?;
-            }
+            self.check_project_host(project_id, connection, &tx).await?;
 
             // Add the newly-started language server.
             language_server::Entity::insert(language_server::ActiveModel {
@@ -614,6 +573,37 @@ impl Database {
         .await
     }
 
+    pub async fn update_language_server(
+        &self,
+        update: &proto::UpdateLanguageServer,
+        connection: ConnectionId,
+    ) -> Result<TransactionGuard<Vec<ConnectionId>>> {
+        let project_id = ProjectId::from_proto(update.project_id);
+        self.project_transaction(project_id, |tx| async move {
+            self.check_project_host(project_id, connection, &tx).await?;
+
+            if let Some(proto::update_language_server::Variant::MetadataUpdated(metadata)) =
+                &update.variant
+                && let Some(capabilities) = &metadata.capabilities
+            {
+                #[cfg(feature = "test-support")]
+                self.run_test_hook(|options| &options.before_language_server_capabilities_update)
+                    .await;
+                language_server::Entity::update(language_server::ActiveModel {
+                    project_id: ActiveValue::unchanged(project_id),
+                    id: ActiveValue::unchanged(update.language_server_id as i64),
+                    capabilities: ActiveValue::set(capabilities.clone()),
+                    ..Default::default()
+                })
+                .exec(&*tx)
+                .await?;
+            }
+
+            self.project_guest_connection_ids(project_id, &tx).await
+        })
+        .await
+    }
+
     /// Updates the worktree settings for the given connection.
     pub async fn update_worktree_settings(
         &self,
@@ -622,20 +612,14 @@ impl Database {
     ) -> Result<TransactionGuard<Vec<ConnectionId>>> {
         let project_id = ProjectId::from_proto(update.project_id);
         let kind = match update.kind {
-            Some(kind) => proto::LocalSettingsKind::from_i32(kind)
+            Some(kind) => proto::LocalSettingsKind::try_from(kind)
+                .ok()
                 .with_context(|| format!("unknown worktree settings kind: {kind}"))?,
             None => proto::LocalSettingsKind::Settings,
         };
         let kind = LocalSettingsKind::from_proto(kind);
         self.project_transaction(project_id, |tx| async move {
-            // Ensure the update comes from the host.
-            let project = project::Entity::find_by_id(project_id)
-                .one(&*tx)
-                .await?
-                .context("no such project")?;
-            if project.host_connection()? != connection {
-                return Err(anyhow!("can't update a project hosted by someone else"))?;
-            }
+            self.check_project_host(project_id, connection, &tx).await?;
 
             if let Some(content) = &update.content {
                 worktree_settings_file::Entity::insert(worktree_settings_file::ActiveModel {
@@ -897,6 +881,7 @@ impl Database {
                         head_commit_details,
                         branch_list: Vec::new(),
                         branch_list_error: None,
+                        remote_default_branch: None,
                         scan_id: db_repository_entry.scan_id as u64,
                         is_last_update: true,
                         merge_message: db_repository_entry.merge_message,
@@ -1085,24 +1070,26 @@ impl Database {
         connection_id: ConnectionId,
     ) -> Result<()> {
         self.project_transaction(project_id, |tx| async move {
-            project::Entity::find()
-                .filter(
-                    Condition::all()
-                        .add(project::Column::Id.eq(project_id))
-                        .add(project::Column::HostConnectionId.eq(Some(connection_id.id as i32)))
-                        .add(
-                            project::Column::HostConnectionServerId
-                                .eq(Some(connection_id.owner_id as i32)),
-                        ),
-                )
-                .one(&*tx)
-                .await?
-                .context("failed to read project host")?;
-
+            self.check_project_host(project_id, connection_id, &tx)
+                .await?;
             Ok(())
         })
         .await
         .map(|guard| guard.into_inner())
+    }
+
+    async fn check_project_host(
+        &self,
+        project_id: ProjectId,
+        connection: ConnectionId,
+        tx: &DatabaseTransaction,
+    ) -> Result<project::Model> {
+        Ok(project::Entity::find_by_id(project_id)
+            .filter(project::Column::HostConnectionId.eq(connection.id as i32))
+            .filter(project::Column::HostConnectionServerId.eq(connection.owner_id as i32))
+            .one(tx)
+            .await?
+            .context("failed to read project host")?)
     }
 
     /// Returns the current project if the given user is authorized to access it with the specified capability.
@@ -1134,12 +1121,12 @@ impl Database {
         match capability {
             Capability::ReadWrite => {
                 if !role.can_edit_projects() {
-                    return Err(anyhow!("not authorized to edit projects"))?;
+                    Err(anyhow!("not authorized to edit projects"))?;
                 }
             }
             Capability::ReadOnly => {
                 if !role.can_read_projects() {
-                    return Err(anyhow!("not authorized to read projects"))?;
+                    Err(anyhow!("not authorized to read projects"))?;
                 }
             }
         }

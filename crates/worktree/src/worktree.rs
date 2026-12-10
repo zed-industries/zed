@@ -6,6 +6,9 @@ use anyhow::{Context as _, Result, anyhow};
 use clock::ReplicaId;
 use collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use encoding_rs::Encoding;
+use file_content::{
+    ByteContent, DecodingReader, decode_byte_header, detect_encoding, encode_text, read_byte_header,
+};
 use fs::{
     Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, Watcher, copy_recursive,
     read_dir_items,
@@ -19,6 +22,7 @@ use futures::{
     select_biased, stream,
     task::Poll,
 };
+use futures_lite::future::yield_now;
 use fuzzy::CharBag;
 use git::{
     BISECT_LOG, COMMIT_MESSAGE, DOT_GIT, FETCH_HEAD, FSMONITOR_DAEMON, GC_PID, GITIGNORE,
@@ -31,9 +35,7 @@ use gpui::{
     Task,
 };
 pub use ignore::{IgnoreKind, IgnoreStack};
-use language::{
-    ByteContent, DiskState, FILE_ANALYSIS_BYTES, analyze_byte_content, decode_text, encode_text,
-};
+use language::DiskState;
 
 use async_channel::{self, Sender};
 use parking_lot::Mutex;
@@ -59,8 +61,9 @@ use std::{
     ffi::OsStr,
     fmt,
     future::Future,
+    io::Read,
     mem::{self},
-    ops::{Deref, DerefMut, Range},
+    ops::{Bound, Deref, DerefMut, Range},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -74,11 +77,17 @@ use text::{LineEnding, Rope};
 use util::{
     ResultExt, maybe,
     paths::{PathMatcher, PathStyle, SanitizedPath, home_dir},
-    rel_path::RelPath,
+    rel_path::{RelPath, RelPathBuf},
 };
 pub use worktree_settings::WorktreeSettings;
 
 pub const FS_WATCH_LATENCY: Duration = Duration::from_millis(100);
+
+/// How often the background scanner verifies that the worktree root still
+/// exists at its recorded path. Native watchers report the root itself being
+/// renamed or deleted, but not a rename of one of its ancestors, which leaves
+/// the watcher silently attached to a path that no longer exists.
+pub const ROOT_PATH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A set of local or remote files that are being opened as part of a project.
 /// Responsible for tracking related FS (for local)/collab (for remote) events and corresponding updates.
@@ -108,7 +117,8 @@ pub enum CreatedEntry {
 #[derive(Debug)]
 pub struct LoadedFile {
     pub file: Arc<File>,
-    pub text: String,
+    pub text: Rope,
+    pub line_ending: LineEnding,
     pub encoding: &'static Encoding,
     pub has_bom: bool,
     pub is_writable: bool,
@@ -183,6 +193,8 @@ pub struct Snapshot {
     entries_by_id: SumTree<PathEntry>,
     root_repo_common_dir: Option<Arc<SanitizedPath>>,
     root_repo_is_linked_worktree: bool,
+    root_repo_work_directory: Option<Arc<SanitizedPath>>,
+    root_repo_source_common_dir: Option<Arc<SanitizedPath>>,
 
     /// A number that increases every time the worktree begins scanning
     /// a set of paths from the filesystem. This scanning could be caused
@@ -299,6 +311,10 @@ struct RemovedEntriesGeneration {
 }
 
 impl RemovedEntries {
+    fn is_empty(&self) -> bool {
+        self.current.is_empty() && self.previous.is_empty()
+    }
+
     fn insert(&mut self, entry: &Entry) {
         self.current.insert(entry);
     }
@@ -325,6 +341,10 @@ impl RemovedEntries {
 }
 
 impl RemovedEntriesGeneration {
+    fn is_empty(&self) -> bool {
+        self.by_inode.is_empty() && self.by_path.is_empty()
+    }
+
     fn insert(&mut self, entry: &Entry) {
         self.by_path.insert(entry.path.clone(), entry.clone());
         match self.by_inode.entry(entry.inode) {
@@ -394,6 +414,7 @@ struct LocalRepositoryEntry {
     /// `common_dir_abs_path`. For a submodule or worktree, this is some subdirectory of the
     /// commondir like `/project/.git/modules/foo`.
     repository_dir_abs_path: Arc<Path>,
+    source_common_dir_abs_path: Option<Arc<Path>>,
 }
 
 impl sum_tree::Item for LocalRepositoryEntry {
@@ -464,6 +485,11 @@ pub enum Event {
     UpdatedRootRepoCommonDir {
         old: Option<Arc<SanitizedPath>>,
     },
+    /// The worktree root was moved. Entry paths are unchanged, but their
+    /// absolute paths now resolve against the new root.
+    UpdatedRootAbsPath {
+        old: Arc<SanitizedPath>,
+    },
     DeletedEntry(ProjectEntryId),
     /// The worktree root itself has been deleted (for single-file worktrees)
     Deleted,
@@ -503,18 +529,10 @@ impl Worktree {
             None
         };
 
-        let (root_repo_common_dir, root_repo_is_linked_worktree) = if visible {
-            discover_root_repo_metadata(&abs_path, fs.as_ref())
-                .await
-                .map(|(common_dir, is_linked_worktree)| {
-                    (
-                        Some(SanitizedPath::from_arc(common_dir)),
-                        is_linked_worktree,
-                    )
-                })
-                .unwrap_or((None, false))
+        let root_repo_metadata = if visible {
+            discover_root_repo_metadata(&abs_path, fs.as_ref()).await
         } else {
-            (None, false)
+            None
         };
         Ok(cx.new(move |cx: &mut Context<Worktree>| {
             let mut snapshot = LocalSnapshot {
@@ -536,8 +554,13 @@ impl Worktree {
                 ),
                 root_file_handle,
             };
-            snapshot.root_repo_common_dir = root_repo_common_dir;
-            snapshot.root_repo_is_linked_worktree = root_repo_is_linked_worktree;
+            if let Some(metadata) = root_repo_metadata {
+                snapshot.root_repo_common_dir = Some(SanitizedPath::from_arc(metadata.common_dir));
+                snapshot.root_repo_is_linked_worktree = metadata.is_linked_worktree;
+                snapshot.root_repo_work_directory = Some(snapshot.abs_path.clone());
+                snapshot.root_repo_source_common_dir =
+                    metadata.source_common_dir.map(SanitizedPath::from_arc);
+            }
 
             let worktree_id = snapshot.id();
             let settings_location = Some(SettingsLocation {
@@ -692,6 +715,10 @@ impl Worktree {
                         let old_root_repo_common_dir = this.snapshot.root_repo_common_dir.clone();
                         let old_root_repo_is_linked_worktree =
                             this.snapshot.root_repo_is_linked_worktree;
+                        let old_root_repo_work_directory =
+                            this.snapshot.root_repo_work_directory.clone();
+                        let old_root_repo_source_common_dir =
+                            this.snapshot.root_repo_source_common_dir.clone();
                         let mut changed_entries: Vec<(Arc<RelPath>, ProjectEntryId, PathChange)> =
                             Vec::new();
                         {
@@ -738,6 +765,10 @@ impl Worktree {
                         if this.snapshot.root_repo_common_dir != old_root_repo_common_dir
                             || this.snapshot.root_repo_is_linked_worktree
                                 != old_root_repo_is_linked_worktree
+                            || this.snapshot.root_repo_work_directory
+                                != old_root_repo_work_directory
+                            || this.snapshot.root_repo_source_common_dir
+                                != old_root_repo_source_common_dir
                             || (is_first_update && this.snapshot.root_repo_common_dir.is_none())
                         {
                             cx.emit(Event::UpdatedRootRepoCommonDir {
@@ -1281,8 +1312,9 @@ impl Worktree {
                 && let Ok(stripped) = full_path.strip_prefix(home_dir())
             {
                 self.path_style
-                    .join("~", &*stripped.to_string_lossy())
-                    .unwrap()
+                    .join(Path::new("~"), stripped)
+                    .to_string_lossy()
+                    .into_owned()
             } else {
                 full_path.to_string_lossy().into_owned()
             };
@@ -1353,7 +1385,7 @@ impl LocalWorktree {
             let background = cx.background_executor().clone();
             async move {
                 let defer_watch =
-                    force_defer_watch || (scanning_enabled && fs::requires_poll_watcher(&abs_path));
+                    force_defer_watch || (scanning_enabled && fs.requires_poll_watcher(&abs_path));
 
                 let (events, watcher) = if scanning_enabled && !defer_watch {
                     fs.watch(&abs_path, FS_WATCH_LATENCY).await
@@ -1439,26 +1471,38 @@ impl LocalWorktree {
     ) {
         let repo_changes = self.changed_repos(&self.snapshot, &mut new_snapshot);
 
-        if let Some((common_dir, is_linked_worktree)) = new_snapshot
-            .local_repo_for_work_directory_path(RelPath::empty())
-            .map(|repo| {
-                (
-                    SanitizedPath::from_arc(repo.common_dir_abs_path.clone()),
-                    repo.repository_dir_abs_path != repo.common_dir_abs_path,
-                )
-            })
+        if let Some((common_dir, is_linked_worktree, work_directory, source_common_dir)) =
+            new_snapshot
+                .local_repo_for_work_directory_path(RelPath::empty())
+                .map(|repo| {
+                    (
+                        SanitizedPath::from_arc(repo.common_dir_abs_path.clone()),
+                        repo.repository_dir_abs_path != repo.common_dir_abs_path,
+                        SanitizedPath::from_arc(repo.work_directory_abs_path.clone()),
+                        repo.source_common_dir_abs_path
+                            .clone()
+                            .map(SanitizedPath::from_arc),
+                    )
+                })
         {
             new_snapshot.root_repo_common_dir = Some(common_dir);
             new_snapshot.root_repo_is_linked_worktree = is_linked_worktree;
+            new_snapshot.root_repo_work_directory = Some(work_directory);
+            new_snapshot.root_repo_source_common_dir = source_common_dir;
         } else {
             new_snapshot.root_repo_common_dir = None;
             new_snapshot.root_repo_is_linked_worktree = false;
+            new_snapshot.root_repo_work_directory = None;
+            new_snapshot.root_repo_source_common_dir = None;
         }
 
         let root_repo_metadata_changed = self.snapshot.root_repo_common_dir
             != new_snapshot.root_repo_common_dir
             || self.snapshot.root_repo_is_linked_worktree
-                != new_snapshot.root_repo_is_linked_worktree;
+                != new_snapshot.root_repo_is_linked_worktree
+            || self.snapshot.root_repo_work_directory != new_snapshot.root_repo_work_directory
+            || self.snapshot.root_repo_source_common_dir
+                != new_snapshot.root_repo_source_common_dir;
         let old_root_repo_common_dir =
             root_repo_metadata_changed.then(|| self.snapshot.root_repo_common_dir.clone());
         self.snapshot = new_snapshot;
@@ -1515,7 +1559,7 @@ impl LocalWorktree {
                                 repository_dir_abs_path: Some(
                                     new_repo.repository_dir_abs_path.clone(),
                                 ),
-                                common_dir_abs_path: Some(new_repo.common_dir_abs_path.clone()),
+                                common_dir_abs_path: Some(new_repo.common_dir_abs_path),
                             });
                             new_repos.next();
                         }
@@ -1539,7 +1583,7 @@ impl LocalWorktree {
                                 changes.push(UpdatedGitRepository {
                                     work_directory_id: new_entry_id,
                                     old_work_directory_abs_path: Some(
-                                        old_repo.work_directory_abs_path.clone(),
+                                        old_repo.work_directory_abs_path,
                                     ),
                                     new_work_directory_abs_path: Some(
                                         new_repo.work_directory_abs_path.clone(),
@@ -1548,7 +1592,7 @@ impl LocalWorktree {
                                     repository_dir_abs_path: Some(
                                         new_repo.repository_dir_abs_path.clone(),
                                     ),
-                                    common_dir_abs_path: Some(new_repo.common_dir_abs_path.clone()),
+                                    common_dir_abs_path: Some(new_repo.common_dir_abs_path),
                                 });
                             }
                             new_repos.next();
@@ -1557,9 +1601,7 @@ impl LocalWorktree {
                         Ordering::Greater => {
                             changes.push(UpdatedGitRepository {
                                 work_directory_id: old_entry_id,
-                                old_work_directory_abs_path: Some(
-                                    old_repo.work_directory_abs_path.clone(),
-                                ),
+                                old_work_directory_abs_path: Some(old_repo.work_directory_abs_path),
                                 new_work_directory_abs_path: None,
                                 dot_git_abs_path: None,
                                 repository_dir_abs_path: None,
@@ -1576,7 +1618,7 @@ impl LocalWorktree {
                         new_work_directory_abs_path: Some(repo.work_directory_abs_path.clone()),
                         dot_git_abs_path: Some(repo.dot_git_abs_path.clone()),
                         repository_dir_abs_path: Some(repo.repository_dir_abs_path.clone()),
-                        common_dir_abs_path: Some(repo.common_dir_abs_path.clone()),
+                        common_dir_abs_path: Some(repo.common_dir_abs_path),
                     });
                     new_repos.next();
                 }
@@ -1587,7 +1629,7 @@ impl LocalWorktree {
                         new_work_directory_abs_path: None,
                         dot_git_abs_path: Some(repo.dot_git_abs_path.clone()),
                         repository_dir_abs_path: Some(repo.repository_dir_abs_path.clone()),
-                        common_dir_abs_path: Some(repo.common_dir_abs_path.clone()),
+                        common_dir_abs_path: Some(repo.common_dir_abs_path),
                     });
                     old_repos.next();
                 }
@@ -1715,7 +1757,8 @@ impl LocalWorktree {
             {
                 anyhow::bail!("File is too large to load");
             }
-            let (text, encoding, has_bom) = decode_file_text(fs.as_ref(), &abs_path).await?;
+            let (text, line_ending, encoding, has_bom) =
+                decode_file_text_to_rope(fs.as_ref(), &abs_path).await?;
             let is_writable = metadata.is_some_and(|metadata| metadata.is_writable);
 
             let worktree = this.upgrade().context("worktree was dropped")?;
@@ -1748,6 +1791,7 @@ impl LocalWorktree {
             Ok(LoadedFile {
                 file,
                 text,
+                line_ending,
                 encoding,
                 has_bom,
                 is_writable,
@@ -2225,8 +2269,9 @@ impl LocalWorktree {
     pub fn update_abs_path_and_refresh(
         &mut self,
         new_path: Arc<SanitizedPath>,
-        cx: &Context<Worktree>,
+        cx: &mut Context<Worktree>,
     ) {
+        let old_path = self.snapshot.abs_path.clone();
         self.snapshot.git_repositories = Default::default();
         self.snapshot.ignores_by_parent_abs_path = Default::default();
         let root_name = new_path
@@ -2238,6 +2283,9 @@ impl LocalWorktree {
             });
         self.snapshot.update_abs_path(new_path, root_name);
         self.restart_background_scanners(cx);
+        if self.snapshot.abs_path != old_path {
+            cx.emit(Event::UpdatedRootAbsPath { old: old_path });
+        }
     }
     #[cfg(feature = "test-support")]
     pub fn set_defer_watch(&mut self, defer: bool, cx: &mut Context<Worktree>) {
@@ -2533,6 +2581,8 @@ impl Snapshot {
             entries_by_id: Default::default(),
             root_repo_common_dir: None,
             root_repo_is_linked_worktree: false,
+            root_repo_work_directory: None,
+            root_repo_source_common_dir: None,
             scan_id: 1,
             completed_scan_id: 0,
         }
@@ -2566,6 +2616,18 @@ impl Snapshot {
 
     pub fn root_repo_is_linked_worktree(&self) -> bool {
         self.root_repo_is_linked_worktree
+    }
+
+    pub fn root_repo_work_directory(&self) -> Option<&Arc<Path>> {
+        self.root_repo_work_directory
+            .as_ref()
+            .map(SanitizedPath::cast_arc_ref)
+    }
+
+    pub fn root_repo_source_common_dir(&self) -> Option<&Arc<Path>> {
+        self.root_repo_source_common_dir
+            .as_ref()
+            .map(SanitizedPath::cast_arc_ref)
     }
 
     fn build_initial_update(&self, project_id: u64, worktree_id: u64) -> proto::UpdateWorktree {
@@ -2631,7 +2693,6 @@ impl Snapshot {
             PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id: 0,
             },
             (),
@@ -2721,7 +2782,6 @@ impl Snapshot {
             entries_by_id_edits.push(Edit::Insert(PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id: 0,
             }));
             entries_by_path_edits.push(Edit::Insert(entry));
@@ -2948,6 +3008,28 @@ impl Snapshot {
 }
 
 impl LocalSnapshot {
+    /// Maps an absolute path inside a scanned external (symlinked) directory,
+    /// given by its canonical form, to its path within this worktree.
+    pub fn relative_path_for_external_abs_path(&self, abs_path: &Path) -> Option<RelPathBuf> {
+        let mut query = abs_path;
+        loop {
+            let (canonical, relative) = self
+                .external_canonical_to_relative
+                .range::<Path, _>((Bound::Unbounded, Bound::Included(query)))
+                .next_back()?;
+            if let Ok(suffix) = abs_path.strip_prefix(canonical) {
+                let suffix = RelPath::new(suffix, PathStyle::local()).ok()?;
+                return Some(relative.join(&suffix));
+            }
+            // Keys are nested, so the nearest smaller key can be under a sibling
+            // directory. No key lies between it and `query`, so no ancestor of
+            // `query` below their common ancestor is a key. Retry from there.
+            query = query
+                .ancestors()
+                .find(|ancestor| canonical.starts_with(ancestor))?;
+        }
+    }
+
     fn local_repo_for_work_directory_path(&self, path: &RelPath) -> Option<&LocalRepositoryEntry> {
         self.git_repositories
             .iter()
@@ -3033,7 +3115,6 @@ impl LocalSnapshot {
             PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id,
             },
             (),
@@ -3103,6 +3184,8 @@ impl LocalSnapshot {
         for repo_exclude in repo_excludes.into_iter().rev() {
             ignore_stack = ignore_stack.append(IgnoreKind::RepoExclude, repo_exclude);
         }
+        ignore_stack.global_ignore_root =
+            Some(repo_root.clone().unwrap_or_else(|| self.abs_path().clone()));
         ignore_stack.repo_root = repo_root;
         let mut ancestor_ignore_stack = ignore_stack.clone();
         for (parent_abs_path, ignore) in new_ignores.into_iter().rev() {
@@ -3296,6 +3379,15 @@ impl BackgroundScannerState {
             return Some(removed_entry.id);
         }
 
+        let existing_entry = self.snapshot.entry_for_path(path);
+
+        // An excluded symlink can share this inode without representing a rename
+        if let Some(entry) = existing_entry
+            && entry.inode == inode
+        {
+            return Some(entry.id);
+        }
+
         // If an entry with the same inode was removed from the worktree during this scan,
         // then it *might* represent the same file or directory. But the OS might also have
         // re-used the inode for a completely different file or directory.
@@ -3307,7 +3399,7 @@ impl BackgroundScannerState {
             (removed_entry.mtime == Some(mtime) || *removed_entry.path == *path)
                 .then_some(removed_entry.id)
         } else {
-            Some(self.snapshot.entry_for_path(path)?.id)
+            Some(existing_entry?.id)
         }
     }
 
@@ -3371,7 +3463,6 @@ impl BackgroundScannerState {
             entries_by_id_edits.push(Edit::Insert(PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id: self.snapshot.scan_id,
             }));
             entries_by_path_edits.push(Edit::Insert(entry));
@@ -3491,10 +3582,10 @@ impl BackgroundScannerState {
                 }
             }
 
-            if let Err(ix) = removed_ids.binary_search(&entry.id) {
-                removed_ids.insert(ix, entry.id);
-            }
+            removed_ids.push(entry.id);
         }
+        removed_ids.sort_unstable();
+        removed_ids.dedup();
 
         self.snapshot
             .entries_by_id
@@ -3600,8 +3691,43 @@ impl BackgroundScannerState {
         if repository_dir_abs_path != common_dir_abs_path {
             watch_git_dir_subdirectories(&repository_dir_abs_path, fs, watcher).await;
         }
-
         let work_directory_id = work_dir_entry.id;
+        let source_common_dir_abs_path = if work_directory.path_key().0.is_empty() {
+            let startup_source_common_dir_abs_path =
+                self.snapshot.root_repo_source_common_dir.take();
+            watch_delta_source_inputs(&common_dir_abs_path, fs, watcher)
+                .await
+                .log_err();
+            match discover_delta_source_common_dir(&common_dir_abs_path, fs).await {
+                Ok(source_common_dir_abs_path) => source_common_dir_abs_path,
+                Err(error) => {
+                    log::error!("{error:#}");
+                    source_common_dir_after_failed_discovery(
+                        self.snapshot.git_repositories.get(&work_directory_id).map(
+                            |existing_repository| {
+                                (
+                                    existing_repository.common_dir_abs_path.as_ref(),
+                                    existing_repository.source_common_dir_abs_path.as_ref(),
+                                )
+                            },
+                        ),
+                        self.snapshot
+                            .root_repo_common_dir()
+                            .map(|root_common_dir_abs_path| {
+                                (
+                                    root_common_dir_abs_path.as_ref(),
+                                    startup_source_common_dir_abs_path
+                                        .as_ref()
+                                        .map(SanitizedPath::cast_arc_ref),
+                                )
+                            }),
+                        &common_dir_abs_path,
+                    )
+                }
+            }
+        } else {
+            None
+        };
 
         // A repository can be re-inserted when its `.git` entry is re-discovered, e.g.
         // during a watcher-forced rescan. Carry the existing `git_dir_scan_id` forward
@@ -3628,6 +3754,7 @@ impl BackgroundScannerState {
             dot_git_abs_path,
             common_dir_abs_path,
             repository_dir_abs_path,
+            source_common_dir_abs_path,
         };
 
         self.snapshot
@@ -3658,6 +3785,36 @@ async fn watch_git_dir_subdirectories(git_dir_abs_path: &Path, fs: &dyn Fs, watc
     }
 
     watch_dir_tree(git_dir_abs_path.join(REFS_DIR), fs, watcher).await;
+}
+
+async fn watch_delta_source_inputs(
+    common_dir_abs_path: &Path,
+    fs: &dyn Fs,
+    watcher: &dyn Watcher,
+) -> Result<()> {
+    if !may_be_delta_clone(common_dir_abs_path) {
+        return Ok(());
+    }
+    let mut result = Ok(());
+    for input_path in [OBJECTS_ALTERNATES, DELTA_CHECKOUT_MARKER] {
+        let mut input_dir_abs_path = common_dir_abs_path.to_path_buf();
+        for component in Path::new(input_path)
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+        {
+            input_dir_abs_path.push(component);
+            if !fs.is_dir(&input_dir_abs_path).await {
+                break;
+            }
+            result = result.and(
+                watcher
+                    .add(&input_dir_abs_path)
+                    .context("failed to add checkout source directory to watcher"),
+            );
+        }
+    }
+    result
 }
 
 /// Watches a directory and all of its descendant directories.
@@ -3697,13 +3854,19 @@ async fn is_dot_git(path: &Path, fs: &dyn Fs) -> bool {
 
     // If we're in a bare repository, we are not inside a `.git` folder. In a
     // bare repository, the root folder contains what would normally be in the
-    // `.git` folder.
-    let head_metadata = fs.metadata(&path.join("HEAD")).await;
-    if !matches!(head_metadata, Ok(Some(_))) {
-        return false;
-    }
-    let config_metadata = fs.metadata(&path.join("config")).await;
-    matches!(config_metadata, Ok(Some(_)))
+    // `.git` folder, so `HEAD` and `config` must be files: source directories
+    // can contain entries with those names (`head` matches `HEAD` on
+    // case-insensitive filesystems).
+    //
+    // `HEAD` may be a symlink (`core.preferSymlinkRefs`) that dangles once its
+    // ref only lives in `packed-refs`; Git resolves it by name, so a broken
+    // link still counts.
+    fs.is_file(&path.join("config")).await && is_file_or_symlink(&path.join("HEAD"), fs).await
+}
+
+/// Whether the path is a file or a symlink, without resolving the link.
+async fn is_file_or_symlink(path: &Path, fs: &dyn Fs) -> bool {
+    fs.is_file(path).await || fs.read_link(path).await.is_ok()
 }
 
 async fn build_gitignore(abs_path: &Path, fs: &dyn Fs) -> Result<Gitignore> {
@@ -3712,6 +3875,7 @@ async fn build_gitignore(abs_path: &Path, fs: &dyn Fs) -> Result<Gitignore> {
 }
 
 async fn build_gitignore_with_root(abs_path: &Path, root: &Path, fs: &dyn Fs) -> Result<Gitignore> {
+    anyhow::ensure!(fs.is_file(abs_path).await, "{abs_path:?} is not a file");
     let contents = fs
         .load(abs_path)
         .await
@@ -3811,6 +3975,10 @@ impl language::File for File {
         self.worktree.read(cx).full_path(&self.path)
     }
 
+    fn file_system_abs_path(&self, cx: &App) -> Option<PathBuf> {
+        Some(self.worktree.read(cx).absolutize(&self.path))
+    }
+
     /// Returns the last component of this handle's absolute path. If this handle refers to the root
     /// of its worktree, then this method will return the name of the worktree itself.
     fn file_name<'a>(&'a self, cx: &'a App) -> &'a str {
@@ -3831,6 +3999,7 @@ impl language::File for File {
             mtime: self.disk_state.mtime().map(|time| time.into()),
             is_deleted: self.disk_state.is_deleted(),
             is_historic: matches!(self.disk_state, DiskState::Historic { .. }),
+            is_private: self.is_private,
         }
     }
 
@@ -3918,7 +4087,7 @@ impl File {
             disk_state,
             entry_id: proto.entry_id.map(ProjectEntryId::from_proto),
             is_local: false,
-            is_private: false,
+            is_private: proto.is_private,
         })
     }
 
@@ -4259,7 +4428,6 @@ impl sum_tree::ContextLessSummary for EntrySummary {
 struct PathEntry {
     id: ProjectEntryId,
     path: Arc<RelPath>,
-    is_ignored: bool,
     scan_id: usize,
 }
 
@@ -4548,8 +4716,18 @@ impl BackgroundScanner {
             .await;
         }
 
+        // With a deferred watch the initial scan ran with `NullWatcher`, so the Delta source inputs were not watched.
+        // Watch them now and read them again, as they may have changed in between.
+        if self.defer_watch {
+            self.refresh_source_common_dirs().await;
+        }
+
         // Continue processing events until the worktree is dropped.
         self.phase = BackgroundScannerPhase::Events;
+
+        let root_path_check_timer = self.executor.timer(ROOT_PATH_CHECK_INTERVAL).fuse();
+        futures::pin_mut!(root_path_check_timer);
+        let mut root_path_missing = false;
 
         loop {
             select_biased! {
@@ -4604,6 +4782,20 @@ impl BackgroundScanner {
                     if let Some(path) = &global_gitignore_file {
                         self.update_global_gitignore(&path).await;
                     }
+                }
+
+                _ = root_path_check_timer => {
+                    let root_path = self.state.lock().await.snapshot.abs_path.clone();
+                    match self.fs.canonicalize(root_path.as_path()).await {
+                        Ok(_) => root_path_missing = false,
+                        Err(error) => {
+                            if !root_path_missing {
+                                root_path_missing = true;
+                                self.report_root_moved_or_deleted(&root_path, &error).await;
+                            }
+                        }
+                    }
+                    root_path_check_timer.set(self.executor.timer(ROOT_PATH_CHECK_INTERVAL).fuse());
                 }
             }
         }
@@ -4739,57 +4931,67 @@ impl BackgroundScanner {
         events
     }
 
+    /// Called when the worktree root can no longer be canonicalized. Uses the
+    /// open handle on the root to find where it moved to, and reports the new
+    /// location (or, for single-file worktrees, the deletion) to the worktree.
+    async fn report_root_moved_or_deleted(
+        &self,
+        root_path: &Arc<SanitizedPath>,
+        canonicalize_error: &anyhow::Error,
+    ) {
+        let new_path = self
+            .state
+            .lock()
+            .await
+            .snapshot
+            .root_file_handle
+            .clone()
+            .and_then(|handle| match handle.current_path(&self.fs) {
+                Ok(new_path) => Some(new_path),
+                Err(e) => {
+                    log::error!("Failed to refresh worktree root path: {e:#}");
+                    None
+                }
+            })
+            .map(|path| SanitizedPath::new_arc(&path))
+            .filter(|new_path| new_path != root_path);
+
+        if let Some(new_path) = new_path {
+            log::info!(
+                "root renamed from {:?} to {:?}",
+                root_path.as_path(),
+                new_path.as_path(),
+            );
+            self.status_updates_tx
+                .unbounded_send(ScanState::RootUpdated { new_path })
+                .ok();
+        } else {
+            log::error!("root path could not be canonicalized: {canonicalize_error:#}");
+
+            // For single-file worktrees, if we can't canonicalize and the file handle
+            // fallback also failed, the file is gone - close the worktree
+            if self.is_single_file {
+                log::info!(
+                    "single-file worktree root {:?} no longer exists, marking as deleted",
+                    root_path.as_path()
+                );
+                self.status_updates_tx
+                    .unbounded_send(ScanState::RootDeleted)
+                    .ok();
+            }
+        }
+    }
+
     async fn process_events(&self, mut events: Vec<PathEvent>) {
         let root_path = self.state.lock().await.snapshot.abs_path.clone();
-        let root_canonical_path = self.fs.canonicalize(root_path.as_path()).await;
-        let root_canonical_path = match &root_canonical_path {
-            Ok(path) => SanitizedPath::new(path),
-            Err(err) => {
-                let new_path = self
-                    .state
-                    .lock()
-                    .await
-                    .snapshot
-                    .root_file_handle
-                    .clone()
-                    .and_then(|handle| match handle.current_path(&self.fs) {
-                        Ok(new_path) => Some(new_path),
-                        Err(e) => {
-                            log::error!("Failed to refresh worktree root path: {e:#}");
-                            None
-                        }
-                    })
-                    .map(|path| SanitizedPath::new_arc(&path))
-                    .filter(|new_path| *new_path != root_path);
-
-                if let Some(new_path) = new_path {
-                    log::info!(
-                        "root renamed from {:?} to {:?}",
-                        root_path.as_path(),
-                        new_path.as_path(),
-                    );
-                    self.status_updates_tx
-                        .unbounded_send(ScanState::RootUpdated { new_path })
-                        .ok();
-                } else {
-                    log::error!("root path could not be canonicalized: {err:#}");
-
-                    // For single-file worktrees, if we can't canonicalize and the file handle
-                    // fallback also failed, the file is gone - close the worktree
-                    if self.is_single_file {
-                        log::info!(
-                            "single-file worktree root {:?} no longer exists, marking as deleted",
-                            root_path.as_path()
-                        );
-                        self.status_updates_tx
-                            .unbounded_send(ScanState::RootDeleted)
-                            .ok();
-                    }
-                }
+        let root_canonical_path = match self.fs.canonicalize(root_path.as_path()).await {
+            Ok(path) => path,
+            Err(error) => {
+                self.report_root_moved_or_deleted(&root_path, &error).await;
                 return;
             }
         };
-
+        let root_canonical_path = SanitizedPath::new(&root_canonical_path);
         {
             let state = self.state.lock().await;
             events = Self::normalized_events_for_worktree(&state, &root_canonical_path, events);
@@ -4870,9 +5072,16 @@ impl BackgroundScanner {
                         && path_in_git_dir != Path::new(LOGS_REF_STASH))
                         || (path_in_git_dir.starts_with(INFO_DIR)
                             && path_in_git_dir != Path::new(REPO_EXCLUDE))
-                        || skipped_dirs_in_dot_git.iter().any(|skipped_git_subdir| {
+                        || (skipped_dirs_in_dot_git.iter().any(|skipped_git_subdir| {
                             path_in_git_dir.starts_with(skipped_git_subdir)
-                        })
+                        }) && !delta_source_input_changed(
+                            snapshot,
+                            &dot_git_abs_path,
+                            &path_in_git_dir,
+                            self.fs.as_ref(),
+                            self.watcher.as_ref(),
+                        )
+                        .await)
                         || path_in_git_dir.extension().is_some_and(|ext| ext == "lock")
                         || (path_in_git_dir.components().count() == 1
                             && path_in_git_dir
@@ -5026,24 +5235,10 @@ impl BackgroundScanner {
                     && let Ok(path) = RelPath::new(path, PathStyle::local())
                 {
                     path
-                } else if let Some(path) = snapshot.external_canonical_to_relative.iter().find_map(
-                    |(canonical, relative)| {
-                        abs_path
-                            .as_path()
-                            .strip_prefix(canonical.as_ref())
-                            .ok()
-                            .and_then(|suffix| {
-                                RelPath::new(suffix, PathStyle::local())
-                                    .ok()
-                                    .map(|suffix_rel| {
-                                        std::borrow::Cow::Owned(
-                                            relative.join(&suffix_rel).to_rel_path_buf(),
-                                        )
-                                    })
-                            })
-                    },
-                ) {
-                    path
+                } else if let Some(path) =
+                    snapshot.relative_path_for_external_abs_path(abs_path.as_path())
+                {
+                    std::borrow::Cow::Owned(path)
                 } else {
                     skip_ix(&mut ranges_to_drop, ix);
                     continue;
@@ -5336,25 +5531,72 @@ impl BackgroundScanner {
     }
 
     async fn scan_dir(&self, job: &ScanJob) -> Result<()> {
+        if self.settings.is_path_excluded(&job.path) {
+            log::error!("skipping excluded directory {:?}", job.path);
+            return Ok(());
+        }
+        log::trace!("scanning directory {:?}", job.path);
         let root_abs_path;
         let root_char_bag;
         {
             let snapshot = &self.state.lock().await.snapshot;
-            if self.settings.is_path_excluded(&job.path) {
-                log::error!("skipping excluded directory {:?}", job.path);
-                return Ok(());
-            }
-            log::trace!("scanning directory {:?}", job.path);
             root_abs_path = snapshot.abs_path().clone();
             root_char_bag = snapshot.root_char_bag;
         }
 
-        let next_entry_id = self.next_entry_id.clone();
+        let parent_is_private = self.is_path_private(&job.path);
+        let parent_is_hidden = self.settings.is_path_hidden(&job.path);
         let mut ignore_stack = job.ignore_stack.clone();
         let mut new_ignore = None;
         let mut root_canonical_path = None;
         let mut new_entries: Vec<Entry> = Vec::new();
         let mut new_jobs: Vec<Option<ScanJob>> = Vec::new();
+
+        // Watch before reading so a child created after enumeration still
+        // produces an event.
+        //
+        // For external entries, watch the canonical (resolved) path so OS-level
+        // FS events on the real filesystem location are observed. The same
+        // canonical path is stored in both `external_canonical_to_relative`
+        // (for translating canonical-path FS events back to worktree-relative
+        // paths) and `watched_dir_abs_paths_by_entry_id` (used by `remove_path`
+        // to know which abs path to unwatch), so both cleanup paths agree on
+        // the path the watcher was actually registered on.
+        let watched_abs_path: Option<Arc<Path>> = if job.is_external {
+            self.fs
+                .canonicalize(job.abs_path.as_ref())
+                .await
+                .ok()
+                .map(|canonical| {
+                    let canonical: Arc<Path> = canonical.into();
+                    self.watcher.add(&canonical).log_err();
+                    canonical
+                })
+        } else {
+            self.watcher.add(job.abs_path.as_ref()).log_err();
+            Some(job.abs_path.clone())
+        };
+
+        if let Some(watched_abs_path) = watched_abs_path {
+            // Deletion cleanup needs the canonical path even if enumeration fails.
+            let mut state = self.state.lock().await;
+            if job.is_external {
+                state
+                    .snapshot
+                    .external_canonical_to_relative
+                    .insert(watched_abs_path.clone(), job.path.clone());
+            }
+            if let Some(entry_id) = state
+                .snapshot
+                .entry_for_path(&job.path)
+                .map(|entry| entry.id)
+            {
+                state
+                    .watched_dir_abs_paths_by_entry_id
+                    .insert(entry_id, watched_abs_path);
+            }
+        }
+
         let mut child_paths = self
             .fs
             .read_dir(&job.abs_path)
@@ -5371,6 +5613,9 @@ impl BackgroundScanner {
             .collect::<Vec<_>>()
             .await;
 
+        // Siblings sorted by name are in `RelPath` order, which leaves little
+        // sorting for `populate_dir` to do while it holds the lock.
+        child_paths.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
         // Ensure that .git and .gitignore are processed first.
         swap_to_front(&mut child_paths, GITIGNORE);
         swap_to_front(&mut child_paths, DOT_GIT);
@@ -5379,9 +5624,15 @@ impl BackgroundScanner {
             && path.ends_with(DOT_GIT)
         {
             ignore_stack.repo_root = Some(job.abs_path.clone());
+            ignore_stack.global_ignore_root = Some(job.abs_path.clone());
         }
 
-        for child_abs_path in child_paths {
+        // Other workers take ids at the same time, so taking one per child as
+        // it's read would interleave this directory's ids with theirs.
+        // Contiguous ids let `populate_dir` insert into `entries_by_id` in
+        // one place.
+        let first_child_id = self.next_entry_id.fetch_add(child_paths.len(), SeqCst);
+        for (child_index, child_abs_path) in child_paths.into_iter().enumerate() {
             let child_abs_path: Arc<Path> = child_abs_path.into();
             let child_name = child_abs_path.file_name().unwrap();
             let Some(child_path) = child_name
@@ -5423,7 +5674,8 @@ impl BackgroundScanner {
                 }
             }
 
-            if self.settings.is_path_excluded(&child_path) {
+            // `job.path` was checked above, so only the child can match.
+            if self.settings.file_scan_exclusions.is_match(&child_path) {
                 log::debug!("skipping excluded child entry {child_path:?}");
 
                 self.state
@@ -5449,7 +5701,7 @@ impl BackgroundScanner {
             let mut child_entry = Entry::new(
                 child_path.clone(),
                 &child_metadata,
-                ProjectEntryId::new(&next_entry_id),
+                ProjectEntryId::from_usize(first_child_id + child_index),
                 root_char_bag,
                 None,
             );
@@ -5527,28 +5779,32 @@ impl BackgroundScanner {
                     self.settings.is_path_always_included(&child_path, false);
             }
 
+            if parent_is_private
+                || (!self.share_private_files
+                    && self.settings.private_files.is_match(&child_entry.path))
             {
-                let relative_path = job
-                    .path
-                    .join(RelPath::from_unix_str(child_name.to_str().unwrap()).unwrap());
-                if self.is_path_private(&relative_path) {
-                    log::debug!("detected private file: {relative_path:?}");
-                    child_entry.is_private = true;
-                }
-                if self.settings.is_path_hidden(&relative_path) {
-                    log::debug!("detected hidden file: {relative_path:?}");
-                    child_entry.is_hidden = true;
-                }
+                log::debug!("detected private file: {:?}", child_entry.path);
+                child_entry.is_private = true;
+            }
+            if parent_is_hidden || self.settings.hidden_files.is_match(&child_entry.path) {
+                log::debug!("detected hidden file: {:?}", child_entry.path);
+                child_entry.is_hidden = true;
             }
 
             new_entries.push(child_entry);
         }
 
         let mut state = self.state.lock().await;
+        // Ids are only reused from removed entries and from children loaded
+        // earlier. The initial scan has neither, so it skips the lookups.
+        let may_reuse_entry_ids = !state.removed_entries.is_empty()
+            || state.snapshot.child_entries(&job.path).next().is_some();
         // Identify any subdirectories that should not be scanned.
         let mut job_ix = 0;
         for entry in &mut new_entries {
-            state.reuse_entry_id(entry);
+            if may_reuse_entry_ids {
+                state.reuse_entry_id(entry);
+            }
             if entry.is_dir() {
                 if !self.should_scan_directory(&state, entry, ignore_stack.repo_root.is_some()) {
                     log::debug!("defer scanning directory {:?}", entry.path);
@@ -5570,50 +5826,6 @@ impl BackgroundScanner {
         }
 
         state.populate_dir(job.path.clone(), new_entries, new_ignore);
-        // For external entries, watch the canonical (resolved) path so OS-level
-        // FS events on the real filesystem location are observed. The same
-        // canonical path is stored in both `external_canonical_to_relative`
-        // (for translating canonical-path FS events back to worktree-relative
-        // paths) and `watched_dir_abs_paths_by_entry_id` (used by `remove_path`
-        // to know which abs path to unwatch), so both cleanup paths agree on
-        // the path the watcher was actually registered on.
-        //
-        // `canonicalize` is an async filesystem operation that may suspend, so
-        // the lock must not be held across the await point below.
-        drop(state);
-        let watched_abs_path: Option<Arc<Path>> = if job.is_external {
-            self.fs
-                .canonicalize(job.abs_path.as_ref())
-                .await
-                .ok()
-                .map(|canonical| {
-                    let canonical: Arc<Path> = canonical.into();
-                    self.watcher.add(&canonical).log_err();
-                    canonical
-                })
-        } else {
-            self.watcher.add(job.abs_path.as_ref()).log_err();
-            Some(job.abs_path.clone())
-        };
-
-        let mut state = self.state.lock().await;
-        if let Some(watched_abs_path) = &watched_abs_path {
-            if job.is_external {
-                state
-                    .snapshot
-                    .external_canonical_to_relative
-                    .insert(watched_abs_path.clone(), job.path.clone());
-            }
-            if let Some(entry_id) = state
-                .snapshot
-                .entry_for_path(&job.path)
-                .map(|entry| entry.id)
-            {
-                state
-                    .watched_dir_abs_paths_by_entry_id
-                    .insert(entry_id, watched_abs_path.clone());
-            }
-        }
 
         for new_job in new_jobs.into_iter().flatten() {
             job.scan_queue
@@ -5988,8 +6200,7 @@ impl BackgroundScanner {
                 ignore_stack.append(IgnoreKind::Gitignore(job.abs_path.clone()), ignore.clone());
         }
 
-        let mut entries_by_id_edits = Vec::new();
-        let mut entries_by_path_edits = Vec::new();
+        let mut ignore_changes = Vec::new();
         let Some(path) = job
             .abs_path
             .strip_prefix(snapshot.abs_path.as_path())
@@ -6011,6 +6222,7 @@ impl BackgroundScanner {
 
         if let Ok(Some(_)) = self.fs.metadata(&job.abs_path.join(DOT_GIT)).await {
             ignore_stack.repo_root = Some(job.abs_path.clone());
+            ignore_stack.global_ignore_root = Some(job.abs_path.clone());
         }
 
         for mut entry in snapshot.child_entries(&path).cloned() {
@@ -6019,6 +6231,24 @@ impl BackgroundScanner {
             entry.is_ignored = ignore_stack.is_abs_path_ignored(&abs_path, entry.is_dir());
 
             if entry.is_dir() {
+                let state = self.state.lock().await;
+                let Some(current_entry) = state
+                    .snapshot
+                    .entry_for_id(entry.id)
+                    .filter(|current| current.path == entry.path && current.is_dir())
+                else {
+                    continue;
+                };
+                let is_ignored = entry.is_ignored;
+                entry = current_entry.clone();
+                if state
+                    .snapshot
+                    .entries_by_id
+                    .get(&entry.id, ())
+                    .is_some_and(|path_entry| path_entry.scan_id <= snapshot.scan_id)
+                {
+                    entry.is_ignored = is_ignored;
+                }
                 let child_ignore_stack = if entry.is_ignored {
                     IgnoreStack::all()
                 } else {
@@ -6032,7 +6262,6 @@ impl BackgroundScanner {
                     && entry.kind.is_unloaded()
                     && (was_ignored || ignore_stack.repo_root.is_some())
                 {
-                    let state = self.state.lock().await;
                     if self.should_scan_directory(&state, &entry, ignore_stack.repo_root.is_some())
                     {
                         state
@@ -6046,6 +6275,7 @@ impl BackgroundScanner {
                     }
                 }
 
+                drop(state);
                 job.ignore_queue
                     .send(UpdateIgnoreStatusJob {
                         abs_path: abs_path.clone(),
@@ -6058,21 +6288,35 @@ impl BackgroundScanner {
             }
 
             if entry.is_ignored != was_ignored {
-                let mut path_entry = snapshot.entries_by_id.get(&entry.id, ()).unwrap().clone();
-                path_entry.scan_id = snapshot.scan_id;
-                path_entry.is_ignored = entry.is_ignored;
-                entries_by_id_edits.push(Edit::Insert(path_entry));
-                entries_by_path_edits.push(Edit::Insert(entry));
+                ignore_changes.push((entry.id, entry.path, entry.is_ignored));
             }
         }
 
         let state = &mut self.state.lock().await;
-        for edit in &entries_by_path_edits {
-            if let Edit::Insert(entry) = edit
-                && let Err(ix) = state.changed_paths.binary_search(&entry.path)
-            {
-                state.changed_paths.insert(ix, entry.path.clone());
+        let mut entries_by_id_edits = Vec::new();
+        let mut entries_by_path_edits = Vec::new();
+        for (entry_id, path, is_ignored) in ignore_changes {
+            let Some(path_entry) = state.snapshot.entries_by_id.get(&entry_id, ()) else {
+                continue;
+            };
+            if path_entry.path != path || path_entry.scan_id > snapshot.scan_id {
+                continue;
             }
+            let Some(entry) = state.snapshot.entry_for_path(&path) else {
+                continue;
+            };
+            if entry.id != entry_id || entry.is_ignored == is_ignored {
+                continue;
+            }
+            let mut path_entry = path_entry.clone();
+            let mut entry = entry.clone();
+            path_entry.scan_id = state.snapshot.scan_id;
+            entry.is_ignored = is_ignored;
+            if let Err(index) = state.changed_paths.binary_search(&path) {
+                state.changed_paths.insert(index, path);
+            }
+            entries_by_id_edits.push(Edit::Insert(path_entry));
+            entries_by_path_edits.push(Edit::Insert(entry));
         }
 
         state
@@ -6080,6 +6324,42 @@ impl BackgroundScanner {
             .entries_by_path
             .edit(entries_by_path_edits, ());
         state.snapshot.entries_by_id.edit(entries_by_id_edits, ());
+    }
+
+    async fn refresh_source_common_dirs(&self) {
+        let mut state = self.state.lock().await;
+        let Some((work_directory_id, common_dir_abs_path, known_source_common_dir_abs_path)) =
+            state
+                .snapshot
+                .local_repo_for_work_directory_path(RelPath::empty())
+                .map(|repository| {
+                    (
+                        repository.work_directory_id,
+                        repository.common_dir_abs_path.clone(),
+                        repository.source_common_dir_abs_path.clone(),
+                    )
+                })
+        else {
+            return;
+        };
+        let DeltaSourceChange::Replaced(source_common_dir_abs_path) = discover_delta_source_change(
+            &common_dir_abs_path,
+            known_source_common_dir_abs_path.as_ref(),
+            self.fs.as_ref(),
+            self.watcher.as_ref(),
+        )
+        .await
+        else {
+            return;
+        };
+        state
+            .snapshot
+            .git_repositories
+            .update(&work_directory_id, |entry| {
+                entry.source_common_dir_abs_path = source_common_dir_abs_path;
+            });
+        drop(state);
+        self.send_status_update(false, SmallVec::new(), &[]).await;
     }
 
     async fn update_git_repositories(&self, dot_git_paths: Vec<PathBuf>) -> Vec<Arc<Path>> {
@@ -6131,11 +6411,39 @@ impl BackgroundScanner {
                     .await;
             } else {
                 for work_directory_id in existing_work_directory_ids {
+                    let root_repository = state
+                        .snapshot
+                        .git_repositories
+                        .get(&work_directory_id)
+                        .filter(|entry| entry.work_directory.path_key().0.is_empty())
+                        .map(|entry| {
+                            (
+                                entry.common_dir_abs_path.clone(),
+                                entry.source_common_dir_abs_path.clone(),
+                            )
+                        });
+                    let source_change = match root_repository {
+                        Some((common_dir_abs_path, known_source_common_dir_abs_path)) => {
+                            discover_delta_source_change(
+                                &common_dir_abs_path,
+                                known_source_common_dir_abs_path.as_ref(),
+                                self.fs.as_ref(),
+                                self.watcher.as_ref(),
+                            )
+                            .await
+                        }
+                        None => DeltaSourceChange::Kept,
+                    };
                     state
                         .snapshot
                         .git_repositories
                         .update(&work_directory_id, |entry| {
                             entry.git_dir_scan_id = scan_id;
+                            if let DeltaSourceChange::Replaced(source_common_dir_abs_path) =
+                                source_change
+                            {
+                                entry.source_common_dir_abs_path = source_common_dir_abs_path;
+                            }
                         });
                 }
             }
@@ -7113,33 +7421,309 @@ fn resolve_commondir_path(repository_dir_abs_path: &Path, commondir_path: &str) 
 }
 
 pub async fn discover_root_repo_common_dir(root_abs_path: &Path, fs: &dyn Fs) -> Option<Arc<Path>> {
-    discover_root_repo_metadata(root_abs_path, fs)
+    discover_root_git_paths(root_abs_path, fs)
         .await
-        .map(|(common_dir, _)| common_dir)
+        .map(|(_, common_dir)| common_dir)
 }
 
-async fn discover_root_repo_metadata(
+/// Returns true if `git_dir` is a Git submodule's git directory.
+///
+/// Submodules store their git directory inside the superproject at
+/// `<superproject>/.git/modules/<name>`. Unlike a linked worktree, a submodule
+/// is an independent project whose identity is its own working directory, so its
+/// path must not be resolved to the superproject's `.git/modules/...` directory
+/// (from which the working directory cannot be derived).
+pub fn is_submodule_git_dir(git_dir: &Path) -> bool {
+    let mut previous_was_git_dir = false;
+    for component in git_dir.components() {
+        if let std::path::Component::Normal(name) = component {
+            if previous_was_git_dir && name == std::ffi::OsStr::new("modules") {
+                return true;
+            }
+            previous_was_git_dir = name.to_string_lossy().ends_with(".git");
+        } else {
+            previous_was_git_dir = false;
+        }
+    }
+    false
+}
+
+async fn discover_delta_source_common_dir(
+    common_dir_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Result<Option<Arc<Path>>> {
+    read_delta_source_common_dir(common_dir_abs_path, fs)
+        .await
+        .with_context(|| format!("discovering the Delta source of {common_dir_abs_path:?}"))
+}
+
+async fn read_delta_source_common_dir(
+    common_dir_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Result<Option<Arc<Path>>> {
+    if !is_delta_clone(common_dir_abs_path, fs).await? {
+        return Ok(None);
+    }
+    let alternates_abs_path = common_dir_abs_path.join(OBJECTS_ALTERNATES);
+    let Some(alternates) = load_bytes_if_exists(&alternates_abs_path, fs).await? else {
+        return Ok(None);
+    };
+    let first_alternate = alternates
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let Some(source_common_dir) = std::str::from_utf8(first_alternate)
+        .inspect_err(|error| {
+            log::debug!("ignoring the first alternate in {alternates_abs_path:?}: {error}")
+        })
+        .ok()
+        .and_then(|first_alternate| {
+            alternate_source_common_dir(first_alternate.trim_end_matches('\r'))
+        })
+    else {
+        return Ok(None);
+    };
+    let canonical_source_common_dir = canonicalize_existing_prefix(source_common_dir, fs).await?;
+    if is_submodule_git_dir(&canonical_source_common_dir)
+        || is_delta_clone(&canonical_source_common_dir, fs).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(Arc::from(canonical_source_common_dir)))
+}
+
+pub struct RootRepoMetadata {
+    pub repository_dir: Arc<Path>,
+    pub common_dir: Arc<Path>,
+    pub is_linked_worktree: bool,
+    pub source_common_dir: Option<Arc<Path>>,
+}
+
+pub async fn discover_root_repo_metadata(
     root_abs_path: &Path,
     fs: &dyn Fs,
-) -> Option<(Arc<Path>, bool)> {
+) -> Option<RootRepoMetadata> {
+    let (repository_dir, common_dir) = discover_root_git_paths(root_abs_path, fs).await?;
+    let source_common_dir = discover_delta_source_common_dir(&common_dir, fs)
+        .await
+        .log_err()
+        .flatten();
+    Some(RootRepoMetadata {
+        is_linked_worktree: repository_dir != common_dir,
+        repository_dir,
+        common_dir,
+        source_common_dir,
+    })
+}
+
+pub async fn discover_confirmed_root_repo_metadata(
+    root_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Option<RootRepoMetadata> {
+    read_root_repo_metadata(root_abs_path, fs)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn read_root_repo_metadata(
+    root_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Result<Option<RootRepoMetadata>> {
+    let dot_git_abs_path = Arc::<Path>::from(root_abs_path.join(DOT_GIT));
+    let Some(dot_git_metadata) = fs.metadata(&dot_git_abs_path).await? else {
+        return Ok(None);
+    };
+    let (repository_dir, common_dir) = if dot_git_metadata.is_dir {
+        (dot_git_abs_path.clone(), dot_git_abs_path)
+    } else {
+        anyhow::ensure!(
+            fs.is_file(&dot_git_abs_path).await,
+            "{dot_git_abs_path:?} is not a regular file"
+        );
+        let gitfile = fs.load(&dot_git_abs_path).await?;
+        let repository_dir = resolve_gitfile_path(&dot_git_abs_path, parse_gitfile(&gitfile)?);
+        let repository_dir = Arc::<Path>::from(fs.canonicalize(&repository_dir).await?);
+        let commondir = if is_submodule_git_dir(&repository_dir) {
+            None
+        } else {
+            load_bytes_if_exists(&repository_dir.join("commondir"), fs).await?
+        };
+        let common_dir = match commondir {
+            Some(commondir) => {
+                let common_dir =
+                    resolve_commondir_path(&repository_dir, std::str::from_utf8(&commondir)?);
+                fs.canonicalize(&common_dir).await?.into()
+            }
+            None => repository_dir.clone(),
+        };
+        (repository_dir, common_dir)
+    };
+    let source_common_dir = discover_delta_source_common_dir(&common_dir, fs).await?;
+    Ok(Some(RootRepoMetadata {
+        is_linked_worktree: repository_dir != common_dir,
+        repository_dir,
+        common_dir,
+        source_common_dir,
+    }))
+}
+
+async fn discover_root_git_paths(
+    root_abs_path: &Path,
+    fs: &dyn Fs,
+) -> Option<(Arc<Path>, Arc<Path>)> {
     let root_dot_git = root_abs_path.join(DOT_GIT);
     if !fs.metadata(&root_dot_git).await.is_ok_and(|m| m.is_some()) {
         return None;
     }
     let dot_git_path: Arc<Path> = root_dot_git.into();
-    let (repository_dir, common_dir) = discover_git_paths(&dot_git_path, fs).await;
-    let is_linked_worktree = repository_dir != common_dir;
-    Some((common_dir, is_linked_worktree))
+    Some(discover_git_paths(&dot_git_path, fs).await)
+}
+
+const DELTA_CHECKOUT_MARKER: &str = "delta/copy-baseline";
+const OBJECTS_ALTERNATES: &str = "objects/info/alternates";
+
+async fn delta_source_input_changed(
+    snapshot: &LocalSnapshot,
+    common_dir_abs_path: &Path,
+    path_in_git_dir: &Path,
+    fs: &dyn Fs,
+    watcher: &dyn Watcher,
+) -> bool {
+    if !may_be_delta_clone(common_dir_abs_path)
+        || !Path::new(OBJECTS_ALTERNATES)
+            .ancestors()
+            .any(|input_path| input_path == path_in_git_dir)
+    {
+        return false;
+    }
+    let Some(root_repository) = snapshot
+        .local_repo_for_work_directory_path(RelPath::empty())
+        .filter(|repository| {
+            SanitizedPath::new(repository.common_dir_abs_path.as_ref())
+                == SanitizedPath::new(common_dir_abs_path)
+        })
+    else {
+        return false;
+    };
+    let source_change = discover_delta_source_change(
+        common_dir_abs_path,
+        root_repository.source_common_dir_abs_path.as_ref(),
+        fs,
+        watcher,
+    )
+    .await;
+    matches!(source_change, DeltaSourceChange::Replaced(_))
+}
+
+fn source_common_dir_after_failed_discovery(
+    existing_repository: Option<(&Path, Option<&Arc<Path>>)>,
+    root_repository: Option<(&Path, Option<&Arc<Path>>)>,
+    common_dir_abs_path: &Path,
+) -> Option<Arc<Path>> {
+    let (known_common_dir_abs_path, known_source_common_dir_abs_path) =
+        existing_repository.or(root_repository)?;
+    if known_common_dir_abs_path != common_dir_abs_path {
+        return None;
+    }
+    known_source_common_dir_abs_path.cloned()
+}
+
+enum DeltaSourceChange {
+    Kept,
+    Replaced(Option<Arc<Path>>),
+}
+
+async fn discover_delta_source_change(
+    common_dir_abs_path: &Path,
+    known_source_common_dir_abs_path: Option<&Arc<Path>>,
+    fs: &dyn Fs,
+    watcher: &dyn Watcher,
+) -> DeltaSourceChange {
+    if let Err(error) = watch_delta_source_inputs(common_dir_abs_path, fs, watcher).await {
+        log::debug!("{error:#}");
+    }
+    match discover_delta_source_common_dir(common_dir_abs_path, fs).await {
+        Ok(source_common_dir_abs_path)
+            if source_common_dir_abs_path.as_ref() != known_source_common_dir_abs_path =>
+        {
+            DeltaSourceChange::Replaced(source_common_dir_abs_path)
+        }
+        Ok(_) => DeltaSourceChange::Kept,
+        Err(error) => {
+            log::debug!("{error:#}");
+            DeltaSourceChange::Kept
+        }
+    }
+}
+
+fn may_be_delta_clone(common_dir_abs_path: &Path) -> bool {
+    common_dir_abs_path.file_name() != Some(OsStr::new(DOT_GIT))
+        && !is_submodule_git_dir(common_dir_abs_path)
+}
+
+async fn is_delta_clone(common_dir_abs_path: &Path, fs: &dyn Fs) -> Result<bool> {
+    Ok(may_be_delta_clone(common_dir_abs_path)
+        && fs
+            .metadata(&common_dir_abs_path.join(DELTA_CHECKOUT_MARKER))
+            .await?
+            .is_some())
+}
+
+fn alternate_source_common_dir(alternate: &str) -> Option<&Path> {
+    let source_objects_dir = Path::new(alternate);
+    if !source_objects_dir.is_absolute()
+        || source_objects_dir.file_name() != Some(OsStr::new(OBJECTS_DIR))
+    {
+        return None;
+    }
+    source_objects_dir.parent()
+}
+
+async fn canonicalize_existing_prefix(abs_path: &Path, fs: &dyn Fs) -> Result<PathBuf> {
+    for ancestor in abs_path.ancestors() {
+        if fs.metadata(ancestor).await?.is_none() {
+            continue;
+        }
+        let canonical_ancestor = fs.canonicalize(ancestor).await?;
+        return Ok(match abs_path.strip_prefix(ancestor) {
+            Ok(suffix) if !suffix.as_os_str().is_empty() => canonical_ancestor.join(suffix),
+            _ => canonical_ancestor,
+        });
+    }
+    Ok(abs_path.to_path_buf())
+}
+
+async fn load_bytes_if_exists(abs_path: &Path, fs: &dyn Fs) -> Result<Option<Vec<u8>>> {
+    if fs.metadata(abs_path).await.ok().flatten().is_some()
+        && !fs.is_file(abs_path).await
+        && fs.canonicalize(abs_path).await.is_ok()
+    {
+        anyhow::bail!("{abs_path:?} is not a regular file");
+    }
+    match fs.load_bytes(abs_path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn discover_git_paths(dot_git_abs_path: &Arc<Path>, fs: &dyn Fs) -> (Arc<Path>, Arc<Path>) {
     let mut repository_dir_abs_path = dot_git_abs_path.clone();
     let mut common_dir_abs_path = dot_git_abs_path.clone();
 
-    if let Some(path) = fs
-        .load(dot_git_abs_path)
-        .await
-        .ok()
+    let gitfile = if fs.is_file(dot_git_abs_path).await {
+        fs.load(dot_git_abs_path).await.ok()
+    } else {
+        None
+    };
+    if let Some(path) = gitfile
         .as_ref()
         .and_then(|contents| parse_gitfile(contents).log_err())
     {
@@ -7148,7 +7732,9 @@ async fn discover_git_paths(dot_git_abs_path: &Arc<Path>, fs: &dyn Fs) -> (Arc<P
             repository_dir_abs_path = Path::new(&path).into();
             common_dir_abs_path = repository_dir_abs_path.clone();
 
-            if let Some(commondir_contents) = fs.load(&path.join("commondir")).await.ok()
+            let commondir_abs_path = path.join("commondir");
+            if fs.is_file(&commondir_abs_path).await
+                && let Some(commondir_contents) = fs.load(&commondir_abs_path).await.ok()
                 && let Some(commondir_path) = fs
                     .canonicalize(&resolve_commondir_path(&path, &commondir_contents))
                     .await
@@ -7173,260 +7759,733 @@ impl fs::Watcher for NullWatcher {
     }
 }
 
-pub async fn decode_file_text(
+const STREAM_BLOCK_BYTES: usize = 1024 * 1024;
+
+/// Reads and decodes a file straight into a [`Rope`].
+/// The returned rope has already had its line endings normalized, the
+/// [`LineEnding`] detected before normalizing is returned alongside it.
+pub async fn decode_file_text_to_rope(
     fs: &dyn Fs,
     abs_path: &Path,
-) -> Result<(String, &'static Encoding, bool)> {
+) -> Result<(Rope, LineEnding, &'static Encoding, bool)> {
     let mut file = fs
-        .open_sync(&abs_path)
+        .open_sync(abs_path)
         .await
         .with_context(|| format!("opening file {abs_path:?}"))?;
 
-    // First, read the beginning of the file to determine its kind and encoding.
-    // We do not want to load an entire large blob into memory only to discard it.
-    let mut file_first_bytes = Vec::with_capacity(FILE_ANALYSIS_BYTES);
-    let mut buf = [0u8; FILE_ANALYSIS_BYTES];
-    let mut reached_eof = false;
-    loop {
-        if file_first_bytes.len() >= FILE_ANALYSIS_BYTES {
-            break;
-        }
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("reading bytes of the file {abs_path:?}"))?;
-        if n == 0 {
-            reached_eof = true;
-            break;
-        }
-        file_first_bytes.extend_from_slice(&buf[..n]);
-    }
-    let (_, byte_content) = decode_byte_header(&file_first_bytes);
+    let (prefix, reached_eof) = read_byte_header(&mut *file)
+        .with_context(|| format!("reading bytes of the file {abs_path:?}"))?;
+    let (bom_encoding, byte_content) = decode_byte_header(&prefix);
     anyhow::ensure!(
         byte_content != ByteContent::Binary,
         "Binary files are not supported"
     );
 
-    // If the file is eligible for opening, read the rest of the file.
-    let mut content = file_first_bytes;
-    if !reached_eof {
-        let mut buf = [0u8; 8 * 1024];
-        loop {
-            let n = file
-                .read(&mut buf)
-                .with_context(|| format!("reading remaining bytes of the file {abs_path:?}"))?;
-            if n == 0 {
-                break;
-            }
-            content.extend_from_slice(&buf[..n]);
-        }
+    if bom_encoding.is_none()
+        && byte_content == ByteContent::Unknown
+        && let Some((rope, line_ending)) =
+            stream_utf8_into_rope(&mut *file, prefix, reached_eof, abs_path, true).await?
+    {
+        return Ok((rope, line_ending, encoding_rs::UTF_8, false));
     }
-    let decoded = decode_text(content)?;
-    Ok((decoded.text, decoded.encoding, decoded.has_bom))
+
+    file.rewind()?;
+    let encoding = match bom_encoding.or(byte_content.encoding()) {
+        Some(encoding) => encoding,
+        None => {
+            let encoding = detect_encoding(&mut *file).await?;
+            file.rewind()?;
+            encoding
+        }
+    };
+    let mut reader = DecodingReader::new(&mut *file, encoding);
+    let (rope, line_ending) =
+        stream_utf8_into_rope(&mut reader, Vec::new(), false, abs_path, false)
+            .await?
+            .with_context(|| format!("decoding the file {abs_path:?}"))?;
+    Ok((rope, line_ending, reader.encoding(), bom_encoding.is_some()))
 }
 
-pub fn decode_byte_header(prefix: &[u8]) -> (Option<&'static Encoding>, ByteContent) {
-    if let Some((encoding, _bom_len)) = Encoding::for_bom(prefix) {
-        return (Some(encoding), ByteContent::Unknown);
+/// Streams a presumed-UTF-8 file into a [`Rope`], normalizing line endings as it
+/// goes.
+///
+/// Returns `None` if the file turns out not to be plain UTF-8, in which case the
+/// caller re-reads it and decodes it the slow way. `prefix` is the portion of
+/// the file already consumed from `file` for encoding detection.
+async fn stream_utf8_into_rope(
+    file: &mut (dyn Read + Send),
+    prefix: Vec<u8>,
+    reached_eof: bool,
+    abs_path: &Path,
+    reject_escape_sequences: bool,
+) -> Result<Option<(Rope, LineEnding)>> {
+    let mut rope = Rope::new();
+    let mut line_ending = None;
+    let mut scratch = String::new();
+    let mut pending = prefix;
+    let mut buf = vec![0u8; STREAM_BLOCK_BYTES];
+    let mut eof = reached_eof;
+
+    loop {
+        // Fill a whole block before decoding, so that each `Rope::push` gets a
+        // slice large enough to build its chunks in parallel.
+        while !eof && pending.len() < STREAM_BLOCK_BYTES {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("reading bytes of the file {abs_path:?}"))?;
+            if n == 0 {
+                eof = true;
+            } else {
+                pending.extend_from_slice(&buf[..n]);
+            }
+        }
+
+        // Decode as much of `pending` as forms complete UTF-8.
+        let valid_len = match std::str::from_utf8(&pending) {
+            Ok(_) => pending.len(),
+            // A multi-byte character straddling the block boundary; the rest of
+            // it arrives with the next block.
+            Err(e) if e.error_len().is_none() && !eof => e.valid_up_to(),
+            // Genuinely not UTF-8, or truncated at EOF: fall back.
+            Err(_) => return Ok(None),
+        };
+
+        // Hold back a trailing carriage return until we know what follows it.
+        let emit_len = if !eof && valid_len > 0 && pending[valid_len - 1] == b'\r' {
+            valid_len - 1
+        } else {
+            valid_len
+        };
+
+        let text = std::str::from_utf8(&pending[..emit_len])
+            .expect("a prefix of validated UTF-8 is itself valid UTF-8");
+
+        // ISO-2022-JP and friends are valid UTF-8 but carry escape sequences, so
+        // they need the full-file encoding detector rather than this fast path.
+        if reject_escape_sequences && text.contains('\x1b') {
+            return Ok(None);
+        }
+
+        // `LineEnding::detect` only inspects the first 1000 bytes, so the first
+        // block gives the same answer the whole file would.
+        if line_ending.is_none() && !text.is_empty() {
+            line_ending = Some(LineEnding::detect(text));
+        }
+
+        push_normalized(&mut rope, text, &mut scratch);
+        pending.drain(..emit_len);
+
+        if eof {
+            break;
+        }
+
+        yield_now().await;
     }
-    (None, analyze_byte_content(prefix))
+
+    // At EOF everything should have been consumed. Anything left over is a
+    // truncated multi-byte sequence, which means this is not valid UTF-8.
+    if !pending.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some((rope, line_ending.unwrap_or_default())))
+}
+
+/// Appends `text` to `rope`, rewriting CRLF and lone CR as LF, matching
+/// [`LineEnding::normalize`]. `scratch` is reused across calls.
+fn push_normalized(rope: &mut Rope, text: &str, scratch: &mut String) {
+    if !text.contains('\r') {
+        rope.push(text);
+        return;
+    }
+
+    scratch.clear();
+    scratch.reserve(text.len());
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut ix = 0;
+    while ix < bytes.len() {
+        if bytes[ix] == b'\r' {
+            scratch.push_str(&text[start..ix]);
+            scratch.push('\n');
+            ix += if bytes.get(ix + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            start = ix;
+        } else {
+            ix += 1;
+        }
+    }
+    scratch.push_str(&text[start..]);
+    rope.push(scratch);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BackgroundScanner, BackgroundScannerPhase, BackgroundScannerState, IgnoreStack,
+        NullWatcher, RemovedEntries, STREAM_BLOCK_BYTES, ScanRequest, UpdateIgnoreStatusJob,
+        Worktree, alternate_source_common_dir, discover_delta_source_common_dir,
+        discover_root_repo_common_dir, is_dot_git, source_common_dir_after_failed_discovery,
+        stream_utf8_into_rope, watch_delta_source_inputs,
+    };
+    use collections::{HashMap, HashSet};
+    use fs::{FakeFs, Fs, RemoveOptions, RenameOptions};
+    use futures::{FutureExt as _, channel::mpsc};
+    use gpui::TestAppContext;
+    use serde_json::json;
+    use settings::{SettingsStore, WorktreeId};
+    use smallvec::SmallVec;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+    use text::LineEnding;
+    use util::{path, rel_path::rel_path};
 
-    /// reproduction of issue #50785
-    fn build_pcm16_wav_bytes() -> Vec<u8> {
-        let header: Vec<u8> = vec![
-            /*  RIFF header  */
-            0x52, 0x49, 0x46, 0x46, // "RIFF"
-            0xc6, 0xcf, 0x00, 0x00, // file size: 8
-            0x57, 0x41, 0x56, 0x45, // "WAVE"
-            /*  fmt chunk  */
-            0x66, 0x6d, 0x74, 0x20, // "fmt "
-            0x10, 0x00, 0x00, 0x00, // chunk size: 16
-            0x01, 0x00, // format: PCM (1)
-            0x01, 0x00, // channels: 1 (mono)
-            0x80, 0x3e, 0x00, 0x00, // sample rate: 16000
-            0x00, 0x7d, 0x00, 0x00, // byte rate: 32000
-            0x02, 0x00, // block align: 2
-            0x10, 0x00, // bits per sample: 16
-            /*  LIST chunk  */
-            0x4c, 0x49, 0x53, 0x54, // "LIST"
-            0x1a, 0x00, 0x00, 0x00, // chunk size: 26
-            0x49, 0x4e, 0x46, 0x4f, // "INFO"
-            0x49, 0x53, 0x46, 0x54, // "ISFT"
-            0x0d, 0x00, 0x00, 0x00, // sub-chunk size: 13
-            0x4c, 0x61, 0x76, 0x66, 0x36, 0x32, 0x2e, 0x33, // "Lavf62.3"
-            0x2e, 0x31, 0x30, 0x30, 0x00, // ".100\0"
-            /* padding byte for word alignment */
-            0x00, // data chunk header
-            0x64, 0x61, 0x74, 0x61, // "data"
-            0x80, 0xcf, 0x00, 0x00, // chunk size
-        ];
-
-        let mut bytes = header;
-
-        // fill remaining space up to `FILE_ANALYSIS_BYTES` with synthetic PCM
-        let audio_bytes_needed = FILE_ANALYSIS_BYTES - bytes.len();
-        for i in 0..(audio_bytes_needed / 2) {
-            let sample = (i & 0xFF) as u8;
-            bytes.push(sample); // low byte: varies
-            bytes.push(0x00); // high byte: zero for small values
-        }
-
-        bytes
+    /// Streams `bytes` the way `decode_file_text_to_rope` would, returning the
+    /// decoded text and detected line ending, or `None` if the fast path bailed.
+    async fn stream(bytes: &[u8]) -> Option<(String, LineEnding)> {
+        let mut reader = std::io::Cursor::new(bytes.to_vec());
+        stream_utf8_into_rope(&mut reader, Vec::new(), false, Path::new("test"), true)
+            .await
+            .unwrap()
+            .map(|(rope, line_ending)| (rope.to_string(), line_ending))
     }
 
     #[test]
-    fn test_pcm16_wav_detected_as_binary() {
-        let wav_bytes = build_pcm16_wav_bytes();
-        assert_eq!(wav_bytes.len(), FILE_ANALYSIS_BYTES);
+    fn test_stream_utf8_yields_between_blocks() {
+        let mut reader = std::io::Cursor::new(vec![b'a'; STREAM_BLOCK_BYTES * 2]);
 
-        let result = analyze_byte_content(&wav_bytes);
+        assert!(
+            stream_utf8_into_rope(&mut reader, Vec::new(), false, Path::new("test"), true)
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(reader.position(), STREAM_BLOCK_BYTES as u64);
+    }
+
+    #[gpui::test]
+    async fn test_stream_utf8_normalizes_line_endings() {
+        let crlf = "one\r\ntwo\r\nthree\r\n".repeat(40);
+        let (text, line_ending) = stream(crlf.as_bytes()).await.unwrap();
+        assert_eq!(text, crlf.replace("\r\n", "\n"));
+        assert_eq!(line_ending, LineEnding::Windows);
+
+        let cr = "one\rtwo\rthree\r".repeat(40);
         assert_eq!(
-            result,
-            ByteContent::Binary,
-            "PCM 16-bit WAV should be detected as Binary via RIFF header"
+            stream(cr.as_bytes()).await.unwrap().0,
+            cr.replace('\r', "\n")
         );
     }
 
-    #[test]
-    fn test_le16_binary_not_misdetected_as_utf16le() {
-        let mut bytes = b"FAKE".to_vec();
-        while bytes.len() < FILE_ANALYSIS_BYTES {
-            let sample = (bytes.len() & 0xFF) as u8;
-            bytes.push(sample);
-            bytes.push(0x00);
-        }
-        bytes.truncate(FILE_ANALYSIS_BYTES);
-
-        let result = analyze_byte_content(&bytes);
-        assert_eq!(
-            result,
-            ByteContent::Binary,
-            "LE 16-bit binary with control characters should be detected as Binary"
-        );
-    }
-
-    #[test]
-    fn test_be16_binary_not_misdetected_as_utf16be() {
-        let mut bytes = b"FAKE".to_vec();
-        while bytes.len() < FILE_ANALYSIS_BYTES {
-            bytes.push(0x00);
-            let sample = (bytes.len() & 0xFF) as u8;
-            bytes.push(sample);
-        }
-        bytes.truncate(FILE_ANALYSIS_BYTES);
-
-        let result = analyze_byte_content(&bytes);
-        assert_eq!(
-            result,
-            ByteContent::Binary,
-            "BE 16-bit binary with control characters should be detected as Binary"
-        );
-    }
-
-    // Mimics binary formats that interleave short ASCII fragments with small
-    // length/type fields (as seen in some game/asset binary formats, e.g.
-    // Tibia-style OTBM maps): most high bytes are zero, matching UTF-16LE's
-    // null-byte pattern for ASCII, but the low bytes are mostly non-word
-    // "tag" values rather than real letters/digits/spaces.
-    fn build_tag_interleaved_binary_bytes() -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let tags: [u8; 6] = [0xFE, 0xFF, 0x25, 0x2B, 0xA3, 0xC5];
-        let mut i = 0;
-        while bytes.len() < FILE_ANALYSIS_BYTES {
-            bytes.push(tags[i % tags.len()]);
-            bytes.push(0x00);
-            i += 1;
-        }
-        bytes.truncate(FILE_ANALYSIS_BYTES);
-        bytes
-    }
-
-    #[test]
-    fn test_tag_interleaved_binary_not_misdetected_as_utf16le() {
-        let bytes = build_tag_interleaved_binary_bytes();
-        assert_eq!(bytes.len(), FILE_ANALYSIS_BYTES);
-
-        let result = analyze_byte_content(&bytes);
-        assert_eq!(
-            result,
-            ByteContent::Binary,
-            "binary data with sparse non-word low bytes and null high bytes \
-             should not be misdetected as UTF-16LE text"
-        );
-    }
-
-    #[test]
-    fn test_utf16le_text_detected_as_utf16le() {
-        let text = "Hello, world! This is a UTF-16 test string. ";
-        let mut bytes = Vec::new();
-        while bytes.len() < FILE_ANALYSIS_BYTES {
-            bytes.extend(text.encode_utf16().flat_map(|u| u.to_le_bytes()));
-        }
-        bytes.truncate(FILE_ANALYSIS_BYTES);
-
-        assert_eq!(analyze_byte_content(&bytes), ByteContent::Utf16Le);
-    }
-
-    #[test]
-    fn test_utf16be_text_detected_as_utf16be() {
-        let text = "Hello, world! This is a UTF-16 test string. ";
-        let mut bytes = Vec::new();
-        while bytes.len() < FILE_ANALYSIS_BYTES {
-            bytes.extend(text.encode_utf16().flat_map(|u| u.to_be_bytes()));
-        }
-        bytes.truncate(FILE_ANALYSIS_BYTES);
-
-        assert_eq!(analyze_byte_content(&bytes), ByteContent::Utf16Be);
-    }
-
-    #[test]
-    fn test_utf16le_cyrillic_text_detected_as_utf16le() {
-        let text = "Привет, мир! Это тестовая строка в UTF-16. ";
-        let mut bytes = Vec::new();
-        while bytes.len() < FILE_ANALYSIS_BYTES {
-            bytes.extend(text.encode_utf16().flat_map(|u| u.to_le_bytes()));
-        }
-        bytes.truncate(FILE_ANALYSIS_BYTES);
-
-        assert_eq!(analyze_byte_content(&bytes), ByteContent::Utf16Le);
-    }
-
-    #[test]
-    fn test_utf16be_greek_text_detected_as_utf16be() {
-        let text = "Γεια σου κόσμε! Αυτή είναι μια δοκιμαστική συμβολοσειρά. ";
-        let mut bytes = Vec::new();
-        while bytes.len() < FILE_ANALYSIS_BYTES {
-            bytes.extend(text.encode_utf16().flat_map(|u| u.to_be_bytes()));
-        }
-        bytes.truncate(FILE_ANALYSIS_BYTES);
-
-        assert_eq!(analyze_byte_content(&bytes), ByteContent::Utf16Be);
-    }
-
-    #[test]
-    fn test_known_binary_headers() {
-        let cases: &[(&[u8], &str)] = &[
-            (b"RIFF\x00\x00\x00\x00WAVE", "WAV"),
-            (b"RIFF\x00\x00\x00\x00AVI ", "AVI"),
-            (b"OggS\x00\x02", "OGG"),
-            (b"fLaC\x00\x00", "FLAC"),
-            (b"ID3\x03\x00", "MP3 ID3v2"),
-            (b"\xFF\xFB\x90\x00", "MP3 MPEG1 Layer3"),
-            (b"\xFF\xF3\x90\x00", "MP3 MPEG2 Layer3"),
-        ];
-
-        for (header, label) in cases {
-            let mut bytes = header.to_vec();
-            bytes.resize(FILE_ANALYSIS_BYTES, 0x41); // pad with 'A'
+    #[gpui::test]
+    async fn test_stream_utf8_block_boundaries() {
+        // A carriage return landing on the last byte of a block, with and
+        // without its newline arriving in the next one.
+        for (suffix, expected) in [("\r\ntail\n", "\ntail\n"), ("\rtail", "\ntail")] {
+            let filler = "a".repeat(STREAM_BLOCK_BYTES - 1);
+            let source = format!("{filler}{suffix}");
             assert_eq!(
-                analyze_byte_content(&bytes),
-                ByteContent::Binary,
-                "{label} should be detected as Binary"
+                stream(source.as_bytes()).await.unwrap().0,
+                format!("{filler}{expected}"),
+                "suffix = {suffix:?}"
             );
+        }
+
+        // Multi-byte characters straddling the boundary at every split point.
+        for ch in ['\u{20ac}', '\u{1f600}'] {
+            for split in 1..=ch.len_utf8() {
+                let filler = "a".repeat(STREAM_BLOCK_BYTES - split);
+                let source = format!("{filler}{ch}tail");
+                assert_eq!(
+                    stream(source.as_bytes()).await.unwrap().0,
+                    source,
+                    "ch = {ch:?}, split = {split}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_ignore_update_preserves_refreshed_entries(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        for initially_ignored in [false, true] {
+            let fs = FakeFs::new(cx.background_executor.clone());
+            fs.insert_tree(
+                path!("/root"),
+                json!({
+                    ".gitignore": if initially_ignored { "*.txt\n" } else { "" },
+                    "gone.txt": "gone",
+                    "renamed.txt": "renamed",
+                    "modified.txt": "old",
+
+                    "directory": { "child.txt": "child" },
+                    "removed": { "child.txt": "child" },
+                    "replaced": {},
+                }),
+            )
+            .await;
+            let tree = Worktree::local(
+                Path::new(path!("/root")),
+                true,
+                fs.clone(),
+                Arc::default(),
+                true,
+                WorktreeId::from_proto(0),
+                &mut cx.to_async(),
+            )
+            .await
+            .unwrap();
+            tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+                .await;
+            let (status_updates_tx, _status_updates_rx) = mpsc::unbounded();
+            let scanner = tree.update(cx, |tree, cx| {
+                let tree = tree.as_local_mut().unwrap();
+                tree._background_scanner_tasks.clear();
+                BackgroundScanner {
+                    state: async_lock::Mutex::new(BackgroundScannerState {
+                        snapshot: tree.snapshot.clone(),
+                        prev_snapshot: tree.snapshot.snapshot.clone(),
+                        symlink_paths_by_target: HashMap::default(),
+                        scanned_dirs: HashSet::default(),
+                        watched_dir_abs_paths_by_entry_id: HashMap::default(),
+                        path_prefixes_to_scan: HashSet::default(),
+                        paths_to_scan: HashSet::default(),
+                        removed_entries: RemovedEntries::default(),
+                        changed_paths: Vec::new(),
+                        scanning_enabled: true,
+                    }),
+                    fs: fs.clone(),
+                    fs_case_sensitive: tree.fs_case_sensitive,
+                    status_updates_tx,
+                    executor: cx.background_executor().clone(),
+                    scan_requests_rx: async_channel::unbounded().1,
+                    path_prefixes_to_scan_rx: async_channel::unbounded().1,
+                    next_entry_id: tree.next_entry_id.clone(),
+                    phase: BackgroundScannerPhase::Events,
+                    watcher: Arc::new(NullWatcher),
+                    settings: tree.settings.clone(),
+                    share_private_files: tree.share_private_files,
+                    track_git_repositories: true,
+                    is_single_file: false,
+                    defer_watch: false,
+                }
+            });
+            fs.insert_file(
+                path!("/root/.gitignore"),
+                if initially_ignored {
+                    Vec::new()
+                } else {
+                    b"*.txt\n".to_vec()
+                },
+            )
+            .await;
+            scanner
+                .process_scan_request(
+                    ScanRequest {
+                        relative_paths: vec![rel_path(".gitignore").into_arc()],
+                        done: SmallVec::new(),
+                    },
+                    true,
+                )
+                .await;
+            let old_snapshot = scanner.state.lock().await.snapshot.clone();
+            fs.remove_file(Path::new(path!("/root/gone.txt")), RemoveOptions::default())
+                .await
+                .unwrap();
+            fs.rename(
+                Path::new(path!("/root/renamed.txt")),
+                Path::new(path!("/root/moved.txt")),
+                RenameOptions::default(),
+            )
+            .await
+            .unwrap();
+            fs.insert_file(path!("/root/modified.txt"), b"new content".to_vec())
+                .await;
+            fs.remove_dir(
+                Path::new(path!("/root/removed")),
+                RemoveOptions {
+                    recursive: true,
+                    ..RemoveOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            fs.remove_dir(Path::new(path!("/root/replaced")), RemoveOptions::default())
+                .await
+                .unwrap();
+            fs.insert_file(path!("/root/replaced"), b"file".to_vec())
+                .await;
+            scanner
+                .process_scan_request(
+                    ScanRequest {
+                        relative_paths: [
+                            "gone.txt",
+                            "renamed.txt",
+                            "moved.txt",
+                            "modified.txt",
+                            "directory",
+                            "removed",
+                            "replaced",
+                        ]
+                        .map(|path| rel_path(path).into_arc())
+                        .to_vec(),
+                        done: SmallVec::new(),
+                    },
+                    true,
+                )
+                .await;
+            let refreshed_snapshot = scanner.state.lock().await.snapshot.clone();
+            let expected_entries = refreshed_snapshot
+                .entries(true, 0)
+                .cloned()
+                .map(|mut entry| {
+                    if entry.path.as_ref() == rel_path("directory/child.txt") {
+                        entry.is_ignored = !initially_ignored;
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                refreshed_snapshot.paths().collect::<Vec<_>>(),
+                [
+                    ".gitignore",
+                    "directory",
+                    "directory/child.txt",
+                    "modified.txt",
+                    "moved.txt",
+                    "replaced",
+                ]
+                .map(rel_path),
+            );
+            assert_eq!(
+                refreshed_snapshot
+                    .entry_for_path(rel_path("modified.txt"))
+                    .unwrap()
+                    .size,
+                11
+            );
+            let (ignore_queue, ignore_jobs) = async_channel::unbounded();
+            let (scan_queue, _scan_jobs) = async_channel::unbounded();
+            scanner
+                .update_ignore_status(
+                    UpdateIgnoreStatusJob {
+                        abs_path: Arc::from(Path::new(path!("/root"))),
+                        ignore_stack: IgnoreStack::none(),
+                        ignore_queue,
+                        scan_queue,
+                    },
+                    &old_snapshot,
+                )
+                .await;
+            let child_job = ignore_jobs.try_recv().unwrap();
+            assert_eq!(
+                child_job.abs_path.as_ref(),
+                Path::new(path!("/root/directory"))
+            );
+            scanner.update_ignore_status(child_job, &old_snapshot).await;
+            let state = scanner.state.lock().await;
+            assert_eq!(
+                state.snapshot.entries(true, 0).cloned().collect::<Vec<_>>(),
+                expected_entries
+            );
+            assert!(ignore_jobs.is_empty());
+
+            state.snapshot.check_invariants(false);
+            assert_eq!(
+                state.changed_paths,
+                vec![rel_path("directory/child.txt").into_arc()]
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_is_dot_git(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "bare": {
+                    "HEAD": "ref: refs/heads/main\n",
+                    "config": "[core]\n\trepositoryformatversion = 0\n",
+                },
+                "head_dir": {
+                    "HEAD": {},
+                    "config": "[core]\n",
+                },
+                "config_dir": {
+                    "HEAD": "ref: refs/heads/main\n",
+                    "config": {},
+                },
+                "dangling_head": {
+                    "config": "[core]\n",
+                },
+                "dangling_config": {
+                    "HEAD": "ref: refs/heads/main\n",
+                },
+                "source": {
+                    "head": {},
+                    "config": "[core]\n",
+                },
+            }),
+        )
+        .await;
+        fs.create_symlink(
+            Path::new(path!("/root/dangling_head/HEAD")),
+            "refs/heads/main".into(),
+        )
+        .await
+        .unwrap();
+        fs.create_symlink(
+            Path::new(path!("/root/dangling_config/config")),
+            "missing".into(),
+        )
+        .await
+        .unwrap();
+
+        assert!(is_dot_git(Path::new(path!("/root/bare")), fs.as_ref()).await);
+        assert!(!is_dot_git(Path::new(path!("/root/head_dir")), fs.as_ref()).await);
+        assert!(!is_dot_git(Path::new(path!("/root/config_dir")), fs.as_ref()).await);
+        // With `core.preferSymlinkRefs`, `HEAD` can point at a ref that only
+        // exists in `packed-refs`, so a dangling link still counts.
+        assert!(is_dot_git(Path::new(path!("/root/dangling_head")), fs.as_ref()).await);
+        // `config` has to resolve to a real file.
+        assert!(!is_dot_git(Path::new(path!("/root/dangling_config")), fs.as_ref()).await);
+
+        // A `head` directory must not be mistaken for `HEAD` on case-insensitive filesystems.
+        fs.set_case_sensitive(false);
+        assert!(!is_dot_git(Path::new(path!("/root/source")), fs.as_ref()).await);
+        assert!(!is_dot_git(Path::new(path!("/root/source/head")), fs.as_ref()).await);
+    }
+
+    #[gpui::test]
+    async fn test_stream_utf8_falls_back_on_non_utf8() {
+        // Each of these must bail so the caller re-reads and decodes the slow
+        // way, rather than silently mangling the file.
+        assert_eq!(stream(b"hello \xff\xfeA").await, None, "invalid utf-8");
+        assert_eq!(stream(b"hello \xe2\x82").await, None, "truncated at eof");
+        assert_eq!(stream(b"plain \x1b$B text").await, None, "iso-2022 escape");
+    }
+
+    #[gpui::test]
+    async fn test_watch_delta_source_inputs(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "clone.git": {
+                    "delta": { "copy-baseline": "" },
+                    "objects": { "info": { "alternates": "" } },
+                },
+                "new-clone.git": { "objects": {} },
+                "repo": { ".git": { "delta": {}, "objects": { "info": {} } } },
+            }),
+        )
+        .await;
+        let mut watched_paths = Vec::new();
+        for common_dir in [
+            path!("/root/clone.git"),
+            path!("/root/new-clone.git"),
+            path!("/root/repo/.git"),
+        ] {
+            let watcher = RecordingWatcher::default();
+            watch_delta_source_inputs(Path::new(common_dir), fs.as_ref(), &watcher)
+                .await
+                .unwrap();
+            watched_paths.push(watcher.added_paths.lock().clone());
+        }
+
+        let failing_watcher = RecordingWatcher {
+            failing_path: Some(PathBuf::from(path!("/root/clone.git/objects"))),
+            ..RecordingWatcher::default()
+        };
+        let failing_watcher_result = watch_delta_source_inputs(
+            Path::new(path!("/root/clone.git")),
+            fs.as_ref(),
+            &failing_watcher,
+        )
+        .await;
+        watched_paths.push(failing_watcher.added_paths.lock().clone());
+
+        let clone_input_dirs = vec![
+            PathBuf::from(path!("/root/clone.git/objects")),
+            PathBuf::from(path!("/root/clone.git/objects/info")),
+            PathBuf::from(path!("/root/clone.git/delta")),
+        ];
+        assert_eq!(
+            (watched_paths, failing_watcher_result.is_err()),
+            (
+                vec![
+                    clone_input_dirs.clone(),
+                    vec![PathBuf::from(path!("/root/new-clone.git/objects"))],
+                    Vec::new(),
+                    clone_input_dirs,
+                ],
+                true
+            )
+        );
+    }
+
+    #[gpui::test]
+    async fn test_discover_delta_source_common_dir(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "repo": { ".git": { "objects": {} } },
+                "first-line.git": { "delta": { "copy-baseline": "" }, "objects": { "info": {} } },
+                "crlf.git": { "delta": { "copy-baseline": "" }, "objects": { "info": {} } },
+                "undecodable.git": { "delta": { "copy-baseline": "" }, "objects": { "info": {} } },
+                "unmarked.git": { "objects": { "info": {} } },
+                "checkout": { ".git": format!("gitdir: {}\n", path!("/root/first-line.git")) },
+            }),
+        )
+        .await;
+        let objects_dir = path!("/root/repo/.git/objects");
+        for (clone_name, alternates) in [
+            (
+                "first-line.git",
+                [objects_dir.as_bytes(), b"\n\xff\xfe\n"].concat(),
+            ),
+            ("crlf.git", [objects_dir.as_bytes(), b"\r\n"].concat()),
+            (
+                "undecodable.git",
+                [b"\xff\xfe\n", objects_dir.as_bytes(), b"\n"].concat(),
+            ),
+            ("unmarked.git", [objects_dir.as_bytes(), b"\n"].concat()),
+        ] {
+            fs.insert_file(
+                Path::new(path!("/root"))
+                    .join(clone_name)
+                    .join("objects/info/alternates"),
+                alternates,
+            )
+            .await;
+        }
+
+        let mut source_common_dirs = Vec::new();
+        for clone_name in [
+            "first-line.git",
+            "crlf.git",
+            "undecodable.git",
+            "unmarked.git",
+        ] {
+            source_common_dirs.push(
+                discover_delta_source_common_dir(
+                    &Path::new(path!("/root")).join(clone_name),
+                    fs.as_ref(),
+                )
+                .await
+                .unwrap()
+                .map(|source_common_dir| source_common_dir.to_path_buf()),
+            );
+        }
+        assert_eq!(
+            source_common_dirs,
+            [
+                Some(PathBuf::from(path!("/root/repo/.git"))),
+                Some(PathBuf::from(path!("/root/repo/.git"))),
+                None,
+                None,
+            ]
+        );
+
+        let metadata_call_count = fs.metadata_call_count();
+        let common_dir =
+            discover_root_repo_common_dir(Path::new(path!("/root/checkout")), fs.as_ref()).await;
+        assert_eq!(
+            (common_dir, fs.metadata_call_count() - metadata_call_count),
+            (Some(Arc::from(Path::new(path!("/root/first-line.git")))), 1)
+        );
+    }
+
+    #[test]
+    fn test_source_common_dir_after_failed_discovery() {
+        let common_dir = Path::new(path!("/root/clone.git"));
+        let other_common_dir = Path::new(path!("/root/other.git"));
+        let root_source = Arc::<Path>::from(Path::new(path!("/root/repo/.git")));
+        let entry_source = Arc::<Path>::from(Path::new(path!("/root/next/.git")));
+        let root_repository = Some((common_dir, Some(&root_source)));
+
+        assert_eq!(
+            [
+                source_common_dir_after_failed_discovery(None, root_repository, common_dir),
+                source_common_dir_after_failed_discovery(None, root_repository, other_common_dir),
+                source_common_dir_after_failed_discovery(
+                    Some((common_dir, Some(&entry_source))),
+                    root_repository,
+                    common_dir
+                ),
+                source_common_dir_after_failed_discovery(
+                    Some((other_common_dir, Some(&entry_source))),
+                    root_repository,
+                    common_dir
+                ),
+                source_common_dir_after_failed_discovery(None, None, common_dir),
+            ],
+            [
+                Some(root_source.clone()),
+                None,
+                Some(entry_source.clone()),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_alternate_source_common_dir() {
+        let objects_dir = path!("/repo/.git/objects");
+        let alternates = [
+            objects_dir.to_string(),
+            String::new(),
+            format!(" {objects_dir}"),
+            format!("#{objects_dir}"),
+            format!("\"{objects_dir}\""),
+            "../repo/.git/objects".to_string(),
+            path!("/repo/.git/pack").to_string(),
+        ];
+        assert_eq!(
+            alternates
+                .iter()
+                .map(|alternate| alternate_source_common_dir(alternate))
+                .collect::<Vec<_>>(),
+            [
+                Some(Path::new(path!("/repo/.git"))),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingWatcher {
+        added_paths: parking_lot::Mutex<Vec<PathBuf>>,
+        failing_path: Option<PathBuf>,
+    }
+
+    impl fs::Watcher for RecordingWatcher {
+        fn add(&self, path: &Path) -> anyhow::Result<()> {
+            self.added_paths.lock().push(path.to_path_buf());
+            anyhow::ensure!(
+                self.failing_path.as_deref() != Some(path),
+                "cannot watch {path:?}"
+            );
+            Ok(())
+        }
+
+        fn remove(&self, _: &Path) -> anyhow::Result<()> {
+            Ok(())
         }
     }
 }
