@@ -4,6 +4,7 @@ pub mod compaction;
 pub mod config_options;
 mod connection;
 pub mod content;
+mod cursors;
 mod diff;
 pub mod elicitation;
 mod mention;
@@ -3878,6 +3879,7 @@ pub struct AcpThread {
     subagent_association: Option<subagents::SubagentAssociation>,
     provisional_title: Option<SharedString>,
     entries: Vec<AgentThreadEntry>,
+    cursors: cursors::SessionCursors,
     // Notices stay with the live session, but never enter conversation history or exports.
     notices: Vec<(usize, acp_v2::Notice)>,
     next_notice_id: usize,
@@ -4243,6 +4245,7 @@ impl AcpThread {
             action_log,
             shared_buffers: Default::default(),
             entries: Default::default(),
+            cursors: Default::default(),
             notices: Vec::new(),
             next_notice_id: 0,
             elicitations: ElicitationStore::default(),
@@ -4417,6 +4420,16 @@ impl AcpThread {
 
     pub fn entries(&self) -> &[AgentThreadEntry] {
         &self.entries
+    }
+
+    pub fn apply_cursor_update(&mut self, update: acp_v2::CursorUpdate) {
+        self.cursors.apply(update);
+    }
+
+    /// The cursor to send with `session/fork` to fork at the end of this thread, if the
+    /// agent announced one.
+    pub fn fork_cursor_at_end(&self) -> Option<acp_v2::CursorId> {
+        self.cursors.fork_cursor_at_end(&self.entries)
     }
 
     pub fn notices(&self) -> &[(usize, acp_v2::Notice)] {
@@ -5391,6 +5404,11 @@ impl AcpThread {
                     cx,
                 )
                 .map_err(acp_v1::Error::from)?;
+            }
+            acp_v1::SessionUpdate::CursorUpdate(update) => {
+                // The session cursors RFD gives `cursor_update` the same wire shape in v1 and v2.
+                self.cursors
+                    .apply(serde_json::from_value(serde_json::to_value(update)?)?);
             }
             _ => {}
         }
@@ -15290,6 +15308,51 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    async fn test_fork_cursor_at_end_is_the_latest_one_after_the_last_entity(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let fork = || acp_v2::CursorCapabilities::new().fork(acp_v2::CursorForkCapabilities::new());
+        let reply = |position| {
+            acp_v2::CursorAnchor::AgentMessage(acp_v2::CursorMessageAnchor::new("reply", position))
+        };
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("reply").content(vec!["Hello".into()]),
+                    cx,
+                )
+                .expect("reply");
+            for update in [
+                acp_v2::CursorUpdate::new("first-end")
+                    .capabilities(fork())
+                    .anchor(reply(acp_v2::CursorAnchorPosition::After)),
+                acp_v2::CursorUpdate::new("second-end")
+                    .capabilities(fork())
+                    .anchor(reply(acp_v2::CursorAnchorPosition::After)),
+                acp_v2::CursorUpdate::new("not-forkable")
+                    .anchor(reply(acp_v2::CursorAnchorPosition::After)),
+                acp_v2::CursorUpdate::new("before-reply")
+                    .capabilities(fork())
+                    .anchor(reply(acp_v2::CursorAnchorPosition::Before)),
+            ] {
+                thread.apply_cursor_update(update);
+            }
+            assert_eq!(thread.fork_cursor_at_end(), Some("second-end".into()));
+
+            thread.apply_cursor_update(
+                acp_v2::CursorUpdate::new("second-end").capabilities(MaybeUndefined::Null),
+            );
+            assert_eq!(thread.fork_cursor_at_end(), Some("first-end".into()));
+
+            // The agent has not echoed this prompt with an ID, so no cursor lies after it.
+            thread.push_user_content_block(None, "Next".into(), cx);
+            assert_eq!(thread.fork_cursor_at_end(), None);
+        });
     }
 
     #[gpui::test]

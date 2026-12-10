@@ -518,7 +518,7 @@ fn client_builder(
         )
 }
 
-fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities {
+fn client_capabilities_for_agent(agent_id: &AgentId, acp_beta: bool) -> acp::ClientCapabilities {
     let mut meta = acp::Meta::from_iter([
         ("terminal_output".into(), true.into()),
         ("terminal-auth".into(), true.into()),
@@ -534,7 +534,8 @@ fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities 
                 .boolean(acp::BooleanConfigOptionCapabilities::new()),
         )
         .compaction(acp::CompactionCapabilities::new())
-        .notices(acp::NoticeCapabilities::new());
+        .notices(acp::NoticeCapabilities::new())
+        .cursors(acp_beta.then(acp::SessionCursorsCapabilities::new));
 
     acp::ClientCapabilities::new()
         .fs(acp::FileSystemCapabilities::new()
@@ -607,7 +608,10 @@ impl AcpConnection {
         let client_session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>> =
             Rc::new(RefCell::new(None));
         let request_elicitations = cx.new(|_| ElicitationStore::default());
-        let client_capabilities = client_capabilities_for_agent(&agent_id);
+        let client_capabilities = client_capabilities_for_agent(
+            &agent_id,
+            cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()),
+        );
 
         let accepts_subagent_updates = client_capabilities.subagents.is_some();
         let auth_status = ConnectionAuthStatus::new();
@@ -1682,6 +1686,38 @@ impl AgentConnection for AcpConnection {
             },
             cx,
         )
+    }
+
+    fn supports_fork_session(&self) -> bool {
+        self.agent_capabilities.session_capabilities.fork.is_some()
+    }
+
+    fn fork_session(
+        &self,
+        session_id: acp_v2::SessionId,
+        cursor_id: Option<acp_v2::CursorId>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::SessionId>> {
+        let directories = match self.session_directories_from_work_dirs(&work_dirs) {
+            Ok(directories) => directories,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let request =
+            acp::ForkSessionRequest::new(acp::SessionId::new(session_id.0), directories.cwd)
+                .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
+                .additional_directories(directories.additional_directories)
+                .mcp_servers(self.mcp_servers_for_project(&project, cx));
+        let connection = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            let response = connection
+                .send_request(request)
+                .block_task()
+                .await
+                .map_err(map_acp_error)?;
+            Ok(acp_v2::SessionId::new(response.session_id.0))
+        })
     }
 
     fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
@@ -5581,7 +5617,7 @@ mod tests {
 
     #[test]
     fn client_capabilities_include_elicitation() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"));
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
         let elicitation = capabilities
             .elicitation
             .expect("elicitation should always be advertised");
@@ -5593,9 +5629,11 @@ mod tests {
     #[test]
     fn client_capabilities_advertise_stable_subagents_and_plan_operations() {
         for agent_id in ["codex-acp", CURSOR_ID] {
-            let capabilities =
-                serde_json::to_value(client_capabilities_for_agent(&AgentId::new(agent_id)))
-                    .expect("capabilities serialize");
+            let capabilities = serde_json::to_value(client_capabilities_for_agent(
+                &AgentId::new(agent_id),
+                false,
+            ))
+            .expect("capabilities serialize");
             assert_eq!(capabilities.get("subagents"), Some(&serde_json::json!({})));
             assert_eq!(capabilities.get("plan"), Some(&serde_json::json!({})));
         }
@@ -5905,7 +5943,7 @@ mod tests {
 
     #[test]
     fn cursor_client_capabilities_include_parameterized_model_picker_meta() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new(CURSOR_ID));
+        let capabilities = client_capabilities_for_agent(&AgentId::new(CURSOR_ID), false);
         let meta = capabilities
             .meta
             .expect("expected client capabilities meta");
@@ -5920,7 +5958,7 @@ mod tests {
 
     #[test]
     fn non_cursor_client_capabilities_do_not_include_parameterized_model_picker_meta() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"));
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
         let meta = capabilities
             .meta
             .expect("expected client capabilities meta");
@@ -5930,7 +5968,7 @@ mod tests {
 
     #[test]
     fn client_capabilities_include_boolean_config_options() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"));
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
 
         assert!(
             capabilities
@@ -5943,7 +5981,7 @@ mod tests {
 
     #[test]
     fn client_capabilities_include_compaction_and_notices() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"));
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
         let capabilities =
             serde_json::to_value(capabilities).expect("client capabilities should serialize");
         let session = capabilities
@@ -8151,7 +8189,7 @@ exit 7
         let response = client_conn
             .send_request(
                 acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
-                    client_capabilities_for_agent(&AgentId::new("fake-agent"))
+                    client_capabilities_for_agent(&AgentId::new("fake-agent"), false)
                         .subagents(accepts_subagent_updates.then(acp::SubagentCapabilities::new)),
                 ),
             )
