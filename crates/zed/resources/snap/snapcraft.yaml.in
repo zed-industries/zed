@@ -125,6 +125,12 @@ apps:
     # come from different Mesa builds on hosts that register a second one
     # through /etc/ld.so.conf.d (AMD's amdgpu-install does). Nothing here or
     # in zed-launch may set that variable.
+    #
+    # NVIDIA's userspace cannot be bundled because it must match the host's
+    # kernel module, so it stays the one host graphics library, loaded through
+    # an absolute path that zed-launch writes into a copy of the ICD manifest.
+    # That needs no search path: dlopen of an absolute path ignores
+    # DF_1_NODEFLIB and never consults the cache.
     environment:
       ZED_BUNDLE_TYPE: snap
       ZED_UPDATE_EXPLANATION: "Please use snap to update Zed."
@@ -136,5 +142,7 @@ apps:
       # override-build above). Host Mesa manifests are omitted on purpose;
       # they would only shadow the bundled ones. Missing files in the list
       # are ignored, and both NVIDIA manifest locations are listed because
-      # the driver package may install either.
+      # the driver package may install either: zed-launch replaces them with
+      # a copy whose library_path is absolute, and leaves the list unchanged
+      # when it cannot resolve one.
       VK_DRIVER_FILES: $SNAP/usr/share/vulkan/icd.d/radeon_icd.json:$SNAP/usr/share/vulkan/icd.d/intel_icd.json:$SNAP/usr/share/vulkan/icd.d/intel_hasvk_icd.json:$SNAP/usr/share/vulkan/icd.d/nouveau_icd.json:$SNAP/usr/share/vulkan/icd.d/lvp_icd.json:/usr/share/vulkan/icd.d/nvidia_icd.json:/etc/vulkan/icd.d/nvidia_icd.json
