@@ -2701,9 +2701,9 @@ impl Thread {
         let input_tokens = total_input_tokens(usage);
 
         Some(acp_thread::TokenUsage {
-            max_tokens: model.max_token_count(),
+            max_tokens: Some(model.max_token_count()),
             max_output_tokens: model.max_output_tokens(),
-            used_tokens: usage.total_tokens(),
+            used_tokens: Some(usage.total_tokens()),
             input_tokens,
             output_tokens: usage.output_tokens,
         })
@@ -8231,7 +8231,10 @@ mod tests {
 
                     assert_eq!(thread.compaction_message_target_ix(cx), expected_target);
                     assert_eq!(thread.input_token_capacity(), Some(90_000));
-                    assert_eq!(thread.latest_token_usage().unwrap().max_tokens, 200_000);
+                    assert_eq!(
+                        thread.latest_token_usage().unwrap().max_tokens,
+                        Some(200_000)
+                    );
                 }
             });
         });

@@ -1961,9 +1961,6 @@ impl AgentConnection for AcpConnection {
         title: SharedString,
         cx: &mut App,
     ) -> Option<Task<Result<SharedString>>> {
-        if !cx.has_flag::<AcpBetaFeatureFlag>() {
-            return None;
-        }
         self.agent_capabilities
             .session_capabilities
             .title
@@ -4096,7 +4093,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn v2_usage_sdk_preserves_counters_and_patches_cost(cx: &mut gpui::TestAppContext) {
+    async fn v2_usage_sdk_patches_context_counts_and_cost_independently(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use acp_thread::{AcpThreadEvent, TokenUsage};
         use serde_json::json;
 
@@ -4114,45 +4113,53 @@ mod tests {
             })
         });
         harness.send(
-            json!({"sessionUpdate": "usage_update", "used": 0, "size": 10000}),
+            json!({"sessionUpdate": "usage_update",
+                "cost": {"amount": 0.42, "currency": "USD", "_meta": {"scope": "cost"}}}),
             None,
         );
         harness.drain(cx).await;
         harness.thread.update(cx, |thread, cx| {
-            assert_eq!(
-                thread.token_usage().expect("initial usage").max_tokens,
-                10000
-            );
-            assert!(thread.cost().is_none());
+            assert!(thread.token_usage().is_none());
+            assert_eq!(thread.cost().expect("initial cost").amount, 0.42);
             thread.update_token_usage(
                 Some(TokenUsage {
-                    max_tokens: 10000,
-                    used_tokens: 0,
                     input_tokens: 123,
                     output_tokens: 456,
                     max_output_tokens: Some(789),
+                    ..Default::default()
                 }),
                 cx,
             );
         });
-        // Omitted cost leaves the last report unchanged and `null` clears it.
-        for (update, expected_cost) in [
+        let usd = Some((0.42, "USD"));
+        let credits = Some((1.0, "credits"));
+        let patches = [
+            (json!({"used": 0}), Some(0), None, usd),
+            (json!({"size": 10000}), Some(0), Some(10000), usd),
             (
-                json!({"used": 1000, "size": 10000,
-                "cost": {"amount": 0.42, "currency": "USD", "_meta": {"scope": "cost"}}}),
-                Some((0.42, "USD")),
+                json!({"cost": {"amount": 1, "currency": "credits"}}),
+                Some(0),
+                Some(10000),
+                credits,
             ),
-            (json!({"used": 2000, "size": 20000}), Some((0.42, "USD"))),
-            (json!({"used": 0, "size": 0, "cost": null}), None),
-            (json!({"used": 1000, "size": 10000}), None),
+            (json!({"size": null}), Some(0), None, credits),
+            (
+                json!({"used": null, "size": 20000}),
+                None,
+                Some(20000),
+                credits,
+            ),
+            (json!({"cost": null}), None, Some(20000), None),
+            (json!({"used": 0, "size": 0}), Some(0), Some(0), None),
             (
                 json!({"used": 3000, "size": 30000, "cost": {"amount": 0, "currency": "EUR"}}),
+                Some(3000),
+                Some(30000),
                 Some((0.0, "EUR")),
             ),
-        ] {
-            let expected: acp_v2::UsageUpdate =
-                serde_json::from_value(update.clone()).expect("usage source");
-            let mut update = update;
+        ];
+        let expected_events = 2 + patches.len();
+        for (mut update, used_tokens, max_tokens, expected_cost) in patches {
             let object = update.as_object_mut().expect("usage object");
             object.insert("sessionUpdate".into(), json!("usage_update"));
             object.insert("_meta".into(), json!({"scope": "update"}));
@@ -4162,8 +4169,8 @@ mod tests {
                 assert_eq!(
                     thread.token_usage(),
                     Some(&TokenUsage {
-                        max_tokens: expected.size,
-                        used_tokens: expected.used,
+                        max_tokens,
+                        used_tokens,
                         input_tokens: 123,
                         output_tokens: 456,
                         max_output_tokens: Some(789),
@@ -4193,11 +4200,11 @@ mod tests {
         );
         harness.drain(cx).await;
         harness.thread.read_with(cx, |thread, _| {
-            assert_eq!(thread.token_usage().expect("usage").used_tokens, 3000);
+            assert_eq!(thread.token_usage().expect("usage").used_tokens, Some(3000));
             assert_eq!(thread.cost().expect("cost").amount, 0.0);
         });
         cx.run_until_parked();
-        assert_eq!(*events.borrow(), 7);
+        assert_eq!(*events.borrow(), expected_events);
         assert!(harness.fallback.lock().expect("fallback mutex").is_empty());
     }
 
@@ -4615,7 +4622,7 @@ mod tests {
                 assert_eq!(user.content.to_markdown(cx), expected);
                 assert_eq!(
                     thread.token_usage().expect("routed usage").used_tokens,
-                    expected.len() as u64
+                    Some(expected.len() as u64)
                 );
                 let config = harness
                     .connection
@@ -4688,7 +4695,10 @@ mod tests {
                 panic!("released owner's retained message");
             };
             assert_eq!(user.content.to_markdown(cx), "child");
-            assert_eq!(thread.token_usage().expect("retained usage").used_tokens, 5);
+            assert_eq!(
+                thread.token_usage().expect("retained usage").used_tokens,
+                Some(5)
+            );
         });
         assert_eq!(child_config.config_options(), child_options);
         child_terminal.read_with(cx, |terminal, _| {
@@ -4745,7 +4755,7 @@ mod tests {
                 acp_v2::SessionUpdate::ConfigOptionUpdate(acp_v2::ConfigOptionUpdate::new(
                     Vec::new(),
                 )),
-                acp_v2::SessionUpdate::UsageUpdate(acp_v2::UsageUpdate::new(999, 999)),
+                acp_v2::SessionUpdate::UsageUpdate(acp_v2::UsageUpdate::new().used(999).size(999)),
             ] {
                 enqueue_notification(
                     &connection.dispatch_tx,
@@ -6520,18 +6530,6 @@ mod tests {
         let project = project::Project::test(fs, [], cx).await;
         let mut harness = test_support::connect_fake_acp_connection(project, cx).await;
         let session_id = acp_v2::SessionId::new("saved/会話:007");
-        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
-        assert!(
-            cx.update(|cx| harness
-                .connection
-                .set_title(&session_id, "local".into(), cx))
-                .is_none()
-        );
-        Rc::get_mut(&mut harness.connection)
-            .expect("only owner")
-            .agent_capabilities
-            .session_capabilities
-            .title = Some(acp::SessionTitleCapabilities::new());
         cx.update(|cx| crate::acp::set_acp_beta(false, cx));
         assert!(
             cx.update(|cx| harness
@@ -6540,7 +6538,11 @@ mod tests {
                 .is_none()
         );
         assert!(harness.title_requests.is_empty());
-        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
+        Rc::get_mut(&mut harness.connection)
+            .expect("only owner")
+            .agent_capabilities
+            .session_capabilities
+            .title = Some(acp::SessionTitleCapabilities::new());
         let task = cx
             .update(|cx| {
                 harness

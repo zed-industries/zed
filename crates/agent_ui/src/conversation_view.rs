@@ -6350,7 +6350,7 @@ pub(crate) mod tests {
                     cx,
                 );
             }
-            thread.update_usage(acp_v2::UsageUpdate::new(10, 100), cx);
+            thread.update_usage(acp_v2::UsageUpdate::new().used(10).size(100), cx);
         });
         cx.run_until_parked();
         assert_eq!(
@@ -6466,6 +6466,52 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_partial_context_usage_displays_only_reported_values(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace(conversation.clone(), cx);
+        cx.simulate_accessibility_activation();
+        let thread = active_thread(&conversation, cx).read_with(cx, |view, _| view.thread.clone());
+        for (patch, expected_label) in [
+            (
+                json!({"cost": {"amount": 0.42, "currency": "USD"}}),
+                Some("0.42 USD"),
+            ),
+            (json!({"used": 0}), Some("0 tokens used · 0.42 USD")),
+            (
+                json!({"used": null, "size": 10000}),
+                Some("10k token window · 0.42 USD"),
+            ),
+            (json!({"cost": null}), Some("10k token window")),
+            (
+                json!({"size": u64::MAX}),
+                Some("18446744073710M token window"),
+            ),
+            (json!({"size": null}), None),
+        ] {
+            thread.update(cx, |thread, cx| {
+                thread.update_usage(serde_json::from_value(patch).expect("usage patch"), cx);
+            });
+            cx.run_until_parked();
+            let tree =
+                cx.update(|window, _| window.debug_a11y_tree_json().expect("rendered thread"));
+            if let Some(label) = expected_label {
+                assert!(
+                    tree.contains(&format!("\"{label}\"")),
+                    "missing usage label {label}"
+                );
+            } else {
+                assert!(
+                    !tree.contains("token window")
+                        && !tree.contains("tokens used")
+                        && !tree.contains("0.42 USD")
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
     async fn test_legacy_usage_updates_preserve_additive_presentation(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new();
@@ -6490,7 +6536,7 @@ pub(crate) mod tests {
                     cx,
                 );
             }
-            thread.update_usage(acp_v2::UsageUpdate::new(10, 100), cx);
+            thread.update_usage(acp_v2::UsageUpdate::new().used(10).size(100), cx);
         });
         cx.run_until_parked();
         assert_eq!(
