@@ -312,6 +312,7 @@ pub(crate) const CURSORS_VISIBLE_FOR: Duration = Duration::from_millis(2000);
 #[doc(hidden)]
 pub const CODE_ACTIONS_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(250);
 pub const SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(100);
+pub(crate) const FOLD_REPAIR_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(300);
 
 pub(crate) const CODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const FORMAT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1192,6 +1193,7 @@ pub struct Editor {
     use_document_folding_ranges: bool,
     inlay_hints: Option<LspInlayHintData>,
     folding_newlines: Task<()>,
+    fold_repair_task: Task<()>,
     select_next_options: Option<SelectSearchOptions>,
     pub lookup_key: Option<Box<dyn Any + Send + Sync>>,
     on_local_selections_changed:
@@ -2575,6 +2577,7 @@ impl Editor {
             mode,
             selection_drag_state: SelectionDragState::None,
             folding_newlines: Task::ready(()),
+            fold_repair_task: Task::ready(()),
             lookup_key: None,
             select_next_options: None,
             on_local_selections_changed: None,
@@ -10099,7 +10102,7 @@ impl Editor {
                 self.fit_gutter_line_number_width(false, cx);
                 self.refresh_active_diagnostics(cx);
                 self.refresh_code_actions_for_selection(window, cx);
-                self.repair_partially_overwritten_folds(window, cx);
+                self.schedule_fold_repair(window, cx);
                 self.refresh_single_line_folds(window, cx);
                 let snapshot = self.snapshot(window, cx);
                 self.refresh_matching_bracket_highlights(&snapshot, cx);

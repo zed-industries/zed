@@ -2075,6 +2075,11 @@ fn apply_as_diff(cx: &mut EditorTestContext, new_text: &str) {
         let edits = language::text_diff(&buffer.text(), new_text);
         buffer.edit(edits, None, cx);
     });
+    settle_fold_repair(cx);
+}
+
+fn settle_fold_repair(cx: &mut EditorTestContext) {
+    cx.executor().advance_clock(FOLD_REPAIR_DEBOUNCE_TIMEOUT);
     cx.run_until_parked();
 }
 
@@ -2162,11 +2167,98 @@ async fn test_fold_without_a_matching_block_is_removed_when_overwritten(cx: &mut
             cx,
         );
     });
-    cx.run_until_parked();
+    settle_fold_repair(&mut cx);
 
     cx.update_editor(|editor, _, cx| {
         assert_eq!(editor.display_text(cx), new_text);
     });
+}
+
+#[gpui::test]
+async fn test_fold_repair_waits_for_streamed_edits_to_settle(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    fold_first_function(&mut cx);
+
+    // The agent streams a rewrite in chunks. The first chunk replaces the
+    // signature, including the text the fold starts at, before the new
+    // signature is complete.
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit(
+            [(Point::new(0, 0)..Point::new(1, 4), "pub fn process(")],
+            None,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit(
+            [(Point::new(0, 15)..Point::new(0, 15), ") -> i32 {\n    ")],
+            None,
+            cx,
+        );
+    });
+    settle_fold_repair(&mut cx);
+
+    cx.update_editor(|editor, _, cx| {
+        assert_eq!(
+            editor.display_text(cx),
+            indoc! {"
+                pub fn process() -> i32 {⋯}
+
+                fn main() {}
+            "},
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_fold_is_kept_when_its_excerpt_shrinks(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let buffer = cx.new(|cx| Buffer::local(FOLD_REWRITE_OLD_TEXT, cx));
+    let multi_buffer = cx.new(|cx| {
+        let mut multi_buffer = MultiBuffer::new(ReadWrite);
+        multi_buffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer.clone(),
+            [Point::new(0, 0)..Point::new(13, 0)],
+            0,
+            cx,
+        );
+        multi_buffer
+    });
+    let (editor, cx) =
+        cx.add_window_view(|window, cx| build_editor(multi_buffer.clone(), window, cx));
+
+    // Fold the first loop, from its first statement to the end of the loop.
+    editor.update_in(cx, |editor, window, cx| {
+        editor.fold_ranges(vec![Point::new(1, 4)..Point::new(4, 5)], false, window, cx);
+    });
+    let folds = |editor: &mut Editor, cx: &mut Context<Editor>| {
+        let snapshot = editor.display_snapshot(cx);
+        snapshot
+            .folds_in_range(MultiBufferOffset(0)..snapshot.buffer_snapshot().len())
+            .map(|fold| fold.range.0.clone())
+            .collect::<Vec<_>>()
+    };
+    let folds_before = editor.update(cx, folds);
+    assert_eq!(folds_before.len(), 1);
+
+    // Shrink the excerpt so the fold's start falls outside it. No text is
+    // deleted, so the fold must not be removed or moved.
+    multi_buffer.update(cx, |multi_buffer, cx| {
+        multi_buffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer.clone(),
+            [Point::new(2, 0)..Point::new(13, 0)],
+            0,
+            cx,
+        );
+    });
+    cx.executor().advance_clock(FOLD_REPAIR_DEBOUNCE_TIMEOUT);
+    cx.run_until_parked();
+
+    assert_eq!(editor.update(cx, folds), folds_before);
 }
 
 #[gpui::test]

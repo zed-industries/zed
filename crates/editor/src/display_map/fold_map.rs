@@ -377,6 +377,11 @@ pub struct FoldMap {
 }
 
 impl FoldMap {
+    /// Whether any folds exist, without syncing with the buffer first.
+    pub(crate) fn has_folds(&self) -> bool {
+        self.snapshot.has_folds()
+    }
+
     #[ztracing::instrument(skip_all)]
     pub fn new(inlay_snapshot: InlaySnapshot) -> (Self, FoldSnapshot) {
         let this = Self {
@@ -1336,9 +1341,32 @@ impl Fold {
         // Compare resolved offsets: anchors on deleted text still order by
         // their original position, so `Anchor::cmp` can't tell that the fold
         // became empty.
-        (!self.range.start.is_valid(buffer) || !self.range.end.is_valid(buffer))
+        (self.start_was_deleted(buffer) || self.end_was_deleted(buffer))
             && self.range.start.to_offset(buffer) < self.range.end.to_offset(buffer)
     }
+
+    pub(crate) fn start_was_deleted(&self, buffer: &MultiBufferSnapshot) -> bool {
+        anchored_text_was_deleted(&self.range.start, buffer)
+    }
+
+    pub(crate) fn end_was_deleted(&self, buffer: &MultiBufferSnapshot) -> bool {
+        anchored_text_was_deleted(&self.range.end, buffer)
+    }
+}
+
+/// Whether the text `anchor` is attached to was deleted from its buffer.
+///
+/// Unlike [`Anchor::is_valid`], this ignores whether the anchor is still inside
+/// its excerpt: excerpts in a multi-buffer grow, shrink and go away without any
+/// text being deleted.
+fn anchored_text_was_deleted(anchor: &Anchor, buffer: &MultiBufferSnapshot) -> bool {
+    let (Some(buffer_id), Some(text_anchor)) = (anchor.buffer_id(), anchor.raw_text_anchor())
+    else {
+        return false;
+    };
+    buffer
+        .buffer_for_id(buffer_id)
+        .is_some_and(|buffer| buffer.can_resolve(&text_anchor) && !text_anchor.is_valid(buffer))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -809,6 +809,11 @@ impl DisplayMap {
             .write(self_new_wrap_snapshot, self_new_wrap_edits, None);
     }
 
+    /// Whether any folds exist. Cheap: doesn't sync with the buffer.
+    pub fn has_folds(&self) -> bool {
+        self.fold_map.has_folds()
+    }
+
     /// Removes any folds that intersect the given ranges and that an edit has
     /// partially overwritten.
     #[instrument(skip_all)]

@@ -1005,6 +1005,26 @@ impl Editor {
         });
     }
 
+    /// Schedules [`Self::repair_partially_overwritten_folds`] for when edits
+    /// settle. The agent streams a rewrite in many small edits, and a fold's
+    /// block can only be found once its new header has been written. This also
+    /// keeps the check off the typing path.
+    pub(super) fn schedule_fold_repair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.display_map.read(cx).has_folds() {
+            return;
+        }
+        self.fold_repair_task = cx.spawn_in(window, async move |editor, cx| {
+            cx.background_executor()
+                .timer(FOLD_REPAIR_DEBOUNCE_TIMEOUT)
+                .await;
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    editor.repair_partially_overwritten_folds(window, cx);
+                })
+                .ok();
+        });
+    }
+
     /// Repairs folds whose edges were deleted by an edit that kept the rest of
     /// the folded text, such as an agent or an external change rewriting the
     /// first lines of a folded function. Such a fold would otherwise slide to
@@ -1013,7 +1033,8 @@ impl Editor {
     ///
     /// When one edge survived, the fold moves to the foldable block that still
     /// starts or ends at that edge, so the block stays folded. Otherwise the
-    /// fold is removed.
+    /// fold is removed. Undo doesn't bring a removed fold back; a moved one is
+    /// repaired again, onto the restored block, when undo rewrites its edge.
     pub(super) fn repair_partially_overwritten_folds(
         &mut self,
         window: &mut Window,
@@ -1028,8 +1049,8 @@ impl Editor {
                 range: fold.range.start..fold.range.end,
                 start: fold.range.start.to_point(buffer),
                 end: fold.range.end.to_point(buffer),
-                start_survived: fold.range.start.is_valid(buffer),
-                end_survived: fold.range.end.is_valid(buffer),
+                start_survived: !fold.start_was_deleted(buffer),
+                end_survived: !fold.end_was_deleted(buffer),
             })
             .collect::<Vec<_>>();
         if overwritten.is_empty() {
