@@ -99,7 +99,7 @@ pub fn into_open_ai(
                 MessageContent::Thinking { text, .. } if interleaved_reasoning => {
                     current_reasoning.get_or_insert_default().push_str(&text);
                 }
-                MessageContent::Text(text) | MessageContent::Thinking { text, .. } => {
+                MessageContent::Text(text) => {
                     let should_add = if message.role == Role::User {
                         // Including whitespace-only user messages can cause error with OpenAI compatible APIs
                         // See https://github.com/zed-industries/zed/issues/40097
@@ -125,7 +125,11 @@ pub fn into_open_ai(
                         }
                     }
                 }
-                MessageContent::RedactedThinking(_)
+                // Without interleaved reasoning there is no field to replay thinking in.
+                // Replaying it as assistant text teaches the model to write its reasoning
+                // into visible output.
+                MessageContent::Thinking { .. }
+                | MessageContent::RedactedThinking(_)
                 | MessageContent::Compaction(_)
                 | MessageContent::ReasoningEffort { .. } => {}
                 MessageContent::Image(image) => {
@@ -4709,10 +4713,7 @@ mod tests {
                 {"role": "user", "content": "search for something"},
                 {
                     "role": "assistant",
-                    "content": [
-                        {"type": "text", "text": "I should search"},
-                        {"type": "text", "text": "Searching now."}
-                    ],
+                    "content": "Searching now.",
                     "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "search", "arguments": tool_arguments}}]
                 },
                 {"role": "tool", "content": "result", "tool_call_id": "call-1"}
