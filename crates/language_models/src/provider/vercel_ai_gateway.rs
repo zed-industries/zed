@@ -2,13 +2,13 @@ use anyhow::Result;
 use collections::BTreeMap;
 use credentials_provider::CredentialsProvider;
 use futures::{AsyncReadExt, FutureExt, StreamExt, future::BoxFuture};
-use gpui::{App, AppContext, AsyncApp, Context, Entity, SharedString, Task};
+use gpui::{App, AppContext, AsyncApp, Context, Entity, SharedString, Task, WeakEntity};
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, Method, Request as HttpRequest, RequestBuilderExt, http,
 };
 use language_model::chat_completion::{ChatCompletionEventMapper, ResponseStreamEvent};
 use language_model::{
-    ApiKeyConfiguration, ApiKeyState, AuthenticateError, EnvVar, IconOrSvg, LanguageModel,
+    ApiKey, ApiKeyConfiguration, ApiKeyState, AuthenticateError, EnvVar, IconOrSvg, LanguageModel,
     LanguageModelClient, LanguageModelCompletionError, LanguageModelCompletionStream,
     LanguageModelId, LanguageModelName, LanguageModelProvider, LanguageModelProviderId,
     LanguageModelProviderName, LanguageModelProviderState, LanguageModelRequest,
@@ -27,7 +27,8 @@ const PROVIDER_ID: LanguageModelProviderId = LanguageModelProviderId::new("verce
 const PROVIDER_NAME: LanguageModelProviderName =
     LanguageModelProviderName::new("Vercel AI Gateway");
 
-const API_URL: &str = "https://ai-gateway.vercel.sh/v1";
+const API_URL: &str = "https://ai-gateway.vercel.sh/coding-agent/v1";
+const LEGACY_API_URL: &str = "https://ai-gateway.vercel.sh/v1";
 const API_KEY_ENV_VAR_NAME: &str = "VERCEL_AI_GATEWAY_API_KEY";
 static API_KEY_ENV_VAR: LazyLock<EnvVar> = env_var!(API_KEY_ENV_VAR_NAME);
 
@@ -61,13 +62,25 @@ impl State {
     fn set_api_key(&mut self, api_key: Option<String>, cx: &mut Context<Self>) -> Task<Result<()>> {
         let credentials_provider = self.credentials_provider.clone();
         let api_url = VercelAiGatewayLanguageModelProvider::api_url(cx);
-        self.api_key_state.store(
+        let clears_default_api_key = api_key.is_none() && api_url.as_ref() == API_URL;
+        let store_task = self.api_key_state.store(
             api_url,
             api_key,
             |this| &mut this.api_key_state,
-            credentials_provider,
+            credentials_provider.clone(),
             cx,
-        )
+        );
+        if !clears_default_api_key {
+            return store_task;
+        }
+        cx.spawn(async move |_, cx| {
+            store_task.await?;
+            credentials_provider
+                .delete_credentials(LEGACY_API_URL, cx)
+                .await
+                .log_err();
+            Ok(())
+        })
     }
 
     fn authenticate(&mut self, cx: &mut Context<Self>) -> Task<Result<(), AuthenticateError>> {
@@ -76,16 +89,53 @@ impl State {
         let task = self.api_key_state.load_if_needed(
             api_url,
             |this| &mut this.api_key_state,
-            credentials_provider,
+            credentials_provider.clone(),
             cx,
         );
 
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            Self::adopt_legacy_api_key(&this, credentials_provider, cx)
+                .await
+                .log_err();
             this.update(cx, |this, cx| this.restart_fetch_models_task(cx))
                 .ok();
             result
         })
+    }
+
+    async fn adopt_legacy_api_key(
+        this: &WeakEntity<Self>,
+        credentials_provider: Arc<dyn CredentialsProvider>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        if !this.read_with(cx, |this, cx| this.needs_legacy_api_key(cx))? {
+            return Ok(());
+        }
+        let legacy_api_key = match ApiKey::load_from_system_keychain(
+            LEGACY_API_URL,
+            credentials_provider.as_ref(),
+            cx,
+        )
+        .await
+        {
+            Ok(api_key) => api_key,
+            Err(AuthenticateError::CredentialsNotFound) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        this.update(cx, |this, cx| {
+            if this.needs_legacy_api_key(cx) {
+                this.set_api_key(Some(legacy_api_key.key().to_string()), cx)
+            } else {
+                Task::ready(Ok(()))
+            }
+        })?
+        .await
+    }
+
+    fn needs_legacy_api_key(&self, cx: &App) -> bool {
+        !self.api_key_state.has_key()
+            && VercelAiGatewayLanguageModelProvider::api_url(cx).as_ref() == API_URL
     }
 
     fn fetch_models(
@@ -605,6 +655,7 @@ async fn list_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use credentials_provider::test_support::FakeCredentialsProvider;
 
     struct TestCredentialsProvider;
 
@@ -673,5 +724,151 @@ mod tests {
             error.is_some(),
             "a failed model fetch should be recorded, not silently dropped"
         );
+    }
+
+    #[gpui::test]
+    fn default_api_url_is_coding_agent_endpoint(cx: &mut gpui::TestAppContext) {
+        init_settings(cx);
+        cx.update(|cx| {
+            assert_eq!(
+                VercelAiGatewayLanguageModelProvider::settings(cx).api_url,
+                API_URL
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn adopts_api_key_saved_under_legacy_url(cx: &mut gpui::TestAppContext) {
+        init_settings(cx);
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        insert_key(&credentials, LEGACY_API_URL, "legacy-key");
+        let provider = new_provider(credentials.clone(), cx);
+
+        cx.update(|cx| provider.authenticate(cx)).await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(api_key(&provider, cx).as_deref(), Some("legacy-key"));
+        assert_eq!(
+            stored_key(&credentials, API_URL).as_deref(),
+            Some("legacy-key")
+        );
+        assert_eq!(
+            stored_key(&credentials, LEGACY_API_URL).as_deref(),
+            Some("legacy-key")
+        );
+
+        cx.update(|cx| provider.set_api_key(None, cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(credentials.state.lock().keys.is_empty());
+
+        cx.update(|cx| provider.authenticate(cx)).await.unwrap();
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| provider.is_authenticated(cx)));
+    }
+
+    #[gpui::test]
+    async fn prefers_api_key_saved_under_default_url(cx: &mut gpui::TestAppContext) {
+        init_settings(cx);
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        insert_key(&credentials, API_URL, "current-key");
+        insert_key(&credentials, LEGACY_API_URL, "legacy-key");
+        let provider = new_provider(credentials.clone(), cx);
+
+        cx.update(|cx| provider.authenticate(cx)).await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(api_key(&provider, cx).as_deref(), Some("current-key"));
+        credentials.assert_reads(&[API_URL]);
+    }
+
+    #[gpui::test]
+    async fn explicit_legacy_api_url_keeps_its_key(cx: &mut gpui::TestAppContext) {
+        init_settings(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .language_models
+                    .get_or_insert_default()
+                    .vercel_ai_gateway
+                    .get_or_insert_default()
+                    .api_url = Some(LEGACY_API_URL.to_string());
+            });
+        });
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        insert_key(&credentials, LEGACY_API_URL, "legacy-key");
+        let provider = new_provider(credentials.clone(), cx);
+
+        cx.update(|cx| provider.authenticate(cx)).await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(api_key(&provider, cx).as_deref(), Some("legacy-key"));
+        credentials.assert_reads(&[LEGACY_API_URL]);
+        assert_eq!(stored_key(&credentials, API_URL), None);
+
+        cx.update(|cx| provider.set_api_key(None, cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(credentials.state.lock().keys.is_empty());
+    }
+
+    fn init_settings(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+    }
+
+    fn new_provider(
+        credentials: Arc<FakeCredentialsProvider>,
+        cx: &mut gpui::TestAppContext,
+    ) -> VercelAiGatewayLanguageModelProvider {
+        let http_client = http_client::FakeHttpClient::create(|_request| async move {
+            Ok(http_client::Response::builder()
+                .status(200)
+                .body(AsyncBody::from(r#"{"data":[]}"#))?)
+        });
+        cx.update(|cx| {
+            let provider = VercelAiGatewayLanguageModelProvider::new(http_client, credentials, cx);
+            provider.state.update(cx, |state, cx| {
+                state.api_key_state = ApiKeyState::new(
+                    VercelAiGatewayLanguageModelProvider::api_url(cx),
+                    EnvVar {
+                        name: SharedString::from(API_KEY_ENV_VAR_NAME),
+                        value: None,
+                    },
+                );
+            });
+            provider
+        })
+    }
+
+    fn insert_key(credentials: &FakeCredentialsProvider, url: &str, key: &str) {
+        credentials
+            .state
+            .lock()
+            .keys
+            .insert(url.to_string(), key.as_bytes().to_vec());
+    }
+
+    fn stored_key(credentials: &FakeCredentialsProvider, url: &str) -> Option<String> {
+        credentials
+            .state
+            .lock()
+            .keys
+            .get(url)
+            .map(|key| String::from_utf8_lossy(key).into_owned())
+    }
+
+    fn api_key(
+        provider: &VercelAiGatewayLanguageModelProvider,
+        cx: &mut gpui::TestAppContext,
+    ) -> Option<Arc<str>> {
+        cx.update(|cx| {
+            let api_url = VercelAiGatewayLanguageModelProvider::api_url(cx);
+            provider.state.read(cx).api_key_state.key(&api_url)
+        })
     }
 }
