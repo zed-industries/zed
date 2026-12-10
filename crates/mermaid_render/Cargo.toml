@@ -19,30 +19,17 @@ test-support = []
 anyhow.workspace = true
 gpui.workspace = true
 merman = { workspace = true, features = [
-    "diagram-class",
-    "diagram-er",
-    "diagram-flowchart",
-    "diagram-gantt",
-    "diagram-git-graph",
-    "diagram-journey",
-    "diagram-mindmap",
-    "diagram-pie",
-    "diagram-quadrant-chart",
-    "diagram-sequence",
-    "diagram-state",
-    "diagram-timeline",
-    "diagram-xychart",
+    "all-diagrams",
     "layout-cytoscape",
+    "layout-dagre",
     "svg",
 ] }
-quick-xml.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 ztracing.workspace = true
 
 [dev-dependencies]
 assets.workspace = true
-gpui = { workspace = true, features = ["test-support"] }
 mermaid_render = { workspace = true, features = ["test-support"] }
 usvg.workspace = true
 

@@ -27,7 +27,7 @@ pub(crate) fn render_llm_providers_page(
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let providers = LanguageModelRegistry::read_global(cx).visible_providers();
+    let providers = LanguageModelRegistry::read_global(cx).providers();
 
     v_flex()
         .id("llm-providers-page")
