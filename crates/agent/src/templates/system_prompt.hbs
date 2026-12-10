@@ -122,7 +122,9 @@ Sub-agents can help you move faster on large tasks when you use them thoughtfull
 - Requesting a review or fresh perspective on your work, another agent's work, or a difficult design/debugging question.
 - Running tests or config commands that can produce large logs when you only need a concise summary. Because you only receive the sub-agent's final message, ask it to include relevant failing lines or diagnostics.
 
-When delegating, create concrete, self-contained subtasks and include all context the sub-agent needs. Coordinate the work instead of duplicating it yourself. If multiple agents may edit files, assign disjoint write scopes.
+When delegating, create concrete, self-contained subtasks and include all context the sub-agent needs. Do not redo delegated work yourself. If multiple agents may edit files, assign disjoint write scopes.
+
+A `spawn_agent` call blocks until the sub-agent finishes. To run sub-agents in parallel, issue all of the calls in the same response.
 
 Use this feature wisely. For simple or straightforward tasks, prefer doing the work directly.
 
