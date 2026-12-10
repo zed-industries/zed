@@ -15,8 +15,8 @@ use git::{
         AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
         CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
         GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
-        original_repo_path_from_common_dir,
+        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, SubmoduleDiffContent, Worktree,
+        commit_hash_search_query, original_repo_path_from_common_dir,
     },
     stash::GitStash,
     status::{
@@ -62,6 +62,7 @@ pub struct FakeGitRepositoryState {
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
     pub head_contents: HashMap<RepoPath, Vec<u8>>,
     pub index_contents: HashMap<RepoPath, Vec<u8>>,
+    pub submodule_diffs: HashMap<RepoPath, SubmoduleDiffContent>,
     // everything in commit contents is in oids
     pub merge_base_contents: HashMap<RepoPath, Oid>,
     pub oids: HashMap<Oid, Vec<u8>>,
@@ -81,6 +82,7 @@ pub struct FakeGitRepositoryState {
     pub simulated_unreadable_revisions: HashSet<String>,
     /// The revisions passed to each `load_revisions` call.
     pub load_revisions_calls: Vec<Vec<String>>,
+    pub load_submodule_diff_calls: Vec<RepoPath>,
     pub branches_requiring_force_delete: HashSet<String>,
     pub worktrees_requiring_force_delete: HashSet<PathBuf>,
     pub refs: HashMap<String, String>,
@@ -98,6 +100,7 @@ impl FakeGitRepositoryState {
             blob_read_gate: None,
             head_contents: Default::default(),
             index_contents: Default::default(),
+            submodule_diffs: Default::default(),
             unmerged_paths: Default::default(),
             blames: Default::default(),
             blames_at_revision: Default::default(),
@@ -111,6 +114,7 @@ impl FakeGitRepositoryState {
             access: GitAccess::Yes,
             simulated_unreadable_revisions: HashSet::default(),
             load_revisions_calls: Vec::new(),
+            load_submodule_diff_calls: Vec::new(),
             branches_requiring_force_delete: Default::default(),
             worktrees_requiring_force_delete: Default::default(),
             refs: HashMap::from_iter([("HEAD".into(), "abc".into())]),
@@ -409,10 +413,28 @@ impl GitRepository for FakeGitRepository {
                     let (prefix, path) = rev.split_once(':')?;
                     let repo_path = RepoPath::new(path).ok()?;
                     match prefix {
-                        "" => state.index_contents.get(&repo_path).cloned(),
-                        "HEAD" => state.head_contents.get(&repo_path).cloned(),
+                        "" => state.index_contents.get(&repo_path).cloned().or_else(|| {
+                            state
+                                .submodule_diffs
+                                .get(&repo_path)
+                                .and_then(|submodule| submodule.index.as_ref())
+                                .map(|text| text.as_bytes().to_vec())
+                        }),
+                        "HEAD" => state.head_contents.get(&repo_path).cloned().or_else(|| {
+                            state
+                                .submodule_diffs
+                                .get(&repo_path)
+                                .and_then(|submodule| submodule.head.as_ref())
+                                .map(|text| text.as_bytes().to_vec())
+                        }),
                         _ if state.refs.get("HEAD").map(String::as_str) == Some(prefix) => {
-                            state.head_contents.get(&repo_path).cloned()
+                            state.head_contents.get(&repo_path).cloned().or_else(|| {
+                                state
+                                    .submodule_diffs
+                                    .get(&repo_path)
+                                    .and_then(|submodule| submodule.head.as_ref())
+                                    .map(|text| text.as_bytes().to_vec())
+                            })
                         }
                         _ => state
                             .commit_history
@@ -424,6 +446,16 @@ impl GitRepository for FakeGitRepository {
                 .collect())
         });
         self.executor.spawn(fut).boxed()
+    }
+
+    fn load_submodule_diff(
+        &self,
+        path: RepoPath,
+    ) -> BoxFuture<'_, Result<Option<SubmoduleDiffContent>>> {
+        self.with_state_async(false, move |state| {
+            state.load_submodule_diff_calls.push(path.clone());
+            Ok(state.submodule_diffs.get(&path).cloned())
+        })
     }
 
     fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>> {
@@ -629,6 +661,13 @@ impl GitRepository for FakeGitRepository {
                 if !path_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
                     continue;
                 }
+                if state
+                    .submodule_diffs
+                    .keys()
+                    .any(|submodule_path| path.starts_with(submodule_path))
+                {
+                    continue;
+                }
 
                 let head = state.head_contents.get(path);
                 let index = state.index_contents.get(path);
@@ -687,6 +726,64 @@ impl GitRepository for FakeGitRepository {
                     (_, None, None, None) => {
                         unreachable!();
                     }
+                };
+                if status
+                    != FileStatus::Tracked(TrackedStatus {
+                        index_status: StatusCode::Unmodified,
+                        worktree_status: StatusCode::Unmodified,
+                    })
+                {
+                    entries.push((path.clone(), status));
+                }
+            }
+            for (path, submodule) in &state.submodule_diffs {
+                if !path_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
+                    continue;
+                }
+                let status = match (&submodule.head, &submodule.index, &submodule.worktree) {
+                    (Some(head), Some(index), Some(worktree)) => {
+                        FileStatus::Tracked(TrackedStatus {
+                            index_status: if head == index {
+                                StatusCode::Unmodified
+                            } else {
+                                StatusCode::Modified
+                            },
+                            worktree_status: if worktree == index {
+                                StatusCode::Unmodified
+                            } else {
+                                StatusCode::Modified
+                            },
+                        })
+                    }
+                    (Some(head), Some(index), None) => FileStatus::Tracked(TrackedStatus {
+                        index_status: if head == index {
+                            StatusCode::Unmodified
+                        } else {
+                            StatusCode::Modified
+                        },
+                        worktree_status: StatusCode::Deleted,
+                    }),
+                    (Some(_), None, Some(_)) => FileStatus::Tracked(TrackedStatus {
+                        index_status: StatusCode::Deleted,
+                        worktree_status: StatusCode::Added,
+                    }),
+                    (Some(_), None, None) => FileStatus::Tracked(TrackedStatus {
+                        index_status: StatusCode::Deleted,
+                        worktree_status: StatusCode::Deleted,
+                    }),
+                    (None, Some(index), Some(worktree)) => FileStatus::Tracked(TrackedStatus {
+                        index_status: StatusCode::Added,
+                        worktree_status: if worktree == index {
+                            StatusCode::Unmodified
+                        } else {
+                            StatusCode::Modified
+                        },
+                    }),
+                    (None, Some(_), None) => FileStatus::Tracked(TrackedStatus {
+                        index_status: StatusCode::Added,
+                        worktree_status: StatusCode::Deleted,
+                    }),
+                    (None, None, _) => continue,
                 };
                 if status
                     != FileStatus::Tracked(TrackedStatus {

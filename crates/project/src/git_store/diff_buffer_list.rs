@@ -3,23 +3,26 @@ use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture};
 use git::{
-    repository::RepoPath,
+    repository::{RepoPath, SubmoduleDiffContent},
     status::{DiffTreeType, FileStatus, StatusCode, TrackedStatus, TreeDiff, TreeDiffStatus},
 };
 use gpui::{
-    App, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task, WeakEntity,
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription,
+    Task, WeakEntity,
 };
 
-use language::Buffer;
+use language::{Buffer, Capability};
+use std::sync::Arc;
 use sum_tree::SumTree;
 use text::BufferId;
-use util::ResultExt;
+use util::{ResultExt, paths::PathStyle};
 use ztracing::instrument;
 
 use crate::{
     ConflictSet,
     git_store::{
-        GitStore, GitStoreEvent, Repository, RepositoryEvent, RepositorySnapshot, StatusEntry,
+        GitStore, GitStoreEvent, Repository, RepositoryEvent, RepositoryId, RepositorySnapshot,
+        StatusEntry,
     },
 };
 
@@ -371,6 +374,7 @@ impl DiffBufferList {
                 let task = Self::load_buffer(
                     self.diff_base.clone(),
                     branch_diff,
+                    item.repo_path.clone(),
                     project_path,
                     repo.clone(),
                     git_store.clone(),
@@ -399,6 +403,7 @@ impl DiffBufferList {
                 let task = Self::load_buffer(
                     self.diff_base.clone(),
                     Some(branch_diff.clone()),
+                    path.clone(),
                     project_path,
                     repo.clone(),
                     git_store.clone(),
@@ -420,6 +425,7 @@ impl DiffBufferList {
     fn load_buffer(
         diff_base: DiffBase,
         branch_diff: Option<git::status::TreeDiffStatus>,
+        repo_path: RepoPath,
         project_path: crate::ProjectPath,
         repo: Entity<Repository>,
         git_store: Entity<GitStore>,
@@ -427,84 +433,395 @@ impl DiffBufferList {
     ) -> LocalBoxFuture<'static, Result<LoadedDiffBuffer>> {
         let mut cx = cx.to_async();
         async move {
-            let cx = &mut cx;
-            let buffer = git_store
-                .update(cx, |git_store, cx| {
-                    git_store.buffer_store.update(cx, |buffer_store, cx| {
-                        buffer_store.open_buffer(project_path, cx)
-                    })
-                })
-                .await?;
-
-            let main_buffer = buffer.clone();
             let load_conflict_set = diff_base != DiffBase::Staged;
-            let (display_buffer, changes) = match diff_base {
-                DiffBase::Head => {
-                    let diff = git_store
-                        .update(cx, |git_store, cx| {
-                            git_store.open_uncommitted_diff(buffer.clone(), cx)
-                        })
-                        .await?;
-                    (buffer, diff)
-                }
-                DiffBase::Index => {
-                    let diff = git_store
-                        .update(cx, |git_store, cx| {
-                            git_store.open_unstaged_diff(buffer.clone(), cx)
-                        })
-                        .await?;
-                    (buffer, diff)
-                }
-                DiffBase::Staged => {
-                    let (diff, index_buffer) = git_store
-                        .update(cx, |git_store, cx| {
-                            git_store.open_staged_diff(buffer.clone(), cx)
-                        })
-                        .await?;
-                    (index_buffer, diff)
-                }
-                DiffBase::Merge { .. } => {
-                    let diff = if let Some(entry) = branch_diff {
-                        let oid = match entry {
-                            git::status::TreeDiffStatus::Added { .. } => None,
-                            git::status::TreeDiffStatus::Modified { old, .. }
-                            | git::status::TreeDiffStatus::Deleted { old } => Some(old),
-                        };
-                        git_store
-                            .update(cx, |git_store, cx| {
-                                git_store.open_diff_since(oid, buffer.clone(), repo, cx)
-                            })
-                            .await?
-                    } else {
-                        git_store
-                            .update(cx, |git_store, cx| {
-                                git_store.open_uncommitted_diff(buffer.clone(), cx)
-                            })
-                            .await?
-                    };
-                    (buffer, diff)
-                }
-            };
-            let conflict_set = if load_conflict_set {
-                Some(
-                    git_store
-                        .update(cx, |git_store, cx| {
-                            git_store.open_conflict_set(main_buffer.clone(), cx)
-                        })
-                        .await,
-                )
-            } else {
-                None
-            };
-            Ok(LoadedDiffBuffer {
-                display_buffer,
-                main_buffer,
-                diff: changes,
-                conflict_set,
-            })
+            load_diff_buffer(
+                diff_base,
+                branch_diff,
+                repo_path,
+                project_path,
+                repo,
+                git_store,
+                load_conflict_set,
+                &mut cx,
+            )
+            .await
         }
         .boxed_local()
     }
+}
+
+const SUBPROJECT_COMMIT_PREFIX: &str = "Subproject commit ";
+
+fn buffer_starts_with_subproject_commit(buffer: &Buffer) -> bool {
+    buffer
+        .chars()
+        .take(SUBPROJECT_COMMIT_PREFIX.len())
+        .eq(SUBPROJECT_COMMIT_PREFIX.chars())
+}
+
+pub async fn load_diff_buffer(
+    diff_base: DiffBase,
+    branch_diff: Option<TreeDiffStatus>,
+    repo_path: RepoPath,
+    project_path: crate::ProjectPath,
+    repo: Entity<Repository>,
+    git_store: Entity<GitStore>,
+    load_conflict_set: bool,
+    cx: &mut AsyncApp,
+) -> Result<LoadedDiffBuffer> {
+    let (entry_is_dir, entry_is_missing) = git_store.read_with(cx, |git_store, cx| match git_store
+        .worktree_store
+        .read(cx)
+        .worktree_for_id(project_path.worktree_id, cx)
+    {
+        Some(worktree) => match worktree.read(cx).entry_for_path(&project_path.path) {
+            Some(entry) => (entry.is_dir(), false),
+            None => (false, true),
+        },
+        None => (false, false),
+    });
+    if entry_is_dir {
+        let submodule = repo
+            .read_with(cx, |repo, cx| {
+                repo.load_submodule_diff(repo_path.clone(), cx)
+            })
+            .await?;
+        if let Some(submodule) = submodule {
+            let repository_id = repo.read_with(cx, |repo, _| repo.id);
+            return build_submodule_diff_buffer(
+                repository_id,
+                &repo_path,
+                &project_path,
+                &diff_base,
+                branch_diff.as_ref(),
+                submodule,
+                &git_store,
+                cx,
+            )
+            .await;
+        }
+    }
+
+    let buffer = match git_store
+        .update(cx, |git_store, cx| {
+            git_store.buffer_store.update(cx, |buffer_store, cx| {
+                buffer_store.open_buffer(project_path.clone(), cx)
+            })
+        })
+        .await
+    {
+        Ok(buffer) => buffer,
+        Err(open_error) => {
+            if let Some(submodule) = repo
+                .read_with(cx, |repo, cx| {
+                    repo.load_submodule_diff(repo_path.clone(), cx)
+                })
+                .await
+                .log_err()
+                .flatten()
+            {
+                let repository_id = repo.read_with(cx, |repo, _| repo.id);
+                return build_submodule_diff_buffer(
+                    repository_id,
+                    &repo_path,
+                    &project_path,
+                    &diff_base,
+                    branch_diff.as_ref(),
+                    submodule,
+                    &git_store,
+                    cx,
+                )
+                .await;
+            }
+            return Err(open_error);
+        }
+    };
+
+    let main_buffer = buffer.clone();
+    let (display_buffer, changes) = match diff_base {
+        DiffBase::Head => {
+            let diff = git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_uncommitted_diff(buffer.clone(), cx)
+                })
+                .await?;
+            (buffer, diff)
+        }
+        DiffBase::Index => {
+            let diff = git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_unstaged_diff(buffer.clone(), cx)
+                })
+                .await?;
+            (buffer, diff)
+        }
+        DiffBase::Staged => {
+            let (diff, index_buffer) = git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_staged_diff(buffer.clone(), cx)
+                })
+                .await?;
+            (index_buffer, diff)
+        }
+        DiffBase::Merge { .. } => {
+            let diff = if let Some(entry) = branch_diff.as_ref() {
+                let oid = match entry {
+                    TreeDiffStatus::Added => None,
+                    TreeDiffStatus::Modified { old } | TreeDiffStatus::Deleted { old } => {
+                        Some(*old)
+                    }
+                };
+                git_store
+                    .update(cx, |git_store, cx| {
+                        git_store.open_diff_since(oid, buffer.clone(), repo.clone(), cx)
+                    })
+                    .await?
+            } else {
+                git_store
+                    .update(cx, |git_store, cx| {
+                        git_store.open_uncommitted_diff(buffer.clone(), cx)
+                    })
+                    .await?
+            };
+            (buffer, diff)
+        }
+    };
+
+    // Deleted submodules have no directory on disk, so they reach here through
+    // the batched `load_revisions` path (which avoids per-file git subprocesses
+    // when many regular files are deleted). Only probe `load_submodule_diff`
+    // when the loaded git text actually begins with `Subproject commit `.
+    if entry_is_missing {
+        let looks_like_submodule = changes.read_with(cx, |diff, cx| {
+            diff.base_text_exists()
+                && buffer_starts_with_subproject_commit(diff.base_text_buffer().read(cx))
+        }) || display_buffer
+            .read_with(cx, |buffer, _| buffer_starts_with_subproject_commit(buffer));
+        if looks_like_submodule
+            && let Some(submodule) = repo
+                .read_with(cx, |repo, cx| {
+                    repo.load_submodule_diff(repo_path.clone(), cx)
+                })
+                .await
+                .log_err()
+                .flatten()
+        {
+            let repository_id = repo.read_with(cx, |repo, _| repo.id);
+            return build_submodule_diff_buffer(
+                repository_id,
+                &repo_path,
+                &project_path,
+                &diff_base,
+                branch_diff.as_ref(),
+                submodule,
+                &git_store,
+                cx,
+            )
+            .await;
+        }
+    }
+
+    let conflict_set = if load_conflict_set {
+        Some(
+            git_store
+                .update(cx, |git_store, cx| {
+                    git_store.open_conflict_set(main_buffer.clone(), cx)
+                })
+                .await,
+        )
+    } else {
+        None
+    };
+    Ok(LoadedDiffBuffer {
+        display_buffer,
+        main_buffer,
+        diff: changes,
+        conflict_set,
+        is_submodule: false,
+    })
+}
+
+async fn get_or_create_submodule_buffer(
+    git_store: &Entity<GitStore>,
+    repository_id: RepositoryId,
+    repo_path: &RepoPath,
+    is_index_buffer: bool,
+    text: &str,
+    file: Arc<dyn language::File>,
+    cx: &mut AsyncApp,
+) -> Entity<Buffer> {
+    let key = (repository_id, repo_path.clone(), is_index_buffer);
+    let existing = git_store.update(cx, |git_store, cx| {
+        git_store
+            .submodule_buffers
+            .retain(|_, weak| weak.upgrade().is_some());
+        git_store
+            .submodule_buffers
+            .get(&key)
+            .and_then(|weak| weak.upgrade())
+            .inspect(|buffer| {
+                buffer.update(cx, |buffer, cx| buffer.file_updated(file.clone(), cx));
+            })
+    });
+
+    if let Some(buffer) = existing {
+        if buffer.read_with(cx, |buffer, _| buffer.text() != text) {
+            let text_diff = buffer
+                .update(cx, |buffer, cx| buffer.diff(text.to_string(), cx))
+                .await;
+            let edited = buffer
+                .update(cx, |buffer, cx| {
+                    buffer.snapshot_with_edits(text_diff.edits, cx)
+                })
+                .await;
+            buffer.update(cx, |buffer, cx| {
+                buffer.fast_forward(edited, cx);
+            });
+        }
+        return buffer;
+    }
+
+    let buffer = cx.new(|cx| {
+        let mut buffer = Buffer::local(text, cx);
+        buffer.file_updated(file, cx);
+        buffer.set_capability(Capability::ReadOnly, cx);
+        buffer
+    });
+    git_store.update(cx, |git_store, _| {
+        git_store.submodule_buffers.insert(key, buffer.downgrade());
+    });
+    buffer
+}
+
+async fn build_submodule_diff_buffer(
+    repository_id: RepositoryId,
+    repo_path: &RepoPath,
+    project_path: &crate::ProjectPath,
+    diff_base: &DiffBase,
+    branch_diff: Option<&TreeDiffStatus>,
+    submodule: SubmoduleDiffContent,
+    git_store: &Entity<GitStore>,
+    cx: &mut AsyncApp,
+) -> Result<LoadedDiffBuffer> {
+    let file: Arc<dyn language::File> = git_store.read_with(cx, |git_store, cx| {
+        let worktree = git_store
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(project_path.worktree_id, cx);
+        let path_style = worktree
+            .as_ref()
+            .map(|worktree| worktree.read(cx).path_style())
+            .unwrap_or_else(PathStyle::local);
+        let full_path = worktree
+            .as_ref()
+            .map(|worktree| worktree.read(cx).absolutize(&project_path.path))
+            .unwrap_or_else(|| project_path.path.as_std_path().to_path_buf());
+        let file_name = project_path
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string();
+        let is_private = worktree.as_ref().is_some_and(|worktree| {
+            let worktree = worktree.read(cx);
+            worktree
+                .entry_for_path(&project_path.path)
+                .map(|entry| entry.is_private)
+                .unwrap_or_else(|| {
+                    worktree
+                        .as_local()
+                        .is_some_and(|local| local.is_path_private(&project_path.path))
+                })
+        });
+        Arc::new(super::IndexTextFile {
+            path: project_path.path.clone(),
+            full_path,
+            path_style,
+            file_name,
+            worktree_id: project_path.worktree_id,
+            is_private,
+        })
+    });
+
+    let worktree_text = submodule.worktree.as_deref().unwrap_or("");
+    let main_buffer = get_or_create_submodule_buffer(
+        git_store,
+        repository_id,
+        repo_path,
+        false,
+        worktree_text,
+        file.clone(),
+        cx,
+    )
+    .await;
+
+    let (display_buffer, base_text, secondary_base_text): (
+        Entity<Buffer>,
+        Option<Arc<str>>,
+        Option<Option<Arc<str>>>,
+    ) = match diff_base {
+        DiffBase::Head => (
+            main_buffer.clone(),
+            submodule.head.map(Arc::from),
+            Some(submodule.index.map(Arc::from)),
+        ),
+        DiffBase::Index => (main_buffer.clone(), submodule.index.map(Arc::from), None),
+        DiffBase::Staged => {
+            let index_text = submodule.index.as_deref().unwrap_or("");
+            let index_buffer = get_or_create_submodule_buffer(
+                git_store,
+                repository_id,
+                repo_path,
+                true,
+                index_text,
+                file,
+                cx,
+            )
+            .await;
+            (index_buffer, submodule.head.map(Arc::from), None)
+        }
+        DiffBase::Merge { .. } => {
+            let base_text = match branch_diff {
+                Some(TreeDiffStatus::Added) => None,
+                Some(TreeDiffStatus::Modified { old } | TreeDiffStatus::Deleted { old }) => {
+                    Some(Arc::from(format!("Subproject commit {old}\n")))
+                }
+                None => submodule.head.map(Arc::from),
+            };
+            (
+                main_buffer.clone(),
+                base_text,
+                Some(submodule.index.map(Arc::from)),
+            )
+        }
+    };
+
+    let display_snapshot = display_buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let diff = cx.new(|cx| BufferDiff::new(&display_snapshot, None, None, cx));
+
+    if let Some(secondary_base_text) = secondary_base_text {
+        let secondary_diff = cx.new(|cx| BufferDiff::new(&display_snapshot, None, None, cx));
+        secondary_diff
+            .update(cx, |secondary_diff, cx| {
+                secondary_diff.set_base_text(secondary_base_text, display_snapshot.text.clone(), cx)
+            })
+            .await;
+        diff.update(cx, |diff, _| {
+            diff.set_secondary_diff(secondary_diff);
+        });
+    }
+
+    diff.update(cx, |diff, cx| {
+        diff.set_base_text(base_text, display_snapshot.text.clone(), cx)
+    })
+    .await;
+
+    Ok(LoadedDiffBuffer {
+        display_buffer,
+        main_buffer,
+        diff,
+        conflict_set: None,
+        is_submodule: true,
+    })
 }
 
 fn build_statuses(
@@ -575,6 +892,7 @@ pub struct LoadedDiffBuffer {
     pub main_buffer: Entity<Buffer>,
     pub diff: Entity<BufferDiff>,
     pub conflict_set: Option<Entity<ConflictSet>>,
+    pub is_submodule: bool,
 }
 
 pub struct DiffBuffer {
