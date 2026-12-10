@@ -2353,12 +2353,42 @@ impl DisplaySnapshot {
 
     #[instrument(skip_all)]
     pub fn crease_for_buffer_row(&self, buffer_row: MultiBufferRow) -> Option<Crease<Point>> {
+        self.crease_for_buffer_row_impl(buffer_row, false)
+    }
+
+    /// Like [`Self::crease_for_buffer_row`], for moving an overwritten fold onto
+    /// its block: also reports indentation-based creases on rows hidden inside
+    /// another fold, and skips a stored crease whose own edges were overwritten
+    /// by the same edit, since it no longer marks a block.
+    pub(crate) fn crease_for_fold_repair(
+        &self,
+        buffer_row: MultiBufferRow,
+    ) -> Option<Crease<Point>> {
+        self.crease_for_buffer_row_impl(buffer_row, true)
+    }
+
+    fn crease_for_buffer_row_impl(
+        &self,
+        buffer_row: MultiBufferRow,
+        for_fold_repair: bool,
+    ) -> Option<Crease<Point>> {
         let start =
             MultiBufferPoint::new(buffer_row.0, self.buffer_snapshot().line_len(buffer_row));
         if let Some(crease) = self
             .crease_snapshot
             .query_row(buffer_row, self.buffer_snapshot())
         {
+            if for_fold_repair
+                && (fold_map::anchored_text_was_deleted(
+                    &crease.range().start,
+                    self.buffer_snapshot(),
+                ) || fold_map::anchored_text_was_deleted(
+                    &crease.range().end,
+                    self.buffer_snapshot(),
+                ))
+            {
+                return None;
+            }
             match crease {
                 Crease::Inline {
                     range,
@@ -2391,7 +2421,7 @@ impl DisplaySnapshot {
             }
         } else if !self.use_lsp_folding_ranges
             && self.starts_indent(MultiBufferRow(start.row))
-            && !self.is_line_folded(MultiBufferRow(start.row))
+            && (for_fold_repair || !self.is_line_folded(MultiBufferRow(start.row)))
         {
             let start_line_indent = self.line_indent_for_buffer_row(buffer_row);
             let snapshot = self.buffer_snapshot();

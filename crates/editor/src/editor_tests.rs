@@ -2215,7 +2215,16 @@ async fn test_fold_repair_waits_for_streamed_edits_to_settle(cx: &mut TestAppCon
 #[gpui::test]
 async fn test_fold_is_kept_when_its_excerpt_shrinks(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
-    let buffer = cx.new(|cx| Buffer::local(FOLD_REWRITE_OLD_TEXT, cx));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({ "main.rs": FOLD_REWRITE_OLD_TEXT }))
+        .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/root/main.rs"), cx)
+        })
+        .await
+        .unwrap();
     let multi_buffer = cx.new(|cx| {
         let mut multi_buffer = MultiBuffer::new(ReadWrite);
         multi_buffer.set_excerpts_for_path(
@@ -2259,6 +2268,240 @@ async fn test_fold_is_kept_when_its_excerpt_shrinks(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert_eq!(editor.update(cx, folds), folds_before);
+}
+
+#[gpui::test]
+async fn test_fold_repair_waits_longer_for_agent_edits(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    fold_first_function(&mut cx);
+
+    let agent_edit = |cx: &mut EditorTestContext, range: Range<Point>, text: &'static str| {
+        cx.update_buffer(|buffer, cx| {
+            buffer.start_transaction();
+            buffer.edit([(range, text)], None, cx);
+            buffer.end_transaction_with_source(language::BufferEditSource::Agent, cx);
+        });
+    };
+
+    // The agent's stream pauses after replacing the signature with an
+    // unfinished one, for longer than the repair waits after other edits.
+    agent_edit(
+        &mut cx,
+        Point::new(0, 0)..Point::new(1, 4),
+        "pub fn process(",
+    );
+    cx.executor()
+        .advance_clock(FOLD_REPAIR_DEBOUNCE_TIMEOUT + Duration::from_millis(200));
+    cx.run_until_parked();
+    agent_edit(
+        &mut cx,
+        Point::new(0, 15)..Point::new(0, 15),
+        ") -> i32 {\n    ",
+    );
+    cx.executor()
+        .advance_clock(AGENT_FOLD_REPAIR_DEBOUNCE_TIMEOUT);
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, _, cx| {
+        assert_eq!(
+            editor.display_text(cx),
+            indoc! {"
+                pub fn process() -> i32 {⋯}
+
+                fn main() {}
+            "},
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_moved_fold_follows_its_block_back_on_undo(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state(&format!("/// Old docs.\nˇ{FOLD_REWRITE_OLD_TEXT}"));
+    cx.update_editor(|editor, window, cx| editor.fold(&Fold, window, cx));
+
+    // Rewrite the doc comment and the signature together, then undo.
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit(
+            [(
+                Point::new(0, 0)..Point::new(2, 4),
+                "/// New docs.\npub fn process(items: &[i32]) -> i32 {\n    ",
+            )],
+            None,
+            cx,
+        );
+    });
+    settle_fold_repair(&mut cx);
+    cx.update_editor(|editor, _, cx| {
+        assert_eq!(
+            editor.display_text(cx),
+            indoc! {"
+                /// New docs.
+                pub fn process(items: &[i32]) -> i32 {⋯}
+
+                fn main() {}
+            "},
+        );
+    });
+
+    // After the undo the fold's start resolves to the doc comment, above the
+    // restored signature.
+    cx.update_buffer(|buffer, cx| buffer.undo(cx));
+    settle_fold_repair(&mut cx);
+    cx.update_editor(|editor, _, cx| {
+        assert_eq!(
+            editor.display_text(cx),
+            indoc! {"
+                /// Old docs.
+                fn process(items: &[i32]) -> i32 {⋯}
+
+                fn main() {}
+            "},
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_overwritten_fold_is_removed_when_its_block_is_ambiguous(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    // Without a grammar, blocks come from indentation, so the function and
+    // its last loop end on the same line.
+    cx.set_state(indoc! {"
+        ˇdef process(items):
+            total = 0
+            for item in items:
+                total += item
+                print(item)
+
+        def main():
+            pass
+    "});
+    cx.update_editor(|editor, window, cx| editor.fold(&Fold, window, cx));
+
+    // Rewrite the signature through the loop's header.
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit(
+            [(
+                Point::new(0, 0)..Point::new(2, 22),
+                "def process(values):\n    total = 1\n    for item in values:",
+            )],
+            None,
+            cx,
+        );
+    });
+    settle_fold_repair(&mut cx);
+
+    let text = cx.update_buffer(|buffer, _| buffer.text());
+    cx.update_editor(|editor, _, cx| assert_eq!(editor.display_text(cx), text));
+}
+
+#[gpui::test]
+async fn test_overwritten_fold_is_not_moved_over_a_selection(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    fold_first_function(&mut cx);
+
+    let new_text = FOLD_REWRITE_OLD_TEXT.replace(
+        "fn process(items: &[i32]) -> i32 {\n    let mut total = 0;",
+        "pub fn process(items: &[i32]) -> i32 {\n    let mut total = 1;",
+    );
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit(
+            [(
+                Point::new(0, 0)..Point::new(1, 22),
+                new_text.lines().take(2).collect::<Vec<_>>().join("\n"),
+            )],
+            None,
+            cx,
+        );
+    });
+    // The user places the cursor in the now visible first line of the body.
+    cx.update_editor(|editor, window, cx| {
+        editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+            s.select_ranges([Point::new(1, 8)..Point::new(1, 8)]);
+        });
+    });
+    settle_fold_repair(&mut cx);
+
+    cx.update_editor(|editor, _, cx| assert_eq!(editor.display_text(cx), new_text));
+}
+
+#[gpui::test]
+async fn test_overwritten_fold_ignores_creases_overwritten_with_it(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state(&format!("ˇ{FOLD_REWRITE_OLD_TEXT}"));
+
+    // A stored crease over the function's body, as language server folding
+    // ranges are, folded.
+    cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let range =
+            snapshot.anchor_after(Point::new(0, 34))..snapshot.anchor_before(Point::new(11, 0));
+        editor.insert_creases([Crease::simple(range, FoldPlaceholder::test())], cx);
+        editor.fold_at(MultiBufferRow(0), window, cx);
+    });
+
+    // Overwrite the end of the body. The stored crease's end is overwritten
+    // too, so it no longer marks the block and the fold is removed.
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit(
+            [(Point::new(10, 12)..Point::new(11, 1), "min\n}")],
+            None,
+            cx,
+        );
+    });
+    settle_fold_repair(&mut cx);
+
+    let text = cx.update_buffer(|buffer, _| buffer.text());
+    cx.update_editor(|editor, _, cx| assert_eq!(editor.display_text(cx), text));
+}
+
+#[gpui::test]
+async fn test_overwritten_fold_inside_another_fold_follows_its_block(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state(&format!("ˇ{FOLD_REWRITE_OLD_TEXT}"));
+    cx.update_editor(|editor, window, cx| {
+        editor.fold_at(MultiBufferRow(2), window, cx);
+        editor.fold_at(MultiBufferRow(0), window, cx);
+    });
+
+    // Rewrite the inner loop's header, inside the folded function.
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit(
+            [(
+                Point::new(2, 4)..Point::new(3, 8),
+                "for value in items {\n        ",
+            )],
+            None,
+            cx,
+        );
+    });
+    settle_fold_repair(&mut cx);
+    cx.update_editor(|editor, window, cx| {
+        editor.unfold_at(MultiBufferRow(0), window, cx);
+        assert_eq!(
+            editor.display_text(cx),
+            indoc! {"
+                fn process(items: &[i32]) -> i32 {
+                    let mut total = 0;
+                    for value in items {⋯}
+                    let mut counts = HashMap::new();
+                    for item in items {
+                        *counts.entry(item).or_insert(0) += 1;
+                    }
+                    let max = counts.values().max().copied().unwrap_or(0);
+                    total + max
+                }
+
+                fn main() {}
+            "},
+        );
+    });
 }
 
 #[gpui::test]

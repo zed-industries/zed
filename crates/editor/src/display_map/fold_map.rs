@@ -1358,8 +1358,12 @@ impl Fold {
 ///
 /// Unlike [`Anchor::is_valid`], this ignores whether the anchor is still inside
 /// its excerpt: excerpts in a multi-buffer grow, shrink and go away without any
-/// text being deleted.
-fn anchored_text_was_deleted(anchor: &Anchor, buffer: &MultiBufferSnapshot) -> bool {
+/// text being deleted. Anchors in an expanded deleted diff hunk point at the
+/// diff base, not at the buffer's text, so they never count as deleted.
+pub(crate) fn anchored_text_was_deleted(anchor: &Anchor, buffer: &MultiBufferSnapshot) -> bool {
+    if anchor.diff_base_anchor().is_some() {
+        return false;
+    }
     let (Some(buffer_id), Some(text_anchor)) = (anchor.buffer_id(), anchor.raw_text_anchor())
     else {
         return false;

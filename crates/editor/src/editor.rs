@@ -313,6 +313,7 @@ pub(crate) const CURSORS_VISIBLE_FOR: Duration = Duration::from_millis(2000);
 pub const CODE_ACTIONS_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(250);
 pub const SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(100);
 pub(crate) const FOLD_REPAIR_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(300);
+pub(crate) const AGENT_FOLD_REPAIR_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(1000);
 
 pub(crate) const CODE_ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const FORMAT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -10102,7 +10103,7 @@ impl Editor {
                 self.fit_gutter_line_number_width(false, cx);
                 self.refresh_active_diagnostics(cx);
                 self.refresh_code_actions_for_selection(window, cx);
-                self.schedule_fold_repair(window, cx);
+                self.schedule_fold_repair(*source, cx);
                 self.refresh_single_line_folds(window, cx);
                 let snapshot = self.snapshot(window, cx);
                 self.refresh_matching_bracket_highlights(&snapshot, cx);
