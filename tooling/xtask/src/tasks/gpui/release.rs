@@ -61,8 +61,9 @@ struct CrateMatrixEntry<'a> {
     repository: RepositoryMatrixEntry<'a>,
     name: &'a str,
     manifest: &'a Path,
-    first_publish: bool,
+    pub(super) first_publish: bool,
     prepare_ref: bool,
+    publish_wait_seconds: u32,
     runner: &'static str,
     publish_args: &'static str,
 }
@@ -75,6 +76,8 @@ impl Release {
         let fork_tag = format!("gpui-v{}", self.version);
         let mut repositories = Vec::new();
         let mut crates = Vec::new();
+        let mut new_crates = 0;
+        let mut existing_crates = 0;
         for group in &self.repositories {
             let (_, repo) = group
                 .repository
@@ -94,12 +97,20 @@ impl Release {
             };
             repositories.push(repository);
             for (index, krate) in group.crates.iter().enumerate() {
+                let publish_wait_seconds = if krate.first_publish {
+                    new_crates += 1;
+                    if new_crates > 5 { 600 } else { 0 }
+                } else {
+                    existing_crates += 1;
+                    if existing_crates > 30 { 60 } else { 0 }
+                };
                 crates.push(CrateMatrixEntry {
                     repository,
                     name: &krate.name,
                     manifest: &krate.manifest,
                     first_publish: krate.first_publish,
                     prepare_ref: index == 0,
+                    publish_wait_seconds,
                     runner: match krate.original_name.as_str() {
                         "windows-capture" | "gpui_d3d11" | "gpui_windows" => "windows-2022",
                         "gpui_apple" | "gpui_macos" => "namespace-profile-mac-large-xcode26",
