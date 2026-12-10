@@ -298,6 +298,12 @@ struct ExternalFileSymlink {
     watched_paths: SmallVec<[Arc<Path>; 2]>,
 }
 
+impl ExternalFileSymlink {
+    fn indexed_paths(&self) -> impl Iterator<Item = &Arc<Path>> {
+        self.resolved_paths.iter().chain(&self.watched_paths)
+    }
+}
+
 /// The entries that were removed from the snapshot as part of the current
 /// update. Their entry ids may be re-used if the same inode is discovered
 /// at a new path, or if the given path is re-created after being deleted.
@@ -3452,10 +3458,10 @@ impl BackgroundScannerState {
                     .or_default() += 1;
                 watcher.add(watched_path).log_err();
             }
-            for resolved_path in &resolved_paths {
+            for indexed_path in resolved_paths.iter().chain(&watched_paths) {
                 let symlink_paths = self
                     .file_symlink_paths_by_resolved_path
-                    .entry(resolved_path.clone())
+                    .entry(indexed_path.clone())
                     .or_default();
                 if !symlink_paths.contains(path) {
                     symlink_paths.push(path.clone());
@@ -3480,23 +3486,23 @@ impl BackgroundScannerState {
         symlink: ExternalFileSymlink,
         watcher: &dyn Watcher,
     ) {
-        let current_resolved_paths = self
+        let current_indexed_paths = self
             .external_file_symlinks
             .get(path)
-            .map(|symlink| symlink.resolved_paths.clone())
-            .unwrap_or_default();
-        for resolved_path in &symlink.resolved_paths {
-            if current_resolved_paths.contains(resolved_path) {
+            .map(|symlink| symlink.indexed_paths().cloned().collect())
+            .unwrap_or_else(SmallVec::<[Arc<Path>; 4]>::new);
+        for indexed_path in symlink.indexed_paths() {
+            if current_indexed_paths.contains(indexed_path) {
                 continue;
             }
             if let Some(symlink_paths) = self
                 .file_symlink_paths_by_resolved_path
-                .get_mut(resolved_path)
+                .get_mut(indexed_path)
             {
                 symlink_paths.retain(|symlink_path| symlink_path != path);
                 if symlink_paths.is_empty() {
                     self.file_symlink_paths_by_resolved_path
-                        .remove(resolved_path);
+                        .remove(indexed_path);
                 }
             }
         }
@@ -4399,6 +4405,7 @@ async fn resolve_symlink(
                     current = candidate;
                     continue;
                 };
+                let target = SanitizedPath::new(&target).as_path().to_path_buf();
                 if resolved_paths.len() == MAX_LINKS {
                     return SmallVec::new();
                 }
@@ -6094,14 +6101,16 @@ impl BackgroundScanner {
             }
         }
 
+        let resolved_file_symlink_paths = resolved_file_symlinks
+            .iter()
+            .map(|(symlink_path, _)| symlink_path)
+            .collect::<HashSet<_>>();
         let stale_file_symlinks = state
             .external_file_symlinks
             .keys()
             .filter(|path| {
                 path.parent() == Some(job.path.as_ref())
-                    && !resolved_file_symlinks
-                        .iter()
-                        .any(|(symlink_path, _)| symlink_path == *path)
+                    && !resolved_file_symlink_paths.contains(path)
             })
             .cloned()
             .collect::<Vec<_>>();

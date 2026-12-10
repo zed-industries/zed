@@ -2729,6 +2729,154 @@ async fn test_symlinked_file_outside_worktree_refreshes_on_rescan(cx: &mut TestA
     .await;
 }
 
+#[gpui::test]
+async fn test_symlinked_file_outside_worktree_follows_replaced_parent_directory(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "project": {
+                "a.txt": "",
+            },
+            "outside": {
+                "current": {
+                    "note.md": "1",
+                },
+            },
+            "staging": {
+                "note.md": "22",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(
+        path!("/root/project/alias.md").as_ref(),
+        "../outside/current/note.md".into(),
+    )
+    .await
+    .unwrap();
+
+    let tree = Worktree::local(
+        Path::new(path!("/root/project")),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+
+    fs.rename(
+        Path::new(path!("/root/outside/current")),
+        Path::new(path!("/root/outside/old")),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    fs.rename(
+        Path::new(path!("/root/staging")),
+        Path::new(path!("/root/outside/current")),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("alias.md"))
+                .is_some_and(|entry| entry.size == 2)
+        })
+    })
+    .await;
+
+    fs.write(Path::new(path!("/root/outside/current/note.md")), b"333")
+        .await
+        .unwrap();
+    wait_for_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("alias.md"))
+                .is_some_and(|entry| entry.size == 3)
+        })
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+async fn test_real_fs_symlinked_file_outside_worktree_follows_replaced_parent_directory(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    init_test(cx);
+
+    let temp_root = TempTree::new(json!({
+        "project": {
+            "a.txt": "",
+        },
+        "outside": {
+            "current": {
+                "note.md": "1",
+            },
+        },
+        "staging": {
+            "note.md": "22",
+        },
+    }));
+    std::os::unix::fs::symlink(
+        "../outside/current/note.md",
+        temp_root.path().join("project/alias.md"),
+    )
+    .unwrap();
+
+    let tree = Worktree::local(
+        temp_root.path().join("project").as_path(),
+        true,
+        RealFs::new(None, cx.executor()),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.flush_fs_events(cx).await;
+
+    std::fs::rename(
+        temp_root.path().join("outside/current"),
+        temp_root.path().join("outside/old"),
+    )
+    .unwrap();
+    std::fs::rename(
+        temp_root.path().join("staging"),
+        temp_root.path().join("outside/current"),
+    )
+    .unwrap();
+    wait_for_real_fs_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("alias.md"))
+                .is_some_and(|entry| entry.size == 2)
+        })
+    })
+    .await;
+
+    std::fs::write(temp_root.path().join("outside/current/note.md"), "333").unwrap();
+    wait_for_real_fs_condition(cx, |cx| {
+        tree.read_with(cx, |tree, _| {
+            tree.entry_for_path(rel_path("alias.md"))
+                .is_some_and(|entry| entry.size == 3)
+        })
+    })
+    .await;
+}
+
 #[cfg(target_os = "linux")]
 #[gpui::test]
 async fn test_real_fs_symlinked_file_outside_worktrees_follows_hard_linked_target(
