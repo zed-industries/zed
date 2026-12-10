@@ -67,18 +67,8 @@ impl From<Role> for String {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, EnumIter)]
 pub enum Model {
-    #[serde(rename = "gpt-4")]
-    Four,
     #[serde(rename = "gpt-4o-mini")]
     FourOmniMini,
-    #[serde(rename = "o3")]
-    O3,
-    #[serde(rename = "gpt-5")]
-    Five,
-    #[serde(rename = "gpt-5-mini")]
-    FiveMini,
-    #[serde(rename = "gpt-5-nano")]
-    FiveNano,
     #[serde(rename = "gpt-5.1")]
     FivePointOne,
     #[serde(rename = "gpt-5.2")]
@@ -145,12 +135,7 @@ impl Model {
 
     pub fn from_id(id: &str) -> Result<Self> {
         match id {
-            "gpt-4" => Ok(Self::Four),
             "gpt-4o-mini" => Ok(Self::FourOmniMini),
-            "o3" => Ok(Self::O3),
-            "gpt-5" => Ok(Self::Five),
-            "gpt-5-mini" => Ok(Self::FiveMini),
-            "gpt-5-nano" => Ok(Self::FiveNano),
             "gpt-5.1" => Ok(Self::FivePointOne),
             "gpt-5.2" => Ok(Self::FivePointTwo),
             "gpt-5.3-codex" => Ok(Self::FivePointThreeCodex),
@@ -174,12 +159,7 @@ impl Model {
 
     pub fn id(&self) -> &str {
         match self {
-            Self::Four => "gpt-4",
             Self::FourOmniMini => "gpt-4o-mini",
-            Self::O3 => "o3",
-            Self::Five => "gpt-5",
-            Self::FiveMini => "gpt-5-mini",
-            Self::FiveNano => "gpt-5-nano",
             Self::FivePointOne => "gpt-5.1",
             Self::FivePointTwo => "gpt-5.2",
             Self::FivePointThreeCodex => "gpt-5.3-codex",
@@ -203,12 +183,7 @@ impl Model {
 
     pub fn display_name(&self) -> &str {
         match self {
-            Self::Four => "GPT-4",
             Self::FourOmniMini => "GPT-4o Mini",
-            Self::O3 => "o3",
-            Self::Five => "GPT-5",
-            Self::FiveMini => "GPT-5 Mini",
-            Self::FiveNano => "GPT-5 Nano",
             Self::FivePointOne => "GPT-5.1",
             Self::FivePointTwo => "GPT-5.2",
             Self::FivePointThreeCodex => "GPT-5.3 Codex",
@@ -232,12 +207,7 @@ impl Model {
 
     pub fn max_token_count(&self) -> u64 {
         match self {
-            Self::Four => 8_192,
             Self::FourOmniMini => 128_000,
-            Self::O3 => 200_000,
-            Self::Five => 272_000,
-            Self::FiveMini => 400_000,
-            Self::FiveNano => 400_000,
             Self::FivePointOne => 400_000,
             Self::FivePointTwo => 400_000,
             Self::FivePointThreeCodex => 400_000,
@@ -264,12 +234,7 @@ impl Model {
             Self::Custom {
                 max_output_tokens, ..
             } => *max_output_tokens,
-            Self::Four => Some(8_192),
             Self::FourOmniMini => Some(16_384),
-            Self::O3 => Some(100_000),
-            Self::Five => Some(128_000),
-            Self::FiveMini => Some(128_000),
-            Self::FiveNano => Some(128_000),
             Self::FivePointOne => Some(128_000),
             Self::FivePointTwo => Some(128_000),
             Self::FivePointThreeCodex => Some(128_000),
@@ -301,11 +266,7 @@ impl Model {
             | Self::FivePointFourMini
             | Self::FivePointFourNano => Some(ReasoningEffort::None),
             Self::FivePointSixSol => Some(ReasoningEffort::Low),
-            Self::O3
-            | Self::Five
-            | Self::FiveMini
-            | Self::FiveNano
-            | Self::FivePointThreeCodex
+            Self::FivePointThreeCodex
             | Self::FivePointFourPro
             | Self::FivePointFive
             | Self::FivePointFivePro
@@ -334,19 +295,8 @@ impl Model {
                 ReasoningEffort::XHigh => &[ReasoningEffort::XHigh],
                 ReasoningEffort::Max => &[ReasoningEffort::Max],
             },
-            Self::O3 => &[
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
             Self::FivePointOne => &[
                 ReasoningEffort::None,
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-            ],
-            Self::Five | Self::FiveMini | Self::FiveNano => &[
-                ReasoningEffort::Minimal,
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
                 ReasoningEffort::High,
@@ -412,10 +362,7 @@ impl Model {
     /// If the model does not support the parameter, do not pass it up, or the API will return an error.
     pub fn supports_parallel_tool_calls(&self) -> bool {
         match self {
-            Self::Four
-            | Self::FourOmniMini
-            | Self::Five
-            | Self::FiveMini
+            Self::FourOmniMini
             | Self::FivePointOne
             | Self::FivePointTwo
             | Self::FivePointThreeCodex
@@ -432,9 +379,8 @@ impl Model {
             | Self::SixSol
             | Self::SixLuna
             | Self::SixPointOneSol
-            | Self::SixPointOneTerra
-            | Self::FiveNano => true,
-            Self::O3 | Model::Custom { .. } => false,
+            | Self::SixPointOneTerra => true,
+            Model::Custom { .. } => false,
         }
     }
 
@@ -469,12 +415,7 @@ impl Model {
             | Self::SixLuna
             | Self::SixPointOneSol
             | Self::SixPointOneTerra => true,
-            Self::Four
-            | Self::FourOmniMini
-            | Self::O3
-            | Self::Five
-            | Self::FiveMini
-            | Self::FiveNano
+            Self::FourOmniMini
             | Self::FivePointOne
             | Self::FivePointTwo
             | Self::Custom { .. } => false,
@@ -492,13 +433,10 @@ impl Model {
 
     /// Whether OpenAI's Priority processing tier is available for this model.
     /// Sourced from <https://openai.com/api-priority-processing/>. The `*-pro`,
-    /// `*-nano`, and legacy `gpt-4` variants are not eligible.
+    /// and `*-nano` variants are not eligible.
     pub fn supports_priority(&self) -> bool {
         match self {
             Self::FourOmniMini
-            | Self::O3
-            | Self::Five
-            | Self::FiveMini
             | Self::FivePointOne
             | Self::FivePointTwo
             | Self::FivePointThreeCodex
@@ -513,9 +451,7 @@ impl Model {
             | Self::SixLuna
             | Self::SixPointOneSol
             | Self::SixPointOneTerra => true,
-            Self::Four
-            | Self::FiveNano
-            | Self::FivePointFourNano
+            Self::FivePointFourNano
             | Self::FivePointFourPro
             | Self::FivePointFivePro
             | Self::Custom { .. } => false,
