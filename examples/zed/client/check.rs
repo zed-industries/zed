@@ -52,12 +52,19 @@ pub fn check_listing(listing: &Value, model_id: &str) -> (Vec<String>, Value) {
         Ok(f) => f,
         Err(e) => return (vec![format!("facts bytes are not JSON: {e}")], empty),
     };
+    if !facts.is_object() {
+        return (vec!["facts payload is not a JSON object".into()], empty);
+    }
     if let Some(limit) = facts.get("limit") {
-        for key in ["context", "output"] {
-            match limit.get(key) {
-                Some(v) if v.as_u64().is_some() => {}
-                Some(v) => warnings.push(format!("limit.{key} is not a non-negative integer: {v} (ignored)")),
-                None => {}
+        if !limit.is_object() {
+            warnings.push(format!("limit is not an object: {limit} (ignored)"));
+        } else {
+            for key in ["context", "output"] {
+                match limit.get(key) {
+                    Some(v) if v.as_u64().is_some() => {}
+                    Some(v) => warnings.push(format!("limit.{key} is not a non-negative integer: {v} (ignored)")),
+                    None => {}
+                }
             }
         }
     }
