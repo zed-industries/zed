@@ -2076,14 +2076,22 @@ fn init_app_appearance(cx: &mut App) {
     // `System` follows the OS (no override); any other theme forces its appearance, so a
     // dark theme doesn't render a light window border when the system is in light mode.
     let apply = |cx: &mut App| {
-        let appearance = match ThemeSettings::get_global(cx).theme.mode() {
-            Some(theme_settings::ThemeAppearanceMode::System) => None,
-            _ => Some(match cx.theme().appearance() {
+        let appearance = if theme_settings::forces_window_appearance(cx) {
+            Some(match cx.theme().appearance() {
                 theme::Appearance::Light => gpui::WindowAppearance::Light,
                 theme::Appearance::Dark => gpui::WindowAppearance::Dark,
-            }),
+            })
+        } else {
+            None
         };
+        let released = appearance.is_none();
         cx.set_window_appearance(appearance);
+        if released {
+            // Releasing the forced appearance doesn't notify windows whose appearance stays
+            // the same, but the system appearance may have changed while their reports were
+            // being ignored, so read it again.
+            theme_settings::update_system_appearance(cx.window_appearance(), cx);
+        }
     };
     apply(cx);
     cx.observe_global::<SettingsStore>(apply).detach();
