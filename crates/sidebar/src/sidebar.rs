@@ -68,10 +68,11 @@ use util::path_list::PathList;
 use util::paths::PathExt as _;
 use workspace::notifications::NotifyTaskExt as _;
 use workspace::{
-    CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
-    MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
-    ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar, SidebarSide, Toast,
-    ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, sidebar_side_context_menu,
+    CloseWindow, FocusWorkspaceSidebar, MissingProjectPath, MoveProjectDown, MoveProjectUp,
+    MultiWorkspace, MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject,
+    PreviousThread, ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar,
+    SidebarSide, Toast, ToggleWorkspaceSidebar, Workspace, notifications::NotificationId,
+    sidebar_side_context_menu,
 };
 
 use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
@@ -1497,6 +1498,19 @@ impl Sidebar {
         }
     }
 
+    fn notify_missing_project_path(&self, error: &anyhow::Error, cx: &mut Context<Self>) -> bool {
+        if let Some(error) = error.downcast_ref::<MissingProjectPath>() {
+            if let Some(workspace) = self.active_workspace(cx) {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_error(error.to_string(), cx)
+                });
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Opens a new workspace for a group that has no open workspaces.
     fn open_workspace_for_group(
         &mut self,
@@ -1527,9 +1541,14 @@ impl Sidebar {
             )
         });
 
-        cx.spawn_in(window, async move |_this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            if let Err(error) = &result
+                && this.update(cx, |this, cx| this.notify_missing_project_path(error, cx))?
+            {
+                return Ok(());
+            }
             result?;
             anyhow::Ok(())
         })
@@ -1567,7 +1586,13 @@ impl Sidebar {
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let workspace = task.await?;
+            let result = task.await;
+            if let Err(error) = &result
+                && this.update(cx, |this, cx| this.notify_missing_project_path(error, cx))?
+            {
+                return Ok(());
+            }
+            let workspace = result?;
             this.update_in(cx, |this, window, cx| match target {
                 NewEntryTarget::LastCreatedKind => this.create_new_entry(&workspace, window, cx),
                 NewEntryTarget::Terminal => this.create_new_terminal(&workspace, window, cx),
@@ -4387,6 +4412,12 @@ impl Sidebar {
                 .ok();
             }
 
+            if let Err(error) = &result
+                && this.update(cx, |this, cx| this.notify_missing_project_path(error, cx))?
+            {
+                return Ok(());
+            }
+
             let workspace = result?;
             this.update_in(cx, |this, window, cx| {
                 this.activate_thread(metadata, &workspace, false, window, cx);
@@ -4978,6 +5009,11 @@ impl Sidebar {
         cx.spawn_in(window, async move |this, cx| {
             let result = open_task.await;
             remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            if let Err(error) = &result
+                && this.update(cx, |this, cx| this.notify_missing_project_path(error, cx))?
+            {
+                return Ok(());
+            }
             let workspace = result?;
             this.update_in(cx, |this, window, cx| {
                 this.activate_terminal_in_workspace(&workspace, metadata, false, window, cx);
@@ -5266,7 +5302,8 @@ impl Sidebar {
         project_group_key: ProjectGroupKey,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Entity<Workspace>, &mut Window, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, Option<Entity<Workspace>>, &mut Window, &mut Context<Self>)
+        + 'static,
     ) {
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
@@ -5293,8 +5330,14 @@ impl Sidebar {
         cx.spawn_in(window, async move |this, cx| {
             let result = open_task.await;
             remote_connection::dismiss_connection_modal(&modal_workspace, cx);
-            let workspace = result?;
-            Self::wait_for_archive_workspace_metadata(&workspace, cx).await;
+            let workspace = match result {
+                Ok(workspace) => {
+                    Self::wait_for_archive_workspace_metadata(&workspace, cx).await;
+                    Some(workspace)
+                }
+                Err(error) if error.is::<MissingProjectPath>() => None,
+                Err(error) => return Err(error),
+            };
 
             this.update_in(cx, |this, window, cx| then(this, workspace, window, cx))?;
             anyhow::Ok(())
@@ -5323,23 +5366,32 @@ impl Sidebar {
             )
         {
             let metadata = metadata.clone();
+            let closed_workspace = workspace.clone();
             self.open_workspace_for_archive(
                 folder_paths.clone(),
                 project_group_key.clone(),
                 window,
                 cx,
                 move |this, workspace, window, cx| {
-                    this.close_terminal(
-                        &metadata,
-                        &ThreadEntryWorkspace::Open(workspace),
-                        window,
-                        cx,
-                    );
+                    let workspace = workspace
+                        .map(ThreadEntryWorkspace::Open)
+                        .unwrap_or(closed_workspace);
+                    this.close_terminal_in_workspace(&metadata, &workspace, window, cx);
                 },
             );
             return;
         }
 
+        self.close_terminal_in_workspace(metadata, workspace, window, cx);
+    }
+
+    fn close_terminal_in_workspace(
+        &mut self,
+        metadata: &TerminalThreadMetadata,
+        workspace: &ThreadEntryWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let terminal_id = metadata.terminal_id;
         let is_active = self
             .active_entry
@@ -7135,18 +7187,36 @@ impl Sidebar {
                 cx,
             )
         {
+            let closed_workspace = workspace.clone();
             self.open_workspace_for_archive(
                 folder_paths.clone(),
                 project_group_key.clone(),
                 window,
                 cx,
                 move |this, workspace, window, cx| {
-                    this.remove_draft(draft_id, &ThreadEntryWorkspace::Open(workspace), window, cx);
+                    let workspace = workspace
+                        .map(ThreadEntryWorkspace::Open)
+                        .unwrap_or(closed_workspace);
+                    this.remove_draft_in_workspace(draft_id, &workspace, window, cx);
                 },
             );
             return;
         }
 
+        self.remove_draft_in_workspace(draft_id, workspace, window, cx);
+    }
+
+    fn remove_draft_in_workspace(
+        &mut self,
+        draft_id: ThreadId,
+        workspace: &ThreadEntryWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let metadata = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry(draft_id)
+            .cloned();
         let draft_folder_paths = metadata
             .as_ref()
             .map(|metadata| metadata.folder_paths().clone())

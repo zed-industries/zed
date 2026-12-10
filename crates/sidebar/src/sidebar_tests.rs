@@ -5543,6 +5543,53 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
 }
 
 #[gpui::test]
+async fn test_archive_thread_when_checkout_and_main_are_missing(cx: &mut TestAppContext) {
+    let (active_project, _fs) = init_test_project_with_git("/active", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(active_project, window, cx));
+    let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/missing-main")]));
+    multi_workspace.update(cx, |mw, cx| {
+        mw.restore_project_groups(
+            vec![workspace::SerializedProjectGroupState {
+                key,
+                expanded: true,
+            }],
+            cx,
+        );
+    });
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let session_id = acp::SessionId::new(Arc::from("missing-checkout-thread"));
+    save_thread_metadata_with_main_paths(
+        "missing-checkout-thread",
+        "Missing checkout",
+        PathList::new(&[PathBuf::from("/missing-checkout")]),
+        PathList::new(&[PathBuf::from("/missing-main")]),
+        Utc::now(),
+        cx,
+    );
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.session_id.as_ref() == Some(&session_id) && matches!(thread.workspace, ThreadEntryWorkspace::Closed { .. }))));
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.archive_thread(&session_id, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&session_id)
+            .map(|thread| thread.archived)),
+        Some(true)
+    );
+    assert_eq!(
+        multi_workspace.read_with(cx, |mw, _| mw.workspaces().count()),
+        1
+    );
+}
+
+#[gpui::test]
 async fn test_archive_thread_with_deleted_closed_linked_worktree(cx: &mut TestAppContext) {
     let (main_project, _fs) = init_test_project_with_git("/project", cx).await;
     main_project

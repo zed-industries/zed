@@ -25,6 +25,29 @@ use ui::{ContextMenu, right_click_menu};
 
 const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 
+#[derive(Debug)]
+pub struct MissingProjectPath(pub PathBuf);
+
+impl std::fmt::Display for MissingProjectPath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Project path '{}' does not exist",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for MissingProjectPath {}
+
+async fn all_paths_missing(fs: &dyn Fs, paths: &[PathBuf]) -> bool {
+    !paths.is_empty()
+        && futures::future::join_all(paths.iter().map(|path| fs.metadata(path.as_path())))
+            .await
+            .into_iter()
+            .all(|result| matches!(result, Ok(None)))
+}
+
 use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
@@ -1151,21 +1174,38 @@ impl MultiWorkspace {
         }
 
         let app_state = self.workspace().read(cx).app_state().clone();
+        let fs = <dyn Fs>::global(cx);
+        let key = key.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if key.host().is_none()
+                && all_paths_missing(fs.as_ref(), &paths).await
+                && let Some(path) = paths.first()
+            {
+                let error = MissingProjectPath(path.clone());
+                this.update(cx, |multi_workspace, cx| {
+                    multi_workspace.workspace().update(cx, |workspace, cx| {
+                        workspace.show_error(error.to_string(), cx);
+                    });
+                })?;
+                return Err(error.into());
+            }
 
-        let workspaces: Vec<_> = self
-            .workspaces_for_project_group(key, cx)
-            .cloned()
-            .collect();
-        let mut serialization_tasks = Vec::new();
-        for workspace in &workspaces {
-            serialization_tasks.push(workspace.update(cx, |workspace, inner_cx| {
-                workspace.flush_serialization(window, inner_cx)
-            }));
-        }
-
-        let remove_task = self.remove_project_group(key, window, cx);
-
-        cx.spawn(async move |_this, cx| {
+            let (serialization_tasks, remove_task) = this.update_in(cx, |this, window, cx| {
+                let workspaces: Vec<_> = this
+                    .workspaces_for_project_group(&key, cx)
+                    .cloned()
+                    .collect();
+                let serialization_tasks = workspaces
+                    .iter()
+                    .map(|workspace| {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.flush_serialization(window, cx)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let remove_task = this.remove_project_group(&key, window, cx);
+                (serialization_tasks, remove_task)
+            })?;
             futures::future::join_all(serialization_tasks).await;
 
             let removed = remove_task.await?;
@@ -1173,9 +1213,9 @@ impl MultiWorkspace {
                 return Ok(());
             }
 
-            cx.update(|cx| {
+            this.update_in(cx, |_, _, cx| {
                 Workspace::new_local(paths, app_state, None, None, None, OpenMode::NewWindow, cx)
-            })
+            })?
             .await?;
 
             Ok(())
@@ -1353,22 +1393,18 @@ impl MultiWorkspace {
         let fs = <dyn Fs>::global(cx);
 
         cx.spawn(async move |_this, cx| {
+            let mut missing_main_path = None;
             let effective_path_list = if let Some(project_group) = project_group {
-                let metadata_tasks: Vec<_> = paths
-                    .iter()
-                    .map(|path| fs.metadata(path.as_path()))
-                    .collect();
-                let metadata_results = futures::future::join_all(metadata_tasks).await;
                 // Only fall back when every path is definitely absent; real
                 // filesystem errors should not be treated as "missing".
-                let all_paths_missing = !paths.is_empty()
-                    && metadata_results
-                        .into_iter()
-                        // Ok(None) means the path is definitely absent
-                        .all(|result| matches!(result, Ok(None)));
-
-                if all_paths_missing {
-                    project_group.path_list().clone()
+                if all_paths_missing(fs.as_ref(), &paths).await {
+                    let main_paths = project_group.path_list();
+                    if let Some(first_path) = main_paths.paths().first()
+                        && all_paths_missing(fs.as_ref(), main_paths.paths()).await
+                    {
+                        missing_main_path = Some(first_path.clone());
+                    }
+                    main_paths.clone()
                 } else {
                     PathList::new(&paths)
                 }
@@ -1393,6 +1429,10 @@ impl MultiWorkspace {
                     .flatten()
             {
                 return Ok(workspace);
+            }
+
+            if let Some(path) = missing_main_path {
+                return Err(MissingProjectPath(path).into());
             }
 
             let result = cx
@@ -2046,18 +2086,24 @@ impl MultiWorkspace {
             })?;
 
             if let Some(key) = reopen_key {
-                this.update_in(cx, |this, window, cx| {
-                    this.find_or_create_local_workspace(
-                        key.path_list().clone(),
-                        Some(key),
-                        None,
-                        OpenMode::Activate,
-                        None,
-                        window,
-                        cx,
-                    )
-                })?
-                .await?;
+                let result = this
+                    .update_in(cx, |this, window, cx| {
+                        this.find_or_create_local_workspace(
+                            key.path_list().clone(),
+                            Some(key),
+                            None,
+                            OpenMode::Activate,
+                            None,
+                            window,
+                            cx,
+                        )
+                    })?
+                    .await;
+                match result {
+                    Ok(_) => {}
+                    Err(error) if error.is::<MissingProjectPath>() => {}
+                    Err(error) => return Err(error),
+                }
             }
 
             Ok(removed_any)

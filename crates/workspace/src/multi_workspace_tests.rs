@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::item::test::TestItem;
@@ -783,6 +783,206 @@ async fn test_find_or_create_workspace_uses_project_group_key_when_paths_are_mis
 }
 
 #[gpui::test]
+async fn test_missing_project_group_does_not_open_a_file(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/active", json!({})).await;
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let project = Project::test(fs, ["/active".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let active = multi_workspace.read_with(cx, |mw, _| mw.workspace().entity_id());
+    let paths = PathList::new(&[PathBuf::from("/missing")]);
+    let key = ProjectGroupKey::new(None, paths.clone());
+
+    let result = multi_workspace
+        .update_in(cx, |mw, window, cx| {
+            mw.find_or_create_workspace(
+                paths,
+                None,
+                Some(key),
+                |_options, _window, _cx| Task::ready(Ok(None)),
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        })
+        .await;
+    assert!(
+        result
+            .expect_err("missing group should fail")
+            .is::<MissingProjectPath>()
+    );
+    multi_workspace.read_with(cx, |mw, _| {
+        assert_eq!(mw.workspace().entity_id(), active);
+        assert_eq!(mw.workspaces().count(), 1);
+    });
+}
+
+#[gpui::test]
+async fn test_move_existing_project_group_to_new_window(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/active", json!({})).await;
+    fs.insert_tree("/other", json!({})).await;
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let project = Project::test(fs, ["/active".as_ref()], cx).await;
+    let (multi_workspace, cx) = setup_multi_workspace(&[project], cx);
+    let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/other")]));
+    multi_workspace.update(cx, |mw, _| {
+        mw.test_add_project_group(ProjectGroup {
+            key: key.clone(),
+            workspaces: Vec::new(),
+            expanded: true,
+        })
+    });
+    let window_count = cx.update(|_, cx| cx.windows().len());
+    multi_workspace
+        .update_in(cx, |mw, window, cx| {
+            mw.open_project_group_in_new_window(&key, window, cx)
+        })
+        .await
+        .expect("open existing group");
+    assert_eq!(cx.update(|_, cx| cx.windows().len()), window_count + 1);
+    assert!(!multi_workspace.read_with(cx, |mw, _| mw.project_group_keys().contains(&key)));
+}
+
+#[gpui::test]
+async fn test_move_missing_project_group_to_new_window_preserves_group(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/active", json!({})).await;
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let project = Project::test(fs, ["/active".as_ref()], cx).await;
+    let (multi_workspace, cx) = setup_multi_workspace(&[project], cx);
+    let active = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let missing_key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/missing")]));
+    multi_workspace.update(cx, |mw, _| {
+        mw.test_add_project_group(ProjectGroup {
+            key: missing_key.clone(),
+            workspaces: Vec::new(),
+            expanded: true,
+        })
+    });
+    active.update(cx, |workspace, cx| workspace.clear_all_notifications(cx));
+    let window_count = cx.update(|_, cx| cx.windows().len());
+    let error = multi_workspace
+        .update_in(cx, |mw, window, cx| {
+            mw.open_project_group_in_new_window(&missing_key, window, cx)
+        })
+        .await
+        .expect_err("missing group should not open");
+    assert!(error.is::<MissingProjectPath>());
+    assert_eq!(cx.update(|_, cx| cx.windows().len()), window_count);
+    multi_workspace.read_with(cx, |mw, _| {
+        assert_eq!(mw.workspace().entity_id(), active.entity_id());
+        assert!(mw.project_group_keys().contains(&missing_key));
+    });
+    assert!(!active.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()));
+}
+
+#[gpui::test]
+async fn test_move_open_project_with_missing_root_preserves_workspace(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", json!({})).await;
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let project = Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (multi_workspace, cx) = setup_multi_workspace(&[project], cx);
+    let active = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    fs.remove_dir(
+        Path::new("/project"),
+        fs::RemoveOptions {
+            recursive: true,
+            ignore_if_not_exists: false,
+        },
+    )
+    .await
+    .expect("remove project root");
+    let window_count = cx.update(|_, cx| cx.windows().len());
+    let error = multi_workspace
+        .update_in(cx, |mw, window, cx| {
+            mw.open_project_group_in_new_window(&key, window, cx)
+        })
+        .await
+        .expect_err("missing root should not open");
+    assert!(error.is::<MissingProjectPath>());
+    assert_eq!(cx.update(|_, cx| cx.windows().len()), window_count);
+    multi_workspace.read_with(cx, |mw, _| {
+        assert_eq!(mw.workspace().entity_id(), active.entity_id());
+        assert!(mw.project_group_keys().contains(&key));
+        assert!(
+            mw.workspaces()
+                .any(|workspace| workspace.entity_id() == active.entity_id())
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_missing_project_group_reuses_open_workspace(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", json!({})).await;
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let project = Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let original = multi_workspace.read_with(cx, |mw, _| mw.workspace().entity_id());
+    fs.remove_dir(
+        Path::new("/project"),
+        fs::RemoveOptions {
+            recursive: true,
+            ignore_if_not_exists: false,
+        },
+    )
+    .await
+    .expect("remove project");
+    let paths = PathList::new(&[PathBuf::from("/project")]);
+    let key = ProjectGroupKey::new(None, paths.clone());
+    let workspace = multi_workspace
+        .update_in(cx, |mw, window, cx| {
+            mw.find_or_create_workspace(
+                paths,
+                None,
+                Some(key),
+                |_options, _window, _cx| Task::ready(Ok(None)),
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("reuse open workspace");
+    assert_eq!(workspace.entity_id(), original);
+
+    let workspace = multi_workspace
+        .update_in(cx, |mw, window, cx| {
+            mw.find_or_create_workspace(
+                PathList::new(&[PathBuf::from("/missing-worktree")]),
+                None,
+                Some(ProjectGroupKey::new(
+                    None,
+                    PathList::new(&[PathBuf::from("/project")]),
+                )),
+                |_options, _window, _cx| Task::ready(Ok(None)),
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("reuse open main workspace even when both paths are missing");
+    assert_eq!(workspace.entity_id(), original);
+}
+
+#[gpui::test]
 async fn test_remove_fallback_via_find_or_create_skips_removed_workspaces(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
@@ -1174,6 +1374,55 @@ async fn test_remove_unloaded_project_group_removes_its_row(cx: &mut TestAppCont
     assert!(removed, "the unloaded project group row should be removed");
     multi_workspace.read_with(cx, |multi_workspace, _cx| {
         assert_eq!(multi_workspace.project_group_keys(), vec![key_a]);
+    });
+}
+
+#[gpui::test]
+async fn test_remove_project_group_succeeds_when_saved_neighbor_is_missing(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project-a", json!({})).await;
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let project = Project::test(fs, ["/project-a".as_ref()], cx).await;
+    let active_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let missing_key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/missing")]));
+    let (multi_workspace, cx) = setup_multi_workspace(&[project], cx);
+    let original =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    multi_workspace.update(cx, |multi_workspace, _| {
+        multi_workspace.test_add_project_group(ProjectGroup {
+            key: missing_key.clone(),
+            workspaces: Vec::new(),
+            expanded: true,
+        });
+    });
+    let removed = multi_workspace
+        .update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.remove_project_group(&active_key, window, cx)
+        })
+        .await
+        .expect("missing optional replacement should not fail removal");
+    assert!(removed);
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_ne!(
+            multi_workspace.workspace().entity_id(),
+            original.entity_id()
+        );
+        assert!(
+            multi_workspace
+                .workspace()
+                .read(cx)
+                .root_paths(cx)
+                .is_empty()
+        );
+        assert!(multi_workspace.project_group_keys().contains(&missing_key));
+        assert!(
+            !multi_workspace
+                .workspaces()
+                .any(|workspace| workspace.entity_id() == original.entity_id())
+        );
     });
 }
 

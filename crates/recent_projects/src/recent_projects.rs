@@ -36,7 +36,7 @@ use project::{Worktree, git_store::Repository};
 pub use remote_connections::RemoteSettings;
 pub use remote_servers::RemoteServerProjects;
 use settings::{DefaultOpenBehavior, Settings, WorktreeId};
-use workspace::{OpenPathPromptMode, ProjectGroupKey};
+use workspace::{MissingProjectPath, OpenPathPromptMode, ProjectGroupKey};
 
 use dev_container::{DevContainerContext, find_devcontainer_configs};
 use ui::{
@@ -1083,10 +1083,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                         } else {
                             let path_list = key.path_list().clone();
                             let host = key.host().cloned();
-                            if let Some(task) = handle
+                            if let Some((task, notification_workspace)) = handle
                                 .update(cx, |multi_workspace, window, cx| {
                                     let modal_workspace = multi_workspace.workspace().clone();
-                                    multi_workspace.find_or_create_workspace(
+                                    let notification_workspace = modal_workspace.downgrade();
+                                    let task = multi_workspace.find_or_create_workspace(
                                         path_list,
                                         host,
                                         Some(key.clone()),
@@ -1103,11 +1104,21 @@ impl PickerDelegate for RecentProjectsDelegate {
                                         None,
                                         window,
                                         cx,
-                                    )
+                                    );
+                                    (task, notification_workspace)
                                 })
                                 .log_err()
                             {
-                                task.detach_and_log_err(cx);
+                                cx.spawn(async move |cx| match task.await {
+                                    Err(error) if error.is::<MissingProjectPath>() => {
+                                        notification_workspace.update(cx, |workspace, cx| {
+                                            workspace.show_error(error.to_string(), cx);
+                                        })?;
+                                        Ok(())
+                                    }
+                                    result => result.map(|_| ()),
+                                })
+                                .detach_and_log_err(cx);
                             }
                         }
                     });
@@ -3037,6 +3048,79 @@ mod tests {
             editor::init(cx);
             state
         })
+    }
+
+    #[gpui::test]
+    async fn test_missing_project_group_confirm_shows_error(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/local"), json!({}))
+            .await;
+        cx.update(|cx| {
+            open_paths(
+                &[PathBuf::from(path!("/local"))],
+                app_state,
+                workspace::OpenOptions::default(),
+                cx,
+            )
+        })
+        .await
+        .expect("open project");
+        cx.run_until_parked();
+        let multi_workspace = cx.update(|cx| {
+            cx.windows()[0]
+                .downcast::<MultiWorkspace>()
+                .expect("multi workspace")
+        });
+        let missing_key = ProjectGroupKey::new(None, PathList::new(&[path!("/missing")]));
+        let (workspace, groups, focus) = multi_workspace
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                (
+                    workspace.clone(),
+                    multi_workspace.project_group_keys(),
+                    workspace.read(cx).focus_handle(cx),
+                )
+            })
+            .expect("workspace");
+        workspace.update(cx, |workspace, cx| workspace.clear_all_notifications(cx));
+        let mut picker_groups = groups.clone();
+        picker_groups.push(missing_key);
+        let popover = multi_workspace
+            .update(cx, |_, window, cx| {
+                RecentProjects::popover(
+                    workspace.downgrade(),
+                    picker_groups,
+                    Some(false),
+                    focus,
+                    window,
+                    cx,
+                )
+            })
+            .expect("popover");
+        cx.run_until_parked();
+        let picker = popover.read_with(cx, |popover, _| popover.picker.clone());
+        let index = picker.read_with(cx, |picker, _| picker.delegate.filtered_entries.iter().position(|entry| matches!(entry, ProjectPickerEntry::ProjectGroup(hit) if hit.candidate_id == groups.len()))).expect("missing group entry");
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                picker.update(cx, |picker, cx| {
+                    picker.delegate.set_selected_index(index, window, cx);
+                    picker.delegate.confirm(false, window, cx);
+                });
+            })
+            .expect("confirm");
+        cx.run_until_parked();
+        assert!(!workspace.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()));
+        assert_eq!(
+            multi_workspace
+                .read_with(cx, |multi_workspace, _| multi_workspace
+                    .workspace()
+                    .entity_id())
+                .expect("active workspace"),
+            workspace.entity_id()
+        );
     }
 
     #[gpui::test]
