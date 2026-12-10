@@ -1,0 +1,38 @@
+#!/bin/sh
+# Sets up the environment Zed runs in, then exec's it.
+#
+# Zed renders through Vulkan; the snap ships Mesa's graphics stack whole (the
+# EGL and GLX loaders, libgallium, the DRI driver entry points, and the Vulkan
+# loader with its drivers) so that no part of it has to come from the host.
+# Staged libraries are found through the RPATHs snapcraft injects; the ICD
+# libraries sit next to the Vulkan loader and resolve through the same
+# entries.
+#
+# Nothing here may add directories to LD_LIBRARY_PATH. It outranks the whole
+# linker cache, so on a host that registers a second Mesa build through
+# /etc/ld.so.conf.d (AMD's amdgpu-install does) the EGL loader and the DRI
+# driver would come from different Mesa builds and Mesa would abort at startup
+# (zed-industries/zed#68017). Loading the host's Mesa at all is what to avoid;
+# see the graphics strategy note in snapcraft.yaml.in.
+set -eu
+
+# Mesa and glvnd resolve plugins from directories compiled into them, which
+# name the base or the host rather than the snap, so point them at the snap's
+# copies. Both are replaced rather than extended: a host plugin would
+# reintroduce the mixed Mesa builds this environment avoids.
+#
+# Mesa 26 links libgallium directly and so no longer reads LIBGL_DRIVERS_PATH
+# itself; it stays for DRI clients that dlopen <driver>_dri.so, which now live
+# in the snap.
+for dri_dir in "$SNAP"/usr/lib/*-linux-gnu*/dri; do
+    if [ -d "$dri_dir" ]; then
+        LIBGL_DRIVERS_PATH=$dri_dir
+        export LIBGL_DRIVERS_PATH
+        break
+    fi
+done
+
+__EGL_VENDOR_LIBRARY_DIRS="$SNAP/usr/share/glvnd/egl_vendor.d"
+export __EGL_VENDOR_LIBRARY_DIRS
+
+exec "$@"
