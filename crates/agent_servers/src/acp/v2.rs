@@ -1904,9 +1904,6 @@ impl AgentConnection for AcpV2Connection {
         title: SharedString,
         cx: &mut App,
     ) -> Option<Task<Result<SharedString>>> {
-        if !cx.has_flag::<AcpBetaFeatureFlag>() {
-            return None;
-        }
         self.initialize_response
             .capabilities
             .session
@@ -4508,7 +4505,7 @@ done
             cx,
         )
         .await;
-        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
+        cx.update(|cx| crate::acp::set_acp_beta(false, cx));
         assert!(
             cx.update(|cx| unsupported
                 .client
@@ -4520,12 +4517,6 @@ done
             .session(acp::SessionCapabilities::new().title(acp::SessionTitleCapabilities::new()));
         let harness = SessionHarness::new(capabilities, vec![], vec![], cx).await;
         cx.update(|cx| crate::acp::set_acp_beta(false, cx));
-        assert!(
-            cx.update(|cx| harness.client.set_title(&session_id, "local".into(), cx))
-                .is_none()
-        );
-        assert!(harness.title_requests.is_empty());
-        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
         let task = cx
             .update(|cx| {
                 harness

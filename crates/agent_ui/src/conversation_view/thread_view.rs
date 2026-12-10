@@ -6162,9 +6162,6 @@ impl ThreadView {
 
     fn render_token_usage(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let thread = self.thread.read(cx);
-        let usage = thread.token_usage()?;
-        let show_split = self.supports_split_token_display(cx);
-
         let cost_label = thread.cost().map(|cost| {
             let precision = if cost.amount > 0.0 && cost.amount < 0.01 {
                 4
@@ -6174,6 +6171,36 @@ impl ThreadView {
             format!("{:.prec$} {}", cost.amount, cost.currency, prec = precision)
         });
 
+        let usage = thread.token_usage().cloned().unwrap_or_default();
+        let Some((used_tokens, max_tokens)) = usage
+            .used_tokens
+            .zip(usage.max_tokens.filter(|size| *size > 0))
+        else {
+            let label = [
+                usage.used_tokens.map(|count| {
+                    format!(
+                        "{} {} used",
+                        crate::humanize_token_count(count),
+                        pluralize("token", count as usize)
+                    )
+                }),
+                usage
+                    .max_tokens
+                    .map(|count| format!("{} token window", crate::humanize_token_count(count))),
+                cost_label,
+            ]
+            .into_iter()
+            .flatten()
+            .join(" · ");
+            return (!label.is_empty()).then(|| {
+                ui::LabelLike::new()
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .child(gpui::text!(label))
+                    .into_any_element()
+            });
+        };
+        let show_split = self.supports_split_token_display(cx);
         let progress_color = |ratio: f32| -> Hsla {
             if ratio >= 0.85 {
                 cx.theme().status().warning
@@ -6182,16 +6209,12 @@ impl ThreadView {
             }
         };
 
-        let used = crate::humanize_token_count(usage.used_tokens);
-        let max = crate::humanize_token_count(usage.max_tokens);
+        let used = crate::humanize_token_count(used_tokens);
+        let max = crate::humanize_token_count(max_tokens);
         let input_tokens_label = crate::humanize_token_count(usage.input_tokens);
         let output_tokens_label = crate::humanize_token_count(usage.output_tokens);
 
-        let progress_ratio = if usage.max_tokens > 0 {
-            usage.used_tokens as f32 / usage.max_tokens as f32
-        } else {
-            0.0
-        };
+        let progress_ratio = used_tokens as f32 / max_tokens as f32;
 
         let ring_size = px(16.0);
         let stroke_width = px(2.);
@@ -6226,14 +6249,14 @@ impl ThreadView {
             .map(|thread| {
                 let thread = thread.read(cx);
                 (
-                    thread.input_token_capacity().unwrap_or(usage.max_tokens),
+                    thread.input_token_capacity().unwrap_or(max_tokens),
                     thread
                         .model()
                         .and_then(|model| model.max_output_tokens())
                         .unwrap_or(0),
                 )
             })
-            .unwrap_or((usage.max_tokens, 0));
+            .unwrap_or((max_tokens, 0));
         let input_max_label = crate::humanize_token_count(max_input_tokens);
         let output_max_label = crate::humanize_token_count(max_output_tokens);
 
@@ -6338,14 +6361,9 @@ impl ThreadView {
                     .mt_px()
                     .mr_1()
                     .child(
-                        CircularProgress::new(
-                            usage.used_tokens as f32,
-                            usage.max_tokens as f32,
-                            ring_size,
-                            cx,
-                        )
-                        .stroke_width(stroke_width)
-                        .progress_color(progress_color(progress_ratio)),
+                        CircularProgress::new(used_tokens as f32, max_tokens as f32, ring_size, cx)
+                            .stroke_width(stroke_width)
+                            .progress_color(progress_color(progress_ratio)),
                     )
                     .hoverable_tooltip(build_tooltip)
                     .into_any_element(),
@@ -13914,7 +13932,7 @@ impl ThreadView {
         // limit, so there's no need to warn the user. Models with a context
         // window that's too small can't be auto-compacted, so we fall back to
         // the normal warning.
-        if token_usage.max_tokens >= agent::MIN_COMPACTION_CONTEXT_WINDOW {
+        if token_usage.max_tokens? >= agent::MIN_COMPACTION_CONTEXT_WINDOW {
             return None;
         }
 
