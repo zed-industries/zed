@@ -917,6 +917,45 @@ impl CommitView {
         });
     }
 
+    fn has_hidden_whitespace_changes(&self, cx: &App) -> bool {
+        let filter = self.editor.read(cx).whitespace_diff_filter();
+        self.multibuffer.read(cx).is_empty()
+            && self.loaded_files.iter().any(|file| {
+                let snapshot = file.diff.read(cx).snapshot(cx);
+                !snapshot.is_empty() && snapshot.is_empty_for_whitespace_filter(filter)
+            })
+    }
+
+    fn render_hidden_whitespace_notice(&self, cx: &App) -> impl IntoElement {
+        // The editor is not drawn while it has nothing to show, so the view's
+        // focus handle and its whitespace actions live here instead.
+        let focus_handle = self.editor.focus_handle(cx);
+        SplittableEditor::handle_whitespace_diff_mode_actions(v_flex(), &self.editor)
+            .track_focus(&focus_handle)
+            .key_context("EmptyPane")
+            .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
+            .flex_grow(1.)
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .child(Label::new(
+                "No visible changes (whitespace changes are hidden)",
+            ))
+            .child(
+                Button::new("show-all-changes", "Show All Changes")
+                    .tab_index(0isize)
+                    .on_click({
+                        let editor = self.editor.clone();
+                        move |_, _, cx| {
+                            editor.update(cx, |editor, cx| {
+                                editor.set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
+                            });
+                        }
+                    }),
+            )
+    }
+
     fn render_shallow_boundary_notice(&self, cx: &App) -> impl IntoElement {
         let commit_sha = self.commit.sha.to_string();
         let repository = self.repository.clone();
@@ -1803,6 +1842,7 @@ impl Item for CommitView {
 impl Render for CommitView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_stash = self.stash.is_some();
+        let is_editor_empty = self.editor.read(cx).rhs_editor().read(cx).is_empty(cx);
 
         v_flex()
             .key_context(if is_stash { "StashDiff" } else { "CommitDiff" })
@@ -1810,9 +1850,12 @@ impl Render for CommitView {
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .child(self.render_header(window, cx))
+            .when(!is_editor_empty, |this| {
+                this.child(div().flex_grow(1.).child(self.editor.clone()))
+            })
             .when(
-                !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),
-                |this| this.child(div().flex_grow(1.).child(self.editor.clone())),
+                is_editor_empty && self.has_hidden_whitespace_changes(cx),
+                |this| this.child(self.render_hidden_whitespace_notice(cx)),
             )
             .when(self.is_shallow_boundary, |this| {
                 this.child(self.render_shallow_boundary_notice(cx))
@@ -2954,6 +2997,145 @@ mod tests {
         set_mode(&split, WhitespaceDiffMode::TrimWhitespace, cx);
         assert_trim_shown(&split, cx);
         assert_eq!(shown_text(&commit_view, cx), "");
+    }
+
+    /// A Commit or Stash tab whose whitespace mode hides every change draws no
+    /// editor. The whitespace actions must stay in the command palette there,
+    /// and Show All Changes must be reachable with the default keymap's Tab
+    /// and pressed with Enter, leaving focus in the editor that shows it.
+    #[gpui::test]
+    async fn test_commit_view_hidden_whitespace_empty_view_is_keyboard_operable(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{KeyUpEvent, Keystroke};
+
+        init_test(cx);
+        cx.update(|cx| {
+            let key_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("default keymap should load");
+            cx.bind_keys(key_bindings);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(WhitespaceDiffMode::IgnoreWhitespace);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(path!("/project"), json!({ ".git": {} }))
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+
+        for stash in [None, Some(0)] {
+            let commit = CommitDetails {
+                sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                message: "Re-indent a function".into(),
+                ..Default::default()
+            };
+            let commit_diff = CommitDiff {
+                files: vec![CommitFile {
+                    path: RepoPath::new("ws_only.rs").unwrap(),
+                    old_text: Some("fn ws() {}\n".into()),
+                    new_text: Some("    fn ws() {}  \n".into()),
+                    is_binary: false,
+                }],
+                is_shallow_boundary: false,
+            };
+            let commit_view = workspace.update_in(cx, |workspace, window, cx| {
+                let workspace_entity = cx.entity();
+                let commit_view = cx.new(|cx| {
+                    CommitView::new(
+                        commit,
+                        commit_diff,
+                        repository.clone(),
+                        project.clone(),
+                        workspace_entity,
+                        CommitViewOptions {
+                            stash,
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                workspace.add_item_to_active_pane(
+                    Box::new(commit_view.clone()),
+                    None,
+                    true,
+                    window,
+                    cx,
+                );
+                commit_view
+            });
+            cx.run_until_parked();
+            cx.focus(&commit_view);
+
+            let shown_text = |cx: &mut VisualTestContext| {
+                commit_view.read_with(cx, |view, cx| view.multibuffer.read(cx).snapshot(cx).text())
+            };
+            let view_focused = |cx: &mut VisualTestContext| {
+                cx.update(|window, cx| commit_view.read(cx).focus_handle(cx).is_focused(window))
+            };
+            assert_eq!(shown_text(cx), "", "the only change is hidden whitespace");
+            assert!(view_focused(cx), "the empty view holds the tab's focus");
+            let available = cx.update(|window, cx| {
+                window
+                    .available_actions(cx)
+                    .iter()
+                    .map(|action| action.name())
+                    .collect::<Vec<_>>()
+            });
+            for action in [
+                "editor::WhitespaceDiffModeNone",
+                "editor::CycleWhitespaceDiffMode",
+                "editor::ToggleWhitespaceDiffModeMenu",
+            ] {
+                assert!(
+                    available.contains(&action),
+                    "{action} must stay in the command palette while changes are hidden \
+                     (stash: {stash:?})"
+                );
+            }
+
+            cx.simulate_keystrokes("tab");
+            assert!(!view_focused(cx), "Tab moves focus to Show All Changes");
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse("enter").unwrap(),
+            });
+            cx.run_until_parked();
+            assert!(
+                shown_text(cx).contains("    fn ws() {}  "),
+                "Enter on Show All Changes shows the change (stash: {stash:?})"
+            );
+            assert!(view_focused(cx), "focus lands in the editor showing it");
+
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.project.all_languages.defaults.whitespace_diff_mode =
+                            Some(WhitespaceDiffMode::IgnoreWhitespace);
+                    });
+                });
+            });
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]
