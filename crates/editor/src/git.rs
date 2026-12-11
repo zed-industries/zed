@@ -1705,35 +1705,34 @@ impl Editor {
                     .any(|hunk| hunk.status.has_secondary_hunk())
             };
             let selections = diff_hunk_selections(&hunks.hunks, hunks.whitespace_diff_filter);
-            if stage {
-                operations
-                    .stage(hunks.diff, hunks.buffer, selections, cx)
-                    .log_err();
+            let write = if stage {
+                operations.stage(hunks.diff, hunks.buffer, selections, cx)
             } else {
-                operations
-                    .unstage(hunks.diff, hunks.buffer, selections, cx)
-                    .log_err();
-            }
+                operations.unstage(hunks.diff, hunks.buffer, selections, cx)
+            };
+            write.detach_and_log_err(cx);
         }
     }
 
+    /// Resolves once every change is written. An error means some hunks were
+    /// not staged or unstaged.
     pub fn apply_stage_or_unstage(
         &mut self,
         stage: bool,
         hunks: Vec<MultiBufferDiffHunk>,
         _window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         let hunks = self.resolve_diff_hunks(hunks, cx);
         if hunks.is_empty() {
-            return Ok(());
+            return Task::ready(Ok(()));
         }
         if let Some(target) = self.diff_hunk_action_target.clone() {
             return target
                 .update(cx, |editor, cx| {
                     editor.stage_or_unstage_resolved_diff_hunks(stage, hunks, cx)
                 })
-                .and_then(|result| result);
+                .unwrap_or_else(|error| Task::ready(Err(error)));
         }
         self.stage_or_unstage_resolved_diff_hunks(stage, hunks, cx)
     }
@@ -1743,8 +1742,8 @@ impl Editor {
         stage: bool,
         hunks: Vec<ResolvedDiffHunks>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let mut first_error = None;
+    ) -> Task<Result<()>> {
+        let mut writes = Vec::new();
         for hunks in hunks {
             let Some(operations) = hunks.diff.read(cx).operations() else {
                 continue;
@@ -1755,16 +1754,21 @@ impl Editor {
                 continue;
             }
             let selections = diff_hunk_selections(&hunks.hunks, hunks.whitespace_diff_filter);
-            let result = if stage {
+            writes.push(if stage {
                 operations.stage(hunks.diff, hunks.buffer, selections, cx)
             } else {
                 operations.unstage(hunks.diff, hunks.buffer, selections, cx)
-            };
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
-            }
+            });
         }
-        first_error.map_or(Ok(()), Err)
+        cx.background_spawn(async move {
+            let mut first_error = None;
+            for result in futures::future::join_all(writes).await {
+                if let Err(error) = result {
+                    first_error.get_or_insert(error);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        })
     }
 
     pub fn apply_restore(
@@ -1812,7 +1816,7 @@ impl Editor {
                 let selections = diff_hunk_selections(&hunks.hunks, hunks.whitespace_diff_filter);
                 operations
                     .unstage(hunks.diff.clone(), hunks.buffer.clone(), selections, cx)
-                    .log_err();
+                    .detach_and_log_err(cx);
             }
             restorable_hunks.push(hunks);
         }
@@ -2135,6 +2139,7 @@ impl Editor {
                 let hunks = this.diff_hunks_in_ranges(&ranges, &snapshot).collect();
                 this.apply_stage_or_unstage(stage, hunks, window, cx)
             })?
+            .await
         })
     }
 
@@ -2241,36 +2246,90 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ranges = self.selections.disjoint_anchor_ranges().collect::<Vec<_>>();
-        let move_to_next = ranges.iter().all(|range| range.start == range.end);
-        let task = self.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
+        self.stage_or_unstage_selected_hunks_then(
+            stage,
+            |this, window, cx| {
+                if this
+                    .selections
+                    .disjoint_anchor_ranges()
+                    .any(|range| range.start != range.end)
+                {
+                    return;
+                }
+                let all_diff_hunks_expanded = this.buffer().read(cx).all_diff_hunks_expanded();
+                let wrap_around = !all_diff_hunks_expanded;
+                let snapshot = this.snapshot(window, cx);
+                let position = this
+                    .selections
+                    .newest::<Point>(&snapshot.display_snapshot)
+                    .head();
+                this.go_to_hunk_before_or_after_position(
+                    &snapshot,
+                    position,
+                    Direction::Next,
+                    wrap_around,
+                    window,
+                    cx,
+                );
+            },
+            window,
+            cx,
+        );
+    }
 
-        cx.spawn_in(window, async move |this, cx| {
-            // A refused stage leaves the hunk as it was, so the cursor stays on it.
-            task.await?;
-            if move_to_next {
-                this.update_in(cx, |this, window, cx| {
-                    let all_diff_hunks_expanded = this.buffer().read(cx).all_diff_hunks_expanded();
-                    let wrap_around = !all_diff_hunks_expanded;
-                    let snapshot = this.snapshot(window, cx);
-                    let position = this
-                        .selections
-                        .newest::<Point>(&snapshot.display_snapshot)
-                        .head();
-
-                    this.go_to_hunk_before_or_after_position(
-                        &snapshot,
-                        position,
-                        Direction::Next,
-                        wrap_around,
-                        window,
-                        cx,
-                    );
-                })?;
+    /// Stages or unstages the hunks under the selections and runs `then` once
+    /// Git has written the change, so a failed write leaves the cursor where
+    /// it was. Editing stays possible meanwhile. A call made while an earlier
+    /// one is still writing runs after it, from the selections that one left,
+    /// and is dropped if that one failed.
+    pub fn stage_or_unstage_selected_hunks_then(
+        &mut self,
+        stage: bool,
+        then: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.pending_selected_hunk_stage.take();
+        // Each call clears the field when it finishes unless a newer call
+        // replaced it, so the field only ever holds unfinished work.
+        let id = previous.as_ref().map_or(0, |(id, _)| id.wrapping_add(1));
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let succeeded = async {
+                if let Some((_, previous)) = previous
+                    && !previous.await
+                {
+                    return false;
+                }
+                let Some(write) = this
+                    .update_in(cx, |this, window, cx| {
+                        let ranges = this.selections.disjoint_anchor_ranges().collect();
+                        this.stage_or_unstage_diff_hunks(stage, ranges, window, cx)
+                    })
+                    .log_err()
+                else {
+                    return false;
+                };
+                if write.await.log_err().is_none() {
+                    return false;
+                }
+                this.update_in(cx, |this, window, cx| then(this, window, cx))
+                    .log_err()
+                    .is_some()
             }
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+            .await;
+            this.update(cx, |this, _| {
+                if this
+                    .pending_selected_hunk_stage
+                    .as_ref()
+                    .is_some_and(|(pending_id, _)| *pending_id == id)
+                {
+                    this.pending_selected_hunk_stage = None;
+                }
+            })
+            .ok();
+            succeeded
+        });
+        self.pending_selected_hunk_stage = Some((id, task.shared()));
     }
 
     fn open_git_blame_commit_internal(

@@ -370,27 +370,24 @@ impl DiffMultibuffer {
         cx: &mut Context<Self>,
     ) {
         let editor = self.editor.read(cx).rhs_editor().clone();
-        let ranges = self.hunk_action_ranges(cx);
         // Route through the editor's delegated stage path, the same path taken
         // by the hunk buttons (on either side of a split) and the keyboard.
         // For staging, dirty buffers are saved first, exactly as they are when
         // staging from the uncommitted diff or a normal editor.
-        let task = editor.update(cx, |editor, cx| {
-            editor.stage_or_unstage_diff_hunks(stage, ranges, window, cx)
+        editor.update(cx, |editor, cx| {
+            editor.stage_or_unstage_selected_hunks_then(
+                stage,
+                move |editor, window, cx| {
+                    if move_to_next {
+                        editor
+                            .focus_handle(cx)
+                            .dispatch_action(&GoToHunk, window, cx);
+                    }
+                },
+                window,
+                cx,
+            );
         });
-        cx.spawn_in(window, async move |_, cx| {
-            // A refused stage leaves the hunk as it was, so the cursor stays on it.
-            task.await?;
-            if move_to_next {
-                editor.update_in(cx, |editor, window, cx| {
-                    editor
-                        .focus_handle(cx)
-                        .dispatch_action(&GoToHunk, window, cx);
-                })?;
-            }
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
     }
 
     pub(crate) fn restore_selected_hunks(

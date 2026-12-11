@@ -3457,7 +3457,7 @@ impl Project {
         unstaged_diff: Entity<BufferDiff>,
         worktree_ranges: Vec<Range<Anchor>>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         self.stage_hunk_selections(
             buffer,
             unstaged_diff,
@@ -3479,9 +3479,9 @@ impl Project {
         unstaged_diff: Entity<BufferDiff>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         if self.is_disconnected(cx) {
-            return Err(anyhow!(ErrorCode::Disconnected));
+            return Task::ready(Err(anyhow!(ErrorCode::Disconnected)));
         }
         self.git_store.update(cx, |git_store, cx| {
             git_store.stage_hunk_selections(buffer, unstaged_diff, hunk_selections, cx)
@@ -3497,7 +3497,7 @@ impl Project {
         uncommitted_diff: Entity<BufferDiff>,
         worktree_ranges: Vec<Range<Anchor>>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         self.unstage_uncommitted_hunk_selections(
             buffer,
             uncommitted_diff,
@@ -3519,9 +3519,9 @@ impl Project {
         uncommitted_diff: Entity<BufferDiff>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         if self.is_disconnected(cx) {
-            return Err(anyhow!(ErrorCode::Disconnected));
+            return Task::ready(Err(anyhow!(ErrorCode::Disconnected)));
         }
         self.git_store.update(cx, |git_store, cx| {
             git_store.unstage_uncommitted_hunk_selections(
@@ -3541,7 +3541,7 @@ impl Project {
         staged_diff: Entity<BufferDiff>,
         index_ranges: Vec<Range<Anchor>>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         self.unstage_staged_hunk_selections(
             staged_diff,
             index_ranges
@@ -3561,9 +3561,9 @@ impl Project {
         staged_diff: Entity<BufferDiff>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         if self.is_disconnected(cx) {
-            return Err(anyhow!(ErrorCode::Disconnected));
+            return Task::ready(Err(anyhow!(ErrorCode::Disconnected)));
         }
         self.git_store.update(cx, |git_store, cx| {
             git_store.unstage_staged_hunk_selections(staged_diff, hunk_selections, cx)

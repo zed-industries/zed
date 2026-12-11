@@ -17547,7 +17547,7 @@ async fn test_staging_hunks(cx: &mut gpui::TestAppContext) {
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -17619,7 +17619,7 @@ async fn test_staging_hunks(cx: &mut gpui::TestAppContext) {
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -17691,13 +17691,13 @@ async fn test_staging_hunks(cx: &mut gpui::TestAppContext) {
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range0], cx)
         })
-        .unwrap();
+        .detach();
     project
         .update(cx, |project, cx| {
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range2], cx)
         })
-        .unwrap();
+        .detach();
 
     // Both staged hunks appear as pending.
     uncommitted_diff.read_with(cx, |diff, cx| {
@@ -17939,7 +17939,7 @@ async fn test_staging_hunks_with_delayed_fs_event(cx: &mut gpui::TestAppContext)
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -17982,7 +17982,7 @@ async fn test_staging_hunks_with_delayed_fs_event(cx: &mut gpui::TestAppContext)
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -18028,7 +18028,7 @@ async fn test_staging_hunks_with_delayed_fs_event(cx: &mut gpui::TestAppContext)
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
 
     // Wait for all remaining IO.
     cx.run_until_parked();
@@ -18151,7 +18151,7 @@ async fn test_restaging_hunk_after_optimistic_unstage(cx: &mut gpui::TestAppCont
                 cx,
             )
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -18172,7 +18172,7 @@ async fn test_restaging_hunk_after_optimistic_unstage(cx: &mut gpui::TestAppCont
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![hunk_range.clone()], cx)
         })
-        .unwrap();
+        .detach();
     uncommitted_diff.read_with(cx, |diff, cx| {
         assert_hunks(
             diff.snapshot(cx).hunks(&snapshot),
@@ -18276,7 +18276,7 @@ async fn test_staging_non_utf8_hunk_preserves_index_encoding(cx: &mut gpui::Test
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
         })
-        .unwrap();
+        .detach();
     cx.run_until_parked();
 
     assert_eq!(
@@ -19043,7 +19043,7 @@ async fn test_staging_random_hunks(
                 cx,
             )
         })
-        .unwrap();
+        .detach();
     project
         .update(cx, |project, cx| {
             project.unstage_uncommitted_hunks(
@@ -19053,7 +19053,7 @@ async fn test_staging_random_hunks(
                 cx,
             )
         })
-        .unwrap();
+        .detach();
     cx.executor().run_until_parked();
     assert_eq!(
         repo.load_index_text(RepoPath::from_rel_path(rel_path("file.txt")))
@@ -19081,7 +19081,7 @@ async fn test_staging_random_hunks(
                     let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
                     project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
                 })
-                .unwrap();
+                .detach();
             hunk.secondary_status = SecondaryHunkRemovalPending;
         } else {
             log::info!("unstaging hunk at {row}");
@@ -19094,7 +19094,7 @@ async fn test_staging_random_hunks(
                         cx,
                     )
                 })
-                .unwrap();
+                .detach();
             hunk.secondary_status = SecondaryHunkAdditionPending;
         }
 
@@ -19318,7 +19318,7 @@ async fn test_staging_random_hunks_with_edits(
                     .update(cx, |project, cx| {
                         project.stage_hunks(buffer.clone(), unstaged_diff.clone(), vec![range], cx)
                     })
-                    .unwrap();
+                    .detach();
             }
             20..35 => {
                 let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
@@ -19333,7 +19333,7 @@ async fn test_staging_random_hunks_with_edits(
                             cx,
                         )
                     })
-                    .unwrap();
+                    .detach();
             }
             35..50 => {
                 let snapshot = index_buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
@@ -19343,7 +19343,7 @@ async fn test_staging_random_hunks_with_edits(
                     .update(cx, |project, cx| {
                         project.unstage_staged_hunks(staged_diff.clone(), vec![range], cx)
                     })
-                    .unwrap();
+                    .detach();
             }
             // Line-oriented edits keep the file hunk-rich; uniform random
             // splices (`randomly_edit`) delete a quarter of the file on
@@ -19427,7 +19427,7 @@ async fn test_staging_random_hunks_with_edits(
                                     cx,
                                 )
                             })
-                            .unwrap();
+                            .detach();
                         cx.run_until_parked();
                         let disk = disk_index_text(&fs);
                         let buffer_text = buffer.read_with(cx, |buffer, _| buffer.text());
@@ -19461,7 +19461,7 @@ async fn test_staging_random_hunks_with_edits(
                                     cx,
                                 )
                             })
-                            .unwrap();
+                            .detach();
                         cx.run_until_parked();
                         let disk = disk_index_text(&fs);
                         assert_eq!(
@@ -19488,7 +19488,7 @@ async fn test_staging_random_hunks_with_edits(
                                     cx,
                                 )
                             })
-                            .unwrap();
+                            .detach();
                         project
                             .update(cx, |project, cx| {
                                 project.stage_hunks(
@@ -19498,7 +19498,7 @@ async fn test_staging_random_hunks_with_edits(
                                     cx,
                                 )
                             })
-                            .unwrap();
+                            .detach();
                         cx.run_until_parked();
                         let disk = disk_index_text(&fs);
                         let buffer_text = buffer.read_with(cx, |buffer, _| buffer.text());
@@ -19771,7 +19771,7 @@ async fn test_staging_hunk_preserve_executable_permission(cx: &mut gpui::TestApp
             let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
             project.stage_hunks(buffer.clone(), unstaged_diff, ranges, cx)
         })
-        .unwrap();
+        .detach();
 
     cx.run_until_parked();
 
@@ -24730,7 +24730,7 @@ async fn test_staging_hunks_with_ambiguous_placement(cx: &mut gpui::TestAppConte
                 cx,
             )
         })
-        .unwrap();
+        .detach();
     cx.run_until_parked();
 
     // Only the first hunk is staged; the other hunks must not be affected,
@@ -24766,7 +24766,7 @@ async fn test_staging_hunks_with_ambiguous_placement(cx: &mut gpui::TestAppConte
                     cx,
                 )
             })
-            .unwrap();
+            .detach();
         cx.run_until_parked();
     }
     assert_eq!(index_text(&fs), expected_index);
@@ -25033,7 +25033,7 @@ async fn test_unstage_with_language_scoped_whitespace_setting_keeps_index_entry(
                 cx,
             )
         })
-        .unwrap();
+        .detach();
     cx.run_until_parked();
     let index_after = fs
         .with_git_state(path!("/dir/.git").as_ref(), false, |state| {
@@ -25139,9 +25139,11 @@ async fn test_stage_before_override_reaches_unstaged_diff_keeps_index(
         );
     });
     let (window_statuses, selections) = hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
-    let window_result = project.update(cx, |project, cx| {
-        project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
-    });
+    let window_result = project
+        .update(cx, |project, cx| {
+            project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
+        })
+        .await;
     assert!(
         window_result.is_err(),
         "a stage the unstaged diff cannot serve yet must report that it did nothing"
@@ -25158,7 +25160,7 @@ async fn test_stage_before_override_reaches_unstaged_diff_keeps_index(
         .update(cx, |project, cx| {
             project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
         })
-        .unwrap();
+        .detach();
     cx.run_until_parked();
     assert_eq!(
         settled_statuses,
@@ -25235,7 +25237,7 @@ async fn test_stage_with_language_scoped_whitespace_setting(cx: &mut gpui::TestA
         .update(cx, |project, cx| {
             project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
         })
-        .unwrap();
+        .detach();
     cx.run_until_parked();
     let index_after = index_text_of(&fs, "data.json");
     assert_eq!(modes.0, buffer_diff::WhitespaceDiffMode::IgnoreWhitespace);

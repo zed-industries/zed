@@ -70,25 +70,27 @@ pub trait DiffOperations {
     fn supports_staging(&self) -> bool;
     fn supports_unstaging(&self) -> bool;
     fn supports_restore(&self) -> bool;
-    /// An error means nothing was staged.
+    /// Resolves once the change is written. An error means the hunks were not
+    /// staged.
     fn stage(
         &self,
         _diff: Entity<BufferDiff>,
         _buffer: Option<Entity<language::Buffer>>,
         _hunks: Vec<DiffHunkSelection>,
         _cx: &mut App,
-    ) -> anyhow::Result<()> {
-        Ok(())
+    ) -> Task<anyhow::Result<()>> {
+        Task::ready(Ok(()))
     }
-    /// An error means nothing was unstaged.
+    /// Resolves once the change is written. An error means the hunks were not
+    /// unstaged.
     fn unstage(
         &self,
         _diff: Entity<BufferDiff>,
         _buffer: Option<Entity<language::Buffer>>,
         _hunks: Vec<DiffHunkSelection>,
         _cx: &mut App,
-    ) -> anyhow::Result<()> {
-        Ok(())
+    ) -> Task<anyhow::Result<()>> {
+        Task::ready(Ok(()))
     }
 }
 

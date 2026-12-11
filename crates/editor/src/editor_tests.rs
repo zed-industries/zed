@@ -53213,9 +53213,15 @@ fn completion_menu_state(cx: &mut EditorLspTestContext) -> Vec<String> {
 /// Stage and next moves to the next hunk only when the stage was accepted: a
 /// refused stage leaves the hunk unstaged, so the cursor must stay on it.
 #[gpui::test]
-async fn test_stage_and_next_stays_on_hunk_when_stage_is_refused(cx: &mut TestAppContext) {
+async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppContext) {
+    // Stage and Next waits for Git to write the index without blocking the
+    // editor: a refused stage or a failed write leaves the cursor on the hunk,
+    // and a press made while a write is pending acts from where it moves.
+    type PendingWrites = Mutex<Vec<(Range<usize>, oneshot::Sender<anyhow::Result<()>>)>>;
+
     struct ScriptedOperations {
         accept: Arc<AtomicBool>,
+        writes: Arc<PendingWrites>,
     }
 
     impl buffer_diff::DiffOperations for ScriptedOperations {
@@ -53232,11 +53238,19 @@ async fn test_stage_and_next_stays_on_hunk_when_stage_is_refused(cx: &mut TestAp
             &self,
             _diff: Entity<BufferDiff>,
             _buffer: Option<Entity<language::Buffer>>,
-            _hunks: Vec<buffer_diff::DiffHunkSelection>,
-            _cx: &mut App,
-        ) -> anyhow::Result<()> {
-            anyhow::ensure!(self.accept.load(atomic::Ordering::SeqCst), "refused");
-            Ok(())
+            hunks: Vec<buffer_diff::DiffHunkSelection>,
+            cx: &mut App,
+        ) -> Task<anyhow::Result<()>> {
+            if !self.accept.load(atomic::Ordering::SeqCst) {
+                return Task::ready(Err(anyhow::anyhow!("refused")));
+            }
+            let (sender, receiver) = oneshot::channel();
+            let base_range = hunks
+                .first()
+                .map(|hunk| hunk.diff_base_byte_range.clone())
+                .unwrap_or_default();
+            self.writes.lock().push((base_range, sender));
+            cx.background_spawn(async move { receiver.await? })
         }
     }
 
@@ -53246,6 +53260,7 @@ async fn test_stage_and_next_stays_on_hunk_when_stage_is_refused(cx: &mut TestAp
     cx.set_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
     cx.run_until_parked();
     let accept = Arc::new(AtomicBool::new(false));
+    let writes = Arc::new(PendingWrites::default());
     cx.update_editor(|editor, _, cx| {
         let buffer_id = editor
             .buffer()
@@ -53258,16 +53273,113 @@ async fn test_stage_and_next_stays_on_hunk_when_stage_is_refused(cx: &mut TestAp
         diff.update(cx, |diff, _| {
             diff.set_operations(Arc::new(ScriptedOperations {
                 accept: accept.clone(),
+                writes: writes.clone(),
             }));
         });
     });
+    let staged_base_ranges = |writes: &PendingWrites| {
+        writes
+            .lock()
+            .iter()
+            .map(|(range, _)| range.clone())
+            .collect::<Vec<_>>()
+    };
+    let finish_write = |writes: &PendingWrites, index, result| {
+        let (_, sender) = writes.lock().remove(index);
+        sender.send(result).unwrap();
+    };
 
     cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
     cx.run_until_parked();
     cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
 
+    // Two presses while the first write is pending: the second waits.
     accept.store(true, atomic::Ordering::SeqCst);
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    assert_eq!(staged_base_ranges(&writes), [4..8]);
+
+    finish_write(&writes, 0, Ok(()));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+    assert_eq!(staged_base_ranges(&writes), [14..19]);
+
+    finish_write(&writes, 0, Err(anyhow::anyhow!("index.lock exists")));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+
+    // A press queued behind a failed write is dropped with it.
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    assert_eq!(staged_base_ranges(&writes), [14..19]);
+    finish_write(&writes, 0, Err(anyhow::anyhow!("index.lock exists")));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+    assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
+
+    // A later press after the failure runs again.
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    assert_eq!(staged_base_ranges(&writes), [14..19]);
+}
+
+#[gpui::test]
+async fn test_stage_and_next_stays_on_hunk_when_git_cannot_write_the_index(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let committed = "one\ntwo\nthree\nfour\nfive\n";
+    cx.set_head_text(committed);
+    cx.set_index_text(committed);
+    cx.set_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.run_until_parked();
+    let index_write_errors = Arc::new(Mutex::new(Vec::new()));
+    let _subscription = cx.update_editor(|editor, _, cx| {
+        let git_store = editor.project().unwrap().read(cx).git_store().clone();
+        let index_write_errors = index_write_errors.clone();
+        cx.subscribe(&git_store, move |_, _, event, _| {
+            if let project::git_store::GitStoreEvent::IndexWriteError(error) = event {
+                index_write_errors.lock().push(error.to_string());
+            }
+        })
+    });
+
+    cx.set_index_write_error(Some("index.lock exists"));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.assert_index_text(Some(committed));
+    assert_eq!(*index_write_errors.lock(), ["index.lock exists"]);
+
+    cx.set_index_write_error(None);
     cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
     cx.run_until_parked();
     cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+    cx.assert_index_text(Some("one\nTWO\nthree\nfour\nfive\n"));
+
+    cx.set_selections_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.set_index_write_error(Some("index.lock exists"));
+    cx.update_editor(|editor, window, cx| {
+        editor.unstage_and_next(&::git::UnstageAndNext, window, cx)
+    });
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.assert_index_text(Some("one\nTWO\nthree\nfour\nfive\n"));
+    assert_eq!(
+        *index_write_errors.lock(),
+        ["index.lock exists", "index.lock exists"]
+    );
+
+    cx.set_index_write_error(None);
+    cx.update_editor(|editor, window, cx| {
+        editor.unstage_and_next(&::git::UnstageAndNext, window, cx)
+    });
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+    cx.assert_index_text(Some(committed));
 }

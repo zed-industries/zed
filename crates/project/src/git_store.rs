@@ -186,6 +186,10 @@ struct BufferGitState {
     /// the operation count that prompted the write.
     hunk_staging_operation_count: usize,
     hunk_staging_operation_count_as_of_write: usize,
+    /// The newest hunk staging write and the operation count it carries. The
+    /// repository skips a queued write when a later one for the same file is
+    /// queued behind it; the skipped operation's outcome is this write's.
+    latest_index_write: Option<(usize, IndexWriteOutcome)>,
 
     head_text: Option<Arc<str>>,
     index_text: Option<Arc<str>>,
@@ -210,6 +214,8 @@ struct BufferGitState {
     last_whitespace_diff_mode: WhitespaceDiffMode,
     last_word_diff_enabled: bool,
 }
+
+type IndexWriteOutcome = Shared<oneshot::Receiver<Result<(), Arc<anyhow::Error>>>>;
 
 fn pending_hunks(
     hunks: &[DiffHunk],
@@ -568,24 +574,27 @@ impl DiffOperations for GitDiffOperations {
         buffer: Option<Entity<Buffer>>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut App,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         self.project
-            .update(cx, |project, cx| match self.kind {
-                DiffKind::Unstaged => {
-                    let buffer = buffer.context("unstaged diff has no worktree buffer")?;
-                    project.stage_hunk_selections(buffer, diff, hunk_selections, cx)
-                }
-                DiffKind::Uncommitted => {
-                    let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
-                    let secondary_diff = diff
-                        .read(cx)
-                        .secondary_diff()
-                        .context("diff has no unstaged secondary")?;
-                    project.stage_hunk_selections(buffer, secondary_diff, hunk_selections, cx)
-                }
-                _ => Ok(()),
+            .update(cx, |project, cx| {
+                anyhow::Ok(match self.kind {
+                    DiffKind::Unstaged => {
+                        let buffer = buffer.context("unstaged diff has no worktree buffer")?;
+                        project.stage_hunk_selections(buffer, diff, hunk_selections, cx)
+                    }
+                    DiffKind::Uncommitted => {
+                        let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
+                        let secondary_diff = diff
+                            .read(cx)
+                            .secondary_diff()
+                            .context("diff has no unstaged secondary")?;
+                        project.stage_hunk_selections(buffer, secondary_diff, hunk_selections, cx)
+                    }
+                    _ => Task::ready(Ok(())),
+                })
             })
             .and_then(|result| result)
+            .unwrap_or_else(|error| Task::ready(Err(error)))
     }
 
     fn unstage(
@@ -594,19 +603,27 @@ impl DiffOperations for GitDiffOperations {
         buffer: Option<Entity<Buffer>>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut App,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         self.project
-            .update(cx, |project, cx| match self.kind {
-                DiffKind::Staged => {
-                    project.unstage_staged_hunk_selections(diff, hunk_selections, cx)
-                }
-                DiffKind::Uncommitted => {
-                    let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
-                    project.unstage_uncommitted_hunk_selections(buffer, diff, hunk_selections, cx)
-                }
-                _ => Ok(()),
+            .update(cx, |project, cx| {
+                anyhow::Ok(match self.kind {
+                    DiffKind::Staged => {
+                        project.unstage_staged_hunk_selections(diff, hunk_selections, cx)
+                    }
+                    DiffKind::Uncommitted => {
+                        let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
+                        project.unstage_uncommitted_hunk_selections(
+                            buffer,
+                            diff,
+                            hunk_selections,
+                            cx,
+                        )
+                    }
+                    _ => Task::ready(Ok(())),
+                })
             })
             .and_then(|result| result)
+            .unwrap_or_else(|error| Task::ready(Err(error)))
     }
 }
 
@@ -1676,7 +1693,7 @@ impl GitStore {
         unstaged_diff: Entity<BufferDiff>,
         worktree_ranges: Vec<Range<Anchor>>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         let selections = worktree_ranges
             .into_iter()
             .map(|buffer_range| DiffHunkSelection {
@@ -1688,16 +1705,33 @@ impl GitStore {
         self.stage_hunk_selections(buffer, unstaged_diff, selections, cx)
     }
 
+    /// Resolves once Git has written the index. An error means the hunks were
+    /// not staged.
     pub fn stage_hunk_selections(
         &mut self,
         buffer: Entity<Buffer>,
         unstaged_diff: Entity<BufferDiff>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         if hunk_selections.is_empty() {
-            return Ok(());
+            return Task::ready(Ok(()));
         }
+        match self.set_pending_stage(buffer, unstaged_diff, hunk_selections, cx) {
+            Ok(buffer_id) => self.write_optimistic_index(buffer_id, cx),
+            Err(error) => Task::ready(Err(error)),
+        }
+    }
+
+    /// Marks the selected hunks as staging and records the index edits that
+    /// stage them, returning the buffer whose index text to write.
+    fn set_pending_stage(
+        &mut self,
+        buffer: Entity<Buffer>,
+        unstaged_diff: Entity<BufferDiff>,
+        hunk_selections: Vec<DiffHunkSelection>,
+        cx: &mut Context<Self>,
+    ) -> Result<BufferId> {
         let buffer_snapshot = buffer.read(cx).snapshot();
         let buffer_id = buffer_snapshot.remote_id();
         let file_exists = buffer_snapshot
@@ -1869,9 +1903,7 @@ impl GitStore {
         unstaged_diff.update(cx, |diff, cx| {
             diff.set_pending_hunks(&unstaged_pending, &buffer_snapshot, cx);
         });
-
-        self.write_optimistic_index(buffer_id, cx);
-        Ok(())
+        Ok(buffer_id)
     }
 
     /// Unstages the worktree changes covered by `worktree_ranges`, acting on the
@@ -1884,7 +1916,7 @@ impl GitStore {
         uncommitted_diff: Entity<BufferDiff>,
         worktree_ranges: Vec<Range<Anchor>>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         let selections = worktree_ranges
             .into_iter()
             .map(|buffer_range| DiffHunkSelection {
@@ -1896,16 +1928,33 @@ impl GitStore {
         self.unstage_uncommitted_hunk_selections(buffer, uncommitted_diff, selections, cx)
     }
 
+    /// Resolves once Git has written the index. An error means the hunks were
+    /// not unstaged.
     pub fn unstage_uncommitted_hunk_selections(
         &mut self,
         buffer: Entity<Buffer>,
         uncommitted_diff: Entity<BufferDiff>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         if hunk_selections.is_empty() {
-            return Ok(());
+            return Task::ready(Ok(()));
         }
+        match self.set_pending_uncommitted_unstage(buffer, uncommitted_diff, hunk_selections, cx) {
+            Ok(buffer_id) => self.write_optimistic_index(buffer_id, cx),
+            Err(error) => Task::ready(Err(error)),
+        }
+    }
+
+    /// Marks the selected uncommitted hunks as unstaging and records the index
+    /// edits that unstage them, returning the buffer whose index text to write.
+    fn set_pending_uncommitted_unstage(
+        &mut self,
+        buffer: Entity<Buffer>,
+        uncommitted_diff: Entity<BufferDiff>,
+        hunk_selections: Vec<DiffHunkSelection>,
+        cx: &mut Context<Self>,
+    ) -> Result<BufferId> {
         let buffer_snapshot = buffer.read(cx).snapshot();
         let buffer_id = buffer_snapshot.remote_id();
         let file_exists = buffer_snapshot
@@ -1988,9 +2037,7 @@ impl GitStore {
         uncommitted_diff.update(cx, |diff, cx| {
             diff.set_pending_hunks(&pending, &buffer_snapshot, cx);
         });
-
-        self.write_optimistic_index(buffer_id, cx);
-        Ok(())
+        Ok(buffer_id)
     }
 
     /// Unstages staged (HEAD-vs-index) hunks covered by `index_ranges` (in the
@@ -2003,7 +2050,7 @@ impl GitStore {
         staged_diff: Entity<BufferDiff>,
         index_ranges: Vec<Range<Anchor>>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         let selections = index_ranges
             .into_iter()
             .map(|buffer_range| DiffHunkSelection {
@@ -2015,15 +2062,31 @@ impl GitStore {
         self.unstage_staged_hunk_selections(staged_diff, selections, cx)
     }
 
+    /// Resolves once Git has written the index. An error means the hunks were
+    /// not unstaged.
     pub fn unstage_staged_hunk_selections(
         &mut self,
         staged_diff: Entity<BufferDiff>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut Context<Self>,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         if hunk_selections.is_empty() {
-            return Ok(());
+            return Task::ready(Ok(()));
         }
+        match self.set_pending_staged_unstage(staged_diff, hunk_selections, cx) {
+            Ok(buffer_id) => self.write_optimistic_index(buffer_id, cx),
+            Err(error) => Task::ready(Err(error)),
+        }
+    }
+
+    /// Marks the selected staged hunks as unstaging and records the index
+    /// edits that unstage them, returning the buffer whose index text to write.
+    fn set_pending_staged_unstage(
+        &mut self,
+        staged_diff: Entity<BufferDiff>,
+        hunk_selections: Vec<DiffHunkSelection>,
+        cx: &mut Context<Self>,
+    ) -> Result<BufferId> {
         let index_buffer_id = staged_diff.read(cx).buffer_id;
         let buffer_id = *self
             .buffer_ids_by_index_text_buffer_id
@@ -2096,9 +2159,7 @@ impl GitStore {
         staged_diff.update(cx, |diff, cx| {
             diff.set_pending_hunks(&pending, &index_snapshot, cx);
         });
-
-        self.write_optimistic_index(buffer_id, cx);
-        Ok(())
+        Ok(buffer_id)
     }
 
     fn recalculate_diffs_on_settings_change(&mut self, cx: &mut Context<Self>) {
@@ -2138,16 +2199,20 @@ impl GitStore {
     }
 
     /// Derives the desired index text from the buffer's optimistic patch and
-    /// schedules the write.
-    fn write_optimistic_index(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
+    /// writes it, resolving once Git has written it.
+    fn write_optimistic_index(
+        &mut self,
+        buffer_id: BufferId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         let Some(diff_state) = self.diffs.get(&buffer_id) else {
-            return;
+            return Task::ready(Err(anyhow!("failed to find git state for buffer")));
         };
         let new_index_text = diff_state
             .read(cx)
             .pending_index_text(cx)
             .map(|rope| rope.to_string());
-        self.write_index_text_for_buffer_id(buffer_id, new_index_text, cx);
+        self.write_index_text_for_buffer_id(buffer_id, new_index_text, cx)
     }
 
     pub fn open_diff_since(
@@ -3603,21 +3668,25 @@ impl GitStore {
         }
     }
 
+    /// Writes `new_index_text` for the buffer's file, resolving once Git has
+    /// written it. A failed write clears the buffer's pending staging state and
+    /// reports `GitStoreEvent::IndexWriteError` whether or not the returned task
+    /// is awaited.
     fn write_index_text_for_buffer_id(
         &mut self,
         buffer_id: BufferId,
         new_index_text: Option<String>,
         cx: &mut Context<Self>,
-    ) {
-        let Some(diff_state) = self.diffs.get(&buffer_id) else {
-            return;
+    ) -> Task<Result<()>> {
+        let Some(diff_state) = self.diffs.get(&buffer_id).cloned() else {
+            return Task::ready(Err(anyhow!("failed to find git state for buffer")));
         };
         let hunk_staging_operation_count = diff_state.update(cx, |diff_state, _| {
             diff_state.hunk_staging_operation_count += 1;
             diff_state.hunk_staging_operation_count
         });
         let Some((repo, path)) = self.repository_and_path_for_buffer_id(buffer_id, cx) else {
-            return;
+            return Task::ready(Err(anyhow!("buffer is not in a git repository")));
         };
         let (encoding, has_bom) = self
             .buffer_store
@@ -3639,20 +3708,62 @@ impl GitStore {
                 cx,
             )
         });
+        let (outcome_sender, outcome_receiver) = oneshot::channel();
+        let outcome: IndexWriteOutcome = outcome_receiver.shared();
+        diff_state.update(cx, |diff_state, _| {
+            diff_state.latest_index_write = Some((hunk_staging_operation_count, outcome.clone()));
+        });
         cx.spawn(async move |this, cx| {
-            if let Ok(Err(error)) = cx.background_spawn(recv).await {
-                this.update(cx, |this, cx| {
-                    if let Some(diff_state) = this.diffs.get(&buffer_id).cloned() {
-                        diff_state.update(cx, |diff_state, cx| {
-                            diff_state.clear_pending_index_edits_and_hunks(cx);
-                        });
-                    }
-                    cx.emit(GitStoreEvent::IndexWriteError(error));
-                })
-                .ok();
-            }
+            let error = match cx.background_spawn(recv).await {
+                Ok(Ok(())) => {
+                    outcome_sender.send(Ok(())).ok();
+                    return;
+                }
+                Ok(Err(error)) => error,
+                Err(Canceled) => {
+                    let later_write = this
+                        .read_with(cx, |this, cx| {
+                            let (count, outcome) = this
+                                .diffs
+                                .get(&buffer_id)?
+                                .read(cx)
+                                .latest_index_write
+                                .clone()?;
+                            (count > hunk_staging_operation_count).then_some(outcome)
+                        })
+                        .ok()
+                        .flatten();
+                    let outcome = match later_write {
+                        Some(later_write) => later_write.await.unwrap_or_else(|_| {
+                            Err(Arc::new(anyhow!("the later index write was dropped")))
+                        }),
+                        None => Err(Arc::new(anyhow!(
+                            "another change to the file replaced the index write"
+                        ))),
+                    };
+                    outcome_sender.send(outcome).ok();
+                    return;
+                }
+            };
+            let message = format!("{error:#}");
+            this.update(cx, |this, cx| {
+                if let Some(diff_state) = this.diffs.get(&buffer_id).cloned() {
+                    diff_state.update(cx, |diff_state, cx| {
+                        diff_state.clear_pending_index_edits_and_hunks(cx);
+                    });
+                }
+                cx.emit(GitStoreEvent::IndexWriteError(error));
+            })
+            .ok();
+            outcome_sender.send(Err(Arc::new(anyhow!(message)))).ok();
         })
         .detach();
+        cx.background_spawn(async move {
+            match outcome.await {
+                Ok(result) => result.map_err(|error| anyhow!("{error:#}")),
+                Err(Canceled) => Err(anyhow!("the index write was dropped")),
+            }
+        })
     }
 
     fn local_worktree_git_repos_changed(
@@ -5766,6 +5877,7 @@ impl BufferGitState {
             recalculating_tx: postage::watch::channel_with(false).0,
             hunk_staging_operation_count: 0,
             hunk_staging_operation_count_as_of_write: 0,
+            latest_index_write: None,
             head_text: Default::default(),
             index_text: Default::default(),
             pending_index_edits: Some(Vec::new()),
@@ -13672,11 +13784,13 @@ mod tests {
             cx.run_until_parked();
             if fail_index_write {
                 git_store.update(cx, |git_store, cx| {
-                    git_store.write_index_text_for_buffer_id(
-                        buffer.read(cx).remote_id(),
-                        Some("latest\nextra\nthird\n".to_owned()),
-                        cx,
-                    );
+                    git_store
+                        .write_index_text_for_buffer_id(
+                            buffer.read(cx).remote_id(),
+                            Some("latest\nextra\nthird\n".to_owned()),
+                            cx,
+                        )
+                        .detach();
                 });
             }
             release_sender.send(()).expect("release job queue");
