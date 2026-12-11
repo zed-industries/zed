@@ -1165,6 +1165,7 @@ impl ProjectPanel {
             let file_name = Path::new(entry_file_name(entry, worktree.root_name()));
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
+            let is_gitignore = is_gitignore_file(entry, worktree);
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
 
             let settings = ProjectPanelSettings::get_global(cx);
@@ -1270,7 +1271,12 @@ impl ProjectPanel {
                                             Box::new(git::RestoreFile { skip_prompt: false }),
                                         )
                                     })
-                                    .action("Add to .gitignore", Box::new(git::AddToGitignore))
+                                    .when(!is_gitignore, |menu| {
+                                        menu.action(
+                                            "Add to .gitignore",
+                                            Box::new(git::AddToGitignore),
+                                        )
+                                    })
                                     .action(
                                         "Add to .git/info/exclude",
                                         Box::new(git::AddToGitInfoExclude),
@@ -2749,8 +2755,11 @@ impl ProjectPanel {
     ) {
         maybe!({
             let selection = self.selection?;
-            let (_, entry) = self.selected_sub_entry(cx)?;
+            let (worktree, entry) = self.selected_sub_entry(cx)?;
             let is_dir = entry.is_dir();
+            if is_gitignore_file(entry, worktree.read(cx)) {
+                return None;
+            }
             let project = self.project.read(cx);
 
             let project_path = project.path_for_entry(selection.entry_id, cx)?;
@@ -7559,6 +7568,20 @@ fn entry_file_name<'a>(entry: &'a Entry, root_name: &'a RelPath) -> &'a str {
         .path
         .file_name()
         .unwrap_or_else(|| root_name.as_unix_str())
+}
+
+fn is_gitignore_file(entry: &Entry, worktree: &Worktree) -> bool {
+    let is_case_sensitive = worktree
+        .as_local()
+        .is_none_or(|local_worktree| local_worktree.fs_is_case_sensitive());
+    let file_name = entry_file_name(entry, worktree.root_name());
+
+    !entry.is_dir()
+        && if is_case_sensitive {
+            file_name == git::GITIGNORE
+        } else {
+            file_name.eq_ignore_ascii_case(git::GITIGNORE)
+        }
 }
 
 fn is_entry_shown(entry: &Entry, hide_gitignore: bool, hide_hidden: bool) -> bool {

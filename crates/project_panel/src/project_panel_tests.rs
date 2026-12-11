@@ -13309,6 +13309,162 @@ impl Render for TestProjectItemView {
     }
 }
 
+async fn add_to_gitignore_and_read(
+    fs: &Arc<FakeFs>,
+    worktree_path: &str,
+    selected_path: &str,
+    gitignore_path: &str,
+    cx: &mut gpui::TestAppContext,
+) -> String {
+    let project = Project::test(fs.clone(), [worktree_path.as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    select_path(&panel, selected_path, cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.add_to_gitignore(&git::AddToGitignore, window, cx)
+    });
+    cx.run_until_parked();
+
+    fs.load(gitignore_path.as_ref()).await.unwrap()
+}
+
+#[gpui::test]
+async fn test_add_to_gitignore_skips_single_file_gitignore_worktree(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({ ".git": {}, ".gitignore": "target/\n" }),
+    )
+    .await;
+
+    let contents = add_to_gitignore_and_read(
+        &fs,
+        path!("/root/.gitignore"),
+        ".gitignore",
+        path!("/root/.gitignore"),
+        cx,
+    )
+    .await;
+
+    assert_eq!(contents, "target/\n");
+}
+
+#[gpui::test]
+async fn test_add_to_gitignore_allows_directory_named_gitignore(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            ".gitignore": "target/\n",
+            "cache": { ".gitignore": { "data.bin": "" } },
+        }),
+    )
+    .await;
+
+    let contents = add_to_gitignore_and_read(
+        &fs,
+        path!("/root"),
+        "root/cache/.gitignore",
+        path!("/root/.gitignore"),
+        cx,
+    )
+    .await;
+
+    assert_eq!(contents, "target/\ncache/.gitignore/\n");
+}
+
+#[gpui::test]
+async fn test_add_to_gitignore_allows_entry_ignored_by_info_exclude(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": { "info": { "exclude": "*.log\n" } },
+            ".gitignore": "",
+            "debug.log": "",
+        }),
+    )
+    .await;
+
+    let contents = add_to_gitignore_and_read(
+        &fs,
+        path!("/root"),
+        "root/debug.log",
+        path!("/root/.gitignore"),
+        cx,
+    )
+    .await;
+
+    assert_eq!(contents, "debug.log\n");
+}
+
+#[gpui::test]
+async fn test_add_to_gitignore_allows_uppercase_gitignore_on_case_sensitive_fs(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.set_case_sensitive(true);
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            ".gitignore": "",
+            ".GITIGNORE": "",
+        }),
+    )
+    .await;
+
+    let contents = add_to_gitignore_and_read(
+        &fs,
+        path!("/root"),
+        "root/.GITIGNORE",
+        path!("/root/.gitignore"),
+        cx,
+    )
+    .await;
+
+    assert_eq!(contents, ".GITIGNORE\n");
+}
+
+#[gpui::test]
+async fn test_add_to_gitignore_skips_uppercase_gitignore_on_case_insensitive_fs(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.set_case_sensitive(false);
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            ".GITIGNORE": "",
+        }),
+    )
+    .await;
+
+    let contents = add_to_gitignore_and_read(
+        &fs,
+        path!("/root"),
+        "root/.GITIGNORE",
+        path!("/root/.gitignore"),
+        cx,
+    )
+    .await;
+
+    assert_eq!(contents, "");
+}
+
 #[gpui::test]
 async fn test_delete_prompt_escapes_markdown_in_file_name(cx: &mut gpui::TestAppContext) {
     init_test(cx);
