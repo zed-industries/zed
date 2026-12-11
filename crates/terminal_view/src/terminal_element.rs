@@ -1,8 +1,8 @@
 use collections::HashMap;
 use editor::{CursorLayout, EditorSettings, HighlightedRange, HighlightedRangeLine};
 use gpui::{
-    AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Element,
-    ElementId, Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
+    AbsoluteLength, AnyElement, App, Bounds, ContentMask, DispatchPhase, Element, ElementId,
+    Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
     HighlightStyle, Hitbox, Hsla, InputHandler, InteractiveElement, Interactivity, IntoElement,
     LayoutId, Length, ModifiersChangedEvent, MouseButton, MouseMoveEvent, Pixels,
     Point as GpuiPoint, StatefulInteractiveElement, StrikethroughStyle, Styled, TextRun, TextStyle,
@@ -21,15 +21,15 @@ use terminal::{
 };
 use theme::{ActiveTheme, Theme};
 use theme_settings::ThemeSettings;
+use ui::Tooltip;
 use ui::utils::ensure_minimum_contrast;
-use ui::{ParentElement, Tooltip};
 use util::ResultExt;
 use workspace::Workspace;
 
+use std::fmt::Debug;
 use std::mem;
-use std::{fmt::Debug, rc::Rc};
 
-use crate::{BlockContext, BlockProperties, ContentMode, TerminalMode, TerminalView};
+use crate::{ContentMode, TerminalMode, TerminalView};
 
 /// The information generated during layout that is necessary for painting.
 pub struct LayoutState {
@@ -44,7 +44,6 @@ pub struct LayoutState {
     dimensions: TerminalBounds,
     display_offset: usize,
     hyperlink_tooltip: Option<AnyElement>,
-    block_below_cursor_element: Option<AnyElement>,
     base_text_style: TextStyle,
     content_mode: ContentMode,
 }
@@ -400,7 +399,6 @@ pub struct TerminalElement {
     cursor_visible: bool,
     interactivity: Interactivity,
     mode: TerminalMode,
-    block_below_cursor: Option<Rc<BlockProperties>>,
 }
 
 impl InteractiveElement for TerminalElement {
@@ -419,7 +417,6 @@ impl TerminalElement {
         focus: FocusHandle,
         focused: bool,
         cursor_visible: bool,
-        block_below_cursor: Option<Rc<BlockProperties>>,
         mode: TerminalMode,
     ) -> TerminalElement {
         TerminalElement {
@@ -429,7 +426,6 @@ impl TerminalElement {
             focused,
             focus: focus.clone(),
             cursor_visible,
-            block_below_cursor,
             mode,
             interactivity: Default::default(),
         }
@@ -964,24 +960,16 @@ impl TerminalElement {
     ) {
         let focus = self.focus.clone();
         let terminal = self.terminal.clone();
-        let terminal_view = self.terminal_view.clone();
 
         self.interactivity.on_mouse_down(MouseButton::Left, {
             let terminal = terminal.clone();
             let focus = focus.clone();
-            let terminal_view = terminal_view.clone();
 
             move |e, window, cx| {
                 window.focus(&focus, cx);
 
-                let view = terminal_view.read(cx);
-                let scroll_top = view.scroll_top;
                 terminal.update(cx, |terminal, cx| {
-                    let mut adjusted_event = e.clone();
-                    if scroll_top > Pixels::ZERO {
-                        adjusted_event.position.y += scroll_top;
-                    }
-                    terminal.mouse_down(&adjusted_event, mouse_input_mode, cx);
+                    terminal.mouse_down(e, mouse_input_mode, cx);
                     cx.notify();
                 })
             }
@@ -999,19 +987,9 @@ impl TerminalElement {
                 if e.pressed_button.is_some() && !cx.has_active_drag() && focus.is_focused(window) {
                     let hovered = hitbox.is_hovered(window);
 
-                    let scroll_top = terminal_view.read(cx).scroll_top;
                     terminal.update(cx, |terminal, cx| {
                         if terminal.selection_started() || hovered {
-                            let mut adjusted_event = e.clone();
-                            if scroll_top > Pixels::ZERO {
-                                adjusted_event.position.y += scroll_top;
-                            }
-                            terminal.mouse_drag(
-                                &adjusted_event,
-                                hitbox.bounds,
-                                mouse_input_mode,
-                                cx,
-                            );
+                            terminal.mouse_drag(e, hitbox.bounds, mouse_input_mode, cx);
                             cx.notify();
                         }
                     })
@@ -1092,26 +1070,6 @@ impl TerminalElement {
             });
         }
     }
-
-    fn rem_size(&self, cx: &mut App) -> Option<Pixels> {
-        let settings = ThemeSettings::get_global(cx);
-        let buffer_font_size = settings.buffer_font_size(cx);
-        let rem_size_scale = {
-            // Our default UI font size is 14px on a 16px base scale.
-            // This means the default UI font size is 0.875rems.
-            let default_font_size_scale = 14. / ui::BASE_REM_SIZE_IN_PX;
-
-            // We then determine the delta between a single rem and the default font
-            // size scale.
-            let default_font_size_delta = 1. - default_font_size_scale;
-
-            // Finally, we add this delta to 1rem to get the scale factor that
-            // should be used to scale up the UI.
-            1. + default_font_size_delta
-        };
-
-        Some(buffer_font_size * rem_size_scale)
-    }
 }
 
 impl Element for TerminalElement {
@@ -1183,7 +1141,6 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let rem_size = self.rem_size(cx);
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -1373,9 +1330,8 @@ impl Element for TerminalElement {
                     }
                 });
 
-                let scroll_top = self.terminal_view.read(cx).scroll_top;
                 let hyperlink_tooltip = hover_tooltip.map(|hover_tooltip| {
-                    let offset = dimensions.bounds.origin - point(px(0.), scroll_top);
+                    let offset = dimensions.bounds.origin;
                     let mut element = div()
                         .size_full()
                         .id("terminal-element")
@@ -1537,38 +1493,6 @@ impl Element for TerminalElement {
                     })
                 };
 
-                let block_below_cursor_element = if let Some(block) = &self.block_below_cursor {
-                    let terminal = self.terminal.read(cx);
-                    if terminal.last_content.display_offset == 0 {
-                        let target_line = terminal.last_content.cursor.point.line + 1;
-                        let render = &block.render;
-                        let mut block_cx = BlockContext {
-                            window,
-                            context: cx,
-                            dimensions,
-                        };
-                        let element = render(&mut block_cx);
-                        let mut element = div().occlude().child(element).into_any_element();
-                        let available_space = size(
-                            AvailableSpace::Definite(dimensions.width() + gutter),
-                            AvailableSpace::Definite(
-                                block.height as f32 * dimensions.line_height(),
-                            ),
-                        );
-                        let origin = GpuiPoint::new(bounds.origin.x, dimensions.bounds.origin.y)
-                            + point(px(0.), target_line as f32 * dimensions.line_height())
-                            - point(px(0.), scroll_top);
-                        window.with_rem_size(rem_size, |window| {
-                            element.prepaint_as_root(origin, available_space, window, cx);
-                        });
-                        Some(element)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
                 LayoutState {
                     hitbox,
                     batched_text_runs,
@@ -1581,7 +1505,6 @@ impl Element for TerminalElement {
                     relative_highlighted_ranges,
                     display_offset,
                     hyperlink_tooltip,
-                    block_below_cursor_element,
                     base_text_style: text_style,
                     content_mode,
                 }
@@ -1602,10 +1525,9 @@ impl Element for TerminalElement {
         let paint_start = Instant::now();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let terminal_view = self.terminal_view.read(cx);
-            let scroll_top = terminal_view.scroll_top;
             let mouse_input_mode = terminal_view.mouse_input_mode();
 
-            let origin = layout.dimensions.bounds.origin - GpuiPoint::new(px(0.), scroll_top);
+            let origin = layout.dimensions.bounds.origin;
             let scale_factor = window.scale_factor();
             let snap_px = |value: Pixels| {
                 Pixels::from((f32::from(value) * scale_factor).floor() / scale_factor)
@@ -1640,7 +1562,6 @@ impl Element for TerminalElement {
 
             let original_cursor = layout.cursor.take();
             let hyperlink_tooltip = layout.hyperlink_tooltip.take();
-            let block_below_cursor_element = layout.block_below_cursor_element.take();
             self.interactivity.paint(
                 global_id,
                 inspector_id,
@@ -1753,10 +1674,6 @@ impl Element for TerminalElement {
                         && let Some(mut cursor) = original_cursor
                     {
                         cursor.paint(origin, window, cx);
-                    }
-
-                    if let Some(mut element) = block_below_cursor_element {
-                        element.paint(window, cx);
                     }
 
                     if let Some(mut element) = hyperlink_tooltip {
