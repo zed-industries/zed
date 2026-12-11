@@ -186,9 +186,10 @@ struct BufferGitState {
     /// the operation count that prompted the write.
     hunk_staging_operation_count: usize,
     hunk_staging_operation_count_as_of_write: usize,
-    /// The newest hunk staging write and the operation count it carries. The
-    /// repository skips a queued write when a later one for the same file is
-    /// queued behind it; the skipped operation's outcome is this write's.
+    /// The newest hunk staging write and the operation count it carries. Every
+    /// write carries all of the file's pending edits, so an earlier write the
+    /// repository skipped for a later one, or that failed with a later one
+    /// still to run, takes this write's outcome.
     latest_index_write: Option<(usize, IndexWriteOutcome)>,
 
     head_text: Option<Arc<str>>,
@@ -3670,9 +3671,11 @@ impl GitStore {
     }
 
     /// Writes `new_index_text` for the buffer's file, resolving once Git has
-    /// written it. A failed write clears the buffer's pending staging state and
-    /// reports `GitStoreEvent::IndexWriteError` whether or not the returned task
-    /// is awaited.
+    /// written it. Each write carries every pending edit of the file, so when a
+    /// later write of the file is already queued, this write's outcome is that
+    /// one's. Otherwise a failed write clears the buffer's pending staging state
+    /// and reports `GitStoreEvent::IndexWriteError` whether or not the returned
+    /// task is awaited.
     fn write_index_text_for_buffer_id(
         &mut self,
         buffer_id: BufferId,
@@ -3720,31 +3723,39 @@ impl GitStore {
                     outcome_sender.send(Ok(())).ok();
                     return;
                 }
-                Ok(Err(error)) => error,
-                Err(Canceled) => {
-                    let later_write = this
-                        .read_with(cx, |this, cx| {
-                            let (count, outcome) = this
-                                .diffs
-                                .get(&buffer_id)?
-                                .read(cx)
-                                .latest_index_write
-                                .clone()?;
-                            (count > hunk_staging_operation_count).then_some(outcome)
-                        })
-                        .ok()
-                        .flatten();
-                    let outcome = match later_write {
-                        Some(later_write) => later_write.await.unwrap_or_else(|_| {
-                            Err(Arc::new(anyhow!("the later index write was dropped")))
-                        }),
-                        None => Err(Arc::new(anyhow!(
-                            "another change to the file replaced the index write"
-                        ))),
-                    };
-                    outcome_sender.send(outcome).ok();
-                    return;
-                }
+                Ok(Err(error)) => Some(error),
+                Err(Canceled) => None,
+            };
+            // Whether Git skipped this write for the later one or this write
+            // failed with the later one still to run, the later one carries
+            // this write's edits, so rolling them back here would drop edits
+            // made since.
+            let later_write = this
+                .read_with(cx, |this, cx| {
+                    let (count, outcome) = this
+                        .diffs
+                        .get(&buffer_id)?
+                        .read(cx)
+                        .latest_index_write
+                        .clone()?;
+                    (count > hunk_staging_operation_count).then_some(outcome)
+                })
+                .ok()
+                .flatten();
+            if let Some(later_write) = later_write {
+                let outcome = later_write.await.unwrap_or_else(|_| {
+                    Err(Arc::new(anyhow!("the later index write was dropped")))
+                });
+                outcome_sender.send(outcome).ok();
+                return;
+            }
+            let Some(error) = error else {
+                outcome_sender
+                    .send(Err(Arc::new(anyhow!(
+                        "another change to the file replaced the index write"
+                    ))))
+                    .ok();
+                return;
             };
             let message = format!("{error:#}");
             this.update(cx, |this, cx| {
