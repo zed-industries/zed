@@ -1006,12 +1006,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn go_to_next_hunk(
-        &mut self,
-        _: &GoToHunk,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn go_to_next_hunk(&mut self, _: &GoToHunk, window: &mut Window, cx: &mut Context<Self>) {
         let snapshot = self.snapshot(window, cx);
         let selection = self.selections.newest::<Point>(&self.display_snapshot(cx));
         self.go_to_hunk_before_or_after_position(

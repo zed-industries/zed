@@ -379,9 +379,7 @@ impl DiffMultibuffer {
                 stage,
                 move |editor, window, cx| {
                     if move_to_next {
-                        editor
-                            .focus_handle(cx)
-                            .dispatch_action(&GoToHunk, window, cx);
+                        editor.go_to_next_hunk(&GoToHunk, window, cx);
                     }
                 },
                 window,

@@ -783,7 +783,9 @@ impl Render for UnstagedDiffToolbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use git::repository::repo_path;
     use gpui::TestAppContext;
+    use language::Point;
     use project::FakeFs;
     use serde_json::json;
     use settings::{DiffViewStyle, SettingsStore};
@@ -928,6 +930,96 @@ mod tests {
         assert_eq!(
             String::from_utf8(fs.read_file_sync("/project/whitespace_only.rs").unwrap()).unwrap(),
             "  fn space_only() {}  \n"
+        );
+    }
+
+    /// The toolbar's Stage button with no selection is Stage and Next: it
+    /// stages the hunk under the cursor and, once Git has written it, moves
+    /// to the start of the next hunk.
+    #[gpui::test]
+    async fn test_toolbar_stage_moves_to_the_next_hunk_after_the_write(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "one\nTWO\nthree\nFOUR\nfive\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("file.txt", "one\ntwo\nthree\nfour\nfive\n".into())],
+        );
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let unstaged_diff = cx.new_window_entity(|window, cx| {
+            UnstagedDiff::new(
+                project_test_project(&workspace, cx),
+                workspace.clone(),
+                window,
+                cx,
+            )
+        });
+        let toolbar = workspace.update(cx, |workspace, cx| {
+            cx.new(|cx| UnstagedDiffToolbar::new(workspace, cx))
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(
+                Box::new(unstaged_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            let active_item = workspace.active_item(cx);
+            toolbar.update(cx, |toolbar, cx| {
+                toolbar.set_active_pane_item(active_item.as_deref(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let editor = unstaged_diff.read_with(cx, |diff, cx| {
+            diff.diff.read(cx).editor().read(cx).rhs_editor().clone()
+        });
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(1, 0)..Point::new(1, 0)]);
+                });
+            });
+            toolbar.update(cx, |toolbar, cx| {
+                toolbar.stage_selected_unstaged_hunks(true, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let index = fs
+            .with_git_state(Path::new(path!("/project/.git")), false, |state| {
+                state.index_contents.get(&repo_path("file.txt")).cloned()
+            })
+            .unwrap();
+        assert_eq!(
+            index.as_deref(),
+            Some(b"one\nTWO\nthree\nfour\nfive\n".as_slice())
+        );
+        editor::test::editor_test_context::assert_state_with_diff(
+            &editor,
+            cx,
+            &"
+              one
+              TWO
+              three
+            - ˇfour
+            + FOUR
+              five
+            "
+            .unindent(),
         );
     }
 
