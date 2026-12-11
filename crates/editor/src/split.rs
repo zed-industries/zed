@@ -557,7 +557,10 @@ impl RenderOnce for DiffStyleControls {
             .read(cx)
             .whitespace_diff_mode_menu
             .clone();
-        let splittable_editor = self.splittable_editor.clone();
+        // The menu's handle lives in the editor and keeps this builder and the
+        // menu it builds, so they hold the editor weakly or it is never
+        // released.
+        let splittable_editor = self.splittable_editor.downgrade();
 
         h_flex()
             .gap_1()
@@ -596,9 +599,11 @@ impl RenderOnce for DiffStyleControls {
                                     {
                                         let splittable_editor = splittable_editor.clone();
                                         move |_, cx| {
-                                            splittable_editor.update(cx, |editor, cx| {
-                                                editor.set_whitespace_diff_mode(mode, cx);
-                                            });
+                                            splittable_editor
+                                                .update(cx, |editor, cx| {
+                                                    editor.set_whitespace_diff_mode(mode, cx);
+                                                })
+                                                .ok();
                                         }
                                     },
                                 );
