@@ -5696,7 +5696,7 @@ impl Editor {
         });
     }
 
-    pub fn autoindent(&mut self, _: &AutoIndent, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn autoindent(&mut self, action: &AutoIndent, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only(cx) {
             return;
         }
@@ -5715,10 +5715,26 @@ impl Editor {
             this.buffer.update(cx, |buffer, cx| {
                 buffer.autoindent_ranges(selections, cx);
             });
-            let selections = this
-                .selections
-                .all::<MultiBufferOffset>(&this.display_snapshot(cx));
-            this.change_selections(Default::default(), window, cx, |s| s.select(selections));
+
+            let snapshot = this.display_snapshot(cx);
+            let selections = this.selections.all::<MultiBufferOffset>(&snapshot);
+            this.change_selections(Default::default(), window, cx, |s| {
+                if action.move_to_beginning_of_line {
+                    s.move_with(&mut |map, selection| {
+                        let head = selection.head();
+                        if selection.is_empty() {
+                            let beginning = movement::last_indented_line_beginning(map, head);
+                            if beginning > head {
+                                selection.collapse_to(beginning, SelectionGoal::None);
+                            }
+                        } else {
+                            selection.collapse_to(head, SelectionGoal::None);
+                        }
+                    });
+                } else {
+                    s.select(selections)
+                }
+            });
         });
     }
 
