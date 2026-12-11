@@ -70,8 +70,8 @@ use futures::{
 };
 use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use gpui::{
-    App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, PromptLevel,
-    SharedString, Subscription, Task, TaskExt, WeakEntity,
+    App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, FutureExt as _,
+    PromptLevel, SharedString, Subscription, Task, TaskExt, WeakEntity,
 };
 use http_client::HttpClient;
 use itertools::Itertools as _;
@@ -5192,6 +5192,61 @@ fn lsp_pull_cancelled_with_retrigger(error: &anyhow::Error) -> bool {
         .is_some_and(|response_error| response_error.should_retrigger())
 }
 
+async fn resolve_client_command(
+    adapter: &dyn LspAdapter,
+    command_name: &str,
+    arguments: &[Value],
+    path_style: PathStyle,
+    request_timeout: Duration,
+    background_executor: &BackgroundExecutor,
+) -> Result<Option<language::ClientCommand>> {
+    let is_extension = adapter.is_extension();
+    if is_extension && let Some(command) = builtin_client_command(command_name, arguments) {
+        return Ok(Some(command));
+    }
+
+    let hook = adapter.client_command(command_name, arguments, path_style);
+    let result = if is_extension
+        && request_timeout != Duration::ZERO
+        && request_timeout != Duration::MAX
+    {
+        hook.with_timeout(request_timeout, background_executor)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "timed out resolving client command '{command_name}' for {} after {request_timeout:?}",
+                    adapter.name()
+                )
+            })?
+    } else {
+        hook.await
+    };
+    let command = result.with_context(|| {
+        format!(
+            "failed to resolve client command '{command_name}' for {}",
+            adapter.name()
+        )
+    })?;
+    Ok(command.or_else(|| builtin_client_command(command_name, arguments)))
+}
+
+fn builtin_client_command(
+    command_name: &str,
+    arguments: &[Value],
+) -> Option<language::ClientCommand> {
+    is_builtin_client_command(command_name)
+        .then(|| language::ClientCommand::ShowLocations(arguments.to_vec()))
+}
+
+pub(crate) fn is_builtin_client_command(command_name: &str) -> bool {
+    matches!(
+        command_name,
+        "editor.action.showReferences"
+            | "editor.action.goToLocations"
+            | "editor.action.peekLocations"
+    )
+}
+
 impl LspStore {
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_request_handler(Self::handle_lsp_query);
@@ -7030,10 +7085,22 @@ impl LspStore {
     pub fn apply_code_action(
         &self,
         buffer_handle: Entity<Buffer>,
-        mut action: CodeAction,
+        action: CodeAction,
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<ProjectTransaction>> {
+        let task =
+            self.apply_code_action_with_client_command(buffer_handle, action, push_to_history, cx);
+        cx.spawn(async move |_, _| task.await.map(|(transaction, _)| transaction))
+    }
+
+    pub fn apply_code_action_with_client_command(
+        &self,
+        buffer_handle: Entity<Buffer>,
+        mut action: CodeAction,
+        push_to_history: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(ProjectTransaction, Option<language::ClientCommand>)>> {
         if let Some((upstream_client, project_id)) = self.upstream_client() {
             let request = proto::ApplyCodeAction {
                 project_id,
@@ -7042,28 +7109,34 @@ impl LspStore {
             };
             let buffer_store = self.buffer_store();
             cx.spawn(async move |_, cx| {
-                let response = upstream_client
-                    .request(request)
-                    .await?
-                    .transaction
-                    .context("missing transaction")?;
+                let response = upstream_client.request(request).await?;
+                let client_command = response
+                    .client_command
+                    .and_then(language::ClientCommand::from_proto);
+                let response = response.transaction.context("missing transaction")?;
 
-                buffer_store
+                let transaction = buffer_store
                     .update(cx, |buffer_store, cx| {
                         buffer_store.deserialize_project_transaction(response, push_to_history, cx)
                     })
-                    .await
+                    .await?;
+
+                Ok((transaction, client_command))
             })
         } else if self.mode.is_local() {
+            let path_style = self.worktree_store.read(cx).path_style();
             let can_resolve = self.can_resolve_lsp_action_for_buffer(&buffer_handle, &action, cx);
-            let Some((_, lang_server, request_timeout)) = buffer_handle.update(cx, |buffer, cx| {
-                let request_timeout = ProjectSettings::get_global(cx)
-                    .global_lsp_settings
-                    .get_request_timeout();
-                self.language_server_for_local_buffer(buffer, action.server_id, cx)
-                    .map(|(adapter, server)| (adapter.clone(), server.clone(), request_timeout))
-            }) else {
-                return Task::ready(Ok(ProjectTransaction::default()));
+
+            let Some((adapter, lang_server, request_timeout)) =
+                buffer_handle.update(cx, |buffer, cx| {
+                    let request_timeout = ProjectSettings::get_global(cx)
+                        .global_lsp_settings
+                        .get_request_timeout();
+                    self.language_server_for_local_buffer(buffer, action.server_id, cx)
+                        .map(|(adapter, server)| (adapter.clone(), server.clone(), request_timeout))
+                })
+            else {
+                return Task::ready(Ok((ProjectTransaction::default(), None)));
             };
 
             cx.spawn(async move |this, cx| {
@@ -7075,22 +7148,44 @@ impl LspStore {
                 )
                 .await
                 .context("resolving a code action")?;
-                if let Some(edit) = action.lsp_action.edit()
+                let command = action.lsp_action.command().cloned();
+                let client_command = if let Some(command) = command.as_ref() {
+                    let arguments = command.arguments.as_deref().unwrap_or_default();
+                    resolve_client_command(
+                        adapter.adapter.as_ref(),
+                        &command.command,
+                        arguments,
+                        path_style,
+                        request_timeout,
+                        cx.background_executor(),
+                    )
+                    .await?
+                } else {
+                    None
+                };
+
+                let mut transaction = if let Some(edit) = action.lsp_action.edit()
                     && (edit.changes.is_some() || edit.document_changes.is_some())
                 {
-                    return LocalLspStore::deserialize_workspace_edit(
+                    LocalLspStore::deserialize_workspace_edit(
                         this.upgrade().context("no app present")?,
                         edit.clone(),
                         push_to_history,
                         lang_server.clone(),
                         cx,
                     )
-                    .await;
-                }
-
-                let Some(command) = action.lsp_action.command() else {
-                    return Ok(ProjectTransaction::default());
+                    .await?
+                } else {
+                    ProjectTransaction::default()
                 };
+
+                let Some(command) = command else {
+                    return Ok((transaction, None));
+                };
+
+                if let Some(client_command) = client_command {
+                    return Ok((transaction, Some(client_command)));
+                }
 
                 let server_capabilities = lang_server.capabilities();
                 let available_commands = server_capabilities
@@ -7104,7 +7199,7 @@ impl LspStore {
                         "Skipping executeCommand for {}, not listed in language server capabilities",
                         command.command
                     );
-                    return Ok(ProjectTransaction::default());
+                    return Ok((transaction, None));
                 }
 
                 let request_timeout = cx.update(|app| {
@@ -7133,13 +7228,25 @@ impl LspStore {
                     .into_response()
                     .context("execute command")?;
 
-                return this.update(cx, |this, _| {
+                let command_transaction = this.update(cx, |this, _| {
                     this.as_local_mut()
                         .unwrap()
                         .last_workspace_edits_by_language_server
                         .remove(&lang_server.server_id())
                         .unwrap_or_default()
-                });
+                })?;
+
+                for (buffer, command_buffer_transaction) in command_transaction.0 {
+                    if let Some(buffer_transaction) = transaction.0.get_mut(&buffer) {
+                        buffer_transaction
+                            .edit_ids
+                            .extend(command_buffer_transaction.edit_ids);
+                    } else {
+                        transaction.0.insert(buffer, command_buffer_transaction);
+                    }
+                }
+
+                Ok((transaction, None))
             })
         } else {
             Task::ready(Err(anyhow!("no upstream client and not local")))
@@ -11735,10 +11842,10 @@ impl LspStore {
         let apply_code_action = this.update(&mut cx, |this, cx| {
             let buffer_id = BufferId::new(envelope.payload.buffer_id)?;
             let buffer = this.buffer_store.read(cx).get_existing(buffer_id)?;
-            anyhow::Ok(this.apply_code_action(buffer, action, false, cx))
+            anyhow::Ok(this.apply_code_action_with_client_command(buffer, action, false, cx))
         })?;
 
-        let project_transaction = apply_code_action.await?;
+        let (project_transaction, client_command) = apply_code_action.await?;
         let project_transaction = this.update(&mut cx, |this, cx| {
             this.buffer_store.update(cx, |buffer_store, cx| {
                 buffer_store.serialize_project_transaction_for_peer(
@@ -11750,6 +11857,7 @@ impl LspStore {
         });
         Ok(proto::ApplyCodeActionResponse {
             transaction: Some(project_transaction),
+            client_command: client_command.map(language::ClientCommand::into_proto),
         })
     }
 
@@ -18266,6 +18374,196 @@ mod tests {
                     expected_offsets,
                 );
             });
+        }
+    }
+
+    #[gpui::test]
+    async fn reserved_client_commands_bypass_extension(executor: BackgroundExecutor) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let adapter = language::FakeLspAdapter {
+            is_extension: true,
+            client_command_handler: Some(Box::new({
+                let calls = calls.clone();
+                move |name, _| {
+                    calls.lock().push(name.to_owned());
+                    Box::pin(async { Ok(None) })
+                }
+            })),
+            ..Default::default()
+        };
+        let arguments = vec![Value::String("source".into())];
+        for name in [
+            "editor.action.showReferences",
+            "editor.action.goToLocations",
+            "editor.action.peekLocations",
+        ] {
+            let result = resolve_client_command(
+                &adapter,
+                name,
+                &arguments,
+                PathStyle::Unix,
+                Duration::from_secs(1),
+                &executor,
+            )
+            .await
+            .expect("resolve reserved command");
+            assert!(
+                matches!(result, Some(language::ClientCommand::ShowLocations(actual)) if actual == arguments)
+            );
+        }
+        let calls = calls.lock();
+        assert!(
+            calls.is_empty(),
+            "extension hook called for reserved commands: {calls:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn custom_client_command_uses_extension_result(executor: BackgroundExecutor) {
+        let adapter = language::FakeLspAdapter {
+            is_extension: true,
+            client_command_handler: Some(Box::new(|name, arguments| {
+                let result = match name {
+                    "extension.locations" => Ok(Some(language::ClientCommand::ShowLocations(
+                        arguments.to_vec(),
+                    ))),
+                    "extension.task" => Ok(Some(language::ClientCommand::ScheduleTask(
+                        task::TaskTemplate {
+                            label: "Extension task".into(),
+                            ..Default::default()
+                        },
+                    ))),
+                    _ => Ok(None),
+                };
+                Box::pin(async move { result })
+            })),
+            ..Default::default()
+        };
+        let arguments = vec![Value::String("source".into())];
+        let resolve = |name| {
+            resolve_client_command(
+                &adapter,
+                name,
+                &arguments,
+                PathStyle::Unix,
+                Duration::from_secs(1),
+                &executor,
+            )
+        };
+        assert!(matches!(
+            resolve("extension.locations").await.expect("resolve locations"),
+            Some(language::ClientCommand::ShowLocations(actual)) if actual == arguments
+        ));
+        assert!(matches!(
+            resolve("extension.task").await.expect("resolve task"),
+            Some(language::ClientCommand::ScheduleTask(task)) if task.label == "Extension task"
+        ));
+        assert!(
+            resolve("extension.decline")
+                .await
+                .expect("decline command")
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn native_client_command_has_precedence(executor: BackgroundExecutor) {
+        let adapter = language::FakeLspAdapter {
+            client_command_handler: Some(Box::new(|name, _| {
+                let handled = name == "editor.action.showReferences";
+                let failed = name == "editor.action.peekLocations";
+                Box::pin(async move {
+                    if failed {
+                        anyhow::bail!("native hook failed");
+                    }
+                    Ok(handled.then(|| {
+                        language::ClientCommand::ShowLocations(vec![Value::String("native".into())])
+                    }))
+                })
+            })),
+            ..Default::default()
+        };
+        let arguments = vec![Value::String("builtin".into())];
+        for (name, expected) in [
+            ("editor.action.showReferences", "native"),
+            ("editor.action.goToLocations", "builtin"),
+        ] {
+            let result = resolve_client_command(
+                &adapter,
+                name,
+                &arguments,
+                PathStyle::Unix,
+                Duration::from_secs(1),
+                &executor,
+            )
+            .await
+            .expect("resolve native command");
+            assert!(matches!(
+                result, Some(language::ClientCommand::ShowLocations(actual))
+                    if actual == [Value::String(expected.into())]
+            ));
+        }
+
+        let command = "editor.action.peekLocations";
+        let error = resolve_client_command(
+            &adapter,
+            command,
+            &arguments,
+            PathStyle::Unix,
+            Duration::from_secs(1),
+            &executor,
+        )
+        .await
+        .expect_err("native hook error must not fall back to a built-in");
+        let message = format!("{error:#}");
+        for expected in [adapter.name, command, "native hook failed"] {
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[gpui::test]
+    async fn extension_client_command_reports_hook_error_and_timeout(executor: BackgroundExecutor) {
+        let adapter = language::FakeLspAdapter {
+            is_extension: true,
+            client_command_handler: Some(Box::new({
+                let executor = executor.clone();
+                move |name, _| {
+                    let delayed = name == "extension.slow";
+                    let executor = executor.clone();
+                    Box::pin(async move {
+                        if delayed {
+                            executor.timer(Duration::from_secs(2)).await;
+                            Ok(None)
+                        } else {
+                            anyhow::bail!("extension hook failed");
+                        }
+                    })
+                }
+            })),
+            ..Default::default()
+        };
+        let resolve = |name, timeout| {
+            resolve_client_command(&adapter, name, &[], PathStyle::Unix, timeout, &executor)
+        };
+        for (command, cause) in [
+            ("extension.failure", "extension hook failed"),
+            ("extension.slow", "timed out"),
+        ] {
+            let error = resolve(command, Duration::from_secs(1))
+                .await
+                .expect_err("hook should fail");
+            let message = format!("{error:#}");
+            for expected in [adapter.name, command, cause] {
+                assert!(message.contains(expected), "{message}");
+            }
+        }
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            assert!(
+                resolve("extension.slow", timeout)
+                    .await
+                    .expect("timeout disabled")
+                    .is_none()
+            );
         }
     }
 

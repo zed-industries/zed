@@ -9,7 +9,7 @@ use extension::{Extension, ExtensionLanguageServerProxy, WorktreeDelegate};
 use futures::{FutureExt, future::join_all, lock::OwnedMutexGuard};
 use gpui::{App, AppContext, AsyncApp, Task};
 use language::{
-    BinaryStatus, CodeLabel, DynLspInstaller, HighlightId, Language, LanguageName,
+    BinaryStatus, ClientCommand, CodeLabel, DynLspInstaller, HighlightId, Language, LanguageName,
     LanguageServerBinaryLocations, LspAdapter, LspAdapterDelegate, Toolchain,
 };
 use lsp::{
@@ -18,7 +18,7 @@ use lsp::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use util::{ResultExt, maybe, rel_path::RelPath};
+use util::{ResultExt, maybe, paths::PathStyle, rel_path::RelPath};
 
 use crate::{LanguageServerRegistryProxy, LspAccess};
 
@@ -497,6 +497,43 @@ impl LspAdapter for ExtensionLspAdapter {
         Ok(labels_from_extension(labels, language))
     }
 
+    fn handles_client_command(&self, command_name: &str) -> bool {
+        self.extension
+            .manifest()
+            .language_servers
+            .get(&self.language_server_id)
+            .is_some_and(|server| server.handles_client_command(command_name))
+    }
+
+    async fn client_command(
+        &self,
+        command_name: &str,
+        arguments: &[serde_json::Value],
+        _path_style: PathStyle,
+    ) -> Result<Option<ClientCommand>> {
+        if !self.handles_client_command(command_name) {
+            return Ok(None);
+        }
+
+        let command = self
+            .extension
+            .language_server_client_command(
+                self.language_server_id.clone(),
+                command_name.to_string(),
+                arguments.to_vec(),
+            )
+            .await?;
+
+        Ok(command.map(|command| match command {
+            extension::ClientCommand::ShowLocations => {
+                ClientCommand::ShowLocations(arguments.to_vec())
+            }
+            extension::ClientCommand::ScheduleTask(task_template) => {
+                ClientCommand::ScheduleTask(task_template)
+            }
+        }))
+    }
+
     fn is_extension(&self) -> bool {
         true
     }
@@ -771,4 +808,136 @@ fn test_build_code_label_with_invalid_ranges() {
         &language::PLAIN_TEXT,
     );
     assert!(label.is_none());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use extension::{
+        BuildTaskTemplate, Command, Completion, ContextServerConfiguration, DebugAdapterBinary,
+        DebugRequest, DebugScenario, DebugTaskDefinition, ExtensionManifest, KeyValueStoreDelegate,
+        ProjectDelegate, StartDebuggingRequestArgumentsRequest, Symbol,
+    };
+    use gpui::EntityId;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use task::{SpawnInTerminal, ZedDebugConfig};
+
+    struct RecordingExtension {
+        manifest: Arc<ExtensionManifest>,
+        calls: Mutex<Vec<(LanguageServerName, String, Vec<Value>)>>,
+    }
+
+    macro_rules! impl_recording_extension {
+        ($(fn $method:ident($($argument:ty),*) -> $output:ty;)*) => {
+            #[async_trait]
+            impl Extension for RecordingExtension {
+                fn manifest(&self) -> Arc<ExtensionManifest> {
+                    self.manifest.clone()
+                }
+
+                fn work_dir(&self) -> Arc<Path> {
+                    Arc::from(Path::new(""))
+                }
+
+                async fn language_server_client_command(
+                    &self,
+                    server: LanguageServerName,
+                    command: String,
+                    arguments: Vec<Value>,
+                ) -> Result<Option<extension::ClientCommand>> {
+                    self.calls.lock().expect("lock hook calls").push((server, command, arguments));
+                    Ok(Some(extension::ClientCommand::ShowLocations))
+                }
+
+                $(
+                    async fn $method(&self, $(_: $argument),*) -> Result<$output> {
+                        anyhow::bail!("unexpected extension call: {}", stringify!($method))
+                    }
+                )*
+            }
+        };
+    }
+
+    impl_recording_extension! {
+        fn language_server_command(LanguageServerName, LanguageName, Arc<dyn WorktreeDelegate>, EntityId) -> Command;
+        fn language_server_initialization_options(LanguageServerName, LanguageName, Arc<dyn WorktreeDelegate>, EntityId) -> Option<String>;
+        fn language_server_workspace_configuration(LanguageServerName, Arc<dyn WorktreeDelegate>, EntityId) -> Option<String>;
+        fn language_server_initialization_options_schema(LanguageServerName, Arc<dyn WorktreeDelegate>, EntityId) -> Option<String>;
+        fn language_server_workspace_configuration_schema(LanguageServerName, Arc<dyn WorktreeDelegate>, EntityId) -> Option<String>;
+        fn language_server_additional_initialization_options(LanguageServerName, LanguageServerName, Arc<dyn WorktreeDelegate>, EntityId) -> Option<String>;
+        fn language_server_additional_workspace_configuration(LanguageServerName, LanguageServerName, Arc<dyn WorktreeDelegate>, EntityId) -> Option<String>;
+        fn labels_for_completions(LanguageServerName, Vec<Completion>) -> Vec<Option<extension::CodeLabel>>;
+        fn labels_for_symbols(LanguageServerName, Vec<Symbol>) -> Vec<Option<extension::CodeLabel>>;
+        fn context_server_command(Arc<str>, Arc<dyn ProjectDelegate>) -> Command;
+        fn context_server_configuration(Arc<str>, Arc<dyn ProjectDelegate>) -> Option<ContextServerConfiguration>;
+        fn suggest_docs_packages(Arc<str>) -> Vec<String>;
+        fn index_docs(Arc<str>, Arc<str>, Arc<dyn KeyValueStoreDelegate>) -> ();
+        fn get_dap_binary(Arc<str>, DebugTaskDefinition, Option<PathBuf>, Arc<dyn WorktreeDelegate>) -> DebugAdapterBinary;
+        fn dap_request_kind(Arc<str>, Value) -> StartDebuggingRequestArgumentsRequest;
+        fn dap_config_to_scenario(ZedDebugConfig) -> DebugScenario;
+        fn dap_locator_create_scenario(String, BuildTaskTemplate, String, String) -> Option<DebugScenario>;
+        fn run_dap_locator(String, SpawnInTerminal) -> DebugRequest;
+    }
+
+    #[test]
+    fn client_command_dispatches_only_for_the_declaring_server() {
+        let manifest = serde_json::from_value(json!({
+            "id": "test",
+            "name": "Test",
+            "version": "1.0.0",
+            "schema_version": 1,
+            "language_servers": {
+                "declaring": {"client_commands": ["example.show", "example.*"]},
+                "other": {"client_commands": ["other.show"]},
+                "empty": {"client_commands": []},
+                "omitted": {},
+            },
+        }))
+        .expect("parse manifest");
+        let extension = Arc::new(RecordingExtension {
+            manifest: Arc::new(manifest),
+            calls: Mutex::default(),
+        });
+        let adapter = |name| {
+            ExtensionLspAdapter::new(
+                extension.clone(),
+                LanguageServerName::new_static(name),
+                LanguageName::new("Test"),
+            )
+        };
+        let arguments = vec![json!("source")];
+        futures::executor::block_on(async {
+            for (server, command) in [
+                ("declaring", "example"),
+                ("declaring", "example.Show"),
+                ("declaring", "example.show.more"),
+                ("other", "example.show"),
+                ("empty", "example.show"),
+                ("omitted", "example.show"),
+                ("missing", "example.show"),
+            ] {
+                let result = adapter(server)
+                    .client_command(command, &arguments, PathStyle::Unix)
+                    .await
+                    .expect("check unlisted command");
+                assert!(result.is_none(), "dispatched {command} for {server}");
+            }
+            let result = adapter("declaring")
+                .client_command("example.show", &arguments, PathStyle::Unix)
+                .await
+                .expect("dispatch declared command");
+            assert!(matches!(
+                result, Some(ClientCommand::ShowLocations(actual)) if actual == arguments
+            ));
+        });
+        assert_eq!(
+            extension.calls.lock().expect("lock hook calls").as_slice(),
+            [(
+                LanguageServerName::new_static("declaring"),
+                "example.show".into(),
+                arguments
+            )],
+        );
+    }
 }

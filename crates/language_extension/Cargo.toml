@@ -29,5 +29,9 @@ tracing.workspace = true
 util.workspace = true
 ztracing.workspace = true
 
+[dev-dependencies]
+task.workspace = true
+util = { workspace = true, features = ["test-support"] }
+
 [package.metadata.cargo-shear]
 ignored = ["tracing"]

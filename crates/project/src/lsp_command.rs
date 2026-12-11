@@ -6,7 +6,10 @@ use crate::{
     InlayHintLabel, InlayHintLabelPart, InlayHintLabelPartTooltip, InlayHintTextEdits,
     InlayHintTooltip, Location, LocationLink, LspAction, LspPullDiagnostics, MarkupContent,
     PrepareRenameResponse, ProjectPath, ProjectTransaction, PulledDiagnostics, ResolveState,
-    lsp_store::{LanguageServerToQuery, LocalLspStore, LspDocumentLink, LspFoldingRange, LspStore},
+    lsp_store::{
+        LanguageServerToQuery, LocalLspStore, LspDocumentLink, LspFoldingRange, LspStore,
+        is_builtin_client_command,
+    },
 };
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
@@ -3765,13 +3768,20 @@ impl LspCommand for GetCodeActions {
     ) -> Result<Vec<CodeAction>> {
         let requested_kinds = self.kinds.as_ref();
 
-        let language_server = cx.update(|cx| {
-            lsp_store
-                .read(cx)
-                .language_server_for_id(server_id)
-                .with_context(|| {
-                    format!("Missing the language server that just returned a response {server_id}")
-                })
+        let (language_server, adapter) = cx.update(|cx| {
+            let lsp_store = lsp_store.read(cx);
+            let language_server =
+                lsp_store
+                    .language_server_for_id(server_id)
+                    .with_context(|| {
+                        format!(
+                            "Missing the language server that just returned a response {server_id}"
+                        )
+                    })?;
+            Ok::<_, anyhow::Error>((
+                language_server,
+                lsp_store.language_server_adapter_for_id(server_id),
+            ))
         })?;
 
         let server_capabilities = language_server.capabilities();
@@ -3780,6 +3790,13 @@ impl LspCommand for GetCodeActions {
             .as_ref()
             .map(|options| options.commands.as_slice())
             .unwrap_or_default();
+        let can_handle_command = |command: &lsp::Command| {
+            is_builtin_client_command(&command.command)
+                || adapter
+                    .as_ref()
+                    .is_some_and(|adapter| adapter.adapter.handles_client_command(&command.command))
+                || available_commands.contains(&command.command)
+        };
         Ok(actions
             .unwrap_or_default()
             .into_iter()
@@ -3787,14 +3804,14 @@ impl LspCommand for GetCodeActions {
                 let (lsp_action, resolved) = match entry {
                     lsp::CodeActionOrCommand::CodeAction(lsp_action) => {
                         if let Some(command) = lsp_action.command.as_ref()
-                            && !available_commands.contains(&command.command)
+                            && !can_handle_command(command)
                         {
                             return None;
                         }
                         (LspAction::Action(Box::new(lsp_action)), false)
                     }
                     lsp::CodeActionOrCommand::Command(command) => {
-                        if available_commands.contains(&command.command) {
+                        if can_handle_command(&command) {
                             (LspAction::Command(command), true)
                         } else {
                             return None;

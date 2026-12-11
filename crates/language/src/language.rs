@@ -304,9 +304,71 @@ pub fn lsp_to_symbol_kind(kind: lsp::SymbolKind) -> SymbolKind {
 #[derive(Debug, Clone)]
 pub enum ClientCommand {
     /// Open a location list (references panel / peek view).
-    ShowLocations,
+    ShowLocations(Vec<serde_json::Value>),
     /// Schedule a task from an LSP command's arguments.
     ScheduleTask(task::TaskTemplate),
+}
+
+impl ClientCommand {
+    pub fn into_proto(self) -> rpc::proto::ClientCommand {
+        match self {
+            Self::ShowLocations(arguments) => {
+                let arguments = match serde_json::to_string(&arguments) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        log::error!("failed to serialize client command arguments: {error}");
+                        "[]".to_string()
+                    }
+                };
+                rpc::proto::ClientCommand {
+                    variant: Some(rpc::proto::client_command::Variant::ShowLocations(
+                        rpc::proto::client_command::ShowLocations { arguments },
+                    )),
+                }
+            }
+            Self::ScheduleTask(task_template) => rpc::proto::ClientCommand {
+                variant: Some(rpc::proto::client_command::Variant::ScheduleTask(
+                    rpc::proto::TaskTemplate {
+                        label: task_template.label,
+                        command: task_template.command,
+                        args: task_template.args,
+                        env: task_template.env.into_iter().collect(),
+                        cwd: task_template.cwd,
+                    },
+                )),
+            },
+        }
+    }
+
+    pub fn from_proto(proto: rpc::proto::ClientCommand) -> Option<Self> {
+        match proto.variant {
+            Some(rpc::proto::client_command::Variant::ShowLocations(show_locations)) => {
+                let arguments = if show_locations.arguments.is_empty() {
+                    Vec::new()
+                } else {
+                    match serde_json::from_str(&show_locations.arguments) {
+                        Ok(arguments) => arguments,
+                        Err(error) => {
+                            log::error!("failed to deserialize client command arguments: {error}");
+                            return None;
+                        }
+                    }
+                };
+                Some(Self::ShowLocations(arguments))
+            }
+            Some(rpc::proto::client_command::Variant::ScheduleTask(task_template)) => {
+                Some(Self::ScheduleTask(task::TaskTemplate {
+                    label: task_template.label,
+                    command: task_template.command,
+                    args: task_template.args,
+                    env: task_template.env.into_iter().collect(),
+                    cwd: task_template.cwd,
+                    ..Default::default()
+                }))
+            }
+            None => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -688,13 +750,18 @@ pub trait LspAdapter: 'static + Send + Sync + DynLspInstaller {
         Ok(original)
     }
 
-    fn client_command(
+    /// Whether this adapter declares the command for discovery without invoking its hook.
+    fn handles_client_command(&self, _command_name: &str) -> bool {
+        false
+    }
+
+    async fn client_command(
         &self,
         _command_name: &str,
         _arguments: &[serde_json::Value],
         _path_style: PathStyle,
-    ) -> Option<ClientCommand> {
-        None
+    ) -> Result<Option<ClientCommand>> {
+        Ok(None)
     }
 
     /// Method only implemented by the default JSON language server adapter.
@@ -943,6 +1010,12 @@ pub struct LanguageScope {
 
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-support"))]
+pub type FakeClientCommandHandler = Box<
+    dyn Send + Sync + Fn(&str, &[Value]) -> LocalBoxFuture<'static, Result<Option<ClientCommand>>>,
+>;
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct FakeLspAdapter {
     pub name: &'static str,
     pub initialization_options: Option<Value>,
@@ -954,6 +1027,9 @@ pub struct FakeLspAdapter {
     pub opt_in_languages: HashSet<LanguageName>,
 
     pub capabilities: lsp::ServerCapabilities,
+    pub is_extension: bool,
+    pub client_commands: HashSet<String>,
+    pub client_command_handler: Option<FakeClientCommandHandler>,
     pub initializer: Option<Box<dyn 'static + Send + Sync + Fn(&mut lsp::FakeLanguageServer)>>,
     pub label_for_completion: Option<
         Box<
@@ -1619,6 +1695,9 @@ impl Default for FakeLspAdapter {
         Self {
             name: "the-fake-language-server",
             capabilities: lsp::LanguageServer::full_capabilities(),
+            is_extension: false,
+            client_commands: HashSet::default(),
+            client_command_handler: None,
             initializer: None,
             disk_based_diagnostics_progress_token: None,
             initialization_options: None,
@@ -1688,6 +1767,22 @@ impl LspAdapter for FakeLspAdapter {
         LanguageServerName(self.name.into())
     }
 
+    fn handles_client_command(&self, command_name: &str) -> bool {
+        self.client_commands.contains(command_name)
+    }
+
+    async fn client_command(
+        &self,
+        command_name: &str,
+        arguments: &[Value],
+        _path_style: PathStyle,
+    ) -> Result<Option<ClientCommand>> {
+        match &self.client_command_handler {
+            Some(handler) => handler(command_name, arguments).await,
+            None => Ok(None),
+        }
+    }
+
     fn disk_based_diagnostic_sources(&self) -> Vec<String> {
         self.disk_based_diagnostics_sources.clone()
     }
@@ -1750,7 +1845,7 @@ impl LspAdapter for FakeLspAdapter {
     }
 
     fn is_extension(&self) -> bool {
-        false
+        self.is_extension
     }
 }
 
@@ -1822,6 +1917,28 @@ mod tests {
     use super::*;
     use gpui::{TestAppContext, rgba};
     use pretty_assertions::assert_matches;
+
+    #[test]
+    fn client_command_schedule_task_round_trips_through_proto() {
+        let mut env = collections::HashMap::default();
+        env.insert("RUST_BACKTRACE".into(), "1".into());
+        let task_template = task::TaskTemplate {
+            label: "Run tests".into(),
+            command: "cargo".into(),
+            args: vec!["test".into()],
+            env,
+            cwd: Some("/workspace".into()),
+            ..Default::default()
+        };
+        let command = ClientCommand::ScheduleTask(task_template.clone());
+
+        let round_tripped = ClientCommand::from_proto(command.into_proto());
+
+        assert!(matches!(
+            round_tripped,
+            Some(ClientCommand::ScheduleTask(round_tripped)) if round_tripped == task_template
+        ));
+    }
 
     #[test]
     fn test_highlight_map() {
