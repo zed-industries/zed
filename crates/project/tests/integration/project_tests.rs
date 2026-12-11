@@ -10968,6 +10968,49 @@ async fn test_recreated_directory_receives_child_events(cx: &mut gpui::TestAppCo
     });
 }
 
+#[gpui::test]
+async fn test_single_file_worktree_buffer_tracks_root_deletion(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "notes.txt": "hello" }))
+        .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir/notes.txt").as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/notes.txt"), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    buffer.read_with(cx, |buffer, _| {
+        assert_matches!(
+            buffer.file().unwrap().disk_state(),
+            DiskState::Present { .. }
+        );
+    });
+
+    fs.remove_file(path!("/dir/notes.txt").as_ref(), Default::default())
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.file().unwrap().disk_state(), DiskState::Deleted);
+    });
+
+    fs.insert_file(path!("/dir/notes.txt"), b"hello again".to_vec())
+        .await;
+    cx.run_until_parked();
+    buffer.read_with(cx, |buffer, _| {
+        assert_matches!(
+            buffer.file().unwrap().disk_state(),
+            DiskState::Present { .. }
+        );
+        assert_eq!(buffer.text(), "hello again");
+    });
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_buffer_identity_across_renames(cx: &mut gpui::TestAppContext) {
     init_test(cx);
