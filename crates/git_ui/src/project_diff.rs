@@ -2956,6 +2956,120 @@ mod tests {
         });
     }
 
+    /// With every change hidden as whitespace, the diff shows an empty-state
+    /// message in place of its editor. A keyboard user must still find the
+    /// whitespace actions in the command palette, and reach Show All Changes
+    /// with Tab and press it with Enter, which leaves focus in the editor that
+    /// now shows the changes.
+    #[gpui::test]
+    async fn test_hidden_whitespace_empty_view_is_keyboard_operable(cx: &mut TestAppContext) {
+        use editor::{WhitespaceDiffModeIgnore, WhitespaceDiffModeNone};
+        use gpui::{KeyUpEvent, Keystroke};
+
+        init_test(cx);
+
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+            cx.bind_keys([gpui::KeyBinding::new("tab", menu::SelectNext, None)]);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "whitespace_only.rs": "  fn only_space() {}  \n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("whitespace_only.rs", "fn only_space() {}\n".into()),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        });
+        cx.run_until_parked();
+        cx.focus(&project_diff);
+
+        let (diff_multibuffer, editor) = project_diff.read_with(cx, |diff, cx| {
+            let editor = diff.diff.read(cx).editor().read(cx).rhs_editor().clone();
+            (diff.diff.clone(), editor)
+        });
+        let is_empty = |cx: &mut VisualTestContext| {
+            project_diff.read_with(cx, |diff, cx| diff.multibuffer(cx).read(cx).is_empty())
+        };
+        let editor_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| editor.focus_handle(cx).is_focused(window))
+        };
+        assert!(is_empty(cx));
+        let available = cx.update(|window, cx| {
+            window
+                .available_actions(cx)
+                .iter()
+                .map(|action| action.name())
+                .collect::<Vec<_>>()
+        });
+        for action in [
+            "editor::WhitespaceDiffModeNone",
+            "editor::WhitespaceDiffModeTrim",
+            "editor::WhitespaceDiffModeIgnore",
+            "editor::WhitespaceDiffModeIgnoreEmptyLines",
+            "editor::CycleWhitespaceDiffMode",
+        ] {
+            assert!(
+                available.contains(&action),
+                "{action} must stay in the command palette while changes are hidden"
+            );
+        }
+
+        cx.simulate_keystrokes("tab");
+        let root_focused = cx.update(|window, cx| {
+            diff_multibuffer
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        });
+        assert!(!root_focused, "Tab moves focus to Show All Changes");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        assert!(!is_empty(cx), "Enter on Show All Changes shows the changes");
+        assert!(editor_focused(cx), "focus lands in the editor showing them");
+
+        cx.dispatch_action(WhitespaceDiffModeIgnore);
+        cx.run_until_parked();
+        assert!(is_empty(cx));
+        cx.dispatch_action(WhitespaceDiffModeNone);
+        cx.run_until_parked();
+        assert!(
+            !is_empty(cx),
+            "the palette action works from the empty view"
+        );
+        assert!(editor_focused(cx));
+    }
+
     #[gpui::test]
     async fn test_whitespace_diff_project_diff_case_11_and_13a(cx: &mut TestAppContext) {
         use language::Point;
@@ -3737,6 +3851,126 @@ mod tests {
         );
         let d_row = row_of("D();", cx).expect("visible change on line 4");
         assert_eq!(cursor(cx).row, d_row);
+    }
+
+    /// Solo Diff renders its own empty-state message when every change is
+    /// hidden as whitespace. The whitespace actions must stay in the command
+    /// palette there, and Show All Changes must be reachable with Tab and
+    /// pressed with Enter, leaving focus in the editor that shows the change.
+    #[gpui::test]
+    async fn test_solo_diff_hidden_whitespace_empty_view_is_keyboard_operable(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{KeyUpEvent, Keystroke};
+
+        init_test(cx);
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new("tab", menu::SelectNext, None)]);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(settings::WhitespaceDiffMode::IgnoreWhitespace);
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "ws_only.rs": "    fn ws() {}  \n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("ws_only.rs", "fn ws() {}\n".into())],
+        );
+
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let entry = repository.read_with(cx, |repository, _cx| {
+            let status = repository
+                .status_for_path(&git::repository::RepoPath::from_rel_path(rel_path(
+                    "ws_only.rs",
+                )))
+                .unwrap();
+            crate::git_panel::GitStatusEntry {
+                repo_path: status.repo_path.clone(),
+                status: status.status,
+                staging: git::status::StageStatus::Unstaged,
+                diff_stat: status.diff_stat,
+            }
+        });
+        let solo = cx
+            .update(|window, cx| {
+                crate::solo_diff_view::SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        cx.focus(&solo);
+
+        let diff_stat =
+            |cx: &mut VisualTestContext| solo.read_with(cx, |view, cx| view.toolbar_diff_stat(cx));
+        let editor_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| solo.read(cx).focus_handle(cx).is_focused(window))
+        };
+        assert_eq!(diff_stat(cx), None, "the only change is hidden whitespace");
+        assert!(editor_focused(cx));
+        let available = cx.update(|window, cx| {
+            window
+                .available_actions(cx)
+                .iter()
+                .map(|action| action.name())
+                .collect::<Vec<_>>()
+        });
+        for action in [
+            "editor::WhitespaceDiffModeNone",
+            "editor::CycleWhitespaceDiffMode",
+        ] {
+            assert!(
+                available.contains(&action),
+                "{action} must stay in the command palette while changes are hidden"
+            );
+        }
+
+        cx.simulate_keystrokes("tab");
+        assert!(!editor_focused(cx), "Tab moves focus to Show All Changes");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            diff_stat(cx),
+            Some((1, 1)),
+            "Enter on Show All Changes shows the change"
+        );
+        assert!(editor_focused(cx), "focus lands in the editor showing it");
     }
 
     #[gpui::test]

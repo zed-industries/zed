@@ -946,6 +946,15 @@ impl Render for DiffMultibuffer {
         div()
             .track_focus(&self.focus_handle)
             .key_context(if is_empty { "EmptyPane" } else { "GitDiff" })
+            .when(is_empty, |el| {
+                SplittableEditor::handle_whitespace_diff_mode_actions(
+                    el,
+                    &editor,
+                    Some(self.focus_handle.clone()),
+                )
+                .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
+                .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
+            })
             .bg(cx.theme().colors().editor_background)
             .flex()
             .items_center()
@@ -985,19 +994,27 @@ impl Render for DiffMultibuffer {
                         .gap_1()
                         .child(h_flex().justify_around().child(Label::new(empty_message)))
                         .when(has_hidden_whitespace_changes, |el| {
-                            el.child(h_flex().justify_around().child(
-                                Button::new("show-all-changes", "Show All Changes").on_click({
-                                    let editor = editor.clone();
-                                    move |_, _, cx| {
-                                        editor.update(cx, |editor, cx| {
-                                            editor.set_whitespace_diff_mode(
-                                                WhitespaceDiffMode::None,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }),
-                            ))
+                            el.child(
+                                h_flex().justify_around().child(
+                                    Button::new("show-all-changes", "Show All Changes")
+                                        .tab_index(0isize)
+                                        .on_click({
+                                            let editor = editor.clone();
+                                            let focus_handle = keybinding_focus_handle.clone();
+                                            move |_, window, cx| {
+                                                // The button is not rendered once changes show; focus
+                                                // the view so it can pass focus on to the editor.
+                                                window.focus(&focus_handle, cx);
+                                                editor.update(cx, |editor, cx| {
+                                                    editor.set_whitespace_diff_mode(
+                                                        WhitespaceDiffMode::None,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                ),
+                            )
                         })
                         .when(!has_hidden_whitespace_changes, |el| {
                             el.map(|el| match remote_button {
@@ -1012,6 +1029,7 @@ impl Render for DiffMultibuffer {
                         .child(
                             h_flex().justify_around().mt_1().child(
                                 Button::new("project-diff-close-button", "Close")
+                                    .tab_index(0isize)
                                     .key_binding(KeyBinding::for_action_in(
                                         &CloseActiveItem::default(),
                                         &keybinding_focus_handle,

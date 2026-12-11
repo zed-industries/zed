@@ -1,5 +1,6 @@
 use std::{
     ops::{Range, RangeInclusive},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -8,8 +9,8 @@ use collections::HashMap;
 
 use fs::Fs;
 use gpui::{
-    Action, AnyElement, Entity, EventEmitter, Focusable, Font, Pixels, Subscription, WeakEntity,
-    actions, canvas, prelude::*,
+    Action, AnyElement, Entity, EventEmitter, FocusHandle, Focusable, Font, Pixels, Subscription,
+    WeakEntity, actions, canvas, prelude::*,
 };
 
 use language::{
@@ -558,6 +559,7 @@ impl RenderOnce for DiffStyleControls {
                     .trigger_with_tooltip(
                         IconButton::new("whitespace-diff-mode", IconName::Space)
                             .icon_size(IconSize::Small)
+                            .tab_index(0isize)
                             .when(is_filtering_whitespace, |button| {
                                 button
                                     .style(ButtonStyle::Tinted(TintColor::Accent))
@@ -1276,14 +1278,65 @@ impl SplittableEditor {
         LanguageSettings::resolve(None, None, cx).whitespace_diff_mode
     }
 
-    fn cycle_whitespace_diff_mode(
-        &mut self,
-        _: &CycleWhitespaceDiffMode,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current = self.current_whitespace_diff_mode(cx);
-        self.set_whitespace_diff_mode(DiffStyleControls::next_whitespace_diff_mode(current), cx);
+    /// Handles the whitespace diff mode actions on `element`. A view that
+    /// renders something else in place of this editor, such as an empty-state
+    /// message, registers them on that element too, or the actions vanish from
+    /// the command palette and key bindings exactly when the hidden whitespace
+    /// needs them. `refocus` is focused before the mode changes, so focus does
+    /// not stay on a control the new mode stops rendering.
+    pub fn handle_whitespace_diff_mode_actions<E: InteractiveElement>(
+        element: E,
+        editor: &Entity<Self>,
+        refocus: Option<FocusHandle>,
+    ) -> E {
+        let editor = editor.downgrade();
+        let apply = Rc::new(
+            move |mode: Option<WhitespaceDiffMode>, window: &mut Window, cx: &mut App| {
+                if let Some(refocus) = &refocus {
+                    window.focus(refocus, cx);
+                }
+                editor
+                    .update(cx, |editor, cx| {
+                        let mode = mode.unwrap_or_else(|| {
+                            DiffStyleControls::next_whitespace_diff_mode(
+                                editor.current_whitespace_diff_mode(cx),
+                            )
+                        });
+                        editor.set_whitespace_diff_mode(mode, cx);
+                    })
+                    .ok();
+            },
+        );
+        element
+            .on_action({
+                let apply = apply.clone();
+                move |_: &WhitespaceDiffModeNone, window, cx| {
+                    apply(Some(WhitespaceDiffMode::None), window, cx)
+                }
+            })
+            .on_action({
+                let apply = apply.clone();
+                move |_: &WhitespaceDiffModeTrim, window, cx| {
+                    apply(Some(WhitespaceDiffMode::TrimWhitespace), window, cx)
+                }
+            })
+            .on_action({
+                let apply = apply.clone();
+                move |_: &WhitespaceDiffModeIgnore, window, cx| {
+                    apply(Some(WhitespaceDiffMode::IgnoreWhitespace), window, cx)
+                }
+            })
+            .on_action({
+                let apply = apply.clone();
+                move |_: &WhitespaceDiffModeIgnoreEmptyLines, window, cx| {
+                    apply(
+                        Some(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+                        window,
+                        cx,
+                    )
+                }
+            })
+            .on_action(move |_: &CycleWhitespaceDiffMode, window, cx| apply(None, window, cx))
     }
 
     fn intercept_toggle_breakpoint(
@@ -2545,27 +2598,9 @@ impl Render for SplittableEditor {
         let this = cx.entity().downgrade();
         let last_width = self.last_width;
 
-        div()
+        Self::handle_whitespace_diff_mode_actions(div(), &cx.entity(), None)
             .id("splittable-editor")
             .on_action(cx.listener(Self::toggle_split))
-            .on_action(cx.listener(|this, _: &WhitespaceDiffModeNone, _, cx| {
-                this.set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
-            }))
-            .on_action(cx.listener(|this, _: &WhitespaceDiffModeTrim, _, cx| {
-                this.set_whitespace_diff_mode(WhitespaceDiffMode::TrimWhitespace, cx);
-            }))
-            .on_action(cx.listener(|this, _: &WhitespaceDiffModeIgnore, _, cx| {
-                this.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
-            }))
-            .on_action(
-                cx.listener(|this, _: &WhitespaceDiffModeIgnoreEmptyLines, _, cx| {
-                    this.set_whitespace_diff_mode(
-                        WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-                        cx,
-                    );
-                }),
-            )
-            .on_action(cx.listener(Self::cycle_whitespace_diff_mode))
             .on_action(cx.listener(Self::activate_pane_left))
             .on_action(cx.listener(Self::activate_pane_right))
             .on_action(cx.listener(Self::intercept_toggle_breakpoint))
