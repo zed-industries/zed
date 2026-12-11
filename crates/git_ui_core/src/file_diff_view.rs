@@ -183,8 +183,10 @@ impl FileDiffView {
             let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
             (settings.whitespace_diff_mode, settings.word_diff_enabled)
         };
-        let last_settings =
-            std::rc::Rc::new(std::cell::Cell::new((last_whitespace_diff_mode, last_word_diff_enabled)));
+        let last_settings = std::rc::Rc::new(std::cell::Cell::new((
+            last_whitespace_diff_mode,
+            last_word_diff_enabled,
+        )));
         cx.observe_global::<SettingsStore>(move |_, cx| {
             let file_diff_view = cx.weak_entity();
             let last_settings = last_settings.clone();
@@ -199,8 +201,7 @@ impl FileDiffView {
                     let language_name = buffer.language().map(|language| language.name());
                     let settings =
                         LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
-                    let next_settings =
-                        (settings.whitespace_diff_mode, settings.word_diff_enabled);
+                    let next_settings = (settings.whitespace_diff_mode, settings.word_diff_enabled);
                     if next_settings != last_settings.get() {
                         last_settings.set(next_settings);
                         this.buffer_changes_tx.send(()).ok();
