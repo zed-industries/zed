@@ -2195,16 +2195,45 @@ impl LocalWorktree {
         };
         let t0 = Instant::now();
         let mut refresh = self.refresh_entries_for_paths(paths);
+        let fs = self.fs.clone();
+        let root_abs_path = self.abs_path().clone();
+        let abs_path = self.absolutize(&path);
         // todo(lw): Hot foreground spawn
         cx.spawn(async move |this, cx| {
             refresh.recv().await;
             log::trace!("refreshed entry {path:?} in {:?}", t0.elapsed());
-            let new_entry = this.read_with(cx, |this, _| {
-                this.entry_for_path(&path).cloned().with_context(|| {
-                    format!("Could not find entry in worktree for {path:?} after refresh")
-                })
-            })??;
-            Ok(Some(new_entry))
+            if let Some(entry) =
+                this.read_with(cx, |this, _| this.entry_for_path(&path).cloned())?
+            {
+                return Ok(Some(entry));
+            }
+
+            // The path may name an existing entry in another Unicode normalization form.
+            let on_disk_path = fs
+                .on_disk_spelling(&abs_path)
+                .await
+                .and_then(|on_disk_path| {
+                    let relative_path = on_disk_path.strip_prefix(root_abs_path.as_ref()).ok()?;
+                    Some(
+                        RelPath::new(relative_path, PathStyle::local())
+                            .ok()?
+                            .into_arc(),
+                    )
+                });
+            if let Some(on_disk_path) = on_disk_path {
+                let mut refresh = this.read_with(cx, |this, _| {
+                    this.as_local()
+                        .context("worktree is not local")
+                        .map(|this| this.refresh_entries_for_paths(vec![on_disk_path.clone()]))
+                })??;
+                refresh.recv().await;
+                if let Some(entry) =
+                    this.read_with(cx, |this, _| this.entry_for_path(&on_disk_path).cloned())?
+                {
+                    return Ok(Some(entry));
+                }
+            }
+            anyhow::bail!("Could not find entry in worktree for {path:?} after refresh")
         })
     }
 

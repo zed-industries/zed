@@ -1,3 +1,4 @@
+use super::on_disk_spelling;
 mod reindent;
 mod streaming_fuzzy_matcher;
 mod streaming_parser;
@@ -688,6 +689,11 @@ impl EditSession {
         event_stream: &ToolCallEventStream,
         cx: &mut AsyncApp,
     ) -> Result<Self, String> {
+        let on_disk_path = match path.to_str() {
+            Some(path) => on_disk_spelling(&context.project, path, cx).await,
+            None => None,
+        };
+        let path = on_disk_path.map(PathBuf::from).unwrap_or(path);
         let target = if let Some(abs_path) =
             resolve_global_skill_path_for_edit_session(mode, &path, &context, cx).await?
         {

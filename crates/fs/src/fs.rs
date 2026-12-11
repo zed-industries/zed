@@ -158,6 +158,13 @@ pub trait Fs: Send + Sync {
     async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()>;
     async fn write(&self, path: &Path, content: &[u8]) -> Result<()>;
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf>;
+    /// `path` with each name that differs from its directory entry only in
+    /// Unicode normalization replaced by the directory entry's spelling. macOS
+    /// volumes treat such names as the same file. For a path that doesn't exist
+    /// yet, its deepest existing ancestor is respelled.
+    async fn on_disk_spelling(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
     async fn is_file(&self, path: &Path) -> bool;
     async fn is_dir(&self, path: &Path) -> bool;
     async fn metadata(&self, path: &Path) -> Result<Option<Metadata>>;
@@ -1187,6 +1194,27 @@ impl Fs for RealFs {
                 let result = std::fs::canonicalize(&path);
 
                 result.with_context(|| format!("canonicalizing {path:?}"))
+            })
+            .await
+    }
+
+    async fn on_disk_spelling(&self, path: &Path) -> Option<PathBuf> {
+        if path.to_str().is_none_or(str::is_ascii) {
+            return None;
+        }
+        let path = path.to_owned();
+        self.executor
+            .spawn(async move {
+                let existing_ancestor = path
+                    .ancestors()
+                    .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())?;
+                let on_disk_ancestor = fs_watcher::on_disk_spelling(existing_ancestor)?;
+                let suffix = path.strip_prefix(existing_ancestor).ok()?;
+                Some(if suffix.as_os_str().is_empty() {
+                    on_disk_ancestor
+                } else {
+                    on_disk_ancestor.join(suffix)
+                })
             })
             .await
     }

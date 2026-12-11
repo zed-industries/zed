@@ -5578,6 +5578,66 @@ impl Project {
     /// # Returns
     ///
     /// Returns `Some(ProjectPath)` if a matching worktree is found, otherwise `None`.
+    /// `path`, as accepted by [`Self::find_project_path`], respelled like the
+    /// directory entries it names, if it names no entry as written.
+    ///
+    /// macOS volumes treat names that differ only in Unicode normalization as
+    /// the same file, but worktree entries use the spelling on disk, so a path
+    /// in another normalization form, as agents often send, misses them.
+    /// Relative paths stay relative, prefixed with their worktree's root name.
+    pub fn on_disk_spelling(&self, path: &Path, cx: &App) -> Task<Option<PathBuf>> {
+        if !self.is_local() || path.to_str().is_none_or(str::is_ascii) {
+            return Task::ready(None);
+        }
+        if let Some(project_path) = self.find_project_path(path, cx)
+            && self.entry_for_path(&project_path, cx).is_some()
+        {
+            return Task::ready(None);
+        }
+
+        let path_style = self.path_style(cx);
+        let mut candidates = Vec::new();
+        for worktree in self.visible_worktrees(cx) {
+            let worktree = worktree.read(cx);
+            let worktree_abs_path = worktree.abs_path();
+            if path_style.has_root(path) {
+                if path.starts_with(&worktree_abs_path) {
+                    candidates.push((path.to_path_buf(), worktree_abs_path, None));
+                }
+                continue;
+            }
+            let root_name = worktree.root_name().as_std_path().to_path_buf();
+            if let Ok(relative_path) = path.strip_prefix(&root_name) {
+                candidates.push((
+                    worktree_abs_path.join(relative_path),
+                    worktree_abs_path.clone(),
+                    Some(root_name.clone()),
+                ));
+            }
+            candidates.push((
+                worktree_abs_path.join(path),
+                worktree_abs_path,
+                Some(root_name),
+            ));
+        }
+
+        let fs = self.fs.clone();
+        cx.background_spawn(async move {
+            for (abs_path, worktree_abs_path, root_name) in candidates {
+                let Some(on_disk_path) = fs.on_disk_spelling(&abs_path).await else {
+                    continue;
+                };
+                return match root_name {
+                    None => Some(on_disk_path),
+                    Some(root_name) => {
+                        Some(root_name.join(on_disk_path.strip_prefix(&worktree_abs_path).ok()?))
+                    }
+                };
+            }
+            None
+        })
+    }
+
     pub fn find_project_path(&self, path: impl AsRef<Path>, cx: &App) -> Option<ProjectPath> {
         let path_style = self.path_style(cx);
         let path = path.as_ref();
