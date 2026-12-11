@@ -4140,6 +4140,11 @@ impl Thread {
                 }
                 Err(output) => (true, output),
             };
+            // Image results are replayed from `content`, so don't store the image twice.
+            let has_image = output
+                .llm_output
+                .iter()
+                .any(|part| matches!(part, LanguageModelToolResultContent::Image(_)));
 
             (
                 owning_message_ix,
@@ -4148,7 +4153,7 @@ impl Thread {
                     tool_name,
                     is_error,
                     content: output.llm_output,
-                    output: Some(output.raw_output),
+                    output: (!has_image).then_some(output.raw_output),
                     loaded_tools: Vec::new(),
                 },
             )

@@ -2206,6 +2206,7 @@ async fn test_mcp_tool_multi_content_response(cx: &mut TestAppContext) {
         tool_result.content[2],
         language_model::LanguageModelToolResultContent::Text(Arc::from("Some more text"))
     );
+    assert_eq!(tool_result.output, None);
     fake.end_last(&model);
     events.collect::<Vec<_>>().await;
 }
