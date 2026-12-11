@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use collections::HashMap;
 use futures::{FutureExt, StreamExt, channel::oneshot, future, select};
 use futures_lite::future::yield_now;
@@ -25,7 +25,8 @@ use crate::{
     transport::{StdioTransport, Transport},
     types::{
         CancelledParams, ClientNotification, Notification as _, Request as _,
-        notifications::Cancelled, requests::Initialize,
+        notifications::Cancelled,
+        requests::{Initialize, ServerDiscover},
     },
 };
 
@@ -148,11 +149,50 @@ struct AnyNotification<'a> {
     params: Option<Value>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct Error {
+/// A JSON-RPC error response received from the server.
+///
+/// Requests fail with this error (downcastable from `anyhow::Error`) so callers
+/// can react to specific error codes and their `data`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Error {
     pub message: String,
     pub code: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The request received no response within its timeout.
+#[derive(Debug)]
+pub struct RequestTimedOut;
+
+impl fmt::Display for RequestTimedOut {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Context server request timeout")
+    }
+}
+
+impl std::error::Error for RequestTimedOut {}
+
+/// The connection to the server ended before the request was answered, for
+/// example because a stdio server exited.
+#[derive(Debug)]
+pub struct ConnectionClosed;
+
+impl fmt::Display for ConnectionClosed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Context server connection closed")
+    }
+}
+
+impl std::error::Error for ConnectionClosed {}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelContextServerBinary {
@@ -210,6 +250,11 @@ impl Client {
         request_timeout: Option<Duration>,
         cx: AsyncApp,
     ) -> Result<Self> {
+        // A transport can outlive a client (the same HTTP transport is reused
+        // when a server restarts). Request ids start over with every client, so
+        // nothing from a previous client may leak into this one.
+        transport.reset();
+
         let (outbound_tx, outbound_rx) = async_channel::unbounded::<String>();
         let (output_done_tx, output_done_rx) = barrier::channel();
 
@@ -317,6 +362,11 @@ impl Client {
             }
         }
 
+        // Once the server's output ends (a stdio server exited), no response
+        // can arrive anymore. Fail pending requests now rather than leaving
+        // them to their timeouts.
+        response_handlers.lock().take();
+
         yield_now().await;
 
         Ok(())
@@ -398,11 +448,21 @@ impl Client {
         .await
     }
 
+    /// The timeout applied by [`Self::request`].
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT)
+    }
+
+    /// Sends a request and waits for its response.
+    ///
+    /// If the returned future completes or is dropped without having received
+    /// a response (cancellation, timeout, or the caller losing interest), the
+    /// request is cancelled on the server.
     pub async fn request_with<T: DeserializeOwned>(
         &self,
         method: &str,
         params: impl Serialize,
-        cancel_rx: Option<oneshot::Receiver<()>>,
+        cancel_rx: Option<&mut oneshot::Receiver<()>>,
         timeout: Option<Duration>,
     ) -> Result<T> {
         let id = self.next_id.fetch_add(1, SeqCst);
@@ -412,7 +472,7 @@ impl Client {
             method,
             params,
         })
-        .unwrap();
+        .context("failed to serialize context server request")?;
 
         let (tx, rx) = oneshot::channel();
         let handle_response = self
@@ -438,6 +498,13 @@ impl Client {
         let started = Instant::now();
         handle_response?;
         send?;
+        let mut in_flight = InFlightRequest {
+            client: self,
+            id: RequestId::Int(id),
+            method,
+            awaiting_response: true,
+            cancel_reason: None,
+        };
 
         let mut timeout_fut = pin!(
             match timeout {
@@ -458,13 +525,14 @@ impl Client {
 
         select! {
             response = rx.fuse() => {
+                in_flight.awaiting_response = false;
                 let elapsed = started.elapsed();
                 log::trace!("took {elapsed:?} to receive response to {method:?} id {id}");
                 match response {
                     Ok(response) => {
                         let parsed: AnyResponse = serde_json::from_str(&response)?;
                         if let Some(error) = parsed.error {
-                            Err(anyhow!(error.message))
+                            Err(anyhow::Error::new(error))
                         } else if let Some(result) = parsed.result {
                             Ok(serde_json::from_str(result.get())?)
                         } else {
@@ -475,43 +543,57 @@ impl Client {
                         if let Some(err) = self.last_transport_error.lock().take() {
                             return Err(err);
                         }
-                        anyhow::bail!("cancelled")
+                        anyhow::bail!(ConnectionClosed)
                     }
                 }
             }
             _ = cancel_fut => {
-                if let Some(handlers) = self.response_handlers.lock().as_mut() {
-                    handlers.remove(&RequestId::Int(id));
-                }
-                self.notify(
-                    Cancelled::METHOD,
-                    ClientNotification::Cancelled(CancelledParams {
-                        request_id: RequestId::Int(id),
-                        reason: None,
-                    }),
-                )
-                .log_err();
                 anyhow::bail!(RequestCanceled)
             }
             _ = timeout_fut => {
-                let timeout = timeout.unwrap();
-                if let Some(handlers) = self.response_handlers.lock().as_mut() {
-                    handlers.remove(&RequestId::Int(id));
-                }
-                if method != Initialize::METHOD {
-                    self.notify(
-                        Cancelled::METHOD,
-                        ClientNotification::Cancelled(CancelledParams {
-                            request_id: RequestId::Int(id),
-                            reason: Some(format!("Request timed out after {timeout:?}")),
-                        }),
-                    )
-                    .log_err();
-                }
-                log::error!("cancelled csp request task for {method:?} id {id} which took over {timeout:?}");
-                anyhow::bail!("Context server request timeout");
+                let timeout = timeout.unwrap_or_default();
+                in_flight.cancel_reason = Some(format!("Request timed out after {timeout:?}"));
+                log::error!(
+                    "cancelled csp request task for {method:?} id {id} which took over {timeout:?}"
+                );
+                anyhow::bail!(RequestTimedOut);
             }
         }
+    }
+
+    /// Tells the server to stop working on a request whose response we no
+    /// longer wait for.
+    fn cancel_request(&self, id: RequestId, method: &str, reason: Option<String>) {
+        // Some transports cancel by closing the request's response stream;
+        // the others need an explicit notification.
+        if self.transport.cancel_request(&id) {
+            if let Some(handlers) = self.response_handlers.lock().as_mut() {
+                handlers.remove(&id);
+            }
+            return;
+        }
+
+        if let Some(handlers) = self.response_handlers.lock().as_mut() {
+            handlers.remove(&id);
+        } else {
+            // The connection is gone; there is nobody left to notify.
+            return;
+        }
+
+        // The legacy handshake forbids cancelling `initialize`. An unanswered
+        // `server/discover` probe means a legacy server, which must not see
+        // anything but `initialize` first.
+        if method == Initialize::METHOD || method == ServerDiscover::METHOD {
+            return;
+        }
+        self.notify(
+            Cancelled::METHOD,
+            ClientNotification::Cancelled(CancelledParams {
+                request_id: id,
+                reason,
+            }),
+        )
+        .log_err();
     }
 
     /// Sends a notification to the context server without expecting a response.
@@ -522,7 +604,7 @@ impl Client {
             method,
             params,
         })
-        .unwrap();
+        .context("failed to serialize context server notification")?;
         self.outbound_tx.try_send(notification)?;
         Ok(())
     }
@@ -547,10 +629,34 @@ impl Client {
             set: self.subscription_set.clone(),
         }
     }
+
+    /// Delivers a notification to the registered handlers as if the server
+    /// had sent it.
+    pub(crate) fn dispatch_notification(&self, method: &str, params: Value, cx: &mut AsyncApp) {
+        self.subscription_set.lock().notify(method, params, cx);
+    }
 }
 
 #[derive(Debug)]
 pub struct RequestCanceled;
+
+/// Cancels a request on the server unless its response arrived.
+struct InFlightRequest<'a> {
+    client: &'a Client,
+    id: RequestId,
+    method: &'a str,
+    awaiting_response: bool,
+    cancel_reason: Option<String>,
+}
+
+impl Drop for InFlightRequest<'_> {
+    fn drop(&mut self) {
+        if self.awaiting_response {
+            self.client
+                .cancel_request(self.id.clone(), self.method, self.cancel_reason.take());
+        }
+    }
+}
 
 impl std::error::Error for RequestCanceled {}
 
@@ -758,13 +864,9 @@ mod tests {
                         Initialize::METHOD,
                         crate::types::InitializeParams {
                             protocol_version: crate::types::ProtocolVersion(
-                                crate::types::LATEST_PROTOCOL_VERSION.to_string(),
+                                crate::types::LATEST_LEGACY_PROTOCOL_VERSION.to_string(),
                             ),
-                            capabilities: crate::types::ClientCapabilities {
-                                experimental: None,
-                                sampling: None,
-                                roots: None,
-                            },
+                            capabilities: crate::types::ClientCapabilities::default(),
                             meta: None,
                             client_info: crate::types::Implementation {
                                 name: "Zed".into(),
@@ -829,6 +931,10 @@ mod tests {
                 .await
         });
 
+        // A silent server is probed with `server/discover` first, which times
+        // out and leads to the `initialize` handshake.
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.executor().run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(100));
         let err = match init_task.await {
             Ok(_) => panic!("timed-out protocol initialize must fail"),
@@ -841,13 +947,12 @@ mod tests {
 
         cx.executor().run_until_parked();
 
-        let first_raw = sent_rx
-            .try_recv()
-            .expect("outbound protocol initialize request sent");
-        let first_msg: serde_json::Value = serde_json::from_str(&first_raw).unwrap();
-        assert_eq!(first_msg["method"], Initialize::METHOD);
-        assert!(
-            sent_rx.try_recv().is_err(),
+        let sent_methods: Vec<serde_json::Value> = std::iter::from_fn(|| sent_rx.try_recv().ok())
+            .map(|raw| serde_json::from_str::<serde_json::Value>(&raw).unwrap()["method"].clone())
+            .collect();
+        assert_eq!(
+            sent_methods,
+            [ServerDiscover::METHOD, Initialize::METHOD],
             "ModelContextProtocol::initialize timeout must not send notifications/cancelled"
         );
     }
