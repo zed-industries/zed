@@ -630,6 +630,7 @@ fn tool_result(
         is_error: false,
         content: vec![LanguageModelToolResultContent::Text(result.into())],
         output: None,
+        loaded_tools: Vec::new(),
     })
 }
 

@@ -2,7 +2,7 @@
 description = "The fast, collaborative code editor."
 edition.workspace = true
 name = "zed"
-version = "1.33.0"
+version = "1.34.0"
 publish.workspace = true
 license = "GPL-3.0-or-later"
 default-run = "zed"
@@ -178,7 +178,6 @@ project.workspace = true
 project_panel.workspace = true
 project_symbols.workspace = true
 project_bookmarks.workspace = true
-prompt_store.workspace = true
 proto.workspace = true
 recent_projects.workspace = true
 release_channel.workspace = true
