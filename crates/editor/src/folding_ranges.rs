@@ -54,6 +54,10 @@ impl Editor {
                             editor.display_map.update(cx, |display_map, cx| {
                                 display_map.set_lsp_folding_ranges(buffer_id, ranges, cx);
                             });
+                            editor.repair_partially_overwritten_folds(
+                                crate::fold::FoldRepairTrigger::LspFoldingRanges,
+                                cx,
+                            );
                             cx.notify();
                         })
                         .ok();
@@ -1221,5 +1225,87 @@ mod tests {
         cx.update_editor(|editor, _window, cx| {
             assert_eq!(editor.display_text(cx), "fn multibyte() {⋯\n",);
         });
+    }
+
+    #[gpui::test]
+    async fn test_overwritten_fold_waits_for_fresh_lsp_folding_ranges(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        update_test_language_settings(cx, &|settings| {
+            settings.defaults.document_folding_ranges = Some(DocumentFoldingRanges::On);
+        });
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                folding_range_provider: Some(lsp::FoldingRangeProviderCapability::Simple(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            cx,
+        )
+        .await;
+
+        let range = |start_character, end_line| FoldingRange {
+            start_line: 0,
+            start_character: Some(start_character),
+            end_line,
+            end_character: Some(1),
+            kind: None,
+            collapsed_text: None,
+        };
+        // The server answers the first request right away, and the one after
+        // the edit only once `release` fires.
+        let (release, released) = oneshot::channel::<()>();
+        let released = std::sync::Arc::new(parking_lot::Mutex::new(Some(released)));
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut folding_request = cx
+            .set_request_handler::<lsp::request::FoldingRangeRequest, _, _>({
+                let released = released.clone();
+                let requests = requests.clone();
+                move |_, _, _| {
+                    let request = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let released = released.clone();
+                    async move {
+                        if request == 0 {
+                            return Ok(Some(vec![range(10, 3)]));
+                        }
+                        let wait = released.lock().take();
+                        if let Some(wait) = wait {
+                            wait.await.ok();
+                        }
+                        Ok(Some(vec![range(16, 3)]))
+                    }
+                }
+            });
+
+        cx.set_state("ˇfn main() {\n    let a = 1;\n    let b = 2;\n}\n");
+        assert!(folding_request.next().await.is_some());
+        cx.run_until_parked();
+        cx.update_editor(|editor, window, cx| editor.fold_at(MultiBufferRow(0), window, cx));
+        assert_eq!(
+            cx.update_editor(|editor, _, cx| editor.display_text(cx)),
+            "fn main() ⋯\n"
+        );
+
+        // Rewrite the signature. The language server is slow to answer, so the
+        // stored folding range is stale when edits settle.
+        cx.update_buffer(|buffer, cx| {
+            buffer.edit(
+                [(
+                    language::Point::new(0, 0)..language::Point::new(1, 4),
+                    "fn main(x: i32) {\n    ",
+                )],
+                None,
+                cx,
+            );
+        });
+        cx.executor()
+            .advance_clock(crate::FOLD_REPAIR_DEBOUNCE_TIMEOUT + LSP_REQUEST_DEBOUNCE_TIMEOUT);
+        cx.run_until_parked();
+
+        // Once fresh ranges arrive, the fold moves onto the function.
+        release.send(()).ok();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update_editor(|editor, _, cx| editor.display_text(cx)),
+            "fn main(x: i32) ⋯\n"
+        );
     }
 }

@@ -1,4 +1,79 @@
 use super::*;
+use language::BufferEditSource;
+
+/// How many rows on either side of an overwritten fold's start to search for
+/// the block that still ends where the fold ends. Covers rewritten headers,
+/// such as a signature split over several lines or a doc comment brought back
+/// by undo, without scanning large files.
+const MAX_ROWS_TO_SEARCH_FOR_BLOCK_START: u32 = 32;
+
+/// At most this many overwritten folds are moved per repair. Beyond that, as
+/// after a reload that changed most of a file, they are removed instead, so
+/// the block search stays cheap.
+const MAX_FOLDS_TO_MOVE: usize = 16;
+
+/// What triggered [`Editor::repair_partially_overwritten_folds`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FoldRepairTrigger {
+    /// Edits settled.
+    EditsSettled,
+    /// Fresh LSP folding ranges arrived.
+    LspFoldingRanges,
+}
+
+/// A fold that an edit has partially overwritten. See
+/// [`Fold::is_partially_overwritten`].
+struct OverwrittenFold {
+    range: Range<Anchor>,
+    start: Point,
+    end: Point,
+    start_survived: bool,
+    end_survived: bool,
+}
+
+impl OverwrittenFold {
+    /// Where the overwritten edge slid to: the end of the text that replaced
+    /// it. A cursor on the replaced text was moved there by the same edit.
+    fn slid_edge(&self) -> Point {
+        if self.start_survived {
+            self.end
+        } else {
+            self.start
+        }
+    }
+
+    /// The foldable block that still starts or ends at this fold's surviving
+    /// edge. That edge belongs to the block that was folded, wherever the edit
+    /// moved the rest of it. Returns `None` rather than guessing when no block
+    /// or several blocks match, as with nested blocks that end on the same line
+    /// in indentation-based languages.
+    fn block_at_surviving_edge(&self, snapshot: &DisplaySnapshot) -> Option<Crease<Point>> {
+        let is_inline = |crease: &Crease<Point>| matches!(crease, Crease::Inline { .. });
+        if self.start_survived {
+            snapshot
+                .crease_for_fold_repair(MultiBufferRow(self.start.row))
+                .filter(|crease| is_inline(crease) && crease.range().start == self.start)
+        } else if self.end_survived {
+            // The overwritten start slid to the end of the text that replaced
+            // it or, after an undo, to the start of the restored text, so the
+            // block's first row can be on either side of it.
+            let first_row = self
+                .start
+                .row
+                .saturating_sub(MAX_ROWS_TO_SEARCH_FOR_BLOCK_START);
+            let last_row = (self.start.row + MAX_ROWS_TO_SEARCH_FOR_BLOCK_START).min(self.end.row);
+            let mut blocks = (first_row..=last_row).filter_map(|row| {
+                snapshot
+                    .crease_for_fold_repair(MultiBufferRow(row))
+                    .filter(|crease| is_inline(crease) && crease.range().end == self.end)
+            });
+            let block = blocks.next()?;
+            blocks.next().is_none().then_some(block)
+        } else {
+            None
+        }
+    }
+}
 
 impl GutterDimensions {
     /// The width of the space reserved for the fold indicators,
@@ -962,6 +1037,129 @@ impl Editor {
                     .log_err();
             }
         });
+    }
+
+    /// Schedules [`Self::repair_partially_overwritten_folds`] for when edits
+    /// settle. The agent streams a rewrite in many small edits, and a fold's
+    /// block can only be found once its new header has been written, so the
+    /// agent's edits get a longer wait. This also keeps the check off the
+    /// typing path.
+    pub(super) fn schedule_fold_repair(
+        &mut self,
+        source: BufferEditSource,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode.is_single_line()
+            || self.mode.is_minimap()
+            || !self.display_map.read(cx).has_folds()
+        {
+            return;
+        }
+        let delay = if source == BufferEditSource::Agent {
+            AGENT_FOLD_REPAIR_DEBOUNCE_TIMEOUT
+        } else {
+            FOLD_REPAIR_DEBOUNCE_TIMEOUT
+        };
+        self.fold_repair_task = cx.spawn(async move |editor, cx| {
+            cx.background_executor().timer(delay).await;
+            editor
+                .update(cx, |editor, cx| {
+                    editor.repair_partially_overwritten_folds(FoldRepairTrigger::EditsSettled, cx);
+                })
+                .ok();
+        });
+    }
+
+    /// Repairs folds whose edges were deleted by an edit that kept the rest of
+    /// the folded text, such as an agent or an external change rewriting the
+    /// first lines of a folded function. Such a fold would otherwise slide to
+    /// wherever the replacement text ends and hide an unrelated part of the
+    /// block.
+    ///
+    /// When one edge survived, the fold moves to the foldable block that still
+    /// starts or ends at that edge, so the block stays folded. Otherwise the
+    /// fold is removed, and so is a fold whose block contains a selection, so
+    /// text being edited isn't hidden. Undo doesn't bring a removed fold back;
+    /// a moved one is repaired again, onto the restored block, when undo
+    /// rewrites its edge.
+    ///
+    /// Only folds in buffers backed by a file are repaired: the edits this is
+    /// for come from the agent or from disk, and folds in other buffers, such
+    /// as mentions in the agent's message editor, are managed by their owners.
+    pub(super) fn repair_partially_overwritten_folds(
+        &mut self,
+        trigger: FoldRepairTrigger,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.display_snapshot(cx);
+        // Blocks come from the language server's folding ranges, which are
+        // stale until it answers for the edited text.
+        if snapshot.use_lsp_folding_ranges && trigger != FoldRepairTrigger::LspFoldingRanges {
+            return;
+        }
+        let buffer = snapshot.buffer_snapshot();
+        let overwritten = snapshot
+            .folds_in_range(MultiBufferOffset(0)..buffer.len())
+            .filter(|fold| {
+                fold.range
+                    .start
+                    .buffer_id()
+                    .and_then(|buffer_id| buffer.buffer_for_id(buffer_id))
+                    .is_some_and(|buffer| buffer.file().is_some())
+                    && fold.is_partially_overwritten(buffer)
+            })
+            .map(|fold| OverwrittenFold {
+                range: fold.range.start..fold.range.end,
+                start: fold.range.start.to_point(buffer),
+                end: fold.range.end.to_point(buffer),
+                start_survived: !fold.start_was_deleted(buffer),
+                end_survived: !fold.end_was_deleted(buffer),
+            })
+            .collect::<Vec<_>>();
+        if overwritten.is_empty() {
+            return;
+        }
+
+        let ranges = overwritten
+            .iter()
+            .map(|fold| fold.range.clone())
+            .collect::<Vec<_>>();
+        self.remove_folds_with(&ranges, false, cx, |map, cx| {
+            map.remove_partially_overwritten_folds(ranges.iter().cloned(), cx);
+        });
+
+        let snapshot = self.display_snapshot(cx);
+        let buffer = snapshot.buffer_snapshot();
+        let selections = self.selections.all::<Point>(&snapshot);
+        let mut folded = snapshot
+            .folds_in_range(MultiBufferOffset(0)..buffer.len())
+            .map(|fold| fold.range.start.to_point(buffer)..fold.range.end.to_point(buffer))
+            .collect::<Vec<_>>();
+        let mut creases = Vec::new();
+        for fold in overwritten.iter().take(MAX_FOLDS_TO_MOVE) {
+            let Some(crease) = fold.block_at_surviving_edge(&snapshot) else {
+                continue;
+            };
+            let range = crease.range().clone();
+            let slid_edge = fold.slid_edge();
+            let contains_selection = selections.iter().any(|selection| {
+                let moved_by_edit = selection.is_empty() && selection.head() == slid_edge;
+                !moved_by_edit && selection.end > range.start && selection.start < range.end
+            });
+            if contains_selection || folded.contains(&range) {
+                continue;
+            }
+            folded.push(range);
+            creases.push(crease);
+        }
+
+        if !creases.is_empty() {
+            self.display_map.update(cx, |map, cx| map.fold(creases, cx));
+            self.scrollbar_marker_state.dirty = true;
+            cx.notify();
+        }
+        self.folds_did_change(cx);
+        self.inlay_hint_visibility_changed(cx);
     }
 
     pub(super) fn refresh_single_line_folds(

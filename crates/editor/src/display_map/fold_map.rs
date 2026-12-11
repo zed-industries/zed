@@ -247,6 +247,21 @@ impl FoldMapWriter<'_> {
         )
     }
 
+    /// Removes any folds that intersect the given ranges and that an edit has
+    /// partially overwritten. See [`Fold::is_partially_overwritten`].
+    #[ztracing::instrument(skip_all)]
+    pub(crate) fn remove_partially_overwritten_folds<T: ToOffset>(
+        &mut self,
+        ranges: impl IntoIterator<Item = Range<T>>,
+    ) -> (FoldSnapshot, Vec<FoldEdit>) {
+        let buffer = self.0.snapshot.inlay_snapshot.buffer.clone();
+        self.remove_folds_with(
+            ranges,
+            move |fold| fold.is_partially_overwritten(&buffer),
+            true,
+        )
+    }
+
     /// Removes any folds whose ranges intersect the given ranges.
     #[ztracing::instrument(skip_all)]
     pub(crate) fn unfold_intersecting<T: ToOffset>(
@@ -362,6 +377,11 @@ pub struct FoldMap {
 }
 
 impl FoldMap {
+    /// Whether any folds exist, without syncing with the buffer first.
+    pub(crate) fn has_folds(&self) -> bool {
+        self.snapshot.has_folds()
+    }
+
     #[ztracing::instrument(skip_all)]
     pub fn new(inlay_snapshot: InlaySnapshot) -> (Self, FoldSnapshot) {
         let this = Self {
@@ -1307,6 +1327,50 @@ pub struct Fold {
     pub id: FoldId,
     pub range: FoldRange,
     pub placeholder: FoldPlaceholder,
+}
+
+impl Fold {
+    /// Whether an edit deleted the text at one of this fold's edges while
+    /// leaving some of the folded text in place.
+    ///
+    /// An anchor on deleted text resolves to the end of the text that replaced
+    /// it, so such a fold no longer starts or ends where it was folded. Folds
+    /// whose whole range was deleted are empty and render nothing, so they are
+    /// kept: undoing the deletion brings them back.
+    pub(crate) fn is_partially_overwritten(&self, buffer: &MultiBufferSnapshot) -> bool {
+        // Compare resolved offsets: anchors on deleted text still order by
+        // their original position, so `Anchor::cmp` can't tell that the fold
+        // became empty.
+        (self.start_was_deleted(buffer) || self.end_was_deleted(buffer))
+            && self.range.start.to_offset(buffer) < self.range.end.to_offset(buffer)
+    }
+
+    pub(crate) fn start_was_deleted(&self, buffer: &MultiBufferSnapshot) -> bool {
+        anchored_text_was_deleted(&self.range.start, buffer)
+    }
+
+    pub(crate) fn end_was_deleted(&self, buffer: &MultiBufferSnapshot) -> bool {
+        anchored_text_was_deleted(&self.range.end, buffer)
+    }
+}
+
+/// Whether the text `anchor` is attached to was deleted from its buffer.
+///
+/// Unlike [`Anchor::is_valid`], this ignores whether the anchor is still inside
+/// its excerpt: excerpts in a multi-buffer grow, shrink and go away without any
+/// text being deleted. Anchors in an expanded deleted diff hunk point at the
+/// diff base, not at the buffer's text, so they never count as deleted.
+pub(crate) fn anchored_text_was_deleted(anchor: &Anchor, buffer: &MultiBufferSnapshot) -> bool {
+    if anchor.diff_base_anchor().is_some() {
+        return false;
+    }
+    let (Some(buffer_id), Some(text_anchor)) = (anchor.buffer_id(), anchor.raw_text_anchor())
+    else {
+        return false;
+    };
+    buffer
+        .buffer_for_id(buffer_id)
+        .is_some_and(|buffer| buffer.can_resolve(&text_anchor) && !text_anchor.is_valid(buffer))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
