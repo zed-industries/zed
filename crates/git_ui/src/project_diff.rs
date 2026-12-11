@@ -2956,6 +2956,102 @@ mod tests {
         });
     }
 
+    /// A Project Diff whose remaining changes are all hidden by their file's
+    /// own whitespace setting takes its mode from the files it still holds:
+    /// Cycle moves on from the remaining file's mode, not from the user
+    /// default or a mix with a file that left the diff.
+    #[gpui::test]
+    async fn test_hidden_whitespace_mode_follows_the_files_left_in_the_diff(
+        cx: &mut TestAppContext,
+    ) {
+        use language::language_settings::WhitespaceDiffMode;
+
+        init_test(cx);
+
+        let trim_settings = r#"{"whitespace_diff_mode": "trim_whitespace"}"#;
+        let ignore_settings = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "trim": {
+                    ".zed": { "settings.json": trim_settings },
+                    "a.rs": "    fn a() {}\n",
+                },
+                "ignore": {
+                    ".zed": { "settings.json": ignore_settings },
+                    "b.rs": "    fn b() {}\n",
+                },
+            }),
+        )
+        .await;
+        let committed = |a_text: &str| {
+            [
+                ("trim/.zed/settings.json", trim_settings.to_string()),
+                ("ignore/.zed/settings.json", ignore_settings.to_string()),
+                ("trim/a.rs", a_text.to_string()),
+                ("ignore/b.rs", "fn b() {}\n".to_string()),
+            ]
+        };
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &committed("fn a() {}\n"),
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        });
+        cx.run_until_parked();
+        project_diff.read_with(cx, |diff, cx| {
+            assert!(diff.multibuffer(cx).read(cx).is_empty());
+            assert!(diff.diff.read(cx).has_hidden_whitespace_changes(cx));
+        });
+
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &committed("    fn a() {}\n"),
+        );
+        cx.run_until_parked();
+        project_diff.read_with(cx, |diff, cx| {
+            assert!(diff.multibuffer(cx).read(cx).is_empty());
+            assert!(
+                diff.diff.read(cx).has_hidden_whitespace_changes(cx),
+                "the change in ignore/b.rs is still hidden"
+            );
+        });
+
+        cx.focus(&project_diff);
+        cx.dispatch_action(editor::CycleWhitespaceDiffMode);
+        cx.run_until_parked();
+        let splittable_editor =
+            project_diff.read_with(cx, |diff, cx| diff.diff.read(cx).editor().clone());
+        assert_eq!(
+            splittable_editor.read_with(cx, |editor, _| editor.whitespace_diff_filter()),
+            buffer_diff::WhitespaceDiffFilter::Override(
+                WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
+            ),
+            "Cycle moves on from the Ignore of the one file left"
+        );
+    }
+
     /// With every change hidden as whitespace, the diff shows an empty-state
     /// message in place of its editor. A keyboard user must still find the
     /// whitespace actions in the command palette, and reach Show All Changes

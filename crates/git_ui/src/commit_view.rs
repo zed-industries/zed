@@ -3211,6 +3211,100 @@ mod tests {
         }
     }
 
+    /// A Commit tab whose files' settings give different whitespace modes,
+    /// each hiding every change of its file, has no file at the cursor and
+    /// no one mode to name. Cycle starts the list over at Show All rather
+    /// than moving on from a user default neither file uses.
+    #[gpui::test]
+    async fn test_commit_view_hidden_files_with_different_modes_cycle_from_the_start(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "trim": {
+                    ".zed": { "settings.json": r#"{"whitespace_diff_mode": "trim_whitespace"}"# },
+                },
+                "ignore": {
+                    ".zed": { "settings.json": r#"{"whitespace_diff_mode": "ignore_whitespace"}"# },
+                },
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+
+        let commit = CommitDetails {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            message: "Re-indent two functions".into(),
+            ..Default::default()
+        };
+        let commit_diff = CommitDiff {
+            files: ["trim/a.rs", "ignore/b.rs"]
+                .map(|path| CommitFile {
+                    path: RepoPath::new(path).expect("valid repository path"),
+                    old_text: Some("fn f() {}\n".into()),
+                    new_text: Some("    fn f() {}\n".into()),
+                    is_binary: false,
+                })
+                .into(),
+            is_shallow_boundary: false,
+        };
+        let commit_view = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let commit_view = cx.new(|cx| {
+                CommitView::new(
+                    commit,
+                    commit_diff,
+                    repository,
+                    project.clone(),
+                    workspace_entity,
+                    CommitViewOptions::default(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(commit_view.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            commit_view
+        });
+        cx.run_until_parked();
+        cx.focus(&commit_view);
+
+        assert_eq!(
+            commit_view.read_with(cx, |view, cx| view.multibuffer.read(cx).snapshot(cx).text()),
+            "",
+            "each file's own setting hides its only change"
+        );
+        cx.dispatch_action(editor::CycleWhitespaceDiffMode);
+        cx.run_until_parked();
+        assert_eq!(
+            commit_view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_diff_filter()),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::None),
+            "Cycle starts over at Show All"
+        );
+    }
+
     /// A file with more hunks than one batch of excerpts loads in batches.
     /// When the view's mode was chosen before the file loaded, the excerpts
     /// rebuilt for that mode must not be replaced by a later batch built

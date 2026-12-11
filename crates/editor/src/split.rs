@@ -485,7 +485,10 @@ impl DiffStyleControls {
         }
     }
 
-    fn whitespace_diff_mode_label(mode: WhitespaceDiffMode) -> &'static str {
+    fn whitespace_diff_mode_label(mode: Option<WhitespaceDiffMode>) -> &'static str {
+        let Some(mode) = mode else {
+            return "Differs by File";
+        };
         WHITESPACE_DIFF_MODES
             .iter()
             .find(|(candidate, _)| *candidate == mode)
@@ -496,7 +499,7 @@ impl DiffStyleControls {
     fn current_whitespace_diff_mode(
         splittable_editor: &Entity<SplittableEditor>,
         cx: &App,
-    ) -> WhitespaceDiffMode {
+    ) -> Option<WhitespaceDiffMode> {
         splittable_editor.read(cx).current_whitespace_diff_mode(cx)
     }
 
@@ -550,7 +553,7 @@ impl RenderOnce for DiffStyleControls {
         };
 
         let whitespace_diff_mode = Self::current_whitespace_diff_mode(&self.splittable_editor, cx);
-        let is_filtering_whitespace = whitespace_diff_mode != WhitespaceDiffMode::None;
+        let is_filtering_whitespace = whitespace_diff_mode != Some(WhitespaceDiffMode::None);
         let focus_handle = self.splittable_editor.read(cx).focus_handle(cx);
         let menu_handle = self
             .splittable_editor
@@ -593,7 +596,7 @@ impl RenderOnce for DiffStyleControls {
                             for (mode, label) in WHITESPACE_DIFF_MODES {
                                 menu = menu.toggleable_entry(
                                     label,
-                                    whitespace_diff_mode == mode,
+                                    whitespace_diff_mode == Some(mode),
                                     IconPosition::Start,
                                     Some(Self::whitespace_diff_mode_action(mode)),
                                     {
@@ -692,8 +695,10 @@ pub struct SplittableEditor {
     /// Set by this view's whitespace controls; takes precedence over the mode
     /// resolved from per-file and per-language settings.
     whitespace_diff_override: Option<WhitespaceDiffMode>,
-    /// Diffs this view needs the override applied to while they have no
-    /// excerpts, and so are not yet in either multibuffer.
+    /// The diffs this view shows, held weakly so one that leaves the view
+    /// and that nothing else holds drops out. Those with no excerpts are in
+    /// neither multibuffer, yet each needs the override applied, and their
+    /// settings give the view's mode when no file is at the cursor.
     unexcerpted_diffs: HashMap<EntityId, WeakEntity<BufferDiff>>,
     /// Lets [`ToggleWhitespaceDiffModeMenu`] open the menu wherever this
     /// view's [`DiffStyleControls`] are drawn, since a populated diff's
@@ -1286,9 +1291,13 @@ impl SplittableEditor {
         });
     }
 
-    fn current_whitespace_diff_mode(&self, cx: &App) -> WhitespaceDiffMode {
+    /// The whitespace mode this view shows: its own, else the one the settings
+    /// give the file at the cursor, else, with no file there as when the mode
+    /// hides every change, the one they give every file the view holds.
+    /// `None` when those files' settings give different modes.
+    fn current_whitespace_diff_mode(&self, cx: &App) -> Option<WhitespaceDiffMode> {
         if let Some(mode) = self.whitespace_diff_override {
-            return mode;
+            return Some(mode);
         }
         let buffer = self
             .focused_editor()
@@ -1299,10 +1308,20 @@ impl SplittableEditor {
         if let Some(buffer) = buffer {
             let buffer = buffer.read(cx);
             let language_name = buffer.language().map(|language| language.name());
-            return LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx)
-                .whitespace_diff_mode;
+            return Some(
+                LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx)
+                    .whitespace_diff_mode,
+            );
         }
-        LanguageSettings::resolve(None, None, cx).whitespace_diff_mode
+        let mut modes = self
+            .unexcerpted_diffs
+            .values()
+            .filter_map(|diff| diff.upgrade())
+            .map(|diff| diff.read(cx).settings_whitespace_diff_mode(cx));
+        match modes.next() {
+            Some(first) => modes.all(|mode| mode == first).then_some(first),
+            None => Some(LanguageSettings::resolve(None, None, cx).whitespace_diff_mode),
+        }
     }
 
     /// Handles the whitespace diff mode actions on `element`. A view that
@@ -1329,9 +1348,12 @@ impl SplittableEditor {
             move |mode: Option<WhitespaceDiffMode>, _window: &mut Window, cx: &mut App| {
                 editor
                     .update(cx, |editor, cx| {
+                        // From files whose settings differ, Cycle starts the
+                        // list over at its first mode.
                         let mode = mode.unwrap_or_else(|| {
-                            DiffStyleControls::next_whitespace_diff_mode(
-                                editor.current_whitespace_diff_mode(cx),
+                            editor.current_whitespace_diff_mode(cx).map_or(
+                                WhitespaceDiffMode::None,
+                                DiffStyleControls::next_whitespace_diff_mode,
                             )
                         });
                         editor.set_whitespace_diff_mode(mode, cx);

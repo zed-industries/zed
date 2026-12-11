@@ -2445,6 +2445,18 @@ impl BufferDiff {
         self.settings_language = language;
     }
 
+    /// The whitespace mode the settings give this diff's file, which a
+    /// recalculation diffs it with, resolved as [`Self::update_diff`] does.
+    pub fn settings_whitespace_diff_mode(&self, cx: &App) -> WhitespaceDiffMode {
+        let base_text = self.base_text_buffer.read(cx);
+        let language = base_text
+            .language()
+            .or(self.settings_language.as_ref())
+            .map(|language| language.name());
+        let file = self.file.as_ref().or_else(|| base_text.file());
+        LanguageSettings::resolve_for_file(file, language.as_ref(), cx).whitespace_diff_mode
+    }
+
     pub fn new_unchanged(
         buffer: &text::BufferSnapshot,
         language: Option<Arc<Language>>,

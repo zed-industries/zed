@@ -1441,6 +1441,145 @@ mod tests {
         );
     }
 
+    /// When a project setting hides every change in Changes Only, no file is
+    /// at the cursor. Cycle must still start from that setting, and the
+    /// whitespace menu must check it, rather than the user default these
+    /// files do not use.
+    #[gpui::test]
+    async fn test_hidden_whitespace_view_follows_its_files_mode(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use gpui::{UpdateGlobal, VisualTestContext};
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        cx.update(|cx| {
+            let key_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("default keymap should load");
+            cx.bind_keys(key_bindings);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "a.rs": "    fn a() {}  \n",
+                "b.rs": "    fn b() {}  \n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("a.rs", "fn a() {}\n".into()),
+                ("b.rs", "fn b() {}\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let style_toolbar = cx.new(SoloDiffStyleToolbar::new);
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.toolbar().update(cx, |toolbar, cx| {
+                    toolbar.add_item(style_toolbar, window, cx);
+                });
+            });
+        });
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let open = |path: &str, cx: &mut VisualTestContext| {
+            let entry = GitStatusEntry {
+                repo_path: repo_path(path),
+                status: TrackedStatus {
+                    index_status: StatusCode::Unmodified,
+                    worktree_status: StatusCode::Modified,
+                }
+                .into(),
+                staging: git::status::StageStatus::Unstaged,
+                diff_stat: None,
+            };
+            cx.update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let filter = |view: &Entity<SoloDiffView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_diff_filter())
+        };
+
+        let view_a = open("a.rs", cx).await.unwrap();
+        cx.run_until_parked();
+        cx.focus(&view_a);
+        assert_eq!(
+            view_a.read_with(cx, |view, cx| view.toolbar_diff_stat(cx)),
+            None,
+            "the project setting hides the only change"
+        );
+        cx.dispatch_action(editor::CycleWhitespaceDiffMode);
+        cx.run_until_parked();
+        assert_eq!(
+            filter(&view_a, cx),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+            "Cycle moves on from the project's Ignore"
+        );
+
+        // Cycle also saved its mode as the user default, which the project
+        // setting still overrides for these files.
+        let view_b = open("b.rs", cx).await.unwrap();
+        cx.run_until_parked();
+        cx.focus(&view_b);
+        assert_eq!(
+            view_b.read_with(cx, |view, cx| view.toolbar_diff_stat(cx)),
+            None,
+            "the project setting hides the only change"
+        );
+        cx.dispatch_action(editor::ToggleWhitespaceDiffModeMenu);
+        cx.run_until_parked();
+        // A popover menu takes focus two frames after it opens, once its
+        // deferred draw has linked it into the dispatch tree. With assistive
+        // technology on, as in test windows, it opens on its checked entry,
+        // which Enter picks.
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            filter(&view_b, cx),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace),
+            "the menu checks the project's Ignore"
+        );
+    }
+
     #[gpui::test]
     async fn test_solo_diff_view_diff_bases(cx: &mut TestAppContext) {
         use git::repository::repo_path;
