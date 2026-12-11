@@ -21,8 +21,6 @@ use std::{
 };
 use text::ToOffset;
 
-pub const CODESTRAL_API_URL: &str = "https://codestral.mistral.ai";
-
 static CODESTRAL_API_KEY_ENV_VAR: std::sync::LazyLock<EnvVar> = env_var!("CODESTRAL_API_KEY");
 
 struct GlobalCodestralApiKey(Entity<ApiKeyState>);
@@ -33,36 +31,47 @@ pub fn codestral_api_key_state(cx: &mut App) -> Entity<ApiKeyState> {
     if let Some(global) = cx.try_global::<GlobalCodestralApiKey>() {
         return global.0.clone();
     }
-    let entity =
-        cx.new(|cx| ApiKeyState::new(codestral_api_url(cx), CODESTRAL_API_KEY_ENV_VAR.clone()));
+    let entity = cx.new(|cx| {
+        ApiKeyState::new(
+            codestral_api_url(cx).unwrap_or_default(),
+            CODESTRAL_API_KEY_ENV_VAR.clone(),
+        )
+    });
     cx.set_global(GlobalCodestralApiKey(entity.clone()));
     entity
 }
 
-pub fn codestral_api_key(cx: &App) -> Option<Arc<str>> {
-    let url = codestral_api_url(cx);
-    cx.try_global::<GlobalCodestralApiKey>()?
+pub fn codestral_credentials(cx: &App) -> Option<(SharedString, Arc<str>)> {
+    let url = codestral_api_url(cx)?;
+    let key = cx
+        .try_global::<GlobalCodestralApiKey>()?
         .0
         .read(cx)
-        .key(&url)
+        .key(&url)?;
+    Some((url, key))
 }
 
 pub fn load_codestral_api_key(cx: &mut App) -> Task<Result<(), AuthenticateError>> {
+    let Some(api_url) = codestral_api_url(cx) else {
+        return Task::ready(Ok(()));
+    };
     let credentials_provider = zed_credentials_provider::global(cx);
-    let api_url = codestral_api_url(cx);
     codestral_api_key_state(cx).update(cx, |key_state, cx| {
         key_state.load_cached(api_url, |key_state| key_state, credentials_provider, cx)
     })
 }
 
-pub fn codestral_api_url(cx: &App) -> SharedString {
-    all_language_settings(None, cx)
-        .edit_predictions
-        .codestral
-        .api_url
-        .clone()
-        .unwrap_or_else(|| CODESTRAL_API_URL.to_string())
-        .into()
+pub fn codestral_api_url(cx: &App) -> Option<SharedString> {
+    let settings = &all_language_settings(None, cx).edit_predictions.codestral;
+    let api_url = settings.api_url.as_ref()?;
+    let url = http_client::Url::parse(api_url).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || mistral::is_retired_codestral(&url, &settings.model)
+    {
+        return None;
+    }
+    Some(api_url.clone())
 }
 
 /// Represents a completion that has been received and processed from Codestral.
@@ -111,7 +120,7 @@ impl CodestralEditPredictionDelegate {
         suffix: String,
         model: String,
         max_tokens: Option<u32>,
-        api_url: String,
+        api_url: SharedString,
     ) -> Result<String> {
         let start_time = Instant::now();
 
@@ -144,7 +153,10 @@ impl CodestralEditPredictionDelegate {
 
         let http_request = http_client::Request::builder()
             .method(http_client::Method::POST)
-            .uri(format!("{}/v1/fim/completions", api_url))
+            .uri(format!(
+                "{}/v1/fim/completions",
+                api_url.trim_end_matches('/')
+            ))
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {}", api_key))
             .body(http_client::AsyncBody::from(request_body))?;
@@ -207,7 +219,7 @@ impl EditPredictionDelegate for CodestralEditPredictionDelegate {
     }
 
     fn is_enabled(&self, _buffer: &Entity<Buffer>, _cursor_position: Anchor, cx: &App) -> bool {
-        codestral_api_key(cx).is_some()
+        codestral_credentials(cx).is_some()
     }
 
     fn is_refreshing(&self, _cx: &App) -> bool {
@@ -227,8 +239,7 @@ impl EditPredictionDelegate for CodestralEditPredictionDelegate {
             debounce_duration
         );
 
-        let Some(api_key) = codestral_api_key(cx) else {
-            log::warn!("Codestral: No API key configured, skipping refresh");
+        let Some((api_url, api_key)) = codestral_credentials(cx) else {
             return;
         };
 
@@ -245,14 +256,8 @@ impl EditPredictionDelegate for CodestralEditPredictionDelegate {
 
         // Get settings
         let settings = all_language_settings(None, cx);
-        let model = settings
-            .edit_predictions
-            .codestral
-            .model
-            .clone()
-            .unwrap_or_else(|| "codestral-latest".to_string());
+        let model = settings.edit_predictions.codestral.model.clone();
         let max_tokens = settings.edit_predictions.codestral.max_tokens;
-        let api_url = codestral_api_url(cx).to_string();
 
         self.pending_request = Some(cx.spawn(async move |this, cx| {
             if !debounce_duration.is_zero() {
@@ -422,4 +427,46 @@ pub struct Choice {
 pub struct Message {
     pub content: String,
     pub role: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_client::{AsyncBody, FakeHttpClient, Response};
+    use serde_json::json;
+
+    #[test]
+    fn custom_endpoint_receives_a_fim_completion() -> Result<()> {
+        let client = FakeHttpClient::create(|mut request| async move {
+            assert_eq!(request.method(), http_client::Method::POST);
+            assert_eq!(request.uri(), "https://fim.example/team/v1/fim/completions");
+            assert_eq!(request.headers()["Authorization"], "Bearer test-key");
+            let mut body = Vec::new();
+            request.body_mut().read_to_end(&mut body).await?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body)?,
+                json!({
+                    "model": "my-deployment", "prompt": "before", "suffix": "after",
+                    "max_tokens": 40, "temperature": 0.2, "top_p": 1.0, "stream": false
+                })
+            );
+            Ok(Response::builder().body(AsyncBody::from(json!({
+                "id": "test", "object": "fim.completion", "created": 0, "model": "my-deployment",
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "middle"}, "finish_reason": "stop"}]
+            }).to_string()))?)
+        });
+        let prediction =
+            futures::executor::block_on(CodestralEditPredictionDelegate::fetch_completion(
+                client,
+                "test-key",
+                "before".into(),
+                "after".into(),
+                "my-deployment".into(),
+                Some(40),
+                "https://fim.example/team/".into(),
+            ))?;
+        assert_eq!(prediction, "middle");
+        Ok(())
+    }
 }

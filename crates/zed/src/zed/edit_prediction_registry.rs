@@ -117,7 +117,9 @@ fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredicti
         EditPredictionProvider::Zed => {
             Some(EditPredictionProviderConfig::Zed(EditPredictionModel::Zeta))
         }
-        EditPredictionProvider::Codestral => Some(EditPredictionProviderConfig::Codestral),
+        EditPredictionProvider::Codestral => {
+            codestral::codestral_api_url(cx).map(|_| EditPredictionProviderConfig::Codestral)
+        }
         EditPredictionProvider::Ollama | EditPredictionProvider::OpenAiCompatibleApi => {
             let custom_settings = if provider == EditPredictionProvider::Ollama {
                 settings.ollama.as_ref()?
@@ -466,6 +468,10 @@ mod tests {
                     settings.project.all_languages.edit_predictions =
                         Some(settings::EditPredictionSettingsContent {
                             provider: Some(EditPredictionProvider::Codestral),
+                            codestral: Some(settings::CodestralSettingsContent {
+                                api_url: Some("https://fim.example".into()),
+                                ..Default::default()
+                            }),
                             ..Default::default()
                         });
                 });
