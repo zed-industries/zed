@@ -26,7 +26,6 @@ fn make_settings_with_read_only(patterns: &[&str]) -> WorktreeSettings {
 }
 
 fn settings_with_patterns(setting: &str, patterns: &[&str]) -> WorktreeSettings {
-    zlog::init_test();
     let mut content = SettingsContent::parse_json_with_comments(&settings::default_settings())
         .expect("default settings");
     let inherited: SettingsContent =
