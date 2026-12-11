@@ -4883,6 +4883,14 @@ mod tests {
         fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
         git_command(repo_dir.path(), ["add", "file.txt"]);
         git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+        // In a shallow repository `load_commit` resolves the revision with git before it
+        // runs `git show`, so the revision has to be rejected before that lookup too.
+        let head_sha = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"]);
+        fs::write(
+            repo_dir.path().join(".git").join("shallow"),
+            format!("{head_sha}\n"),
+        )
+        .expect("failed to write shallow file");
 
         let repository = RealGitRepository::new(
             &repo_dir.path().join(".git"),
