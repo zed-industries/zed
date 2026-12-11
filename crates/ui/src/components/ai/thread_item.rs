@@ -33,6 +33,11 @@ pub struct ThreadItemWorktreeInfo {
     pub kind: WorktreeKind,
 }
 
+struct ThreadTooltipState {
+    title: SharedString,
+    status: AgentThreadStatus,
+}
+
 #[derive(IntoElement, RegisterComponent)]
 pub struct ThreadItem {
     id: ElementId,
@@ -243,7 +248,21 @@ impl ThreadItem {
 }
 
 impl RenderOnce for ThreadItem {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let title = self.title;
+        let has_title_slot = self.title_slot.is_some();
+        let status = self.status;
+
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| ThreadTooltipState {
+            title: title.clone(),
+            status,
+        });
+
+        state.update(cx, |state, _cx| {
+            state.title = title.clone();
+            state.status = status;
+        });
+
         let color = cx.theme().colors();
         let raw_bg = self.base_bg.unwrap_or(color.surface_background);
         // The fade gradient paints a solid color over the title to blend it into
@@ -347,7 +366,6 @@ impl RenderOnce for ThreadItem {
             icon_container().child(agent_icon).into_any_element()
         };
 
-        let title = self.title;
         let highlight_positions = self.highlight_positions;
 
         let title_label = if let Some(title_slot) = self.title_slot {
@@ -400,10 +418,7 @@ impl RenderOnce for ThreadItem {
         let has_timestamp = !self.timestamp.is_empty();
         let timestamp = self.timestamp;
 
-        let show_tooltip = matches!(
-            self.status,
-            AgentThreadStatus::Error | AgentThreadStatus::WaitingForConfirmation
-        );
+        let show_tooltip = !has_title_slot;
 
         let linked_worktrees: Vec<ThreadItemWorktreeInfo> = self
             .worktrees
@@ -608,27 +623,45 @@ impl RenderOnce for ThreadItem {
                 )
             })
             .when(show_tooltip, |this| {
-                let status = self.status;
-                this.tooltip(Tooltip::element(move |_, _| match status {
-                    AgentThreadStatus::Error => h_flex()
+                this.hoverable_tooltip(Tooltip::element(move |window, cx| {
+                    let state = state.read(cx);
+                    let status = match state.status {
+                        AgentThreadStatus::Error => Some(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .size(IconSize::Small)
+                                        .color(Color::Error),
+                                )
+                                .child(Label::new("Thread has an Error"))
+                                .into_any_element(),
+                        ),
+                        AgentThreadStatus::WaitingForConfirmation => Some(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Icon::new(IconName::Warning)
+                                        .size(IconSize::Small)
+                                        .color(Color::Warning),
+                                )
+                                .child(Label::new("Waiting for Confirmation"))
+                                .into_any_element(),
+                        ),
+                        _ => None,
+                    };
+
+                    v_flex()
                         .gap_1()
+                        .children(status)
                         .child(
-                            Icon::new(IconName::Close)
-                                .size(IconSize::Small)
-                                .color(Color::Error),
+                            div()
+                                .id((self.id.clone(), "tooltip-title"))
+                                .max_h(vh(0.6, window))
+                                .overflow_y_scroll()
+                                .child(Label::new(state.title.clone())),
                         )
-                        .child(Label::new("Thread has an Error"))
-                        .into_any_element(),
-                    AgentThreadStatus::WaitingForConfirmation => h_flex()
-                        .gap_1()
-                        .child(
-                            Icon::new(IconName::Warning)
-                                .size(IconSize::Small)
-                                .color(Color::Warning),
-                        )
-                        .child(Label::new("Waiting for Confirmation"))
-                        .into_any_element(),
-                    _ => gpui::Empty.into_any_element(),
+                        .into_any_element()
                 }))
             })
             .when_some(self.on_click, |this, on_click| this.on_click(on_click))
