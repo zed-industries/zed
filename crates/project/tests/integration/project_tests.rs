@@ -17754,6 +17754,103 @@ async fn test_staging_hunks(cx: &mut gpui::TestAppContext) {
     });
 }
 
+/// The repository skips a queued index write of a file when a later write of
+/// the same file replaces it. The skipped write resolves with the later
+/// write's outcome, so a caller waiting on it learns whether its change
+/// reached the index.
+#[gpui::test]
+async fn test_superseded_index_write_resolves_with_the_later_outcome(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let committed_contents = "zero\none\ntwo\nthree\nfour\nfive\n";
+    let file_contents = "one\nTWO\nthree\nFOUR\nfive\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/dir",
+        json!({
+            ".git": {},
+            "file.txt": file_contents,
+        }),
+    )
+    .await;
+    fs.set_head_and_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", committed_contents.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/file.txt", cx)
+        })
+        .await
+        .unwrap();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let hunk_ranges = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&snapshot)
+            .map(|hunk| hunk.buffer_range)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(hunk_ranges.len(), 3);
+    let stage = |range: Range<Anchor>, cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| {
+            let unstaged_diff = uncommitted_diff.read(cx).secondary_diff().unwrap();
+            project.stage_hunks(buffer.clone(), unstaged_diff, vec![range], cx)
+        })
+    };
+
+    let first = stage(hunk_ranges[0].clone(), cx);
+    let second = stage(hunk_ranges[2].clone(), cx);
+    cx.run_until_parked();
+    first.await.expect("the later write succeeded");
+    second.await.expect("the write succeeded");
+
+    fs.set_error_message_for_index_write(
+        path!("/dir/.git").as_ref(),
+        Some("index.lock exists".to_string()),
+    );
+    let first = stage(hunk_ranges[1].clone(), cx);
+    let second = project.update(cx, |project, cx| {
+        project.unstage_uncommitted_hunks(
+            buffer.clone(),
+            uncommitted_diff.clone(),
+            vec![hunk_ranges[2].clone()],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        first.await.map_err(|error| error.to_string()),
+        Err("index.lock exists".to_string()),
+        "the write replaced by a failed one reports that failure"
+    );
+    assert_eq!(
+        second.await.map_err(|error| error.to_string()),
+        Err("index.lock exists".to_string())
+    );
+    assert_eq!(
+        fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("file.txt"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap()
+        .as_deref(),
+        Some("one\ntwo\nthree\nFOUR\nfive\n"),
+        "only the first two writes reached the index"
+    );
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_uncommitted_diff_opened_before_unstaged_diff(cx: &mut gpui::TestAppContext) {
     use DiffHunkSecondaryStatus::*;
