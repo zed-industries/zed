@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     ops::DerefMut,
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
@@ -729,7 +729,8 @@ fn push_notify_event(
         .paths
         .iter()
         .filter_map(|event_path| {
-            let event_path = SanitizedPath::new(event_path);
+            let on_disk_path = on_disk_spelling(event_path);
+            let event_path = SanitizedPath::new(on_disk_path.as_deref().unwrap_or(event_path));
             path_is_under(event_path, root_path, case_insensitive).then(|| PathEvent {
                 path: event_path.as_path().to_path_buf(),
                 kind,
@@ -754,6 +755,71 @@ fn push_notify_event(
     }
     log::trace!("path_events: {:?}", path_events);
     enqueue_path_events(tx, pending_path_events, path_events);
+}
+
+/// `path` with each name that differs from its directory entry only in Unicode
+/// normalization replaced by the directory entry's spelling.
+///
+/// macOS volumes look names up regardless of normalization form but keep the
+/// form a name was created with. FSEvents reports a file under the name it was
+/// last renamed to, so after an atomic save through the NFC spelling of an
+/// NFD-named file, its events arrive in NFC while directory listings stay NFD.
+#[cfg(target_os = "macos")]
+fn on_disk_spelling(path: &Path) -> Option<PathBuf> {
+    use unicode_normalization::UnicodeNormalization as _;
+
+    if path.to_str()?.is_ascii() {
+        return None;
+    }
+    // `canonicalize` replaces a symlink with its target, so only a symlink's
+    // ancestors can be respelled.
+    let (resolved_path, symlink_name) = if std::fs::symlink_metadata(path).ok()?.is_symlink() {
+        (path.parent()?, path.file_name())
+    } else {
+        (path, None)
+    };
+    let canonical_path = std::fs::canonicalize(resolved_path).ok()?;
+    let components = resolved_path.components().collect::<Vec<_>>();
+    let canonical_components = canonical_path.components().collect::<Vec<_>>();
+
+    // Compare from the end and stop at the first name that differs in more than
+    // normalization, such as a symlink or a different case, so those stay visible.
+    let mut matching_count = 0;
+    let mut respelled = false;
+    for (component, canonical_component) in components
+        .iter()
+        .rev()
+        .zip(canonical_components.iter().rev())
+    {
+        if component != canonical_component {
+            let (Some(name), Some(canonical_name)) = (
+                component.as_os_str().to_str(),
+                canonical_component.as_os_str().to_str(),
+            ) else {
+                break;
+            };
+            if !name.nfc().eq(canonical_name.nfc()) {
+                break;
+            }
+            respelled = true;
+        }
+        matching_count += 1;
+    }
+    if !respelled {
+        return None;
+    }
+
+    let mut on_disk_path = components[..components.len() - matching_count]
+        .iter()
+        .collect::<PathBuf>();
+    on_disk_path.extend(&canonical_components[canonical_components.len() - matching_count..]);
+    on_disk_path.extend(symlink_name);
+    Some(on_disk_path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn on_disk_spelling(_path: &Path) -> Option<PathBuf> {
+    None
 }
 
 fn coalesce_pending_rescans(pending_paths: &mut Vec<PathEvent>, path_events: &mut Vec<PathEvent>) {
@@ -2315,6 +2381,42 @@ mod tests {
             WatchKey::folded(SanitizedPath::new(nfc)),
             WatchKey::folded(SanitizedPath::new(nfd)),
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_disk_spelling_resolves_unicode_normalization_on_macos() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let nfd_directory = directory.path().join("A\u{308}pfel");
+        let nfc_directory = directory.path().join("\u{c4}pfel");
+        std::fs::create_dir(&nfd_directory).expect("create directory");
+        std::fs::write(nfd_directory.join("gru\u{308}n.txt"), "").expect("write file");
+        std::os::unix::fs::symlink(
+            nfd_directory.join("gru\u{308}n.txt"),
+            nfd_directory.join("gr\u{fc}n-link.txt"),
+        )
+        .expect("create symlink");
+
+        // The temporary directory's own path goes through a symlink on macOS
+        // (`/var` -> `/private/var`), which must be kept as is.
+        assert_eq!(
+            on_disk_spelling(&nfc_directory.join("gr\u{fc}n.txt")),
+            Some(nfd_directory.join("gru\u{308}n.txt"))
+        );
+        assert_eq!(
+            on_disk_spelling(&nfc_directory.join("gr\u{fc}n-link.txt")),
+            Some(nfd_directory.join("gr\u{fc}n-link.txt"))
+        );
+        assert_eq!(
+            on_disk_spelling(&nfd_directory.join("gru\u{308}n.txt")),
+            None
+        );
+        assert_eq!(
+            on_disk_spelling(&nfd_directory.join("gr\u{fc}n-link.txt")),
+            None
+        );
+        assert_eq!(on_disk_spelling(&nfd_directory.join("gr\u{fc}n.TXT")), None);
+        assert_eq!(on_disk_spelling(&nfd_directory.join("m\u{fc}ll.txt")), None);
     }
 
     #[test]
