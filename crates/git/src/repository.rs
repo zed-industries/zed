@@ -1581,6 +1581,7 @@ impl GitRepository for RealGitRepository {
     ) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary_in_worktree();
         async move {
+            ensure_revision_is_not_an_option(&commit)?;
             let git = git?;
             let mode_flag = match mode {
                 ResetMode::Mixed => "--mixed",
@@ -5072,6 +5073,43 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("revisions cannot start with '-'")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reset_rejects_option_like_revisions(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        let file_path = repo_dir.path().join("file.txt");
+        fs::write(&file_path, "committed\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+        fs::write(&file_path, "uncommitted\n").expect("failed to write file");
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        for mode in [ResetMode::Soft, ResetMode::Mixed] {
+            assert!(
+                repository
+                    .reset("--hard".into(), mode, Arc::default())
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("revisions cannot start with '-'")
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("failed to read file"),
+            "uncommitted\n"
         );
     }
 
