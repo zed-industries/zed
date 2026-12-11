@@ -1978,6 +1978,15 @@ impl GitRepository for RealGitRepository {
             DiffTreeType::MergeBaseWithWorktree { base } => Some(base.clone()),
             DiffTreeType::MergeBase { .. } | DiffTreeType::Since { .. } => None,
         };
+        let revisions = match &request {
+            DiffTreeType::MergeBase { base, head } | DiffTreeType::Since { base, head } => {
+                vec![base, head]
+            }
+            DiffTreeType::MergeBaseWithWorktree { base } => vec![base],
+        };
+        let revisions_are_not_options = revisions
+            .into_iter()
+            .try_for_each(|revision| ensure_revision_is_not_an_option(revision));
 
         let args = match request {
             DiffTreeType::MergeBase { base, head } => [
@@ -2021,6 +2030,7 @@ impl GitRepository for RealGitRepository {
 
         self.executor
             .spawn(async move {
+                revisions_are_not_options?;
                 let git = git?;
                 let output = git.build_command(&args).output().await?;
                 if !output.status.success() {
@@ -2615,6 +2625,7 @@ impl GitRepository for RealGitRepository {
                     }
                     DiffType::HeadToWorktree => git.build_command(&["diff"]).output().await?,
                     DiffType::MergeBase { base_ref } => {
+                        ensure_revision_is_not_an_option(&base_ref)?;
                         git.build_command(&["diff", "--merge-base", base_ref.as_ref(), "--"])
                             .output()
                             .await?
@@ -5061,6 +5072,78 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("revisions cannot start with '-'")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diff_and_diff_tree_reject_option_like_revisions(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let victim_path = repo_dir.path().join("victim.txt");
+        fs::write(&victim_path, "important user data").expect("failed to write victim file");
+        let option: SharedString = format!("--output={}", victim_path.display()).into();
+        let head: SharedString = "HEAD".into();
+
+        let expected_error = "revisions cannot start with '-'";
+        assert!(
+            repository
+                .diff(DiffType::MergeBase {
+                    base_ref: option.clone(),
+                })
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        let requests = [
+            DiffTreeType::MergeBase {
+                base: option.clone(),
+                head: head.clone(),
+            },
+            DiffTreeType::MergeBase {
+                base: head.clone(),
+                head: option.clone(),
+            },
+            DiffTreeType::MergeBaseWithWorktree {
+                base: option.clone(),
+            },
+            DiffTreeType::Since {
+                base: option.clone(),
+                head: head.clone(),
+            },
+            DiffTreeType::Since {
+                base: head,
+                head: option,
+            },
+        ];
+        for request in requests {
+            assert!(
+                repository
+                    .diff_tree(request)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains(expected_error)
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&victim_path).expect("failed to read victim file"),
+            "important user data"
         );
     }
 
