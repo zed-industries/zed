@@ -639,6 +639,9 @@ impl CommitView {
         let context_lines = multibuffer_context_lines(cx);
         let added_files = !files.is_empty();
         for file in files {
+            self.editor.update(cx, |editor, cx| {
+                editor.track_diff_for_whitespace_override(&file.diff, cx);
+            });
             let snapshot = file.buffer.read(cx).snapshot();
             let ranges = Self::excerpt_ranges_for_file(
                 &snapshot,
@@ -777,10 +780,14 @@ impl CommitView {
                     cx,
                 );
 
+                // Records the mode the ranges were built from. The diff
+                // computes a mode the view chose before it existed only once
+                // it is tracked below, so until then the ranges show every
+                // change, and the recalculation below rebuilds them.
                 (
                     ranges,
                     path,
-                    filter.effective_mode(diff_snapshot.whitespace_diff_mode()),
+                    diff_snapshot.effective_whitespace_diff_mode(filter),
                     diff_snapshot.word_diff_enabled(),
                 )
             })?;
@@ -798,10 +805,13 @@ impl CommitView {
             };
             let filter = commit_view.editor.read(cx).whitespace_diff_filter();
             let is_stale = Self::settings_update_for_file(&loaded_file, filter, cx).is_some();
+            commit_view.editor.update(cx, |editor, cx| {
+                editor.track_diff_for_whitespace_override(&buffer_diff, cx);
+            });
             commit_view.loaded_files.push(loaded_file);
             // The earlier files were already checked. A full recalculation
-            // replaces any one in flight, so it only runs when the settings
-            // changed while this file loaded.
+            // replaces any one in flight, so it only runs when this file's
+            // diff lacks the view's current settings or whitespace mode.
             if is_stale {
                 commit_view.recalculate_diffs_for_current_settings(cx);
             }
@@ -2818,6 +2828,116 @@ mod tests {
         );
         assert_eq!(shown_paths(&original, cx), vec!["b_process.rs".to_string()]);
         assert_eq!(shown_paths(&split, cx), both);
+    }
+
+    /// A mode chosen in the view before a file's diff computed it - while the
+    /// commit loads, or while the file has no excerpts because the mode hides
+    /// every change - must still reach the diff when a project setting keeps
+    /// whitespace hidden, and show the file with excerpts for only the hunks
+    /// that mode shows.
+    #[gpui::test]
+    async fn test_commit_view_excerpts_follow_a_mode_the_diff_computes_later(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                ".zed": { "settings.json": r#"{"whitespace_diff_mode": "ignore_whitespace"}"# },
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+
+        // Trim hides the re-indented first line and shows the spacing change
+        // inside the last line; Ignore hides both. The filler keeps the two
+        // lines in separate excerpts.
+        let filler = "// filler\n".repeat(8);
+        let commit = CommitDetails {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            message: "Hidden file whitespace test".into(),
+            ..Default::default()
+        };
+        let commit_diff = CommitDiff {
+            files: vec![CommitFile {
+                path: RepoPath::new("spacing.rs").unwrap(),
+                old_text: Some(format!("fn foo() {{}}\n{filler}let a = 1;\n")),
+                new_text: Some(format!("    fn foo() {{}}\n{filler}let  a = 1;\n")),
+                is_binary: false,
+            }],
+            is_shallow_boundary: false,
+        };
+        let commit_view = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let commit_view = cx.new(|cx| {
+                CommitView::new(
+                    commit,
+                    commit_diff,
+                    repository,
+                    project.clone(),
+                    workspace_entity,
+                    CommitViewOptions::default(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(commit_view.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            commit_view
+        });
+
+        let set_mode = |mode: WhitespaceDiffMode, cx: &mut VisualTestContext| {
+            commit_view.update(cx, |view, cx| {
+                view.editor.update(cx, |editor, cx| {
+                    editor.set_whitespace_diff_mode(mode, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        let shown_text = |cx: &mut VisualTestContext| {
+            commit_view.read_with(cx, |view, cx| view.multibuffer.read(cx).snapshot(cx).text())
+        };
+
+        let assert_trim_shown = |cx: &mut VisualTestContext| {
+            let text = shown_text(cx);
+            assert!(
+                text.contains("let  a = 1;"),
+                "the spacing change Trim shows is back: {text:?}"
+            );
+            assert!(
+                !text.contains("fn foo() {}"),
+                "the re-indented line Trim hides gets no excerpt: {text:?}"
+            );
+        };
+
+        // Chosen before the file loads.
+        set_mode(WhitespaceDiffMode::TrimWhitespace, cx);
+        assert_trim_shown(cx);
+
+        set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+        assert_eq!(shown_text(cx), "", "Ignore hides every change in the file");
+        set_mode(WhitespaceDiffMode::TrimWhitespace, cx);
+        assert_trim_shown(cx);
     }
 
     #[gpui::test]

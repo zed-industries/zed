@@ -297,6 +297,13 @@ impl MultiDiffView {
                 });
             });
 
+        // A file whose every change the view's mode hides has no excerpts,
+        // and the mode must still reach its diff to bring the file back.
+        editor.update(cx, |editor, cx| {
+            for entry in &entries {
+                editor.track_diff_for_whitespace_override(&entry.diff, cx);
+            }
+        });
         let editor_subscription = cx.observe(&editor, |this, _, cx| {
             this.recalculate_entries_for_current_settings(cx);
         });
@@ -531,7 +538,7 @@ impl Render for MultiDiffView {
 mod tests {
     use super::*;
     use gpui::BorrowAppContext;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
     use language::{Language, LanguageConfig};
     use project::{FakeFs, Project};
     use settings::{DiffViewStyle, SettingsStore};
@@ -602,6 +609,97 @@ mod tests {
         cx.run_until_parked();
 
         diff_view
+    }
+
+    /// A file whose every change the whitespace mode hides has no excerpts.
+    /// A mode chosen in the view afterwards must still reach its diff when a
+    /// project setting keeps whitespace hidden, and bring the file back with
+    /// excerpts for only the hunks that mode shows.
+    #[gpui::test]
+    async fn test_hidden_file_follows_a_later_whitespace_mode(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        // Trim hides the re-indented first line and shows the spacing change
+        // inside the last line; Ignore hides both. The filler keeps the two
+        // lines in separate excerpts.
+        let filler = "// filler\n".repeat(8);
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({
+                ".zed": { "settings.json": r#"{"whitespace_diff_mode": "ignore_whitespace"}"# },
+                "old": { "spacing.rs": format!("fn foo() {{}}\n{filler}let a = 1;\n") },
+                "new": { "spacing.rs": format!("    fn foo() {{}}\n{filler}let  a = 1;\n") },
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                MultiDiffView::open(
+                    vec![[
+                        path!("/test/old/spacing.rs").into(),
+                        path!("/test/new/spacing.rs").into(),
+                    ]],
+                    workspace,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let set_mode = |mode: WhitespaceDiffMode, cx: &mut VisualTestContext| {
+            diff_view.update(cx, |view, cx| {
+                view.editor.update(cx, |editor, cx| {
+                    editor.set_whitespace_diff_mode(mode, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        let shown_text = |cx: &mut VisualTestContext| {
+            diff_view.read_with(cx, |view, cx| {
+                view.editor
+                    .read(cx)
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .text()
+            })
+        };
+
+        let assert_trim_shown = |cx: &mut VisualTestContext| {
+            let text = shown_text(cx);
+            assert!(
+                text.contains("let  a = 1;"),
+                "the spacing change Trim shows is back: {text:?}"
+            );
+            assert!(
+                !text.contains("fn foo() {}"),
+                "the re-indented line Trim hides gets no excerpt: {text:?}"
+            );
+        };
+
+        assert_eq!(shown_text(cx), "", "the project setting hides the file");
+        set_mode(WhitespaceDiffMode::TrimWhitespace, cx);
+        assert_trim_shown(cx);
+
+        set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+        assert_eq!(shown_text(cx), "", "Ignore hides every change in the file");
+        set_mode(WhitespaceDiffMode::TrimWhitespace, cx);
+        assert_trim_shown(cx);
     }
 
     #[gpui::test]

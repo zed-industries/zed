@@ -1251,6 +1251,21 @@ impl SplittableEditor {
         self.apply_whitespace_override(diff, cx);
     }
 
+    /// Stops applying the view's whitespace mode to a diff it no longer shows.
+    pub fn untrack_diff_for_whitespace_override(
+        &mut self,
+        diff: &Entity<BufferDiff>,
+        cx: &mut Context<Self>,
+    ) {
+        self.unexcerpted_diffs.retain(|tracked| {
+            tracked.upgrade().is_some() && tracked.entity_id() != diff.entity_id()
+        });
+        let viewer = cx.weak_entity().into();
+        diff.update(cx, |diff, cx| {
+            diff.set_viewer_whitespace_override(viewer, None, cx);
+        });
+    }
+
     fn apply_whitespace_override(&self, diff: &Entity<BufferDiff>, cx: &mut Context<Self>) {
         let viewer = cx.weak_entity().into();
         let mode = self.whitespace_diff_override;

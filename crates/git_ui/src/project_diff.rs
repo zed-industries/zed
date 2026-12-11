@@ -3973,6 +3973,128 @@ mod tests {
         assert!(editor_focused(cx), "focus lands in the editor showing it");
     }
 
+    /// Solo Diff in Changes Only drops its last excerpt when the view's
+    /// whitespace mode hides every change. The view's mode must still reach
+    /// the diff, so Show All Changes brings the change back even when a
+    /// project setting keeps whitespace hidden.
+    #[gpui::test]
+    async fn test_solo_diff_shows_changes_again_after_hiding_every_excerpt(
+        cx: &mut TestAppContext,
+    ) {
+        use editor::{WhitespaceDiffModeIgnore, WhitespaceDiffModeNone, WhitespaceDiffModeTrim};
+
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "ws_only.rs": "fn  ws() {}\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("ws_only.rs", "fn ws() {}\n".into()),
+            ],
+        );
+
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let entry = repository.read_with(cx, |repository, _cx| {
+            let status = repository
+                .status_for_path(&git::repository::RepoPath::from_rel_path(rel_path(
+                    "ws_only.rs",
+                )))
+                .unwrap();
+            crate::git_panel::GitStatusEntry {
+                repo_path: status.repo_path.clone(),
+                status: status.status,
+                staging: git::status::StageStatus::Unstaged,
+                diff_stat: status.diff_stat,
+            }
+        });
+        let solo = cx
+            .update(|window, cx| {
+                crate::solo_diff_view::SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        cx.focus(&solo);
+
+        let editor = cx
+            .update(|_, cx| (&solo as &dyn ItemHandle).act_as::<editor::Editor>(cx))
+            .expect("Solo Diff exposes its editor");
+        // The excerpts the editor shows, not the diff's own count.
+        let diff_stat = |cx: &mut VisualTestContext| {
+            let shows_excerpts =
+                editor.read_with(cx, |editor, cx| !editor.buffer().read(cx).is_empty());
+            let stat = solo.read_with(cx, |view, cx| view.toolbar_diff_stat(cx));
+            shows_excerpts.then_some(stat).flatten()
+        };
+        assert_eq!(diff_stat(cx), None, "the project setting hides the change");
+
+        cx.dispatch_action(WhitespaceDiffModeNone);
+        cx.run_until_parked();
+        assert_eq!(diff_stat(cx), Some((1, 1)));
+
+        // Trim keeps the inner space change visible; Ignore hides it, which
+        // removes the view's only excerpt.
+        cx.dispatch_action(WhitespaceDiffModeTrim);
+        cx.run_until_parked();
+        assert_eq!(diff_stat(cx), Some((1, 1)));
+        cx.dispatch_action(WhitespaceDiffModeIgnore);
+        cx.run_until_parked();
+        assert_eq!(diff_stat(cx), None);
+
+        cx.dispatch_action(WhitespaceDiffModeTrim);
+        cx.run_until_parked();
+        assert_eq!(
+            diff_stat(cx),
+            Some((1, 1)),
+            "a mode chosen after the last excerpt is gone still reaches the diff"
+        );
+        cx.dispatch_action(WhitespaceDiffModeIgnore);
+        cx.run_until_parked();
+        cx.dispatch_action(WhitespaceDiffModeNone);
+        cx.run_until_parked();
+        assert_eq!(diff_stat(cx), Some((1, 1)));
+    }
+
     #[gpui::test]
     async fn test_solo_diff_filtered_diff_stat(cx: &mut TestAppContext) {
         init_test(cx);

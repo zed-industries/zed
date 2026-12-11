@@ -243,6 +243,11 @@ impl SoloDiffView {
             });
             editor
         });
+        // Changes Only removes the diff's excerpt when the view's mode hides
+        // every change; the mode must still reach the diff to bring it back.
+        editor.update(cx, |editor, cx| {
+            editor.track_diff_for_whitespace_override(&loaded_diff_buffer.diff, cx);
+        });
 
         let (last_whitespace_diff_mode, had_visible_hunks, diff_subscription) =
             Self::subscribe_to_diff(
@@ -573,6 +578,8 @@ impl SoloDiffView {
         let is_read_only = diff_base == DiffBase::Staged;
 
         self.editor.update(cx, |editor, cx| {
+            editor.untrack_diff_for_whitespace_override(&self.loaded_diff_buffer.diff, cx);
+            editor.track_diff_for_whitespace_override(&diff, cx);
             editor.remove_excerpts_for_path(previous_path, cx);
             if !ranges.is_empty() {
                 editor.update_excerpts_for_path(
@@ -1250,6 +1257,110 @@ mod tests {
             editor::init(cx);
             crate::init(cx);
         });
+    }
+
+    /// Switching Solo Diff to another base stops applying the view's
+    /// whitespace mode to the diff it showed before. An open editor keeps that
+    /// diff alive, and it would otherwise compute the mode on every edit.
+    #[gpui::test]
+    async fn test_switching_base_releases_the_previous_diffs_whitespace_mode(
+        cx: &mut TestAppContext,
+    ) {
+        use git::repository::repo_path;
+        use git::status::{StatusCode, TrackedStatus};
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "ws.rs": "fn  ws() {}\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("ws.rs", "fn ws() {}\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("ws.rs"),
+            status: TrackedStatus {
+                index_status: StatusCode::Unmodified,
+                worktree_status: StatusCode::Modified,
+            }
+            .into(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let (head_diff, buffer) = view.read_with(cx, |view, _| {
+            (
+                view.loaded_diff_buffer.diff.clone(),
+                view.loaded_diff_buffer.main_buffer.clone(),
+            )
+        });
+        let trim = WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace);
+        view.update(cx, |view, cx| {
+            view.editor.update(cx, |editor, cx| {
+                editor.set_whitespace_diff_mode(WhitespaceDiffMode::TrimWhitespace, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            head_diff.read_with(cx, |diff, cx| diff
+                .snapshot(cx)
+                .has_diff_for_whitespace_filter(trim)),
+            "the view's mode reaches the diff it shows"
+        );
+
+        cx.update(|window, cx| {
+            SoloDiffView::switch_diff_base(&view, DiffBase::Index, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.diff_base, DiffBase::Index));
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "// edited\n")], None, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            !head_diff.read_with(cx, |diff, cx| diff
+                .snapshot(cx)
+                .has_diff_for_whitespace_filter(trim)),
+            "the diff the view switched away from no longer computes its mode"
+        );
     }
 
     #[gpui::test]
