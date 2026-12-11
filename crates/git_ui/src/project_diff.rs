@@ -3604,6 +3604,141 @@ mod tests {
         );
     }
 
+    /// Restore from a view that just picked Hide Whitespace, before the diff
+    /// has computed that mode, would act on raw hunks that include whitespace
+    /// the view hides. It must restore nothing, keep the cursor and tell the
+    /// user to try again; once the mode lands it restores only the visible
+    /// change and moves on.
+    #[gpui::test]
+    async fn test_restore_refused_until_whitespace_mode_lands(cx: &mut TestAppContext) {
+        use buffer_diff::WhitespaceModePending;
+        use language::{Point, language_settings::WhitespaceDiffMode};
+        use workspace::notifications::NotificationId;
+
+        init_test(cx);
+
+        let head = "a();\nb();\nc();\nd();\ne();\n";
+        let worktree = "  a();\nB();\nc();\nD();\ne();\n";
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "calls.rs": worktree,
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("calls.rs", head.into())],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        });
+        cx.run_until_parked();
+
+        let (splittable_editor, editor) = project_diff.read_with(cx, |diff, cx| {
+            let splittable = diff.diff.read(cx).editor().clone();
+            let editor = splittable.read(cx).rhs_editor().clone();
+            (splittable, editor)
+        });
+        let row_of = |line: &str, cx: &mut VisualTestContext| {
+            editor.update(cx, |editor, cx| {
+                let text = editor.buffer().read(cx).snapshot(cx).text();
+                text.lines()
+                    .position(|candidate| candidate == line)
+                    .map(|row| row as u32)
+            })
+        };
+        let cursor = |cx: &mut VisualTestContext| {
+            editor.update(cx, |editor, cx| {
+                editor
+                    .selections
+                    .newest::<Point>(&editor.display_snapshot(cx))
+                    .head()
+            })
+        };
+        let worktree_text = |cx: &mut VisualTestContext| {
+            editor.update(cx, |editor, cx| {
+                let buffer = editor.buffer().read(cx).all_buffers().into_iter().next();
+                buffer.map(|buffer| buffer.read(cx).text())
+            })
+        };
+        let retry_toast_shown = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| {
+                workspace.has_notification(&NotificationId::unique::<WhitespaceModePending>())
+            })
+        };
+
+        assert!(
+            row_of("a();", cx).is_some(),
+            "the raw diff shows the whitespace change on line 1"
+        );
+        let b_row = row_of("B();", cx).expect("visible change on line 2");
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(b_row, 0)..Point::new(b_row, 0)]);
+            });
+        });
+        cx.focus(&editor);
+        splittable_editor.update(cx, |editor, cx| {
+            editor.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+        });
+
+        cx.update(|window, cx| {
+            window.dispatch_action(git::RestoreAndNext.boxed_clone(), cx);
+        });
+        project_diff.update_in(cx, |project_diff, window, cx| {
+            project_diff.diff.update(cx, |diff, cx| {
+                diff.restore_selected_hunks(true, window, cx);
+            });
+        });
+        assert_eq!(worktree_text(cx).as_deref(), Some(worktree));
+        assert_eq!(cursor(cx), Point::new(b_row, 0));
+        assert!(retry_toast_shown(cx));
+
+        cx.run_until_parked();
+        assert_eq!(
+            row_of("a();", cx),
+            None,
+            "the whitespace change is hidden once the mode lands"
+        );
+        let b_row = row_of("B();", cx).expect("visible change on line 2");
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(b_row, 0)..Point::new(b_row, 0)]);
+            });
+        });
+        cx.update(|window, cx| {
+            window.dispatch_action(git::RestoreAndNext.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            worktree_text(cx).as_deref(),
+            Some("  a();\nb();\nc();\nD();\ne();\n")
+        );
+        let d_row = row_of("D();", cx).expect("visible change on line 4");
+        assert_eq!(cursor(cx).row, d_row);
+    }
+
     #[gpui::test]
     async fn test_solo_diff_filtered_diff_stat(cx: &mut TestAppContext) {
         init_test(cx);

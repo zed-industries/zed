@@ -25171,6 +25171,109 @@ async fn test_stage_before_override_reaches_unstaged_diff_keeps_index(
     assert_eq!(index_after_settled_stage.as_deref(), Some(index));
 }
 
+/// Unstaging from a view that just picked ignore-whitespace, before the
+/// override recalculation lands, must refuse instead of unstaging the raw
+/// hunks, which include whitespace the view hides; once the mode lands, only
+/// the visible change leaves the index.
+#[gpui::test]
+async fn test_unstage_before_override_lands_keeps_index(cx: &mut gpui::TestAppContext) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode, WhitespaceModePending};
+    init_test(cx);
+    let head = "foo(1);\nmid();\nbar();\n";
+    let staged = "  foo(1);\nmid();\nBAR();\n";
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace);
+    for from_staged_diff in [false, true] {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree("/dir", json!({".git": {}, "a.txt": staged}))
+            .await;
+        fs.set_head_for_repo(
+            path!("/dir/.git").as_ref(),
+            &[("a.txt", head.to_string())],
+            "deadbeef",
+        );
+        fs.set_index_for_repo(
+            path!("/dir/.git").as_ref(),
+            &[("a.txt", staged.to_string())],
+        );
+        let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/dir/a.txt", cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let (diff, diff_buffer) = if from_staged_diff {
+            project
+                .update(cx, |project, cx| {
+                    project.open_staged_diff(buffer.clone(), cx)
+                })
+                .await
+                .unwrap()
+        } else {
+            let diff = project
+                .update(cx, |project, cx| {
+                    project.open_uncommitted_diff(buffer.clone(), cx)
+                })
+                .await
+                .unwrap();
+            (diff, buffer.clone())
+        };
+        cx.run_until_parked();
+        let viewer = cx.new(|_| ());
+        diff.update(cx, |diff, cx| {
+            diff.set_viewer_whitespace_override(
+                viewer.downgrade().into(),
+                Some(WhitespaceDiffMode::IgnoreWhitespace),
+                cx,
+            );
+        });
+        let unstage = |selections, cx: &mut gpui::TestAppContext| {
+            project.update(cx, |project, cx| {
+                if from_staged_diff {
+                    project.unstage_staged_hunk_selections(diff.clone(), selections, cx)
+                } else {
+                    project.unstage_uncommitted_hunk_selections(
+                        buffer.clone(),
+                        diff.clone(),
+                        selections,
+                        cx,
+                    )
+                }
+            })
+        };
+
+        let (_, raw_selections) = hunk_selections_for(&diff, &diff_buffer, filter, cx);
+        assert_eq!(
+            raw_selections.len(),
+            2,
+            "both raw hunks before the mode lands"
+        );
+        let error = unstage(raw_selections, cx)
+            .await
+            .expect_err("an unstage the diff cannot serve yet must report that it did nothing");
+        assert_eq!(
+            error.downcast_ref::<WhitespaceModePending>(),
+            Some(&WhitespaceModePending)
+        );
+        cx.run_until_parked();
+        assert_eq!(index_text_of(&fs, "a.txt").as_deref(), Some(staged));
+
+        let (_, selections) = hunk_selections_for(&diff, &diff_buffer, filter, cx);
+        assert_eq!(
+            selections.len(),
+            1,
+            "only the visible hunk once the mode lands"
+        );
+        unstage(selections, cx).await.unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            index_text_of(&fs, "a.txt").as_deref(),
+            Some("  foo(1);\nmid();\nbar();\n")
+        );
+    }
+}
+
 /// Per-language setting through FollowSettings on the production stage path:
 /// the guard cannot see a FollowSettings disagreement, so this relies on the
 /// unstaged diff resolving the file's language.

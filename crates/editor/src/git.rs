@@ -7,6 +7,7 @@ use ::git::{
 };
 use buffer_diff::{
     BufferDiff, DiffHunkSelection, DiffHunkStatus, DiffHunkStatusKind, WhitespaceDiffFilter,
+    WhitespaceModePending,
 };
 use project::git_store::Repository;
 
@@ -530,7 +531,8 @@ impl Editor {
             .into_iter()
             .map(|s| s.range())
             .collect();
-        self.restore_hunks_in_ranges(selections, window, cx);
+        self.restore_hunks_in_ranges(selections, window, cx)
+            .log_err();
     }
 
     pub fn status_for_buffer_id(&self, buffer_id: BufferId, cx: &App) -> Option<FileStatus> {
@@ -914,7 +916,7 @@ impl Editor {
             .flat_map(|buffer_id| snapshot.range_for_buffer(buffer_id))
             .collect::<Vec<_>>();
 
-        self.restore_hunks_in_ranges(ranges, window, cx);
+        self.restore_hunks_in_ranges(ranges, window, cx).log_err();
     }
 
     /// Restores the diff hunks in the editor's selections and moves the cursor
@@ -936,7 +938,13 @@ impl Editor {
             .map(|selection| selection.range())
             .collect();
 
-        self.restore_hunks_in_ranges(selections, window, cx);
+        if self
+            .restore_hunks_in_ranges(selections, window, cx)
+            .log_err()
+            .is_none()
+        {
+            return;
+        }
 
         let all_diff_hunks_expanded = self.buffer().read(cx).all_diff_hunks_expanded();
         let wrap_around = !all_diff_hunks_expanded;
@@ -1690,6 +1698,9 @@ impl Editor {
         hunks: Vec<ResolvedDiffHunks>,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_until_whitespace_mode_ready(&hunks, cx).is_err() {
+            return;
+        }
         for hunks in hunks {
             let Some(operations) = hunks.diff.read(cx).operations() else {
                 continue;
@@ -1743,6 +1754,9 @@ impl Editor {
         hunks: Vec<ResolvedDiffHunks>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        if let Err(error) = self.refuse_until_whitespace_mode_ready(&hunks, cx) {
+            return Task::ready(Err(error.into()));
+        }
         let mut writes = Vec::new();
         for hunks in hunks {
             let Some(operations) = hunks.diff.read(cx).operations() else {
@@ -1771,28 +1785,27 @@ impl Editor {
         })
     }
 
+    /// An error means nothing was restored.
     pub fn apply_restore(
         &mut self,
         hunks: Vec<MultiBufferDiffHunk>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<()> {
         let hunks = self.resolve_diff_hunks(hunks, cx);
         if hunks.is_empty() {
-            return;
+            return Ok(());
         }
         if let Some(target) = self.diff_hunk_action_target.clone() {
-            target
-                .update(cx, |editor, cx| {
-                    let was_suppressed = editor.suppress_selection_callback;
-                    editor.set_suppress_selection_callback(true);
-                    editor.restore_resolved_diff_hunks(hunks, window, cx);
-                    editor.set_suppress_selection_callback(was_suppressed);
-                })
-                .log_err();
-            return;
+            return target.update(cx, |editor, cx| {
+                let was_suppressed = editor.suppress_selection_callback;
+                editor.set_suppress_selection_callback(true);
+                let result = editor.restore_resolved_diff_hunks(hunks, window, cx);
+                editor.set_suppress_selection_callback(was_suppressed);
+                anyhow::Ok(result?)
+            })?;
         }
-        self.restore_resolved_diff_hunks(hunks, window, cx);
+        Ok(self.restore_resolved_diff_hunks(hunks, window, cx)?)
     }
 
     fn restore_resolved_diff_hunks(
@@ -1800,10 +1813,11 @@ impl Editor {
         hunks: Vec<ResolvedDiffHunks>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), WhitespaceModePending> {
         if self.read_only(cx) {
-            return;
+            return Ok(());
         }
+        self.refuse_until_whitespace_mode_ready(&hunks, cx)?;
         let mut restorable_hunks = Vec::new();
         for hunks in hunks {
             let Some(operations) = hunks.diff.read(cx).operations() else {
@@ -1821,7 +1835,7 @@ impl Editor {
             restorable_hunks.push(hunks);
         }
         if restorable_hunks.is_empty() {
-            return;
+            return Ok(());
         }
         self.transact(window, cx, |editor, window, cx| {
             editor.restore_diff_hunks(restorable_hunks, cx);
@@ -1837,6 +1851,38 @@ impl Editor {
                 },
             );
         });
+        Ok(())
+    }
+
+    /// Refuses a hunk action while a diff it reads has not yet computed the
+    /// whitespace mode its view shows, and tells the user to try again.
+    fn refuse_until_whitespace_mode_ready(
+        &self,
+        hunks: &[ResolvedDiffHunks],
+        cx: &mut App,
+    ) -> Result<(), WhitespaceModePending> {
+        if hunks.iter().all(|hunks| {
+            hunks
+                .diff
+                .read(cx)
+                .snapshot(cx)
+                .is_ready_for_whitespace_filter(hunks.whitespace_diff_filter)
+        }) {
+            return Ok(());
+        }
+        if let Some(workspace) = self.workspace() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    Toast::new(
+                        NotificationId::unique::<WhitespaceModePending>(),
+                        WhitespaceModePending.to_string(),
+                    )
+                    .autohide(),
+                    cx,
+                );
+            });
+        }
+        Err(WhitespaceModePending)
     }
 
     pub(super) fn clear_expanded_diff_hunks(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2204,9 +2250,9 @@ impl Editor {
         ranges: Vec<Range<Point>>,
         window: &mut Window,
         cx: &mut Context<Editor>,
-    ) {
+    ) -> Result<()> {
         let hunks = self.snapshot(window, cx).hunks_for_ranges(ranges);
-        self.apply_restore(hunks, window, cx);
+        self.apply_restore(hunks, window, cx)
     }
 
     fn save_buffers_for_ranges_if_needed(
@@ -3245,7 +3291,9 @@ pub fn render_diff_hunk_controls(
                             editor.update(cx, |editor, cx| {
                                 let snapshot = editor.snapshot(window, cx);
                                 let point = hunk_range.start.to_point(&snapshot.buffer_snapshot());
-                                editor.restore_hunks_in_ranges(vec![point..point], window, cx);
+                                editor
+                                    .restore_hunks_in_ranges(vec![point..point], window, cx)
+                                    .log_err();
                             });
                         }
                     })

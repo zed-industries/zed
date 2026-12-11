@@ -347,7 +347,8 @@ async fn test_whitespace_diff_modes_corpus(cx: &mut gpui::TestAppContext) {
                     &buffer_snapshot,
                     true,
                     WhitespaceDiffFilter::FollowSettings,
-                );
+                )
+                .unwrap();
             let mut staged = base.to_string();
             for (range, replacement) in edits.unwrap().into_iter().rev() {
                 staged.replace_range(range, &replacement);
@@ -1071,7 +1072,8 @@ line7();
             &touching_snapshot,
             true,
             WhitespaceDiffFilter::FollowSettings,
-        );
+        )
+        .unwrap();
     assert_eq!(
         apply_index_edits(staged_hunk0_index, &unstage_deleted_blank_edits.unwrap()),
         head
@@ -1109,7 +1111,8 @@ line7();
             &added_blank_snapshot,
             true,
             WhitespaceDiffFilter::FollowSettings,
-        );
+        )
+        .unwrap();
     assert_eq!(
         apply_index_edits(added_blank_index, &unstage_added_blank_edits.unwrap()),
         added_blank_head
@@ -1134,25 +1137,29 @@ line7();
         8..19
     );
     // Stage Hunk 0 only.
-    let (edits_0, _) = uncommitted_snap.compute_uncommitted_index_edits_for_whitespace_filter(
-        &unstaged_snap,
-        true,
-        &visible_hunks[0..1],
-        &touching_snapshot,
-        true,
-        WhitespaceDiffFilter::FollowSettings,
-    );
+    let (edits_0, _) = uncommitted_snap
+        .compute_uncommitted_index_edits_for_whitespace_filter(
+            &unstaged_snap,
+            true,
+            &visible_hunks[0..1],
+            &touching_snapshot,
+            true,
+            WhitespaceDiffFilter::FollowSettings,
+        )
+        .unwrap();
     assert_eq!(edits_0.unwrap(), vec![(0..7, Arc::from("bar(1)\n"))]);
 
     // Stage Hunk 1 only.
-    let (edits_1, _) = uncommitted_snap.compute_uncommitted_index_edits_for_whitespace_filter(
-        &unstaged_snap,
-        true,
-        &visible_hunks[1..2],
-        &touching_snapshot,
-        true,
-        WhitespaceDiffFilter::FollowSettings,
-    );
+    let (edits_1, _) = uncommitted_snap
+        .compute_uncommitted_index_edits_for_whitespace_filter(
+            &unstaged_snap,
+            true,
+            &visible_hunks[1..2],
+            &touching_snapshot,
+            true,
+            WhitespaceDiffFilter::FollowSettings,
+        )
+        .unwrap();
     assert_eq!(edits_1.unwrap(), vec![(8..19, Arc::from(""))]);
 
     // Whole-file mark_all_hunks_pending and suppress_all_hunks_pending mark narrowed whitespace hunks too.
@@ -1260,14 +1267,16 @@ async fn test_ignore_whitespace_leading_touching_pending_and_eof_monotonicity(
         DiffHunkSecondaryStatus::HasSecondaryHunk
     );
 
-    let (stage_0, _) = uncommitted_snap.compute_uncommitted_index_edits_for_whitespace_filter(
-        &unstaged_snap,
-        true,
-        &visible_hunks[0..1],
-        &snapshot,
-        true,
-        WhitespaceDiffFilter::FollowSettings,
-    );
+    let (stage_0, _) = uncommitted_snap
+        .compute_uncommitted_index_edits_for_whitespace_filter(
+            &unstaged_snap,
+            true,
+            &visible_hunks[0..1],
+            &snapshot,
+            true,
+            WhitespaceDiffFilter::FollowSettings,
+        )
+        .unwrap();
     let staged_0_index = apply_index_edits(head, &stage_0.unwrap());
     assert_eq!(staged_0_index, "\nprefix(foo);\nc = 3;\n");
 
@@ -1300,20 +1309,23 @@ async fn test_ignore_whitespace_leading_touching_pending_and_eof_monotonicity(
             &snapshot,
             true,
             WhitespaceDiffFilter::FollowSettings,
-        );
+        )
+        .unwrap();
     assert_eq!(
         apply_index_edits(&staged_0_index, &unstage_0.unwrap()),
         head
     );
 
-    let (stage_1, _) = uncommitted_snap.compute_uncommitted_index_edits_for_whitespace_filter(
-        &unstaged_snap,
-        true,
-        &visible_hunks[1..2],
-        &snapshot,
-        true,
-        WhitespaceDiffFilter::FollowSettings,
-    );
+    let (stage_1, _) = uncommitted_snap
+        .compute_uncommitted_index_edits_for_whitespace_filter(
+            &unstaged_snap,
+            true,
+            &visible_hunks[1..2],
+            &snapshot,
+            true,
+            WhitespaceDiffFilter::FollowSettings,
+        )
+        .unwrap();
     assert_eq!(
         apply_index_edits(head, &stage_1.unwrap()),
         "let a = 1;\n\nprefix(bar);\nc = 3;\n"
@@ -1324,14 +1336,16 @@ async fn test_ignore_whitespace_leading_touching_pending_and_eof_monotonicity(
         let mut snapshot_copy = uncommitted_snap.clone();
         for &index in order {
             let hunk = &visible_hunks[index];
-            let (_, pending) = snapshot_copy.compute_uncommitted_index_edits_for_whitespace_filter(
-                &unstaged_snap,
-                true,
-                std::slice::from_ref(hunk),
-                &snapshot,
-                true,
-                WhitespaceDiffFilter::FollowSettings,
-            );
+            let (_, pending) = snapshot_copy
+                .compute_uncommitted_index_edits_for_whitespace_filter(
+                    &unstaged_snap,
+                    true,
+                    std::slice::from_ref(hunk),
+                    &snapshot,
+                    true,
+                    WhitespaceDiffFilter::FollowSettings,
+                )
+                .unwrap();
             snapshot_copy = uncommitted.update(cx, |diff, cx| {
                 diff.set_pending_hunks(&pending, &snapshot, cx);
                 diff.snapshot(cx)
@@ -1376,14 +1390,16 @@ async fn test_ignore_whitespace_leading_touching_pending_and_eof_monotonicity(
         let mut snapshot_copy = trailing_uncommitted_snap.clone();
         for &index in order {
             let hunk = &trailing_hunks[index];
-            let (_, pending) = snapshot_copy.compute_uncommitted_index_edits_for_whitespace_filter(
-                &trailing_unstaged_snap,
-                true,
-                std::slice::from_ref(hunk),
-                &trailing_snapshot,
-                true,
-                WhitespaceDiffFilter::FollowSettings,
-            );
+            let (_, pending) = snapshot_copy
+                .compute_uncommitted_index_edits_for_whitespace_filter(
+                    &trailing_unstaged_snap,
+                    true,
+                    std::slice::from_ref(hunk),
+                    &trailing_snapshot,
+                    true,
+                    WhitespaceDiffFilter::FollowSettings,
+                )
+                .unwrap();
             snapshot_copy = trailing_uncommitted.update(cx, |diff, cx| {
                 diff.set_pending_hunks(&pending, &trailing_snapshot, cx);
                 diff.snapshot(cx)
@@ -1433,7 +1449,8 @@ async fn test_ignore_whitespace_leading_touching_pending_and_eof_monotonicity(
             &hidden_snapshot,
             true,
             WhitespaceDiffFilter::FollowSettings,
-        );
+        )
+        .unwrap();
     assert_eq!(
         apply_index_edits(hidden_index, &unstage_hidden_edits.unwrap()),
         hidden_head
@@ -2070,6 +2087,75 @@ async fn test_primary_listener_sees_settled_secondary_status(cx: &mut gpui::Test
     );
 }
 
+/// Unstaging from a whitespace-filtered uncommitted view computes index edits
+/// from the uncommitted diff and its unstaged secondary. While either lacks
+/// the view's mode, or the two hold different modes, it must refuse instead
+/// of following raw hunks or reporting success with no edits.
+#[gpui::test]
+async fn test_uncommitted_index_edits_refuse_until_both_diffs_hold_the_mode(
+    cx: &mut gpui::TestAppContext,
+) {
+    override_test_settings(cx);
+    let head = "foo(1);\nbar();\n";
+    let staged = "  foo(1);\nBAR();\n";
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace);
+    let buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        staged.to_string(),
+    );
+    let buffer_snapshot = buffer.snapshot();
+    let unstaged_diff = cx.new(|cx| BufferDiff::new_with_base_text(staged, &buffer_snapshot, cx));
+    let uncommitted_diff = cx.new(|cx| {
+        let mut diff = BufferDiff::new_with_base_text(head, &buffer_snapshot, cx);
+        diff.set_secondary_diff(unstaged_diff.clone(), cx);
+        diff
+    });
+    cx.run_until_parked();
+    let raw = uncommitted_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
+    let raw_unstaged = unstaged_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
+    let unstage = |uncommitted: &BufferDiffSnapshot, unstaged: &BufferDiffSnapshot| {
+        let hunks = uncommitted
+            .hunks_for_whitespace_filter(&buffer_snapshot, filter)
+            .collect::<Vec<_>>();
+        uncommitted
+            .compute_uncommitted_index_edits_for_whitespace_filter(
+                unstaged,
+                false,
+                &hunks,
+                &buffer_snapshot,
+                true,
+                filter,
+            )
+            .map(|(edits, _)| edits)
+    };
+    assert_eq!(unstage(&raw, &raw_unstaged), Err(WhitespaceModePending));
+    assert!(!raw.is_ready_for_whitespace_filter(filter));
+
+    let viewer = cx.new(|_| ());
+    uncommitted_diff.update(cx, |diff, cx| {
+        diff.set_viewer_whitespace_override(
+            viewer.downgrade().into(),
+            Some(WhitespaceDiffMode::IgnoreWhitespace),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let settled = uncommitted_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
+    let settled_unstaged = unstaged_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
+    assert_eq!(unstage(&settled, &raw_unstaged), Err(WhitespaceModePending));
+    assert!(settled.is_ready_for_whitespace_filter(filter));
+
+    let edits = unstage(&settled, &settled_unstaged)
+        .expect("both diffs hold the mode")
+        .expect("`None` edits would remove the file from the index");
+    let mut index = Rope::from(staged);
+    for (range, text) in edits.iter().rev() {
+        index.replace(range.clone(), text);
+    }
+    assert_eq!(index.to_string(), "  foo(1);\nbar();\n");
+}
+
 /// Staging under the view's whitespace control while the unstaged diff
 /// has not yet computed the viewer's mode must either match the settled result
 /// or leave the index alone, never write hidden whitespace.
@@ -2126,14 +2212,16 @@ async fn test_stage_during_override_window_never_writes_hidden_whitespace(
                 .iter()
                 .map(|hunk| hunk.secondary_status)
                 .collect::<Vec<_>>();
-            let (edits, _) = snapshot.compute_uncommitted_index_edits_for_whitespace_filter(
+            let Ok((edits, _)) = snapshot.compute_uncommitted_index_edits_for_whitespace_filter(
                 unstaged,
                 stage,
                 &hunks,
                 &buffer_snapshot,
                 true,
                 filter,
-            );
+            ) else {
+                return (statuses, unstaged.base_text.text());
+            };
             let edits = edits.expect("`None` edits would remove the file from the index");
             let mut index = unstaged.base_text.as_rope().clone();
             for (range, text) in edits.iter().rev() {
@@ -2209,14 +2297,16 @@ async fn test_git_store_update_order_settles_mixed_modes(cx: &mut gpui::TestAppC
     let hunks = primary
         .hunks_for_whitespace_filter(&buffer_snapshot, filter)
         .collect::<Vec<_>>();
-    let (edits, _) = primary.compute_uncommitted_index_edits_for_whitespace_filter(
-        &unstaged,
-        true,
-        &hunks,
-        &buffer_snapshot,
-        true,
-        filter,
-    );
+    let (edits, _) = primary
+        .compute_uncommitted_index_edits_for_whitespace_filter(
+            &unstaged,
+            true,
+            &hunks,
+            &buffer_snapshot,
+            true,
+            filter,
+        )
+        .unwrap();
     let edits = edits.expect("`None` edits would remove the file from the index");
     let mut index = unstaged.base_text.as_rope().clone();
     for (range, text) in edits.iter().rev() {
@@ -2276,7 +2366,7 @@ fn unstage_all_hunks(
     unstaged: &BufferDiffSnapshot,
     buffer_snapshot: &text::BufferSnapshot,
     filter: WhitespaceDiffFilter,
-) -> (Vec<DiffHunkSecondaryStatus>, Option<String>) {
+) -> Result<(Vec<DiffHunkSecondaryStatus>, Option<String>), WhitespaceModePending> {
     let hunks = primary
         .hunks_for_whitespace_filter(buffer_snapshot, filter)
         .collect::<Vec<_>>();
@@ -2288,7 +2378,7 @@ fn unstage_all_hunks(
         buffer_snapshot,
         true,
         filter,
-    );
+    )?;
     // git_store maps `None` to "no index entry" and runs
     // `git update-index --force-remove` for it.
     let index = edits.map(|edits| {
@@ -2298,7 +2388,7 @@ fn unstage_all_hunks(
         }
         index.to_string()
     });
-    (statuses, index)
+    Ok((statuses, index))
 }
 
 /// With a per-language whitespace setting, the unstaged diff resolves the
@@ -2350,7 +2440,7 @@ async fn test_unstage_with_language_scoped_setting_restores_head_text(
     let primary = uncommitted_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
     let unstaged = unstaged_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
     let filter = WhitespaceDiffFilter::FollowSettings;
-    let (_, index) = unstage_all_hunks(&primary, &unstaged, &buffer_snapshot, filter);
+    let (_, index) = unstage_all_hunks(&primary, &unstaged, &buffer_snapshot, filter).unwrap();
     assert_eq!(
         index.as_deref(),
         Some(head_text),
@@ -2359,8 +2449,8 @@ async fn test_unstage_with_language_scoped_setting_restores_head_text(
 }
 
 /// While the uncommitted diff has the viewer mode and the unstaged diff does
-/// not yet, unstaging must return edits, never `None`, which git_store writes
-/// as removing the file from the index.
+/// not yet, unstaging must refuse. It once returned `None` edits there, which
+/// git_store writes as removing the file from the index.
 #[gpui::test]
 async fn test_unstage_in_override_window_never_removes_index_entry(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
@@ -2410,14 +2500,12 @@ async fn test_unstage_in_override_window_never_removes_index_entry(cx: &mut gpui
     cx.run_until_parked();
     let primary = uncommitted_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
     let unstaged = unstaged_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
-    let settled = unstage_all_hunks(&primary, &unstaged, &buffer_snapshot, filter);
+    let settled = unstage_all_hunks(&primary, &unstaged, &buffer_snapshot, filter).unwrap();
     assert_eq!(settled.1.as_deref(), Some(head_text));
-    let window_index = window
-        .1
-        .expect("`None` edits would remove the file from the index");
-    assert!(
-        window_index == head_text || window_index == index_text,
-        "unstage in the mixed-mode window must restore HEAD's text or leave the index alone, got {window_index:?}"
+    assert_eq!(
+        window,
+        Err(WhitespaceModePending),
+        "unstage in the mixed-mode window must refuse; `None` edits would remove the file from the index"
     );
 }
 
@@ -3161,14 +3249,16 @@ async fn test_unstage_deletion_after_hidden_blank_line_near_multibyte_text(
         "only the deleted line is visible"
     );
 
-    let (edits, _) = uncommitted_snapshot.compute_uncommitted_index_edits_for_whitespace_filter(
-        &unstaged_snapshot,
-        false,
-        &hunks,
-        &buffer_snapshot,
-        true,
-        WhitespaceDiffFilter::FollowSettings,
-    );
+    let (edits, _) = uncommitted_snapshot
+        .compute_uncommitted_index_edits_for_whitespace_filter(
+            &unstaged_snapshot,
+            false,
+            &hunks,
+            &buffer_snapshot,
+            true,
+            WhitespaceDiffFilter::FollowSettings,
+        )
+        .unwrap();
     let mut new_index = index.to_string();
     for (range, replacement) in edits.unwrap_or_default().iter().rev() {
         new_index.replace_range(range.clone(), replacement);

@@ -18,7 +18,7 @@ use askpass::{AskPassDelegate, EncryptedPassword, IKnowWhatIAmDoingAndIHaveReadT
 use async_lock::Semaphore;
 use buffer_diff::{
     BufferDiff, DiffHunk, DiffHunkSecondaryStatus, DiffHunkSelection, DiffOperations, PendingHunk,
-    PendingSense, WhitespaceDiffFilter, WhitespaceDiffMode,
+    PendingSense, WhitespaceDiffFilter, WhitespaceDiffMode, WhitespaceModePending,
 };
 use client::ProjectId;
 use collections::HashMap;
@@ -1742,11 +1742,7 @@ impl GitStore {
         if !hunk_selections.iter().all(|selection| {
             unstaged_snapshot.has_diff_for_whitespace_filter(selection.whitespace_diff_filter)
         }) {
-            // The view's whitespace mode has not reached the unstaged diff yet;
-            // its raw hunks include changes the view hides.
-            anyhow::bail!(
-                "cannot stage hunks until the unstaged diff has computed the view's whitespace mode"
-            );
+            return Err(WhitespaceModePending.into());
         }
 
         // Decompose: the unstaged hunks the worktree region covers carry the
@@ -2022,7 +2018,7 @@ impl GitStore {
                 &buffer_snapshot,
                 file_exists,
                 whitespace_diff_filter,
-            );
+            )?;
         drop(uncommitted_snapshot);
 
         let diff_state = self
@@ -2103,6 +2099,11 @@ impl GitStore {
             .context("index text is not loaded")?;
         let index_snapshot = index_buffer.read(cx).text_snapshot();
         let staged_snapshot = staged_diff.read(cx).snapshot(cx);
+        if !hunk_selections.iter().all(|selection| {
+            staged_snapshot.has_diff_for_whitespace_filter(selection.whitespace_diff_filter)
+        }) {
+            return Err(WhitespaceModePending.into());
+        }
 
         let mut hunks = Vec::new();
         for selection in &hunk_selections {

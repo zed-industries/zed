@@ -26,6 +26,7 @@ use std::{
     sync::Arc,
 };
 use ui::{DiffStat, Divider, Icon, Tooltip, Window, prelude::*};
+use util::ResultExt as _;
 use workspace::{
     ItemNavHistory, SerializableItem, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
@@ -94,7 +95,7 @@ impl DiffHunkRenderer for UnstagedDiffHunkRenderer {
                                     )
                                     .collect();
                                 if !hunks.is_empty() {
-                                    editor.apply_restore(hunks, window, cx);
+                                    editor.apply_restore(hunks, window, cx).log_err();
                                 }
                             });
                         }
@@ -613,7 +614,7 @@ impl UnstagedDiffToolbar {
             .collect();
         if !hunks.is_empty() {
             editor.update(cx, |editor, cx| {
-                editor.apply_restore(hunks, window, cx);
+                editor.apply_restore(hunks, window, cx).log_err();
             });
         }
     }

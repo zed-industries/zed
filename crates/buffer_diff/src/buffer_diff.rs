@@ -66,6 +66,22 @@ pub struct DiffHunkSelection {
     pub whitespace_diff_filter: WhitespaceDiffFilter,
 }
 
+/// Refuses a stage, unstage or restore while a diff it reads has not yet
+/// computed the whitespace mode the view shows: its raw hunks include changes
+/// the view hides, so acting on them would touch hidden whitespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WhitespaceModePending;
+
+impl std::fmt::Display for WhitespaceModePending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "The diff is still applying its whitespace setting. Nothing was changed; try again.",
+        )
+    }
+}
+
+impl std::error::Error for WhitespaceModePending {}
+
 pub trait DiffOperations {
     fn supports_staging(&self) -> bool;
     fn supports_unstaging(&self) -> bool;
@@ -417,6 +433,18 @@ impl BufferDiffSnapshot {
     /// from a snapshot that does not would act on hunks the view hides.
     pub fn has_diff_for_whitespace_filter(&self, filter: WhitespaceDiffFilter) -> bool {
         self.has_whitespace_diff_mode(filter.effective_mode(self.whitespace_diff_mode))
+    }
+
+    /// Whether this diff, and its secondary when it has one, hold the hunks
+    /// `filter` asks for in the same mode, so an action on this diff's hunks
+    /// that also changes the secondary's base text follows what the view shows.
+    pub fn is_ready_for_whitespace_filter(&self, filter: WhitespaceDiffFilter) -> bool {
+        self.has_diff_for_whitespace_filter(filter)
+            && self.secondary_diff.as_ref().is_none_or(|secondary| {
+                secondary.has_diff_for_whitespace_filter(filter)
+                    && secondary.effective_whitespace_diff_mode(filter)
+                        == self.effective_whitespace_diff_mode(filter)
+            })
     }
 
     pub fn has_whitespace_diff_mode(&self, mode: WhitespaceDiffMode) -> bool {
@@ -1320,7 +1348,7 @@ impl BufferDiffSnapshot {
         buffer: &text::BufferSnapshot,
         file_exists: bool,
     ) -> (Option<Vec<(Range<usize>, Arc<str>)>>, Vec<PendingHunk>) {
-        self.compute_uncommitted_index_edits_for_whitespace_filter(
+        self.uncommitted_index_edits(
             unstaged_diff,
             stage,
             hunks,
@@ -1330,7 +1358,30 @@ impl BufferDiffSnapshot {
         )
     }
 
+    /// Refuses while either diff lacks the hunks `filter` asks for, or the two
+    /// resolve it to different modes: the edits would then follow hunks the
+    /// view does not show.
     pub fn compute_uncommitted_index_edits_for_whitespace_filter(
+        &self,
+        unstaged_diff: &Self,
+        stage: bool,
+        hunks: &[DiffHunk],
+        buffer: &text::BufferSnapshot,
+        file_exists: bool,
+        filter: WhitespaceDiffFilter,
+    ) -> Result<(Option<Vec<(Range<usize>, Arc<str>)>>, Vec<PendingHunk>), WhitespaceModePending>
+    {
+        if !self.has_diff_for_whitespace_filter(filter)
+            || !unstaged_diff.has_diff_for_whitespace_filter(filter)
+            || self.effective_whitespace_diff_mode(filter)
+                != unstaged_diff.effective_whitespace_diff_mode(filter)
+        {
+            return Err(WhitespaceModePending);
+        }
+        Ok(self.uncommitted_index_edits(unstaged_diff, stage, hunks, buffer, file_exists, filter))
+    }
+
+    fn uncommitted_index_edits(
         &self,
         unstaged_diff: &Self,
         stage: bool,
@@ -1388,17 +1439,7 @@ impl BufferDiffSnapshot {
             })
             .peekable();
 
-        let filtered = self.effective_whitespace_diff_mode(filter) != WhitespaceDiffMode::None;
-        if filtered
-            != (unstaged_diff.effective_whitespace_diff_mode(filter) != WhitespaceDiffMode::None)
-        {
-            // The two diffs are in different modes until the override
-            // recalculation lands; staging against raw hunks would write
-            // whitespace the view hides into the index. `Some` of no edits,
-            // because `None` means the file is removed from the index.
-            return (Some(Vec::new()), Vec::new());
-        }
-        if filtered {
+        if self.effective_whitespace_diff_mode(filter) != WhitespaceDiffMode::None {
             push_whitespace_uncommitted_index_edits(
                 self,
                 unstaged_diff,
