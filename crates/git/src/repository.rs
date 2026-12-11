@@ -645,6 +645,17 @@ async fn is_shallow_boundary_commit(
         .any(|line| line.trim() == oid.trim()))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubmoduleDiffContent {
+    pub head: Option<String>,
+    pub index: Option<String>,
+    pub worktree: Option<String>,
+}
+
+fn is_hex_oid(oid: &str) -> bool {
+    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct Remote {
     pub name: SharedString,
@@ -840,6 +851,13 @@ pub trait GitRepository: Send + Sync {
 
     fn load_revisions(&self, revisions: Vec<String>)
     -> BoxFuture<'_, Result<Vec<Option<Vec<u8>>>>>;
+
+    fn load_submodule_diff(
+        &self,
+        _path: RepoPath,
+    ) -> BoxFuture<'_, Result<Option<SubmoduleDiffContent>>> {
+        futures::future::ready(Ok(None)).boxed()
+    }
 
     fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>>;
 
@@ -1909,6 +1927,9 @@ impl GitRepository for RealGitRepository {
                         [.., "missing"] => {
                             results.push(None);
                         }
+                        [oid, "submodule"] if is_hex_oid(oid) => {
+                            results.push(Some(format!("Subproject commit {oid}\n").into_bytes()));
+                        }
                         [_, object_type, size_str] => {
                             let size: usize = size_str
                                 .parse()
@@ -1931,6 +1952,143 @@ impl GitRepository for RealGitRepository {
                 drop(stdin);
                 process.output().await?;
                 Ok(results)
+            })
+            .boxed()
+    }
+
+    fn load_submodule_diff(
+        &self,
+        path: RepoPath,
+    ) -> BoxFuture<'_, Result<Option<SubmoduleDiffContent>>> {
+        let git = self.git_binary_in_worktree();
+        let working_directory = self.working_directory.clone();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let unix_path = path.as_unix_str();
+                if unix_path.contains('\n') {
+                    return Ok(None);
+                }
+
+                let mut process = git
+                    .build_command(&["cat-file", "--batch-check"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()?;
+
+                let mut stdin = BufWriter::new(process.stdin.take().context("no stdin")?);
+                let revisions = [
+                    format!("HEAD:{unix_path}"),
+                    format!(":{unix_path}"),
+                    format!(":2:{unix_path}"),
+                    format!(":3:{unix_path}"),
+                ];
+                for revision in &revisions {
+                    stdin.write_all(revision.as_bytes()).await?;
+                    stdin.write_all(b"\n").await?;
+                }
+                stdin.flush().await?;
+                drop(stdin);
+
+                let output = process.output().await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "git cat-file --batch-check for submodule failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let mut lines = stdout.lines();
+                let parse_submodule_line = |line: Option<&str>| -> Option<String> {
+                    let (oid, object_type) = line?.trim().split_once(' ')?;
+                    if object_type == "submodule" && is_hex_oid(oid) {
+                        Some(format!("Subproject commit {oid}\n"))
+                    } else {
+                        None
+                    }
+                };
+
+                let head = parse_submodule_line(lines.next());
+                let index = parse_submodule_line(lines.next());
+                let stage_ours = parse_submodule_line(lines.next());
+                let stage_theirs = parse_submodule_line(lines.next());
+
+                if head.is_none()
+                    && index.is_none()
+                    && stage_ours.is_none()
+                    && stage_theirs.is_none()
+                {
+                    return Ok(None);
+                }
+
+                let worktree = if index.is_some() {
+                    let literal_pathspec = format!(":(literal){unix_path}");
+                    let diff_output = git
+                        .build_command(&[
+                            "diff",
+                            "--ignore-submodules=none",
+                            "--no-ext-diff",
+                            "--no-color",
+                            "--submodule=short",
+                            "--",
+                            literal_pathspec.as_str(),
+                        ])
+                        .output()
+                        .await?;
+                    anyhow::ensure!(
+                        diff_output.status.success(),
+                        "git diff for submodule failed: {}",
+                        String::from_utf8_lossy(&diff_output.stderr)
+                    );
+                    let diff_stdout = String::from_utf8_lossy(&diff_output.stdout);
+                    if let Some(added_commit) = diff_stdout
+                        .lines()
+                        .find_map(|line| line.strip_prefix("+Subproject commit "))
+                    {
+                        Some(format!("Subproject commit {added_commit}\n"))
+                    } else if diff_stdout
+                        .lines()
+                        .any(|line| line.starts_with("-Subproject commit "))
+                    {
+                        None
+                    } else {
+                        index.clone()
+                    }
+                } else if stage_ours.is_some() || stage_theirs.is_some() {
+                    let mut current = None;
+                    if let Some(working_directory) = working_directory {
+                        let submodule_dir = working_directory.join(path.as_std_path());
+                        if submodule_dir.is_dir() {
+                            let rev_output = git
+                                .build_command(&[
+                                    OsStr::new("-C"),
+                                    submodule_dir.as_os_str(),
+                                    OsStr::new("rev-parse"),
+                                    OsStr::new("HEAD"),
+                                ])
+                                .output()
+                                .await?;
+                            if rev_output.status.success() {
+                                let oid = String::from_utf8_lossy(&rev_output.stdout)
+                                    .trim()
+                                    .to_string();
+                                if is_hex_oid(&oid) {
+                                    current = Some(format!("Subproject commit {oid}\n"));
+                                }
+                            }
+                        }
+                    }
+                    current
+                } else {
+                    None
+                };
+
+                Ok(Some(SubmoduleDiffContent {
+                    head,
+                    index,
+                    worktree,
+                }))
             })
             .boxed()
     }
@@ -5342,6 +5500,221 @@ mod tests {
         );
         assert_eq!(gitlink.new_content, None);
         assert!(!gitlink.is_binary);
+    }
+
+    #[gpui::test]
+    async fn test_load_revisions_and_submodule_diff(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let sub_origin = tempfile::tempdir().expect("failed to create submodule origin");
+        git_init_repo(sub_origin.path());
+        fs::write(sub_origin.path().join("file.txt"), "v1\n").unwrap();
+        git_command(sub_origin.path(), ["add", "file.txt"]);
+        git_command(sub_origin.path(), ["commit", "-m", "c1"]);
+        let commit_1 = git_command_output(sub_origin.path(), ["rev-parse", "HEAD"]);
+
+        fs::write(sub_origin.path().join("file.txt"), "v2\n").unwrap();
+        git_command(sub_origin.path(), ["add", "file.txt"]);
+        git_command(sub_origin.path(), ["commit", "-m", "c2"]);
+        let commit_2 = git_command_output(sub_origin.path(), ["rev-parse", "HEAD"]);
+
+        fs::write(sub_origin.path().join("file.txt"), "v3\n").unwrap();
+        git_command(sub_origin.path(), ["add", "file.txt"]);
+        git_command(sub_origin.path(), ["commit", "-m", "c3"]);
+        let commit_3 = git_command_output(sub_origin.path(), ["rev-parse", "HEAD"]);
+
+        let parent_dir = tempfile::tempdir().expect("failed to create parent repository");
+        git_init_repo(parent_dir.path());
+        fs::write(parent_dir.path().join("README.md"), "hello\n").unwrap();
+        git_command(parent_dir.path(), ["add", "README.md"]);
+        git_command(parent_dir.path(), ["commit", "-m", "initial"]);
+
+        let sub_origin_str = sub_origin.path().to_str().unwrap();
+        git_command(
+            parent_dir.path(),
+            [
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_origin_str,
+                "extensions/theme",
+            ],
+        );
+        let sub_dir = parent_dir.path().join("extensions/theme");
+        git_command(&sub_dir, ["checkout", &commit_1]);
+        git_command(parent_dir.path(), ["add", "extensions/theme"]);
+
+        let repository = RealGitRepository::new(
+            &parent_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        // Regular file returns None from load_submodule_diff.
+        assert_eq!(
+            repository
+                .load_submodule_diff(repo_path("README.md"))
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Added submodule (staged, not yet in HEAD).
+        assert_eq!(
+            repository
+                .load_submodule_diff(repo_path("extensions/theme"))
+                .await
+                .unwrap(),
+            Some(SubmoduleDiffContent {
+                head: None,
+                index: Some(format!("Subproject commit {commit_1}\n")),
+                worktree: Some(format!("Subproject commit {commit_1}\n")),
+            })
+        );
+
+        git_command(parent_dir.path(), ["commit", "-m", "add submodule"]);
+
+        // load_revisions handles gitlinks mixed with regular blobs and missing entries.
+        let revisions = repository
+            .load_revisions(vec![
+                "HEAD:extensions/theme".to_string(),
+                "HEAD:README.md".to_string(),
+                ":extensions/theme".to_string(),
+                "HEAD:does-not-exist".to_string(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            revisions,
+            vec![
+                Some(format!("Subproject commit {commit_1}\n").into_bytes()),
+                Some(b"hello\n".to_vec()),
+                Some(format!("Subproject commit {commit_1}\n").into_bytes()),
+                None,
+            ]
+        );
+
+        // Unstaged submodule commit update (HEAD=c1, index=c1, worktree=c2).
+        git_command(&sub_dir, ["checkout", &commit_2]);
+        assert_eq!(
+            repository
+                .load_submodule_diff(repo_path("extensions/theme"))
+                .await
+                .unwrap(),
+            Some(SubmoduleDiffContent {
+                head: Some(format!("Subproject commit {commit_1}\n")),
+                index: Some(format!("Subproject commit {commit_1}\n")),
+                worktree: Some(format!("Subproject commit {commit_2}\n")),
+            })
+        );
+
+        // Staged submodule commit update (HEAD=c1, index=c2, worktree=c2).
+        git_command(parent_dir.path(), ["add", "extensions/theme"]);
+        assert_eq!(
+            repository
+                .load_submodule_diff(repo_path("extensions/theme"))
+                .await
+                .unwrap(),
+            Some(SubmoduleDiffContent {
+                head: Some(format!("Subproject commit {commit_1}\n")),
+                index: Some(format!("Subproject commit {commit_2}\n")),
+                worktree: Some(format!("Subproject commit {commit_2}\n")),
+            })
+        );
+
+        // Partially staged submodule update (HEAD=c1, index=c2, worktree=c3).
+        git_command(&sub_dir, ["checkout", &commit_3]);
+        assert_eq!(
+            repository
+                .load_submodule_diff(repo_path("extensions/theme"))
+                .await
+                .unwrap(),
+            Some(SubmoduleDiffContent {
+                head: Some(format!("Subproject commit {commit_1}\n")),
+                index: Some(format!("Subproject commit {commit_2}\n")),
+                worktree: Some(format!("Subproject commit {commit_3}\n")),
+            })
+        );
+
+        // Dirty tracked file inside submodule appends `-dirty`.
+        fs::write(sub_dir.join("file.txt"), "dirty\n").unwrap();
+        assert_eq!(
+            repository
+                .load_submodule_diff(repo_path("extensions/theme"))
+                .await
+                .unwrap(),
+            Some(SubmoduleDiffContent {
+                head: Some(format!("Subproject commit {commit_1}\n")),
+                index: Some(format!("Subproject commit {commit_2}\n")),
+                worktree: Some(format!("Subproject commit {commit_3}-dirty\n")),
+            })
+        );
+
+        // Clean tracked file, add untracked file at index commit -> still `-dirty`.
+        git_command(&sub_dir, ["checkout", "--", "file.txt"]);
+        git_command(&sub_dir, ["checkout", &commit_2]);
+        fs::write(sub_dir.join("untracked.txt"), "untracked\n").unwrap();
+        assert_eq!(
+            repository
+                .load_submodule_diff(repo_path("extensions/theme"))
+                .await
+                .unwrap(),
+            Some(SubmoduleDiffContent {
+                head: Some(format!("Subproject commit {commit_1}\n")),
+                index: Some(format!("Subproject commit {commit_2}\n")),
+                worktree: Some(format!("Subproject commit {commit_2}-dirty\n")),
+            })
+        );
+        fs::remove_file(sub_dir.join("untracked.txt")).unwrap();
+
+        git_command(parent_dir.path(), ["add", "extensions/theme"]);
+        git_command(parent_dir.path(), ["commit", "-m", "bump submodule"]);
+
+        // Submodule removed from worktree only -> worktree is None.
+        fs::remove_dir_all(&sub_dir).unwrap();
+        assert_eq!(
+            repository
+                .load_submodule_diff(repo_path("extensions/theme"))
+                .await
+                .unwrap(),
+            Some(SubmoduleDiffContent {
+                head: Some(format!("Subproject commit {commit_2}\n")),
+                index: Some(format!("Subproject commit {commit_2}\n")),
+                worktree: None,
+            })
+        );
+
+        // Submodule path containing glob metacharacters (`[1]`) is matched literally.
+        git_command(
+            parent_dir.path(),
+            [
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_origin_str,
+                "extensions/theme[1]",
+            ],
+        );
+        let glob_sub_dir = parent_dir.path().join("extensions/theme[1]");
+        git_command(&glob_sub_dir, ["checkout", &commit_1]);
+        git_command(parent_dir.path(), ["add", "extensions/theme[1]"]);
+        git_command(&glob_sub_dir, ["checkout", &commit_2]);
+        assert_eq!(
+            repository
+                .load_submodule_diff(repo_path("extensions/theme[1]"))
+                .await
+                .unwrap(),
+            Some(SubmoduleDiffContent {
+                head: None,
+                index: Some(format!("Subproject commit {commit_1}\n")),
+                worktree: Some(format!("Subproject commit {commit_2}\n")),
+            })
+        );
     }
 
     #[gpui::test]
