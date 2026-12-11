@@ -32,8 +32,8 @@ use crate::{
     split_editor_view::{SplitEditorState, SplitEditorView},
 };
 use ui::{
-    ContextMenu, IconPosition, PopoverMenu, TintColor, Toggleable as _, Tooltip, prelude::*,
-    render_modifiers,
+    ContextMenu, IconPosition, PopoverMenu, PopoverMenuHandle, TintColor, Toggleable as _, Tooltip,
+    prelude::*, render_modifiers,
 };
 use workspace::{
     ActivatePaneLeft, ActivatePaneRight, Item, ToolbarItemLocation, Workspace,
@@ -444,6 +444,8 @@ actions!(
         WhitespaceDiffModeIgnoreEmptyLines,
         /// Cycles through whitespace diff filtering modes.
         CycleWhitespaceDiffMode,
+        /// Opens the menu of whitespace diff filtering modes.
+        ToggleWhitespaceDiffModeMenu,
     ]
 );
 
@@ -550,12 +552,18 @@ impl RenderOnce for DiffStyleControls {
         let whitespace_diff_mode = Self::current_whitespace_diff_mode(&self.splittable_editor, cx);
         let is_filtering_whitespace = whitespace_diff_mode != WhitespaceDiffMode::None;
         let focus_handle = self.splittable_editor.read(cx).focus_handle(cx);
+        let menu_handle = self
+            .splittable_editor
+            .read(cx)
+            .whitespace_diff_mode_menu
+            .clone();
         let splittable_editor = self.splittable_editor.clone();
 
         h_flex()
             .gap_1()
             .child(
                 PopoverMenu::new("whitespace-diff-mode")
+                    .with_handle(menu_handle)
                     .trigger_with_tooltip(
                         IconButton::new("whitespace-diff-mode", IconName::Space)
                             .icon_size(IconSize::Small)
@@ -682,6 +690,10 @@ pub struct SplittableEditor {
     /// Diffs this view needs the override applied to while they have no
     /// excerpts, and so are not yet in either multibuffer.
     unexcerpted_diffs: Vec<WeakEntity<BufferDiff>>,
+    /// Lets [`ToggleWhitespaceDiffModeMenu`] open the menu wherever this
+    /// view's [`DiffStyleControls`] are drawn, since a populated diff's
+    /// editor keeps Tab for indentation.
+    whitespace_diff_mode_menu: PopoverMenuHandle<ContextMenu>,
     workspace: WeakEntity<Workspace>,
     split_state: Entity<SplitEditorState>,
     searched_side: Option<SplitSide>,
@@ -851,6 +863,7 @@ impl SplittableEditor {
             rhs_multibuffer,
             lhs: None,
             whitespace_diff_override: None,
+            whitespace_diff_mode_menu: PopoverMenuHandle::default(),
             unexcerpted_diffs: Vec::new(),
             workspace: workspace.downgrade(),
             split_state,
@@ -1303,6 +1316,16 @@ impl SplittableEditor {
         editor: &Entity<Self>,
     ) -> E {
         let editor = editor.downgrade();
+        let toggle_menu = {
+            let editor = editor.clone();
+            move |_: &ToggleWhitespaceDiffModeMenu, window: &mut Window, cx: &mut App| {
+                if let Ok(menu) =
+                    editor.read_with(cx, |editor, _| editor.whitespace_diff_mode_menu.clone())
+                {
+                    menu.toggle(window, cx);
+                }
+            }
+        };
         let apply = Rc::new(
             move |mode: Option<WhitespaceDiffMode>, _window: &mut Window, cx: &mut App| {
                 editor
@@ -1347,6 +1370,7 @@ impl SplittableEditor {
                 }
             })
             .on_action(move |_: &CycleWhitespaceDiffMode, window, cx| apply(None, window, cx))
+            .on_action(toggle_menu)
     }
 
     fn intercept_toggle_breakpoint(

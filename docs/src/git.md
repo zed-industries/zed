@@ -92,6 +92,7 @@ Dedicated diff views, such as the Project Diff, can hide changes that only touch
 - {#action editor::WhitespaceDiffModeIgnore}: ignore spaces and tabs anywhere within lines.
 - {#action editor::WhitespaceDiffModeIgnoreEmptyLines}: also ignore empty lines, and lines that were wrapped or joined without changing their content.
 - {#action editor::CycleWhitespaceDiffMode}: switch to the next mode.
+- {#action editor::ToggleWhitespaceDiffModeMenu}: open the whitespace button's menu, then pick a mode with the arrow keys and Enter.
 
 Every mode except showing all whitespace also ignores a change that only adds or removes the newline at the end of a file.
 

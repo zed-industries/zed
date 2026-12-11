@@ -134,8 +134,8 @@ pub use multi_buffer::{
 };
 pub use split::{
     CycleWhitespaceDiffMode, DiffStyleControls, SplittableEditor, ToggleSplitDiff,
-    WhitespaceDiffModeIgnore, WhitespaceDiffModeIgnoreEmptyLines, WhitespaceDiffModeNone,
-    WhitespaceDiffModeTrim,
+    ToggleWhitespaceDiffModeMenu, WhitespaceDiffModeIgnore, WhitespaceDiffModeIgnoreEmptyLines,
+    WhitespaceDiffModeNone, WhitespaceDiffModeTrim,
 };
 pub use split_editor_view::SplitEditorView;
 pub use text::Bias;

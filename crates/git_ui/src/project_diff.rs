@@ -3973,6 +3973,139 @@ mod tests {
         assert!(editor_focused(cx), "focus lands in the editor showing it");
     }
 
+    /// In a populated diff the editor keeps Tab for indentation, so the
+    /// whitespace menu opens from the command palette and is operated with
+    /// the default keymap's menu keys.
+    #[gpui::test]
+    async fn test_whitespace_menu_opens_from_the_keyboard_in_a_populated_diff(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            let key_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("default keymap should load");
+            cx.bind_keys(key_bindings);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(settings::WhitespaceDiffMode::IgnoreWhitespace);
+                    settings.git.get_or_insert_default().file_diff =
+                        Some(settings::FileDiffSettingsContent {
+                            show_full_file: Some(false),
+                        });
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "mixed.rs": "    fn spaced() {}  \nfn value() -> u8 { 2 }\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[(
+                "mixed.rs",
+                "fn spaced() {}\nfn value() -> u8 { 1 }\n".into(),
+            )],
+        );
+
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let entry = repository.read_with(cx, |repository, _cx| {
+            let status = repository
+                .status_for_path(&git::repository::RepoPath::from_rel_path(rel_path(
+                    "mixed.rs",
+                )))
+                .unwrap();
+            crate::git_panel::GitStatusEntry {
+                repo_path: status.repo_path.clone(),
+                status: status.status,
+                staging: git::status::StageStatus::Unstaged,
+                diff_stat: status.diff_stat,
+            }
+        });
+        let solo = cx
+            .update(|window, cx| {
+                crate::solo_diff_view::SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let style_toolbar = cx.new(crate::solo_diff_view::SoloDiffStyleToolbar::new);
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.toolbar().update(cx, |toolbar, cx| {
+                    toolbar.add_item(style_toolbar, window, cx);
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.focus(&solo);
+
+        let diff_stat =
+            |cx: &mut VisualTestContext| solo.read_with(cx, |view, cx| view.toolbar_diff_stat(cx));
+        let editor_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| solo.read(cx).focus_handle(cx).is_focused(window))
+        };
+        assert_eq!(diff_stat(cx), Some((1, 1)), "only the value change shows");
+        let available = cx.update(|window, cx| {
+            window
+                .available_actions(cx)
+                .iter()
+                .map(|action| action.name())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            available.contains(&"editor::ToggleWhitespaceDiffModeMenu"),
+            "the command palette lists the menu action"
+        );
+
+        cx.dispatch_action(editor::ToggleWhitespaceDiffModeMenu);
+        cx.run_until_parked();
+        // A popover menu takes focus two frames after it opens, once its
+        // deferred draw has linked it into the dispatch tree.
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        assert!(!editor_focused(cx), "the open menu takes focus");
+        // Home rather than an arrow key: with assistive technology on, as in
+        // test windows, the menu opens on the checked entry instead of none.
+        cx.simulate_keystrokes("home enter");
+        cx.run_until_parked();
+        assert_eq!(
+            diff_stat(cx),
+            Some((2, 2)),
+            "the first entry, Show All Whitespace, shows the spacing change too"
+        );
+        assert!(editor_focused(cx), "closing the menu returns focus");
+    }
+
     /// Solo Diff in Changes Only drops its last excerpt when the view's
     /// whitespace mode hides every change. The view's mode must still reach
     /// the diff, so Show All Changes brings the change back even when a
