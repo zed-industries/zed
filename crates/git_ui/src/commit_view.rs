@@ -445,6 +445,7 @@ impl CommitView {
                         });
                     });
                 });
+                cx.notify();
             })?;
 
             anyhow::Ok(())
@@ -617,6 +618,67 @@ impl CommitView {
         }
     }
 
+    fn file_statuses(&self, cx: &App) -> Option<HashMap<language::BufferId, FileStatus>> {
+        self.editor
+            .read(cx)
+            .rhs_editor()
+            .read(cx)
+            .addon::<CommitDiffAddon>()
+            .map(|addon| addon.file_statuses.clone())
+    }
+
+    /// Shows files another pane of this commit loaded, filtered by this pane's
+    /// own whitespace mode, and the file statuses once that pane has them.
+    fn add_loaded_files(
+        &mut self,
+        files: Vec<CommitLoadedFile>,
+        file_statuses: Option<HashMap<language::BufferId, FileStatus>>,
+        cx: &mut Context<Self>,
+    ) {
+        let filter = self.editor.read(cx).whitespace_diff_filter();
+        let context_lines = multibuffer_context_lines(cx);
+        let added_files = !files.is_empty();
+        for file in files {
+            let snapshot = file.buffer.read(cx).snapshot();
+            let ranges = Self::excerpt_ranges_for_file(
+                &snapshot,
+                &file.diff,
+                file.is_binary,
+                file.is_deleted,
+                filter,
+                cx,
+            );
+            self.editor.update(cx, |editor, cx| {
+                editor.update_excerpts_for_path(
+                    file.path.clone(),
+                    file.buffer.clone(),
+                    ranges,
+                    context_lines,
+                    file.diff.clone(),
+                    cx,
+                );
+            });
+            self.loaded_files.push(file);
+        }
+        if let Some(file_statuses) = file_statuses
+            && self.file_statuses(cx).as_ref() != Some(&file_statuses)
+        {
+            let commit_view = cx.weak_entity();
+            self.editor.update(cx, |editor, cx| {
+                editor.rhs_editor().update(cx, |editor, _| {
+                    editor.register_addon(CommitDiffAddon {
+                        file_statuses,
+                        commit_view,
+                    });
+                });
+            });
+        }
+        if added_files {
+            self.recalculate_diffs_for_current_settings(cx);
+            cx.notify();
+        }
+    }
+
     async fn append_commit_file(
         commit_view: &WeakEntity<Self>,
         file: CommitFile,
@@ -743,6 +805,7 @@ impl CommitView {
             if is_stale {
                 commit_view.recalculate_diffs_for_current_settings(cx);
             }
+            cx.notify();
         })?;
 
         // Batch the insertion of excerpts and yield between batches, to avoid
@@ -1635,33 +1698,34 @@ impl Item for CommitView {
     where
         Self: Sized,
     {
-        let file_statuses = self
-            .editor
-            .read(cx)
-            .rhs_editor()
-            .read(cx)
-            .addon::<CommitDiffAddon>()
-            .map(|addon| addon.file_statuses.clone())
-            .unwrap_or_default();
         let Some(workspace_entity) = self.workspace.upgrade() else {
             return Task::ready(None);
         };
+        let source = cx.entity();
         let project = self.project.clone();
         let diff_view_style = self.editor.read(cx).diff_view_style();
-        let multibuffer = self.multibuffer.clone();
-        Task::ready(Some(cx.new(|cx| {
-            let commit_view = cx.weak_entity();
+        // Each pane gets its own multibuffer, sharing the buffers and diffs:
+        // the whitespace mode a pane shows is set on its multibuffer and
+        // decides which excerpts it has, so sharing one would apply a mode
+        // chosen in one pane to both.
+        let multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
+            multibuffer.set_all_diff_hunks_expanded(cx);
+            multibuffer
+        });
+        let loaded_files = self.loaded_files.clone();
+        let file_statuses = self.file_statuses(cx);
+        let clone = cx.new(|cx| {
             let editor = cx.new({
-                let file_statuses = file_statuses.clone();
                 let project = project.clone();
                 let workspace_entity = workspace_entity.clone();
                 let multibuffer = multibuffer.clone();
                 move |cx| {
                     let editor = SplittableEditor::new(
                         diff_view_style,
-                        multibuffer.clone(),
-                        project.clone(),
-                        workspace_entity.clone(),
+                        multibuffer,
+                        project,
+                        workspace_entity,
                         window,
                         cx,
                     );
@@ -1670,15 +1734,22 @@ impl Item for CommitView {
                         editor.set_show_bookmarks(false, cx);
                         editor.set_show_breakpoints(false, cx);
                         editor.set_show_diff_review_button(true, cx);
-                        editor.register_addon(CommitDiffAddon {
-                            file_statuses,
-                            commit_view,
-                        });
                     });
                     editor
                 }
             });
             let settings_subscription = Self::observe_settings(&editor, cx);
+            // Files the source pane loads after the split reach this pane too.
+            let source_subscription = cx.observe(&source, |this: &mut Self, source, cx| {
+                let source = source.read(cx);
+                let new_files = source
+                    .loaded_files
+                    .get(this.loaded_files.len()..)
+                    .unwrap_or_default()
+                    .to_vec();
+                let file_statuses = source.file_statuses(cx);
+                this.add_loaded_files(new_files, file_statuses, cx);
+            });
             let language_registry = project.read(cx).languages().clone();
             let message = cx.new(|cx| {
                 Markdown::new(
@@ -1688,13 +1759,12 @@ impl Item for CommitView {
                     cx,
                 )
             });
-            let loaded_files = self.loaded_files.clone();
             Self {
                 editor,
                 message,
                 message_expanded: self.message_expanded,
                 message_scroll_handle: ScrollHandle::new(),
-                multibuffer: self.multibuffer.clone(),
+                multibuffer,
                 commit: self.commit.clone(),
                 stash: self.stash,
                 repository: self.repository.clone(),
@@ -1704,12 +1774,19 @@ impl Item for CommitView {
                 is_shallow_boundary: self.is_shallow_boundary,
                 file_filter: self.file_filter.clone(),
                 reveal_file: self.reveal_file.clone(),
-                loaded_files,
-                _settings_subscription: settings_subscription,
+                loaded_files: Vec::new(),
+                _settings_subscription: Subscription::join(
+                    settings_subscription,
+                    source_subscription,
+                ),
                 _recalculate_diffs_task: Task::ready(()),
                 _load_diff_task: Task::ready(Ok(())),
             }
-        })))
+        });
+        clone.update(cx, |clone, cx| {
+            clone.add_loaded_files(loaded_files, file_statuses, cx);
+        });
+        Task::ready(Some(clone))
     }
 }
 
@@ -2593,6 +2670,154 @@ mod tests {
             assert_eq!(view.calculate_changed_lines(cx), (4, 4));
             assert_eq!(view.multibuffer.read(cx).all_buffers().len(), 3);
         });
+    }
+
+    /// Splitting a commit tab gives the new pane its own whitespace mode: a
+    /// mode chosen in either pane applies to that pane only, and a pane split
+    /// before the commit finished loading still receives every file.
+    #[gpui::test]
+    async fn test_split_commit_panes_keep_their_own_whitespace_mode(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(path!("/project"), json!({ ".git": {} }))
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+
+        let commit = CommitDetails {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            message: "Split whitespace test".into(),
+            ..Default::default()
+        };
+        let commit_diff = CommitDiff {
+            files: vec![
+                CommitFile {
+                    path: RepoPath::new("a_whitespace.rs").unwrap(),
+                    old_text: Some("fn foo() {}\n".into()),
+                    new_text: Some("    fn foo() {}  \n".into()),
+                    is_binary: false,
+                },
+                CommitFile {
+                    path: RepoPath::new("b_process.rs").unwrap(),
+                    old_text: Some("fn process() {\n    let b = 2;\n}\n".into()),
+                    new_text: Some("fn process() {\n        let b = 20;\n}\n".into()),
+                    is_binary: false,
+                },
+            ],
+            is_shallow_boundary: false,
+        };
+        let original = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let commit_view = cx.new(|cx| {
+                CommitView::new(
+                    commit,
+                    commit_diff,
+                    repository,
+                    project.clone(),
+                    workspace_entity,
+                    CommitViewOptions::default(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(commit_view.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            commit_view
+        });
+        // Split before the files load.
+        let split = original
+            .update_in(cx, |view, window, cx| view.clone_on_split(None, window, cx))
+            .await
+            .expect("commit views can split");
+        cx.run_until_parked();
+
+        let shown_paths = |view: &Entity<CommitView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let mut paths = view
+                    .multibuffer
+                    .read(cx)
+                    .all_buffers()
+                    .into_iter()
+                    .filter_map(|buffer| {
+                        buffer
+                            .read(cx)
+                            .file()
+                            .map(|file| file.path().as_unix_str().to_string())
+                    })
+                    .collect::<Vec<_>>();
+                paths.sort();
+                paths
+            })
+        };
+        let filter = |view: &Entity<CommitView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_diff_filter())
+        };
+        let has_file_statuses = |view: &Entity<CommitView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                view.file_statuses(cx)
+                    .is_some_and(|statuses| statuses.len() == 2)
+            })
+        };
+        let both = vec!["a_whitespace.rs".to_string(), "b_process.rs".to_string()];
+        assert_eq!(shown_paths(&original, cx), both);
+        assert_eq!(
+            shown_paths(&split, cx),
+            both,
+            "files loaded after the split reach the new pane"
+        );
+        assert!(has_file_statuses(&split, cx));
+
+        let set_mode =
+            |view: &Entity<CommitView>, mode: WhitespaceDiffMode, cx: &mut VisualTestContext| {
+                view.update(cx, |view, cx| {
+                    view.editor.update(cx, |editor, cx| {
+                        editor.set_whitespace_diff_mode(mode, cx);
+                    });
+                });
+                cx.run_until_parked();
+            };
+        set_mode(&split, WhitespaceDiffMode::None, cx);
+        set_mode(&original, WhitespaceDiffMode::TrimWhitespace, cx);
+        assert_eq!(shown_paths(&original, cx), vec!["b_process.rs".to_string()]);
+        assert_eq!(
+            shown_paths(&split, cx),
+            both,
+            "a mode chosen in one pane leaves the other pane's files alone"
+        );
+        assert_eq!(
+            filter(&split, cx),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::None)
+        );
+
+        original
+            .update_in(cx, |view, window, cx| view.clone_on_split(None, window, cx))
+            .await
+            .expect("commit views can split");
+        cx.run_until_parked();
+        assert_eq!(
+            filter(&original, cx),
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
+            "splitting keeps the mode the source pane shows"
+        );
+        assert_eq!(shown_paths(&original, cx), vec!["b_process.rs".to_string()]);
+        assert_eq!(shown_paths(&split, cx), both);
     }
 
     #[gpui::test]
