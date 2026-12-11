@@ -143,16 +143,30 @@ pub fn guessed_os_name() -> String {
     }
     #[cfg(target_os = "linux")]
     {
-        format!("Linux {}", gpui::guess_compositor())
+        format!("Linux {}", guess_compositor())
     }
     #[cfg(target_os = "freebsd")]
     {
-        format!("FreeBSD {}", gpui::guess_compositor())
+        format!("FreeBSD {}", guess_compositor())
     }
 
     #[cfg(target_os = "windows")]
     {
         "Windows".to_string()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn guess_compositor() -> &'static str {
+    let environment = gpui::GraphicalEnvironment::detect();
+    let is_set =
+        |value: &Option<std::ffi::OsString>| value.as_ref().is_some_and(|value| !value.is_empty());
+    if is_set(&environment.wayland_display) {
+        "Wayland"
+    } else if is_set(&environment.x11_display) {
+        "X11"
+    } else {
+        "headless"
     }
 }
 

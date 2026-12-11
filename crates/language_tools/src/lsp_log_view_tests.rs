@@ -789,10 +789,13 @@ async fn test_unsharing_releases_only_project_downstream_rpc_streams(cx: &mut Te
     });
 }
 
+#[ctor::ctor(unsafe)]
+fn init_logger() {
+    zlog::init_test();
+}
+
 #[gpui::test]
 async fn test_lsp_log_view(cx: &mut TestAppContext) {
-    zlog::init_test();
-
     init_test(cx);
 
     let fs = FakeFs::new(cx.background_executor.clone());

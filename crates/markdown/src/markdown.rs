@@ -50,7 +50,7 @@ use parser::{
 };
 use pulldown_cmark::{Alignment, BlockQuoteKind};
 use sum_tree::TreeMap;
-use theme::SyntaxTheme;
+use theme::{SyntaxTheme, Theme};
 use ui::{Checkbox, CopyButton, ScrollAxes, Scrollbars, Tooltip, WithScrollbar, prelude::*};
 use util::ResultExt;
 
@@ -136,6 +136,9 @@ pub struct MarkdownStyle {
     pub table_columns_min_size: bool,
     pub soft_break_as_hard_break: bool,
     pub rounded_images: bool,
+    /// Theme used for palette lookups during rendering. Falls back to the
+    /// active theme when `None`.
+    pub theme: Option<Arc<Theme>>,
 }
 
 impl Default for MarkdownStyle {
@@ -167,6 +170,7 @@ impl Default for MarkdownStyle {
             table_columns_min_size: false,
             soft_break_as_hard_break: false,
             rounded_images: true,
+            theme: None,
         }
     }
 }
@@ -180,21 +184,20 @@ pub enum MarkdownFont {
 
 impl MarkdownStyle {
     pub fn themed(font: MarkdownFont, window: &Window, cx: &App) -> Self {
-        let colors = cx.theme().colors();
-        let syntax = cx.theme().syntax().clone();
-        Self::themed_with_overrides(font, colors, &syntax, window, cx)
+        Self::themed_with_overrides(font, cx.theme(), window, cx)
     }
 
-    /// Like [`Self::themed`], but takes explicit [`ThemeColors`] and
-    /// [`SyntaxTheme`] so callers (e.g. the markdown preview) can render the
-    /// markdown using a theme other than the active editor theme.
+    /// Like [`Self::themed`], but takes an explicit theme so callers (e.g. the
+    /// markdown preview) can render markdown using a theme other than the active
+    /// editor theme.
     pub fn themed_with_overrides(
         font: MarkdownFont,
-        colors: &theme::ThemeColors,
-        syntax: &Arc<SyntaxTheme>,
+        theme: &Arc<Theme>,
         window: &Window,
         cx: &App,
     ) -> Self {
+        let colors = theme.colors();
+        let status = theme.status();
         let theme_settings = ThemeSettings::get_global(cx);
         let is_preview = matches!(font, MarkdownFont::Preview);
 
@@ -244,20 +247,18 @@ impl MarkdownStyle {
 
         let style = MarkdownStyle {
             base_text_style: text_style.clone(),
-            syntax: syntax.clone(),
+            syntax: theme.syntax().clone(),
             selection_background_color: colors.element_selection_background,
             rule_color: colors.border,
             block_quote_border_color: colors.border,
-            block_quote_kind_colors: {
-                let status = cx.theme().status();
-                BlockQuoteKindColors {
-                    note: status.info,
-                    tip: status.success,
-                    important: status.info,
-                    warning: status.warning,
-                    caution: status.error,
-                }
+            block_quote_kind_colors: BlockQuoteKindColors {
+                note: status.info,
+                tip: status.success,
+                important: status.info,
+                warning: status.warning,
+                caution: status.error,
             },
+            theme: Some(theme.clone()),
             code_block_overflow_x_scroll: true,
             code_block: StyleRefinement {
                 padding: EdgesRefinement {
@@ -440,9 +441,13 @@ impl MarkdownStyle {
     }
 
     pub fn with_muted_text(mut self, cx: &App) -> Self {
-        let colors = cx.theme().colors();
+        let colors = self.effective_theme(cx).colors();
         self.base_text_style.color = colors.text_muted;
         self
+    }
+
+    pub(crate) fn effective_theme<'a>(&'a self, cx: &'a App) -> &'a Arc<Theme> {
+        self.theme.as_ref().unwrap_or_else(|| cx.theme())
     }
 }
 
@@ -502,7 +507,7 @@ pub struct Markdown {
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
     active_root_block: Option<usize>,
-    parsed_markdown: ParsedMarkdown,
+    parsed_markdown: Arc<ParsedMarkdown>,
     images_by_source_offset: HashMap<usize, Arc<Image>>,
     should_reparse: bool,
     pending_parse: Option<Task<()>>,
@@ -725,7 +730,7 @@ impl Markdown {
             active_root_block: None,
             should_reparse: false,
             images_by_source_offset: Default::default(),
-            parsed_markdown: ParsedMarkdown::default(),
+            parsed_markdown: Arc::default(),
             pending_parse: None,
             focus_handle,
             language_registry,
@@ -1001,12 +1006,21 @@ impl Markdown {
         &self.source
     }
 
+    pub fn options(&self) -> MarkdownOptions {
+        self.options
+    }
+
     pub fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
         if self.source != self.parsed_markdown.source {
             return Vec::new();
         }
 
         self.parsed_markdown.non_rendered_source_ranges()
+    }
+
+    /// The last completed parse, which may not match the current source.
+    pub fn parsed_markdown_snapshot(&self) -> Arc<ParsedMarkdown> {
+        self.parsed_markdown.clone()
     }
 
     pub fn first_code_block_language(&self) -> Option<Arc<Language>> {
@@ -1256,10 +1270,10 @@ impl Markdown {
             self.pending_parse.take();
             self.pending_heading_scroll = None;
             self.pending_autoscroll = None;
-            self.parsed_markdown = ParsedMarkdown {
+            self.parsed_markdown = Arc::new(ParsedMarkdown {
                 source: self.source.clone(),
                 ..Default::default()
-            };
+            });
             self.active_root_block = None;
             self.images_by_source_offset.clear();
             self.mermaid_state.clear(cx);
@@ -1408,7 +1422,7 @@ impl Markdown {
             let (parsed, images_by_source_offset) = parsed.await;
 
             this.update(cx, |this, cx| {
-                this.parsed_markdown = parsed;
+                this.parsed_markdown = Arc::new(parsed);
                 this.images_by_source_offset = images_by_source_offset;
                 if this.active_root_block.is_some_and(|block_index| {
                     block_index >= this.parsed_markdown.root_block_starts.len()
@@ -1602,7 +1616,7 @@ impl ParsedMarkdown {
         0
     }
 
-    fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
+    pub fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
         let mut ranges = Vec::new();
         let mut active_link = None;
         let mut active_image: Option<Range<usize>> = None;
@@ -1707,6 +1721,52 @@ impl ParsedMarkdown {
             CodeBlockKind::Indented => None,
         }
     }
+}
+
+/// Like [`Markdown::non_rendered_source_ranges`], but parses `source` itself, so it also
+/// works for markdown that hasn't been parsed yet (see [`MarkdownOptions::defer_parsing`]).
+pub fn parse_non_rendered_source_ranges(
+    source: &str,
+    options: MarkdownOptions,
+) -> Vec<Range<usize>> {
+    let parsed = if options.parse_links_only {
+        ParsedMarkdown {
+            events: Arc::from(parse_links_only(source)),
+            ..Default::default()
+        }
+    } else {
+        let parsed = parse_markdown_with_options(
+            source,
+            options.parse_html,
+            options.parse_heading_slugs,
+            options.render_metadata_blocks,
+        );
+        ParsedMarkdown {
+            events: Arc::from(parsed.events),
+            link_definition_spans: Arc::from(parsed.link_definition_spans),
+            ..Default::default()
+        }
+    };
+    parsed.non_rendered_source_ranges()
+}
+
+/// `non_rendered_ranges` must be sorted by start and disjoint, as returned by
+/// [`Markdown::non_rendered_source_ranges`]. Matches may arrive in any order.
+pub fn filter_non_rendered_matches(
+    matches: Vec<Range<usize>>,
+    non_rendered_ranges: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    matches
+        .into_iter()
+        .filter(|match_range| {
+            let candidate =
+                non_rendered_ranges.partition_point(|range| range.end <= match_range.start);
+
+            !non_rendered_ranges
+                .get(candidate)
+                .is_some_and(|range| range.start < match_range.end)
+        })
+        .collect()
 }
 
 struct PendingCodeBlock<'a> {
@@ -2264,12 +2324,13 @@ impl MarkdownElement {
         if let Some(rows) = metadata_block.rows.as_deref() {
             builder.push_div(
                 div()
+                    .debug_selector(|| "markdown_metadata_block".into())
                     .grid()
                     .grid_cols(2)
                     .w_full()
                     .mb_2()
                     .border_1()
-                    .border_color(cx.theme().colors().border)
+                    .border_color(self.style.effective_theme(cx).colors().border)
                     .rounded_sm()
                     .overflow_hidden(),
                 content_range,
@@ -2328,26 +2389,32 @@ impl MarkdownElement {
         cell_style: MetadataCellStyle,
         cx: &App,
     ) {
+        let colors = self.style.effective_theme(cx).colors();
         builder.push_div(
             div()
+                .debug_selector(|| {
+                    format!(
+                        "markdown_metadata_cell_{}_{}",
+                        cell_style.row_index,
+                        if cell_style.is_key { "key" } else { "value" }
+                    )
+                })
                 .flex()
                 .flex_col()
                 .min_w_0()
                 .px_2()
                 .py_1()
-                .border_color(cx.theme().colors().border)
+                .border_color(colors.border)
                 .when(cell_style.row_index > 0, |this| this.border_t_1())
                 .when(!cell_style.is_key, |this| this.border_l_1())
-                .when(cell_style.is_key, |this| {
-                    this.bg(cx.theme().colors().panel_background)
-                }),
+                .when(cell_style.is_key, |this| this.bg(colors.panel_background)),
             block_range,
             markdown_end,
         );
 
         let text_style = if cell_style.is_key {
             TextStyleRefinement {
-                color: Some(cx.theme().colors().text_muted),
+                color: Some(colors.text_muted),
                 font_weight: Some(FontWeight::SEMIBOLD),
                 ..Default::default()
             }
@@ -2717,9 +2784,11 @@ impl Element for MarkdownElement {
         self.markdown
             .update(cx, |markdown, cx| markdown.ensure_parsed(cx));
 
+        let theme = self.style.effective_theme(cx).clone();
+        let colors = theme.colors();
+
         let highlights = {
             let markdown = self.markdown.read(cx);
-            let colors = cx.theme().colors();
             let selection = &markdown.selection;
             MarkdownHighlights {
                 search_highlights: markdown.search_highlights.clone(),
@@ -2807,8 +2876,8 @@ impl Element for MarkdownElement {
                     if self.show_root_block_markers {
                         builder.pop_root_block(
                             active_root_block == Some(*root_block_index),
-                            cx.theme().colors().border,
-                            cx.theme().colors().border_variant,
+                            colors.border,
+                            colors.border_variant,
                         );
                     }
                 }
@@ -2900,22 +2969,41 @@ impl Element for MarkdownElement {
                                     } => *copy_button_visibility,
                                     _ => CopyButtonVisibility::VisibleOnHover,
                                 };
-                                builder.push_sourced_element(
-                                    mermaid_diagram.content_range.clone(),
-                                    render_mermaid_diagram(
-                                        mermaid_diagram,
-                                        &mermaid_state,
-                                        &self.style,
-                                        self.markdown.clone(),
-                                        range.start,
-                                        showing_code,
-                                        zoom,
-                                        copy_button_visibility,
-                                        self.on_mermaid_zoom.clone(),
-                                        window,
-                                        cx,
-                                    ),
+                                let code = &mermaid_diagram.contents.contents;
+                                let code_start = mermaid_diagram.content_range.start;
+                                let mut code_view_rendered = false;
+                                let diagram = render_mermaid_diagram(
+                                    mermaid_diagram,
+                                    &mermaid_state,
+                                    &self.style,
+                                    self.markdown.clone(),
+                                    range.start,
+                                    showing_code,
+                                    zoom,
+                                    copy_button_visibility,
+                                    self.on_mermaid_zoom.clone(),
+                                    &mut || {
+                                        code_view_rendered = true;
+                                        builder.render_detached_text(
+                                            code,
+                                            code_start..code_start + code.len(),
+                                            self.style.code_block.text.clone(),
+                                        )
+                                    },
+                                    window,
+                                    cx,
                                 );
+                                // The code view's lines already map the block's source, and an
+                                // anchor above them would take hit-tests meant for the code.
+                                if code_view_rendered {
+                                    builder.flush_text();
+                                    builder.append_child(diagram);
+                                } else {
+                                    builder.push_sourced_element(
+                                        mermaid_diagram.content_range.clone(),
+                                        diagram,
+                                    );
+                                }
                                 rendered_mermaid_block = true;
                                 continue;
                             }
@@ -2948,6 +3036,9 @@ impl Element for MarkdownElement {
                                 (CodeBlockRenderer::Default { .. }, _) | (_, true) => {
                                     // This is a parent container that we can position the copy button inside.
                                     let mut parent_container = div()
+                                        .debug_selector(|| {
+                                            format!("markdown_code_block_{}", range.start)
+                                        })
                                         .group("code_block")
                                         .relative()
                                         .w_full()
@@ -2959,7 +3050,7 @@ impl Element for MarkdownElement {
                                         parent_container = parent_container
                                             .rounded_md()
                                             .border_1()
-                                            .border_color(cx.theme().colors().border_variant);
+                                            .border_color(colors.border_variant);
                                     }
 
                                     // Styles must be final before `custom_scrollbars`, which reads the
@@ -2972,9 +3063,10 @@ impl Element for MarkdownElement {
                                         let scrollbars = Scrollbars::new(ScrollAxes::Horizontal)
                                             .id(("markdown-code-block-scrollbar", range.start))
                                             .tracked_scroll_handle(scroll_handle)
+                                            .theme(theme.clone())
                                             .with_track_along(
                                                 ScrollAxes::Horizontal,
-                                                cx.theme().colors().editor_background,
+                                                colors.editor_background,
                                             )
                                             .notify_content();
 
@@ -3180,12 +3272,13 @@ impl Element for MarkdownElement {
                                     })
                                     .mb_2()
                                     .border(px(1.5))
-                                    .border_color(cx.theme().colors().border)
+                                    .border_color(colors.border)
                                     .rounded_sm()
                                     .restrict_scroll_to_axis()
                                     .custom_scrollbars(
                                         Scrollbars::new(ScrollAxes::Horizontal)
                                             .id(("markdown-table-scrollbar", range.start))
+                                            .theme(theme.clone())
                                             .notify_content(),
                                         window,
                                         cx,
@@ -3227,14 +3320,12 @@ impl Element for MarkdownElement {
                                 .h_full()
                                 .when(col_index > 0, |this| this.border_l_1())
                                 .when(row_index > 0, |this| this.border_t_1())
-                                .border_color(cx.theme().colors().border)
+                                .border_color(colors.border)
                                 .px(self.style.table_cell_padding.x)
                                 .py(self.style.table_cell_padding.y)
-                                .when(is_header, |this| {
-                                    this.bg(cx.theme().colors().title_bar_background)
-                                })
+                                .when(is_header, |this| this.bg(colors.title_bar_background))
                                 .when(!is_header && row_index % 2 == 1, |this| {
-                                    this.bg(cx.theme().colors().panel_background)
+                                    this.bg(colors.panel_background)
                                 });
 
                             cell_div = match alignment {
@@ -3312,7 +3403,7 @@ impl Element for MarkdownElement {
                                     })
                                     .gap_0p5()
                                     .absolute()
-                                    .bg(cx.theme().colors().editor_background)
+                                    .bg(colors.editor_background)
                                     .when_else(
                                         use_hover,
                                         |this| {
@@ -3342,6 +3433,7 @@ impl Element for MarkdownElement {
                                                 range.end,
                                                 code,
                                                 self.markdown.clone(),
+                                                theme.clone(),
                                             ))
                                         },
                                     );
@@ -3724,6 +3816,7 @@ fn render_copy_code_block_button(
     id: usize,
     code: String,
     markdown: Entity<Markdown>,
+    theme: Arc<Theme>,
 ) -> impl IntoElement {
     let id = ElementId::NamedChild(
         Arc::new(ElementId::from((
@@ -3733,30 +3826,32 @@ fn render_copy_code_block_button(
         id.to_string().into(),
     );
 
-    CopyButton::new(id.clone(), code.clone()).custom_on_click({
-        let markdown = markdown;
-        move |_window, cx| {
-            let id = id.clone();
-            markdown.update(cx, |this, cx| {
-                this.copied_code_blocks.insert(id.clone());
+    CopyButton::new(id.clone(), code.clone())
+        .theme(theme)
+        .custom_on_click({
+            let markdown = markdown;
+            move |_window, cx| {
+                let id = id.clone();
+                markdown.update(cx, |this, cx| {
+                    this.copied_code_blocks.insert(id.clone());
 
-                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
 
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
 
-                    cx.update(|cx| {
-                        this.update(cx, |this, cx| {
-                            this.copied_code_blocks.remove(&id);
-                            cx.notify();
+                        cx.update(|cx| {
+                            this.update(cx, |this, cx| {
+                                this.copied_code_blocks.remove(&id);
+                                cx.notify();
+                            })
                         })
+                        .ok();
                     })
-                    .ok();
-                })
-                .detach();
-            });
-        }
-    })
+                    .detach();
+                });
+            }
+        })
 }
 
 pub enum AnyDiv {
@@ -4221,6 +4316,26 @@ impl MarkdownElementBuilder {
         self.append_child(div);
     }
 
+    // Renders text outside the current div, for elements that place it themselves, while still
+    // recording its rendered lines for selection.
+    fn render_detached_text(
+        &mut self,
+        text: &str,
+        source_range: Range<usize>,
+        style: TextStyleRefinement,
+    ) -> AnyElement {
+        self.flush_text();
+        self.div_stack.push(DivStackEntry::new(div().w_full()));
+        self.push_text_style(style);
+        self.push_text(text, source_range);
+        self.pop_text_style();
+        self.flush_text();
+        self.div_stack.pop().map_or_else(
+            || div().into_any_element(),
+            |entry| entry.div.into_any_element(),
+        )
+    }
+
     fn push_sourced_element(&mut self, source_range: Range<usize>, element: impl Into<AnyElement>) {
         self.flush_text();
         let anchor = self.render_source_anchor(source_range);
@@ -4442,6 +4557,7 @@ impl MarkdownElementBuilder {
             text_align: TextAlign::Left,
             highlights: SmallVec::new(),
             code_chips: SmallVec::new(),
+            is_source_anchor: true,
         }));
         div()
             .absolute()
@@ -4481,6 +4597,7 @@ impl MarkdownElementBuilder {
             text_align,
             highlights,
             code_chips: line.code_chips.into_iter().collect(),
+            is_source_anchor: false,
         });
         self.rendered_lines.push(rendered_line.clone());
         self.append_child(
@@ -4581,6 +4698,7 @@ struct RenderedLine {
     highlights: SmallVec<[(Range<usize>, Hsla); 1]>,
     /// Inline code chip ranges intersecting this line, in rendered indices
     code_chips: SmallVec<[(Range<usize>, Hsla); 1]>,
+    is_source_anchor: bool,
 }
 
 impl RenderedLine {
@@ -5007,7 +5125,7 @@ struct RenderedFootnoteRef {
 impl RenderedText {
     fn bounds_for_source_range(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
         let mut all_bounds = Vec::new();
-        for line in self.lines.iter() {
+        for line in self.visible_lines() {
             let Some(first_mapping) = line.source_mappings.first() else {
                 continue;
             };
@@ -5028,6 +5146,12 @@ impl RenderedText {
         all_bounds
     }
 
+    /// Source anchors are invisible placeholders, such as a mermaid diagram's, so they are not
+    /// part of the text.
+    fn visible_lines(&self) -> impl Iterator<Item = &Rc<RenderedLine>> {
+        self.lines.iter().filter(|line| !line.is_source_anchor)
+    }
+
     fn utf16_index_for_source_index(&self, source_index: usize) -> usize {
         self.text_for_range(0..source_index).encode_utf16().count()
     }
@@ -5039,8 +5163,9 @@ impl RenderedText {
     fn source_index_for_utf16_index(&self, utf16_index: usize) -> usize {
         let mut line_start_utf16 = 0;
         let mut last_source_end = 0;
+        let line_count = self.visible_lines().count();
 
-        for (line_index, line) in self.lines.iter().enumerate() {
+        for (line_index, line) in self.visible_lines().enumerate() {
             let line_text = line.layout.text();
             let line_utf16_len = line_text.encode_utf16().count();
             let line_end_utf16 = line_start_utf16 + line_utf16_len;
@@ -5056,7 +5181,7 @@ impl RenderedText {
             }
 
             line_start_utf16 = line_end_utf16;
-            if line_index + 1 < self.lines.len() {
+            if line_index + 1 < line_count {
                 line_start_utf16 += 1;
             }
         }
@@ -5075,7 +5200,7 @@ impl RenderedText {
         adjusted_range: &mut Option<Range<usize>>,
     ) -> String {
         let mut rendered_text = String::new();
-        for (line_index, line) in self.lines.iter().enumerate() {
+        for (line_index, line) in self.visible_lines().enumerate() {
             if line_index > 0 {
                 rendered_text.push('\n');
             }
@@ -5247,7 +5372,7 @@ impl RenderedText {
     fn text_for_range(&self, range: Range<usize>) -> String {
         let mut accumulator = String::new();
 
-        for line in self.lines.iter() {
+        for line in self.visible_lines() {
             if range.start > line.source_end {
                 continue;
             }
@@ -5872,6 +5997,44 @@ mod tests {
             assert!(!markdown.is_parsing());
             assert_eq!(markdown.non_rendered_source_ranges(), vec![0..1, 3..25]);
         });
+    }
+
+    #[gpui::test]
+    fn test_parse_non_rendered_source_ranges_for_deferred_markdown(cx: &mut TestAppContext) {
+        let markdown = cx.new(|cx| Markdown::new_deferred("[a](https://example.com)", None, cx));
+        cx.run_until_parked();
+
+        markdown.read_with(cx, |markdown, _| {
+            assert_eq!(
+                markdown.non_rendered_source_ranges(),
+                Vec::<Range<usize>>::new()
+            );
+            assert_eq!(
+                parse_non_rendered_source_ranges(markdown.source(), markdown.options()),
+                vec![0..1, 2..24]
+            );
+        });
+    }
+
+    #[test]
+    fn test_filter_non_rendered_matches() {
+        let matches = vec![1..9, 30..37, 58..65];
+        let non_rendered_ranges = vec![0..1, 9..38];
+
+        assert_eq!(
+            filter_non_rendered_matches(matches, &non_rendered_ranges),
+            vec![1..9, 58..65]
+        );
+    }
+
+    #[test]
+    fn test_filter_non_rendered_matches_regardless_of_match_order() {
+        let non_rendered_ranges = vec![0..1, 9..38];
+
+        assert_eq!(
+            filter_non_rendered_matches(vec![58..65, 1..9, 30..37], &non_rendered_ranges),
+            vec![58..65, 1..9]
+        );
     }
 
     #[gpui::test]
@@ -8242,6 +8405,7 @@ mod tests {
     #[gpui::test]
     fn test_highlights_are_clipped_to_scrollable_code_block(cx: &mut TestAppContext) {
         ensure_theme_initialized(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
         let source = indoc::indoc! {r#"
             ```txt
             one_extremely_long_code_line_that_overflows_the_viewport_and_keeps_going_and_going
@@ -8325,6 +8489,32 @@ mod tests {
         assert!(quad_bounds.left() < px(0.));
         assert!(visible_bounds.left() >= px(0.));
         assert!(visible_bounds.right() <= window_width);
+
+        let code_block_bounds = cx
+            .debug_bounds("markdown_code_block_0")
+            .expect("code block should be rendered");
+        cx.update(|window, cx| {
+            let scale_factor = window.scale_factor();
+            let scaled_code_block = code_block_bounds.scale(scale_factor);
+            let track_backgrounds = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    let mask = quad.content_mask.bounds;
+                    mask.origin.x == scaled_code_block.origin.x
+                        && mask.size.width == scaled_code_block.size.width
+                        && mask.bottom() == scaled_code_block.bottom()
+                        && mask.size.height > px(0.).scale(scale_factor)
+                        && mask.size.height < scaled_code_block.size.height
+                        && !quad.background.is_transparent()
+                })
+                .map(|quad| quad.background)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                track_backgrounds,
+                vec![Background::from(cx.theme().colors().editor_background)],
+            );
+        });
     }
 
     #[gpui::test]
@@ -8581,6 +8771,20 @@ mod tests {
                     ));
                     continue;
                 };
+
+                let has_editor_bg_backing = window_cx.update(|window, cx| {
+                    let scaled = copy_button.scale(window.scale_factor());
+                    let expected_bg = Background::from(cx.theme().colors().editor_background);
+                    window
+                        .painted_quads()
+                        .iter()
+                        .any(|quad| quad.bounds == scaled && quad.background == expected_bg)
+                });
+                if !has_editor_bg_backing {
+                    failures.push(format!(
+                        "example {example}, code block {block_number}: copy button row did not paint editor_background backing\n  markdown: {source:?}"
+                    ));
+                }
 
                 window_cx.write_to_clipboard(ClipboardItem::new_string(NOT_COPIED.to_string()));
                 window_cx.simulate_click(copy_button.center(), gpui::Modifiers::default());

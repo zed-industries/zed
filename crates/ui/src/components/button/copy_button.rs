@@ -1,9 +1,11 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, ElementId, Entity, IntoElement, ParentElement,
     RenderOnce, Styled, Window,
 };
+use theme::Theme;
 
 use crate::{Tooltip, prelude::*};
 
@@ -34,6 +36,7 @@ pub struct CopyButton {
     id: ElementId,
     message: SharedString,
     icon_size: IconSize,
+    theme: Option<Arc<Theme>>,
     disabled: bool,
     tooltip_label: SharedString,
     visible_on_hover: Option<SharedString>,
@@ -46,6 +49,7 @@ impl CopyButton {
             id: id.into(),
             message: message.into(),
             icon_size: IconSize::Small,
+            theme: None,
             disabled: false,
             tooltip_label: "Copy".into(),
             visible_on_hover: None,
@@ -55,6 +59,11 @@ impl CopyButton {
 
     pub fn icon_size(mut self, icon_size: IconSize) -> Self {
         self.icon_size = icon_size;
+        self
+    }
+
+    pub fn theme(mut self, theme: Arc<Theme>) -> Self {
+        self.theme = Some(theme);
         self
     }
 
@@ -93,15 +102,28 @@ impl RenderOnce for CopyButton {
             window.use_keyed_state(id.clone(), cx, CopyButtonState::new);
         let is_copied = state.read(cx).is_copied();
 
-        let (icon, color, tooltip) = if is_copied {
-            (IconName::Check, Color::Success, "Copied!".into())
+        let (icon, tooltip) = if is_copied {
+            (IconName::Check, "Copied!".into())
         } else {
-            (IconName::Copy, Color::Muted, self.tooltip_label)
+            (IconName::Copy, self.tooltip_label)
+        };
+        let icon_color = {
+            let theme = self.theme.as_deref().unwrap_or_else(|| cx.theme());
+            if is_copied {
+                theme.status().success
+            } else {
+                theme.colors().text_muted
+            }
         };
 
         let button = IconButton::new(id, icon)
-            .icon_color(color)
+            .icon_color(Color::Custom(icon_color))
             .icon_size(self.icon_size)
+            .when_some(self.theme.as_deref(), |this, theme| {
+                this.background(theme.colors().ghost_element_background)
+                    .hover_background(theme.colors().ghost_element_hover)
+                    .active_background(theme.colors().ghost_element_active)
+            })
             .disabled(self.disabled)
             .tooltip(Tooltip::text(tooltip))
             .on_click(move |_, window, cx| {
