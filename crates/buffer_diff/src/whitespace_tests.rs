@@ -3178,3 +3178,40 @@ async fn test_unstage_deletion_after_hidden_blank_line_near_multibyte_text(
         "unstaging restores the deleted line and keeps the index's own blank line"
     );
 }
+
+/// The settings documentation says every mode except `none` ignores a change
+/// to only the newline at the end of a file.
+#[gpui::test]
+async fn test_only_none_shows_a_final_newline_change(cx: &mut gpui::TestAppContext) {
+    use gpui::BorrowAppContext as _;
+    use settings::SettingsStore;
+
+    cx.update(|cx| {
+        let store = SettingsStore::new(cx, &settings::default_settings());
+        cx.set_global(store);
+    });
+    let buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        "let a = 1;\n".to_string(),
+    );
+    let buffer_snapshot = buffer.snapshot();
+    let visible_hunks = |mode: &str, cx: &mut gpui::TestAppContext| {
+        let settings = format!(r#"{{"whitespace_diff_mode": "{mode}"}}"#);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.set_user_settings(&settings, cx).unwrap();
+            });
+        });
+        let diff = cx.new(|cx| BufferDiff::new_with_base_text("let a = 1;", &buffer_snapshot, cx));
+        diff.read_with(cx, |diff, cx| {
+            diff.snapshot(cx)
+                .hunks_for_whitespace_filter(&buffer_snapshot, WhitespaceDiffFilter::FollowSettings)
+                .count()
+        })
+    };
+    assert_eq!(visible_hunks("none", cx), 1);
+    assert_eq!(visible_hunks("trim_whitespace", cx), 0);
+    assert_eq!(visible_hunks("ignore_whitespace", cx), 0);
+    assert_eq!(visible_hunks("ignore_whitespace_and_empty_lines", cx), 0);
+}
