@@ -672,16 +672,13 @@ pub(super) fn compute_whitespace_and_alignment_hunks(
             (tree.clone(), tree)
         }
         WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines => {
-            let bench_start = std::time::Instant::now();
-            let result = compute_ignore_whitespace_and_empty_lines_hunks(
+            compute_ignore_whitespace_and_empty_lines_hunks(
                 diff_base,
                 diff_base_rope,
                 &buffer_text,
                 buffer,
                 diff_options,
-            );
-            println!("BENCH inner_ms={}", bench_start.elapsed().as_millis());
-            result
+            )
         }
     }
 }
@@ -950,11 +947,6 @@ fn compute_ignore_whitespace_and_empty_lines_hunks(
     let old_line_count = old_line_offsets.len().saturating_sub(1) as u32;
     let new_line_count = new_line_offsets.len().saturating_sub(1) as u32;
 
-    let bench_t = std::time::Instant::now();
-    println!(
-        "BENCH section tokens_start at_ms={}",
-        bench_t.elapsed().as_millis()
-    );
     let before_tokens = collect_indexed_non_whitespace_tokens(
         diff_base,
         &old_line_offsets,
@@ -966,10 +958,6 @@ fn compute_ignore_whitespace_and_empty_lines_hunks(
         diff_options.language_scope.clone(),
     );
 
-    println!(
-        "BENCH section tokenized at_ms={}",
-        bench_t.elapsed().as_millis()
-    );
     let (visible_row_hunks, matched_pairs): (Vec<(Range<u32>, Range<u32>)>, Vec<(usize, usize)>) =
         if before_tokens.len() == after_tokens.len()
             && before_tokens
@@ -984,19 +972,11 @@ fn compute_ignore_whitespace_and_empty_lines_hunks(
                     .collect(),
             )
         } else {
-            println!(
-                "BENCH section pre_token_diff at_ms={}",
-                bench_t.elapsed().as_millis()
-            );
             let mut token_input = InternedInput::default();
             token_input.update_before(before_tokens.iter().map(|token| token.text));
             token_input.update_after(after_tokens.iter().map(|token| token.text));
             let token_diff = Diff::compute(Algorithm::Histogram, &token_input);
 
-            println!(
-                "BENCH section token_diff_done at_ms={}",
-                bench_t.elapsed().as_millis()
-            );
             let raw_token_hunks: Vec<_> = token_diff
                 .hunks()
                 .map(|hunk| (hunk.before, hunk.after))
@@ -1039,8 +1019,6 @@ fn compute_ignore_whitespace_and_empty_lines_hunks(
             // Whether the last visible hunk is its own closure, which holds
             // until it absorbs another hunk.
             let mut last_hunk_is_closure = false;
-            let bench_loop = std::time::Instant::now();
-            let bench_count = raw_token_hunks.len();
             for (before_token_range, after_token_range) in raw_token_hunks {
                 let mut old_rows = (!before_token_range.is_empty()).then(|| {
                     let start_row = before_tokens[before_token_range.start as usize].row;
@@ -1140,11 +1118,6 @@ fn compute_ignore_whitespace_and_empty_lines_hunks(
                 visible_hunks.push((current_old, current_new));
             }
 
-            println!(
-                "BENCH loop_ms={} token_hunks={}",
-                bench_loop.elapsed().as_millis(),
-                bench_count
-            );
             // Re-filter matched_pairs to pairs strictly outside merged visible hunks.
             let mut covered_old = HashSet::new();
             let mut covered_new = HashSet::new();
@@ -1164,10 +1137,6 @@ fn compute_ignore_whitespace_and_empty_lines_hunks(
             (visible_hunks, matched_pairs)
         };
 
-    println!(
-        "BENCH section rows_done at_ms={}",
-        bench_t.elapsed().as_millis()
-    );
     let mut whitespace_tree = SumTree::new(buffer);
     for (old_rows, new_rows) in &visible_row_hunks {
         let diff_base_byte_range =
@@ -1184,10 +1153,6 @@ fn compute_ignore_whitespace_and_empty_lines_hunks(
         whitespace_tree.push(hunk, buffer);
     }
 
-    println!(
-        "BENCH section whitespace_tree_done at_ms={}",
-        bench_t.elapsed().as_millis()
-    );
     let mut raw_entries = Vec::new();
     let mut pair_index = 0usize;
     let mut previous_old_row = 0u32;
@@ -1220,10 +1185,6 @@ fn compute_ignore_whitespace_and_empty_lines_hunks(
         &mut raw_entries,
     );
 
-    println!(
-        "BENCH section gap_entries_done at_ms={}",
-        bench_t.elapsed().as_millis()
-    );
     let mut alignment_tree = SumTree::new(buffer);
     for entry in raw_entries {
         let old_bytes = old_line_offsets[entry.old_rows.start as usize]
@@ -1257,9 +1218,5 @@ fn compute_ignore_whitespace_and_empty_lines_hunks(
         alignment_tree.push(hunk, buffer);
     }
 
-    println!(
-        "BENCH section alignment_tree_done at_ms={}",
-        bench_t.elapsed().as_millis()
-    );
     (whitespace_tree, alignment_tree)
 }
