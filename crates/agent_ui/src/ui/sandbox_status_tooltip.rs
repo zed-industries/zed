@@ -232,7 +232,7 @@ impl Component for SandboxStatusTooltip {
 
         let unrestricted_section = SandboxSection::new("Defined in your settings:")
             .group(SandboxGroup::new("Write Access").row(SandboxRow::message(
-                "All paths except protected Git metadata",
+                "All paths except protected Git metadata and project .zed settings",
             )))
             .group(
                 SandboxGroup::new("Network Access")

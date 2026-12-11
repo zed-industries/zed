@@ -46,11 +46,36 @@ pub fn sandbox_worktree_writable_paths(project: &Project, cx: &App) -> Vec<PathB
         .collect()
 }
 
+/// The paths the sandbox keeps read-only for a project: its Git metadata and
+/// each worktree's local settings folder.
+///
+/// Zed applies the local settings folder outside the sandbox, so a sandboxed
+/// command that could write there could run code with the user's full
+/// permissions.
+pub fn sandbox_protected_paths(project: &Project, cx: &App) -> Vec<PathBuf> {
+    let mut protected_paths = sandbox_git_dirs(project, cx);
+
+    for worktree in project.worktrees(cx) {
+        // Listed even when it doesn't exist yet, like `<worktree>/.git`, so a
+        // command can't create it.
+        protected_paths.push(
+            worktree
+                .read(cx)
+                .abs_path()
+                .join(paths::local_settings_folder_name()),
+        );
+    }
+
+    protected_paths.sort();
+    protected_paths.dedup();
+    protected_paths
+}
+
 /// The candidate `.git` paths the sandbox protects for a project. Locating these
 /// requires Git knowledge the sandbox layer can't derive itself: a worktree's
 /// `.git`, a linked worktree's common dir (which lives outside the worktree),
 /// and every discovered repository's git/common dirs.
-pub fn sandbox_git_dirs(project: &Project, cx: &App) -> Vec<PathBuf> {
+fn sandbox_git_dirs(project: &Project, cx: &App) -> Vec<PathBuf> {
     let mut git_dirs = Vec::new();
 
     for worktree in project.worktrees(cx) {
@@ -123,8 +148,8 @@ impl ThreadSandbox {
     }
 
     /// Attach the project's protected paths to a sandboxed layer. The settings
-    /// and grants don't know the project's `.git` locations, so the caller
-    /// computes them via [`sandbox_git_dirs`]. A no-op for `Unsandboxed`.
+    /// and grants don't know the project's protected locations, so the caller
+    /// computes them via [`sandbox_protected_paths`]. A no-op for `Unsandboxed`.
     pub fn with_protected_paths(self, protected_paths: Vec<PathBuf>) -> ThreadSandbox {
         match self {
             ThreadSandbox::Unsandboxed => ThreadSandbox::Unsandboxed,
@@ -695,7 +720,9 @@ pub(crate) fn insert_host_pattern(set: &mut Vec<HostPattern>, pattern: HostPatte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::path::Path;
+    use util::path;
 
     fn hosts(list: &[&str]) -> NetworkRequest {
         NetworkRequest::Hosts(
@@ -1303,5 +1330,46 @@ mod tests {
             &request(NetworkRequest::None, false, &["/tmp/build/cache"]),
         );
         assert_eq!(effective.write_paths, granted(&["/tmp/build"]));
+    }
+
+    #[gpui::test]
+    async fn protected_paths_include_each_worktree_local_settings_folder(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/with_settings"),
+            json!({ ".zed": { "settings.json": "{}" } }),
+        )
+        .await;
+        fs.insert_tree(path!("/without_settings"), json!({ "main.rs": "" }))
+            .await;
+        let project = Project::test(
+            fs,
+            [
+                path!("/with_settings").as_ref(),
+                path!("/without_settings").as_ref(),
+            ],
+            cx,
+        )
+        .await;
+
+        let protected_paths =
+            project.read_with(cx, |project, cx| sandbox_protected_paths(project, cx));
+
+        for worktree_root in [path!("/with_settings"), path!("/without_settings")] {
+            for protected_folder in [".zed", ".git"] {
+                let protected_path = Path::new(worktree_root).join(protected_folder);
+                assert!(
+                    protected_paths.contains(&protected_path),
+                    "{protected_path:?} should be protected, got {protected_paths:?}"
+                );
+            }
+        }
     }
 }

@@ -235,6 +235,9 @@ mod tests {
         assert!(rendered.contains("allow_fs_write_all: true"));
         assert!(rendered.contains("unsandboxed: true"));
         assert!(rendered.contains("`.git` directories remain protected"));
+        assert!(rendered.contains(
+            "the top-level `.zed` directory of each project directory. Writes anywhere else"
+        ));
         assert!(rendered.contains("Git metadata writes are never grantable inside the sandbox"));
         assert!(rendered.contains("request `unsandboxed: true` with a reason"));
         assert!(rendered.contains("git --no-optional-locks status"));

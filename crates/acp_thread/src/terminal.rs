@@ -1082,3 +1082,53 @@ mod linux_tests {
             .expect("uncapturable protected paths must be dropped, not fail the policy");
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    /// Zed applies a project's local settings folder outside the sandbox, so a
+    /// sandboxed command must not be able to create one.
+    #[test]
+    fn sandbox_blocks_creating_missing_local_settings_folder() {
+        for allow_fs_write in [false, true] {
+            let temp_dir = tempfile::tempdir().expect("create temp dir");
+            let project = temp_dir
+                .path()
+                .canonicalize()
+                .expect("canonicalize temp dir")
+                .join("project");
+            std::fs::create_dir(&project).expect("create project dir");
+
+            let wrap = SandboxWrap {
+                writable_paths: vec![project.clone()],
+                protected_paths: vec![project.join(".zed")],
+                allow_fs_write,
+                ..Default::default()
+            };
+            let mut sandbox =
+                sandbox::Sandbox::new(wrap.to_policy().expect("build sandbox policy"))
+                    .expect("create sandbox");
+            let output = futures::executor::block_on(sandbox.execute(&sandbox::CommandAndArgs {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "echo ok > plain.txt; mkdir -p .zed && echo '{}' > .zed/settings.json".into(),
+                ],
+                env: Default::default(),
+                cwd: Some(project.clone()),
+            }))
+            .expect("run sandboxed command");
+
+            assert!(
+                project.join("plain.txt").exists(),
+                "ordinary project writes should still work (allow_fs_write={allow_fs_write})"
+            );
+            assert!(
+                !project.join(".zed").exists(),
+                "the sandbox should block creating `.zed` (allow_fs_write={allow_fs_write}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
