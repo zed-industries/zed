@@ -1,0 +1,30 @@
+no-clearly-defined = true
+private = { ignore = true }
+# Licenses allowed in Zed's dependencies. AGPL should not be added to this list.
+# When adding to this list, please check the following open source license policies:
+#
+# * https://opensource.google/documentation/reference/thirdparty/licenses
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "MIT-0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MPL-2.0",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "CC0-1.0",
+    "NCSA",
+    "Unicode-3.0",
+    "OpenSSL",
+    "Zlib",
+    "BSL-1.0",
+    "bzip2-1.0.6",
+    "CDLA-Permissive-2.0",
+]
+
+[fuchsia-cprng.clarify]
+license = "BSD-3-Clause"
+[[fuchsia-cprng.clarify.files]]
+path = 'LICENSE'
+checksum = '03b114f53e6587a398931762ee11e2395bfdba252a329940e2c8c9e81813845b'

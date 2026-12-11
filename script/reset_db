@@ -1,0 +1,2 @@
+psql postgres -c "DROP DATABASE zed WITH (FORCE);"
+script/bootstrap
