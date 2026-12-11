@@ -4995,6 +4995,10 @@ mod tests {
         let commit_sha: Oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"])
             .parse()
             .expect("failed to parse commit sha");
+        git_command(
+            repo_dir.path(),
+            ["commit", "--allow-empty", "-m", "unrelated change"],
+        );
 
         let repository = RealGitRepository::new(
             &repo_dir.path().join(".git"),
