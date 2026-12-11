@@ -129,7 +129,9 @@ fi
 cargo "$build_command" --locked "$@" --package remote_server --bin remote-server --target x86_64-unknown-freebsd
 if [ "$profile" = release ]; then
     target_directory=
-    while [ "$#" -gt 0 ]; do
+    # Keep Cargo's configuration overrides after the separator for the metadata query.
+    set -- "$@" --
+    while [ "$1" != -- ]; do
         case "$1" in
         --target-dir)
             shift
@@ -138,11 +140,19 @@ if [ "$profile" = release ]; then
         --target-dir=*)
             target_directory="${1#--target-dir=}"
             ;;
+        --config)
+            shift
+            set -- "$@" --config "$1"
+            ;;
+        --config=*)
+            set -- "$@" "$1"
+            ;;
         esac
         shift
     done
+    shift
     if [ -z "$target_directory" ]; then
-        metadata=$(cargo metadata --locked --no-deps --format-version 1)
+        metadata=$(cargo metadata --locked --no-deps --format-version 1 "$@")
         target_directory=$(jq -er '.target_directory' <<EOF_METADATA
 $metadata
 EOF_METADATA
