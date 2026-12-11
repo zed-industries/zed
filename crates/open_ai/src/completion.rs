@@ -120,7 +120,10 @@ pub fn into_open_ai(
                                 ..
                             }) = messages.last_mut()
                             {
-                                *reasoning_content = Some(reasoning);
+                                // The message may already hold reasoning from before a tool call.
+                                reasoning_content
+                                    .get_or_insert_default()
+                                    .push_str(&reasoning);
                             }
                         }
                     }
@@ -855,13 +858,16 @@ fn add_message_content_part(
         (
             Role::Assistant,
             Some(crate::RequestMessage::Assistant {
-                content: Some(content),
+                content,
                 reasoning_details: existing_reasoning_details,
                 ..
             }),
-        ) if existing_reasoning_details == &reasoning_details => {
-            content.push_part(new_part);
-        }
+        ) if existing_reasoning_details == &reasoning_details => match content {
+            Some(content) => content.push_part(new_part),
+            // A tool call opened this message. Text after the call stays in it, so the
+            // tool results still follow the message that holds their calls.
+            None => *content = Some(crate::MessageContent::from(vec![new_part])),
+        },
         _ => {
             messages.push(match role {
                 Role::User => crate::RequestMessage::User {
@@ -5361,6 +5367,191 @@ mod tests {
                         .unwrap()
                     )
                 )),
+            ]
+        );
+    }
+
+    fn tool_use(id: &str) -> LanguageModelToolUse {
+        LanguageModelToolUse {
+            id: LanguageModelToolUseId::from(id),
+            name: Arc::from("terminal"),
+            raw_input: format!(r#"{{"command":"{id}"}}"#),
+            input: LanguageModelToolUseInput::Json(json!({ "command": id })),
+            is_input_complete: true,
+            thought_signature: None,
+        }
+    }
+
+    fn tool_result(id: &str) -> LanguageModelToolResult {
+        LanguageModelToolResult {
+            tool_use_id: LanguageModelToolUseId::from(id),
+            tool_name: Arc::from("terminal"),
+            is_error: false,
+            content: vec![LanguageModelToolResultContent::Text(Arc::from("ok"))],
+            output: None,
+        }
+    }
+
+    fn request_message(role: Role, content: Vec<MessageContent>) -> LanguageModelRequestMessage {
+        LanguageModelRequestMessage {
+            role,
+            content,
+            cache: false,
+            reasoning_details: None,
+        }
+    }
+
+    /// One line per message, so a test can show the order of the replayed history.
+    fn message_shapes(messages: &[crate::RequestMessage]) -> Vec<String> {
+        let text = |content: &crate::MessageContent| match content {
+            crate::MessageContent::Plain(text) => text.clone(),
+            crate::MessageContent::Multipart(parts) => parts
+                .iter()
+                .map(|part| match part {
+                    MessagePart::Text { text } => text.as_str(),
+                    MessagePart::Image { .. } => "<image>",
+                })
+                .collect::<Vec<_>>()
+                .join("|"),
+        };
+        messages
+            .iter()
+            .map(|message| match message {
+                crate::RequestMessage::Assistant {
+                    content,
+                    tool_calls,
+                    reasoning_content,
+                    ..
+                } => format!(
+                    "assistant text={:?} tool_calls={:?} reasoning={:?}",
+                    content.as_ref().map(text),
+                    tool_calls
+                        .iter()
+                        .map(|call| call.id.as_str())
+                        .collect::<Vec<_>>(),
+                    reasoning_content,
+                ),
+                crate::RequestMessage::Tool { tool_call_id, .. } => format!("tool {tool_call_id}"),
+                crate::RequestMessage::User { content } => format!("user {}", text(content)),
+                crate::RequestMessage::System { content } => format!("system {}", text(content)),
+            })
+            .collect()
+    }
+
+    fn replay(
+        messages: Vec<LanguageModelRequestMessage>,
+        interleaved_reasoning: bool,
+    ) -> Vec<String> {
+        let request = into_open_ai(
+            LanguageModelRequest {
+                messages,
+                ..Default::default()
+            },
+            "deepseek-flash",
+            true,
+            false,
+            None,
+            ChatCompletionMaxTokensParameter::MaxCompletionTokens,
+            None,
+            interleaved_reasoning,
+        )
+        .unwrap();
+        message_shapes(&request.messages)
+    }
+
+    #[test]
+    fn into_open_ai_keeps_text_after_a_tool_call_in_the_tool_call_message() {
+        // https://github.com/zed-industries/zed/issues/67148
+        let shapes = replay(
+            vec![
+                request_message(
+                    Role::Assistant,
+                    vec![
+                        MessageContent::ToolUse(tool_use("call_a")),
+                        MessageContent::Text("Now the copy to /tmp.".into()),
+                    ],
+                ),
+                request_message(
+                    Role::User,
+                    vec![MessageContent::ToolResult(tool_result("call_a"))],
+                ),
+            ],
+            false,
+        );
+        assert_eq!(
+            shapes,
+            vec![
+                r#"assistant text=Some("Now the copy to /tmp.") tool_calls=["call_a"] reasoning=None"#,
+                "tool call_a",
+            ]
+        );
+    }
+
+    #[test]
+    fn into_open_ai_keeps_text_between_tool_calls_in_one_message() {
+        let shapes = replay(
+            vec![
+                request_message(
+                    Role::Assistant,
+                    vec![
+                        MessageContent::Text("before".into()),
+                        MessageContent::ToolUse(tool_use("call_a")),
+                        MessageContent::Text("between".into()),
+                        MessageContent::ToolUse(tool_use("call_b")),
+                        MessageContent::Text("after".into()),
+                    ],
+                ),
+                request_message(
+                    Role::User,
+                    vec![
+                        MessageContent::ToolResult(tool_result("call_a")),
+                        MessageContent::ToolResult(tool_result("call_b")),
+                    ],
+                ),
+            ],
+            false,
+        );
+        assert_eq!(
+            shapes,
+            vec![
+                r#"assistant text=Some("before|between|after") tool_calls=["call_a", "call_b"] reasoning=None"#,
+                "tool call_a",
+                "tool call_b",
+            ]
+        );
+    }
+
+    #[test]
+    fn into_open_ai_keeps_all_interleaved_reasoning_when_text_follows_a_tool_call() {
+        let shapes = replay(
+            vec![
+                request_message(
+                    Role::Assistant,
+                    vec![
+                        MessageContent::Thinking {
+                            text: "plan the call. ".into(),
+                            signature: None,
+                        },
+                        MessageContent::ToolUse(tool_use("call_a")),
+                        MessageContent::Thinking {
+                            text: "explain the next step.".into(),
+                            signature: None,
+                        },
+                        MessageContent::Text("Now the copy to /tmp.".into()),
+                    ],
+                ),
+                request_message(
+                    Role::User,
+                    vec![MessageContent::ToolResult(tool_result("call_a"))],
+                ),
+            ],
+            true,
+        );
+        assert_eq!(
+            shapes,
+            vec![
+                r#"assistant text=Some("Now the copy to /tmp.") tool_calls=["call_a"] reasoning=Some("plan the call. explain the next step.")"#,
+                "tool call_a",
             ]
         );
     }
