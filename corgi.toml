@@ -260,11 +260,11 @@ json_schema_store = ["src/schemas/**"]
 prettier = ["src/prettier_server.js"]
 zed = ["resources/**"]
 zed_extension_api = ["wit/**"]
-gpui_wgpu = ["src/*.wgsl"]
-# Cross-package reads (and, for gpui_apple, its own metal shader source).
+gpui_renderer_wgpu = ["src/*.wgsl"]
+# Cross-package reads (and, for gpui_platform_apple, its own metal shader source).
 extension_host = ["../extension_api/wit/**"]
 # cbindgen reads the renderer source directly from build.rs to generate shader bindings.
-gpui_apple = ["../gpui/src/**", "src/metal_renderer.rs", "src/shaders.metal"]
+gpui_platform_apple = ["../gpui/src/**", "src/metal_renderer.rs", "src/shaders.metal"]
 eval_cli = ["../zed/Cargo.toml"]
 prompt_store = ["../git_ui/src/commit_message_prompt.txt"]
 release_channel = ["../zed/RELEASE_CHANNEL"]

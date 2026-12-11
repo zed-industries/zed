@@ -23291,9 +23291,12 @@ async fn diagnostics_pull_project(
     (project, fake_servers)
 }
 
-pub fn init_test(cx: &mut gpui::TestAppContext) {
+#[ctor::ctor(unsafe)]
+fn init_logger() {
     zlog::init_test();
+}
 
+pub fn init_test(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         let settings_store = SettingsStore::test(cx);
         cx.set_global(settings_store);
