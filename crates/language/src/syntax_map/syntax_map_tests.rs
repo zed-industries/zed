@@ -14,6 +14,30 @@ use tree_sitter::Node;
 use unindent::Unindent as _;
 use util::test::marked_text_ranges;
 
+
+#[gpui::test]
+fn test_json_insert_and_delete_quote_before_escape_sequences(cx: &mut App) {
+    let language = Arc::new(Language::new(
+        LanguageConfig {
+            name: "JSON".into(),
+            ..Default::default()
+        },
+        Some(tree_sitter_json::LANGUAGE.into()),
+    ));
+    let mut buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), r#"n\n\n\ns"#);
+    let mut syntax_map = SyntaxMap::new(&buffer);
+    syntax_map.set_language_registry(Arc::new(LanguageRegistry::test(
+        cx.background_executor().clone(),
+    )));
+    syntax_map.reparse(language.clone(), &buffer);
+
+    for edit in [(0..0, "\""), (0..1, "")] {
+        buffer.edit([edit]);
+        syntax_map.interpolate(&buffer);
+        syntax_map.reparse(language.clone(), &buffer);
+    }
+}
+
 #[test]
 fn test_parse_text_inside_multibyte_character() -> anyhow::Result<()> {
     let language = rust_lang();
