@@ -176,6 +176,7 @@ members = [
     "crates/sandbox",
     "crates/sandbox_linux",
     "crates/schema_generator",
+    "crates/screen_capture",
     "crates/search",
     "crates/session",
     "crates/settings",
@@ -437,6 +438,7 @@ rope = { path = "crates/rope" }
 rpc = { path = "crates/rpc" }
 sandbox = { path = "crates/sandbox" }
 sandbox_linux = { path = "crates/sandbox_linux" }
+screen_capture = { path = "crates/screen_capture" }
 search = { path = "crates/search" }
 session = { path = "crates/session" }
 settings = { path = "crates/settings" }
@@ -569,6 +571,7 @@ backtrace = "0.3"
 base64 = "0.22"
 betlang = "0.1.1"
 bitflags = "2.6.0"
+block2 = "0.6"
 brush-parser = "0.3"
 bytes = "1.0"
 cargo_metadata = "0.23"
@@ -673,7 +676,11 @@ nanoid = "0.4"
 nbformat = "3.0.0"
 nix = "0.30"
 nucleo = { package = "nucleo-matcher", version = "0.3" }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-core-foundation = { version = "=0.3.2", default-features = false }
+objc2-core-graphics = { version = "=0.3.2", default-features = false }
+objc2-core-media = { version = "=0.3.2", default-features = false }
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "NSArray",
@@ -699,6 +706,7 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "objc2-core-foundation",
     "std",
 ] }
+objc2-screen-capture-kit = { version = "=0.3.2", default-features = false }
 octocrab = { version = "0.49", default-features = false }
 ordered-float = "5"
 palette = { version = "0.7.5", default-features = false, features = ["std"] }

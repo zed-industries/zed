@@ -2675,6 +2675,7 @@ dependencies = [
  "log",
  "postage",
  "project",
+ "screen_capture",
  "serde",
  "serde_json",
  "settings",
@@ -3315,6 +3316,7 @@ dependencies = [
  "remote_server",
  "reqwest 0.11.27",
  "rpc",
+ "screen_capture",
  "sea-orm",
  "sea-orm-macros",
  "semver",
@@ -3368,6 +3370,7 @@ dependencies = [
  "project",
  "release_channel",
  "rpc",
+ "screen_capture",
  "serde",
  "serde_json",
  "settings",
@@ -7470,7 +7473,6 @@ dependencies = [
  "waker-fn",
  "web-time",
  "windows 0.62.2",
- "windows-capture",
  "zed-scap",
 ]
 
@@ -7670,10 +7672,8 @@ dependencies = [
  "objc2 0.6.3",
  "objc2-app-kit 0.3.2",
  "objc2-core-graphics",
- "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
- "objc2-screen-capture-kit",
  "objc2-uniform-type-identifiers",
  "objc2-user-notifications",
  "parking_lot",
@@ -7740,7 +7740,6 @@ dependencies = [
  "windows-core 0.62.2",
  "windows-numerics 0.3.1",
  "windows-registry 0.6.1",
- "zed-scap",
 ]
 
 [[package]]
@@ -10386,6 +10385,7 @@ dependencies = [
  "parking_lot",
  "postage",
  "rodio",
+ "screen_capture",
  "serde",
  "serde_urlencoded",
  "settings",
@@ -16518,6 +16518,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d68f2ec51b097e4c1a75b681a8bec621909b5e91f15bb7b840c4f2f7b01148b2"
 
 [[package]]
+name = "screen_capture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "collections",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-screen-capture-kit",
+ "zed-scap",
+]
+
+[[package]]
 name = "scroll"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -19040,6 +19061,7 @@ dependencies = [
  "remote_connection",
  "rpc",
  "schemars 1.0.4",
+ "screen_capture",
  "semver",
  "serde",
  "settings",

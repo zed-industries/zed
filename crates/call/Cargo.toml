@@ -31,13 +31,14 @@ collections.workspace = true
 fs.workspace = true
 futures.workspace = true
 feature_flags.workspace = true
-gpui = { workspace = true, features = ["screen-capture"] }
+gpui.workspace = true
 gpui_tokio.workspace = true
 language.workspace = true
 livekit_client.workspace = true
 log.workspace = true
 postage.workspace = true
 project.workspace = true
+screen_capture.workspace = true
 serde.workspace = true
 settings.workspace = true
 telemetry.workspace = true
