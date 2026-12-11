@@ -26,6 +26,12 @@ When you open a project that contains the `.devcontainer/devcontainer.json` dire
 2. Launch the container.
 3. Reopen the project connected to the container environment.
 
+### Worktree trust
+
+A dev container configuration can run commands on your machine (`initializeCommand`), mount host folders, and install Zed extensions.
+Zed starts a dev container only for a [trusted worktree](./worktree-trust.md).
+If the project is in Restricted Mode, Zed asks you to trust it first, and does not start the container if you choose "Stay in Restricted Mode".
+
 ### Manual open
 
 If you dismiss the prompt or want to reopen the project inside a container later, you can use Zed's command palette to run the "Project: Open Remote" command and select the option to open the project in a dev container.
