@@ -3427,6 +3427,9 @@ impl GitRepository for RealGitRepository {
 
         async move {
             let log_source_args = log_source.get_args()?;
+            // Git reads some `log` options before it reads `--grep`, so a query passed as
+            // its own argument can be taken as one of them.
+            let grep_argument = format!("--grep={}", search_args.query);
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
             let hash_query = commit_hash_search_query(search_args.query.as_str())
                 .map(|query| query.to_ascii_lowercase());
@@ -3438,8 +3441,7 @@ impl GitRepository for RealGitRepository {
                     args.push("--regexp-ignore-case");
                 }
 
-                args.push("--grep");
-                args.push(search_args.query.as_str());
+                args.push(&grep_argument);
             }
 
             args.extend(log_source_args.iter().map(|arg| arg.as_ref()));
@@ -4978,6 +4980,50 @@ mod tests {
             fs::read_to_string(&victim_path).expect("failed to read victim file"),
             "important user data"
         );
+    }
+
+    #[gpui::test]
+    async fn test_search_commits_with_option_like_query(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "pass -q or -- here"]);
+        let commit_sha: Oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"])
+            .parse()
+            .expect("failed to parse commit sha");
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        for query in ["--", "-q"] {
+            let (search_tx, search_rx) = async_channel::unbounded();
+            repository
+                .search_commits(
+                    LogSource::All,
+                    SearchCommitArgs {
+                        query: query.into(),
+                        case_sensitive: false,
+                    },
+                    search_tx,
+                )
+                .await
+                .expect("failed to search commits");
+
+            let mut found = Vec::new();
+            while let Ok(oid) = search_rx.try_recv() {
+                found.push(oid);
+            }
+            assert_eq!(found, vec![commit_sha], "query {query:?}");
+        }
     }
 
     #[gpui::test]
