@@ -354,16 +354,10 @@ git_ui_core = { path = "crates/git_ui_core" }
 github_releases = { path = "crates/github_releases" }
 go_to_line = { path = "crates/go_to_line" }
 google_ai = { path = "crates/google_ai" }
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false }
-gpui_macros = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
-gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false }
-gpui_shared_string = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 gpui_tokio = { path = "crates/gpui_tokio" }
-gpui_util = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 grammars = { path = "crates/grammars" }
 hang_telemetry = { path = "crates/hang_telemetry" }
 html_to_markdown = { path = "crates/html_to_markdown" }
-http_client = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 http_client_tls = { path = "crates/http_client_tls" }
 http_proxy = { path = "crates/http_proxy" }
 icons = { path = "crates/icons" }
@@ -432,7 +426,6 @@ prompt_store = { path = "crates/prompt_store" }
 proto = { path = "crates/proto" }
 proxy_handshake = { path = "crates/proxy_handshake" }
 recent_projects = { path = "crates/recent_projects" }
-refineable = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 release_channel = { path = "crates/release_channel" }
 remote = { path = "crates/remote" }
 remote_connection = { path = "crates/remote_connection" }
@@ -460,7 +453,6 @@ snippets_ui = { path = "crates/snippets_ui" }
 sqlez = { path = "crates/sqlez" }
 sqlez_macros = { path = "crates/sqlez_macros" }
 streaming_diff = { path = "crates/streaming_diff" }
-sum_tree = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 svg_preview = { path = "crates/svg_preview" }
 syntax_theme = { path = "crates/syntax_theme" }
 system_specs = { path = "crates/system_specs" }
@@ -505,6 +497,19 @@ zlog = { path = "crates/zlog" }
 zlog_settings = { path = "crates/zlog_settings" }
 ztracing = { path = "crates/ztracing" }
 ztracing_macro = { path = "crates/ztracing_macro" }
+
+#
+# GPUI crates
+#
+
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767", default-features = false }
+gpui_macros = { package = "gpui-macros", git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767", default-features = false }
+gpui_shared_string = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
+gpui_util = { git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
+http_client = { package = "gpui_http_client", git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
+refineable = { package = "gpui_refineable", git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
+sum_tree = { package = "gpui_sum_tree", git = "https://github.com/zed-industries/gpui", rev = "66c3bc717f3930b216031296cecaadd5b5f78767" }
 
 #
 # External crates
@@ -885,7 +890,7 @@ features = [
 # the git tree-sitter above; two instances of the crate would make grammar
 # constants type-incompatible with `tree_sitter::Language`.
 tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0" }
-async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
+async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "38a7dba2fd347920788adf3d7b69e87b393af757" }
 windows-capture = { git = "https://github.com/zed-industries/windows-capture.git", rev = "f0d6c1b6691db75461b732f6d5ff56eed002eeb9" }
 calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
 livekit = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev = "fbda05eb278b4a7c5be8fc9b2a92e9b62e732236" }
@@ -922,8 +927,8 @@ debug = "full"
 
 [profile.dev.package]
 # proc-macros start
-gpui_macros = { opt-level = 3 }
-derive_refineable = { opt-level = 3 }
+gpui-macros = { opt-level = 3 }
+gpui_derive_refineable = { opt-level = 3 }
 feature_flags_macros = { opt-level = 3 }
 settings_macros = { opt-level = 3 }
 sqlez_macros = { opt-level = 3, codegen-units = 1 }
@@ -968,7 +973,7 @@ paths = { codegen-units = 1 }
 prettier = { codegen-units = 1 }
 project_symbols = { codegen-units = 1 }
 project_bookmarks = { codegen-units = 1 }
-refineable = { codegen-units = 1 }
+gpui_refineable = { codegen-units = 1 }
 release_channel = { codegen-units = 1 }
 reqwest_client = { codegen-units = 1 }
 session = { codegen-units = 1 }
