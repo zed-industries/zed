@@ -268,29 +268,41 @@ impl Editor {
         ranges: &'a [Range<Anchor>],
         buffer: &'a MultiBufferSnapshot,
     ) -> impl 'a + Iterator<Item = MultiBufferDiffHunk> {
-        ranges.iter().flat_map(move |range| {
-            let end_excerpt = buffer.excerpt_containing(range.end..range.end);
-            let range = range.to_point(buffer);
-            let mut peek_end = range.end;
-            if range.end.row < buffer.max_row().0 {
-                peek_end = Point::new(range.end.row + 1, 0);
-            }
-            buffer
-                .diff_hunks_in_range(range.start..peek_end)
-                .filter(move |hunk| {
-                    if let Some((_, excerpt_range)) = &end_excerpt
-                        && let Some(end_anchor) =
-                            buffer.anchor_in_excerpt(excerpt_range.context.end)
-                        && let Some(hunk_end_anchor) =
-                            buffer.anchor_in_excerpt(hunk.excerpt_range.context.end)
-                        && hunk_end_anchor.cmp(&end_anchor, buffer).is_gt()
-                    {
-                        false
-                    } else {
-                        true
-                    }
-                })
-        })
+        // An anchor whose excerpt was removed, such as one saved by a press
+        // still waiting for an earlier write, resolves to where its excerpt
+        // used to be: the next excerpt, which may be another file. A range
+        // the view no longer shows selects nothing rather than that hunk.
+        let is_shown = |anchor: &Anchor| {
+            anchor
+                .raw_text_anchor()
+                .is_none_or(|text_anchor| buffer.anchor_in_excerpt(text_anchor).is_some())
+        };
+        ranges
+            .iter()
+            .filter(move |range| is_shown(&range.start) && is_shown(&range.end))
+            .flat_map(move |range| {
+                let end_excerpt = buffer.excerpt_containing(range.end..range.end);
+                let range = range.to_point(buffer);
+                let mut peek_end = range.end;
+                if range.end.row < buffer.max_row().0 {
+                    peek_end = Point::new(range.end.row + 1, 0);
+                }
+                buffer
+                    .diff_hunks_in_range(range.start..peek_end)
+                    .filter(move |hunk| {
+                        if let Some((_, excerpt_range)) = &end_excerpt
+                            && let Some(end_anchor) =
+                                buffer.anchor_in_excerpt(excerpt_range.context.end)
+                            && let Some(hunk_end_anchor) =
+                                buffer.anchor_in_excerpt(hunk.excerpt_range.context.end)
+                            && hunk_end_anchor.cmp(&end_anchor, buffer).is_gt()
+                        {
+                            false
+                        } else {
+                            true
+                        }
+                    })
+            })
     }
 
     fn resolve_diff_hunks(
@@ -2335,7 +2347,7 @@ impl Editor {
     /// earlier one is still writing runs after it: repeated with the
     /// selections unchanged, it acts from where that one moves them and is
     /// dropped if that one failed or did not move; made elsewhere, it acts
-    /// where it was made.
+    /// where it was made, or not at all if the view no longer shows that.
     pub fn stage_or_unstage_selected_hunks_then(
         &mut self,
         stage: bool,

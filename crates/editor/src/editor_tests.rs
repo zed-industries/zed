@@ -53210,6 +53210,49 @@ fn completion_menu_state(cx: &mut EditorLspTestContext) -> Vec<String> {
     })
 }
 
+/// Index writes that wait until the test finishes them, each recorded with
+/// the diff it was asked of and its first hunk's range in the base text.
+type PendingWrites = Mutex<Vec<(EntityId, Range<usize>, oneshot::Sender<anyhow::Result<()>>)>>;
+
+/// Stages by holding a write in [`PendingWrites`], or refuses at once while
+/// `accept` is false.
+struct ScriptedOperations {
+    accept: Arc<AtomicBool>,
+    writes: Arc<PendingWrites>,
+}
+
+impl buffer_diff::DiffOperations for ScriptedOperations {
+    fn supports_staging(&self) -> bool {
+        true
+    }
+    fn supports_unstaging(&self) -> bool {
+        true
+    }
+    fn supports_restore(&self) -> bool {
+        false
+    }
+    fn stage(
+        &self,
+        diff: Entity<BufferDiff>,
+        _buffer: Option<Entity<language::Buffer>>,
+        hunks: Vec<buffer_diff::DiffHunkSelection>,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        if !self.accept.load(atomic::Ordering::SeqCst) {
+            return Task::ready(Err(anyhow::anyhow!("refused")));
+        }
+        let (sender, receiver) = oneshot::channel();
+        let base_range = hunks
+            .first()
+            .map(|hunk| hunk.diff_base_byte_range.clone())
+            .unwrap_or_default();
+        self.writes
+            .lock()
+            .push((diff.entity_id(), base_range, sender));
+        cx.background_spawn(async move { receiver.await? })
+    }
+}
+
 /// Stage and next moves to the next hunk only when the stage was accepted: a
 /// refused stage leaves the hunk unstaged, so the cursor must stay on it.
 #[gpui::test]
@@ -53218,43 +53261,6 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
     // editor: a refused stage or a failed write leaves the cursor on the hunk,
     // a repeated press made while a write is pending acts from where it
     // moves, and moving the cursor meanwhile keeps it where it was put.
-    type PendingWrites = Mutex<Vec<(Range<usize>, oneshot::Sender<anyhow::Result<()>>)>>;
-
-    struct ScriptedOperations {
-        accept: Arc<AtomicBool>,
-        writes: Arc<PendingWrites>,
-    }
-
-    impl buffer_diff::DiffOperations for ScriptedOperations {
-        fn supports_staging(&self) -> bool {
-            true
-        }
-        fn supports_unstaging(&self) -> bool {
-            true
-        }
-        fn supports_restore(&self) -> bool {
-            false
-        }
-        fn stage(
-            &self,
-            _diff: Entity<BufferDiff>,
-            _buffer: Option<Entity<language::Buffer>>,
-            hunks: Vec<buffer_diff::DiffHunkSelection>,
-            cx: &mut App,
-        ) -> Task<anyhow::Result<()>> {
-            if !self.accept.load(atomic::Ordering::SeqCst) {
-                return Task::ready(Err(anyhow::anyhow!("refused")));
-            }
-            let (sender, receiver) = oneshot::channel();
-            let base_range = hunks
-                .first()
-                .map(|hunk| hunk.diff_base_byte_range.clone())
-                .unwrap_or_default();
-            self.writes.lock().push((base_range, sender));
-            cx.background_spawn(async move { receiver.await? })
-        }
-    }
-
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;
     cx.set_head_text("one\ntwo\nthree\nfour\nfive\nsix\n");
@@ -53282,11 +53288,11 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
         writes
             .lock()
             .iter()
-            .map(|(range, _)| range.clone())
+            .map(|(_, range, _)| range.clone())
             .collect::<Vec<_>>()
     };
     let finish_write = |writes: &PendingWrites, index, result| {
-        let (_, sender) = writes.lock().remove(index);
+        let (_, _, sender) = writes.lock().remove(index);
         sender.send(result).unwrap();
     };
 
@@ -53355,6 +53361,92 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
     cx.run_until_parked();
     cx.assert_editor_state("one\nˇTWO\nthree\nFOUR\nfive\nSIX\n");
     assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
+}
+
+/// A press queued behind another write keeps its target: if that hunk's file
+/// leaves the view before the press runs, nothing is staged, rather than the
+/// hunk the press's position now falls on in the next file.
+#[gpui::test]
+async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let files = [
+        ("a0\na1\na2\n", "a0\nA1\na2\n"),
+        ("b0\nb1\nb2\n", "b0\nB1\nb2\n"),
+        ("c0\nc1\nc2\n", "C0\nc1\nc2\n"),
+    ];
+    let buffers = files.map(|(_, text)| cx.new(|cx| Buffer::local(text, cx)));
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(ReadWrite);
+        for (index, buffer) in buffers.iter().enumerate() {
+            multibuffer.set_excerpts_for_path(
+                PathKey::sorted(index as u64),
+                buffer.clone(),
+                [Point::new(0, 0)..Point::new(3, 0)],
+                0,
+                cx,
+            );
+        }
+        multibuffer
+    });
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [path!("/").as_ref()], cx).await;
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        build_editor_with_project(project, multibuffer.clone(), window, cx)
+    });
+    let writes = Arc::new(PendingWrites::default());
+    let diff_ids = editor.update(cx, |editor, cx| {
+        files
+            .iter()
+            .zip(&buffers)
+            .map(|((base, _), buffer)| {
+                let diff = cx.new(|cx| {
+                    let mut diff =
+                        BufferDiff::new_with_base_text(base, &buffer.read(cx).text_snapshot(), cx);
+                    diff.set_operations(Arc::new(ScriptedOperations {
+                        accept: Arc::new(AtomicBool::new(true)),
+                        writes: writes.clone(),
+                    }));
+                    diff
+                });
+                let diff_id = diff.entity_id();
+                editor
+                    .buffer
+                    .update(cx, |multibuffer, cx| multibuffer.add_diff(diff, cx));
+                diff_id
+            })
+            .collect::<Vec<_>>()
+    });
+    cx.run_until_parked();
+    let written = |writes: &PendingWrites| {
+        writes
+            .lock()
+            .iter()
+            .map(|(diff_id, range, _)| (*diff_id, range.clone()))
+            .collect::<Vec<_>>()
+    };
+    let press_stage_and_next_on = |line: &str, cx: &mut VisualTestContext| {
+        editor.update_in(cx, |editor, window, cx| {
+            let text = editor.text(cx);
+            let row = text[..text.find(line).unwrap()].matches('\n').count() as u32;
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(row, 0)..Point::new(row, 0)]);
+            });
+            editor.stage_and_next(&::git::StageAndNext, window, cx);
+        });
+    };
+
+    press_stage_and_next_on("A1", cx);
+    press_stage_and_next_on("B1", cx);
+    cx.run_until_parked();
+    assert_eq!(written(&writes), [(diff_ids[0], 3..6)]);
+
+    multibuffer.update(cx, |multibuffer, cx| {
+        multibuffer.remove_excerpts(PathKey::sorted(1), cx);
+    });
+    let (_, _, sender) = writes.lock().remove(0);
+    sender.send(Ok(())).unwrap();
+    cx.run_until_parked();
+    assert_eq!(written(&writes), Vec::<(EntityId, Range<usize>)>::new());
 }
 
 #[gpui::test]
