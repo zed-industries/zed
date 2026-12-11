@@ -509,33 +509,43 @@ impl CommitView {
         Subscription::join(settings_subscription, editor_subscription)
     }
 
+    /// The whitespace mode and word diff setting `file` should be diffed with,
+    /// when they differ from the ones it was last diffed with.
+    fn settings_update_for_file(
+        file: &CommitLoadedFile,
+        filter: WhitespaceDiffFilter,
+        cx: &App,
+    ) -> Option<(WhitespaceDiffMode, bool)> {
+        if file.is_binary {
+            return None;
+        }
+        let buffer = file.buffer.read(cx);
+        let language_name = buffer.language().map(|language| language.name());
+        let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
+        let whitespace_diff_mode = filter.effective_mode(settings.whitespace_diff_mode);
+        (whitespace_diff_mode != file.last_whitespace_diff_mode
+            || settings.word_diff_enabled != file.last_word_diff_enabled)
+            .then_some((whitespace_diff_mode, settings.word_diff_enabled))
+    }
+
     fn recalculate_diffs_for_current_settings(&mut self, cx: &mut Context<Self>) {
         let filter = self.editor.read(cx).whitespace_diff_filter();
-        let mut files_to_update = Vec::new();
-        for file in &self.loaded_files {
-            if file.is_binary {
-                continue;
-            }
-            let buffer = file.buffer.read(cx);
-            let language_name = buffer.language().map(|language| language.name());
-            let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
-            let whitespace_diff_mode = filter.effective_mode(settings.whitespace_diff_mode);
-            if whitespace_diff_mode != file.last_whitespace_diff_mode
-                || settings.word_diff_enabled != file.last_word_diff_enabled
-            {
-                files_to_update.push((
-                    file.clone(),
-                    whitespace_diff_mode,
-                    settings.word_diff_enabled,
-                ));
-            }
-        }
+        let files_to_update = self
+            .loaded_files
+            .iter()
+            .enumerate()
+            .filter_map(|(index, file)| {
+                let (whitespace_diff_mode, word_diff_enabled) =
+                    Self::settings_update_for_file(file, filter, cx)?;
+                Some((index, file.clone(), whitespace_diff_mode, word_diff_enabled))
+            })
+            .collect::<Vec<_>>();
         if files_to_update.is_empty() {
             return;
         }
         self._recalculate_diffs_task = cx.spawn(async move |commit_view, cx| {
             let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
-            for (file, whitespace_diff_mode, word_diff_enabled) in files_to_update {
+            for (index, file, whitespace_diff_mode, word_diff_enabled) in files_to_update {
                 let (old_text_arc, buffer_snapshot) = cx.update(|cx| {
                     (
                         file.old_text.as_deref().map(Arc::<str>::from),
@@ -566,10 +576,12 @@ impl CommitView {
                             cx,
                         );
                     });
+                    // Loaded files are only ever appended, so the index
+                    // still names this file.
                     if let Some(loaded_file) = commit_view
                         .loaded_files
-                        .iter_mut()
-                        .find(|loaded| loaded.diff.entity_id() == file.diff.entity_id())
+                        .get_mut(index)
+                        .filter(|loaded| loaded.diff.entity_id() == file.diff.entity_id())
                     {
                         loaded_file.last_whitespace_diff_mode = whitespace_diff_mode;
                         loaded_file.last_word_diff_enabled = word_diff_enabled;
@@ -712,7 +724,7 @@ impl CommitView {
             })?;
 
         commit_view.update_in(cx, |commit_view, _, cx| {
-            commit_view.loaded_files.push(CommitLoadedFile {
+            let loaded_file = CommitLoadedFile {
                 path: path.clone(),
                 buffer: buffer.clone(),
                 diff: buffer_diff.clone(),
@@ -721,8 +733,16 @@ impl CommitView {
                 is_deleted,
                 last_whitespace_diff_mode,
                 last_word_diff_enabled,
-            });
-            commit_view.recalculate_diffs_for_current_settings(cx);
+            };
+            let filter = commit_view.editor.read(cx).whitespace_diff_filter();
+            let is_stale = Self::settings_update_for_file(&loaded_file, filter, cx).is_some();
+            commit_view.loaded_files.push(loaded_file);
+            // The earlier files were already checked. A full recalculation
+            // replaces any one in flight, so it only runs when the settings
+            // changed while this file loaded.
+            if is_stale {
+                commit_view.recalculate_diffs_for_current_settings(cx);
+            }
         })?;
 
         // Batch the insertion of excerpts and yield between batches, to avoid

@@ -330,7 +330,7 @@ impl MultiDiffView {
     fn recalculate_entries_for_current_settings(&mut self, cx: &mut Context<Self>) {
         let filter = self.editor.read(cx).whitespace_diff_filter();
         let mut entries_to_update = Vec::new();
-        for entry in &self.entries {
+        for (index, entry) in self.entries.iter().enumerate() {
             let buffer = entry.new_buffer.read(cx);
             let language_name = buffer.language().map(|language| language.name());
             let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
@@ -339,6 +339,7 @@ impl MultiDiffView {
                 || settings.word_diff_enabled != entry.last_word_diff_enabled
             {
                 entries_to_update.push((
+                    index,
                     entry.clone(),
                     whitespace_diff_mode,
                     settings.word_diff_enabled,
@@ -350,7 +351,7 @@ impl MultiDiffView {
         }
         self._recalculate_task = cx.spawn(async move |diff_view, cx| {
             let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
-            for (entry, whitespace_diff_mode, word_diff_enabled) in entries_to_update {
+            for (index, entry, whitespace_diff_mode, word_diff_enabled) in entries_to_update {
                 let (old_text, new_text) = cx.update(|cx| {
                     (
                         entry.old_buffer.read(cx).text(),
@@ -377,10 +378,12 @@ impl MultiDiffView {
                             cx,
                         );
                     });
+                    // The entries are fixed when the view opens, so the index
+                    // still names this entry.
                     if let Some(loaded_entry) = diff_view
                         .entries
-                        .iter_mut()
-                        .find(|candidate| candidate.diff.entity_id() == entry.diff.entity_id())
+                        .get_mut(index)
+                        .filter(|candidate| candidate.diff.entity_id() == entry.diff.entity_id())
                     {
                         loaded_entry.last_whitespace_diff_mode = whitespace_diff_mode;
                         loaded_entry.last_word_diff_enabled = word_diff_enabled;
