@@ -393,8 +393,6 @@ Zed opens a commit from a link of the format `zed://git/commit/<revision>?repo=<
 zed "zed://git/commit/HEAD?repo=/path/to/repo"
 ```
 
-A revision cannot start with `-`.
-
 ## Diff Hunk Keyboard Shortcuts
 
 When viewing files with changes, Zed displays diff hunks that can be expanded or collapsed for detailed review:
