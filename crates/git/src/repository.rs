@@ -3427,8 +3427,8 @@ impl GitRepository for RealGitRepository {
 
         async move {
             let log_source_args = log_source.get_args()?;
-            // Git reads some `log` options before it reads `--grep`, so a query passed as
-            // its own argument can be taken as one of them.
+            // Git parses a few `log` options before `--grep`, so it would read a separate
+            // query like `-q` as one of them.
             let grep_argument = format!("--grep={}", search_args.query);
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
             let hash_query = commit_hash_search_query(search_args.query.as_str())
@@ -4883,8 +4883,8 @@ mod tests {
         fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
         git_command(repo_dir.path(), ["add", "file.txt"]);
         git_command(repo_dir.path(), ["commit", "-m", "initial"]);
-        // In a shallow repository `load_commit` resolves the revision with git before it
-        // runs `git show`, so the revision has to be rejected before that lookup too.
+        // With a shallow file, `load_commit` looks the revision up in git before it runs
+        // `git show`. The check has to come before that lookup too.
         let head_sha = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"]);
         fs::write(
             repo_dir.path().join(".git").join("shallow"),
