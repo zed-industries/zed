@@ -5,6 +5,7 @@ use crate::{
     transport::{HOME_DIR_ARGS, HOME_DIR_PROGRAM, parse_home_dir, parse_platform, parse_shell},
 };
 use anyhow::{Context as _, Result, anyhow};
+use async_compat::Compat;
 use async_trait::async_trait;
 use collections::HashMap;
 use futures::{
@@ -12,11 +13,16 @@ use futures::{
     channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender},
     select_biased,
 };
-use gpui::{App, AppContext as _, AsyncApp, Task};
+use gpui::{App, AsyncApp, Task};
+use gpui_tokio::Tokio;
 use parking_lot::Mutex;
 use paths::remote_server_dir_relative;
 use release_channel::{AppVersion, ReleaseChannel};
 use rpc::proto::Envelope;
+use russh_sftp::{
+    client::SftpSession,
+    protocol::{FileAttributes, OpenFlags},
+};
 use semver::Version;
 pub use settings_content::SshPortForwardOption;
 use smol::fs;
@@ -41,6 +47,12 @@ use util::{
 
 /// How long to wait for SSH to connect when no askpass prompt has opened.
 const SSH_CONNECTION_PROMPT_TIMEOUT: Duration = Duration::from_secs(17);
+const SFTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum SftpUploadKind {
+    File,
+    Directory { path_style: PathStyle },
+}
 
 pub(crate) struct SshRemoteConnection {
     socket: SshSocket,
@@ -118,27 +130,6 @@ fn bracket_ipv6(host: &str) -> String {
     } else {
         host.to_string()
     }
-}
-
-// Quote paths for sftp batch parsing and double backslashes for POSIX glob();
-// Win32-OpenSSH accepts the same encoding.
-fn escape_sftp_path(path: &str) -> String {
-    let mut escaped = String::with_capacity(path.len() + 2);
-    escaped.push('"');
-    for character in path.chars() {
-        if character == '"' || character == '\\' {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    escaped.push('"');
-    escaped
-}
-
-fn sftp_put_command(source_path: &str, destination_path: &str) -> String {
-    let source = escape_sftp_path(source_path);
-    let destination = escape_sftp_path(destination_path);
-    format!("put {source} {destination}\n")
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -574,58 +565,17 @@ impl RemoteConnection for SshRemoteConnection {
         dest_path: RemotePathBuf,
         cx: &App,
     ) -> Task<Result<()>> {
-        let dest_path_str = dest_path.to_string();
-        let src_path_display = src_path.display().to_string();
-
-        let mut sftp_command = self.build_sftp_command();
-        sftp_command.kill_on_drop(true);
-        let mut scp_command =
-            self.build_scp_command(&src_path, &dest_path_str, Some(&["-C", "-r"]));
-        scp_command.kill_on_drop(true);
-
-        cx.background_spawn(async move {
-            // We will try SFTP first, and if that fails, we will fall back to SCP.
-            // If SCP fails also, we give up and return an error.
-            // The reason we allow a fallback from SFTP to SCP is that if the user has to specify a password,
-            // depending on the implementation of SSH stack, SFTP may disable interactive password prompts in batch mode.
-            // This is for example the case on Windows as evidenced by this implementation snippet:
-            // https://github.com/PowerShell/openssh-portable/blob/b8c08ef9da9450a94a9c5ef717d96a7bd83f3332/sshconnect2.c#L417
-            if Self::is_sftp_available().await {
-                log::debug!("using SFTP for directory upload");
-                let mut child = sftp_command.spawn()?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    use futures::AsyncWriteExt;
-                    let sftp_batch = format!("put -r \"{src_path_display}\" \"{dest_path_str}\"\n");
-                    stdin.write_all(sftp_batch.as_bytes()).await?;
-                    stdin.flush().await?;
-                }
-
-                let output = child.output().await?;
-                if output.status.success() {
-                    return Ok(());
-                }
-
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                log::debug!("failed to upload directory via SFTP {src_path_display} -> {dest_path_str}: {stderr}");
-            }
-
-            log::debug!("using SCP for directory upload");
-            let output = scp_command.output().await?;
-
-            if output.status.success() {
-                return Ok(());
-            }
-
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            log::debug!("failed to upload directory via SCP {src_path_display} -> {dest_path_str}: {stderr}");
-
-            anyhow::bail!(
-                "failed to upload directory via SFTP/SCP {} -> {}: {}",
-                src_path_display,
-                dest_path_str,
-                stderr,
-            );
-        })
+        let command = self.build_sftp_subsystem_command();
+        let path_style = self.path_style();
+        Tokio::spawn_result(
+            cx,
+            Self::upload_via_sftp(
+                command,
+                src_path,
+                dest_path.to_string(),
+                SftpUploadKind::Directory { path_style },
+            ),
+        )
     }
 
     fn start_proxy(
@@ -1283,7 +1233,7 @@ impl SshRemoteConnection {
             tmp_path,
             size / 1024
         );
-        self.upload_file(src_path, tmp_path)
+        self.upload_file(src_path, tmp_path, cx)
             .await
             .context("failed to upload server binary")?;
         log::info!("uploaded remote development server in {:?}", t0.elapsed());
@@ -1377,12 +1327,7 @@ impl SshRemoteConnection {
         Ok(())
     }
 
-    fn build_scp_command(
-        &self,
-        src_path: &Path,
-        dest_path_str: &str,
-        additional_args: Option<&[&str]>,
-    ) -> util::command::Command {
+    fn build_scp_command(&self, src_path: &Path, dest_path_str: &str) -> util::command::Command {
         /// These arguments exist for `ssh` but don't exist / don't have the same semantic for `scp`.
         const SSH_DENY_ARGS_FOR_SCP: &[&str] = &["-X", "-Y"];
 
@@ -1396,9 +1341,6 @@ impl SshRemoteConnection {
                     .map(|port| vec!["-P".to_string(), port.to_string()])
                     .unwrap_or_default(),
             );
-        if let Some(args) = additional_args {
-            command.args(args);
-        }
         // scp and sftp have no option for the username, so `--` keeps a destination beginning
         // with `-` from being parsed as an option. They pass the username on to ssh via `-l`.
         command.arg("--").arg(src_path).arg(format!(
@@ -1409,85 +1351,249 @@ impl SshRemoteConnection {
         command
     }
 
-    fn build_sftp_command(&self) -> util::command::Command {
-        // these arguments exist for "ssh" but don't exist / don't have the same semantic for "sftp"
-        const SSH_DENY_ARGS_FOR_SFTP: &[&str] = &["-X", "-Y"];
-
-        let mut command = util::command::new_command("sftp");
+    fn build_sftp_subsystem_command(&self) -> Command {
+        let mut command = util::command::new_command("ssh");
+        command.args([
+            "-s",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "PermitLocalCommand=no",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
+        ]);
         self.socket
-            .ssh_options(&mut command, false, Some(SSH_DENY_ARGS_FOR_SFTP))
-            .args(
-                self.socket
-                    .connection_options
-                    .port
-                    .map(|port| vec!["-P".to_string(), port.to_string()])
-                    .unwrap_or_default(),
-            );
-        command.arg("-b").arg("-");
-        command
-            .arg("--")
-            .arg(self.socket.connection_options.scp_destination());
-        command.stdin(Stdio::piped());
+            .ssh_options(&mut command, true, None)
+            .args(["-a", "-x", "-T"])
+            .args(self.socket.connection_options.ssh_destination_args())
+            .arg("sftp")
+            .kill_on_drop(true);
         command
     }
 
-    async fn upload_file(&self, src_path: &Path, dest_path: &RelPath) -> Result<()> {
-        log::debug!("uploading file {:?} to {:?}", src_path, dest_path);
+    async fn upload_via_sftp(
+        mut command: Command,
+        source: PathBuf,
+        destination: String,
+        kind: SftpUploadKind,
+    ) -> Result<()> {
+        let mut child = command.spawn().context("starting SSH SFTP subsystem")?;
+        let stdin = child.stdin.take().context("missing SSH subsystem stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("missing SSH subsystem stdout")?;
+        let stream = tokio::io::join(Compat::new(stdout), Compat::new(stdin));
+        let mut diagnostics = Vec::new();
+        let stderr = child.stderr.take();
+        let transfer = async {
+            let session = SftpSession::new(stream)
+                .await
+                .context("initializing SSH SFTP subsystem (the SSH host must support SFTP)")?;
 
-        let src_path_display = src_path.display().to_string();
-        let dest_path_str = dest_path.display(self.path_style());
-
-        // We will try SFTP first, and if that fails, we will fall back to SCP.
-        // If SCP fails also, we give up and return an error.
-        // The reason we allow a fallback from SFTP to SCP is that if the user has to specify a password,
-        // depending on the implementation of SSH stack, SFTP may disable interactive password prompts in batch mode.
-        // This is for example the case on Windows as evidenced by this implementation snippet:
-        // https://github.com/PowerShell/openssh-portable/blob/b8c08ef9da9450a94a9c5ef717d96a7bd83f3332/sshconnect2.c#L417
-        if Self::is_sftp_available().await {
-            log::debug!("using SFTP for file upload");
-            let mut command = self.build_sftp_command();
-            let sftp_batch = sftp_put_command(&src_path_display, &dest_path_str);
-
-            let mut child = command.spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                use futures::AsyncWriteExt;
-                stdin.write_all(sftp_batch.as_bytes()).await?;
-                stdin.flush().await?;
+            match kind {
+                SftpUploadKind::File => {
+                    Self::copy_sftp_file(&session, &source, &destination).await?;
+                }
+                SftpUploadKind::Directory { path_style } => {
+                    Self::copy_sftp_directory(&session, source, destination, path_style).await?;
+                }
             }
-
-            let output = child.output().await?;
-            if output.status.success() {
-                return Ok(());
+            session.close().await.context("closing SFTP session")?;
+            Self::wait_for_sftp_exit(&mut child, SFTP_SHUTDOWN_TIMEOUT).await
+        };
+        let drain_stderr = async {
+            if let Some(mut stderr) = stderr {
+                (&mut stderr)
+                    .take(8192)
+                    .read_to_end(&mut diagnostics)
+                    .await?;
+                futures::io::copy(stderr, &mut futures::io::sink()).await?;
             }
-
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            log::debug!(
-                "failed to upload file via SFTP {src_path_display} -> {dest_path_str}: {stderr}"
-            );
+            std::io::Result::Ok(())
+        };
+        let result = {
+            let transfer = transfer.fuse();
+            let drain_stderr = drain_stderr.fuse();
+            futures::pin_mut!(transfer, drain_stderr);
+            select_biased! {
+                drain_result = drain_stderr => {
+                    drain_result.context("reading SSH subsystem diagnostics")?;
+                    transfer.await
+                }
+                result = transfer => result,
+            }
+        };
+        if diagnostics.is_empty() {
+            result
+        } else {
+            result.with_context(|| {
+                format!(
+                    "SSH SFTP upload failed: {:?}",
+                    String::from_utf8_lossy(&diagnostics).trim()
+                )
+            })
         }
-
-        log::debug!("using SCP for file upload");
-        let mut command = self.build_scp_command(src_path, &dest_path_str, None);
-        let output = command.output().await?;
-
-        if output.status.success() {
-            return Ok(());
-        }
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        log::debug!(
-            "failed to upload file via SCP {src_path_display} -> {dest_path_str}: {stderr}",
-        );
-        anyhow::bail!(
-            "failed to upload file via STFP/SCP {} -> {}: {}",
-            src_path_display,
-            dest_path_str,
-            stderr,
-        );
     }
 
-    async fn is_sftp_available() -> bool {
-        which::which("sftp").is_ok()
+    async fn wait_for_sftp_exit(child: &mut Child, timeout: Duration) -> Result<()> {
+        let status = match tokio::time::timeout(timeout, child.status()).await {
+            Ok(status) => status.context("waiting for SSH SFTP subsystem")?,
+            Err(_) => {
+                if child.try_status()?.is_none() {
+                    child
+                        .kill()
+                        .context("stopping stalled SSH SFTP subsystem")?;
+                    tokio::time::timeout(timeout, child.status())
+                        .await
+                        .context("timed out reaping stopped SSH SFTP subsystem")?
+                        .context("reaping stopped SSH SFTP subsystem")?;
+                }
+                anyhow::bail!("timed out waiting for SSH SFTP subsystem to exit");
+            }
+        };
+        anyhow::ensure!(status.success(), "SSH SFTP subsystem exited with {status}");
+        Ok(())
+    }
+
+    async fn copy_sftp_directory(
+        session: &SftpSession,
+        source: PathBuf,
+        destination: String,
+        path_style: PathStyle,
+    ) -> Result<()> {
+        let mut directories = vec![(source, destination)];
+        while let Some((source, destination)) = directories.pop() {
+            session
+                .create_dir(destination.as_str())
+                .await
+                .with_context(|| format!("creating remote directory {destination:?}"))?;
+            if path_style.is_posix() {
+                // Restrict access before uploading contents: installation moves this tree into place.
+                let mut attributes = FileAttributes::empty();
+                attributes.permissions = Some(0o700);
+                session
+                    .set_metadata(destination.as_str(), attributes)
+                    .await
+                    .with_context(|| format!("restricting remote directory {destination:?}"))?;
+            }
+
+            let mut entries = fs::read_dir(source).await?;
+            while let Some(entry) = futures::StreamExt::next(&mut entries).await {
+                let entry = entry?;
+                let file_type = entry.file_type().await?;
+                if !file_type.is_file() && !file_type.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let name = name.to_str().context("non-UTF-8 upload entry name")?;
+                anyhow::ensure!(
+                    path_style != PathStyle::Windows || !name.contains(['\\', ':']),
+                    "upload entry is not a Windows path component: {name:?}"
+                );
+                let destination = path_style
+                    .join(&destination, name)
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow!("non-UTF-8 remote upload path"))?;
+                if file_type.is_dir() {
+                    directories.push((entry.path(), destination));
+                } else {
+                    Self::copy_sftp_file(session, &entry.path(), &destination).await?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn copy_sftp_file(session: &SftpSession, source: &Path, destination: &str) -> Result<()> {
+        let source_file = fs::File::open(source)
+            .await
+            .with_context(|| format!("opening upload source {source:?}"))?;
+        let attributes = FileAttributes::empty();
+        #[cfg(unix)]
+        let attributes = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut attributes = attributes;
+            let metadata = source_file
+                .metadata()
+                .await
+                .with_context(|| format!("reading upload source metadata for {source:?}"))?;
+            attributes.permissions = Some(metadata.permissions().mode() & 0o777);
+            attributes
+        };
+        let mut source_file = Compat::new(source_file);
+        let mut remote_file = session
+            .open_with_flags_and_attributes(
+                destination,
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                attributes,
+            )
+            .await
+            .with_context(|| format!("creating remote file {destination:?}"))?;
+        // Tokio's `copy` can flush mid-transfer and at EOF. With fsync@openssh.com,
+        // russh-sftp turns those flushes into remote fsyncs, which uploads don't require.
+        // `close` still checks all outstanding write acknowledgments and the close reply.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut buffer = vec![0; 32 * 1024];
+        loop {
+            let bytes_read = source_file
+                .read(&mut buffer)
+                .await
+                .with_context(|| format!("reading upload source {source:?}"))?;
+            if bytes_read == 0 {
+                break;
+            }
+            remote_file
+                .write_all(&buffer[..bytes_read])
+                .await
+                .with_context(|| format!("writing remote file {destination:?}"))?;
+        }
+        remote_file
+            .close()
+            .await
+            .with_context(|| format!("closing remote file {destination:?}"))
+    }
+
+    async fn upload_file(&self, source: &Path, destination: &RelPath, cx: &AsyncApp) -> Result<()> {
+        let destination = destination.display(self.path_style()).into_owned();
+        let sftp_upload = Self::upload_via_sftp(
+            self.build_sftp_subsystem_command(),
+            source.to_owned(),
+            destination.clone(),
+            SftpUploadKind::File,
+        );
+        Self::upload_with_scp_fallback(Tokio::spawn_result(cx, sftp_upload), || {
+            let mut command = self.build_scp_command(source, &destination);
+            command.kill_on_drop(true);
+            command
+        })
+        .await
+    }
+
+    async fn upload_with_scp_fallback(
+        sftp_upload: impl Future<Output = Result<()>>,
+        build_scp_command: impl FnOnce() -> Command,
+    ) -> Result<()> {
+        let sftp_error = match sftp_upload.await {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        log::debug!("SFTP bootstrap upload failed; trying SCP: {sftp_error:#}");
+        let output = build_scp_command()
+            .output()
+            .await
+            .with_context(|| format!("starting SCP fallback after SFTP failed: {sftp_error:#}"))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "bootstrap upload failed via SFTP ({sftp_error:#}) and SCP ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
     }
 }
 
@@ -3116,55 +3222,123 @@ mod tests {
     }
 
     #[test]
-    fn test_sftp_put_command_quotes_paths() {
-        assert_eq!(
-            sftp_put_command(
-                "/tmp/Zed Repro/remote_server",
-                ".zed_server/downloaded server",
-            ),
-            "put \"/tmp/Zed Repro/remote_server\" \".zed_server/downloaded server\"\n"
-        );
+    #[ignore = "requires an OpenSSH sftp-server executable"]
+    fn test_structured_sftp_directory_upload() -> Result<()> {
+        let server = std::env::var_os("ZED_TEST_SFTP_SERVER")
+            .context("set ZED_TEST_SFTP_SERVER to the OpenSSH sftp-server executable")?;
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let destination = temp.path().join("uploaded directory");
+        std::fs::create_dir_all(source.join("nested"))?;
+        let source_file = source.join("nested").join("extension file");
+        std::fs::write(&source_file, b"extension data")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                source.join("nested"),
+                std::fs::Permissions::from_mode(0o700),
+            )?;
+            std::fs::set_permissions(&source_file, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut command = util::command::new_command(server);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(SshRemoteConnection::upload_via_sftp(
+                command,
+                source,
+                destination
+                    .to_str()
+                    .context("non-UTF-8 test path")?
+                    .to_owned(),
+                SftpUploadKind::Directory {
+                    path_style: PathStyle::local(),
+                },
+            ))?;
+        let uploaded_file = destination.join("nested").join("extension file");
+        assert_eq!(std::fs::read(&uploaded_file)?, b"extension data");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(destination.join("nested"))?
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+            );
+            assert_ne!(
+                std::fs::metadata(uploaded_file)?.permissions().mode() & 0o100,
+                0
+            );
+        }
+        Ok(())
     }
 
     #[test]
-    fn test_sftp_put_command_escapes_quotes_in_paths() {
-        assert_eq!(
-            sftp_put_command(
-                r#"/tmp/Zed "Nightly"/remote_server"#,
-                ".zed_server/remote_server",
-            ),
-            "put \"/tmp/Zed \\\"Nightly\\\"/remote_server\" \".zed_server/remote_server\"\n"
+    #[ignore = "requires an OpenSSH sftp-server executable"]
+    fn test_structured_sftp_bootstrap_upload() -> Result<()> {
+        let server = std::env::var_os("ZED_TEST_SFTP_SERVER")
+            .context("set ZED_TEST_SFTP_SERVER to the OpenSSH sftp-server executable")?;
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("local server");
+        let destination = temp.path().join("remote server");
+        std::fs::write(&source, b"server binary")?;
+        let mut command = util::command::new_command(server);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        let sftp_upload = SshRemoteConnection::upload_via_sftp(
+            command,
+            source,
+            destination
+                .to_str()
+                .context("non-UTF-8 test path")?
+                .to_owned(),
+            SftpUploadKind::File,
         );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(SshRemoteConnection::upload_with_scp_fallback(
+                sftp_upload,
+                || panic!("SCP command should not be built after successful SFTP"),
+            ))?;
+        assert_eq!(std::fs::read(destination)?, b"server binary");
+        Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_sftp_put_command_doubles_trailing_destination_backslash_before_closing_quote() {
-        assert_eq!(
-            sftp_put_command("/tmp/remote_server", r"C:\zed server\"),
-            "put \"/tmp/remote_server\" \"C:\\\\zed server\\\\\"\n"
-        );
-    }
-
-    #[test]
-    fn test_sftp_put_command_doubles_source_backslashes_for_posix_glob() {
-        assert_eq!(
-            sftp_put_command(
-                r"/tmp/zed\server/remote_server",
-                ".zed_server/remote_server",
-            ),
-            "put \"/tmp/zed\\\\server/remote_server\" \".zed_server/remote_server\"\n"
-        );
-    }
-
-    #[test]
-    fn test_sftp_put_command_doubles_windows_source_backslashes_on_all_platforms() {
-        assert_eq!(
-            sftp_put_command(
-                r"C:\Users\Smit\Zed Repro\remote_server",
-                ".zed_server/remote_server",
-            ),
-            "put \"C:\\\\Users\\\\Smit\\\\Zed Repro\\\\remote_server\" \".zed_server/remote_server\"\n"
-        );
+    #[ignore = "requires an OpenSSH scp executable"]
+    fn test_bootstrap_scp_fallback() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("local server");
+        let destination = temp.path().join("remote server");
+        std::fs::write(&source, b"server binary")?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut stalled = util::command::new_command("sleep");
+        let mut child = stalled.arg("30").kill_on_drop(true).spawn()?;
+        runtime.block_on(SshRemoteConnection::upload_with_scp_fallback(
+            SshRemoteConnection::wait_for_sftp_exit(&mut child, Duration::from_millis(100)),
+            || {
+                let mut fallback = util::command::new_command("scp");
+                fallback.arg("--").arg(source).arg(&destination);
+                fallback
+            },
+        ))?;
+        assert!(child.try_status()?.is_some());
+        assert_eq!(std::fs::read(destination)?, b"server binary");
+        Ok(())
     }
 
     #[test]
