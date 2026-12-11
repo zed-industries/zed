@@ -782,8 +782,9 @@ impl CommitView {
 
                 // Records the mode the ranges were built from. The diff
                 // computes a mode the view chose before it existed only once
-                // it is tracked below, so until then the ranges show every
-                // change, and the recalculation below rebuilds them.
+                // it is tracked after the batches below, so until then the
+                // ranges show every change, and the recalculation there
+                // rebuilds them.
                 (
                     ranges,
                     path,
@@ -791,32 +792,6 @@ impl CommitView {
                     diff_snapshot.word_diff_enabled(),
                 )
             })?;
-
-        commit_view.update_in(cx, |commit_view, _, cx| {
-            let loaded_file = CommitLoadedFile {
-                path: path.clone(),
-                buffer: buffer.clone(),
-                diff: buffer_diff.clone(),
-                old_text: old_text_for_reload,
-                is_binary,
-                is_deleted,
-                last_whitespace_diff_mode,
-                last_word_diff_enabled,
-            };
-            let filter = commit_view.editor.read(cx).whitespace_diff_filter();
-            let is_stale = Self::settings_update_for_file(&loaded_file, filter, cx).is_some();
-            commit_view.editor.update(cx, |editor, cx| {
-                editor.track_diff_for_whitespace_override(&buffer_diff, cx);
-            });
-            commit_view.loaded_files.push(loaded_file);
-            // The earlier files were already checked. A full recalculation
-            // replaces any one in flight, so it only runs when this file's
-            // diff lacks the view's current settings or whitespace mode.
-            if is_stale {
-                commit_view.recalculate_diffs_for_current_settings(cx);
-            }
-            cx.notify();
-        })?;
 
         // Batch the insertion of excerpts and yield between batches, to avoid
         // blocking the main thread when a single file has many hunks.
@@ -853,6 +828,34 @@ impl CommitView {
                 yield_now().await;
             }
         }
+
+        // Registered only once every batch is in, so a recalculation that
+        // rebuilds the file's excerpts never has an older batch land after it.
+        commit_view.update_in(cx, |commit_view, _, cx| {
+            let loaded_file = CommitLoadedFile {
+                path: path.clone(),
+                buffer: buffer.clone(),
+                diff: buffer_diff.clone(),
+                old_text: old_text_for_reload,
+                is_binary,
+                is_deleted,
+                last_whitespace_diff_mode,
+                last_word_diff_enabled,
+            };
+            let filter = commit_view.editor.read(cx).whitespace_diff_filter();
+            let is_stale = Self::settings_update_for_file(&loaded_file, filter, cx).is_some();
+            commit_view.editor.update(cx, |editor, cx| {
+                editor.track_diff_for_whitespace_override(&buffer_diff, cx);
+            });
+            commit_view.loaded_files.push(loaded_file);
+            // The earlier files were already checked. A full recalculation
+            // replaces any one in flight, so it only runs when this file's
+            // diff lacks the view's current settings or whitespace mode.
+            if is_stale {
+                commit_view.recalculate_diffs_for_current_settings(cx);
+            }
+            cx.notify();
+        })?;
 
         Ok((buffer_id, file_status))
     }
@@ -3136,6 +3139,102 @@ mod tests {
             });
             cx.run_until_parked();
         }
+    }
+
+    /// A file with more hunks than one batch of excerpts loads in batches.
+    /// When the view's mode was chosen before the file loaded, the excerpts
+    /// rebuilt for that mode must not be replaced by a later batch built
+    /// before the diff had the mode.
+    #[gpui::test(iterations = 10)]
+    async fn test_commit_view_batched_file_keeps_excerpts_for_the_chosen_mode(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(path!("/project"), json!({ ".git": {} }))
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+
+        // Ninety-nine re-indented functions, each its own hunk, then one
+        // changed value: ten batches of excerpts when every hunk shows, so
+        // the load yields often enough for a recalculation to finish during
+        // it.
+        let filler = "// filler\n".repeat(8);
+        let mut old_text = String::new();
+        let mut new_text = String::new();
+        for index in 0..99 {
+            old_text.push_str(&format!("fn f{index}() {{}}\n{filler}"));
+            new_text.push_str(&format!("    fn f{index}() {{}}\n{filler}"));
+        }
+        old_text.push_str("let a = 1;\n");
+        new_text.push_str("let a = 2;\n");
+        let commit = CommitDetails {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            message: "Re-indent and change a value".into(),
+            ..Default::default()
+        };
+        let commit_diff = CommitDiff {
+            files: vec![CommitFile {
+                path: RepoPath::new("batched.rs").unwrap(),
+                old_text: Some(old_text),
+                new_text: Some(new_text),
+                is_binary: false,
+            }],
+            is_shallow_boundary: false,
+        };
+        let commit_view = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let commit_view = cx.new(|cx| {
+                CommitView::new(
+                    commit,
+                    commit_diff,
+                    repository,
+                    project.clone(),
+                    workspace_entity,
+                    CommitViewOptions::default(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(commit_view.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            commit_view
+        });
+        commit_view.update(cx, |view, cx| {
+            view.editor.update(cx, |editor, cx| {
+                editor.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let text =
+            commit_view.read_with(cx, |view, cx| view.multibuffer.read(cx).snapshot(cx).text());
+        assert!(
+            text.contains("let a = 2;"),
+            "the value change shows: {text:?}"
+        );
+        assert!(
+            !text.contains("fn f"),
+            "no re-indented function gets an excerpt: {text:?}"
+        );
     }
 
     #[gpui::test]
