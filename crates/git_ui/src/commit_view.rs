@@ -695,7 +695,7 @@ impl CommitView {
     ) {
         let filter = self.editor.read(cx).whitespace_diff_filter();
         let context_lines = multibuffer_context_lines(cx);
-        let added_files = !files.is_empty();
+        let first_added = self.loaded_files.len();
         for file in files {
             self.editor.update(cx, |editor, cx| {
                 editor.track_diff_for_whitespace_override(&file.diff, cx);
@@ -736,8 +736,17 @@ impl CommitView {
                 });
             });
         }
-        if added_files {
-            self.recalculate_diffs_for_current_settings(cx);
+        let added_files = self.loaded_files.get(first_added..).unwrap_or_default();
+        if !added_files.is_empty() {
+            // The earlier files were already checked. A full recalculation
+            // replaces any one in flight, so it only runs when an added
+            // file's diff lacks this pane's settings or whitespace mode.
+            if added_files
+                .iter()
+                .any(|file| Self::needs_recalculation(file, filter, cx))
+            {
+                self.recalculate_diffs_for_current_settings(cx);
+            }
             cx.notify();
         }
     }
