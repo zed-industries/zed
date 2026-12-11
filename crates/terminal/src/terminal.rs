@@ -7656,6 +7656,9 @@ mod tests {
         assert_eq!(terminal.pending_cwd_boundary, None);
     }
 
+    // PTY capture is fed by the unix pump; the Windows backend never fills it,
+    // so this test only has meaning where that pump exists.
+    #[cfg(unix)]
     async fn window_task_terminal(
         window: &mut VisualTestContext,
         script: &str,
@@ -7696,6 +7699,7 @@ mod tests {
         window.new(|cx| builder.subscribe(cx))
     }
 
+    #[cfg(unix)]
     #[gpui::test]
     async fn test_task_terminal_capture_is_width_independent(cx: &mut TestAppContext) {
         let script = "seq 1 10000; echo marker; seq 10002 16000";
