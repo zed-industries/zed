@@ -665,13 +665,15 @@ impl RatePredictionsModal {
             let mut formatted_inputs = String::new();
             Self::write_formatted_inputs(&mut formatted_inputs, &prediction.inputs);
 
-            let current_editable_region = editable_range.as_ref().map(|range| {
-                prediction
-                    .buffer
-                    .read(cx)
-                    .snapshot()
-                    .text_for_range(range.clone())
-                    .collect::<String>()
+            let current_editable_region = editable_range.as_ref().and_then(|range| {
+                let buffer = prediction.buffer.upgrade()?;
+                Some(
+                    buffer
+                        .read(cx)
+                        .snapshot()
+                        .text_for_range(range.clone())
+                        .collect::<String>(),
+                )
             });
             let expected_buffer = cx.new(|cx| {
                 let mut buffer = Buffer::local(prediction.snapshot.text(), cx);
@@ -1262,7 +1264,7 @@ impl RatePredictionsModal {
                     PredictEditsRequestTrigger::Other => (IconName::CircleHelp, "Other"),
                 };
 
-                let file = completion.buffer.read(cx).file();
+                let file = completion.snapshot.file();
                 let file_name = file.as_ref().map_or(
                     SharedString::new_static(MultiBuffer::DEFAULT_TITLE),
                     |file| file.file_name(cx).to_string().into(),

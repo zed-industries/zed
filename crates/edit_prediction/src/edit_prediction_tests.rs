@@ -3164,7 +3164,7 @@ async fn test_edit_prediction_basic_interpolation(cx: &mut TestAppContext) {
         cursor_position: None,
         editable_range: None,
         edit_preview,
-        buffer: buffer.clone(),
+        buffer: buffer.downgrade(),
         snapshot: cx.read(|cx| buffer.read(cx).snapshot()),
         id: EditPredictionId("the-id".into()),
         inputs: EditPredictionInputs::V2(Zeta2PromptInput {
@@ -5056,4 +5056,122 @@ async fn test_upsell_dismissed_via_dismissable_api(cx: &mut TestAppContext) {
 #[ctor::ctor(unsafe)]
 fn init_logger() {
     zlog::init_test();
+}
+
+#[gpui::test]
+async fn test_stored_predictions_do_not_keep_buffers_alive(cx: &mut TestAppContext) {
+    let (ep_store, mut requests) = init_test_with_fake_client(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "foo.md":  "Hello!\nHow\nBye\n"
+        }),
+    )
+    .await;
+    let project = Project::test(fs, vec![path!("/root").as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            let path = project.find_project_path(path!("root/foo.md"), cx).unwrap();
+            project.open_buffer(path, cx)
+        })
+        .await
+        .unwrap();
+    let position = buffer.read_with(cx, |buffer, _| {
+        buffer.snapshot().anchor_before(language::Point::new(1, 3))
+    });
+    ep_store.update(cx, |ep_store, cx| {
+        ep_store.register_buffer(&buffer, &project, cx);
+        ep_store.refresh_prediction_from_buffer(
+            project.clone(),
+            buffer.clone(),
+            position,
+            Duration::ZERO,
+            EditPredictionRequestTrigger::Other,
+            cx,
+        );
+    });
+
+    // An empty prediction isn't shown, but it's kept for rating.
+    let (request, respond_tx) = requests.predict.next().await.unwrap();
+    respond_tx.send(model_response(&request, "")).unwrap();
+    cx.run_until_parked();
+    ep_store.read_with(cx, |ep_store, _| {
+        assert_eq!(ep_store.rateable_predictions().count(), 1);
+    });
+
+    let weak_buffer = buffer.downgrade();
+    cx.update(|_| drop(buffer));
+    cx.run_until_parked();
+    weak_buffer.assert_released();
+}
+
+#[gpui::test]
+async fn test_closing_requesting_editor_releases_current_prediction_buffer(
+    cx: &mut TestAppContext,
+) {
+    let (ep_store, mut requests) = init_test_with_fake_client(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "foo.md":  "Hello!\nHow\nBye\n"
+        }),
+    )
+    .await;
+    let project = Project::test(fs, vec![path!("/root").as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            let path = project.find_project_path(path!("root/foo.md"), cx).unwrap();
+            project.open_buffer(path, cx)
+        })
+        .await
+        .unwrap();
+    let (client, user_store) = ep_store.read_with(cx, |ep_store, _| {
+        (ep_store.client.clone(), ep_store.user_store.clone())
+    });
+    // Each editor gets its own delegate, which is released along with the editor.
+    let delegate = cx.new(|cx| {
+        ZedEditPredictionDelegate::new(
+            project.clone(),
+            Some(buffer.clone()),
+            &client,
+            &user_store,
+            cx,
+        )
+    });
+    let position = buffer.read_with(cx, |buffer, _| {
+        buffer.snapshot().anchor_before(language::Point::new(1, 3))
+    });
+    ep_store.update(cx, |ep_store, cx| {
+        ep_store.register_buffer(&buffer, &project, cx);
+        ep_store.refresh_prediction_from_buffer(
+            project.clone(),
+            buffer.clone(),
+            position,
+            Duration::ZERO,
+            EditPredictionRequestTrigger::Other,
+            cx,
+        );
+    });
+    let (request, respond_tx) = requests.predict.next().await.unwrap();
+    respond_tx
+        .send(model_response(&request, SIMPLE_DIFF))
+        .unwrap();
+    cx.run_until_parked();
+    ep_store.update(cx, |ep_store, cx| {
+        assert!(
+            ep_store
+                .prediction_at(&buffer, None, &project, cx)
+                .is_some()
+        );
+    });
+
+    let weak_buffer = buffer.downgrade();
+    cx.update(|_| {
+        drop(delegate);
+        drop(buffer);
+    });
+    cx.run_until_parked();
+    weak_buffer.assert_released();
 }
