@@ -37,6 +37,7 @@ use settings::{DiffViewStyle, Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
+    ops::ControlFlow,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -520,8 +521,8 @@ impl CommitView {
     }
 
     /// The whitespace mode and word diff setting `file` should be diffed with,
-    /// when they differ from the ones it was last diffed with.
-    fn settings_update_for_file(
+    /// or `None` for a binary file, which has no diff to recalculate.
+    fn settings_for_file(
         file: &CommitLoadedFile,
         filter: WhitespaceDiffFilter,
         cx: &App,
@@ -532,10 +533,21 @@ impl CommitView {
         let buffer = file.buffer.read(cx);
         let language_name = buffer.language().map(|language| language.name());
         let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
-        let whitespace_diff_mode = filter.effective_mode(settings.whitespace_diff_mode);
-        (whitespace_diff_mode != file.last_whitespace_diff_mode
-            || settings.word_diff_enabled != file.last_word_diff_enabled)
-            .then_some((whitespace_diff_mode, settings.word_diff_enabled))
+        Some((
+            filter.effective_mode(settings.whitespace_diff_mode),
+            settings.word_diff_enabled,
+        ))
+    }
+
+    /// Whether `file` was last shown with other settings than it should be.
+    fn needs_recalculation(
+        file: &CommitLoadedFile,
+        filter: WhitespaceDiffFilter,
+        cx: &App,
+    ) -> bool {
+        Self::settings_for_file(file, filter, cx).is_some_and(|settings| {
+            settings != (file.last_whitespace_diff_mode, file.last_word_diff_enabled)
+        })
     }
 
     fn recalculate_diffs_for_current_settings(&mut self, cx: &mut Context<Self>) {
@@ -544,39 +556,44 @@ impl CommitView {
             .loaded_files
             .iter()
             .enumerate()
-            .filter_map(|(index, file)| {
-                let (whitespace_diff_mode, word_diff_enabled) =
-                    Self::settings_update_for_file(file, filter, cx)?;
-                Some((index, file.clone(), whitespace_diff_mode, word_diff_enabled))
-            })
+            .filter(|(_, file)| Self::needs_recalculation(file, filter, cx))
+            .map(|(index, file)| (index, file.clone()))
             .collect::<Vec<_>>();
         if files_to_update.is_empty() {
             return;
         }
         self._recalculate_diffs_task = cx.spawn(async move |commit_view, cx| {
             let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
-            for (index, file, whitespace_diff_mode, word_diff_enabled) in files_to_update {
-                // Waits out a recalculation another pane started, which may
-                // already give this pane's settings, before starting one.
-                let mut started = false;
-                loop {
-                    let Ok(in_flight) = commit_view.update(cx, |commit_view, cx| {
+            for (index, file) in files_to_update {
+                // Settings are read again whenever a recalculation lands, so
+                // a change made while it ran still wins, even one back to the
+                // settings this pane last showed, which starts no
+                // recalculation of its own. One another pane started is
+                // waited out, as it may give these settings. One started here
+                // is not started again for the same settings, so a diff that
+                // cannot hold them ends the loop.
+                let mut started_for = None;
+                let settings = loop {
+                    let Ok(next) = commit_view.update(cx, |commit_view, cx| {
                         let mut recalculation = file.recalculation.borrow_mut();
                         if let Some(task) =
                             recalculation.as_ref().filter(|task| task.peek().is_none())
                         {
-                            return Some(task.clone());
+                            return ControlFlow::Continue(task.clone());
                         }
                         let filter = commit_view.editor.read(cx).whitespace_diff_filter();
+                        let Some(settings) = Self::settings_for_file(&file, filter, cx) else {
+                            return ControlFlow::Break(None);
+                        };
                         let snapshot = file.diff.read(cx).snapshot(cx);
-                        if started
-                            || (snapshot.effective_whitespace_diff_mode(filter)
-                                == whitespace_diff_mode
-                                && snapshot.word_diff_enabled() == word_diff_enabled)
-                        {
-                            return None;
+                        let landed = (
+                            snapshot.effective_whitespace_diff_mode(filter),
+                            snapshot.word_diff_enabled(),
+                        );
+                        if landed == settings || started_for == Some(settings) {
+                            return ControlFlow::Break(Some(settings));
                         }
-                        started = true;
+                        started_for = Some(settings);
                         let old_text = file.old_text.as_deref().map(Arc::<str>::from);
                         let buffer_snapshot = file.buffer.read(cx).text_snapshot();
                         let task = file
@@ -586,15 +603,18 @@ impl CommitView {
                             })
                             .shared();
                         *recalculation = Some(task.clone());
-                        Some(task)
+                        ControlFlow::Continue(task)
                     }) else {
                         return;
                     };
-                    match in_flight {
-                        Some(task) => task.await,
-                        None => break,
+                    match next {
+                        ControlFlow::Continue(task) => task.await,
+                        ControlFlow::Break(settings) => break settings,
                     }
-                }
+                };
+                let Some((whitespace_diff_mode, word_diff_enabled)) = settings else {
+                    continue;
+                };
                 let Ok(()) = commit_view.update(cx, |commit_view, cx| {
                     let snapshot = file.buffer.read(cx).snapshot();
                     let ranges = Self::excerpt_ranges_for_file(
@@ -884,7 +904,7 @@ impl CommitView {
                 recalculation: Rc::default(),
             };
             let filter = commit_view.editor.read(cx).whitespace_diff_filter();
-            let is_stale = Self::settings_update_for_file(&loaded_file, filter, cx).is_some();
+            let is_stale = Self::needs_recalculation(&loaded_file, filter, cx);
             commit_view.editor.update(cx, |editor, cx| {
                 editor.track_diff_for_whitespace_override(&buffer_diff, cx);
             });
@@ -3371,5 +3391,147 @@ mod tests {
                 .collect();
             assert_eq!(paths, vec!["mixed.rs".to_string()]);
         });
+    }
+
+    /// A whitespace setting changed and then changed back while the diff
+    /// recalculates for the first change must leave the view showing the
+    /// setting it ended on, at whichever step of that recalculation the
+    /// change back comes, and must keep following later changes.
+    #[gpui::test]
+    async fn test_commit_view_shows_a_whitespace_setting_changed_back_during_recalculation(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".git": {} }))
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+
+        let commit = CommitDetails {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            message: "Whitespace setting reversal test".into(),
+            ..Default::default()
+        };
+        let commit_diff = CommitDiff {
+            files: vec![CommitFile {
+                path: RepoPath::new("ws.rs").unwrap(),
+                old_text: Some("fn foo() {}\n".into()),
+                new_text: Some("    fn foo() {}\n".into()),
+                is_binary: false,
+            }],
+            is_shallow_boundary: false,
+        };
+        let commit_view = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let commit_view = cx.new(|cx| {
+                CommitView::new(
+                    commit,
+                    commit_diff,
+                    repository,
+                    project.clone(),
+                    workspace_entity,
+                    CommitViewOptions::default(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(commit_view.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            commit_view
+        });
+        cx.run_until_parked();
+
+        let set_mode = |mode: WhitespaceDiffMode, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.project.all_languages.defaults.whitespace_diff_mode = Some(mode);
+                    });
+                });
+            });
+        };
+        let shown_text = |cx: &mut VisualTestContext| {
+            commit_view.read_with(cx, |view, cx| view.multibuffer.read(cx).snapshot(cx).text())
+        };
+        let recalculating = |cx: &mut VisualTestContext| {
+            commit_view.read_with(cx, |view, _| {
+                view.loaded_files.first().is_some_and(|file| {
+                    file.recalculation
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|task| task.peek().is_none())
+                })
+            })
+        };
+        assert!(
+            shown_text(cx).contains("    fn foo() {}"),
+            "Show All shows the re-indented line: {:?}",
+            shown_text(cx)
+        );
+
+        for steps in 0.. {
+            set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+            while !recalculating(cx) {
+                assert!(
+                    cx.executor().tick(),
+                    "the diff starts recalculating for Ignore"
+                );
+            }
+            let mut recalculated_before_the_change_back = false;
+            for _ in 0..steps {
+                if !recalculating(cx) {
+                    recalculated_before_the_change_back = true;
+                    break;
+                }
+                cx.executor().tick();
+            }
+            set_mode(WhitespaceDiffMode::None, cx);
+            cx.run_until_parked();
+
+            assert!(
+                shown_text(cx).contains("    fn foo() {}"),
+                "changed back {steps} steps into the recalculation, the view shows \
+                 the Show All setting it ended on: {:?}",
+                shown_text(cx)
+            );
+            commit_view.read_with(cx, |view, cx| {
+                let file = view.loaded_files.first().expect("the commit has one file");
+                assert_eq!(
+                    file.diff.read(cx).snapshot(cx).whitespace_diff_mode(),
+                    WhitespaceDiffMode::None,
+                    "changed back {steps} steps into the recalculation, the diff holds \
+                     the Show All setting it ended on"
+                );
+            });
+            set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+            cx.run_until_parked();
+            assert_eq!(
+                shown_text(cx),
+                "",
+                "after changing back {steps} steps into the recalculation, a later \
+                 Ignore still hides the re-indented line"
+            );
+            set_mode(WhitespaceDiffMode::None, cx);
+            cx.run_until_parked();
+
+            if recalculated_before_the_change_back {
+                break;
+            }
+        }
     }
 }

@@ -18,6 +18,7 @@ use project::{Project, ProjectPath};
 use settings::{Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -334,41 +335,69 @@ impl MultiDiffView {
         this
     }
 
+    /// The whitespace mode and word diff setting `entry` should be diffed with.
+    fn settings_for_entry(
+        entry: &Entry,
+        filter: WhitespaceDiffFilter,
+        cx: &App,
+    ) -> (WhitespaceDiffMode, bool) {
+        let buffer = entry.new_buffer.read(cx);
+        let language_name = buffer.language().map(|language| language.name());
+        let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
+        (
+            filter.effective_mode(settings.whitespace_diff_mode),
+            settings.word_diff_enabled,
+        )
+    }
+
     fn recalculate_entries_for_current_settings(&mut self, cx: &mut Context<Self>) {
         let filter = self.editor.read(cx).whitespace_diff_filter();
-        let mut entries_to_update = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate() {
-            let buffer = entry.new_buffer.read(cx);
-            let language_name = buffer.language().map(|language| language.name());
-            let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
-            let whitespace_diff_mode = filter.effective_mode(settings.whitespace_diff_mode);
-            if whitespace_diff_mode != entry.last_whitespace_diff_mode
-                || settings.word_diff_enabled != entry.last_word_diff_enabled
-            {
-                entries_to_update.push((
-                    index,
-                    entry.clone(),
-                    whitespace_diff_mode,
-                    settings.word_diff_enabled,
-                ));
-            }
-        }
+        let entries_to_update = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                Self::settings_for_entry(entry, filter, cx)
+                    != (
+                        entry.last_whitespace_diff_mode,
+                        entry.last_word_diff_enabled,
+                    )
+            })
+            .map(|(index, entry)| (index, entry.clone()))
+            .collect::<Vec<_>>();
         if entries_to_update.is_empty() {
             return;
         }
         self._recalculate_task = cx.spawn(async move |diff_view, cx| {
             let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
-            for (index, entry, whitespace_diff_mode, word_diff_enabled) in entries_to_update {
-                let (old_text, new_text) = cx.update(|cx| {
-                    (
-                        entry.old_buffer.read(cx).text(),
-                        entry.new_buffer.read(cx).snapshot().text,
-                    )
-                });
-                let update_task = entry.diff.update(cx, |diff, cx| {
-                    diff.set_base_text(Some(old_text.into()), new_text, cx)
-                });
-                update_task.await;
+            for (index, entry) in entries_to_update {
+                // Settings are read again whenever a recalculation lands, so
+                // a change made while it ran still wins, even one back to the
+                // settings this view last showed, which starts no
+                // recalculation of its own.
+                let mut started_for = None;
+                let settings = loop {
+                    let Ok(next) = diff_view.update(cx, |diff_view, cx| {
+                        let filter = diff_view.editor.read(cx).whitespace_diff_filter();
+                        let settings = Self::settings_for_entry(&entry, filter, cx);
+                        if started_for == Some(settings) {
+                            return ControlFlow::Break(settings);
+                        }
+                        started_for = Some(settings);
+                        let old_text = entry.old_buffer.read(cx).text();
+                        let new_text = entry.new_buffer.read(cx).snapshot().text;
+                        ControlFlow::Continue(entry.diff.update(cx, |diff, cx| {
+                            diff.set_base_text(Some(old_text.into()), new_text, cx)
+                        }))
+                    }) else {
+                        return;
+                    };
+                    match next {
+                        ControlFlow::Continue(task) => task.await,
+                        ControlFlow::Break(settings) => break settings,
+                    }
+                };
+                let (whitespace_diff_mode, word_diff_enabled) = settings;
                 let Ok(()) = diff_view.update(cx, |diff_view, cx| {
                     let ranges = entry_excerpt_ranges(
                         &entry,
@@ -700,6 +729,112 @@ mod tests {
         assert_eq!(shown_text(cx), "", "Ignore hides every change in the file");
         set_mode(WhitespaceDiffMode::TrimWhitespace, cx);
         assert_trim_shown(cx);
+    }
+
+    /// A whitespace setting changed and then changed back while the view
+    /// recalculates for the first change must leave the view showing the
+    /// setting it ended on, at whichever step of that recalculation the
+    /// change back comes, and must keep following later changes.
+    #[gpui::test]
+    async fn test_whitespace_setting_changed_back_during_recalculation(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({
+                "old": { "ws.rs": "fn foo() {}\n" },
+                "new": { "ws.rs": "    fn foo() {}\n" },
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                MultiDiffView::open(
+                    vec![[
+                        path!("/test/old/ws.rs").into(),
+                        path!("/test/new/ws.rs").into(),
+                    ]],
+                    workspace,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let set_mode = |mode: WhitespaceDiffMode, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.project.all_languages.defaults.whitespace_diff_mode = Some(mode);
+                    });
+                });
+            });
+        };
+        let shown_text = |cx: &mut VisualTestContext| {
+            diff_view.read_with(cx, |view, cx| {
+                view.editor
+                    .read(cx)
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .text()
+            })
+        };
+        assert!(
+            shown_text(cx).contains("    fn foo() {}"),
+            "Show All shows the re-indented line: {:?}",
+            shown_text(cx)
+        );
+
+        // The view keeps no record of a running recalculation, so the
+        // change back comes after each count of scheduler steps up to well
+        // past the steps one recalculation of this file takes.
+        for steps in 0..32 {
+            set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+            for _ in 0..steps {
+                cx.executor().tick();
+            }
+            set_mode(WhitespaceDiffMode::None, cx);
+            cx.run_until_parked();
+
+            assert!(
+                shown_text(cx).contains("    fn foo() {}"),
+                "changed back {steps} steps into the recalculation, the view shows \
+                 the Show All setting it ended on: {:?}",
+                shown_text(cx)
+            );
+            diff_view.read_with(cx, |view, cx| {
+                let entry = view.entries.first().expect("the view has one file");
+                assert_eq!(
+                    entry.diff.read(cx).snapshot(cx).whitespace_diff_mode(),
+                    WhitespaceDiffMode::None,
+                    "changed back {steps} steps into the recalculation, the diff holds \
+                     the Show All setting it ended on"
+                );
+            });
+            set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+            cx.run_until_parked();
+            assert_eq!(
+                shown_text(cx),
+                "",
+                "after changing back {steps} steps into the recalculation, a later \
+                 Ignore still hides the re-indented line"
+            );
+            set_mode(WhitespaceDiffMode::None, cx);
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]
