@@ -1452,6 +1452,14 @@ mod tests {
         Entity<Thread>,
     ) {
         let project = Project::test(fs.clone(), worktree_paths.iter().copied(), cx).await;
+        let (write_tool, action_log, thread) = setup_tool(cx, project.clone());
+        (write_tool, project, action_log, fs, thread)
+    }
+
+    fn setup_tool(
+        cx: &mut TestAppContext,
+        project: Entity<Project>,
+    ) -> (Arc<WriteFileTool>, Entity<ActionLog>, Entity<Thread>) {
         let language_registry = project.read_with(cx, |project, _cx| project.languages().clone());
         let context_server_registry =
             cx.new(|cx| ContextServerRegistry::new(project.read(cx).context_server_store(), cx));
@@ -1473,7 +1481,7 @@ mod tests {
             action_log.clone(),
             language_registry,
         ));
-        (write_tool, project, action_log, fs, thread)
+        (write_tool, action_log, thread)
     }
 
     async fn setup_test(
@@ -1535,5 +1543,43 @@ mod tests {
                 });
             });
         });
+    }
+
+    // macOS volumes treat names that differ only in Unicode normalization as the
+    // same file, and agents usually send the NFC spelling of NFD-named files.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_streaming_write_into_nfd_named_directory_through_nfc_spelling(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("A\u{308}pfel")).unwrap();
+        let root_name = dir.path().file_name().unwrap().to_str().unwrap();
+        let project = Project::test(fs::RealFs::new(None, cx.executor()), [dir.path()], cx).await;
+        let (write_tool, _action_log, _thread) = setup_tool(cx, project);
+
+        let result = cx
+            .update(|cx| {
+                write_tool.clone().run(
+                    ToolInput::resolved(WriteFileToolInput {
+                        path: format!("{root_name}/\u{c4}pfel/new.txt").into(),
+                        content: "new content".into(),
+                    }),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await;
+
+        let EditSessionOutput::Success { new_text, .. } = result.unwrap() else {
+            panic!("expected success");
+        };
+        assert_eq!(new_text, "new content");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("A\u{308}pfel/new.txt")).unwrap(),
+            "new content"
+        );
     }
 }

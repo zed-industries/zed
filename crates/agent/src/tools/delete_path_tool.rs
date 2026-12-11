@@ -1,3 +1,4 @@
+use super::on_disk_spelling;
 use super::tool_permissions::{
     authorize_symlink_access, canonicalize_worktree_roots, detect_symlink_escape,
     global_skill_settings_kind, sensitive_settings_kind,
@@ -85,7 +86,9 @@ impl AgentTool for DeletePathTool {
         let action_log = self.action_log.clone();
         cx.spawn(async move |cx| {
             let input = input.recv().await.map_err(|e| e.to_string())?;
-            let path = input.path;
+            let path = on_disk_spelling(&project, &input.path, cx)
+                .await
+                .unwrap_or(input.path);
 
             let decision = cx.update(|cx| {
                 decide_permission_for_path(Self::NAME, &path, AgentSettings::get_global(cx))
@@ -707,5 +710,34 @@ mod tests {
             ),
             "Deny policy should not emit symlink authorization prompt",
         );
+    }
+
+    // macOS volumes treat names that differ only in Unicode normalization as the
+    // same file, and agents usually send the NFC spelling of NFD-named files.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_delete_nfd_named_file_through_nfc_spelling(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gru\u{308}n.txt"), "content").unwrap();
+        let root_name = dir.path().file_name().unwrap().to_str().unwrap();
+        let project = Project::test(fs::RealFs::new(None, cx.executor()), [dir.path()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(DeletePathTool::new(project, action_log));
+
+        cx.update(|cx| {
+            tool.run(
+                ToolInput::resolved(DeletePathToolInput {
+                    path: format!("{root_name}/gr\u{fc}n.txt"),
+                }),
+                ToolCallEventStream::test().0,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+
+        assert!(!dir.path().join("gru\u{308}n.txt").exists());
     }
 }

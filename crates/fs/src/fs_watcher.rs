@@ -765,7 +765,7 @@ fn push_notify_event(
 /// last renamed to, so after an atomic save through the NFC spelling of an
 /// NFD-named file, its events arrive in NFC while directory listings stay NFD.
 #[cfg(target_os = "macos")]
-fn on_disk_spelling(path: &Path) -> Option<PathBuf> {
+pub(crate) fn on_disk_spelling(path: &Path) -> Option<PathBuf> {
     use unicode_normalization::UnicodeNormalization as _;
 
     if path.to_str()?.is_ascii() {
@@ -818,7 +818,7 @@ fn on_disk_spelling(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn on_disk_spelling(_path: &Path) -> Option<PathBuf> {
+pub(crate) fn on_disk_spelling(_path: &Path) -> Option<PathBuf> {
     None
 }
 
