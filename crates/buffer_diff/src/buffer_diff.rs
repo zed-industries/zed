@@ -48,6 +48,14 @@ pub struct BufferDiff {
     recalculate_override_task: Task<()>,
     owns_overrides: bool,
     settings_language: Option<Arc<Language>>,
+    /// `DiffChanged` events this diff has emitted.
+    diff_changed_events: usize,
+    /// `DiffChanged` events the secondary diff has delivered to this diff, in
+    /// emission order.
+    secondary_events_heard: usize,
+    /// The secondary diff's event whose change this diff already included in
+    /// its own `DiffChanged`, so the subscription does not report it again.
+    secondary_event_reported: Option<usize>,
     _secondary_subscription: Option<Subscription>,
 }
 
@@ -123,6 +131,10 @@ pub struct BufferDiffSnapshot {
     hunks: SumTree<InternalDiffHunk>,
     whitespace_diff_mode: WhitespaceDiffMode,
     word_diff_enabled: bool,
+    /// The language whose settings and word characters the hunks were
+    /// computed with: the base text's, or the settings language when the base
+    /// text has none.
+    language: Option<LanguageName>,
     whitespace_hunks: Option<SumTree<InternalDiffHunk>>,
     alignment_hunks: Option<SumTree<InternalDiffHunk>>,
     override_diffs: Vec<WhitespaceModeDiff>,
@@ -151,6 +163,7 @@ pub struct BufferDiffUpdate {
     hunks: SumTree<InternalDiffHunk>,
     whitespace_diff_mode: WhitespaceDiffMode,
     word_diff_enabled: bool,
+    language: Option<LanguageName>,
     whitespace_hunks: Option<SumTree<InternalDiffHunk>>,
     alignment_hunks: Option<SumTree<InternalDiffHunk>>,
     override_diffs: Vec<WhitespaceModeDiff>,
@@ -789,15 +802,26 @@ impl BufferDiffSnapshot {
         )
     }
 
+    /// The range of this diff's hunks, in every whitespace mode it holds, whose
+    /// secondary status a change of the secondary diff over
+    /// `secondary_changed_range` can affect.
     fn hunk_ranges_for_secondary_change(
         &self,
         secondary_changed_range: Range<Anchor>,
         buffer: &text::BufferSnapshot,
-        modes: &[WhitespaceDiffMode],
     ) -> (Option<Range<Anchor>>, Option<Range<usize>>) {
+        // The secondary diff may already have observed edits that this diff
+        // has not, in which case its anchors cannot be resolved here.
+        let secondary_changed_range = if buffer.can_resolve(&secondary_changed_range.start)
+            && buffer.can_resolve(&secondary_changed_range.end)
+        {
+            secondary_changed_range
+        } else {
+            text::Anchor::min_max_range_for_buffer(buffer.remote_id())
+        };
         let mut hunk_range = None;
         let mut base_range = None;
-        for mode in modes {
+        for mode in &self.active_whitespace_modes() {
             let (mode_hunk_range, mode_base_range) = self
                 .range_to_hunk_range_for_whitespace_filter(
                     secondary_changed_range.clone(),
@@ -2336,6 +2360,9 @@ impl BufferDiff {
             recalculate_override_task: Task::ready(()),
             owns_overrides: false,
             settings_language: None,
+            diff_changed_events: 0,
+            secondary_events_heard: 0,
+            secondary_event_reported: None,
             _secondary_subscription: None,
         }
     }
@@ -2357,6 +2384,9 @@ impl BufferDiff {
             recalculate_override_task: Task::ready(()),
             owns_overrides: false,
             settings_language: None,
+            diff_changed_events: 0,
+            secondary_events_heard: 0,
+            secondary_event_reported: None,
             _secondary_subscription: None,
         }
     }
@@ -2395,6 +2425,9 @@ impl BufferDiff {
             hunks: SumTree::new(buffer),
             whitespace_diff_mode: WhitespaceDiffMode::None,
             word_diff_enabled: true,
+            language: base_text_snapshot
+                .language()
+                .map(|language| language.name()),
             whitespace_hunks: None,
             alignment_hunks: None,
             override_diffs: Vec::new(),
@@ -2417,6 +2450,9 @@ impl BufferDiff {
             recalculate_override_task: Task::ready(()),
             owns_overrides: false,
             settings_language: None,
+            diff_changed_events: 0,
+            secondary_events_heard: 0,
+            secondary_event_reported: None,
             _secondary_subscription: None,
         }
     }
@@ -2451,45 +2487,45 @@ impl BufferDiff {
     /// Hunk staging statuses read the secondary diff, so every listener of
     /// this diff must hear about a change that only the secondary diff has.
     pub fn set_secondary_diff(&mut self, diff: Entity<BufferDiff>, cx: &mut Context<Self>) {
+        self.secondary_events_heard = diff.read(cx).diff_changed_events;
+        self.secondary_event_reported = None;
         self._secondary_subscription = Some(cx.subscribe(&diff, |this, _, event, cx| {
-            let BufferDiffEvent::DiffChanged(DiffChanged {
-                changed_range: Some(secondary_changed_range),
-                ..
-            }) = event
+            let BufferDiffEvent::DiffChanged(DiffChanged { changed_range, .. }) = event else {
+                return;
+            };
+            // Events arrive in emission order, so this count is the event's
+            // number among the secondary diff's events.
+            this.secondary_events_heard += 1;
+            if this.secondary_event_reported == Some(this.secondary_events_heard) {
+                return;
+            }
+            let (Some(secondary_changed_range), Some(snapshot)) =
+                (changed_range, &this.diff_snapshot)
             else {
                 return;
             };
-            let Some(snapshot) = &this.diff_snapshot else {
-                return;
-            };
-            // The secondary diff may already have observed edits that this
-            // diff has not, in which case its anchors cannot be resolved here.
-            let secondary_changed_range = if this
-                .buffer_snapshot
-                .can_resolve(&secondary_changed_range.start)
-                && this
-                    .buffer_snapshot
-                    .can_resolve(&secondary_changed_range.end)
-            {
-                secondary_changed_range.clone()
-            } else {
-                text::Anchor::min_max_range_for_buffer(this.buffer_id)
-            };
             let (hunk_range, base_range) = snapshot.hunk_ranges_for_secondary_change(
-                secondary_changed_range,
+                secondary_changed_range.clone(),
                 &this.buffer_snapshot,
-                &snapshot.active_whitespace_modes(),
             );
             if hunk_range.is_some() {
-                cx.emit(BufferDiffEvent::DiffChanged(DiffChanged {
-                    changed_range: hunk_range.clone(),
-                    base_text_changed_range: base_range,
-                    extended_range: hunk_range,
-                    base_text_changed: false,
-                }));
+                this.emit_diff_changed(
+                    DiffChanged {
+                        changed_range: hunk_range.clone(),
+                        base_text_changed_range: base_range,
+                        extended_range: hunk_range,
+                        base_text_changed: false,
+                    },
+                    cx,
+                );
             }
         }));
         self.secondary_diff = Some(diff);
+    }
+
+    fn emit_diff_changed(&mut self, diff_changed: DiffChanged, cx: &mut Context<Self>) {
+        self.diff_changed_events += 1;
+        cx.emit(BufferDiffEvent::DiffChanged(diff_changed));
     }
 
     pub fn set_operations(&mut self, operations: Arc<dyn DiffOperations>) {
@@ -2520,12 +2556,15 @@ impl BufferDiff {
             first.diff_base_byte_range.start..last.diff_base_byte_range.end;
         let buffer = diff_snapshot.buffer_snapshot.clone();
         diff_snapshot.pending_hunks = SumTree::new(&buffer);
-        cx.emit(BufferDiffEvent::DiffChanged(DiffChanged {
-            changed_range: Some(changed_range.clone()),
-            base_text_changed_range: Some(base_text_changed_range),
-            extended_range: Some(changed_range),
-            base_text_changed: false,
-        }));
+        self.emit_diff_changed(
+            DiffChanged {
+                changed_range: Some(changed_range.clone()),
+                base_text_changed_range: Some(base_text_changed_range),
+                extended_range: Some(changed_range),
+                base_text_changed: false,
+            },
+            cx,
+        );
     }
 
     /// Installs optimistic pending hunks in this diff, merging them with any
@@ -2638,12 +2677,15 @@ impl BufferDiff {
 
         if let (Some(start), Some(end)) = (changed_start, changed_end) {
             let changed_range = Some(start..end);
-            cx.emit(BufferDiffEvent::DiffChanged(DiffChanged {
-                changed_range: changed_range.clone(),
-                base_text_changed_range: Some(base_start..base_end),
-                extended_range: changed_range,
-                base_text_changed: false,
-            }));
+            self.emit_diff_changed(
+                DiffChanged {
+                    changed_range: changed_range.clone(),
+                    base_text_changed_range: Some(base_start..base_end),
+                    extended_range: changed_range,
+                    base_text_changed: false,
+                },
+                cx,
+            );
         }
     }
 
@@ -2861,6 +2903,7 @@ impl BufferDiff {
                 });
         let whitespace_diff_mode = diff_options.whitespace_diff_mode;
         let word_diff_enabled = diff_options.word_diff_options.is_some();
+        let language = language.map(|language| language.name());
         let override_modes = self.requested_override_modes(whitespace_diff_mode);
         let buffer_snapshot = buffer.clone();
         let base_text_snapshot = base_text_snapshot.clone();
@@ -2873,13 +2916,7 @@ impl BufferDiff {
                     && diff_snapshot.base_text.version() == base_text_snapshot.version()
                     && diff_snapshot.buffer_snapshot.version() == buffer_snapshot.version()
                     && diff_snapshot.word_diff_enabled == word_diff_enabled
-                    && diff_snapshot
-                        .base_text
-                        .language()
-                        .map(|language| language.name())
-                        == base_text_snapshot
-                            .language()
-                            .map(|language| language.name())
+                    && diff_snapshot.language == language
                 {
                     let unchanged_whitespace =
                         (diff_snapshot.whitespace_diff_mode == whitespace_diff_mode).then(|| {
@@ -2966,6 +3003,7 @@ impl BufferDiff {
                 hunks,
                 whitespace_diff_mode,
                 word_diff_enabled,
+                language,
                 whitespace_hunks,
                 alignment_hunks,
                 override_diffs,
@@ -2995,12 +3033,16 @@ impl BufferDiff {
             // The viewer's visible hunks change wholesale, which no hunk
             // comparison between snapshots reports.
             let full_range = text::Anchor::min_max_range_for_buffer(self.buffer_id);
-            cx.emit(BufferDiffEvent::DiffChanged(DiffChanged {
-                changed_range: Some(full_range.clone()),
-                base_text_changed_range: Some(0..self.base_text_buffer.read(cx).len()),
-                extended_range: Some(full_range),
-                base_text_changed: false,
-            }));
+            let base_text_len = self.base_text_buffer.read(cx).len();
+            self.emit_diff_changed(
+                DiffChanged {
+                    changed_range: Some(full_range.clone()),
+                    base_text_changed_range: Some(0..base_text_len),
+                    extended_range: Some(full_range),
+                    base_text_changed: false,
+                },
+                cx,
+            );
         }
         self.reconcile_whitespace_overrides(cx);
     }
@@ -3049,10 +3091,7 @@ impl BufferDiff {
             (
                 snapshot.whitespace_diff_mode,
                 snapshot.word_diff_enabled,
-                snapshot
-                    .base_text
-                    .language()
-                    .map(|language| language.name()),
+                snapshot.language.clone(),
             )
         })
     }
@@ -3157,6 +3196,11 @@ impl BufferDiff {
         modes
     }
 
+    /// `secondary_diff_change` is the range the secondary diff's latest
+    /// `set_snapshot_with_secondary` returned, when both diffs are updated
+    /// together. This diff reports that change in its own `DiffChanged`, and
+    /// its subscription to the secondary diff then skips that event, so
+    /// listeners redo their work once per update rather than twice.
     pub fn set_snapshot_with_secondary(
         &mut self,
         update: BufferDiffUpdate,
@@ -3170,6 +3214,7 @@ impl BufferDiff {
             hunks: new_hunks,
             whitespace_diff_mode: new_whitespace_diff_mode,
             word_diff_enabled: new_word_diff_enabled,
+            language: new_language,
             whitespace_hunks: new_whitespace_hunks,
             alignment_hunks: new_alignment_hunks,
             override_diffs: new_override_diffs,
@@ -3185,6 +3230,7 @@ impl BufferDiff {
                 hunks: SumTree::new(buffer),
                 whitespace_diff_mode: WhitespaceDiffMode::None,
                 word_diff_enabled: true,
+                language: None,
                 whitespace_hunks: None,
                 alignment_hunks: None,
                 override_diffs: Vec::new(),
@@ -3198,6 +3244,7 @@ impl BufferDiff {
             hunks: new_hunks.clone(),
             whitespace_diff_mode: new_whitespace_diff_mode,
             word_diff_enabled: new_word_diff_enabled,
+            language: new_language,
             whitespace_hunks: new_whitespace_hunks,
             alignment_hunks: new_alignment_hunks,
             override_diffs: new_override_diffs,
@@ -3325,20 +3372,17 @@ impl BufferDiff {
         }
 
         if let Some(secondary_changed_range) = secondary_diff_change {
-            let mut modes = old_snapshot.active_whitespace_modes();
-            for mode in new_snapshot.active_non_raw_modes() {
-                if !modes.contains(&mode) {
-                    modes.push(mode);
-                }
+            for snapshot in [&old_snapshot, &new_snapshot] {
+                let (hunk_range, base_range) = snapshot
+                    .hunk_ranges_for_secondary_change(secondary_changed_range.clone(), buffer);
+                union_optional_anchor_ranges(&mut changed_range, hunk_range.clone(), buffer);
+                union_optional_byte_ranges(&mut base_text_changed_range, base_range);
+                union_optional_anchor_ranges(&mut extended_range, hunk_range, buffer);
             }
-            let (hunk_range, base_range) = old_snapshot.hunk_ranges_for_secondary_change(
-                secondary_changed_range,
-                buffer,
-                &modes,
-            );
-            union_optional_anchor_ranges(&mut changed_range, hunk_range.clone(), buffer);
-            union_optional_byte_ranges(&mut base_text_changed_range, base_range);
-            union_optional_anchor_ranges(&mut extended_range, hunk_range, buffer);
+            self.secondary_event_reported = self
+                .secondary_diff
+                .as_ref()
+                .map(|secondary_diff| secondary_diff.read(cx).diff_changed_events);
         }
 
         self.diff_snapshot = Some(new_snapshot);
@@ -3354,7 +3398,7 @@ impl BufferDiff {
             cx.emit(BufferDiffEvent::BaseTextChanged);
         }
         let changed_range = result.changed_range.clone();
-        cx.emit(BufferDiffEvent::DiffChanged(result));
+        self.emit_diff_changed(result, cx);
         self.reconcile_whitespace_overrides(cx);
         changed_range
     }
@@ -3397,6 +3441,7 @@ impl BufferDiff {
                 hunks: SumTree::new(&self.buffer_snapshot),
                 whitespace_diff_mode: WhitespaceDiffMode::None,
                 word_diff_enabled: true,
+                language: None,
                 whitespace_hunks: None,
                 alignment_hunks: None,
                 override_diffs: Vec::new(),

@@ -25305,3 +25305,69 @@ async fn test_language_scoped_whitespace_setting_when_index_matches_head(
     assert_eq!(mode, buffer_diff::WhitespaceDiffMode::IgnoreWhitespace);
     assert_eq!(visible_hunks, 0);
 }
+
+/// When the index changes, git_store updates the unstaged diff and then the
+/// uncommitted diff with the unstaged diff's changed range. The uncommitted
+/// diff must report that change once: the project diff rebuilds a file's
+/// excerpts on every event it hears.
+#[gpui::test]
+async fn test_index_change_reports_uncommitted_diff_change_once(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let committed = "one\ntwo\nthree\n";
+    let working = "one\nTWO\nthree\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "file.txt": working}))
+        .await;
+    fs.set_head_and_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", committed.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/file.txt", cx)
+        })
+        .await
+        .unwrap();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let reported_rows = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = cx.update(|cx| {
+        let reported_rows = reported_rows.clone();
+        let snapshot = snapshot.clone();
+        cx.subscribe(&uncommitted_diff, move |_, event, _| {
+            if let buffer_diff::BufferDiffEvent::DiffChanged(changed) = event
+                && let Some(range) = &changed.changed_range
+            {
+                reported_rows
+                    .borrow_mut()
+                    .push(range.start.to_point(&snapshot).row..range.end.to_point(&snapshot).row);
+            }
+        })
+    });
+
+    fs.set_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("file.txt", working.to_string())],
+    );
+    cx.run_until_parked();
+
+    let statuses = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&snapshot)
+            .map(|hunk| hunk.secondary_status)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(statuses, [DiffHunkSecondaryStatus::NoSecondaryHunk]);
+    assert_eq!(
+        *reported_rows.borrow(),
+        [1..2],
+        "the uncommitted diff should report the staged hunk's rows once"
+    );
+}

@@ -2586,11 +2586,133 @@ async fn test_language_change_makes_override_update_outdated(cx: &mut gpui::Test
     );
 }
 
-/// After the override lands, the uncommitted diff's change event must cover
-/// the hunk whose secondary status changed, because MultiBuffer caches that
-/// status in its transforms and resyncs only the reported range.
+/// Word diffs split tokens with a language's completion query characters.
+fn language_with_completion_query_characters(
+    name: &'static str,
+    completion_query_characters: &[char],
+) -> Arc<language::Language> {
+    Arc::new(language::Language::new(
+        language::LanguageConfig {
+            name: name.into(),
+            completion_query_characters: completion_query_characters.iter().copied().collect(),
+            ..Default::default()
+        },
+        None,
+    ))
+}
+
+fn buffer_word_diff_texts(
+    diff: &Entity<BufferDiff>,
+    buffer_snapshot: &text::BufferSnapshot,
+    cx: &mut gpui::TestAppContext,
+) -> Vec<String> {
+    diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(buffer_snapshot)
+            .flat_map(|hunk| hunk.buffer_word_diffs)
+            .map(|range| buffer_snapshot.text_for_range(range).collect())
+            .collect()
+    })
+}
+
+/// An index text has no language, so the unstaged diff tokenizes word diffs
+/// with the file's language. A change of only that language must recompute
+/// the word diffs instead of reusing the previous language's.
 #[gpui::test]
-async fn test_override_landing_event_covers_secondary_status_change(cx: &mut gpui::TestAppContext) {
+async fn test_settings_language_change_recomputes_word_diffs(cx: &mut gpui::TestAppContext) {
+    override_test_settings(cx);
+    let buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        "color: dark-blue;\n".to_string(),
+    );
+    let buffer_snapshot = buffer.snapshot();
+    let diff = diff_with_language(
+        "color: dark-red;\n",
+        None,
+        Some(language_with_completion_query_characters("Plain Text", &[])),
+        &buffer_snapshot,
+        cx,
+    );
+    assert_eq!(
+        buffer_word_diff_texts(&diff, &buffer_snapshot, cx),
+        ["blue"]
+    );
+
+    diff.update(cx, |diff, _| {
+        diff.set_settings_language(Some(language_with_completion_query_characters(
+            "CSS",
+            &['-', '@'],
+        )));
+    });
+    let recalculation = override_test_start_recalculation(&diff, &buffer_snapshot, cx);
+    let update = override_test_finish_in_background(recalculation, cx);
+    diff.update(cx, |diff, cx| diff.set_snapshot(update, cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        buffer_word_diff_texts(&diff, &buffer_snapshot, cx),
+        ["dark-blue"],
+        "word diffs kept the previous language's tokens"
+    );
+}
+
+/// A change of only the settings language must make an in-flight override
+/// update outdated, as a base text language change does, so the update cannot
+/// land word diffs tokenized with the previous language.
+#[gpui::test]
+async fn test_settings_language_change_makes_override_update_outdated(
+    cx: &mut gpui::TestAppContext,
+) {
+    override_test_settings(cx);
+    let buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        "color: dark-blue;\n".to_string(),
+    );
+    let buffer_snapshot = buffer.snapshot();
+    let diff = diff_with_language(
+        "color: dark-red;\n",
+        None,
+        Some(language_with_completion_query_characters("Plain Text", &[])),
+        &buffer_snapshot,
+        cx,
+    );
+    let viewer = cx.new(|_| ());
+    // The pick starts the override recalculation with the old language.
+    diff.update(cx, |diff, cx| {
+        diff.set_viewer_whitespace_override(
+            viewer.downgrade().into(),
+            Some(WhitespaceDiffMode::IgnoreWhitespace),
+            cx,
+        );
+    });
+    // The file's language changes; git_store sets it as the settings language
+    // and recalculates with the override already requested.
+    diff.update(cx, |diff, _| {
+        diff.set_settings_language(Some(language_with_completion_query_characters(
+            "CSS",
+            &['-', '@'],
+        )));
+    });
+    let recalculation = override_test_start_recalculation(&diff, &buffer_snapshot, cx);
+    let update = override_test_finish_in_background(recalculation, cx);
+    diff.update(cx, |diff, cx| diff.set_snapshot(update, cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        buffer_word_diff_texts(&diff, &buffer_snapshot, cx),
+        ["dark-blue"],
+        "the in-flight override update replaced the newer language's word diffs"
+    );
+}
+
+/// After the override lands, the uncommitted diff must report the hunk whose
+/// secondary status changed, because MultiBuffer caches that status in its
+/// transforms and resyncs only the reported range. It reports it once:
+/// listeners such as the project diff rebuild excerpts on every event.
+#[gpui::test]
+async fn test_override_landing_reports_secondary_status_change_once(cx: &mut gpui::TestAppContext) {
     override_test_settings(cx);
     let head_text = "foo(1);\nbar();\n";
     let index_text = "foo(2);\nbar();\n";
@@ -2634,14 +2756,21 @@ async fn test_override_landing_event_covers_secondary_status_change(cx: &mut gpu
     }
     events.borrow_mut().clear();
     cx.run_until_parked();
-    let landing = events.borrow().clone();
-    let covers_row_0 = landing.iter().any(|range| {
-        range
-            .as_ref()
-            .is_some_and(|range| range.start.to_point(&buffer_snapshot).row == 0)
-    });
-    assert!(
-        covers_row_0,
+    let landing_rows = events
+        .borrow()
+        .iter()
+        .flatten()
+        .map(|range| {
+            range.start.to_point(&buffer_snapshot).row..range.end.to_point(&buffer_snapshot).row
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        landing_rows.len(),
+        1,
+        "the landing reported changes in {landing_rows:?}; expected one event"
+    );
+    assert_eq!(
+        landing_rows[0].start, 0,
         "the landing event does not cover the hunk whose secondary status changed"
     );
 }
