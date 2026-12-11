@@ -3039,7 +3039,10 @@ impl AgentPanel {
     }
 
     fn has_open_project(&self, cx: &App) -> bool {
-        self.project.read(cx).visible_worktrees(cx).next().is_some()
+        self.project.read(cx).worktrees(cx).any(|worktree| {
+            let worktree = worktree.read(cx);
+            worktree.is_visible() || worktree.is_single_file()
+        })
     }
 
     fn ensure_native_agent_connection(&self, cx: &mut Context<Self>) {
@@ -14424,6 +14427,52 @@ mod tests {
         });
 
         (workspace, panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_single_file_worktree_counts_as_open_project(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_file("/file.txt", Vec::new()).await;
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        let project = Project::test(fs, std::iter::empty::<&Path>(), cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        assert!(!panel.read_with(&cx, |panel, cx| panel.has_open_project(cx)));
+
+        let (worktree, _) = project
+            .update(&mut cx, |project, cx| {
+                project.find_or_create_worktree("/file.txt", false, cx)
+            })
+            .await
+            .unwrap();
+
+        let scan_complete = worktree.read_with(&cx, |worktree, _cx| {
+            worktree.as_local().map(|worktree| worktree.scan_complete())
+        });
+        let Some(scan_complete) = scan_complete else {
+            panic!("expected a local worktree");
+        };
+        scan_complete.await;
+
+        assert!(panel.read_with(&cx, |panel, cx| panel.has_open_project(cx)));
     }
 
     /// Reproduces the retained-thread reset race:
