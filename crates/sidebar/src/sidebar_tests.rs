@@ -6966,19 +6966,79 @@ impl SidebarClickFixture {
         cx.run_until_parked();
     }
 
-    fn click(&self, entry_index: usize, cx: &mut gpui::VisualTestContext) {
+    fn entry_center(
+        &self,
+        entry_index: usize,
+        cx: &mut gpui::VisualTestContext,
+    ) -> gpui::Point<Pixels> {
         cx.draw(
             gpui::point(px(0.), px(0.)),
             gpui::size(px(400.), px(400.)),
             |_, _| self.sidebar.clone().into_any_element(),
         );
-        let entry_bounds = self.sidebar.read_with(cx, |sidebar, _cx| {
+        self.sidebar.read_with(cx, |sidebar, _cx| {
             sidebar
                 .list_state
                 .bounds_for_item(entry_index)
                 .expect("sidebar entry should be measured")
+                .center()
+        })
+    }
+
+    fn click(&self, entry_index: usize, cx: &mut gpui::VisualTestContext) {
+        let position = self.entry_center(entry_index, cx);
+        cx.simulate_click(position, gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn press(&self, entry_index: usize, cx: &mut gpui::VisualTestContext) {
+        let position = self.entry_center(entry_index, cx);
+        cx.simulate_mouse_down(position, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn test_pressing_entry_does_not_focus_filter_editor(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let fixture = SidebarClickFixture::new(&multi_workspace, cx);
+    let session_id = acp::SessionId::new(Arc::from("thread-a"));
+    save_thread_metadata(
+        session_id.clone(),
+        Some("Thread A".into()),
+        Utc::now(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    let terminal_id = fixture.insert_terminal("Terminal A", cx);
+    let thread_index = fixture.thread_index(&session_id, cx);
+    let terminal_index = fixture.terminal_index(terminal_id, cx);
+
+    for entry_index in [thread_index, terminal_index] {
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.focus_active_workspace(window, cx);
         });
-        cx.simulate_click(entry_bounds.center(), gpui::Modifiers::none());
+        fixture.sidebar.update_in(cx, |sidebar, window, cx| {
+            assert!(!sidebar.focus_handle.contains_focused(window, cx));
+        });
+        fixture.press(entry_index, cx);
+        let position = fixture.entry_center(entry_index, cx);
+        cx.run_until_parked();
+        fixture.sidebar.update_in(cx, |sidebar, window, cx| {
+            assert!(
+                !sidebar.filter_editor.focus_handle(cx).is_focused(window),
+                "pressing entry {entry_index} should not focus the search box"
+            );
+            assert!(
+                !sidebar.focus_handle.contains_focused(window, cx),
+                "pressing entry {entry_index} should not move focus into the sidebar"
+            );
+        });
+        cx.simulate_mouse_up(position, gpui::MouseButton::Left, gpui::Modifiers::none());
         cx.run_until_parked();
     }
 }
