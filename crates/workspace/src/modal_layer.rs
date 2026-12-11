@@ -271,6 +271,16 @@ impl ModalLayer {
         active_modal.modal.view().downcast::<V>().ok()
     }
 
+    pub(crate) fn holds_focus_for(&self, region: &FocusHandle, window: &Window, cx: &App) -> bool {
+        self.active_modal.as_ref().is_some_and(|modal| {
+            modal.focus_handle.contains_focused(window, cx)
+                && modal
+                    .previous_focus_handle
+                    .as_ref()
+                    .is_some_and(|previous| region.contains(previous, window))
+        })
+    }
+
     pub fn has_active_modal(&self) -> bool {
         self.active_modal.is_some()
     }

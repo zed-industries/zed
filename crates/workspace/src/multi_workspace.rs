@@ -2,9 +2,9 @@ use anyhow::{Context as _, Result};
 use fs::Fs;
 
 use gpui::{
-    AnyView, App, Context, Corners, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity,
-    Window, WindowId, actions, deferred, px,
+    AnyView, App, Context, Corners, Decorations, DragMoveEvent, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt,
+    WeakEntity, Window, WindowId, actions, deferred, px,
 };
 pub use project::ProjectGroupKey;
 use project::{DisableAiSettings, Project, WorktreePaths};
@@ -27,9 +27,10 @@ const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 
 use crate::open_remote_project_with_existing_connection;
 use crate::{
-    CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
-    client_side_decorations_with_rounded_corners, persistence::model::MultiWorkspaceState,
+    CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, FocusedSurface, Item,
+    ModalView, OpenMode, OpenOptions, OpenVisible, Panel, Workspace, WorkspaceId,
+    client_side_decorations_with_rounded_corners, panel_highlight_overlay,
+    persistence::model::MultiWorkspaceState,
 };
 
 actions!(
@@ -64,6 +65,38 @@ actions!(
 pub struct SidebarRenderState {
     pub open: bool,
     pub side: SidebarSide,
+}
+
+pub fn apply_sidebar_geometry(
+    element: Div,
+    side: SidebarSide,
+    width: Pixels,
+    window: &Window,
+) -> Div {
+    let Decorations::Client { tiling } = window.window_decorations() else {
+        return element.h_full().w(width);
+    };
+    // Extend over the window border on untiled edges so the sidebar and its
+    // highlight meet the window corners without leaving a transparent gap.
+    let on_left = side == SidebarSide::Left;
+    let radius = theme::CLIENT_SIDE_DECORATION_ROUNDING;
+    element
+        .absolute()
+        .inset_0()
+        .when(!tiling.top, |el| el.top(px(-1.)).pt_px())
+        .when(!tiling.bottom, |el| el.bottom(px(-1.)).pb_px())
+        .when(on_left && !tiling.left, |el| {
+            el.left(px(-1.))
+                .pl_px()
+                .when(!tiling.top, |el| el.rounded_tl(radius))
+                .when(!tiling.bottom, |el| el.rounded_bl(radius))
+        })
+        .when(!on_left && !tiling.right, |el| {
+            el.right(px(-1.))
+                .pr_px()
+                .when(!tiling.top, |el| el.rounded_tr(radius))
+                .when(!tiling.bottom, |el| el.rounded_br(radius))
+        })
 }
 
 pub fn sidebar_side_context_menu(
@@ -2193,6 +2226,14 @@ impl Render for MultiWorkspace {
                 let weak = cx.weak_entity();
 
                 let sidebar_width = sidebar_handle.width(cx);
+                let sidebar_highlight = panel_highlight_overlay(
+                    self.workspace().read(cx).focused_surface(window, cx),
+                    FocusedSurface::Sidebar,
+                    cx,
+                )
+                .map(|overlay| {
+                    apply_sidebar_geometry(overlay, sidebar_side, sidebar_width, window)
+                });
                 let resize_handle = deferred(
                     div()
                         .id("sidebar-resize-handle")
@@ -2241,6 +2282,7 @@ impl Render for MultiWorkspace {
                     .w(sidebar_width)
                     .flex_shrink_0()
                     .child(sidebar_handle.to_any())
+                    .children(sidebar_highlight)
                     .child(resize_handle)
                     .into_any_element()
             })

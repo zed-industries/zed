@@ -1506,6 +1506,7 @@ impl Render for TerminalPanel {
                         workspace.zoomed_item(),
                         None,
                         &workspace::PaneRenderContext {
+                            editor_region_focused: None,
                             follower_states: &HashMap::default(),
                             active_call: workspace.active_call(),
                             active_pane: &self.active_pane,
@@ -2625,11 +2626,152 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_panel_terminal_takes_focus_without_modal(cx: &mut TestAppContext) {
+    async fn test_pane_highlights_inside_the_terminal_dock(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.set_user_settings(
+                r#"{"active_pane_modifiers":{"inactive_opacity":0.37},"active_panel_modifiers":{"inactive_opacity":1}}"#,
+                cx,
+            ).expect("valid modifier settings");
+        });
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let center = window_handle
+            .update(cx, |root, _, cx| {
+                root.workspace().read(cx).active_pane().focus_handle(cx)
+            })
+            .expect("workspace center");
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("open a terminal");
+
+        for focus_center in [false, true] {
+            if focus_center {
+                cx.update(|window, cx| center.focus(window, cx));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(center.contains_focused(window, cx), focus_center);
+                let mut dim_color = cx.theme().colors().editor_background;
+                dim_color.fade_out(0.37);
+                let dimmed = window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background.as_solid() == Some(dim_color))
+                    .count();
+                assert_eq!(dimmed, usize::from(!focus_center));
+            });
+        }
+
+        let terminal_focus =
+            terminal_panel.read_with(cx, |panel, cx| panel.active_pane.focus_handle(cx));
+        cx.update(|window, cx| terminal_focus.focus(window, cx));
+        cx.dispatch_action(SplitRight::default());
+        cx.condition(&terminal_panel, |panel, _| panel.center.panes().len() == 2)
+            .await;
+
+        for (border, opacity) in [(0., 1.), (3., 0.37), (3., 1.), (0., 0.37)] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                let settings = serde_json::json!({
+                    "active_panel_modifiers": { "border_size": border, "inactive_opacity": opacity },
+                    "active_pane_modifiers": { "border_size": 3, "inactive_opacity": 0.37 },
+                    "experimental.theme_overrides": {
+                        "editor.background": "#112233",
+                        "panel.background": "#776655",
+                        "border.selected": "#cc1122",
+                        "panel.focused_border": "#11cc22"
+                    }
+                });
+                store.set_user_settings(&settings.to_string(), cx).expect("valid modifier settings");
+            });
+            for focus_center in [false, true] {
+                let focus = if focus_center {
+                    &center
+                } else {
+                    &terminal_focus
+                };
+                cx.update(|window, cx| focus.focus(window, cx));
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert!(focus.contains_focused(window, cx));
+                    let panel = terminal_panel.read(cx);
+                    let point = panel
+                        .center
+                        .bounding_box_for_pane(&panel.center.first_pane())
+                        .expect("terminal split bounds")
+                        .center()
+                        .scale(window.scale_factor());
+                    let colors = cx.theme().colors();
+                    let pane_dim = colors.editor_background.opacity(1. - 0.37);
+                    let panel_dim = colors.panel_background_for_overlay().alpha(1. - opacity);
+                    let quads = window.painted_quads();
+                    let in_dock = quads.iter().filter(|quad| quad.bounds.contains(&point));
+                    let inner = border == 0. && opacity == 1.;
+                    assert_eq!(
+                        in_dock
+                            .clone()
+                            .any(|quad| quad.background.as_solid() == Some(pane_dim)),
+                        inner && focus_center
+                    );
+                    assert_eq!(
+                        in_dock
+                            .clone()
+                            .any(|quad| quad.border_color == colors.border_selected
+                                && quad.content_mask.bounds.size.height
+                                    == px(3.).scale(window.scale_factor())),
+                        inner && !focus_center
+                    );
+                    if opacity < 1. {
+                        assert_eq!(
+                            in_dock
+                                .clone()
+                                .filter(|quad| quad.background.as_solid() == Some(panel_dim))
+                                .count(),
+                            usize::from(focus_center)
+                        );
+                    }
+                    if border > 0. {
+                        assert_eq!(
+                            in_dock
+                                .clone()
+                                .any(|quad| quad.border_color == colors.panel_focused_border),
+                            !focus_center
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_opening_and_closing_the_last_panel_terminal_transfers_focus(
+        cx: &mut TestAppContext,
+    ) {
         cx.executor().allow_parking();
         init_test(cx);
 
         let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let (editor, dock) = window_handle
+            .update(cx, |root, window, cx| {
+                root.workspace().update(cx, |workspace, cx| {
+                    let editor = cx.new(|cx| editor::Editor::multi_line(window, cx));
+                    workspace.add_item_to_active_pane(
+                        Box::new(editor.clone()),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                    (editor, workspace.bottom_dock().clone())
+                })
+            })
+            .expect("open center editor");
         let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
 
         terminal_panel
@@ -2651,6 +2793,19 @@ mod tests {
                 terminal_view.focus_handle(cx).contains_focused(window, cx),
                 "with no modal open, a new panel terminal should take focus"
             );
+        });
+        cx.dispatch_action(workspace::pane::CloseActiveItem {
+            save_intent: Some(SaveIntent::Skip),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        for _ in 0..4 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+        cx.update(|window, cx| {
+            assert!(!dock.read(cx).is_open());
+            assert!(editor.focus_handle(cx).is_focused(window));
         });
     }
 

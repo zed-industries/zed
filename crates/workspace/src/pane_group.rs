@@ -22,6 +22,7 @@ use ui::prelude::*;
 pub const HANDLE_HITBOX_SIZE: f32 = 4.0;
 const HORIZONTAL_MIN_SIZE: f32 = 80.;
 const VERTICAL_MIN_SIZE: f32 = 100.;
+const FOLLOWING_BORDER_WIDTH: Pixels = px(2.);
 
 /// One or many panes, arranged in a horizontal or vertical axis due to a split.
 /// Panes have all their tabs and capabilities preserved, and can be split again or resized.
@@ -34,8 +35,15 @@ pub struct PaneGroup {
 pub struct PaneRenderResult {
     pub element: gpui::AnyElement,
     pub contains_active_pane: bool,
+    highlight: Option<PaneHighlight>,
     #[cfg(any(test, feature = "test-support"))]
     pub decorated_pane_ix: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct PaneHighlight {
+    focused: bool,
+    border_inset: Pixels,
 }
 
 impl PaneGroup {
@@ -280,6 +288,7 @@ pub struct PaneRenderContext<'a> {
     pub project: &'a Entity<Project>,
     pub follower_states: &'a HashMap<CollaboratorId, FollowerState>,
     pub active_call: Option<&'a dyn AnyActiveCall>,
+    pub editor_region_focused: Option<bool>,
     pub active_pane: &'a Entity<Pane>,
     pub app_state: &'a Arc<AppState>,
     pub workspace: &'a WeakEntity<Workspace>,
@@ -292,6 +301,15 @@ pub struct LeaderDecoration {
 }
 
 pub trait PaneLeaderDecorator {
+    fn editor_region_focused(&self) -> Option<bool> {
+        None
+    }
+
+    fn pane_has_focus(&self, pane: &Entity<Pane>, window: &Window, cx: &App) -> bool {
+        pane.read(cx).has_focus(window, cx)
+            || (pane == self.active_pane() && self.editor_region_focused().unwrap_or(false))
+    }
+
     fn decorate(&self, pane: &Entity<Pane>, cx: &App) -> LeaderDecoration;
     fn active_pane(&self) -> &Entity<Pane>;
     fn workspace(&self) -> &WeakEntity<Workspace>;
@@ -325,6 +343,10 @@ impl PaneLeaderDecorator for ActivePaneDecorator<'_> {
 }
 
 impl PaneLeaderDecorator for PaneRenderContext<'_> {
+    fn editor_region_focused(&self) -> Option<bool> {
+        self.editor_region_focused
+    }
+
     fn decorate(&self, pane: &Entity<Pane>, cx: &App) -> LeaderDecoration {
         let follower_state = self.follower_states.iter().find_map(|(leader_id, state)| {
             if state.center_pane == *pane {
@@ -499,6 +521,7 @@ impl Member {
                     return PaneRenderResult {
                         element: div().into_any(),
                         contains_active_pane: false,
+                        highlight: None,
                         #[cfg(any(test, feature = "test-support"))]
                         decorated_pane_ix: None,
                     };
@@ -509,6 +532,7 @@ impl Member {
                         return PaneRenderResult {
                             element: div().into_any(),
                             contains_active_pane: false,
+                            highlight: None,
                             #[cfg(any(test, feature = "test-support"))]
                             decorated_pane_ix: None,
                         };
@@ -520,6 +544,19 @@ impl Member {
 
                 let decoration = render_cx.decorate(pane, cx);
                 let is_active = pane == render_cx.active_pane();
+                let focused = render_cx.pane_has_focus(pane, window, cx);
+                let border_inset = if focused && decoration.border.is_some() {
+                    FOLLOWING_BORDER_WIDTH
+                } else {
+                    px(0.)
+                };
+                let overlay = if (basis == 0 && render_cx.editor_region_focused().is_some())
+                    || is_maximized
+                {
+                    crate::pane_highlight(focused, cx).map(|overlay| overlay.inset(border_inset))
+                } else {
+                    None
+                };
 
                 let pane = div()
                     .relative()
@@ -542,11 +579,12 @@ impl Member {
                                 .size_full()
                                 .left_0()
                                 .top_0()
-                                .border_2()
+                                .border(FOLLOWING_BORDER_WIDTH)
                                 .border_color(color),
                         )
                     })
-                    .children(decoration.status_box);
+                    .children(decoration.status_box)
+                    .children(overlay);
 
                 PaneRenderResult {
                     element: div()
@@ -557,6 +595,10 @@ impl Member {
                         .child(pane)
                         .into_any(),
                     contains_active_pane: is_active,
+                    highlight: Some(PaneHighlight {
+                        focused,
+                        border_inset,
+                    }),
                     #[cfg(any(test, feature = "test-support"))]
                     decorated_pane_ix: None,
                 }
@@ -947,53 +989,48 @@ impl PaneAxis {
         }
 
         debug_assert!(self.members.len() == self.flexes.lock().len());
-        let mut active_pane_ix = None;
-        let mut contains_active_pane = false;
-        let mut is_leaf_pane = vec![false; self.members.len()];
-
         let rendered_children = self
             .members
             .iter()
             .enumerate()
             .map(|(ix, member)| {
-                match member {
-                    Member::Pane(pane) => {
-                        is_leaf_pane[ix] = true;
-                        if pane == render_cx.active_pane() {
-                            active_pane_ix = pane.read(cx).has_focus(window, cx).then_some(ix);
-                            contains_active_pane = true;
-                        }
-                    }
-                    Member::Axis(_) => {
-                        is_leaf_pane[ix] = false;
-                    }
-                }
-
-                let result = member.render((basis + ix) * 10, zoomed, None, render_cx, window, cx);
-                if result.contains_active_pane {
-                    contains_active_pane = true;
-                }
-                result.element.into_any_element()
+                member.render((basis + ix) * 10, zoomed, None, render_cx, window, cx)
             })
             .collect::<Vec<_>>();
+        let contains_active_pane = rendered_children
+            .iter()
+            .any(|child| child.contains_active_pane);
+        #[cfg(any(test, feature = "test-support"))]
+        let decorated_pane_ix = rendered_children
+            .iter()
+            .position(|child| child.highlight.is_some_and(|highlight| highlight.focused));
 
+        let settings = WorkspaceSettings::get_global(cx);
+        let panel = settings.active_panel_modifiers;
+        let panel_highlight_enabled = panel.border_size.is_some_and(|size| size.0 > 0.)
+            || panel.inactive_opacity.is_some_and(|opacity| opacity.0 < 1.);
+        let modifiers = if render_cx.editor_region_focused().is_none() && panel_highlight_enabled {
+            Default::default()
+        } else {
+            settings.active_pane_modifiers
+        };
         let element = pane_axis(
             self.axis,
             basis,
             self.flexes.clone(),
             self.bounding_boxes.clone(),
             render_cx.workspace().clone(),
+            modifiers,
+            rendered_children,
         )
-        .with_is_leaf_pane_mask(is_leaf_pane)
-        .children(rendered_children)
-        .with_active_pane(active_pane_ix)
         .into_any_element();
 
         PaneRenderResult {
             element,
             contains_active_pane,
+            highlight: None,
             #[cfg(any(test, feature = "test-support"))]
-            decorated_pane_ix: active_pane_ix,
+            decorated_pane_ix,
         }
     }
 }
@@ -1075,22 +1112,21 @@ mod element {
     use std::{cell::RefCell, iter, rc::Rc, sync::Arc};
 
     use gpui::{
-        Along, AnyElement, App, Axis, BorderStyle, Bounds, Element, GlobalElementId,
-        HitboxBehavior, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-        Size, Style, WeakEntity, Window, px, relative, size,
+        Along, AnyElement, App, Axis, BorderStyle, Bounds, Edges, Element, GlobalElementId,
+        HitboxBehavior, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Size, Style,
+        WeakEntity, Window, px, relative, size,
     };
     use gpui::{CursorStyle, Hitbox};
     use parking_lot::Mutex;
-    use settings::Settings;
-    use smallvec::SmallVec;
+    use settings::ActivePaneModifiers;
     use ui::prelude::*;
     use util::ResultExt;
 
     use crate::Workspace;
 
-    use crate::WorkspaceSettings;
-
-    use super::{HANDLE_HITBOX_SIZE, HORIZONTAL_MIN_SIZE, VERTICAL_MIN_SIZE};
+    use super::{
+        HANDLE_HITBOX_SIZE, HORIZONTAL_MIN_SIZE, PaneHighlight, PaneRenderResult, VERTICAL_MIN_SIZE,
+    };
 
     const DIVIDER_SIZE: f32 = 1.0;
 
@@ -1100,16 +1136,17 @@ mod element {
         flexes: Arc<Mutex<Vec<f32>>>,
         bounding_boxes: Arc<Mutex<Vec<Option<Bounds<Pixels>>>>>,
         workspace: WeakEntity<Workspace>,
+        modifiers: ActivePaneModifiers,
+        children: Vec<PaneRenderResult>,
     ) -> PaneAxisElement {
         PaneAxisElement {
             axis,
             basis,
             flexes,
             bounding_boxes,
-            children: SmallVec::new(),
-            active_pane_ix: None,
+            children,
             workspace,
-            is_leaf_pane_mask: Vec::new(),
+            modifiers,
         }
     }
 
@@ -1120,11 +1157,9 @@ mod element {
         /// For example, flexes "1.33, 1, 1", instead of "40%, 30%, 30%"
         flexes: Arc<Mutex<Vec<f32>>>,
         bounding_boxes: Arc<Mutex<Vec<Option<Bounds<Pixels>>>>>,
-        children: SmallVec<[AnyElement; 2]>,
-        active_pane_ix: Option<usize>,
+        children: Vec<PaneRenderResult>,
         workspace: WeakEntity<Workspace>,
-        // Track which children are leaf panes (Member::Pane) vs axes (Member::Axis)
-        is_leaf_pane_mask: Vec<bool>,
+        modifiers: ActivePaneModifiers,
     }
 
     pub struct PaneAxisLayout {
@@ -1136,7 +1171,7 @@ mod element {
         bounds: Bounds<Pixels>,
         element: AnyElement,
         handle: Option<PaneAxisHandleLayout>,
-        is_leaf_pane: bool,
+        highlight: Option<PaneHighlight>,
     }
 
     struct PaneAxisHandleLayout {
@@ -1145,16 +1180,6 @@ mod element {
     }
 
     impl PaneAxisElement {
-        pub fn with_active_pane(mut self, active_pane_ix: Option<usize>) -> Self {
-            self.active_pane_ix = active_pane_ix;
-            self
-        }
-
-        pub fn with_is_leaf_pane_mask(mut self, mask: Vec<bool>) -> Self {
-            self.is_leaf_pane_mask = mask;
-            self
-        }
-
         fn compute_resize(
             flexes: &Arc<Mutex<Vec<f32>>>,
             e: &MouseMoveEvent,
@@ -1357,18 +1382,16 @@ mod element {
                 };
 
                 bounding_boxes.push(Some(child_bounds));
-                child.layout_as_root(child_size.into(), window, cx);
-                child.prepaint_at(origin, window, cx);
+                child.element.layout_as_root(child_size.into(), window, cx);
+                child.element.prepaint_at(origin, window, cx);
 
                 origin = origin.apply_along(self.axis, |val| val + child_size.along(self.axis));
 
-                let is_leaf_pane = self.is_leaf_pane_mask.get(ix).copied().unwrap_or(true);
-
                 layout.children.push(PaneAxisChildLayout {
                     bounds: child_bounds,
-                    element: child,
+                    element: child.element,
                     handle: None,
-                    is_leaf_pane,
+                    highlight: child.highlight,
                 })
             }
 
@@ -1400,53 +1423,38 @@ mod element {
                 child.element.paint(window, cx);
             }
 
-            let overlay_opacity = WorkspaceSettings::get(None, cx)
-                .active_pane_modifiers
-                .inactive_opacity
-                .map(|val| val.0.clamp(0.0, 1.0))
-                .and_then(|val| (val <= 1.).then_some(val));
+            let colors = cx.theme().colors();
+            let inactive_background = crate::inactive_overlay_color(
+                self.modifiers,
+                colors.background.blend(colors.editor_background),
+            );
+            let active_border = self.modifiers.border_size.filter(|size| size.0 > 0.);
 
-            let mut overlay_background = cx.theme().colors().editor_background;
-            if let Some(opacity) = overlay_opacity {
-                overlay_background.fade_out(opacity);
-            }
+            for (ix, child) in layout.children.iter_mut().enumerate() {
+                if let Some(highlight) = child.highlight
+                    && (inactive_background.is_some() || active_border.is_some())
+                {
+                    // Leave room for the divider at the left edge of the pane.
+                    let inset = highlight.border_inset;
+                    let overlay_bounds = child.bounds.extend(Edges {
+                        left: -inset.max(px(DIVIDER_SIZE)),
+                        ..Edges::all(-inset)
+                    });
 
-            let overlay_border = WorkspaceSettings::get(None, cx)
-                .active_pane_modifiers
-                .border_size
-                .and_then(|val| (val >= 0.).then_some(val));
-
-            for (ix, child) in &mut layout.children.iter_mut().enumerate() {
-                if overlay_opacity.is_some() || overlay_border.is_some() {
-                    // the overlay has to be painted in origin+1px with size width-1px
-                    // in order to accommodate the divider between panels
-                    let overlay_bounds = Bounds {
-                        origin: child
-                            .bounds
-                            .origin
-                            .apply_along(Axis::Horizontal, |val| val + px(1.)),
-                        size: child
-                            .bounds
-                            .size
-                            .apply_along(Axis::Horizontal, |val| val - px(1.)),
-                    };
-
-                    if overlay_opacity.is_some()
-                        && child.is_leaf_pane
-                        && self.active_pane_ix != Some(ix)
+                    if let Some(background) = inactive_background
+                        && !highlight.focused
                     {
-                        window.paint_quad(gpui::fill(overlay_bounds, overlay_background));
+                        window.paint_quad(gpui::fill(overlay_bounds, background));
                     }
 
-                    if let Some(border) = overlay_border
-                        && self.active_pane_ix == Some(ix)
-                        && child.is_leaf_pane
+                    if let Some(border) = active_border
+                        && highlight.focused
                     {
                         window.paint_quad(gpui::quad(
                             overlay_bounds,
                             0.,
                             gpui::transparent_black(),
-                            border,
+                            border.0,
                             cx.theme().colors().border_selected,
                             BorderStyle::Solid,
                         ));
@@ -1529,12 +1537,6 @@ mod element {
                     }
                 }
             });
-        }
-    }
-
-    impl ParentElement for PaneAxisElement {
-        fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-            self.children.extend(elements)
         }
     }
 
