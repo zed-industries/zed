@@ -1962,6 +1962,7 @@ impl SshConnectionOptions {
                 } else {
                     anyhow::bail!("Missing port forward format");
                 }
+                continue;
             }
 
             for a in ALLOWED_ARGS {
@@ -3280,6 +3281,27 @@ mod tests {
         assert_eq!(opts.host, "ssh".into());
         assert_eq!(opts.username, Some("user".to_string()));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_command_line_with_local_port_forward() -> Result<()> {
+        for command in [
+            "ssh -L 127.0.0.1:8888:localhost:80 localhost",
+            "ssh -L127.0.0.1:8888:localhost:80 localhost",
+        ] {
+            let options = SshConnectionOptions::parse_command_line(command)?;
+            assert_eq!(options.host, "localhost".into());
+            assert_eq!(
+                options.port_forwards,
+                Some(vec![SshPortForwardOption {
+                    local_host: Some("127.0.0.1".to_string()),
+                    local_port: 8888,
+                    remote_host: Some("localhost".to_string()),
+                    remote_port: 80,
+                }]),
+            );
+        }
         Ok(())
     }
 
