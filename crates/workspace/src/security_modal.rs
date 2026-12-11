@@ -194,7 +194,7 @@ impl Render for SecurityModal {
                             )
                             .child(
                                 Label::new(
-                                    "Review .zed/settings.json for any extensions or commands configured by this project.",
+                                    "Review .zed/settings.json and .devcontainer for any extensions or commands configured by this project.",
                                 )
                                 .color(Color::Muted),
                             ),
@@ -204,7 +204,8 @@ impl Render for SecurityModal {
                             .child(Label::new("Restricted Mode prevents:").color(Color::Muted))
                             .child(ListBulletItem::new("Project settings from being applied"))
                             .child(ListBulletItem::new("Language servers from running"))
-                            .child(ListBulletItem::new("MCP Server integrations from installing")),
+                            .child(ListBulletItem::new("MCP Server integrations from installing"))
+                            .child(ListBulletItem::new("Dev containers from starting")),
                     )
                     .map(|this| {
                         let Some(trust_label) = trust_label else {

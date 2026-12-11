@@ -53,6 +53,7 @@ use workspace::{
     notifications::{DetachAndPromptErr, NotificationId},
     open_remote_project_with_existing_connection,
 };
+use zed_actions::OpenDevContainer;
 
 pub struct RemoteServerProjects {
     mode: Mode,
@@ -2218,6 +2219,21 @@ impl RemoteServerProjects {
     }
 
     fn init_dev_container_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_trusted = self
+            .workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .project()
+                    .read(cx)
+                    .active_project_directory(cx)
+                    .is_none_or(|directory| workspace.is_directory_trusted(&directory, cx))
+            })
+            .unwrap_or(false);
+        if !is_trusted {
+            self.reopen_dev_container_with_trust_request(window, cx);
+            return;
+        }
+
         let configs = self
             .workspace
             .read_with(cx, |workspace, cx| find_devcontainer_configs(workspace, cx))
@@ -2250,6 +2266,16 @@ impl RemoteServerProjects {
         }
     }
 
+    fn reopen_dev_container_with_trust_request(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.allow_dismissal = true;
+        cx.emit(DismissEvent);
+        window.dispatch_action(Box::new(OpenDevContainer), cx);
+    }
+
     fn open_dev_container(
         &self,
         config: Option<DevContainerConfig>,
@@ -2260,8 +2286,23 @@ impl RemoteServerProjects {
     ) {
         let replace_window = window.window_handle().downcast::<MultiWorkspace>();
         let app_state = Arc::downgrade(&app_state);
+        let workspace = self.workspace.clone();
 
         cx.spawn_in(window, async move |entity, cx| {
+            let is_trusted = workspace
+                .update(cx, |workspace, cx| {
+                    workspace.is_directory_trusted(&context.project_directory, cx)
+                })
+                .unwrap_or(false);
+            if !is_trusted {
+                entity
+                    .update_in(cx, |remote_server_projects, window, cx| {
+                        remote_server_projects.reopen_dev_container_with_trust_request(window, cx);
+                    })
+                    .ok();
+                return;
+            }
+
             let environment = context.environment(cx).await;
 
             let (dev_container_connection, starting_dir) =
@@ -3162,8 +3203,12 @@ mod filter_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
+    use serde_json::json;
+    use std::path::Path;
     use util::path;
+    use workspace::{ToggleWorktreeSecurity, security_modal::SecurityModal};
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         cx.update(|cx| {
@@ -3172,6 +3217,103 @@ mod tests {
             editor::init(cx);
             state
         })
+    }
+
+    #[gpui::test]
+    async fn test_dev_container_waits_for_worktree_trust(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let (workspace, cx) =
+            open_restricted_workspace(&app_state, &[path!("/untrusted-dev-container")], cx).await;
+
+        cx.dispatch_action(OpenDevContainer);
+        assert_eq!(open_modal(&workspace, cx), Some(OpenModal::Security));
+        cx.dispatch_action(ToggleWorktreeSecurity);
+        assert_eq!(open_modal(&workspace, cx), None);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let fs = workspace.project().read(cx).fs().clone();
+            let weak_workspace = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                RemoteServerProjects::new(false, fs, window, weak_workspace, cx)
+            });
+        });
+        cx.run_until_parked();
+        dev_container_modal(&workspace, cx).update_in(cx, |modal, window, cx| {
+            modal.init_dev_container_mode(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(open_modal(&workspace, cx), Some(OpenModal::Security));
+        cx.dispatch_action(ToggleWorktreeSecurity);
+        assert_eq!(open_modal(&workspace, cx), None);
+
+        cx.dispatch_action(OpenDevContainer);
+        assert_eq!(open_modal(&workspace, cx), Some(OpenModal::Security));
+        cx.dispatch_action(menu::Confirm);
+        assert_eq!(
+            open_modal(&workspace, cx),
+            Some(OpenModal::DevContainerConfigs)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dev_container_checks_trust_of_the_started_directory(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let (workspace, cx) = open_restricted_workspace(
+            &app_state,
+            &[path!("/trusted-root"), path!("/untrusted-root")],
+            cx,
+        )
+        .await;
+        let worktree_ids = workspace.update(cx, |workspace, cx| {
+            let project = workspace.project().read(cx);
+            let worktree_store = project.worktree_store();
+            let worktree_ids = project
+                .worktrees(cx)
+                .map(|worktree| worktree.read(cx).id())
+                .collect::<Vec<_>>();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust is initialized")
+                .update(cx, |trusted_worktrees, cx| {
+                    trusted_worktrees.trust(
+                        &worktree_store,
+                        [PathTrust::Worktree(worktree_ids[0])].into_iter().collect(),
+                        cx,
+                    );
+                });
+            worktree_ids
+        });
+
+        cx.dispatch_action(OpenDevContainer);
+        assert_eq!(
+            open_modal(&workspace, cx),
+            Some(OpenModal::DevContainerConfigs)
+        );
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                let path = RelPath::from_unix_str("main.rs").expect("valid path");
+                workspace.open_path((worktree_ids[1], path.into_arc()), None, false, window, cx)
+            })
+            .await
+            .expect("file in the second root opens");
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.project().read(cx).active_project_directory(cx),
+                Some(Arc::from(Path::new(path!("/untrusted-root"))))
+            );
+        });
+
+        let picker = dev_container_modal(&workspace, cx).read_with(cx, |modal, _| {
+            modal
+                .dev_container_picker
+                .clone()
+                .expect("configuration picker is shown")
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.confirm(false, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(open_modal(&workspace, cx), Some(OpenModal::Security));
     }
 
     #[gpui::test]
@@ -3381,5 +3523,78 @@ mod tests {
             candidates.iter().any(|candidate| candidate == "sub"),
             "`./` should resolve against the remote home dir, got {candidates:?}"
         );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum OpenModal {
+        Security,
+        DevContainerConfigs,
+        OtherRemoteServers,
+    }
+
+    async fn open_restricted_workspace<'a>(
+        app_state: &Arc<AppState>,
+        roots: &[&str],
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            trusted_worktrees::init(DbTrustedPaths::default(), cx);
+        });
+        for root in roots {
+            app_state
+                .fs
+                .as_fake()
+                .insert_tree(
+                    root,
+                    json!({
+                        ".devcontainer": {
+                            "python": { "devcontainer.json": "{}" },
+                            "rust": { "devcontainer.json": "{}" },
+                        },
+                        "main.rs": "fn main() {}",
+                    }),
+                )
+                .await;
+        }
+        let project = Project::test_with_worktree_trust(
+            app_state.fs.clone(),
+            roots.iter().map(Path::new),
+            cx,
+        )
+        .await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    fn open_modal(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> Option<OpenModal> {
+        workspace.read_with(cx, |workspace, cx| {
+            if workspace.active_modal::<SecurityModal>(cx).is_some() {
+                return Some(OpenModal::Security);
+            }
+            let modal = workspace.active_modal::<RemoteServerProjects>(cx)?;
+            Some(match &modal.read(cx).mode {
+                Mode::CreateRemoteDevContainer(CreateRemoteDevContainer {
+                    progress: DevContainerCreationProgress::SelectingConfig,
+                    ..
+                }) => OpenModal::DevContainerConfigs,
+                _ => OpenModal::OtherRemoteServers,
+            })
+        })
+    }
+
+    fn dev_container_modal(
+        workspace: &Entity<Workspace>,
+        cx: &VisualTestContext,
+    ) -> Entity<RemoteServerProjects> {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<RemoteServerProjects>(cx)
+                .expect("remote servers modal is open")
+        })
     }
 }

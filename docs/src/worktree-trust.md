@@ -34,6 +34,7 @@ Restricted Mode prevents:
 - Automatic task hooks from running, including hooks defined in global tasks
 - Language servers from being installed and spawned
 - MCP servers from being installed and spawned
+- [Dev containers](./dev-containers.md) from being built or started, including their `initializeCommand`, which runs on the host
 
 ## Configuring broad worktree trust
 
