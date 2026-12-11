@@ -947,13 +947,9 @@ impl Render for DiffMultibuffer {
             .track_focus(&self.focus_handle)
             .key_context(if is_empty { "EmptyPane" } else { "GitDiff" })
             .when(is_empty, |el| {
-                SplittableEditor::handle_whitespace_diff_mode_actions(
-                    el,
-                    &editor,
-                    Some(self.focus_handle.clone()),
-                )
-                .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
-                .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
+                SplittableEditor::handle_whitespace_diff_mode_actions(el, &editor)
+                    .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
+                    .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
             })
             .bg(cx.theme().colors().editor_background)
             .flex()
@@ -1000,11 +996,7 @@ impl Render for DiffMultibuffer {
                                         .tab_index(0isize)
                                         .on_click({
                                             let editor = editor.clone();
-                                            let focus_handle = keybinding_focus_handle.clone();
-                                            move |_, window, cx| {
-                                                // The button is not rendered once changes show; focus
-                                                // the view so it can pass focus on to the editor.
-                                                window.focus(&focus_handle, cx);
+                                            move |_, _, cx| {
                                                 editor.update(cx, |editor, cx| {
                                                     editor.set_whitespace_diff_mode(
                                                         WhitespaceDiffMode::None,

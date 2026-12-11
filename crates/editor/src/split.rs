@@ -9,8 +9,8 @@ use collections::HashMap;
 
 use fs::Fs;
 use gpui::{
-    Action, AnyElement, Entity, EventEmitter, FocusHandle, Focusable, Font, Pixels, Subscription,
-    WeakEntity, actions, canvas, prelude::*,
+    Action, AnyElement, Entity, EventEmitter, Focusable, Font, Pixels, Subscription, WeakEntity,
+    actions, canvas, prelude::*,
 };
 
 use language::{
@@ -1297,19 +1297,14 @@ impl SplittableEditor {
     /// renders something else in place of this editor, such as an empty-state
     /// message, registers them on that element too, or the actions vanish from
     /// the command palette and key bindings exactly when the hidden whitespace
-    /// needs them. `refocus` is focused before the mode changes, so focus does
-    /// not stay on a control the new mode stops rendering.
+    /// needs them.
     pub fn handle_whitespace_diff_mode_actions<E: InteractiveElement>(
         element: E,
         editor: &Entity<Self>,
-        refocus: Option<FocusHandle>,
     ) -> E {
         let editor = editor.downgrade();
         let apply = Rc::new(
-            move |mode: Option<WhitespaceDiffMode>, window: &mut Window, cx: &mut App| {
-                if let Some(refocus) = &refocus {
-                    window.focus(refocus, cx);
-                }
+            move |mode: Option<WhitespaceDiffMode>, _window: &mut Window, cx: &mut App| {
                 editor
                     .update(cx, |editor, cx| {
                         let mode = mode.unwrap_or_else(|| {
@@ -2613,7 +2608,7 @@ impl Render for SplittableEditor {
         let this = cx.entity().downgrade();
         let last_width = self.last_width;
 
-        Self::handle_whitespace_diff_mode_actions(div(), &cx.entity(), None)
+        Self::handle_whitespace_diff_mode_actions(div(), &cx.entity())
             .id("splittable-editor")
             .on_action(cx.listener(Self::toggle_split))
             .on_action(cx.listener(Self::activate_pane_left))

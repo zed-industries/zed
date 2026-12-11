@@ -996,39 +996,32 @@ impl Render for SoloDiffView {
                 .is_empty_for_whitespace_filter(self.editor.read(cx).whitespace_diff_filter());
         if has_hidden_whitespace_changes {
             let focus_handle = self.editor.focus_handle(cx);
-            return SplittableEditor::handle_whitespace_diff_mode_actions(
-                v_flex(),
-                &self.editor,
-                Some(focus_handle.clone()),
-            )
-            .track_focus(&focus_handle)
-            .key_context("EmptyPane")
-            .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
-            .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
-            .bg(cx.theme().colors().editor_background)
-            .size_full()
-            .justify_center()
-            .items_center()
-            .gap_1()
-            .child(Label::new(
-                "No visible changes (whitespace changes are hidden)",
-            ))
-            .child(
-                Button::new("show-all-changes", "Show All Changes")
-                    .tab_index(0isize)
-                    .on_click({
-                        let editor = self.editor.clone();
-                        move |_, window, cx| {
-                            // The button is not rendered once changes show;
-                            // keep focus on the editor that replaces it.
-                            window.focus(&focus_handle, cx);
-                            editor.update(cx, |editor, cx| {
-                                editor.set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
-                            });
-                        }
-                    }),
-            )
-            .into_any_element();
+            return SplittableEditor::handle_whitespace_diff_mode_actions(v_flex(), &self.editor)
+                .track_focus(&focus_handle)
+                .key_context("EmptyPane")
+                .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
+                .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
+                .bg(cx.theme().colors().editor_background)
+                .size_full()
+                .justify_center()
+                .items_center()
+                .gap_1()
+                .child(Label::new(
+                    "No visible changes (whitespace changes are hidden)",
+                ))
+                .child(
+                    Button::new("show-all-changes", "Show All Changes")
+                        .tab_index(0isize)
+                        .on_click({
+                            let editor = self.editor.clone();
+                            move |_, _, cx| {
+                                editor.update(cx, |editor, cx| {
+                                    editor.set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
+                                });
+                            }
+                        }),
+                )
+                .into_any_element();
         }
         self.editor.clone().into_any_element()
     }
