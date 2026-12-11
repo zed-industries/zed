@@ -343,18 +343,25 @@ pub(super) fn push_whitespace_uncommitted_index_edits<'a>(
             }
             if blank_start < index_start {
                 let gap_len = index_start - blank_start;
-                let gap: String = index_text
-                    .chunks_in_range(blank_start..index_start)
-                    .collect();
+                let gap = || {
+                    index_text
+                        .bytes_in_range(blank_start..index_start)
+                        .flatten()
+                        .copied()
+                };
                 let head_end = head_base_range.end.min(head_text.len());
                 let head_start = head_base_range.start.min(head_end);
-                let head_prefix: String = head_text
-                    .chunks_in_range(head_start.saturating_sub(gap_len)..head_start)
-                    .collect();
-                let head_suffix: String = head_text
-                    .chunks_in_range(head_end..(head_end + gap_len).min(head_text.len()))
-                    .collect();
-                if head_prefix != gap && head_suffix == gap {
+                // The gap's length need not fall on a character boundary in
+                // HEAD, so these compare bytes instead of slicing text.
+                let head_prefix = head_text
+                    .bytes_in_range(head_start.saturating_sub(gap_len)..head_start)
+                    .flatten()
+                    .copied();
+                let head_suffix = head_text
+                    .bytes_in_range(head_end..(head_end + gap_len).min(head_text.len()))
+                    .flatten()
+                    .copied();
+                if !head_prefix.eq(gap()) && head_suffix.eq(gap()) {
                     index_start = blank_start;
                     index_end = blank_start;
                 }

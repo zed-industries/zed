@@ -3110,3 +3110,71 @@ async fn test_buffer_point_to_base_text_point_follows_whitespace_filter(
         "with whitespace ignored, `added` sits after the base's `beta` line"
     );
 }
+
+/// Unstaging a deletion that follows a hidden whitespace-only index line
+/// compares that line with the HEAD text around the deletion. The comparison
+/// must not cut through a multi-byte character in HEAD.
+#[gpui::test]
+async fn test_unstage_deletion_after_hidden_blank_line_near_multibyte_text(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::BorrowAppContext as _;
+    use settings::SettingsStore;
+
+    cx.update(|cx| {
+        let store = SettingsStore::new(cx, &settings::default_settings());
+        cx.set_global(store);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(r#"{"whitespace_diff_mode": "ignore_whitespace"}"#, cx)
+                .unwrap();
+        });
+    });
+
+    // The deletion of `let b = 2;` is staged; the blank line only gained
+    // spaces, which ignore_whitespace hides.
+    let head = "let café = 1;é\n\nlet b = 2;\nc = 3;\n";
+    let index = "let café = 1;é\n  \nc = 3;\n";
+    let buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        index.to_string(),
+    );
+    let buffer_snapshot = buffer.snapshot();
+    let unstaged = cx.new(|cx| BufferDiff::new_with_base_text(index, &buffer_snapshot, cx));
+    let uncommitted = cx.new(|cx| {
+        let mut diff = BufferDiff::new_with_base_text(head, &buffer_snapshot, cx);
+        diff.set_secondary_diff(unstaged.clone(), cx);
+        diff
+    });
+    let unstaged_snapshot = unstaged.read_with(cx, |diff, cx| diff.snapshot(cx));
+    let uncommitted_snapshot = uncommitted.read_with(cx, |diff, cx| diff.snapshot(cx));
+    let hunks: Vec<_> = uncommitted_snapshot
+        .hunks_for_whitespace_filter(&buffer_snapshot, WhitespaceDiffFilter::FollowSettings)
+        .collect();
+    assert_eq!(
+        hunks
+            .iter()
+            .map(|hunk| &head[hunk.diff_base_byte_range.clone()])
+            .collect::<Vec<_>>(),
+        ["let b = 2;\n"],
+        "only the deleted line is visible"
+    );
+
+    let (edits, _) = uncommitted_snapshot.compute_uncommitted_index_edits_for_whitespace_filter(
+        &unstaged_snapshot,
+        false,
+        &hunks,
+        &buffer_snapshot,
+        true,
+        WhitespaceDiffFilter::FollowSettings,
+    );
+    let mut new_index = index.to_string();
+    for (range, replacement) in edits.unwrap_or_default().iter().rev() {
+        new_index.replace_range(range.clone(), replacement);
+    }
+    assert_eq!(
+        new_index, "let café = 1;é\n  \nlet b = 2;\nc = 3;\n",
+        "unstaging restores the deleted line and keeps the index's own blank line"
+    );
+}
