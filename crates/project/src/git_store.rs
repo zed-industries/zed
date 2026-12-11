@@ -281,6 +281,7 @@ async fn load_revision_groups(
     backend: &dyn GitRepository,
     mut groups: Vec<Vec<String>>,
 ) -> Vec<Result<Vec<Option<Vec<u8>>>>> {
+    let revision_groups = groups.clone();
     // `git cat-file --batch` reads one revision per line, so `load_revisions` fails any batch with
     // a newline in a revision. Loading those groups on their own keeps them from sending every
     // other group to the retries below.
@@ -316,7 +317,42 @@ async fn load_revision_groups(
             *result = backend.load_revisions(group).await;
         }
     }
+    for (revisions, result) in revision_groups.iter().zip(&mut results) {
+        if let Ok(texts) = result
+            && let Err(error) = reload_binary_with_filters(backend, revisions, texts).await
+        {
+            *result = Err(error);
+        }
+    }
     results
+}
+
+async fn reload_binary_with_filters(
+    backend: &dyn GitRepository,
+    revisions: &[String],
+    texts: &mut [Option<Vec<u8>>],
+) -> Result<()> {
+    if !texts.iter().flatten().any(|bytes| is_binary_content(bytes)) {
+        return Ok(());
+    }
+    let Some((_, path)) = revisions
+        .first()
+        .and_then(|revision| revision.split_once(':'))
+    else {
+        return Ok(());
+    };
+    if !backend
+        .has_filter_or_ident_attribute(RepoPath::new(path)?)
+        .await?
+    {
+        return Ok(());
+    }
+    for (text, revision) in texts.iter_mut().zip(revisions) {
+        if text.is_some() {
+            *text = Some(backend.load_filtered_revision(revision.clone()).await?);
+        }
+    }
+    Ok(())
 }
 
 async fn load_diff_bases(state: RepositoryState, loads: Vec<DiffBaseLoad>, cx: AsyncApp) {
@@ -12896,6 +12932,61 @@ mod tests {
         assert_eq!(staged.await.unwrap().as_deref(), Some("old\n"));
         index_write.await.unwrap().unwrap();
         assert_eq!(staged_after_write.await.unwrap().as_deref(), Some("new\n"));
+    }
+
+    #[gpui::test]
+    async fn test_diff_base_load_reloads_binary_blobs_through_filters(cx: &mut TestAppContext) {
+        init_test(cx);
+        let encrypted = "\0GITCRYPT\0\u{1}\u{2}\u{3}\n".to_string();
+        let (fs, _, repository) = setup_repository(
+            cx,
+            &[
+                ("filtered.txt", encrypted.clone()),
+                ("unfiltered.txt", encrypted.clone()),
+                ("text.txt", "text\n".into()),
+                ("failing.txt", encrypted),
+            ],
+        )
+        .await;
+        fs.with_git_state(Path::new(util::path!("/project/.git")), false, |state| {
+            for path in ["filtered.txt", "text.txt", "failing.txt"] {
+                state.paths_with_filter_or_ident.insert(repo_path(path));
+            }
+            for path in ["filtered.txt", "text.txt"] {
+                state
+                    .filtered_contents
+                    .insert(repo_path(path), b"smudged\n".to_vec());
+            }
+        })
+        .unwrap();
+
+        let mut load = |path: &'static str| {
+            repository.update(cx, |repository, cx| {
+                let buffer_id = BufferId::new(1).unwrap();
+                (
+                    repository.load_committed_text(buffer_id, repo_path(path), cx),
+                    repository.load_staged_text(buffer_id, repo_path(path), cx),
+                )
+            })
+        };
+
+        let (committed, staged) = load("filtered.txt");
+        assert!(matches!(
+            committed.await.unwrap(),
+            DiffBasesChange::SetBoth(Some(text)) if text == "smudged\n"
+        ));
+        assert_eq!(staged.await.unwrap().as_deref(), Some("smudged\n"));
+
+        let (committed, _) = load("text.txt");
+        assert!(matches!(
+            committed.await.unwrap(),
+            DiffBasesChange::SetBoth(Some(text)) if text == "text\n"
+        ));
+
+        let (committed, _) = load("unfiltered.txt");
+        assert!(committed.await.is_err());
+        let (committed, _) = load("failing.txt");
+        assert!(committed.await.is_err());
     }
 
     #[gpui::test]
