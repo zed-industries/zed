@@ -42,14 +42,49 @@ parts:
       - libxcb1
       - libxkbcommon-x11-0
       - libxkbcommon0
-      # Mesa's Vulkan drivers (RADV, lavapipe, ...) so real AMD GPUs work
-      # even when the host drivers were built against a glibc newer than
-      # the base, and containers get a software fallback without relying
-      # on the host's Mesa.
+      # The whole Mesa stack, not just Vulkan: wgpu loads the EGL/GLX stack and
+      # libgallium while probing adapters, and an assembly of snap and host
+      # pieces is exactly what breaks on hosts that keep a second Mesa build
+      # registered (zed#68017). Bundling also keeps the software rasterizer
+      # (lavapipe) available in containers and on hosts without a usable GPU.
+      #
+      # These stay in this part, under `enable-patchelf`, rather than in a
+      # separate `no-patchelf` part as some snaps do for DRI drivers: the
+      # archive copies have no RPATH and resolve the rest of the stack
+      # (libgallium, libLLVM, the X11 and Wayland libraries) by soname.
+      # Unpatched they would resolve those against the host's linker cache,
+      # which is the mixing this fix removes.
+      - libegl1
+      - libegl-mesa0
+      - libglx-mesa0
+      - libgl1
+      - libgbm1
+      - mesa-libgallium
+      - libgl1-mesa-dri
+      # Mesa's Vulkan drivers (RADV, lavapipe, ...) for the renderer wgpu
+      # actually uses.
       - mesa-vulkan-drivers
 
     build-attributes:
       - enable-patchelf
+
+    build-packages:
+      - patchelf
+
+    override-build: |
+      craftctl default
+      # snapcraft's patchelf pass points the bundled Vulkan loader's RPATH at
+      # the base runtime instead of the directory it lives in, so the loader
+      # cannot find the ICD libraries staged next to it: it dlopens them by the
+      # bare sonames in their manifests, and DF_1_NODEFLIB stops it from
+      # falling back to /etc/ld.so.cache. Prepending $ORIGIN keeps the bundled
+      # ICDs reachable without LD_LIBRARY_PATH, which a classic snap should not
+      # set (see the classic confinement documentation).
+      loader="$CRAFT_PART_INSTALL/usr/lib/$ARCH_TRIPLET/libvulkan.so.1"
+      if [ -e "$loader" ]; then
+          patchelf --force-rpath \
+              --set-rpath "\$ORIGIN:$(patchelf --print-rpath "$loader")" "$loader"
+      fi
 
     prime:
       # Omit unneeded files from the tarball. The tarball's share/ stays: it
@@ -64,9 +99,18 @@ parts:
       - -usr/share/lintian
       - -usr/share/man
 
+  # Prepended to the app's command chain; see the comment in zed-launch.
+  launcher:
+    plugin: nil
+    override-build: |
+      install -Dm755 "$CRAFT_PROJECT_DIR/crates/zed/resources/snap/zed-launch" \
+        "$CRAFT_PART_INSTALL/usr/bin/zed-launch"
+
 apps:
   zed:
     command: usr/bin/zed
+    command-chain:
+      - usr/bin/zed-launch
     common-id: dev.zed.Zed
     # Menu integration: snapcraft copies this into meta/gui, rewrites Exec to
     # the snap command and resolves the bare Icon=zed against the primed
@@ -74,23 +118,31 @@ apps:
     # applications on install. The tarball names its desktop entry after the
     # release channel's app id.
     desktop: share/applications/$APP_ID.desktop
+    # Graphics strategy: the snap ships its own Mesa, so every library Zed
+    # hands a device to comes from one build. Host Mesa is never loaded, which
+    # is what #68017 needed: LD_LIBRARY_PATH outranks the linker cache, so
+    # putting host directories on it made the EGL loader and the DRI driver
+    # come from different Mesa builds on hosts that register a second one
+    # through /etc/ld.so.conf.d (AMD's amdgpu-install does). Nothing here or
+    # in zed-launch may set that variable.
+    #
+    # NVIDIA's userspace cannot be bundled because it must match the host's
+    # kernel module, so it stays the one host graphics library, loaded through
+    # an absolute path that zed-launch writes into a copy of the ICD manifest.
+    # That needs no search path: dlopen of an absolute path ignores
+    # DF_1_NODEFLIB and never consults the cache.
     environment:
       ZED_BUNDLE_TYPE: snap
       ZED_UPDATE_EXPLANATION: "Please use snap to update Zed."
-      # snapcraft sets DF_1_NODEFLIB on all ELFs of the snap, which makes the
-      # dynamic linker ignore /etc/ld.so.cache for them, and the Vulkan loader
-      # dlopens ICD libraries by bare soname. Bundled sonames still resolve
-      # through the RPATH snapcraft injects ($ORIGIN), but host ICD libraries
-      # not shipped in the snap (e.g. NVIDIA's) need these host directories.
-      LD_LIBRARY_PATH: $SNAP/usr/lib/$ARCH_TRIPLET:/usr/lib/$ARCH_TRIPLET:/lib/$ARCH_TRIPLET
       # The Vulkan loader only discovers ICD manifests under the host's XDG
       # paths, never $SNAP/usr/share/vulkan/icd.d, so without this the bundled
       # Mesa ICDs would be invisible on hosts without Vulkan drivers (e.g.
-      # containers) and the software fallback would be lost. Listing the
-      # bundled manifests also keeps every Vulkan library resolving to the
-      # snap's own coherent Mesa build instead of the host's, which may not
-      # match the base runtime. Host Mesa manifests are omitted on purpose;
+      # containers) and the software fallback would be lost. Bundled ICD
+      # libraries are found through the loader's $ORIGIN RPATH (see the
+      # override-build above). Host Mesa manifests are omitted on purpose;
       # they would only shadow the bundled ones. Missing files in the list
       # are ignored, and both NVIDIA manifest locations are listed because
-      # the driver package may install either.
+      # the driver package may install either: zed-launch replaces them with
+      # a copy whose library_path is absolute, and leaves the list unchanged
+      # when it cannot resolve one.
       VK_DRIVER_FILES: $SNAP/usr/share/vulkan/icd.d/radeon_icd.json:$SNAP/usr/share/vulkan/icd.d/intel_icd.json:$SNAP/usr/share/vulkan/icd.d/intel_hasvk_icd.json:$SNAP/usr/share/vulkan/icd.d/nouveau_icd.json:$SNAP/usr/share/vulkan/icd.d/lvp_icd.json:/usr/share/vulkan/icd.d/nvidia_icd.json:/etc/vulkan/icd.d/nvidia_icd.json

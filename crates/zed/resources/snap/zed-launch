@@ -1,0 +1,124 @@
+#!/bin/sh
+# Sets up the environment Zed runs in, then exec's it.
+#
+# Zed renders through Vulkan; the snap ships Mesa's graphics stack whole (the
+# EGL and GLX loaders, libgallium, the DRI driver entry points, and the Vulkan
+# loader with its drivers) so that no part of it has to come from the host.
+# Staged libraries are found through the RPATHs snapcraft injects; the bundled
+# Vulkan loader additionally gets $ORIGIN prepended at build time so it can
+# dlopen the ICD libraries staged next to it.
+#
+# Nothing here may add directories to LD_LIBRARY_PATH. It outranks the whole
+# linker cache, so on a host that registers a second Mesa build through
+# /etc/ld.so.conf.d (AMD's amdgpu-install does) the EGL loader and the DRI
+# driver would come from different Mesa builds and Mesa would abort at startup
+# (zed-industries/zed#68017). Loading the host's Mesa at all is what to avoid;
+# see the graphics strategy note in snapcraft.yaml.in.
+set -eu
+
+arch_triplet=
+
+# Mesa and glvnd resolve plugins from directories compiled into them, which
+# name the base or the host rather than the snap, so point them at the snap's
+# copies. Both are replaced rather than extended: a host plugin would
+# reintroduce the mixed Mesa builds this environment avoids.
+#
+# Mesa 26 links libgallium directly and so no longer reads LIBGL_DRIVERS_PATH
+# itself; it stays for DRI clients that dlopen <driver>_dri.so, which now live
+# in the snap.
+for dri_dir in "$SNAP"/usr/lib/*-linux-gnu*/dri; do
+    if [ -d "$dri_dir" ]; then
+        LIBGL_DRIVERS_PATH=$dri_dir
+        export LIBGL_DRIVERS_PATH
+        arch_triplet=${dri_dir##*/usr/lib/}
+        arch_triplet=${arch_triplet%%/*}
+        break
+    fi
+done
+
+__EGL_VENDOR_LIBRARY_DIRS="$SNAP/usr/share/glvnd/egl_vendor.d"
+export __EGL_VENDOR_LIBRARY_DIRS
+
+# NVIDIA's userspace has to match the host's kernel module, so it cannot be
+# bundled: it is the one graphics library that is loaded from outside the
+# snap. Its ICD manifest names the library by bare soname, and snapcraft marks
+# the staged ELFs with DF_1_NODEFLIB, which makes the dynamic linker ignore
+# /etc/ld.so.cache for them. Rewrite the manifest with the absolute path that
+# ldconfig reports instead: dlopen of an absolute path never consults the
+# cache, so NODEFLIB does not apply.
+#
+# If any step fails, the list is left unchanged (see below) and the loader
+# skips the manifest it cannot use, so a failure degrades to "no Vulkan on
+# NVIDIA" rather than to a broken environment.
+rewrite_icd() {
+    manifest=$1
+    library_path=$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest" | head -n 1)
+    if [ -z "$library_path" ]; then
+        return 1
+    fi
+
+    case $library_path in
+        /*) library=$library_path ;;
+        *)
+            # ldconfig lists one entry per architecture it has; prefer the
+            # host triplet that the snap's own libraries were staged for.
+            library=$(ldconfig -p 2>/dev/null | awk -v name="$library_path" -v triplet="$arch_triplet" '
+                $1 == name {
+                    if (triplet != "" && index($NF, "/" triplet "/") > 0) {
+                        native = $NF
+                    } else if (native == "") {
+                        native = $NF
+                    }
+                }
+                END { print native }')
+            ;;
+    esac
+    if [ -z "$library" ] || [ ! -f "$library" ]; then
+        return 1
+    fi
+
+    rewritten_dir="$SNAP_USER_COMMON/vulkan/icd.d"
+    mkdir -p "$rewritten_dir" || return 1
+    rewritten="$rewritten_dir/$(basename "$manifest")"
+    if ! sed "s|\"library_path\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"library_path\": \"$library\"|" \
+        "$manifest" > "$rewritten"; then
+        rm -f "$rewritten"
+        return 1
+    fi
+    printf '%s\n' "$rewritten"
+}
+
+nvidia_icd=
+for candidate in /usr/share/vulkan/icd.d/nvidia_icd.json /etc/vulkan/icd.d/nvidia_icd.json; do
+    if [ -f "$candidate" ]; then
+        if nvidia_icd=$(rewrite_icd "$candidate"); then
+            break
+        fi
+        nvidia_icd=
+    fi
+done
+
+if [ -n "${VK_DRIVER_FILES:-}" ] && [ -n "$nvidia_icd" ]; then
+    driver_files=
+    replaced=false
+    old_ifs=$IFS
+    IFS=:
+    for manifest in $VK_DRIVER_FILES; do
+        case $manifest in
+            /usr/share/vulkan/icd.d/nvidia_icd.json | /etc/vulkan/icd.d/nvidia_icd.json)
+                if [ "$replaced" = false ]; then
+                    driver_files="${driver_files:+$driver_files:}$nvidia_icd"
+                    replaced=true
+                fi
+                ;;
+            *)
+                driver_files="${driver_files:+$driver_files:}$manifest"
+                ;;
+        esac
+    done
+    IFS=$old_ifs
+    VK_DRIVER_FILES=$driver_files
+    export VK_DRIVER_FILES
+fi
+
+exec "$@"
