@@ -618,6 +618,15 @@ async fn read_shallow_file(shallow_file_path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Git parses an argument that starts with `-` as an option, even where it expects a revision.
+fn ensure_revision_is_not_an_option(revision: &str) -> Result<()> {
+    anyhow::ensure!(
+        !revision.starts_with('-'),
+        "invalid revision {revision:?}: revisions cannot start with '-'"
+    );
+    Ok(())
+}
+
 async fn is_shallow_boundary_commit(
     git: &GitBinary,
     shallow_file_path: &Path,
@@ -1411,6 +1420,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
         self.executor
             .spawn(async move {
+                ensure_revision_is_not_an_option(&commit)?;
                 let output = git
                     .build_command(&[
                         "show",
@@ -1453,6 +1463,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
         let shallow_file_path = self.common_dir.join("shallow");
         cx.background_spawn(async move {
+            ensure_revision_is_not_an_option(&commit)?;
             if !ignore_shallow_boundary
                 && is_shallow_boundary_commit(&git, &shallow_file_path, &commit).await?
             {
@@ -4854,6 +4865,60 @@ mod tests {
             assert_eq!(object.is_binary, expected_binary);
             assert_eq!(object.content, bytes);
         }
+    }
+
+    #[gpui::test]
+    async fn test_show_and_load_commit_reject_option_like_revisions(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let victim_path = repo_dir.path().join("victim.txt");
+        fs::write(&victim_path, "important user data").expect("failed to write victim file");
+        let revision = format!("--output={}", victim_path.display());
+
+        let expected_error = "revisions cannot start with '-'";
+        assert!(
+            repository
+                .show(revision.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        assert!(
+            repository
+                .load_commit(revision.clone(), false, cx.to_async())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        assert!(
+            repository
+                .load_commit(revision, true, cx.to_async())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        assert_eq!(
+            fs::read_to_string(&victim_path).expect("failed to read victim file"),
+            "important user data"
+        );
     }
 
     #[gpui::test]
