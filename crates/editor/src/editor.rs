@@ -117,7 +117,7 @@ pub use git::{
     HiddenUnstagedDiffHunkRenderer, render_diff_hunk_controls, set_blame_renderer,
 };
 pub(crate) use git::{DiffHunkKey, StoredReviewComment};
-use git::{DiffReviewDragState, DiffReviewOverlay, InlineBlamePopover};
+use git::{DiffReviewDragState, DiffReviewOverlay, InlineBlamePopover, PendingSelectedHunkStage};
 pub(crate) use git::{DisplayDiffHunk, PhantomDiffReviewIndicator};
 pub use hover_popover::hover_markdown_style;
 pub use inlays::Inlay;
@@ -1180,8 +1180,8 @@ pub struct Editor {
     diff_hunk_renderer: Option<Arc<dyn DiffHunkRenderer>>,
     diff_hunk_action_target: Option<WeakEntity<Editor>>,
     /// The newest selected-hunk stage or unstage still waiting for its index
-    /// write, numbered so it can tell whether a later one replaced it.
-    pending_selected_hunk_stage: Option<(usize, Shared<Task<bool>>)>,
+    /// write.
+    pending_selected_hunk_stage: Option<PendingSelectedHunkStage>,
     selection_mark_mode: bool,
     toggle_fold_multiple_buffers: Task<()>,
     _scroll_cursor_center_top_bottom_task: Task<()>,

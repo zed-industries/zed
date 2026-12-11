@@ -149,6 +149,16 @@ impl DisplayDiffHunk {
     }
 }
 
+/// A selected-hunk stage or unstage still waiting for its index write.
+pub(super) struct PendingSelectedHunkStage {
+    /// Numbered so a finished press can tell whether a later one replaced it.
+    id: usize,
+    pressed_at: Arc<[Selection<Anchor>]>,
+    /// The selections the press left after writing and moving on, or `None`
+    /// when its write failed or the selections moved before it finished.
+    left_at: Shared<Task<Option<Arc<[Selection<Anchor>]>>>>,
+}
+
 #[derive(Clone)]
 pub(super) struct InlineBlamePopoverState {
     pub(super) scroll_handle: ScrollHandle,
@@ -2320,9 +2330,12 @@ impl Editor {
 
     /// Stages or unstages the hunks under the selections and runs `then` once
     /// Git has written the change, so a failed write leaves the cursor where
-    /// it was. Editing stays possible meanwhile. A call made while an earlier
-    /// one is still writing runs after it, from the selections that one left,
-    /// and is dropped if that one failed.
+    /// it was. Editing stays possible meanwhile, and `then` is skipped if the
+    /// selections moved before the write finished. A call made while an
+    /// earlier one is still writing runs after it: repeated with the
+    /// selections unchanged, it acts from where that one moves them and is
+    /// dropped if that one failed or did not move; made elsewhere, it acts
+    /// where it was made.
     pub fn stage_or_unstage_selected_hunks_then(
         &mut self,
         stage: bool,
@@ -2330,47 +2343,74 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pressed_at = self.selections.disjoint_anchors_arc();
         let previous = self.pending_selected_hunk_stage.take();
         // Each call clears the field when it finishes unless a newer call
         // replaced it, so the field only ever holds unfinished work.
-        let id = previous.as_ref().map_or(0, |(id, _)| id.wrapping_add(1));
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let succeeded = async {
-                if let Some((_, previous)) = previous
-                    && !previous.await
-                {
-                    return false;
-                }
-                let Some(write) = this
-                    .update_in(cx, |this, window, cx| {
-                        let ranges = this.selections.disjoint_anchor_ranges().collect();
-                        this.stage_or_unstage_diff_hunks(stage, ranges, window, cx)
+        let id = previous
+            .as_ref()
+            .map_or(0, |previous| previous.id.wrapping_add(1));
+        let task = cx.spawn_in(window, {
+            let pressed_at = pressed_at.clone();
+            async move |this, cx| {
+                let left_at = async {
+                    let (target, repeated) = match previous {
+                        Some(previous) if previous.pressed_at == pressed_at => {
+                            (previous.left_at.await?, true)
+                        }
+                        Some(previous) => {
+                            previous.left_at.await;
+                            (pressed_at, false)
+                        }
+                        None => (pressed_at, false),
+                    };
+                    let write = this
+                        .update_in(cx, |this, window, cx| {
+                            // A repeat's target is where the earlier press
+                            // moved; moving away from it since cancels it.
+                            if repeated && this.selections.disjoint_anchors_arc() != target {
+                                return None;
+                            }
+                            let ranges = target.iter().map(|selection| selection.range());
+                            Some(this.stage_or_unstage_diff_hunks(
+                                stage,
+                                ranges.collect(),
+                                window,
+                                cx,
+                            ))
+                        })
+                        .log_err()
+                        .flatten()?;
+                    write.await.log_err()?;
+                    this.update_in(cx, |this, window, cx| {
+                        if this.selections.disjoint_anchors_arc() != target {
+                            return None;
+                        }
+                        then(this, window, cx);
+                        Some(this.selections.disjoint_anchors_arc())
                     })
                     .log_err()
-                else {
-                    return false;
-                };
-                if write.await.log_err().is_none() {
-                    return false;
+                    .flatten()
                 }
-                this.update_in(cx, |this, window, cx| then(this, window, cx))
-                    .log_err()
-                    .is_some()
+                .await;
+                this.update(cx, |this, _| {
+                    if this
+                        .pending_selected_hunk_stage
+                        .as_ref()
+                        .is_some_and(|pending| pending.id == id)
+                    {
+                        this.pending_selected_hunk_stage = None;
+                    }
+                })
+                .ok();
+                left_at
             }
-            .await;
-            this.update(cx, |this, _| {
-                if this
-                    .pending_selected_hunk_stage
-                    .as_ref()
-                    .is_some_and(|(pending_id, _)| *pending_id == id)
-                {
-                    this.pending_selected_hunk_stage = None;
-                }
-            })
-            .ok();
-            succeeded
         });
-        self.pending_selected_hunk_stage = Some((id, task.shared()));
+        self.pending_selected_hunk_stage = Some(PendingSelectedHunkStage {
+            id,
+            pressed_at,
+            left_at: task.shared(),
+        });
     }
 
     fn open_git_blame_commit_internal(

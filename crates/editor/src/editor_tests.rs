@@ -53216,7 +53216,8 @@ fn completion_menu_state(cx: &mut EditorLspTestContext) -> Vec<String> {
 async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppContext) {
     // Stage and Next waits for Git to write the index without blocking the
     // editor: a refused stage or a failed write leaves the cursor on the hunk,
-    // and a press made while a write is pending acts from where it moves.
+    // a repeated press made while a write is pending acts from where it
+    // moves, and moving the cursor meanwhile keeps it where it was put.
     type PendingWrites = Mutex<Vec<(Range<usize>, oneshot::Sender<anyhow::Result<()>>)>>;
 
     struct ScriptedOperations {
@@ -53256,8 +53257,8 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
 
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;
-    cx.set_head_text("one\ntwo\nthree\nfour\nfive\n");
-    cx.set_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.set_head_text("one\ntwo\nthree\nfour\nfive\nsix\n");
+    cx.set_state("one\nTWOˇ\nthree\nFOUR\nfive\nSIX\n");
     cx.run_until_parked();
     let accept = Arc::new(AtomicBool::new(false));
     let writes = Arc::new(PendingWrites::default());
@@ -53291,7 +53292,7 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
 
     cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
     cx.run_until_parked();
-    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\nSIX\n");
     assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
 
     // Two presses while the first write is pending: the second waits.
@@ -53299,17 +53300,17 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
     cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
     cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
     cx.run_until_parked();
-    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\nSIX\n");
     assert_eq!(staged_base_ranges(&writes), [4..8]);
 
     finish_write(&writes, 0, Ok(()));
     cx.run_until_parked();
-    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\nSIX\n");
     assert_eq!(staged_base_ranges(&writes), [14..19]);
 
     finish_write(&writes, 0, Err(anyhow::anyhow!("index.lock exists")));
     cx.run_until_parked();
-    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\nSIX\n");
 
     // A press queued behind a failed write is dropped with it.
     cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
@@ -53318,13 +53319,42 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
     assert_eq!(staged_base_ranges(&writes), [14..19]);
     finish_write(&writes, 0, Err(anyhow::anyhow!("index.lock exists")));
     cx.run_until_parked();
-    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\nSIX\n");
     assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
 
     // A later press after the failure runs again.
     cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
     cx.run_until_parked();
     assert_eq!(staged_base_ranges(&writes), [14..19]);
+    finish_write(&writes, 0, Ok(()));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nFOUR\nfive\nˇSIX\n");
+
+    // Pressed twice on TWO, then the cursor is moved to SIX and pressed
+    // there: the first write keeps the cursor on SIX, the repeat meant for
+    // the hunk after TWO is dropped, and the press on SIX stages SIX.
+    let move_cursor_to = |cx: &mut EditorTestContext, point: Point| {
+        cx.update_editor(|editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([point..point]);
+            });
+        });
+    };
+    move_cursor_to(&mut cx, Point::new(1, 3));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    move_cursor_to(&mut cx, Point::new(5, 3));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    assert_eq!(staged_base_ranges(&writes), [4..8]);
+    finish_write(&writes, 0, Ok(()));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nFOUR\nfive\nSIXˇ\n");
+    assert_eq!(staged_base_ranges(&writes), [24..28]);
+    finish_write(&writes, 0, Ok(()));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nˇTWO\nthree\nFOUR\nfive\nSIX\n");
+    assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
 }
 
 #[gpui::test]
