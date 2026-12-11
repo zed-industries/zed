@@ -68,6 +68,7 @@ pub struct FakeGitRepositoryState {
     pub blames: HashMap<RepoPath, Blame>,
     pub blames_at_revision: HashMap<(RepoPath, Oid), Blame>,
     pub paths_with_filter_or_ident: HashSet<RepoPath>,
+    pub filtered_contents: HashMap<RepoPath, Vec<u8>>,
     pub current_branch_name: Option<String>,
     pub default_branch_ref: Option<String>,
     pub branches: HashSet<String>,
@@ -102,6 +103,7 @@ impl FakeGitRepositoryState {
             blames: Default::default(),
             blames_at_revision: Default::default(),
             paths_with_filter_or_ident: Default::default(),
+            filtered_contents: Default::default(),
             current_branch_name: Default::default(),
             default_branch_ref: Some("refs/remotes/origin/main".into()),
             branches: Default::default(),
@@ -435,6 +437,18 @@ impl GitRepository for FakeGitRepository {
                 .flatten()
                 .context("revision not found")
         }
+        .boxed()
+    }
+
+    fn load_filtered_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+        self.with_state_async(false, move |state| {
+            let (_, path) = revision.split_once(':').context("revision has no path")?;
+            state
+                .filtered_contents
+                .get(&RepoPath::new(path)?)
+                .cloned()
+                .with_context(|| format!("no filtered contents for {revision}"))
+        })
         .boxed()
     }
 
