@@ -146,7 +146,9 @@ pub(crate) fn worktree_id_for_repo_path(
 }
 
 struct CommitDiffAddon {
-    file_statuses: HashMap<language::BufferId, FileStatus>,
+    /// Shared with split panes, which compare it by pointer to learn whether
+    /// the pane they follow has new statuses.
+    file_statuses: Arc<HashMap<language::BufferId, FileStatus>>,
     commit_view: WeakEntity<CommitView>,
 }
 
@@ -447,7 +449,7 @@ impl CommitView {
                 this.editor.update(cx, |editor, cx| {
                     editor.rhs_editor().update(cx, |editor, _cx| {
                         editor.register_addon(CommitDiffAddon {
-                            file_statuses,
+                            file_statuses: Arc::new(file_statuses),
                             commit_view,
                         });
                     });
@@ -654,7 +656,7 @@ impl CommitView {
         }
     }
 
-    fn file_statuses(&self, cx: &App) -> Option<HashMap<language::BufferId, FileStatus>> {
+    fn file_statuses(&self, cx: &App) -> Option<Arc<HashMap<language::BufferId, FileStatus>>> {
         self.editor
             .read(cx)
             .rhs_editor()
@@ -668,7 +670,7 @@ impl CommitView {
     fn add_loaded_files(
         &mut self,
         files: Vec<CommitLoadedFile>,
-        file_statuses: Option<HashMap<language::BufferId, FileStatus>>,
+        file_statuses: Option<Arc<HashMap<language::BufferId, FileStatus>>>,
         cx: &mut Context<Self>,
     ) {
         let filter = self.editor.read(cx).whitespace_diff_filter();
@@ -700,7 +702,9 @@ impl CommitView {
             self.loaded_files.push(file);
         }
         if let Some(file_statuses) = file_statuses
-            && self.file_statuses(cx).as_ref() != Some(&file_statuses)
+            && !self
+                .file_statuses(cx)
+                .is_some_and(|current| Arc::ptr_eq(&current, &file_statuses))
         {
             let commit_view = cx.weak_entity();
             self.editor.update(cx, |editor, cx| {

@@ -9,8 +9,8 @@ use collections::HashMap;
 
 use fs::Fs;
 use gpui::{
-    Action, AnyElement, Entity, EventEmitter, Focusable, Font, Pixels, Subscription, WeakEntity,
-    actions, canvas, prelude::*,
+    Action, AnyElement, Entity, EntityId, EventEmitter, Focusable, Font, Pixels, Subscription,
+    WeakEntity, actions, canvas, prelude::*,
 };
 
 use language::{
@@ -689,7 +689,7 @@ pub struct SplittableEditor {
     whitespace_diff_override: Option<WhitespaceDiffMode>,
     /// Diffs this view needs the override applied to while they have no
     /// excerpts, and so are not yet in either multibuffer.
-    unexcerpted_diffs: Vec<WeakEntity<BufferDiff>>,
+    unexcerpted_diffs: HashMap<EntityId, WeakEntity<BufferDiff>>,
     /// Lets [`ToggleWhitespaceDiffModeMenu`] open the menu wherever this
     /// view's [`DiffStyleControls`] are drawn, since a populated diff's
     /// editor keeps Tab for indentation.
@@ -864,7 +864,7 @@ impl SplittableEditor {
             lhs: None,
             whitespace_diff_override: None,
             whitespace_diff_mode_menu: PopoverMenuHandle::default(),
-            unexcerpted_diffs: Vec::new(),
+            unexcerpted_diffs: HashMap::default(),
             workspace: workspace.downgrade(),
             split_state,
             searched_side: None,
@@ -1234,8 +1234,8 @@ impl SplittableEditor {
             });
         }
         self.unexcerpted_diffs
-            .retain(|diff| diff.upgrade().is_some());
-        for diff in self.unexcerpted_diffs.clone() {
+            .retain(|_, diff| diff.upgrade().is_some());
+        for diff in self.unexcerpted_diffs.values().cloned().collect::<Vec<_>>() {
             if let Some(diff) = diff.upgrade() {
                 self.apply_whitespace_override(&diff, cx);
             }
@@ -1253,15 +1253,11 @@ impl SplittableEditor {
     ) {
         if self
             .unexcerpted_diffs
-            .iter()
-            .any(|tracked| tracked.entity_id() == diff.entity_id())
+            .insert(diff.entity_id(), diff.downgrade())
+            .is_none()
         {
-            return;
+            self.apply_whitespace_override(diff, cx);
         }
-        self.unexcerpted_diffs
-            .retain(|tracked| tracked.upgrade().is_some());
-        self.unexcerpted_diffs.push(diff.downgrade());
-        self.apply_whitespace_override(diff, cx);
     }
 
     /// Stops applying the view's whitespace mode to a diff it no longer shows.
@@ -1270,9 +1266,7 @@ impl SplittableEditor {
         diff: &Entity<BufferDiff>,
         cx: &mut Context<Self>,
     ) {
-        self.unexcerpted_diffs.retain(|tracked| {
-            tracked.upgrade().is_some() && tracked.entity_id() != diff.entity_id()
-        });
+        self.unexcerpted_diffs.remove(&diff.entity_id());
         let viewer = cx.weak_entity().into();
         diff.update(cx, |diff, cx| {
             diff.set_viewer_whitespace_override(viewer, None, cx);
