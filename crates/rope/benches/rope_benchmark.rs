@@ -280,6 +280,19 @@ fn rope_benchmarks(c: &mut Criterion) {
         });
     }
     group.finish();
+
+    let to_string_sizes = [4 * KB, 64 * KB, 1024 * KB + 64];
+    let mut group = c.benchmark_group("to_string");
+    for size in &to_string_sizes {
+        let mut rng = StdRng::seed_from_u64(SEED);
+        let rope = generate_random_rope(&mut rng, *size);
+
+        group.throughput(Throughput::Bytes(rope.len() as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(size), &rope, |bencher, rope| {
+            bencher.iter(|| black_box(rope).to_string());
+        });
+    }
+    group.finish();
 }
 
 criterion_group!(benches, rope_benchmarks);

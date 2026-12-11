@@ -2185,7 +2185,13 @@ impl BufferSnapshot {
     }
 
     pub fn text_with_line_endings(&self) -> String {
-        chunks_with_line_ending(&self.visible_text, self.line_ending).collect()
+        let line_ending_overhead = match self.line_ending {
+            LineEnding::Unix => 0,
+            LineEnding::Windows => self.visible_text.max_point().row as usize,
+        };
+        let mut text = String::with_capacity(self.visible_text.len() + line_ending_overhead);
+        text.extend(chunks_with_line_ending(&self.visible_text, self.line_ending));
+        text
     }
 
     pub fn line_ending(&self) -> LineEnding {
