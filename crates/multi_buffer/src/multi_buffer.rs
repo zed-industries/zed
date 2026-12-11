@@ -12,7 +12,7 @@ use anchor::{AnchorSeekTarget, ExcerptAnchor};
 use anyhow::{Result, anyhow};
 use buffer_diff::{
     BufferDiff, BufferDiffEvent, BufferDiffSnapshot, DiffChanged, DiffHunkSecondaryStatus,
-    DiffHunkStatus, DiffHunkStatusKind,
+    DiffHunkStatus, DiffHunkStatusKind, WhitespaceDiffFilter,
 };
 use clock::ReplicaId;
 use collections::{BTreeMap, Bound, HashMap, HashSet, IndexSet};
@@ -517,14 +517,14 @@ impl DiffState {
     fn snapshot(
         &self,
         buffer_id: BufferId,
-        use_whitespace_diff_mode: bool,
+        whitespace_diff_filter: WhitespaceDiffFilter,
         cx: &App,
     ) -> DiffStateSnapshot {
         DiffStateSnapshot {
             buffer_id,
             diff: self.diff.read(cx).snapshot(cx),
             main_buffer: self.main_buffer.as_ref().map(|b| b.read(cx).snapshot()),
-            use_whitespace_diff_mode,
+            whitespace_diff_filter,
         }
     }
 }
@@ -534,7 +534,7 @@ struct DiffStateSnapshot {
     buffer_id: BufferId,
     diff: BufferDiffSnapshot,
     main_buffer: Option<language::BufferSnapshot>,
-    use_whitespace_diff_mode: bool,
+    whitespace_diff_filter: WhitespaceDiffFilter,
 }
 
 impl std::ops::Deref for DiffStateSnapshot {
@@ -570,7 +570,7 @@ impl sum_tree::Item for DiffStateSnapshot {
     fn summary(&self, _cx: ()) -> DiffStateSummary {
         let (added_rows, removed_rows) = self
             .diff
-            .changed_row_counts_for_whitespace(self.use_whitespace_diff_mode);
+            .changed_row_counts_for_whitespace_filter(self.whitespace_diff_filter);
         DiffStateSummary {
             max_buffer_id: Some(self.buffer_id),
             added_rows,
@@ -803,7 +803,7 @@ pub struct MultiBufferSnapshot {
     all_diff_hunks_expanded: bool,
     show_deleted_hunks: bool,
     use_extended_diff_range: bool,
-    use_whitespace_diff_mode: bool,
+    whitespace_diff_filter: WhitespaceDiffFilter,
     show_headers: bool,
 }
 
@@ -1937,6 +1937,14 @@ impl MultiBuffer {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.sync_mut(cx);
         let removed_buffer_ids = std::mem::take(&mut self.buffers).into_keys().collect();
+        for diff in self
+            .diffs
+            .values()
+            .map(|state| state.diff.clone())
+            .collect::<Vec<_>>()
+        {
+            self.sync_whitespace_override(&diff, WhitespaceDiffFilter::Disabled, cx);
+        }
         self.diffs.clear();
         let MultiBufferSnapshot {
             excerpts,
@@ -1950,7 +1958,7 @@ impl MultiBuffer {
             all_diff_hunks_expanded: _,
             show_deleted_hunks: _,
             use_extended_diff_range: _,
-            use_whitespace_diff_mode: _,
+            whitespace_diff_filter: _,
             show_headers: _,
             path_keys: _,
             buffers,
@@ -2139,12 +2147,12 @@ impl MultiBuffer {
         let Some(path) = snapshot.path_for_buffer(buffer_id).cloned() else {
             return;
         };
-        let use_whitespace_diff_mode = self.snapshot.borrow().use_whitespace_diff_mode;
+        let whitespace_diff_filter = self.snapshot.borrow().whitespace_diff_filter;
         let new_diff = DiffStateSnapshot {
             buffer_id,
             diff: diff.snapshot(cx),
             main_buffer: None,
-            use_whitespace_diff_mode,
+            whitespace_diff_filter,
         };
         let snapshot = self.snapshot.get_mut();
         let base_text_changed = find_diff_state(&snapshot.diffs, buffer_id)
@@ -2190,12 +2198,12 @@ impl MultiBuffer {
 
         let main_buffer_snapshot = main_buffer.read(cx).snapshot();
         let diff = diff.read(cx);
-        let use_whitespace_diff_mode = self.snapshot.borrow().use_whitespace_diff_mode;
+        let whitespace_diff_filter = self.snapshot.borrow().whitespace_diff_filter;
         let new_diff = DiffStateSnapshot {
             buffer_id: base_text_buffer_id,
             diff: diff.snapshot(cx),
             main_buffer: Some(main_buffer_snapshot),
-            use_whitespace_diff_mode,
+            whitespace_diff_filter,
         };
         let snapshot = self.snapshot.get_mut();
         snapshot.diffs.insert_or_replace(new_diff, ());
@@ -2369,7 +2377,10 @@ impl MultiBuffer {
             Some(text::Anchor::min_max_range_for_buffer(buffer_id)),
             cx,
         );
-        self.diffs.insert(buffer_id, DiffState::new(diff, cx));
+        self.diffs
+            .insert(buffer_id, DiffState::new(diff.clone(), cx));
+        let filter = self.whitespace_diff_filter();
+        self.sync_whitespace_override(&diff, filter, cx);
     }
 
     pub fn add_inverted_diff(
@@ -2390,8 +2401,10 @@ impl MultiBuffer {
         );
         self.diffs.insert(
             base_text_buffer_id,
-            DiffState::new_inverted(diff, main_buffer, cx),
+            DiffState::new_inverted(diff.clone(), main_buffer, cx),
         );
+        let filter = self.whitespace_diff_filter();
+        self.sync_whitespace_override(&diff, filter, cx);
     }
 
     pub fn diff_for(&self, buffer_id: BufferId) -> Option<Entity<BufferDiff>> {
@@ -2448,26 +2461,34 @@ impl MultiBuffer {
         self.snapshot.get_mut().use_extended_diff_range = use_extended;
     }
 
-    pub fn use_whitespace_diff_mode(&self) -> bool {
-        self.snapshot.borrow().use_whitespace_diff_mode
+    pub fn whitespace_diff_filter(&self) -> WhitespaceDiffFilter {
+        self.snapshot.borrow().whitespace_diff_filter
     }
 
-    pub fn set_use_whitespace_diff_mode(
+    pub fn set_whitespace_diff_filter(
         &mut self,
-        use_whitespace_diff_mode: bool,
+        whitespace_diff_filter: WhitespaceDiffFilter,
         cx: &mut Context<Self>,
     ) {
-        if self.snapshot.borrow().use_whitespace_diff_mode == use_whitespace_diff_mode {
+        if self.snapshot.borrow().whitespace_diff_filter == whitespace_diff_filter {
             return;
         }
+        for diff in self
+            .diffs
+            .values()
+            .map(|state| state.diff.clone())
+            .collect::<Vec<_>>()
+        {
+            self.sync_whitespace_override(&diff, whitespace_diff_filter, cx);
+        }
         let snapshot = self.sync_mut(cx);
-        snapshot.use_whitespace_diff_mode = use_whitespace_diff_mode;
+        snapshot.whitespace_diff_filter = whitespace_diff_filter;
         let updated_diffs = snapshot
             .diffs
             .iter()
             .map(|entry| {
                 let mut entry = entry.clone();
-                entry.use_whitespace_diff_mode = use_whitespace_diff_mode;
+                entry.whitespace_diff_filter = whitespace_diff_filter;
                 entry
             })
             .collect::<Vec<_>>();
@@ -2494,6 +2515,38 @@ impl MultiBuffer {
             source: BufferEditSource::User,
         });
     }
+
+    /// Releases the whitespace mode this view requested of a removed buffer's
+    /// diff, so the diff stops computing a mode only this view wanted.
+    fn release_diff(state: Option<DiffState>, cx: &mut Context<Self>) {
+        let Some(state) = state else {
+            return;
+        };
+        let diff = state.diff.clone();
+        // Dropping the state unsubscribes this view before the release emits.
+        drop(state);
+        let viewer = cx.weak_entity().into();
+        diff.update(cx, |diff, cx| {
+            diff.set_viewer_whitespace_override(viewer, None, cx);
+        });
+    }
+
+    fn sync_whitespace_override(
+        &self,
+        diff: &Entity<BufferDiff>,
+        filter: WhitespaceDiffFilter,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = match filter {
+            WhitespaceDiffFilter::Override(mode) => Some(mode),
+            WhitespaceDiffFilter::Disabled | WhitespaceDiffFilter::FollowSettings => None,
+        };
+        let viewer = cx.weak_entity().into();
+        diff.update(cx, |diff, cx| {
+            diff.set_viewer_whitespace_override(viewer, mode, cx);
+        });
+    }
+
     pub fn single_hunk_is_expanded(&self, range: Range<Anchor>, cx: &App) -> bool {
         let snapshot = self.read(cx);
         let mut cursor = snapshot.diff_transforms.cursor::<MultiBufferOffset>(());
@@ -2679,7 +2732,7 @@ impl MultiBuffer {
             all_diff_hunks_expanded: _,
             show_deleted_hunks: _,
             use_extended_diff_range: _,
-            use_whitespace_diff_mode,
+            whitespace_diff_filter,
             show_headers: _,
         } = snapshot;
 
@@ -2702,9 +2755,11 @@ impl MultiBuffer {
                     if diffs_to_add.capacity() == 0 {
                         diffs_to_add.reserve(changed_buffer_ids.len());
                     }
-                    diffs_to_add.push(sum_tree::Edit::Insert(
-                        diff.snapshot(*id, *use_whitespace_diff_mode, cx),
-                    ));
+                    diffs_to_add.push(sum_tree::Edit::Insert(diff.snapshot(
+                        *id,
+                        *whitespace_diff_filter,
+                        cx,
+                    )));
                 }
             }
             buffer_diff.edit(diffs_to_add, ());
@@ -3025,10 +3080,10 @@ impl MultiBuffer {
                 let edit_buffer_end = edit_buffer_end.min(excerpt_buffer_end);
 
                 if let Some(main_buffer) = &diff.main_buffer {
-                    for hunk in diff.hunks_intersecting_base_text_range_for_whitespace(
+                    for hunk in diff.hunks_intersecting_base_text_range_for_whitespace_filter(
                         edit_buffer_start..edit_buffer_end,
                         main_buffer,
-                        snapshot.use_whitespace_diff_mode,
+                        snapshot.whitespace_diff_filter,
                     ) {
                         did_expand_hunks = true;
                         let hunk_buffer_range = hunk.diff_base_byte_range.clone();
@@ -3061,10 +3116,10 @@ impl MultiBuffer {
                 } else {
                     let edit_anchor_range = buffer_snapshot.anchor_before(edit_buffer_start)
                         ..buffer_snapshot.anchor_after(edit_buffer_end);
-                    for hunk in diff.hunks_intersecting_range_for_whitespace(
+                    for hunk in diff.hunks_intersecting_range_for_whitespace_filter(
                         edit_anchor_range,
                         buffer_snapshot,
-                        snapshot.use_whitespace_diff_mode,
+                        snapshot.whitespace_diff_filter,
                     ) {
                         if hunk.is_created_file() && !all_diff_hunks_expanded {
                             continue;
@@ -3648,10 +3703,10 @@ impl MultiBufferSnapshot {
                 let buffer_start = buffer.point_to_offset(buffer_range.start);
                 let buffer_end = buffer.point_to_offset(buffer_range.end);
                 itertools::Either::Left(
-                    diff.hunks_intersecting_base_text_range_for_whitespace(
+                    diff.hunks_intersecting_base_text_range_for_whitespace_filter(
                         buffer_start..buffer_end,
                         main_buffer,
-                        self.use_whitespace_diff_mode,
+                        self.whitespace_diff_filter,
                     )
                     .map(move |hunk| (hunk, buffer, true)),
                 )
@@ -3659,10 +3714,10 @@ impl MultiBufferSnapshot {
                 let buffer_start = buffer.anchor_before(buffer_range.start);
                 let buffer_end = buffer.anchor_after(buffer_range.end);
                 itertools::Either::Right(
-                    diff.hunks_intersecting_range_for_whitespace(
+                    diff.hunks_intersecting_range_for_whitespace_filter(
                         buffer_start..buffer_end,
                         buffer,
-                        self.use_whitespace_diff_mode,
+                        self.whitespace_diff_filter,
                     )
                     .map(move |hunk| (hunk, buffer, false)),
                 )
@@ -4203,10 +4258,10 @@ impl MultiBufferSnapshot {
 
         if let Some(diff) = self.diff_state(excerpt.buffer_id) {
             if let Some(main_buffer) = &diff.main_buffer {
-                for hunk in diff.hunks_intersecting_base_text_range_rev_for_whitespace(
+                for hunk in diff.hunks_intersecting_base_text_range_rev_for_whitespace_filter(
                     excerpt_start..excerpt_end,
                     main_buffer,
-                    self.use_whitespace_diff_mode,
+                    self.whitespace_diff_filter,
                 ) {
                     if hunk.diff_base_byte_range.end >= current_position {
                         continue;
@@ -4218,10 +4273,10 @@ impl MultiBufferSnapshot {
                 }
             } else {
                 let excerpt_end = buffer.anchor_before(excerpt_end.min(current_position));
-                for hunk in diff.hunks_intersecting_range_rev_for_whitespace(
+                for hunk in diff.hunks_intersecting_range_rev_for_whitespace_filter(
                     excerpt.range.context.start..excerpt_end,
                     buffer,
-                    self.use_whitespace_diff_mode,
+                    self.whitespace_diff_filter,
                 ) {
                     let hunk_end = hunk.buffer_range.end.to_offset(buffer);
                     if hunk_end >= current_position {
@@ -4244,10 +4299,10 @@ impl MultiBufferSnapshot {
             };
             if let Some(main_buffer) = &diff.main_buffer {
                 let Some(hunk) = diff
-                    .hunks_intersecting_base_text_range_rev_for_whitespace(
+                    .hunks_intersecting_base_text_range_rev_for_whitespace_filter(
                         excerpt.range.context.to_offset(buffer),
                         main_buffer,
-                        self.use_whitespace_diff_mode,
+                        self.whitespace_diff_filter,
                     )
                     .next()
                 else {
@@ -4258,10 +4313,10 @@ impl MultiBufferSnapshot {
                 return Some(MultiBufferRow(start.row));
             } else {
                 let Some(hunk) = diff
-                    .hunks_intersecting_range_rev_for_whitespace(
+                    .hunks_intersecting_range_rev_for_whitespace_filter(
                         excerpt.range.context.clone(),
                         buffer,
-                        self.use_whitespace_diff_mode,
+                        self.whitespace_diff_filter,
                     )
                     .next()
                 else {
@@ -4274,14 +4329,14 @@ impl MultiBufferSnapshot {
         }
     }
 
-    pub fn use_whitespace_diff_mode(&self) -> bool {
-        self.use_whitespace_diff_mode
+    pub fn whitespace_diff_filter(&self) -> WhitespaceDiffFilter {
+        self.whitespace_diff_filter
     }
 
     pub fn has_diff_hunks(&self) -> bool {
         self.diffs
             .iter()
-            .any(|diff| !diff.is_empty_for_whitespace(self.use_whitespace_diff_mode))
+            .any(|diff| !diff.is_empty_for_whitespace_filter(self.whitespace_diff_filter))
     }
 
     pub fn is_inside_word<T: ToOffset>(

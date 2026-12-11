@@ -4,11 +4,11 @@ use crate::{
     git_panel_settings::GitPanelSettings,
 };
 use anyhow::Result;
-use buffer_diff::BufferDiff;
+use buffer_diff::{BufferDiff, WhitespaceDiffFilter};
 use collections::{HashMap, HashSet};
 use editor::{
-    DiffStyleControls, EditorEvent, EditorSettings, SelectionEffects, SplittableEditor,
-    actions::GoToHunk, multibuffer_context_lines, scroll::Autoscroll,
+    EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, actions::GoToHunk,
+    multibuffer_context_lines, scroll::Autoscroll,
 };
 use futures::{FutureExt as _, StreamExt as _, stream};
 use futures_lite::future::yield_now;
@@ -183,15 +183,23 @@ impl DiffMultibuffer {
         }
     }
 
+    fn whitespace_diff_filter(&self, cx: &App) -> WhitespaceDiffFilter {
+        self.editor.read(cx).whitespace_diff_filter()
+    }
+
     pub(crate) fn has_hidden_whitespace_changes(&self, cx: &App) -> bool {
+        let filter = self.whitespace_diff_filter(cx);
         self.multibuffer.read(cx).is_empty()
             && self.buffer_subscriptions.values().any(|subscription| {
                 let snapshot = subscription._diff.read(cx).snapshot(cx);
-                !snapshot.is_empty() && snapshot.is_empty_for_whitespace(true)
+                !snapshot.is_empty() && snapshot.is_empty_for_whitespace_filter(filter)
             })
     }
 
     pub(crate) fn is_whitespace_filtering_active(&self, cx: &App) -> bool {
+        if let WhitespaceDiffFilter::Override(mode) = self.whitespace_diff_filter(cx) {
+            return mode != WhitespaceDiffMode::None;
+        }
         let settings = if let Some(subscription) = self.buffer_subscriptions.values().next() {
             let buffer = subscription.display_buffer.read(cx);
             let language_name = buffer.language().map(|language| language.name());
@@ -201,7 +209,11 @@ impl DiffMultibuffer {
         };
         settings.whitespace_diff_mode != WhitespaceDiffMode::None
             || self.buffer_subscriptions.values().any(|subscription| {
-                subscription._diff.read(cx).snapshot(cx).whitespace_diff_mode()
+                subscription
+                    ._diff
+                    .read(cx)
+                    .snapshot(cx)
+                    .whitespace_diff_mode()
                     != WhitespaceDiffMode::None
             })
     }
@@ -363,14 +375,22 @@ impl DiffMultibuffer {
         // by the hunk buttons (on either side of a split) and the keyboard.
         // For staging, dirty buffers are saved first, exactly as they are when
         // staging from the uncommitted diff or a normal editor.
-        editor.update(cx, |editor, cx| {
-            editor.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
+        let task = editor.update(cx, |editor, cx| {
+            editor.stage_or_unstage_diff_hunks(stage, ranges, window, cx)
         });
-        if move_to_next {
-            editor
-                .focus_handle(cx)
-                .dispatch_action(&GoToHunk, window, cx);
-        }
+        cx.spawn_in(window, async move |_, cx| {
+            // A refused stage leaves the hunk as it was, so the cursor stays on it.
+            task.await?;
+            if move_to_next {
+                editor.update_in(cx, |editor, window, cx| {
+                    editor
+                        .focus_handle(cx)
+                        .dispatch_action(&GoToHunk, window, cx);
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     pub(crate) fn restore_selected_hunks(
@@ -451,6 +471,9 @@ impl DiffMultibuffer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<BufferId> {
+        self.editor.update(cx, |editor, cx| {
+            editor.track_diff_for_whitespace_override(&diff, cx);
+        });
         let diff_subscription = cx.subscribe_in(&diff, window, {
             let repo_path = repo_path.clone();
             let path_key = path_key.clone();
@@ -514,10 +537,10 @@ impl DiffMultibuffer {
 
         let excerpt_ranges = {
             let mut diff_hunk_ranges: Vec<std::ops::Range<language::Point>> = diff_snapshot
-                .hunks_intersecting_range_for_whitespace(
+                .hunks_intersecting_range_for_whitespace_filter(
                     Anchor::min_max_range_for_buffer(snapshot.remote_id()),
                     &snapshot,
-                    true,
+                    self.whitespace_diff_filter(cx),
                 )
                 .map(|diff_hunk| diff_hunk.buffer_range.to_point(&snapshot))
                 .collect();
@@ -923,6 +946,7 @@ impl Render for DiffMultibuffer {
         let is_empty = self.multibuffer.read(cx).is_empty();
         let is_loading = self.branch_diff.read(cx).is_tree_base_loading() || !self._task.is_ready();
         let empty_label = self.empty_label.clone();
+        let editor = self.editor.clone();
 
         div()
             .track_focus(&self.focus_handle)
@@ -966,18 +990,19 @@ impl Render for DiffMultibuffer {
                         .gap_1()
                         .child(h_flex().justify_around().child(Label::new(empty_message)))
                         .when(has_hidden_whitespace_changes, |el| {
-                            el.child(
-                                h_flex().justify_around().child(
-                                    Button::new("show-all-changes", "Show All Changes").on_click(
-                                        |_, _, cx| {
-                                            DiffStyleControls::set_whitespace_diff_mode(
+                            el.child(h_flex().justify_around().child(
+                                Button::new("show-all-changes", "Show All Changes").on_click({
+                                    let editor = editor.clone();
+                                    move |_, _, cx| {
+                                        editor.update(cx, |editor, cx| {
+                                            editor.set_whitespace_diff_mode(
                                                 WhitespaceDiffMode::None,
                                                 cx,
                                             );
-                                        },
-                                    ),
-                                ),
-                            )
+                                        });
+                                    }
+                                }),
+                            ))
                         })
                         .when(!has_hidden_whitespace_changes, |el| {
                             el.map(|el| match remote_button {

@@ -24,7 +24,7 @@ pub mod trusted_worktrees;
 pub mod worktree_store;
 
 mod environment;
-use buffer_diff::{BufferDiff, DiffHunkSelection};
+use buffer_diff::{BufferDiff, DiffHunkSelection, WhitespaceDiffFilter};
 use context_server_store::ContextServerStore;
 pub use environment::ProjectEnvironmentEvent;
 use git::repository::get_git_committer;
@@ -3466,7 +3466,7 @@ impl Project {
                 .map(|buffer_range| DiffHunkSelection {
                     buffer_range,
                     diff_base_byte_range: 0..0,
-                    use_whitespace_diff_mode: false,
+                    whitespace_diff_filter: WhitespaceDiffFilter::Disabled,
                 })
                 .collect(),
             cx,
@@ -3506,7 +3506,7 @@ impl Project {
                 .map(|buffer_range| DiffHunkSelection {
                     buffer_range,
                     diff_base_byte_range: 0..0,
-                    use_whitespace_diff_mode: false,
+                    whitespace_diff_filter: WhitespaceDiffFilter::Disabled,
                 })
                 .collect(),
             cx,
@@ -3549,7 +3549,7 @@ impl Project {
                 .map(|buffer_range| DiffHunkSelection {
                     buffer_range,
                     diff_base_byte_range: 0..0,
-                    use_whitespace_diff_mode: false,
+                    whitespace_diff_filter: WhitespaceDiffFilter::Disabled,
                 })
                 .collect(),
             cx,

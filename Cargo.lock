@@ -2514,6 +2514,7 @@ dependencies = [
 name = "buffer_diff"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "clock",
  "ctor",
  "gpui",

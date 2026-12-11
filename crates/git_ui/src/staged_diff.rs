@@ -64,12 +64,14 @@ impl DiffHunkRenderer for StagedDiffHunkRenderer {
                         let editor = editor.clone();
                         move |_event, window, cx| {
                             editor.update(cx, |editor, cx| {
-                                editor.stage_or_unstage_diff_hunks(
-                                    false,
-                                    vec![hunk_range.clone()],
-                                    window,
-                                    cx,
-                                );
+                                editor
+                                    .stage_or_unstage_diff_hunks(
+                                        false,
+                                        vec![hunk_range.clone()],
+                                        window,
+                                        cx,
+                                    )
+                                    .detach_and_log_err(cx);
                             });
                         }
                     }),

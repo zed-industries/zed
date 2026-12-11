@@ -5,7 +5,9 @@ use ::git::{
     Oid, Restore, blame::BlameEntry, commit::ParsedCommitMessage, repository::RepoPath,
     status::FileStatus,
 };
-use buffer_diff::{BufferDiff, DiffHunkSelection, DiffHunkStatus, DiffHunkStatusKind};
+use buffer_diff::{
+    BufferDiff, DiffHunkSelection, DiffHunkStatus, DiffHunkStatusKind, WhitespaceDiffFilter,
+};
 use project::git_store::Repository;
 
 #[derive(Clone)]
@@ -20,19 +22,19 @@ struct ResolvedDiffHunks {
     diff: Entity<BufferDiff>,
     buffer: Option<Entity<Buffer>>,
     hunks: Vec<ResolvedDiffHunk>,
-    use_whitespace_diff_mode: bool,
+    whitespace_diff_filter: WhitespaceDiffFilter,
 }
 
 fn diff_hunk_selections(
     hunks: &[ResolvedDiffHunk],
-    use_whitespace_diff_mode: bool,
+    whitespace_diff_filter: WhitespaceDiffFilter,
 ) -> Vec<DiffHunkSelection> {
     hunks
         .iter()
         .map(|hunk| DiffHunkSelection {
             buffer_range: hunk.buffer_range.clone(),
             diff_base_byte_range: hunk.diff_base_byte_range.clone(),
-            use_whitespace_diff_mode,
+            whitespace_diff_filter,
         })
         .collect()
 }
@@ -286,7 +288,7 @@ impl Editor {
         cx: &App,
     ) -> Vec<ResolvedDiffHunks> {
         let multibuffer = self.buffer().read(cx);
-        let use_whitespace_diff_mode = multibuffer.use_whitespace_diff_mode();
+        let whitespace_diff_filter = multibuffer.whitespace_diff_filter();
         let chunk_by = hunks.into_iter().chunk_by(|hunk| hunk.buffer_id);
         let mut resolved = Vec::new();
 
@@ -315,10 +317,10 @@ impl Editor {
                     let diff_base_byte_range =
                         hunk.diff_base_byte_range.start.0..hunk.diff_base_byte_range.end.0;
                     let Some(hunk) = diff_snapshot
-                        .hunks_intersecting_base_text_range_for_whitespace(
+                        .hunks_intersecting_base_text_range_for_whitespace_filter(
                             diff_base_byte_range.clone(),
                             diff_snapshot.buffer_snapshot(),
-                            use_whitespace_diff_mode,
+                            whitespace_diff_filter,
                         )
                         .find(|hunk| hunk.diff_base_byte_range == diff_base_byte_range)
                     else {
@@ -347,7 +349,7 @@ impl Editor {
                     diff,
                     buffer,
                     hunks: resolved_hunks,
-                    use_whitespace_diff_mode,
+                    whitespace_diff_filter,
                 });
             }
         }
@@ -1702,11 +1704,15 @@ impl Editor {
                     .iter()
                     .any(|hunk| hunk.status.has_secondary_hunk())
             };
-            let selections = diff_hunk_selections(&hunks.hunks, hunks.use_whitespace_diff_mode);
+            let selections = diff_hunk_selections(&hunks.hunks, hunks.whitespace_diff_filter);
             if stage {
-                operations.stage(hunks.diff, hunks.buffer, selections, cx);
+                operations
+                    .stage(hunks.diff, hunks.buffer, selections, cx)
+                    .log_err();
             } else {
-                operations.unstage(hunks.diff, hunks.buffer, selections, cx);
+                operations
+                    .unstage(hunks.diff, hunks.buffer, selections, cx)
+                    .log_err();
             }
         }
     }
@@ -1717,20 +1723,19 @@ impl Editor {
         hunks: Vec<MultiBufferDiffHunk>,
         _window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<()> {
         let hunks = self.resolve_diff_hunks(hunks, cx);
         if hunks.is_empty() {
-            return;
+            return Ok(());
         }
         if let Some(target) = self.diff_hunk_action_target.clone() {
-            target
+            return target
                 .update(cx, |editor, cx| {
-                    editor.stage_or_unstage_resolved_diff_hunks(stage, hunks, cx);
+                    editor.stage_or_unstage_resolved_diff_hunks(stage, hunks, cx)
                 })
-                .log_err();
-            return;
+                .and_then(|result| result);
         }
-        self.stage_or_unstage_resolved_diff_hunks(stage, hunks, cx);
+        self.stage_or_unstage_resolved_diff_hunks(stage, hunks, cx)
     }
 
     fn stage_or_unstage_resolved_diff_hunks(
@@ -1738,7 +1743,8 @@ impl Editor {
         stage: bool,
         hunks: Vec<ResolvedDiffHunks>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<()> {
+        let mut first_error = None;
         for hunks in hunks {
             let Some(operations) = hunks.diff.read(cx).operations() else {
                 continue;
@@ -1748,13 +1754,17 @@ impl Editor {
             {
                 continue;
             }
-            let selections = diff_hunk_selections(&hunks.hunks, hunks.use_whitespace_diff_mode);
-            if stage {
-                operations.stage(hunks.diff, hunks.buffer, selections, cx);
+            let selections = diff_hunk_selections(&hunks.hunks, hunks.whitespace_diff_filter);
+            let result = if stage {
+                operations.stage(hunks.diff, hunks.buffer, selections, cx)
             } else {
-                operations.unstage(hunks.diff, hunks.buffer, selections, cx);
+                operations.unstage(hunks.diff, hunks.buffer, selections, cx)
+            };
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
             }
         }
+        first_error.map_or(Ok(()), Err)
     }
 
     pub fn apply_restore(
@@ -1799,8 +1809,10 @@ impl Editor {
                 continue;
             }
             if operations.supports_unstaging() {
-                let selections = diff_hunk_selections(&hunks.hunks, hunks.use_whitespace_diff_mode);
-                operations.unstage(hunks.diff.clone(), hunks.buffer.clone(), selections, cx);
+                let selections = diff_hunk_selections(&hunks.hunks, hunks.whitespace_diff_filter);
+                operations
+                    .unstage(hunks.diff.clone(), hunks.buffer.clone(), selections, cx)
+                    .log_err();
             }
             restorable_hunks.push(hunks);
         }
@@ -2114,17 +2126,16 @@ impl Editor {
         ranges: Vec<Range<Anchor>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Result<()>> {
         let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;
             this.update_in(cx, |this, window, cx| {
                 let snapshot = this.buffer.read(cx).snapshot(cx);
                 let hunks = this.diff_hunks_in_ranges(&ranges, &snapshot).collect();
-                this.apply_stage_or_unstage(stage, hunks, window, cx);
-            })
+                this.apply_stage_or_unstage(stage, hunks, window, cx)
+            })?
         })
-        .detach_and_log_err(cx);
     }
 
     fn toggle_diff_hunks_in_ranges(
@@ -2231,30 +2242,35 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let ranges = self.selections.disjoint_anchor_ranges().collect::<Vec<_>>();
+        let move_to_next = ranges.iter().all(|range| range.start == range.end);
+        let task = self.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
 
-        if ranges.iter().any(|range| range.start != range.end) {
-            self.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
-            return;
-        }
+        cx.spawn_in(window, async move |this, cx| {
+            // A refused stage leaves the hunk as it was, so the cursor stays on it.
+            task.await?;
+            if move_to_next {
+                this.update_in(cx, |this, window, cx| {
+                    let all_diff_hunks_expanded = this.buffer().read(cx).all_diff_hunks_expanded();
+                    let wrap_around = !all_diff_hunks_expanded;
+                    let snapshot = this.snapshot(window, cx);
+                    let position = this
+                        .selections
+                        .newest::<Point>(&snapshot.display_snapshot)
+                        .head();
 
-        self.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
-
-        let all_diff_hunks_expanded = self.buffer().read(cx).all_diff_hunks_expanded();
-        let wrap_around = !all_diff_hunks_expanded;
-        let snapshot = self.snapshot(window, cx);
-        let position = self
-            .selections
-            .newest::<Point>(&snapshot.display_snapshot)
-            .head();
-
-        self.go_to_hunk_before_or_after_position(
-            &snapshot,
-            position,
-            Direction::Next,
-            wrap_around,
-            window,
-            cx,
-        );
+                    this.go_to_hunk_before_or_after_position(
+                        &snapshot,
+                        position,
+                        Direction::Next,
+                        wrap_around,
+                        window,
+                        cx,
+                    );
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn open_git_blame_commit_internal(
@@ -2882,11 +2898,18 @@ impl Editor {
                 return Some((buffer, buffer_range.start.row..buffer_range.end.row));
             };
 
+            let filter = multi_buffer.whitespace_diff_filter();
             let buffer_diff_snapshot = buffer_diff.read(cx).snapshot(cx);
-            let start = buffer_diff_snapshot
-                .buffer_point_to_base_text_point(buffer_range.start, &buffer_snapshot);
-            let end = buffer_diff_snapshot
-                .buffer_point_to_base_text_point(buffer_range.end, &buffer_snapshot);
+            let start = buffer_diff_snapshot.buffer_point_to_base_text_point_for_whitespace_filter(
+                buffer_range.start,
+                &buffer_snapshot,
+                filter,
+            );
+            let end = buffer_diff_snapshot.buffer_point_to_base_text_point_for_whitespace_filter(
+                buffer_range.end,
+                &buffer_snapshot,
+                filter,
+            );
 
             Some((buffer, start.row..end.row))
         });
@@ -3099,12 +3122,14 @@ pub fn render_diff_hunk_controls(
                         let editor = editor.clone();
                         move |_event, window, cx| {
                             editor.update(cx, |editor, cx| {
-                                editor.stage_or_unstage_diff_hunks(
-                                    true,
-                                    vec![hunk_range.start..hunk_range.start],
-                                    window,
-                                    cx,
-                                );
+                                editor
+                                    .stage_or_unstage_diff_hunks(
+                                        true,
+                                        vec![hunk_range.start..hunk_range.start],
+                                        window,
+                                        cx,
+                                    )
+                                    .detach_and_log_err(cx);
                             });
                         }
                     })
@@ -3127,12 +3152,14 @@ pub fn render_diff_hunk_controls(
                         let editor = editor.clone();
                         move |_event, window, cx| {
                             editor.update(cx, |editor, cx| {
-                                editor.stage_or_unstage_diff_hunks(
-                                    false,
-                                    vec![hunk_range.start..hunk_range.start],
-                                    window,
-                                    cx,
-                                );
+                                editor
+                                    .stage_or_unstage_diff_hunks(
+                                        false,
+                                        vec![hunk_range.start..hunk_range.start],
+                                        window,
+                                        cx,
+                                    )
+                                    .detach_and_log_err(cx);
                             });
                         }
                     })

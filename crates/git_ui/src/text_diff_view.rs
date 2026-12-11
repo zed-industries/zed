@@ -11,7 +11,9 @@ use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, Render, Task, Window,
 };
-use language::{self, Buffer, Capability, OffsetRangeExt, Point, language_settings::LanguageSettings};
+use language::{
+    self, Buffer, Capability, OffsetRangeExt, Point, language_settings::LanguageSettings,
+};
 use project::{Project, ProjectPath};
 use settings::{Settings, SettingsStore};
 use std::{
@@ -217,8 +219,10 @@ impl TextDiffView {
             let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
             (settings.whitespace_diff_mode, settings.word_diff_enabled)
         };
-        let last_settings =
-            std::rc::Rc::new(std::cell::Cell::new((last_whitespace_diff_mode, last_word_diff_enabled)));
+        let last_settings = std::rc::Rc::new(std::cell::Cell::new((
+            last_whitespace_diff_mode,
+            last_word_diff_enabled,
+        )));
         cx.observe_global::<SettingsStore>({
             let source_buffer = source_buffer.clone();
             move |_, cx| {

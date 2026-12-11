@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result};
-use buffer_diff::BufferDiff;
+use buffer_diff::{BufferDiff, WhitespaceDiffFilter};
 use collections::HashMap;
 use editor::{
     Addon, Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer, MultiBuffer, RowExt,
@@ -465,7 +465,7 @@ impl CommitView {
             })
         });
 
-        let settings_subscription = Self::observe_settings(cx);
+        let settings_subscription = Self::observe_settings(&editor, cx);
 
         Self {
             commit,
@@ -489,8 +489,8 @@ impl CommitView {
         }
     }
 
-    fn observe_settings(cx: &mut Context<Self>) -> Subscription {
-        cx.observe_global::<SettingsStore>(|_, cx| {
+    fn observe_settings(editor: &Entity<SplittableEditor>, cx: &mut Context<Self>) -> Subscription {
+        let settings_subscription = cx.observe_global::<SettingsStore>(|_, cx| {
             let commit_view = cx.weak_entity();
             // Run after the current SettingsStore notification wave so every Buffer has
             // refreshed its cached resolved_settings before we resolve and re-diff.
@@ -502,10 +502,15 @@ impl CommitView {
                     this.recalculate_diffs_for_current_settings(cx);
                 });
             });
-        })
+        });
+        let editor_subscription = cx.observe(editor, |this, _, cx| {
+            this.recalculate_diffs_for_current_settings(cx);
+        });
+        Subscription::join(settings_subscription, editor_subscription)
     }
 
     fn recalculate_diffs_for_current_settings(&mut self, cx: &mut Context<Self>) {
+        let filter = self.editor.read(cx).whitespace_diff_filter();
         let mut files_to_update = Vec::new();
         for file in &self.loaded_files {
             if file.is_binary {
@@ -514,12 +519,13 @@ impl CommitView {
             let buffer = file.buffer.read(cx);
             let language_name = buffer.language().map(|language| language.name());
             let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
-            if settings.whitespace_diff_mode != file.last_whitespace_diff_mode
+            let whitespace_diff_mode = filter.effective_mode(settings.whitespace_diff_mode);
+            if whitespace_diff_mode != file.last_whitespace_diff_mode
                 || settings.word_diff_enabled != file.last_word_diff_enabled
             {
                 files_to_update.push((
                     file.clone(),
-                    settings.whitespace_diff_mode,
+                    whitespace_diff_mode,
                     settings.word_diff_enabled,
                 ));
             }
@@ -547,6 +553,7 @@ impl CommitView {
                         &file.diff,
                         file.is_binary,
                         file.is_deleted,
+                        commit_view.editor.read(cx).whitespace_diff_filter(),
                         cx,
                     );
                     commit_view.editor.update(cx, |editor, cx| {
@@ -580,6 +587,7 @@ impl CommitView {
         buffer_diff: &Entity<BufferDiff>,
         is_binary: bool,
         is_deleted: bool,
+        filter: WhitespaceDiffFilter,
         cx: &App,
     ) -> Vec<std::ops::Range<language::Point>> {
         if is_binary || is_deleted {
@@ -590,7 +598,7 @@ impl CommitView {
                 vec![language::Point::zero()..snapshot.max_point()]
             } else {
                 diff_snapshot
-                    .hunks_for_whitespace(snapshot, true)
+                    .hunks_for_whitespace_filter(snapshot, filter)
                     .map(|hunk| hunk.buffer_range.to_point(snapshot))
                     .collect()
             }
@@ -673,6 +681,9 @@ impl CommitView {
             build_buffer_diff(old_text, &buffer, language_registry, cx).await?
         };
 
+        let filter = commit_view.read_with(cx, |commit_view, cx| {
+            commit_view.editor.read(cx).whitespace_diff_filter()
+        })?;
         let (excerpt_ranges, path, last_whitespace_diff_mode, last_word_diff_enabled) =
             cx.update(|_window, cx| {
                 let buffer_ref = buffer.read(cx);
@@ -688,13 +699,14 @@ impl CommitView {
                     &buffer_diff,
                     is_binary,
                     is_deleted,
+                    filter,
                     cx,
                 );
 
                 (
                     ranges,
                     path,
-                    diff_snapshot.whitespace_diff_mode(),
+                    filter.effective_mode(diff_snapshot.whitespace_diff_mode()),
                     diff_snapshot.word_diff_enabled(),
                 )
             })?;
@@ -1451,8 +1463,7 @@ async fn build_buffer_diff(
     let buffer = cx.update(|_, cx| buffer.read(cx).snapshot())?;
 
     let diff = cx.new(|cx| {
-        let mut diff =
-            BufferDiff::new(&buffer.text, language, Some(language_registry.clone()), cx);
+        let mut diff = BufferDiff::new(&buffer.text, language, Some(language_registry.clone()), cx);
         diff.set_file(buffer.file().cloned());
         diff
     });
@@ -1620,7 +1631,6 @@ impl Item for CommitView {
         let multibuffer = self.multibuffer.clone();
         Task::ready(Some(cx.new(|cx| {
             let commit_view = cx.weak_entity();
-            let settings_subscription = Self::observe_settings(cx);
             let editor = cx.new({
                 let file_statuses = file_statuses.clone();
                 let project = project.clone();
@@ -1648,6 +1658,7 @@ impl Item for CommitView {
                     editor
                 }
             });
+            let settings_subscription = Self::observe_settings(&editor, cx);
             let language_registry = project.read(cx).languages().clone();
             let message = cx.new(|cx| {
                 Markdown::new(
@@ -2434,7 +2445,8 @@ mod tests {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/project"), json!({ ".git": {} })).await;
+        fs.insert_tree(path!("/project"), json!({ ".git": {} }))
+            .await;
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
         cx.run_until_parked();
         let repository = project.read_with(cx, |project, cx| {
@@ -2568,7 +2580,8 @@ mod tests {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/project"), json!({ ".git": {} })).await;
+        fs.insert_tree(path!("/project"), json!({ ".git": {} }))
+            .await;
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
         cx.run_until_parked();
         let repository = project.read_with(cx, |project, cx| {

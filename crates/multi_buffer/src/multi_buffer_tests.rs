@@ -1,5 +1,5 @@
 use super::*;
-use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
+use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind, WhitespaceDiffFilter};
 use gpui::{App, Entity, TestAppContext};
 use indoc::indoc;
 use language::{Buffer, DiskState, LocalFile, Rope};
@@ -4976,7 +4976,7 @@ async fn test_inverted_diff_secondary_version_mismatch(cx: &mut TestAppContext) 
     let uncommitted_diff = cx.new(|cx| {
         let mut diff =
             BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx);
-        diff.set_secondary_diff(unstaged_diff.clone());
+        diff.set_secondary_diff(unstaged_diff.clone(), cx);
         diff
     });
     cx.run_until_parked();
@@ -8045,9 +8045,8 @@ async fn test_multi_buffer_use_whitespace_diff_mode(cx: &mut TestAppContext) {
     let buffer_text =
         "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\n";
     let buffer = cx.new(|cx| Buffer::local(buffer_text, cx));
-    let diff = cx.new(|cx| {
-        BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx)
-    });
+    let diff = cx
+        .new(|cx| BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx));
     cx.run_until_parked();
 
     let regular_multibuffer = cx.new(|cx| {
@@ -8057,48 +8056,45 @@ async fn test_multi_buffer_use_whitespace_diff_mode(cx: &mut TestAppContext) {
     });
     let diff_multibuffer = cx.new(|cx| {
         let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
-        multibuffer.set_use_whitespace_diff_mode(true, cx);
+        multibuffer.set_whitespace_diff_filter(WhitespaceDiffFilter::FollowSettings, cx);
         multibuffer.add_diff(diff.clone(), cx);
         multibuffer
     });
 
-    // Regular buffers always keep raw hunks (`use_whitespace_diff_mode == false`).
+    // Regular buffers always keep raw hunks (`WhitespaceDiffFilter::Disabled`).
     regular_multibuffer.read_with(cx, |multibuffer, cx| {
-        assert!(!multibuffer.use_whitespace_diff_mode());
+        assert_eq!(
+            multibuffer.whitespace_diff_filter(),
+            WhitespaceDiffFilter::Disabled
+        );
         let snapshot = multibuffer.snapshot(cx);
         let hunks: Vec<_> = snapshot.diff_hunks().collect();
         assert_eq!(hunks.len(), 1);
-        assert_eq!(
-            hunks[0].row_range,
-            MultiBufferRow(1)..MultiBufferRow(4)
-        );
+        assert_eq!(hunks[0].row_range, MultiBufferRow(1)..MultiBufferRow(4));
     });
 
-    // Dedicated diff buffers (`use_whitespace_diff_mode == true`) show narrowed whitespace hunks.
+    // Dedicated diff buffers (`WhitespaceDiffFilter::FollowSettings`) show narrowed whitespace hunks.
     diff_multibuffer.update(cx, |multibuffer, cx| {
-        assert!(multibuffer.use_whitespace_diff_mode());
+        assert_eq!(
+            multibuffer.whitespace_diff_filter(),
+            WhitespaceDiffFilter::FollowSettings
+        );
         multibuffer.expand_diff_hunks(vec![Anchor::Min..Anchor::Max], cx);
         let snapshot = multibuffer.snapshot(cx);
         let hunks: Vec<_> = snapshot.diff_hunks().collect();
         assert_eq!(hunks.len(), 1);
-        assert_eq!(
-            hunks[0].row_range,
-            MultiBufferRow(2)..MultiBufferRow(4)
-        );
+        assert_eq!(hunks[0].row_range, MultiBufferRow(2)..MultiBufferRow(4));
         multibuffer.check_invariants(cx);
     });
 
     // Toggling back to raw mode immediately restores the unfiltered hunks.
     diff_multibuffer.update(cx, |multibuffer, cx| {
-        multibuffer.set_use_whitespace_diff_mode(false, cx);
+        multibuffer.set_whitespace_diff_filter(WhitespaceDiffFilter::Disabled, cx);
         multibuffer.expand_diff_hunks(vec![Anchor::Min..Anchor::Max], cx);
         let snapshot = multibuffer.snapshot(cx);
         let hunks: Vec<_> = snapshot.diff_hunks().collect();
         assert_eq!(hunks.len(), 1);
-        assert_eq!(
-            hunks[0].row_range,
-            MultiBufferRow(1)..MultiBufferRow(7)
-        );
+        assert_eq!(hunks[0].row_range, MultiBufferRow(1)..MultiBufferRow(7));
         multibuffer.check_invariants(cx);
     });
 
@@ -8116,7 +8112,7 @@ async fn test_multi_buffer_use_whitespace_diff_mode(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let hidden_only_multibuffer = cx.new(|cx| {
         let mut multibuffer = MultiBuffer::singleton(hidden_only_buffer.clone(), cx);
-        multibuffer.set_use_whitespace_diff_mode(true, cx);
+        multibuffer.set_whitespace_diff_filter(WhitespaceDiffFilter::FollowSettings, cx);
         multibuffer.add_diff(hidden_only_diff.clone(), cx);
         multibuffer
     });
@@ -8174,7 +8170,7 @@ async fn test_multi_buffer_use_whitespace_diff_mode(cx: &mut TestAppContext) {
 
     let nav_multibuffer = cx.new(|cx| {
         let mut multibuffer = MultiBuffer::singleton(nav_buffer.clone(), cx);
-        multibuffer.set_use_whitespace_diff_mode(true, cx);
+        multibuffer.set_whitespace_diff_filter(WhitespaceDiffFilter::FollowSettings, cx);
         multibuffer.add_diff(nav_diff.clone(), cx);
         multibuffer
     });
@@ -8201,7 +8197,7 @@ async fn test_multi_buffer_use_whitespace_diff_mode(cx: &mut TestAppContext) {
     let nav_base_buffer = nav_diff.read_with(cx, |diff, _| diff.base_text_buffer().clone());
     let nav_inverted = cx.new(|cx| {
         let mut multibuffer = MultiBuffer::singleton(nav_base_buffer, cx);
-        multibuffer.set_use_whitespace_diff_mode(true, cx);
+        multibuffer.set_whitespace_diff_filter(WhitespaceDiffFilter::FollowSettings, cx);
         multibuffer.add_inverted_diff(nav_diff, nav_buffer, cx);
         multibuffer
     });
@@ -8218,4 +8214,385 @@ async fn test_multi_buffer_use_whitespace_diff_mode(cx: &mut TestAppContext) {
         );
         assert_eq!(snapshot.diff_hunk_before(Point::new(6, 0)), None);
     });
+}
+
+/// Clearing a diff view must release the whitespace mode it forced on shared diffs,
+/// so later diff updates stop computing it.
+#[gpui::test]
+async fn test_clear_releases_whitespace_override(cx: &mut TestAppContext) {
+    use buffer_diff::WhitespaceDiffMode;
+
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    let base_text = "    let a = 1;\n";
+    let buffer_text = "        let a = 1;  \n";
+    let buffer = cx.new(|cx| Buffer::local(buffer_text, cx));
+    let diff = cx
+        .new(|cx| BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx));
+    cx.run_until_parked();
+
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
+        multibuffer.set_whitespace_diff_filter(
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace),
+            cx,
+        );
+        multibuffer.add_diff(diff.clone(), cx);
+        multibuffer
+    });
+    cx.run_until_parked();
+    diff.read_with(cx, |diff, cx| {
+        assert!(
+            diff.snapshot(cx)
+                .has_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace)
+        );
+    });
+
+    multibuffer.update(cx, |multibuffer, cx| multibuffer.clear(cx));
+    cx.run_until_parked();
+    diff.read_with(cx, |diff, cx| {
+        assert!(
+            !diff
+                .snapshot(cx)
+                .has_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace)
+        );
+    });
+}
+
+/// MultiBuffer caches each hunk's secondary status in its diff transforms and
+/// resyncs only the range a DiffChanged event reports. After a view picks a
+/// whitespace mode, the cached status must match the settled diff.
+#[gpui::test]
+async fn test_cached_secondary_status_after_whitespace_override(cx: &mut TestAppContext) {
+    use buffer_diff::WhitespaceDiffMode;
+
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    let head_text = "foo(1);\nbar();\n";
+    let index_text = "foo(2);\nbar();\n";
+    let buffer_text = "foo(2);  \nbar();\n";
+    let buffer = cx.new(|cx| Buffer::local(buffer_text, cx));
+    let text_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let unstaged_diff = cx.new(|cx| BufferDiff::new_with_base_text(index_text, &text_snapshot, cx));
+    let uncommitted_diff = cx.new(|cx| {
+        let mut diff = BufferDiff::new_with_base_text(head_text, &text_snapshot, cx);
+        diff.set_secondary_diff(unstaged_diff.clone(), cx);
+        diff
+    });
+    cx.run_until_parked();
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
+        multibuffer.add_diff(uncommitted_diff.clone(), cx);
+        multibuffer.set_all_diff_hunks_expanded(cx);
+        multibuffer
+    });
+    cx.run_until_parked();
+    multibuffer.update(cx, |multibuffer, cx| {
+        multibuffer.set_whitespace_diff_filter(
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let (cached, live) = multibuffer.read_with(cx, |multibuffer, cx| {
+        let snapshot = multibuffer.snapshot(cx);
+        let cached = snapshot
+            .row_infos(MultiBufferRow(0))
+            .filter_map(|info| {
+                info.diff_status
+                    .map(|status| (info.buffer_row, status.secondary))
+            })
+            .collect::<Vec<_>>();
+        let live = snapshot
+            .diff_hunks()
+            .map(|hunk| hunk.status().secondary)
+            .collect::<Vec<_>>();
+        (cached, live)
+    });
+    assert!(
+        cached.iter().all(|(_, secondary)| live.contains(secondary)),
+        "row infos keep a stale secondary status: cached {cached:?}, live {live:?}"
+    );
+}
+
+/// MultiBuffer caches each hunk's secondary status, so a change that settles
+/// only in the secondary diff, as a whitespace override recalculation can,
+/// must still refresh the rows of the uncommitted diff.
+#[gpui::test]
+async fn test_secondary_diff_change_refreshes_cached_status(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    let buffer = cx.new(|cx| Buffer::local("foo(2);\nbar();\n", cx));
+    let text_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let unstaged_diff =
+        cx.new(|cx| BufferDiff::new_with_base_text("foo(1);\nbar();\n", &text_snapshot, cx));
+    let uncommitted_diff = cx.new(|cx| {
+        let mut diff = BufferDiff::new_with_base_text("foo(1);\nbar();\n", &text_snapshot, cx);
+        diff.set_secondary_diff(unstaged_diff.clone(), cx);
+        diff
+    });
+    cx.run_until_parked();
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
+        multibuffer.add_diff(uncommitted_diff.clone(), cx);
+        multibuffer.set_all_diff_hunks_expanded(cx);
+        multibuffer
+    });
+    cx.run_until_parked();
+    let secondary_statuses = |cx: &mut TestAppContext| {
+        multibuffer.read_with(cx, |multibuffer, cx| {
+            multibuffer
+                .snapshot(cx)
+                .diff_hunks()
+                .map(|hunk| hunk.status().secondary)
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        secondary_statuses(cx),
+        [DiffHunkSecondaryStatus::HasSecondaryHunk]
+    );
+
+    let staging = unstaged_diff.update(cx, |diff, cx| {
+        diff.set_base_text(Some("foo(2);\nbar();\n".into()), text_snapshot.clone(), cx)
+    });
+    staging.await;
+    cx.run_until_parked();
+    assert_eq!(
+        secondary_statuses(cx),
+        [DiffHunkSecondaryStatus::NoSecondaryHunk]
+    );
+}
+
+fn row_and_live_statuses(
+    multibuffer: &Entity<MultiBuffer>,
+    cx: &mut TestAppContext,
+) -> (
+    Vec<(Option<u32>, DiffHunkSecondaryStatus)>,
+    Vec<DiffHunkSecondaryStatus>,
+) {
+    multibuffer.read_with(cx, |multibuffer, cx| {
+        let snapshot = multibuffer.snapshot(cx);
+        let cached = snapshot
+            .row_infos(MultiBufferRow(0))
+            .filter_map(|info| {
+                info.diff_status
+                    .map(|status| (info.buffer_row, status.secondary))
+            })
+            .collect::<Vec<_>>();
+        let live = snapshot
+            .diff_hunks()
+            .map(|hunk| hunk.status().secondary)
+            .collect::<Vec<_>>();
+        (cached, live)
+    })
+}
+
+/// Split view base side: the inverted uncommitted diff caches each deleted
+/// row's secondary status. Staging changes only the secondary diff.
+#[gpui::test]
+async fn test_inverted_diff_secondary_change_refreshes_cached_status(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    let buffer = cx.new(|cx| Buffer::local("foo(2);\nbar();\n", cx));
+    let text_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let unstaged_diff =
+        cx.new(|cx| BufferDiff::new_with_base_text("foo(1);\nbar();\n", &text_snapshot, cx));
+    let uncommitted_diff = cx.new(|cx| {
+        let mut diff = BufferDiff::new_with_base_text("foo(1);\nbar();\n", &text_snapshot, cx);
+        diff.set_secondary_diff(unstaged_diff.clone(), cx);
+        diff
+    });
+    cx.run_until_parked();
+    let rhs = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
+        multibuffer.add_diff(uncommitted_diff.clone(), cx);
+        multibuffer.set_all_diff_hunks_expanded(cx);
+        multibuffer
+    });
+    let base_text_buffer =
+        uncommitted_diff.read_with(cx, |diff, _| diff.base_text_buffer().clone());
+    let lhs = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(base_text_buffer.clone(), cx);
+        multibuffer.add_inverted_diff(uncommitted_diff.clone(), buffer.clone(), cx);
+        multibuffer
+    });
+    cx.run_until_parked();
+
+    let staging = unstaged_diff.update(cx, |diff, cx| {
+        diff.set_base_text(Some("foo(2);\nbar();\n".into()), text_snapshot.clone(), cx)
+    });
+    staging.await;
+    cx.run_until_parked();
+    let rhs_after = row_and_live_statuses(&rhs, cx);
+    let lhs_after = row_and_live_statuses(&lhs, cx);
+    let live = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks(&text_snapshot)
+            .map(|hunk| hunk.secondary_status)
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        rhs_after.0.iter().all(|(_, status)| live.contains(status)),
+        "rhs rows stale"
+    );
+    assert!(
+        lhs_after.0.iter().all(|(_, status)| live.contains(status)),
+        "lhs (inverted) rows stale: {lhs_after:?} live {live:?}"
+    );
+}
+
+/// NEW-A on the split view's base side: same window as above, with an
+/// inverted (base side) multibuffer of the uncommitted diff in the same mode.
+#[gpui::test(iterations = 40)]
+async fn test_split_base_side_status_follows_shared_update_window(cx: &mut TestAppContext) {
+    use buffer_diff::WhitespaceDiffMode;
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    let head_text = "foo(1);\nbar();\n";
+    let index_text = "foo(2);\nbar();\n";
+    let buffer_text = "foo(2);  \nbar();\n";
+    let buffer = cx.new(|cx| Buffer::local(buffer_text, cx));
+    let text_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let unstaged_diff = cx.new(|cx| BufferDiff::new_with_base_text(index_text, &text_snapshot, cx));
+    let uncommitted_diff = cx.new(|cx| {
+        let mut diff = BufferDiff::new_with_base_text(head_text, &text_snapshot, cx);
+        diff.set_secondary_diff(unstaged_diff.clone(), cx);
+        diff
+    });
+    cx.run_until_parked();
+    let index_view = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
+        multibuffer.add_diff(unstaged_diff.clone(), cx);
+        multibuffer.set_all_diff_hunks_expanded(cx);
+        multibuffer
+    });
+    index_view.update(cx, |multibuffer, cx| {
+        multibuffer.set_whitespace_diff_filter(
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::TrimWhitespace),
+            cx,
+        );
+    });
+    let rhs = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
+        multibuffer.add_diff(uncommitted_diff.clone(), cx);
+        multibuffer.set_all_diff_hunks_expanded(cx);
+        multibuffer
+    });
+    let base_text_buffer =
+        uncommitted_diff.read_with(cx, |diff, _| diff.base_text_buffer().clone());
+    let lhs = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(base_text_buffer.clone(), cx);
+        multibuffer.add_inverted_diff(uncommitted_diff.clone(), buffer.clone(), cx);
+        multibuffer
+    });
+    cx.run_until_parked();
+
+    let start = |diff: &Entity<BufferDiff>, cx: &mut TestAppContext| {
+        diff.read_with(cx, |diff, cx| {
+            let base_text = diff.base_text(cx);
+            diff.update_diff(
+                text_snapshot.clone(),
+                &base_text,
+                Some(Arc::from(base_text.text())),
+                cx,
+            )
+        })
+    };
+    let unstaged_task = start(&unstaged_diff, cx);
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace);
+    rhs.update(cx, |multibuffer, cx| {
+        multibuffer.set_whitespace_diff_filter(filter, cx)
+    });
+    lhs.update(cx, |multibuffer, cx| {
+        multibuffer.set_whitespace_diff_filter(filter, cx)
+    });
+    let uncommitted_task = start(&uncommitted_diff, cx);
+    let unstaged_update = unstaged_task.await;
+    let uncommitted_update = uncommitted_task.await;
+    cx.update(|cx| {
+        let unstaged_range = unstaged_diff.update(cx, |diff, cx| {
+            diff.set_snapshot_with_secondary(unstaged_update, None, true, cx)
+        });
+        uncommitted_diff.update(cx, |diff, cx| {
+            diff.set_snapshot_with_secondary(uncommitted_update, unstaged_range, true, cx)
+        });
+    });
+    cx.run_until_parked();
+    let fresh_live = uncommitted_diff.read_with(cx, |diff, cx| {
+        diff.snapshot(cx)
+            .hunks_for_whitespace_filter(&text_snapshot, filter)
+            .map(|hunk| hunk.secondary_status)
+            .collect::<Vec<_>>()
+    });
+    let (rhs_cached, _) = row_and_live_statuses(&rhs, cx);
+    let (lhs_cached, lhs_live) = row_and_live_statuses(&lhs, cx);
+    assert!(
+        rhs_cached
+            .iter()
+            .all(|(_, status)| fresh_live.contains(status)),
+        "rhs stale"
+    );
+    assert!(
+        lhs_cached
+            .iter()
+            .all(|(_, status)| fresh_live.contains(status)),
+        "lhs rows stale: {lhs_cached:?} live {fresh_live:?}"
+    );
+    assert_eq!(lhs_live, fresh_live, "lhs hunks stale");
+}
+
+/// A view that stops showing a buffer must release the whitespace mode it
+/// requested of that buffer's diff, which other views may still be showing.
+#[gpui::test]
+async fn test_removing_buffer_releases_whitespace_override(cx: &mut TestAppContext) {
+    use buffer_diff::WhitespaceDiffMode;
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    let buffer = cx.new(|cx| Buffer::local("      foo();  \n", cx));
+    let text_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let diff = cx.new(|cx| BufferDiff::new_with_base_text("    foo();\n", &text_snapshot, cx));
+    cx.run_until_parked();
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
+        multibuffer.add_diff(diff.clone(), cx);
+        multibuffer
+    });
+    multibuffer.update(cx, |multibuffer, cx| {
+        multibuffer.set_whitespace_diff_filter(
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let computes_override = |cx: &mut TestAppContext| {
+        diff.read_with(cx, |diff, cx| {
+            diff.snapshot(cx)
+                .has_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace)
+        })
+    };
+    assert!(computes_override(cx));
+
+    let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+    multibuffer.update(cx, |multibuffer, cx| {
+        multibuffer.remove_excerpts_for_buffer(buffer_id, cx);
+    });
+    cx.run_until_parked();
+
+    assert!(
+        !computes_override(cx),
+        "the diff keeps computing a mode that no view requests"
+    );
 }

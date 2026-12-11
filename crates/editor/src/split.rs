@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus};
+use buffer_diff::{BufferDiff, BufferDiffSnapshot, DiffHunkStatus, WhitespaceDiffFilter};
 use collections::HashMap;
 
 use fs::Fs;
@@ -30,7 +30,10 @@ use crate::{
     element::SplitSide,
     split_editor_view::{SplitEditorState, SplitEditorView},
 };
-use ui::{ContextMenu, IconPosition, PopoverMenu, TintColor, Toggleable as _, Tooltip, prelude::*, render_modifiers};
+use ui::{
+    ContextMenu, IconPosition, PopoverMenu, TintColor, Toggleable as _, Tooltip, prelude::*,
+    render_modifiers,
+};
 use workspace::{
     ActivatePaneLeft, ActivatePaneRight, Item, ToolbarItemLocation, Workspace,
     item::{ItemBufferKind, ItemEvent, SaveOptions, TabContentParams},
@@ -50,11 +53,14 @@ pub(crate) fn patches_for_lhs_range(
     lhs_snapshot: &MultiBufferSnapshot,
     lhs_bounds: Range<MultiBufferPoint>,
 ) -> Vec<CompanionExcerptPatch> {
+    let filter = rhs_snapshot.whitespace_diff_filter();
     patches_for_range(
         lhs_snapshot,
         rhs_snapshot,
         lhs_bounds,
-        |diff, range, buffer| diff.patch_for_base_text_range(range, buffer),
+        |diff, range, buffer| {
+            diff.patch_for_base_text_range_for_whitespace_filter(range, buffer, filter)
+        },
     )
 }
 
@@ -63,11 +69,14 @@ pub(crate) fn patches_for_rhs_range(
     rhs_snapshot: &MultiBufferSnapshot,
     rhs_bounds: Range<MultiBufferPoint>,
 ) -> Vec<CompanionExcerptPatch> {
+    let filter = rhs_snapshot.whitespace_diff_filter();
     patches_for_range(
         rhs_snapshot,
         lhs_snapshot,
         rhs_bounds,
-        |diff, range, buffer| diff.patch_for_buffer_range(range, buffer),
+        |diff, range, buffer| {
+            diff.patch_for_buffer_range_for_whitespace_filter(range, buffer, filter)
+        },
     )
 }
 
@@ -75,12 +84,21 @@ fn buffer_range_to_base_text_range(
     rhs_range: &Range<Point>,
     diff_snapshot: &BufferDiffSnapshot,
     rhs_buffer_snapshot: &text::BufferSnapshot,
+    filter: WhitespaceDiffFilter,
 ) -> Range<Point> {
     let start = diff_snapshot
-        .buffer_point_to_base_text_range(Point::new(rhs_range.start.row, 0), rhs_buffer_snapshot)
+        .buffer_point_to_base_text_range_for_whitespace_filter(
+            Point::new(rhs_range.start.row, 0),
+            rhs_buffer_snapshot,
+            filter,
+        )
         .start;
     let end = diff_snapshot
-        .buffer_point_to_base_text_range(Point::new(rhs_range.end.row, 0), rhs_buffer_snapshot)
+        .buffer_point_to_base_text_range_for_whitespace_filter(
+            Point::new(rhs_range.end.row, 0),
+            rhs_buffer_snapshot,
+            filter,
+        )
         .end;
     let end_column = diff_snapshot.base_text().line_len(end.row);
     Point::new(start.row, 0)..Point::new(end.row, end_column)
@@ -95,6 +113,7 @@ fn translate_lhs_selections_to_rhs(
         return HashMap::default();
     };
     let lhs_snapshot = lhs.multibuffer.read(cx).snapshot(cx);
+    let filter = splittable.whitespace_diff_filter();
 
     let mut translated: HashMap<Entity<Buffer>, (Vec<Range<BufferOffset>>, Option<u32>)> =
         HashMap::default();
@@ -137,9 +156,16 @@ fn translate_lhs_selections_to_rhs(
                 let end_point = base_text_snapshot.offset_to_point(range.end.0);
 
                 let rhs_start = diff_snapshot
-                    .base_text_point_to_buffer_point(start_point, &rhs_buffer_snapshot);
-                let rhs_end =
-                    diff_snapshot.base_text_point_to_buffer_point(end_point, &rhs_buffer_snapshot);
+                    .base_text_point_to_buffer_point_for_whitespace_filter(
+                        start_point,
+                        &rhs_buffer_snapshot,
+                        filter,
+                    );
+                let rhs_end = diff_snapshot.base_text_point_to_buffer_point_for_whitespace_filter(
+                    end_point,
+                    &rhs_buffer_snapshot,
+                    filter,
+                );
 
                 BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_start))
                     ..BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_end))
@@ -471,7 +497,7 @@ impl DiffStyleControls {
         splittable_editor.read(cx).current_whitespace_diff_mode(cx)
     }
 
-    pub fn set_whitespace_diff_mode(mode: WhitespaceDiffMode, cx: &mut App) {
+    fn save_whitespace_diff_mode(mode: WhitespaceDiffMode, cx: &mut App) {
         update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
             settings.project.all_languages.defaults.whitespace_diff_mode = Some(mode);
         });
@@ -523,6 +549,7 @@ impl RenderOnce for DiffStyleControls {
         let whitespace_diff_mode = Self::current_whitespace_diff_mode(&self.splittable_editor, cx);
         let is_filtering_whitespace = whitespace_diff_mode != WhitespaceDiffMode::None;
         let focus_handle = self.splittable_editor.read(cx).focus_handle(cx);
+        let splittable_editor = self.splittable_editor.clone();
 
         h_flex()
             .gap_1()
@@ -547,6 +574,7 @@ impl RenderOnce for DiffStyleControls {
                     )
                     .menu(move |window, cx| {
                         let focus_handle = focus_handle.clone();
+                        let splittable_editor = splittable_editor.clone();
                         Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
                             menu = menu.context(focus_handle.clone());
                             for (mode, label) in WHITESPACE_DIFF_MODES {
@@ -555,8 +583,13 @@ impl RenderOnce for DiffStyleControls {
                                     whitespace_diff_mode == mode,
                                     IconPosition::Start,
                                     Some(Self::whitespace_diff_mode_action(mode)),
-                                    move |_, cx| {
-                                        Self::set_whitespace_diff_mode(mode, cx);
+                                    {
+                                        let splittable_editor = splittable_editor.clone();
+                                        move |_, cx| {
+                                            splittable_editor.update(cx, |editor, cx| {
+                                                editor.set_whitespace_diff_mode(mode, cx);
+                                            });
+                                        }
                                     },
                                 );
                             }
@@ -641,6 +674,12 @@ pub struct SplittableEditor {
     rhs_multibuffer: Entity<MultiBuffer>,
     rhs_editor: Entity<Editor>,
     lhs: Option<LhsEditor>,
+    /// Set by this view's whitespace controls; takes precedence over the mode
+    /// resolved from per-file and per-language settings.
+    whitespace_diff_override: Option<WhitespaceDiffMode>,
+    /// Diffs this view needs the override applied to while they have no
+    /// excerpts, and so are not yet in either multibuffer.
+    unexcerpted_diffs: Vec<WeakEntity<BufferDiff>>,
     workspace: WeakEntity<Workspace>,
     split_state: Entity<SplitEditorState>,
     searched_side: Option<SplitSide>,
@@ -727,7 +766,7 @@ impl SplittableEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         rhs_multibuffer.update(cx, |multibuffer, cx| {
-            multibuffer.set_use_whitespace_diff_mode(true, cx);
+            multibuffer.set_whitespace_diff_filter(WhitespaceDiffFilter::FollowSettings, cx);
         });
         let rhs_editor = cx.new(|cx| {
             let mut editor =
@@ -809,6 +848,8 @@ impl SplittableEditor {
             rhs_editor,
             rhs_multibuffer,
             lhs: None,
+            whitespace_diff_override: None,
+            unexcerpted_diffs: Vec::new(),
             workspace: workspace.downgrade(),
             split_state,
             searched_side: None,
@@ -832,6 +873,7 @@ impl SplittableEditor {
         }
 
         let rhs_has_headers = self.rhs_multibuffer.read(cx).snapshot(cx).show_headers();
+        let whitespace_diff_filter = self.whitespace_diff_filter();
         let lhs_multibuffer = cx.new(|cx| {
             let mut multibuffer = if !rhs_has_headers {
                 MultiBuffer::without_headers(Capability::ReadOnly)
@@ -839,7 +881,7 @@ impl SplittableEditor {
                 MultiBuffer::new(Capability::ReadOnly)
             };
             multibuffer.set_all_diff_hunks_expanded(cx);
-            multibuffer.set_use_whitespace_diff_mode(true, cx);
+            multibuffer.set_whitespace_diff_filter(whitespace_diff_filter, cx);
             multibuffer
         });
 
@@ -882,6 +924,7 @@ impl SplittableEditor {
                     direction,
                 } => {
                     if let Some(lhs) = &this.lhs {
+                        let filter = this.whitespace_diff_filter();
                         let rhs_snapshot = this.rhs_multibuffer.read(cx).snapshot(cx);
                         let lhs_snapshot = lhs.multibuffer.read(cx).snapshot(cx);
                         let rhs_anchors = excerpt_anchors
@@ -892,10 +935,12 @@ impl SplittableEditor {
                                 let diff = lhs_snapshot.diff_for_buffer_id(anchor.buffer_id)?;
                                 let rhs_buffer_id = diff.buffer_id();
                                 let rhs_buffer = rhs_snapshot.buffer_for_id(rhs_buffer_id)?;
-                                let rhs_point = diff.base_text_point_to_buffer_point(
-                                    anchor.to_point(&lhs_buffer),
-                                    &rhs_buffer,
-                                );
+                                let rhs_point = diff
+                                    .base_text_point_to_buffer_point_for_whitespace_filter(
+                                        anchor.to_point(&lhs_buffer),
+                                        &rhs_buffer,
+                                        filter,
+                                    );
                                 rhs_snapshot.anchor_in_excerpt(rhs_buffer.anchor_before(rhs_point))
                             })
                             .collect::<Vec<_>>();
@@ -1153,15 +1198,69 @@ impl SplittableEditor {
         }
     }
 
-    fn set_whitespace_diff_mode(
+    pub fn whitespace_diff_filter(&self) -> WhitespaceDiffFilter {
+        self.whitespace_diff_override.map_or(
+            WhitespaceDiffFilter::FollowSettings,
+            WhitespaceDiffFilter::Override,
+        )
+    }
+
+    /// Applies `mode` to this view regardless of scoped settings, and saves it
+    /// as the default for other diff views.
+    pub fn set_whitespace_diff_mode(&mut self, mode: WhitespaceDiffMode, cx: &mut Context<Self>) {
+        self.whitespace_diff_override = Some(mode);
+        let filter = self.whitespace_diff_filter();
+        self.rhs_multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.set_whitespace_diff_filter(filter, cx);
+        });
+        if let Some(lhs) = &self.lhs {
+            lhs.multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.set_whitespace_diff_filter(filter, cx);
+            });
+        }
+        self.unexcerpted_diffs
+            .retain(|diff| diff.upgrade().is_some());
+        for diff in self.unexcerpted_diffs.clone() {
+            if let Some(diff) = diff.upgrade() {
+                self.apply_whitespace_override(&diff, cx);
+            }
+        }
+        DiffStyleControls::save_whitespace_diff_mode(mode, cx);
+        cx.notify();
+    }
+
+    /// Keeps the view's whitespace mode applied to a diff that may have no
+    /// excerpts, such as one whose changes are all hidden.
+    pub fn track_diff_for_whitespace_override(
         &mut self,
-        mode: WhitespaceDiffMode,
+        diff: &Entity<BufferDiff>,
         cx: &mut Context<Self>,
     ) {
-        DiffStyleControls::set_whitespace_diff_mode(mode, cx);
+        if self
+            .unexcerpted_diffs
+            .iter()
+            .any(|tracked| tracked.entity_id() == diff.entity_id())
+        {
+            return;
+        }
+        self.unexcerpted_diffs
+            .retain(|tracked| tracked.upgrade().is_some());
+        self.unexcerpted_diffs.push(diff.downgrade());
+        self.apply_whitespace_override(diff, cx);
+    }
+
+    fn apply_whitespace_override(&self, diff: &Entity<BufferDiff>, cx: &mut Context<Self>) {
+        let viewer = cx.weak_entity().into();
+        let mode = self.whitespace_diff_override;
+        diff.update(cx, |diff, cx| {
+            diff.set_viewer_whitespace_override(viewer, mode, cx);
+        });
     }
 
     fn current_whitespace_diff_mode(&self, cx: &App) -> WhitespaceDiffMode {
+        if let Some(mode) = self.whitespace_diff_override {
+            return mode;
+        }
         let buffer = self
             .focused_editor()
             .read(cx)
@@ -1184,10 +1283,7 @@ impl SplittableEditor {
         cx: &mut Context<Self>,
     ) {
         let current = self.current_whitespace_diff_mode(cx);
-        DiffStyleControls::set_whitespace_diff_mode(
-            DiffStyleControls::next_whitespace_diff_mode(current),
-            cx,
-        );
+        self.set_whitespace_diff_mode(DiffStyleControls::next_whitespace_diff_mode(current), cx);
     }
 
     fn intercept_toggle_breakpoint(
@@ -1489,6 +1585,7 @@ impl SplittableEditor {
                         &rhs_context,
                         &diff_snapshot,
                         &main_buffer_snapshot,
+                        rhs_multibuffer_snapshot.whitespace_diff_filter(),
                     );
 
                     if let Some((prev_lhs_context, prev_rhs_range)) = paired_ranges.last_mut()
@@ -2087,6 +2184,7 @@ impl SplittableEditor {
                     &rhs_range,
                     &diff_snapshot,
                     &rhs_buffer_snapshot,
+                    WhitespaceDiffFilter::FollowSettings,
                 );
                 assert_eq!(
                     lhs_range, expected_lhs_range,
@@ -2459,9 +2557,14 @@ impl Render for SplittableEditor {
             .on_action(cx.listener(|this, _: &WhitespaceDiffModeIgnore, _, cx| {
                 this.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
             }))
-            .on_action(cx.listener(|this, _: &WhitespaceDiffModeIgnoreEmptyLines, _, cx| {
-                this.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &WhitespaceDiffModeIgnoreEmptyLines, _, cx| {
+                    this.set_whitespace_diff_mode(
+                        WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+                        cx,
+                    );
+                }),
+            )
             .on_action(cx.listener(Self::cycle_whitespace_diff_mode))
             .on_action(cx.listener(Self::activate_pane_left))
             .on_action(cx.listener(Self::activate_pane_right))

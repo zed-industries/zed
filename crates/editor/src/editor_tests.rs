@@ -53209,3 +53209,65 @@ fn completion_menu_state(cx: &mut EditorLspTestContext) -> Vec<String> {
             .collect()
     })
 }
+
+/// Stage and next moves to the next hunk only when the stage was accepted: a
+/// refused stage leaves the hunk unstaged, so the cursor must stay on it.
+#[gpui::test]
+async fn test_stage_and_next_stays_on_hunk_when_stage_is_refused(cx: &mut TestAppContext) {
+    struct ScriptedOperations {
+        accept: Arc<AtomicBool>,
+    }
+
+    impl buffer_diff::DiffOperations for ScriptedOperations {
+        fn supports_staging(&self) -> bool {
+            true
+        }
+        fn supports_unstaging(&self) -> bool {
+            true
+        }
+        fn supports_restore(&self) -> bool {
+            false
+        }
+        fn stage(
+            &self,
+            _diff: Entity<BufferDiff>,
+            _buffer: Option<Entity<language::Buffer>>,
+            _hunks: Vec<buffer_diff::DiffHunkSelection>,
+            _cx: &mut App,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(self.accept.load(atomic::Ordering::SeqCst), "refused");
+            Ok(())
+        }
+    }
+
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("one\ntwo\nthree\nfour\nfive\n");
+    cx.set_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+    cx.run_until_parked();
+    let accept = Arc::new(AtomicBool::new(false));
+    cx.update_editor(|editor, _, cx| {
+        let buffer_id = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .unwrap()
+            .read(cx)
+            .remote_id();
+        let diff = editor.buffer().read(cx).diff_for(buffer_id).unwrap();
+        diff.update(cx, |diff, _| {
+            diff.set_operations(Arc::new(ScriptedOperations {
+                accept: accept.clone(),
+            }));
+        });
+    });
+
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWOˇ\nthree\nFOUR\nfive\n");
+
+    accept.store(true, atomic::Ordering::SeqCst);
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nˇFOUR\nfive\n");
+}

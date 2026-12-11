@@ -65,12 +65,14 @@ impl DiffHunkRenderer for UnstagedDiffHunkRenderer {
                         let editor = editor.clone();
                         move |_event, window, cx| {
                             editor.update(cx, |editor, cx| {
-                                editor.stage_or_unstage_diff_hunks(
-                                    true,
-                                    vec![hunk_range.clone()],
-                                    window,
-                                    cx,
-                                );
+                                editor
+                                    .stage_or_unstage_diff_hunks(
+                                        true,
+                                        vec![hunk_range.clone()],
+                                        window,
+                                        cx,
+                                    )
+                                    .detach_and_log_err(cx);
                             });
                         }
                     }),
@@ -861,7 +863,12 @@ mod tests {
         });
 
         let unstaged_diff = cx.new_window_entity(|window, cx| {
-            UnstagedDiff::new(project_test_project(&workspace, cx), workspace.clone(), window, cx)
+            UnstagedDiff::new(
+                project_test_project(&workspace, cx),
+                workspace.clone(),
+                window,
+                cx,
+            )
         });
         cx.run_until_parked();
 
@@ -885,7 +892,13 @@ mod tests {
             cx.new(|cx| UnstagedDiffToolbar::new(workspace, cx))
         });
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_item_to_active_pane(Box::new(unstaged_diff.clone()), None, true, window, cx);
+            workspace.add_item_to_active_pane(
+                Box::new(unstaged_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
         });
         cx.run_until_parked();
 

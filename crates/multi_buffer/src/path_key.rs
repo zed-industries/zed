@@ -411,7 +411,7 @@ impl MultiBuffer {
             self.buffers.remove(&old_buffer_id);
             snapshot.buffers.remove(&old_buffer_id);
             remove_diff_state(&mut snapshot.diffs, old_buffer_id);
-            self.diffs.remove(&old_buffer_id);
+            Self::release_diff(self.diffs.remove(&old_buffer_id), cx);
             let before = cursor.position.1;
             cursor.seek_forward(&path_key, Bias::Right);
             let after = cursor.position.1;
@@ -784,7 +784,7 @@ impl MultiBuffer {
             snapshot.buffers.remove(buffer_id);
             remove_diff_state(&mut snapshot.diffs, *buffer_id);
             self.buffers.remove(buffer_id);
-            self.diffs.remove(buffer_id);
+            Self::release_diff(self.diffs.remove(buffer_id), cx);
         }
         cx.emit(Event::BuffersRemoved { removed_buffer_ids });
 
@@ -860,7 +860,7 @@ impl MultiBuffer {
             snapshot.buffers.remove(&buffer_id);
             remove_diff_state(&mut snapshot.diffs, buffer_id);
             self.buffers.remove(&buffer_id);
-            self.diffs.remove(&buffer_id);
+            Self::release_diff(self.diffs.remove(&buffer_id), cx);
             cx.emit(Event::BuffersRemoved {
                 removed_buffer_ids: vec![buffer_id],
             })

@@ -1,15 +1,23 @@
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
-use imara_diff::{Algorithm, Diff, IndentHeuristic, IndentLevel, InternedInput, sources::lines};
-use language::{
-    Capability, DiffOptions, HORIZONTAL_WHITESPACE, Language, LanguageName, LanguageRegistry,
-    is_horizontal_whitespace, language_settings::LanguageSettings, non_whitespace_tokens,
-    tokenize_with_newlines, word_diff_ranges,
+mod whitespace;
+#[cfg(test)]
+mod whitespace_tests;
+
+pub use whitespace::WhitespaceDiffFilter;
+
+use gpui::{
+    AnyWeakEntity, App, AppContext as _, Context, Entity, EntityId, EventEmitter, Subscription,
+    Task,
 };
+use imara_diff::{Algorithm, Diff, InternedInput, sources::lines};
 pub use language::language_settings::WhitespaceDiffMode;
+use language::{
+    Capability, DiffOptions, Language, LanguageName, LanguageRegistry,
+    language_settings::LanguageSettings, word_diff_ranges,
+};
 use rope::Rope;
 use std::{
     cmp::Ordering,
-    collections::HashSet,
+    collections::HashMap,
     iter,
     ops::{Range, RangeInclusive},
     sync::Arc,
@@ -19,6 +27,12 @@ use text::{
     Anchor, Bias, BufferId, Edit, OffsetRangeExt, Patch, Point, ToOffset as _, ToPoint as _,
 };
 use util::{ResultExt, debug_panic};
+use whitespace::{
+    WhitespaceModeDiff, base_text_range_for_buffer_range_whitespace,
+    compute_whitespace_and_alignment_hunks, prev_alignment_hunk_can_trim,
+    push_disjoint_alignment_edit, push_whitespace_uncommitted_index_edits, ranges_overlap,
+    separate_touching_edits,
+};
 
 pub const MAX_WORD_DIFF_LINE_COUNT: usize = 5;
 
@@ -30,34 +44,43 @@ pub struct BufferDiff {
     secondary_diff: Option<Entity<BufferDiff>>,
     buffer_snapshot: text::BufferSnapshot,
     operations: Option<Arc<dyn DiffOperations>>,
+    viewer_overrides: HashMap<EntityId, (AnyWeakEntity, WhitespaceDiffMode)>,
+    recalculate_override_task: Task<()>,
+    owns_overrides: bool,
+    settings_language: Option<Arc<Language>>,
+    _secondary_subscription: Option<Subscription>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffHunkSelection {
     pub buffer_range: Range<Anchor>,
     pub diff_base_byte_range: Range<usize>,
-    pub use_whitespace_diff_mode: bool,
+    pub whitespace_diff_filter: WhitespaceDiffFilter,
 }
 
 pub trait DiffOperations {
     fn supports_staging(&self) -> bool;
     fn supports_unstaging(&self) -> bool;
     fn supports_restore(&self) -> bool;
+    /// An error means nothing was staged.
     fn stage(
         &self,
         _diff: Entity<BufferDiff>,
         _buffer: Option<Entity<language::Buffer>>,
         _hunks: Vec<DiffHunkSelection>,
         _cx: &mut App,
-    ) {
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
+    /// An error means nothing was unstaged.
     fn unstage(
         &self,
         _diff: Entity<BufferDiff>,
         _buffer: Option<Entity<language::Buffer>>,
         _hunks: Vec<DiffHunkSelection>,
         _cx: &mut App,
-    ) {
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -102,6 +125,7 @@ pub struct BufferDiffSnapshot {
     word_diff_enabled: bool,
     whitespace_hunks: Option<SumTree<InternalDiffHunk>>,
     alignment_hunks: Option<SumTree<InternalDiffHunk>>,
+    override_diffs: Vec<WhitespaceModeDiff>,
     pending_hunks: SumTree<PendingHunk>,
     base_text: language::BufferSnapshot,
     base_text_exists: bool,
@@ -115,6 +139,7 @@ impl std::fmt::Debug for BufferDiffSnapshot {
             .field("hunks", &self.hunks)
             .field("whitespace_diff_mode", &self.whitespace_diff_mode)
             .field("word_diff_enabled", &self.word_diff_enabled)
+            .field("override_diffs_len", &self.override_diffs.len())
             .field("remote_id", &self.base_text.remote_id())
             .field("secondary_diff", &self.secondary_diff)
             .finish()
@@ -128,6 +153,7 @@ pub struct BufferDiffUpdate {
     word_diff_enabled: bool,
     whitespace_hunks: Option<SumTree<InternalDiffHunk>>,
     alignment_hunks: Option<SumTree<InternalDiffHunk>>,
+    override_diffs: Vec<WhitespaceModeDiff>,
     base_text: language::BufferSnapshot,
     base_text_exists: bool,
     buffer_snapshot: text::BufferSnapshot,
@@ -360,22 +386,86 @@ impl BufferDiffSnapshot {
         self.word_diff_enabled
     }
 
-    fn active_hunks(&self, use_whitespace_diff_mode: bool) -> &SumTree<InternalDiffHunk> {
-        if use_whitespace_diff_mode {
-            self.whitespace_hunks.as_ref().unwrap_or(&self.hunks)
+    pub fn effective_whitespace_diff_mode(
+        &self,
+        filter: WhitespaceDiffFilter,
+    ) -> WhitespaceDiffMode {
+        let mode = filter.effective_mode(self.whitespace_diff_mode);
+        if self.has_whitespace_diff_mode(mode) {
+            mode
         } else {
-            &self.hunks
+            WhitespaceDiffMode::None
         }
     }
 
-    fn active_alignment_hunks(&self, use_whitespace_diff_mode: bool) -> &SumTree<InternalDiffHunk> {
-        if use_whitespace_diff_mode {
-            self.alignment_hunks
+    /// Whether this snapshot already holds the hunks `filter` asks for. Staging
+    /// from a snapshot that does not would act on hunks the view hides.
+    pub fn has_diff_for_whitespace_filter(&self, filter: WhitespaceDiffFilter) -> bool {
+        self.has_whitespace_diff_mode(filter.effective_mode(self.whitespace_diff_mode))
+    }
+
+    pub fn has_whitespace_diff_mode(&self, mode: WhitespaceDiffMode) -> bool {
+        mode == WhitespaceDiffMode::None
+            || !self.base_text_exists
+            || (mode == self.whitespace_diff_mode && self.whitespace_hunks.is_some())
+            || self.override_diffs.iter().any(|entry| entry.mode == mode)
+    }
+
+    fn active_non_raw_modes(&self) -> Vec<WhitespaceDiffMode> {
+        let mut modes = Vec::new();
+        if self.whitespace_diff_mode != WhitespaceDiffMode::None && self.whitespace_hunks.is_some()
+        {
+            modes.push(self.whitespace_diff_mode);
+        }
+        for entry in &self.override_diffs {
+            if entry.mode != WhitespaceDiffMode::None && !modes.contains(&entry.mode) {
+                modes.push(entry.mode);
+            }
+        }
+        modes
+    }
+
+    fn active_whitespace_modes(&self) -> Vec<WhitespaceDiffMode> {
+        let mut modes = vec![WhitespaceDiffMode::None];
+        modes.extend(self.active_non_raw_modes());
+        modes
+    }
+
+    pub(crate) fn active_hunks_for_mode(
+        &self,
+        mode: WhitespaceDiffMode,
+    ) -> &SumTree<InternalDiffHunk> {
+        match mode {
+            WhitespaceDiffMode::None => &self.hunks,
+            mode if mode == self.whitespace_diff_mode => {
+                self.whitespace_hunks.as_ref().unwrap_or(&self.hunks)
+            }
+            mode => self
+                .override_diffs
+                .iter()
+                .find(|entry| entry.mode == mode)
+                .map(|entry| &entry.whitespace_hunks)
+                .unwrap_or(&self.hunks),
+        }
+    }
+
+    pub(crate) fn active_alignment_hunks_for_mode(
+        &self,
+        mode: WhitespaceDiffMode,
+    ) -> &SumTree<InternalDiffHunk> {
+        match mode {
+            WhitespaceDiffMode::None => &self.hunks,
+            mode if mode == self.whitespace_diff_mode => self
+                .alignment_hunks
                 .as_ref()
                 .or(self.whitespace_hunks.as_ref())
-                .unwrap_or(&self.hunks)
-        } else {
-            &self.hunks
+                .unwrap_or(&self.hunks),
+            mode => self
+                .override_diffs
+                .iter()
+                .find(|entry| entry.mode == mode)
+                .map(|entry| &entry.alignment_hunks)
+                .unwrap_or(&self.hunks),
         }
     }
 
@@ -383,16 +473,22 @@ impl BufferDiffSnapshot {
         self.hunks.is_empty()
     }
 
-    pub fn is_empty_for_whitespace(&self, use_whitespace_diff_mode: bool) -> bool {
-        self.active_hunks(use_whitespace_diff_mode).is_empty()
+    pub fn is_empty_for_whitespace_filter(&self, filter: WhitespaceDiffFilter) -> bool {
+        self.active_hunks_for_mode(self.effective_whitespace_diff_mode(filter))
+            .is_empty()
     }
 
     pub fn changed_row_counts(&self) -> (u32, u32) {
-        self.changed_row_counts_for_whitespace(false)
+        self.changed_row_counts_for_whitespace_filter(WhitespaceDiffFilter::Disabled)
     }
 
-    pub fn changed_row_counts_for_whitespace(&self, use_whitespace_diff_mode: bool) -> (u32, u32) {
-        let summary = self.active_hunks(use_whitespace_diff_mode).summary();
+    pub fn changed_row_counts_for_whitespace_filter(
+        &self,
+        filter: WhitespaceDiffFilter,
+    ) -> (u32, u32) {
+        let summary = self
+            .active_hunks_for_mode(self.effective_whitespace_diff_mode(filter))
+            .summary();
         (summary.added_rows, summary.removed_rows)
     }
 
@@ -422,14 +518,18 @@ impl BufferDiffSnapshot {
         range: Range<Anchor>,
         buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        self.hunks_intersecting_range_for_whitespace(range, buffer, false)
+        self.hunks_intersecting_range_for_whitespace_filter(
+            range,
+            buffer,
+            WhitespaceDiffFilter::Disabled,
+        )
     }
 
-    pub fn hunks_intersecting_range_for_whitespace<'a>(
+    pub fn hunks_intersecting_range_for_whitespace_filter<'a>(
         &'a self,
         range: Range<Anchor>,
         buffer: &'a text::BufferSnapshot,
-        use_whitespace_diff_mode: bool,
+        whitespace_filter: WhitespaceDiffFilter,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
         let unstaged_counterpart = self.secondary_diff.as_deref();
         let range = range.to_offset(buffer);
@@ -439,9 +539,10 @@ impl BufferDiffSnapshot {
             let after_end = summary_range.start > range.end;
             !before_start && !after_end
         };
+        let effective_mode = self.effective_whitespace_diff_mode(whitespace_filter);
         self.hunks_intersecting_range_impl(
-            self.active_hunks(use_whitespace_diff_mode),
-            use_whitespace_diff_mode,
+            self.active_hunks_for_mode(effective_mode),
+            whitespace_filter,
             filter,
             buffer,
             unstaged_counterpart,
@@ -456,21 +557,26 @@ impl BufferDiffSnapshot {
         range: Range<Anchor>,
         buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        self.raw_hunks_intersecting_range_for_whitespace(range, buffer, false)
+        self.raw_hunks_intersecting_range_for_whitespace_filter(
+            range,
+            buffer,
+            WhitespaceDiffFilter::Disabled,
+        )
     }
 
-    pub fn raw_hunks_intersecting_range_for_whitespace<'a>(
+    pub fn raw_hunks_intersecting_range_for_whitespace_filter<'a>(
         &'a self,
         range: Range<Anchor>,
         buffer: &'a text::BufferSnapshot,
-        use_whitespace_diff_mode: bool,
+        whitespace_filter: WhitespaceDiffFilter,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
         let range = range.to_offset(buffer);
         let filter = move |summary: &DiffHunkSummary| {
             let summary_range = summary.buffer_range.to_offset(buffer);
             !(summary_range.end < range.start) && !(summary_range.start > range.end)
         };
-        self.active_hunks(use_whitespace_diff_mode)
+        let effective_mode = self.effective_whitespace_diff_mode(whitespace_filter);
+        self.active_hunks_for_mode(effective_mode)
             .filter::<_, DiffHunkSummary>(buffer, filter)
             .map(move |hunk| {
                 let buffer_range = hunk.buffer_range.clone();
@@ -497,19 +603,27 @@ impl BufferDiffSnapshot {
         range: Range<Anchor>,
         buffer: &text::BufferSnapshot,
     ) -> Range<usize> {
-        self.base_text_range_for_buffer_range_for_whitespace(range, buffer, false)
+        self.base_text_range_for_buffer_range_for_whitespace_filter(
+            range,
+            buffer,
+            WhitespaceDiffFilter::Disabled,
+        )
     }
 
-    pub fn base_text_range_for_buffer_range_for_whitespace(
+    pub fn base_text_range_for_buffer_range_for_whitespace_filter(
         &self,
         range: Range<Anchor>,
         buffer: &text::BufferSnapshot,
-        use_whitespace_diff_mode: bool,
+        filter: WhitespaceDiffFilter,
     ) -> Range<usize> {
-        if !use_whitespace_diff_mode || self.whitespace_diff_mode == WhitespaceDiffMode::None {
+        let effective_mode = self.effective_whitespace_diff_mode(filter);
+        if effective_mode == WhitespaceDiffMode::None {
             let point_range = range.to_point(buffer);
-            let patch =
-                self.patch_for_buffer_range_impl(point_range.start..=point_range.end, buffer, false);
+            let patch = self.patch_for_buffer_range_impl(
+                point_range.start..=point_range.end,
+                buffer,
+                WhitespaceDiffFilter::Disabled,
+            );
             let start_point = patch.edit_for_old_position(point_range.start).new.start;
             let end_point = patch.edit_for_old_position(point_range.end).new.end;
             let base_text = self.base_text();
@@ -518,159 +632,15 @@ impl BufferDiffSnapshot {
             return start.min(end)..end;
         }
 
-        if !self.base_text_exists {
-            return 0..0;
-        }
-
-        let requested_range = range.to_point(buffer);
-        let mut expanded_range = requested_range.clone();
-        let mut zero_width_base_range: Option<Range<usize>> = None;
-
-        let filter = move |summary: &DiffHunkSummary| {
-            let before_start = summary.buffer_range.end.cmp(&range.start, buffer).is_lt();
-            let after_end = summary.buffer_range.start.cmp(&range.end, buffer).is_gt();
-            !before_start && !after_end
-        };
-
-        for hunk in self
-            .active_hunks(true)
-            .filter::<_, DiffHunkSummary>(buffer, filter)
-        {
-            let hunk_point_range = hunk.buffer_range.to_point(buffer);
-            let overlaps = if requested_range.is_empty() && hunk_point_range.is_empty() {
-                hunk_point_range.start == requested_range.start
-            } else if requested_range.is_empty() {
-                hunk_point_range.start < requested_range.start
-                    && requested_range.start < hunk_point_range.end
-            } else if hunk_point_range.is_empty() {
-                requested_range.start < hunk_point_range.start
-                    && hunk_point_range.start < requested_range.end
-            } else {
-                hunk_point_range.start < requested_range.end
-                    && hunk_point_range.end > requested_range.start
-            };
-            if overlaps {
-                expanded_range.start = expanded_range.start.min(hunk_point_range.start);
-                expanded_range.end = expanded_range.end.max(hunk_point_range.end);
-                if hunk_point_range.is_empty() {
-                    if let Some(base_range) = zero_width_base_range.as_mut() {
-                        base_range.start = base_range.start.min(hunk.diff_base_byte_range.start);
-                        base_range.end = base_range.end.max(hunk.diff_base_byte_range.end);
-                    } else {
-                        zero_width_base_range = Some(hunk.diff_base_byte_range.clone());
-                    }
-                }
-            }
-        }
-
-        if expanded_range.is_empty()
-            && let Some(base_range) = zero_width_base_range
-        {
-            return base_range;
-        }
-
-        let original_snapshot = self.original_buffer_snapshot();
-        let mut edits_since_diff = Patch::new(
-            buffer
-                .edits_since::<Point>(&self.buffer_snapshot.version)
-                .collect::<Vec<_>>(),
-        );
-        edits_since_diff.invert();
-
-        let original_start = {
-            let edit = edits_since_diff.edit_for_old_position(expanded_range.start);
-            if expanded_range.start == edit.old.end && edit.old.start < edit.old.end {
-                edit.new.end
-            } else {
-                edit.new.start
-            }
-        };
-        let original_end = {
-            let edit = edits_since_diff.edit_for_old_position(expanded_range.end);
-            if expanded_range.end == edit.old.start
-                && (edit.old.end > edit.old.start || expanded_range.start < expanded_range.end)
-            {
-                edit.new.start
-            } else {
-                edit.new.end
-            }
-        }
-        .max(original_start);
-
-        let alignment_hunks = self.active_alignment_hunks(true);
-        let original_is_empty = original_start == original_end;
-
-        let start_point = {
-            let mut cursor = alignment_hunks.cursor::<DiffHunkSummary>(original_snapshot);
-            cursor.seek(
-                &original_snapshot.anchor_before(original_start),
-                Bias::Left,
-            );
-            let (mut last_buffer_range, mut last_base) = cursor
-                .prev_item()
-                .map(|previous| {
-                    (
-                        previous.buffer_range.end.to_point(original_snapshot),
-                        previous.diff_base_point_range.end,
-                    )
-                })
-                .unwrap_or((Point::zero(), Point::zero()));
-            loop {
-                let Some(hunk) = cursor.item() else {
-                    break last_base + (original_start - last_buffer_range);
-                };
-                let hunk_buffer_range = hunk.buffer_range.to_point(original_snapshot);
-                if hunk_buffer_range.end < original_start
-                    || (hunk_buffer_range.end == original_start
-                        && (hunk_buffer_range.start < hunk_buffer_range.end || !original_is_empty))
-                {
-                    last_buffer_range = hunk_buffer_range.end;
-                    last_base = hunk.diff_base_point_range.end;
-                    cursor.next();
-                    continue;
-                }
-                if original_start < hunk_buffer_range.start {
-                    break last_base + (original_start - last_buffer_range);
-                } else {
-                    break hunk.diff_base_point_range.start;
-                }
-            }
-        };
-
-        let end_point = {
-            let mut cursor = alignment_hunks.cursor::<DiffHunkSummary>(original_snapshot);
-            cursor.seek(&original_snapshot.anchor_before(original_end), Bias::Left);
-            let (last_buffer_range, last_base) = cursor
-                .prev_item()
-                .map(|previous| {
-                    (
-                        previous.buffer_range.end.to_point(original_snapshot),
-                        previous.diff_base_point_range.end,
-                    )
-                })
-                .unwrap_or((Point::zero(), Point::zero()));
-            if let Some(hunk) = cursor.item() {
-                let hunk_buffer_range = hunk.buffer_range.to_point(original_snapshot);
-                if original_end < hunk_buffer_range.start
-                    || (original_end == hunk_buffer_range.start
-                        && (hunk_buffer_range.start < hunk_buffer_range.end || !original_is_empty))
-                {
-                    last_base + (original_end - last_buffer_range)
-                } else {
-                    hunk.diff_base_point_range.end
-                }
-            } else {
-                last_base + (original_end - last_buffer_range)
-            }
-        };
-
-        let base_text = self.base_text();
-        let end = base_text.point_to_offset(end_point.min(base_text.max_point()));
-        if original_is_empty && zero_width_base_range.is_none() {
-            return end..end;
-        }
-        let start = base_text.point_to_offset(start_point.min(base_text.max_point()));
-        start.min(end)..end
+        let active_hunks = self.active_hunks_for_mode(effective_mode);
+        let alignment_hunks = self.active_alignment_hunks_for_mode(effective_mode);
+        base_text_range_for_buffer_range_whitespace(
+            self,
+            active_hunks,
+            alignment_hunks,
+            range,
+            buffer,
+        )
     }
 
     pub fn hunks_intersecting_range_rev<'a>(
@@ -678,22 +648,27 @@ impl BufferDiffSnapshot {
         range: Range<Anchor>,
         buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        self.hunks_intersecting_range_rev_for_whitespace(range, buffer, false)
+        self.hunks_intersecting_range_rev_for_whitespace_filter(
+            range,
+            buffer,
+            WhitespaceDiffFilter::Disabled,
+        )
     }
 
-    pub fn hunks_intersecting_range_rev_for_whitespace<'a>(
+    pub fn hunks_intersecting_range_rev_for_whitespace_filter<'a>(
         &'a self,
         range: Range<Anchor>,
         buffer: &'a text::BufferSnapshot,
-        use_whitespace_diff_mode: bool,
+        whitespace_filter: WhitespaceDiffFilter,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
         let filter = move |summary: &DiffHunkSummary| {
             let before_start = summary.buffer_range.end.cmp(&range.start, buffer).is_lt();
             let after_end = summary.buffer_range.start.cmp(&range.end, buffer).is_gt();
             !before_start && !after_end
         };
+        let effective_mode = self.effective_whitespace_diff_mode(whitespace_filter);
         self.hunks_intersecting_range_rev_impl(
-            self.active_hunks(use_whitespace_diff_mode),
+            self.active_hunks_for_mode(effective_mode),
             filter,
             buffer,
         )
@@ -704,14 +679,18 @@ impl BufferDiffSnapshot {
         range: Range<usize>,
         main_buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        self.hunks_intersecting_base_text_range_for_whitespace(range, main_buffer, false)
+        self.hunks_intersecting_base_text_range_for_whitespace_filter(
+            range,
+            main_buffer,
+            WhitespaceDiffFilter::Disabled,
+        )
     }
 
-    pub fn hunks_intersecting_base_text_range_for_whitespace<'a>(
+    pub fn hunks_intersecting_base_text_range_for_whitespace_filter<'a>(
         &'a self,
         range: Range<usize>,
         main_buffer: &'a text::BufferSnapshot,
-        use_whitespace_diff_mode: bool,
+        whitespace_filter: WhitespaceDiffFilter,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
         let unstaged_counterpart = self.secondary_diff.as_deref();
         let filter = move |summary: &DiffHunkSummary| {
@@ -719,9 +698,10 @@ impl BufferDiffSnapshot {
             let after_end = summary.diff_base_byte_range.start > range.end;
             !before_start && !after_end
         };
+        let effective_mode = self.effective_whitespace_diff_mode(whitespace_filter);
         self.hunks_intersecting_range_impl(
-            self.active_hunks(use_whitespace_diff_mode),
-            use_whitespace_diff_mode,
+            self.active_hunks_for_mode(effective_mode),
+            whitespace_filter,
             filter,
             main_buffer,
             unstaged_counterpart,
@@ -733,22 +713,27 @@ impl BufferDiffSnapshot {
         range: Range<usize>,
         main_buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        self.hunks_intersecting_base_text_range_rev_for_whitespace(range, main_buffer, false)
+        self.hunks_intersecting_base_text_range_rev_for_whitespace_filter(
+            range,
+            main_buffer,
+            WhitespaceDiffFilter::Disabled,
+        )
     }
 
-    pub fn hunks_intersecting_base_text_range_rev_for_whitespace<'a>(
+    pub fn hunks_intersecting_base_text_range_rev_for_whitespace_filter<'a>(
         &'a self,
         range: Range<usize>,
         main_buffer: &'a text::BufferSnapshot,
-        use_whitespace_diff_mode: bool,
+        whitespace_filter: WhitespaceDiffFilter,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
         let filter = move |summary: &DiffHunkSummary| {
             let before_start = summary.diff_base_byte_range.end.cmp(&range.start).is_lt();
             let after_end = summary.diff_base_byte_range.start.cmp(&range.end).is_gt();
             !before_start && !after_end
         };
+        let effective_mode = self.effective_whitespace_diff_mode(whitespace_filter);
         self.hunks_intersecting_range_rev_impl(
-            self.active_hunks(use_whitespace_diff_mode),
+            self.active_hunks_for_mode(effective_mode),
             filter,
             main_buffer,
         )
@@ -758,18 +743,18 @@ impl BufferDiffSnapshot {
         &'a self,
         buffer_snapshot: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        self.hunks_for_whitespace(buffer_snapshot, false)
+        self.hunks_for_whitespace_filter(buffer_snapshot, WhitespaceDiffFilter::Disabled)
     }
 
-    pub fn hunks_for_whitespace<'a>(
+    pub fn hunks_for_whitespace_filter<'a>(
         &'a self,
         buffer_snapshot: &'a text::BufferSnapshot,
-        use_whitespace_diff_mode: bool,
+        whitespace_filter: WhitespaceDiffFilter,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        self.hunks_intersecting_range_for_whitespace(
+        self.hunks_intersecting_range_for_whitespace_filter(
             Anchor::min_max_range_for_buffer(buffer_snapshot.remote_id()),
             buffer_snapshot,
-            use_whitespace_diff_mode,
+            whitespace_filter,
         )
     }
 
@@ -778,18 +763,18 @@ impl BufferDiffSnapshot {
         range: Range<u32>,
         buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        self.hunks_in_row_range_for_whitespace(range, buffer, false)
+        self.hunks_in_row_range_for_whitespace_filter(range, buffer, WhitespaceDiffFilter::Disabled)
     }
 
-    pub fn hunks_in_row_range_for_whitespace<'a>(
+    pub fn hunks_in_row_range_for_whitespace_filter<'a>(
         &'a self,
         range: Range<u32>,
         buffer: &'a text::BufferSnapshot,
-        use_whitespace_diff_mode: bool,
+        whitespace_filter: WhitespaceDiffFilter,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
         let start = buffer.anchor_before(Point::new(range.start, 0));
         let end = buffer.anchor_after(Point::new(range.end, 0));
-        self.hunks_intersecting_range_for_whitespace(start..end, buffer, use_whitespace_diff_mode)
+        self.hunks_intersecting_range_for_whitespace_filter(start..end, buffer, whitespace_filter)
     }
 
     pub fn range_to_hunk_range(
@@ -797,24 +782,49 @@ impl BufferDiffSnapshot {
         range: Range<Anchor>,
         buffer: &text::BufferSnapshot,
     ) -> (Option<Range<Anchor>>, Option<Range<usize>>) {
-        self.range_to_hunk_range_for_whitespace(range, buffer, false)
+        self.range_to_hunk_range_for_whitespace_filter(
+            range,
+            buffer,
+            WhitespaceDiffFilter::Disabled,
+        )
     }
 
-    pub fn range_to_hunk_range_for_whitespace(
+    fn hunk_ranges_for_secondary_change(
+        &self,
+        secondary_changed_range: Range<Anchor>,
+        buffer: &text::BufferSnapshot,
+        modes: &[WhitespaceDiffMode],
+    ) -> (Option<Range<Anchor>>, Option<Range<usize>>) {
+        let mut hunk_range = None;
+        let mut base_range = None;
+        for mode in modes {
+            let (mode_hunk_range, mode_base_range) = self
+                .range_to_hunk_range_for_whitespace_filter(
+                    secondary_changed_range.clone(),
+                    buffer,
+                    WhitespaceDiffFilter::Override(*mode),
+                );
+            union_optional_anchor_ranges(&mut hunk_range, mode_hunk_range, buffer);
+            union_optional_byte_ranges(&mut base_range, mode_base_range);
+        }
+        (hunk_range, base_range)
+    }
+
+    pub fn range_to_hunk_range_for_whitespace_filter(
         &self,
         range: Range<Anchor>,
         buffer: &text::BufferSnapshot,
-        use_whitespace_diff_mode: bool,
+        whitespace_filter: WhitespaceDiffFilter,
     ) -> (Option<Range<Anchor>>, Option<Range<usize>>) {
         let first_hunk = self
-            .hunks_intersecting_range_for_whitespace(
+            .hunks_intersecting_range_for_whitespace_filter(
                 range.clone(),
                 buffer,
-                use_whitespace_diff_mode,
+                whitespace_filter,
             )
             .next();
         let last_hunk = self
-            .hunks_intersecting_range_rev_for_whitespace(range, buffer, use_whitespace_diff_mode)
+            .hunks_intersecting_range_rev_for_whitespace_filter(range, buffer, whitespace_filter)
             .next();
         let range = first_hunk
             .as_ref()
@@ -882,23 +892,20 @@ impl BufferDiffSnapshot {
             .filter(|hunk| target.cmp(&hunk.buffer_range.start, buffer).is_ge())
     }
 
-    /// Returns a patch mapping the provided main buffer snapshot to the base text of this diff.
-    ///
-    /// The returned patch is guaranteed to be accurate for all main buffer points in the provided range,
-    /// but not necessarily for points outside that range.
-    pub fn patch_for_buffer_range<'a>(
+    pub fn patch_for_buffer_range_for_whitespace_filter<'a>(
         &'a self,
         range: RangeInclusive<Point>,
         buffer: &'a text::BufferSnapshot,
+        filter: WhitespaceDiffFilter,
     ) -> Patch<Point> {
-        self.patch_for_buffer_range_impl(range, buffer, true)
+        self.patch_for_buffer_range_impl(range, buffer, filter)
     }
 
     fn patch_for_buffer_range_impl<'a>(
         &'a self,
         range: RangeInclusive<Point>,
         buffer: &'a text::BufferSnapshot,
-        use_alignment_hunks: bool,
+        whitespace_filter: WhitespaceDiffFilter,
     ) -> Patch<Point> {
         if !self.base_text_exists {
             return Patch::new(vec![Edit {
@@ -921,9 +928,9 @@ impl BufferDiffSnapshot {
 
         let original_snapshot = self.original_buffer_snapshot();
         let base_text = self.base_text();
-        let hunks = self.active_alignment_hunks(use_alignment_hunks);
-        let separate_touching = use_alignment_hunks
-            && self.whitespace_diff_mode == WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines;
+        let effective_mode = self.effective_whitespace_diff_mode(whitespace_filter);
+        let hunks = self.active_alignment_hunks_for_mode(effective_mode);
+        let separate_touching = effective_mode == WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines;
 
         let mut cursor = hunks.cursor(original_snapshot);
         self.hunk_before_buffer_anchor(
@@ -1032,7 +1039,12 @@ impl BufferDiffSnapshot {
 
         let mut hunk_edits = Vec::new();
         let mut last_can_trim_end = false;
-        for hunk in self.active_alignment_hunks(true).iter() {
+        for hunk in self
+            .active_alignment_hunks_for_mode(
+                self.effective_whitespace_diff_mode(WhitespaceDiffFilter::FollowSettings),
+            )
+            .iter()
+        {
             let old_start = hunk.buffer_range.start.to_point(original_snapshot);
             let old_end = hunk.buffer_range.end.to_point(original_snapshot);
             let new_start = base_text.offset_to_point(hunk.diff_base_byte_range.start);
@@ -1060,14 +1072,11 @@ impl BufferDiffSnapshot {
         inverted_edits_since.compose(hunk_edits)
     }
 
-    /// Returns a patch mapping the base text of this diff to the provided main buffer snapshot.
-    ///
-    /// The returned patch is guaranteed to be accurate for all base text points in the provided range,
-    /// but not necessarily for points outside that range.
-    pub fn patch_for_base_text_range<'a>(
+    pub fn patch_for_base_text_range_for_whitespace_filter<'a>(
         &'a self,
         range: RangeInclusive<Point>,
         buffer: &'a text::BufferSnapshot,
+        whitespace_filter: WhitespaceDiffFilter,
     ) -> Patch<Point> {
         if !self.base_text_exists {
             return Patch::new(vec![Edit {
@@ -1082,11 +1091,11 @@ impl BufferDiffSnapshot {
 
         let original_snapshot = self.original_buffer_snapshot();
         let base_text = self.base_text();
-        let separate_touching =
-            self.whitespace_diff_mode == WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines;
+        let effective_mode = self.effective_whitespace_diff_mode(whitespace_filter);
+        let separate_touching = effective_mode == WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines;
         let mut hunk_patch = Vec::new();
         let mut last_can_trim_end = false;
-        let hunks = self.active_alignment_hunks(true);
+        let hunks = self.active_alignment_hunks_for_mode(effective_mode);
         let mut cursor = hunks.cursor(original_snapshot);
         let hunk_before =
             self.hunk_before_base_text_offset(range.start().to_offset(base_text), &mut cursor);
@@ -1099,9 +1108,7 @@ impl BufferDiffSnapshot {
                             >= first_edit.old.start
                     })
                 },
-                |hunk| {
-                    hunk.buffer_range.start.to_point(original_snapshot) >= first_edit.old.start
-                },
+                |hunk| hunk.buffer_range.start.to_point(original_snapshot) >= first_edit.old.start,
             )
         {
             cursor.reset();
@@ -1196,7 +1203,12 @@ impl BufferDiffSnapshot {
 
         let mut hunk_edits: Vec<Edit<Point>> = Vec::new();
         let mut last_can_trim_end = false;
-        for hunk in self.active_alignment_hunks(true).iter() {
+        for hunk in self
+            .active_alignment_hunks_for_mode(
+                self.effective_whitespace_diff_mode(WhitespaceDiffFilter::FollowSettings),
+            )
+            .iter()
+        {
             let old_start = base_text.offset_to_point(hunk.diff_base_byte_range.start);
             let old_end = base_text.offset_to_point(hunk.diff_base_byte_range.end);
             let new_start = hunk.buffer_range.start.to_point(original_snapshot);
@@ -1226,22 +1238,26 @@ impl BufferDiffSnapshot {
         hunk_patch.compose(buffer.edits_since::<Point>(original_snapshot.version()))
     }
 
-    pub fn buffer_point_to_base_text_range(
+    pub fn buffer_point_to_base_text_range_for_whitespace_filter(
         &self,
         point: Point,
         buffer: &text::BufferSnapshot,
+        filter: WhitespaceDiffFilter,
     ) -> Range<Point> {
-        let patch = self.patch_for_buffer_range(point..=point, buffer);
+        let patch =
+            self.patch_for_buffer_range_for_whitespace_filter(point..=point, buffer, filter);
         let edit = patch.edit_for_old_position(point);
         edit.new
     }
 
-    pub fn buffer_point_to_base_text_point(
+    pub fn buffer_point_to_base_text_point_for_whitespace_filter(
         &self,
         point: Point,
         buffer: &text::BufferSnapshot,
+        filter: WhitespaceDiffFilter,
     ) -> Point {
-        let patch = self.patch_for_buffer_range(point..=point, buffer);
+        let patch =
+            self.patch_for_buffer_range_for_whitespace_filter(point..=point, buffer, filter);
         let edit = patch.edit_for_old_position(point);
         if point == edit.old.end {
             edit.new.end
@@ -1250,12 +1266,14 @@ impl BufferDiffSnapshot {
         }
     }
 
-    pub fn base_text_point_to_buffer_point(
+    pub fn base_text_point_to_buffer_point_for_whitespace_filter(
         &self,
         point: Point,
         buffer: &text::BufferSnapshot,
+        filter: WhitespaceDiffFilter,
     ) -> Point {
-        let patch = self.patch_for_base_text_range(point..=point, buffer);
+        let patch =
+            self.patch_for_base_text_range_for_whitespace_filter(point..=point, buffer, filter);
         let edit = patch.edit_for_old_position(point);
         if point == edit.old.end {
             edit.new.end
@@ -1276,24 +1294,24 @@ impl BufferDiffSnapshot {
         buffer: &text::BufferSnapshot,
         file_exists: bool,
     ) -> (Option<Vec<(Range<usize>, Arc<str>)>>, Vec<PendingHunk>) {
-        self.compute_uncommitted_index_edits_for_whitespace(
+        self.compute_uncommitted_index_edits_for_whitespace_filter(
             unstaged_diff,
             stage,
             hunks,
             buffer,
             file_exists,
-            false,
+            WhitespaceDiffFilter::Disabled,
         )
     }
 
-    pub fn compute_uncommitted_index_edits_for_whitespace(
+    pub fn compute_uncommitted_index_edits_for_whitespace_filter(
         &self,
         unstaged_diff: &Self,
         stage: bool,
         hunks: &[DiffHunk],
         buffer: &text::BufferSnapshot,
         file_exists: bool,
-        use_whitespace_diff_mode: bool,
+        filter: WhitespaceDiffFilter,
     ) -> (Option<Vec<(Range<usize>, Arc<str>)>>, Vec<PendingHunk>) {
         let head_text = self
             .base_text_exists
@@ -1344,168 +1362,31 @@ impl BufferDiffSnapshot {
             })
             .peekable();
 
-        if use_whitespace_diff_mode && unstaged_diff.whitespace_diff_mode != WhitespaceDiffMode::None
+        let filtered = self.effective_whitespace_diff_mode(filter) != WhitespaceDiffMode::None;
+        if filtered
+            != (unstaged_diff.effective_whitespace_diff_mode(filter) != WhitespaceDiffMode::None)
         {
-            let mut unstaged_hunk_cursor = unstaged_diff
-                .active_hunks(true)
-                .cursor::<DiffHunkSummary>(buffer);
-            unstaged_hunk_cursor.next();
-
-            while let Some(hunk) = hunks_iter.next() {
-                let mut buffer_anchor_range = hunk.buffer_range.clone();
-                let mut buffer_offset_range = buffer_anchor_range.to_offset(buffer);
-                let mut head_base_range = hunk.diff_base_byte_range.clone();
-                pending.push(PendingHunk::new(
-                    buffer_anchor_range.clone(),
-                    head_base_range.clone(),
-                    version.clone(),
-                    sense,
-                ));
-
-                unstaged_hunk_cursor.slice(&buffer_anchor_range.start, Bias::Left);
-                let mut widened_buffer_range = false;
-
-                loop {
-                    if let Some(unstaged_hunk) = unstaged_hunk_cursor.item() {
-                        let unstaged_hunk_offset_range = unstaged_hunk.buffer_range.to_offset(buffer);
-                        if ranges_overlap(&unstaged_hunk_offset_range, &buffer_offset_range) {
-                            if unstaged_hunk_offset_range.start < buffer_offset_range.start {
-                                buffer_anchor_range.start = unstaged_hunk.buffer_range.start;
-                                buffer_offset_range.start = unstaged_hunk_offset_range.start;
-                                widened_buffer_range = true;
-                            }
-                            if unstaged_hunk_offset_range.end > buffer_offset_range.end {
-                                buffer_anchor_range.end = unstaged_hunk.buffer_range.end;
-                                buffer_offset_range.end = unstaged_hunk_offset_range.end;
-                                widened_buffer_range = true;
-                            }
-                            unstaged_hunk_cursor.next();
-                            continue;
-                        }
-                        if unstaged_hunk_offset_range.end < buffer_offset_range.start
-                            || (unstaged_hunk_offset_range.end == buffer_offset_range.start
-                                && (!unstaged_hunk_offset_range.is_empty()
-                                    || !buffer_offset_range.is_empty()))
-                        {
-                            unstaged_hunk_cursor.next();
-                            continue;
-                        }
-                    }
-
-                    if let Some(next_hunk) = hunks_iter.peek()
-                        && ranges_overlap(
-                            &next_hunk.buffer_range.to_offset(buffer),
-                            &buffer_offset_range,
-                        )
-                        && let Some(merged_hunk) = hunks_iter.next()
-                    {
-                        let next_hunk_offset_range =
-                            merged_hunk.buffer_range.to_offset(buffer);
-                        if next_hunk_offset_range.end > buffer_offset_range.end {
-                            buffer_anchor_range.end = merged_hunk.buffer_range.end;
-                            buffer_offset_range.end = next_hunk_offset_range.end;
-                        }
-                        head_base_range.start = head_base_range
-                            .start
-                            .min(merged_hunk.diff_base_byte_range.start);
-                        head_base_range.end =
-                            head_base_range.end.max(merged_hunk.diff_base_byte_range.end);
-                        pending.push(PendingHunk::new(
-                            merged_hunk.buffer_range.clone(),
-                            merged_hunk.diff_base_byte_range.clone(),
-                            version.clone(),
-                            sense,
-                        ));
-                        continue;
-                    }
-
-                    break;
-                }
-
-                if !stage && widened_buffer_range {
-                    let widened_head_range = self.base_text_range_for_buffer_range_for_whitespace(
-                        buffer_anchor_range.clone(),
-                        buffer,
-                        use_whitespace_diff_mode,
-                    );
-                    head_base_range.start = head_base_range.start.min(widened_head_range.start);
-                    head_base_range.end = head_base_range.end.max(widened_head_range.end);
-                }
-
-                let index_byte_range = unstaged_diff
-                    .base_text_range_for_buffer_range_for_whitespace(
-                        buffer_anchor_range,
-                        buffer,
-                        true,
-                    );
-                let mut index_end = index_byte_range.end.min(index_text.len());
-                let mut index_start = index_byte_range.start.min(index_end);
-                if !stage
-                    && index_start == index_end
-                    && buffer_offset_range.is_empty()
-                    && !head_base_range.is_empty()
-                    && index_start > 0
-                {
-                    let mut blank_start = index_start;
-                    let mut row = index_text.offset_to_point(index_start).row;
-                    if index_start == index_text.point_to_offset(Point::new(row, 0)) {
-                        while row > 0 {
-                            let previous_row_start =
-                                index_text.point_to_offset(Point::new(row - 1, 0));
-                            let previous_row_text: String = index_text
-                                .chunks_in_range(previous_row_start..blank_start)
-                                .collect();
-                            let trimmed = previous_row_text.trim_end_matches('\n');
-                            if !trimmed.chars().all(is_horizontal_whitespace) {
-                                break;
-                            }
-                            blank_start = previous_row_start;
-                            row -= 1;
-                        }
-                    }
-                    if blank_start < index_start {
-                        let gap_len = index_start - blank_start;
-                        let gap: String = index_text
-                            .chunks_in_range(blank_start..index_start)
-                            .collect();
-                        let head_end = head_base_range.end.min(head_text.len());
-                        let head_start = head_base_range.start.min(head_end);
-                        let head_prefix: String = head_text
-                            .chunks_in_range(head_start.saturating_sub(gap_len)..head_start)
-                            .collect();
-                        let head_suffix: String = head_text
-                            .chunks_in_range(head_end..(head_end + gap_len).min(head_text.len()))
-                            .collect();
-                        if head_prefix != gap && head_suffix == gap {
-                            index_start = blank_start;
-                            index_end = blank_start;
-                        }
-                    }
-                }
-                let index_byte_range = index_start..index_end;
-
-                let replacement_text: Arc<str> = if stage {
-                    log::debug!("staging hunk {:?}", buffer_offset_range);
-                    Arc::from(
-                        buffer
-                            .text_for_range(buffer_offset_range)
-                            .collect::<String>(),
-                    )
-                } else {
-                    log::debug!("unstaging hunk {:?}", buffer_offset_range);
-                    Arc::from(
-                        head_text
-                            .chunks_in_range(head_base_range)
-                            .collect::<String>(),
-                    )
-                };
-
-                push_disjoint_index_edit(&mut edits, index_byte_range, replacement_text);
-            }
-
-            #[cfg(debug_assertions)]
-            debug_assert_index_edits_disjoint(&edits);
-
+            // The two diffs are in different modes until the override
+            // recalculation lands; staging against raw hunks would write
+            // whitespace the view hides into the index. `Some` of no edits,
+            // because `None` means the file is removed from the index.
+            return (Some(Vec::new()), Vec::new());
+        }
+        if filtered {
+            push_whitespace_uncommitted_index_edits(
+                self,
+                unstaged_diff,
+                filter,
+                stage,
+                hunks_iter,
+                buffer,
+                &head_text,
+                &index_text,
+                &version,
+                sense,
+                &mut edits,
+                &mut pending,
+            );
             return (Some(edits), pending);
         }
 
@@ -1626,181 +1507,6 @@ impl BufferDiffSnapshot {
     }
 }
 
-fn next_line_char_len(snapshot: &text::BufferSnapshot, point: Point) -> Option<u32> {
-    let character = snapshot.chars_at(point).next()?;
-    if character == '\n' || character == '\r' {
-        None
-    } else {
-        Some(character.len_utf8() as u32)
-    }
-}
-
-fn prev_alignment_hunk_can_trim(
-    cursor: &sum_tree::Cursor<'_, '_, InternalDiffHunk, DiffHunkSummary>,
-    previous_hunk: &InternalDiffHunk,
-    original_snapshot: &text::BufferSnapshot,
-    base_text: &text::BufferSnapshot,
-    invert: bool,
-) -> bool {
-    let mut previous_old = previous_hunk.buffer_range.to_point(original_snapshot);
-    let mut previous_new = previous_hunk.diff_base_byte_range.to_point(base_text);
-    if invert {
-        std::mem::swap(&mut previous_old, &mut previous_new);
-    }
-    if previous_old.start < previous_old.end && previous_new.start < previous_new.end {
-        return true;
-    }
-    let (old_snapshot, new_snapshot) = if invert {
-        (base_text, original_snapshot)
-    } else {
-        (original_snapshot, base_text)
-    };
-    let mut backward_cursor = cursor.clone();
-    backward_cursor.prev();
-    while let Some(earlier_hunk) = backward_cursor.prev_item() {
-        let mut earlier_old = earlier_hunk.buffer_range.to_point(original_snapshot);
-        let mut earlier_new = earlier_hunk.diff_base_byte_range.to_point(base_text);
-        if invert {
-            std::mem::swap(&mut earlier_old, &mut earlier_new);
-        }
-        if earlier_old.end < previous_old.start && earlier_new.end < previous_new.start {
-            break;
-        }
-        let previous_non_empty_both =
-            previous_old.start < previous_old.end && previous_new.start < previous_new.end;
-        let can_advance_start = previous_non_empty_both
-            && next_line_char_len(old_snapshot, previous_old.start).is_some_and(|step| {
-                let nudged = Point::new(previous_old.start.row, previous_old.start.column + step);
-                nudged <= previous_old.end && earlier_old.end < nudged
-            })
-            && next_line_char_len(new_snapshot, previous_new.start).is_some_and(|step| {
-                let nudged = Point::new(previous_new.start.row, previous_new.start.column + step);
-                nudged <= previous_new.end && earlier_new.end < nudged
-            });
-        if can_advance_start {
-            break;
-        }
-        let earlier_can_shrink = earlier_old.start < earlier_old.end
-            && earlier_new.start < earlier_new.end
-            && earlier_old.end.column == 0
-            && earlier_old.end.row > 0
-            && earlier_new.end.column == 0
-            && earlier_new.end.row > 0
-            && old_snapshot.line_len(earlier_old.end.row - 1) > 0
-            && new_snapshot.line_len(earlier_new.end.row - 1) > 0;
-        if earlier_can_shrink {
-            break;
-        }
-        previous_old.start = previous_old.start.min(earlier_old.start);
-        previous_old.end = previous_old.end.max(earlier_old.end);
-        previous_new.start = previous_new.start.min(earlier_new.start);
-        previous_new.end = previous_new.end.max(earlier_new.end);
-        if previous_old.start < previous_old.end && previous_new.start < previous_new.end {
-            return true;
-        }
-        backward_cursor.prev();
-    }
-    false
-}
-
-fn separate_touching_edits(
-    last: &mut Edit<Point>,
-    last_can_trim_end: &mut bool,
-    edit: &mut Edit<Point>,
-    old_snapshot: &text::BufferSnapshot,
-    new_snapshot: &text::BufferSnapshot,
-) -> bool {
-    if edit.old.start < edit.old.end
-        && edit.new.start < edit.new.end
-        && let Some(old_step) = next_line_char_len(old_snapshot, edit.old.start)
-        && let Some(new_step) = next_line_char_len(new_snapshot, edit.new.start)
-    {
-        let nudged_old = Point::new(edit.old.start.row, edit.old.start.column + old_step);
-        let nudged_new = Point::new(edit.new.start.row, edit.new.start.column + new_step);
-        if nudged_old <= edit.old.end
-            && nudged_new <= edit.new.end
-            && last.old.end < nudged_old
-            && last.new.end < nudged_new
-        {
-            edit.old.start = nudged_old;
-            edit.new.start = nudged_new;
-            return true;
-        }
-    }
-
-    if *last_can_trim_end
-        && last.old.end.column == 0
-        && last.old.end.row > 0
-        && last.new.end.column == 0
-        && last.new.end.row > 0
-    {
-        let old_previous_len = old_snapshot.line_len(last.old.end.row - 1);
-        let new_previous_len = new_snapshot.line_len(last.new.end.row - 1);
-        if old_previous_len > 0 && new_previous_len > 0 {
-            let trimmed_old = Point::new(last.old.end.row - 1, old_previous_len);
-            let trimmed_new = Point::new(last.new.end.row - 1, new_previous_len);
-            if last.old.start < trimmed_old
-                && last.new.start < trimmed_new
-                && trimmed_old < edit.old.start
-                && trimmed_new < edit.new.start
-            {
-                last.old.end = trimmed_old;
-                last.new.end = trimmed_new;
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-fn push_disjoint_alignment_edit(
-    edits: &mut Vec<Edit<Point>>,
-    last_can_trim_end: &mut bool,
-    mut edit: Edit<Point>,
-    can_trim_end: bool,
-    separate_touching: bool,
-    old_snapshot: &text::BufferSnapshot,
-    new_snapshot: &text::BufferSnapshot,
-) {
-    if let Some(last) = edits.last_mut()
-        && (last.old.end >= edit.old.start || last.new.end >= edit.new.start)
-    {
-        if separate_touching
-            && separate_touching_edits(
-                last,
-                last_can_trim_end,
-                &mut edit,
-                old_snapshot,
-                new_snapshot,
-            )
-        {
-            edits.push(edit);
-            *last_can_trim_end = can_trim_end;
-            return;
-        }
-
-        last.old.end = last.old.end.max(edit.old.end);
-        last.new.end = last.new.end.max(edit.new.end);
-        *last_can_trim_end = last.old.start < last.old.end && last.new.start < last.new.end;
-    } else {
-        edits.push(edit);
-        *last_can_trim_end = can_trim_end;
-    }
-}
-
-fn ranges_overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
-    if a.is_empty() && b.is_empty() {
-        a.start == b.start
-    } else if a.is_empty() {
-        b.start < a.start && a.start < b.end
-    } else if b.is_empty() {
-        a.start < b.start && b.start < a.end
-    } else {
-        a.start < b.end && b.start < a.end
-    }
-}
-
 fn push_disjoint_index_edit(
     edits: &mut Vec<(Range<usize>, Arc<str>)>,
     index_byte_range: Range<usize>,
@@ -1868,41 +1574,43 @@ impl BufferDiffSnapshot {
     fn hunks_intersecting_range_impl<'a>(
         &'a self,
         hunks: &'a SumTree<InternalDiffHunk>,
-        use_whitespace_diff_mode: bool,
+        whitespace_filter: WhitespaceDiffFilter,
         filter: impl 'a + Fn(&DiffHunkSummary) -> bool,
         buffer: &'a text::BufferSnapshot,
         secondary: Option<&'a Self>,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        let anchor_iter = hunks
-            .filter::<_, DiffHunkSummary>(buffer, filter)
-            .flat_map(move |hunk| {
-                [
-                    (
-                        hunk.buffer_range.start,
+        let anchor_iter =
+            hunks
+                .filter::<_, DiffHunkSummary>(buffer, filter)
+                .flat_map(move |hunk| {
+                    [
                         (
                             hunk.buffer_range.start,
-                            hunk.diff_base_byte_range.start,
-                            hunk,
+                            (
+                                hunk.buffer_range.start,
+                                hunk.diff_base_byte_range.start,
+                                hunk,
+                            ),
                         ),
-                    ),
-                    (
-                        hunk.buffer_range.end,
-                        (hunk.buffer_range.end, hunk.diff_base_byte_range.end, hunk),
-                    ),
-                ]
-            });
+                        (
+                            hunk.buffer_range.end,
+                            (hunk.buffer_range.end, hunk.diff_base_byte_range.end, hunk),
+                        ),
+                    ]
+                });
 
         let mut pending_hunks_cursor = self.pending_hunks.cursor::<DiffHunkSummary>(buffer);
         pending_hunks_cursor.next();
 
-        let mut secondary_cursor = None;
-        if let Some(secondary) = secondary.as_ref() {
+        let effective_mode = self.effective_whitespace_diff_mode(whitespace_filter);
+        let mut secondary_cursor = secondary.as_ref().map(|secondary| {
+            let secondary_mode = secondary.effective_whitespace_diff_mode(whitespace_filter);
             let mut cursor = secondary
-                .active_hunks(use_whitespace_diff_mode)
+                .active_hunks_for_mode(secondary_mode)
                 .cursor::<DiffHunkSummary>(buffer);
             cursor.next();
-            secondary_cursor = Some(cursor);
-        }
+            cursor
+        });
 
         let max_point = buffer.max_point();
         let mut summaries = buffer.summaries_for_anchors_with_payload::<Point, _, _>(anchor_iter);
@@ -1993,9 +1701,8 @@ impl BufferDiffSnapshot {
                     }
 
                     let primary_is_empty = start_point == end_point;
-                    let allow_boundary_touch = !use_whitespace_diff_mode
-                        || self.whitespace_diff_mode
-                            != WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines;
+                    let allow_boundary_touch =
+                        effective_mode != WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines;
                     let mut secondary_probe = secondary_cursor.clone();
                     while let Some(secondary_hunk) = secondary_probe.item() {
                         let mut secondary_range = secondary_hunk.buffer_range.to_point(buffer);
@@ -2121,6 +1828,22 @@ struct ResolvedDiffOptions {
     language_scope: Option<language::LanguageScope>,
 }
 
+impl ResolvedDiffOptions {
+    fn with_whitespace_diff_mode(&self, whitespace_diff_mode: WhitespaceDiffMode) -> Self {
+        Self {
+            word_diff_options: self.word_diff_options.as_ref().map(|options| DiffOptions {
+                language_scope: options.language_scope.clone(),
+                whitespace_diff_mode,
+                ..*options
+            }),
+            whitespace_diff_mode,
+            language_scope: self.language_scope.clone(),
+        }
+    }
+}
+
+type SnapshotSettings = (WhitespaceDiffMode, bool, Option<LanguageName>);
+
 fn build_diff_options(
     file: Option<&Arc<dyn language::File>>,
     language: Option<LanguageName>,
@@ -2229,603 +1952,6 @@ pub fn changed_row_ranges(base_text: &str, buffer_text: &str) -> Vec<(Range<u32>
         .hunks()
         .map(|hunk| (hunk.before, hunk.after))
         .collect()
-}
-
-fn compute_whitespace_and_alignment_hunks(
-    diff_base: &str,
-    diff_base_rope: &Rope,
-    buffer: &text::BufferSnapshot,
-    diff_options: &ResolvedDiffOptions,
-) -> (SumTree<InternalDiffHunk>, SumTree<InternalDiffHunk>) {
-    let buffer_text = buffer.as_rope().to_string();
-    match diff_options.whitespace_diff_mode {
-        WhitespaceDiffMode::None => (SumTree::new(buffer), SumTree::new(buffer)),
-        WhitespaceDiffMode::TrimWhitespace => {
-            let mut input = InternedInput::default();
-            input.update_before(
-                lines(diff_base)
-                    .map(|line| line.trim_end_matches('\n').trim_matches(HORIZONTAL_WHITESPACE)),
-            );
-            input.update_after(
-                lines(buffer_text.as_str())
-                    .map(|line| line.trim_end_matches('\n').trim_matches(HORIZONTAL_WHITESPACE)),
-            );
-            let mut diff = Diff::compute(Algorithm::Histogram, &input);
-            diff.postprocess_lines(&input);
-            let mut sink = HunkSink::new(
-                diff_base,
-                diff_base_rope,
-                buffer,
-                diff_options.word_diff_options.as_ref(),
-            );
-            for hunk in diff.hunks() {
-                sink.process_change(hunk.before, hunk.after);
-            }
-            let mut tree = SumTree::new(buffer);
-            for hunk in sink.finish() {
-                tree.push(hunk, buffer);
-            }
-            (tree.clone(), tree)
-        }
-        WhitespaceDiffMode::IgnoreWhitespace => {
-            #[derive(Default)]
-            struct NormalizedLine<'a> {
-                raw: &'a str,
-                tokens: Vec<&'a str>,
-            }
-
-            impl PartialEq for NormalizedLine<'_> {
-                fn eq(&self, other: &Self) -> bool {
-                    self.tokens == other.tokens
-                }
-            }
-
-            impl Eq for NormalizedLine<'_> {}
-
-            impl std::hash::Hash for NormalizedLine<'_> {
-                fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                    self.tokens.hash(state);
-                }
-            }
-
-            fn normalize_line<'a>(
-                line: &'a str,
-                scope: Option<language::LanguageScope>,
-            ) -> NormalizedLine<'a> {
-                NormalizedLine {
-                    raw: line,
-                    tokens: tokenize_with_newlines(line.trim_end_matches('\n'), scope)
-                        .filter(|(token, _)| !token.chars().all(is_horizontal_whitespace))
-                        .map(|(token, _)| token)
-                        .collect(),
-                }
-            }
-
-            let mut input = InternedInput::default();
-            input.update_before(
-                lines(diff_base)
-                    .map(|line| normalize_line(line, diff_options.language_scope.clone())),
-            );
-            input.update_after(
-                lines(buffer_text.as_str())
-                    .map(|line| normalize_line(line, diff_options.language_scope.clone())),
-            );
-            let mut diff = Diff::compute(Algorithm::Histogram, &input);
-            diff.postprocess_with_heuristic(
-                &input,
-                IndentHeuristic::new(|token| {
-                    IndentLevel::for_ascii_line(
-                        input.interner[token].raw.as_bytes().iter().copied(),
-                        8,
-                    )
-                }),
-            );
-            let mut sink = HunkSink::new(
-                diff_base,
-                diff_base_rope,
-                buffer,
-                diff_options.word_diff_options.as_ref(),
-            );
-            for hunk in diff.hunks() {
-                sink.process_change(hunk.before, hunk.after);
-            }
-            let mut tree = SumTree::new(buffer);
-            for hunk in sink.finish() {
-                tree.push(hunk, buffer);
-            }
-            (tree.clone(), tree)
-        }
-        WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines => {
-            compute_ignore_whitespace_and_empty_lines_hunks(
-                diff_base,
-                diff_base_rope,
-                &buffer_text,
-                buffer,
-                diff_options,
-            )
-        }
-    }
-}
-
-struct IndexedToken<'a> {
-    text: &'a str,
-    row: u32,
-}
-
-fn collect_indexed_non_whitespace_tokens<'a>(
-    text: &'a str,
-    line_offsets: &[usize],
-    language_scope: Option<language::LanguageScope>,
-) -> Vec<IndexedToken<'a>> {
-    let mut tokens = Vec::new();
-    let mut row = 0usize;
-    for (token, byte_range) in non_whitespace_tokens(text, language_scope) {
-        while row + 2 < line_offsets.len() && byte_range.start >= line_offsets[row + 1] {
-            row += 1;
-        }
-        tokens.push(IndexedToken {
-            text: token,
-            row: row as u32,
-        });
-    }
-    tokens
-}
-
-#[derive(Clone, Debug)]
-struct AlignmentRowEntry {
-    old_rows: Range<u32>,
-    new_rows: Range<u32>,
-    visible: bool,
-}
-
-fn push_hidden_alignment_entry(
-    entries: &mut Vec<AlignmentRowEntry>,
-    old_rows: Range<u32>,
-    new_rows: Range<u32>,
-) {
-    if old_rows.len() == new_rows.len() {
-        return;
-    }
-    let has_empty_side = old_rows.is_empty() || new_rows.is_empty();
-    if let Some(last) = entries.last_mut()
-        && !last.visible
-        && (last.old_rows.is_empty() || last.new_rows.is_empty()) == has_empty_side
-        && (last.old_rows.end >= old_rows.start || last.new_rows.end >= new_rows.start)
-    {
-        last.old_rows.end = last.old_rows.end.max(old_rows.end);
-        last.new_rows.end = last.new_rows.end.max(new_rows.end);
-    } else {
-        entries.push(AlignmentRowEntry {
-            old_rows,
-            new_rows,
-            visible: false,
-        });
-    }
-}
-
-fn collect_hidden_gap_entries(
-    gap_old: Range<u32>,
-    gap_new: Range<u32>,
-    matched_pairs: &[(usize, usize)],
-    pair_index: &mut usize,
-    before_tokens: &[IndexedToken],
-    after_tokens: &[IndexedToken],
-    entries: &mut Vec<AlignmentRowEntry>,
-) {
-    while *pair_index < matched_pairs.len() {
-        let (before_token_index, after_token_index) = matched_pairs[*pair_index];
-        if before_tokens[before_token_index].row < gap_old.start
-            || after_tokens[after_token_index].row < gap_new.start
-        {
-            *pair_index += 1;
-        } else {
-            break;
-        }
-    }
-
-    let mut current_old_row = gap_old.start;
-    let mut current_new_row = gap_new.start;
-
-    while *pair_index < matched_pairs.len() {
-        let (before_token_index, after_token_index) = matched_pairs[*pair_index];
-        let old_row = before_tokens[before_token_index].row;
-        let new_row = after_tokens[after_token_index].row;
-        if old_row >= gap_old.end || new_row >= gap_new.end {
-            break;
-        }
-
-        let component_old_start = old_row;
-        let mut component_old_end = old_row + 1;
-        let component_new_start = new_row;
-        let mut component_new_end = new_row + 1;
-        *pair_index += 1;
-
-        while *pair_index < matched_pairs.len() {
-            let (next_before_token_index, next_after_token_index) = matched_pairs[*pair_index];
-            let next_old_row = before_tokens[next_before_token_index].row;
-            let next_new_row = after_tokens[next_after_token_index].row;
-            if next_old_row >= gap_old.end || next_new_row >= gap_new.end {
-                break;
-            }
-            if next_old_row < component_old_end || next_new_row < component_new_end {
-                component_old_end = component_old_end.max(next_old_row + 1).min(gap_old.end);
-                component_new_end = component_new_end.max(next_new_row + 1).min(gap_new.end);
-                *pair_index += 1;
-            } else {
-                break;
-            }
-        }
-
-        push_hidden_alignment_entry(
-            entries,
-            current_old_row..component_old_start,
-            current_new_row..component_new_start,
-        );
-        push_hidden_alignment_entry(
-            entries,
-            component_old_start..component_old_end,
-            component_new_start..component_new_end,
-        );
-
-        current_old_row = component_old_end;
-        current_new_row = component_new_end;
-    }
-
-    push_hidden_alignment_entry(
-        entries,
-        current_old_row..gap_old.end,
-        current_new_row..gap_new.end,
-    );
-}
-
-fn union_row_range(target: &mut Option<Range<u32>>, min_row: u32, max_row: u32) -> bool {
-    if min_row >= max_row {
-        return false;
-    }
-    match target {
-        Some(range) => {
-            let mut changed = false;
-            if min_row < range.start {
-                range.start = min_row;
-                changed = true;
-            }
-            if max_row > range.end {
-                range.end = max_row;
-                changed = true;
-            }
-            changed
-        }
-        None => {
-            *target = Some(min_row..max_row);
-            true
-        }
-    }
-}
-
-fn expand_rows_to_closure(
-    old_rows: &mut Option<Range<u32>>,
-    new_rows: &mut Option<Range<u32>>,
-    old_row_to_new: &[(u32, u32)],
-    new_row_to_old: &[(u32, u32)],
-) {
-    let mut checked_old: Option<Range<u32>> = old_rows
-        .as_ref()
-        .map(|range| range.start..range.start);
-    let mut checked_new: Option<Range<u32>> = new_rows
-        .as_ref()
-        .map(|range| range.start..range.start);
-
-    loop {
-        let mut changed = false;
-
-        if let Some(old_range) = old_rows.clone() {
-            let (check_old_prefix, check_old_suffix) = match checked_old.as_mut() {
-                Some(checked) => {
-                    let prefix = old_range.start..checked.start;
-                    let suffix = checked.end..old_range.end;
-                    *checked = old_range;
-                    (prefix, suffix)
-                }
-                None => {
-                    checked_old = Some(old_range.clone());
-                    (old_range, 0..0)
-                }
-            };
-            for row in check_old_prefix.chain(check_old_suffix) {
-                let (min_new, max_new) = old_row_to_new[row as usize];
-                if union_row_range(new_rows, min_new, max_new) {
-                    changed = true;
-                }
-            }
-        }
-
-        if let Some(new_range) = new_rows.clone() {
-            let (check_new_prefix, check_new_suffix) = match checked_new.as_mut() {
-                Some(checked) => {
-                    let prefix = new_range.start..checked.start;
-                    let suffix = checked.end..new_range.end;
-                    *checked = new_range;
-                    (prefix, suffix)
-                }
-                None => {
-                    checked_new = Some(new_range.clone());
-                    (new_range, 0..0)
-                }
-            };
-            for row in check_new_prefix.chain(check_new_suffix) {
-                let (min_old, max_old) = new_row_to_old[row as usize];
-                if union_row_range(old_rows, min_old, max_old) {
-                    changed = true;
-                }
-            }
-        }
-
-        if !changed {
-            break;
-        }
-    }
-}
-
-fn compute_ignore_whitespace_and_empty_lines_hunks(
-    diff_base: &str,
-    diff_base_rope: &Rope,
-    buffer_text: &str,
-    buffer: &text::BufferSnapshot,
-    diff_options: &ResolvedDiffOptions,
-) -> (SumTree<InternalDiffHunk>, SumTree<InternalDiffHunk>) {
-    let old_line_offsets = HunkSink::compute_line_offsets(diff_base);
-    let new_line_offsets = HunkSink::compute_line_offsets(buffer_text);
-    let old_line_count = old_line_offsets.len().saturating_sub(1) as u32;
-    let new_line_count = new_line_offsets.len().saturating_sub(1) as u32;
-
-    let before_tokens = collect_indexed_non_whitespace_tokens(
-        diff_base,
-        &old_line_offsets,
-        diff_options.language_scope.clone(),
-    );
-    let after_tokens = collect_indexed_non_whitespace_tokens(
-        buffer_text,
-        &new_line_offsets,
-        diff_options.language_scope.clone(),
-    );
-
-    let (visible_row_hunks, matched_pairs): (Vec<(Range<u32>, Range<u32>)>, Vec<(usize, usize)>) =
-        if before_tokens.len() == after_tokens.len()
-            && before_tokens
-                .iter()
-                .zip(&after_tokens)
-                .all(|(before, after)| before.text == after.text)
-        {
-            (
-                Vec::new(),
-                (0..before_tokens.len()).map(|index| (index, index)).collect(),
-            )
-        } else {
-            let mut token_input = InternedInput::default();
-            token_input.update_before(before_tokens.iter().map(|token| token.text));
-            token_input.update_after(after_tokens.iter().map(|token| token.text));
-            let token_diff = Diff::compute(Algorithm::Histogram, &token_input);
-
-            let raw_token_hunks: Vec<_> = token_diff
-                .hunks()
-                .map(|hunk| (hunk.before, hunk.after))
-                .collect();
-
-            let mut matched_pairs = Vec::new();
-            let mut old_cursor = 0usize;
-            let mut new_cursor = 0usize;
-            for (before_range, after_range) in &raw_token_hunks {
-                while old_cursor < before_range.start as usize
-                    && new_cursor < after_range.start as usize
-                {
-                    matched_pairs.push((old_cursor, new_cursor));
-                    old_cursor += 1;
-                    new_cursor += 1;
-                }
-                old_cursor = before_range.end as usize;
-                new_cursor = after_range.end as usize;
-            }
-            while old_cursor < before_tokens.len() && new_cursor < after_tokens.len() {
-                matched_pairs.push((old_cursor, new_cursor));
-                old_cursor += 1;
-                new_cursor += 1;
-            }
-
-            let mut old_row_to_new = vec![(u32::MAX, 0u32); old_line_count as usize];
-            let mut new_row_to_old = vec![(u32::MAX, 0u32); new_line_count as usize];
-            for &(before_token_index, after_token_index) in &matched_pairs {
-                let old_row = before_tokens[before_token_index].row;
-                let new_row = after_tokens[after_token_index].row;
-                let old_slot = &mut old_row_to_new[old_row as usize];
-                old_slot.0 = old_slot.0.min(new_row);
-                old_slot.1 = old_slot.1.max(new_row + 1);
-                let new_slot = &mut new_row_to_old[new_row as usize];
-                new_slot.0 = new_slot.0.min(old_row);
-                new_slot.1 = new_slot.1.max(old_row + 1);
-            }
-
-            let mut visible_hunks: Vec<(Range<u32>, Range<u32>)> = Vec::new();
-            for (before_token_range, after_token_range) in raw_token_hunks {
-                let mut old_rows = (!before_token_range.is_empty()).then(|| {
-                    let start_row = before_tokens[before_token_range.start as usize].row;
-                    let end_row = before_tokens[before_token_range.end as usize - 1].row + 1;
-                    start_row..end_row
-                });
-                let mut new_rows = (!after_token_range.is_empty()).then(|| {
-                    let start_row = after_tokens[after_token_range.start as usize].row;
-                    let end_row = after_tokens[after_token_range.end as usize - 1].row + 1;
-                    start_row..end_row
-                });
-
-                expand_rows_to_closure(
-                    &mut old_rows,
-                    &mut new_rows,
-                    &old_row_to_new,
-                    &new_row_to_old,
-                );
-
-                let mut expanded_split = false;
-                if old_rows.is_none() {
-                    if before_token_range.start == 0 {
-                        old_rows = Some(0..0);
-                    } else {
-                        let token_start = before_token_range.start as usize;
-                        let previous_row = before_tokens[token_start - 1].row;
-                        if token_start < before_tokens.len()
-                            && before_tokens[token_start].row == previous_row
-                        {
-                            old_rows = Some(previous_row..(previous_row + 1));
-                            expanded_split = true;
-                        } else {
-                            let row = previous_row + 1;
-                            old_rows = Some(row..row);
-                        }
-                    }
-                }
-                if new_rows.is_none() {
-                    if after_token_range.start == 0 {
-                        new_rows = Some(0..0);
-                    } else {
-                        let token_start = after_token_range.start as usize;
-                        let previous_row = after_tokens[token_start - 1].row;
-                        if token_start < after_tokens.len()
-                            && after_tokens[token_start].row == previous_row
-                        {
-                            new_rows = Some(previous_row..(previous_row + 1));
-                            expanded_split = true;
-                        } else {
-                            let row = previous_row + 1;
-                            new_rows = Some(row..row);
-                        }
-                    }
-                }
-                if expanded_split {
-                    expand_rows_to_closure(
-                        &mut old_rows,
-                        &mut new_rows,
-                        &old_row_to_new,
-                        &new_row_to_old,
-                    );
-                }
-
-                let mut current_old = old_rows.unwrap_or(0..0);
-                let mut current_new = new_rows.unwrap_or(0..0);
-                while let Some((last_old, last_new)) = visible_hunks.last()
-                    && (current_old.start < last_old.end
-                        || current_new.start < last_new.end
-                        || (current_old.start == last_old.end
-                            && current_new.start == last_new.end))
-                    && let Some((last_old, last_new)) = visible_hunks.pop()
-                {
-                    current_old.start = current_old.start.min(last_old.start);
-                    current_old.end = current_old.end.max(last_old.end);
-                    current_new.start = current_new.start.min(last_new.start);
-                    current_new.end = current_new.end.max(last_new.end);
-                }
-                visible_hunks.push((current_old, current_new));
-            }
-
-            // Re-filter matched_pairs to pairs strictly outside merged visible hunks.
-            let mut covered_old = HashSet::new();
-            let mut covered_new = HashSet::new();
-            for (old_rows, new_rows) in &visible_hunks {
-                for row in old_rows.clone() {
-                    covered_old.insert(row);
-                }
-                for row in new_rows.clone() {
-                    covered_new.insert(row);
-                }
-            }
-            matched_pairs.retain(|&(before_token_index, after_token_index)| {
-                !covered_old.contains(&before_tokens[before_token_index].row)
-                    && !covered_new.contains(&after_tokens[after_token_index].row)
-            });
-
-            (visible_hunks, matched_pairs)
-        };
-
-    let mut whitespace_tree = SumTree::new(buffer);
-    for (old_rows, new_rows) in &visible_row_hunks {
-        let diff_base_byte_range =
-            old_line_offsets[old_rows.start as usize]..old_line_offsets[old_rows.end as usize];
-        let hunk = build_internal_hunk(
-            diff_base_byte_range,
-            old_rows.len(),
-            new_rows.clone(),
-            diff_base_rope,
-            buffer,
-            diff_options.word_diff_options.as_ref(),
-            true,
-        );
-        whitespace_tree.push(hunk, buffer);
-    }
-
-    let mut raw_entries = Vec::new();
-    let mut pair_index = 0usize;
-    let mut previous_old_row = 0u32;
-    let mut previous_new_row = 0u32;
-    for (visible_old_rows, visible_new_rows) in &visible_row_hunks {
-        collect_hidden_gap_entries(
-            previous_old_row..visible_old_rows.start,
-            previous_new_row..visible_new_rows.start,
-            &matched_pairs,
-            &mut pair_index,
-            &before_tokens,
-            &after_tokens,
-            &mut raw_entries,
-        );
-        raw_entries.push(AlignmentRowEntry {
-            old_rows: visible_old_rows.clone(),
-            new_rows: visible_new_rows.clone(),
-            visible: true,
-        });
-        previous_old_row = visible_old_rows.end;
-        previous_new_row = visible_new_rows.end;
-    }
-    collect_hidden_gap_entries(
-        previous_old_row..old_line_count,
-        previous_new_row..new_line_count,
-        &matched_pairs,
-        &mut pair_index,
-        &before_tokens,
-        &after_tokens,
-        &mut raw_entries,
-    );
-
-    let mut alignment_tree = SumTree::new(buffer);
-    for entry in raw_entries {
-        let old_bytes = old_line_offsets[entry.old_rows.start as usize]
-            ..old_line_offsets[entry.old_rows.end as usize];
-        let new_bytes = new_line_offsets[entry.new_rows.start as usize]
-            ..new_line_offsets[entry.new_rows.end as usize];
-
-        let hunk = if entry.visible {
-            build_internal_hunk(
-                old_bytes,
-                entry.old_rows.len(),
-                entry.new_rows,
-                diff_base_rope,
-                buffer,
-                None,
-                true,
-            )
-        } else {
-            let start_point = buffer.offset_to_point(new_bytes.start);
-            let end_point = buffer.offset_to_point(new_bytes.end);
-            let buffer_range = buffer.anchor_before(start_point)..buffer.anchor_before(end_point);
-            InternalDiffHunk {
-                buffer_range,
-                diff_base_byte_range: old_bytes.clone(),
-                diff_base_point_range: diff_base_rope.offset_to_point(old_bytes.start)
-                    ..diff_base_rope.offset_to_point(old_bytes.end),
-                base_word_diffs: Vec::default(),
-                buffer_word_diffs: Vec::default(),
-            }
-        };
-        alignment_tree.push(hunk, buffer);
-    }
-
-    (whitespace_tree, alignment_tree)
 }
 
 fn build_internal_hunk(
@@ -3206,6 +2332,11 @@ impl BufferDiff {
             buffer_snapshot: buffer.clone(),
             secondary_diff: None,
             operations: None,
+            viewer_overrides: HashMap::default(),
+            recalculate_override_task: Task::ready(()),
+            owns_overrides: false,
+            settings_language: None,
+            _secondary_subscription: None,
         }
     }
 
@@ -3222,11 +2353,23 @@ impl BufferDiff {
             buffer_snapshot: buffer.clone(),
             secondary_diff: None,
             operations: None,
+            viewer_overrides: HashMap::default(),
+            recalculate_override_task: Task::ready(()),
+            owns_overrides: false,
+            settings_language: None,
+            _secondary_subscription: None,
         }
     }
 
     pub fn set_file(&mut self, file: Option<Arc<dyn language::File>>) {
         self.file = file;
+    }
+
+    /// The language whose settings apply when the base text has none, as for
+    /// an index text buffer that is not highlighted. Keeps a diff and its
+    /// secondary resolving the same whitespace mode.
+    pub fn set_settings_language(&mut self, language: Option<Arc<Language>>) {
+        self.settings_language = language;
     }
 
     pub fn new_unchanged(
@@ -3254,6 +2397,7 @@ impl BufferDiff {
             word_diff_enabled: true,
             whitespace_hunks: None,
             alignment_hunks: None,
+            override_diffs: Vec::new(),
             pending_hunks: SumTree::new(buffer),
             base_text: base_text_snapshot,
             base_text_exists: true,
@@ -3269,6 +2413,11 @@ impl BufferDiff {
             buffer_snapshot: buffer.clone(),
             secondary_diff: None,
             operations: None,
+            viewer_overrides: HashMap::default(),
+            recalculate_override_task: Task::ready(()),
+            owns_overrides: false,
+            settings_language: None,
+            _secondary_subscription: None,
         }
     }
 
@@ -3299,7 +2448,47 @@ impl BufferDiff {
         this
     }
 
-    pub fn set_secondary_diff(&mut self, diff: Entity<BufferDiff>) {
+    /// Hunk staging statuses read the secondary diff, so every listener of
+    /// this diff must hear about a change that only the secondary diff has.
+    pub fn set_secondary_diff(&mut self, diff: Entity<BufferDiff>, cx: &mut Context<Self>) {
+        self._secondary_subscription = Some(cx.subscribe(&diff, |this, _, event, cx| {
+            let BufferDiffEvent::DiffChanged(DiffChanged {
+                changed_range: Some(secondary_changed_range),
+                ..
+            }) = event
+            else {
+                return;
+            };
+            let Some(snapshot) = &this.diff_snapshot else {
+                return;
+            };
+            // The secondary diff may already have observed edits that this
+            // diff has not, in which case its anchors cannot be resolved here.
+            let secondary_changed_range = if this
+                .buffer_snapshot
+                .can_resolve(&secondary_changed_range.start)
+                && this
+                    .buffer_snapshot
+                    .can_resolve(&secondary_changed_range.end)
+            {
+                secondary_changed_range.clone()
+            } else {
+                text::Anchor::min_max_range_for_buffer(this.buffer_id)
+            };
+            let (hunk_range, base_range) = snapshot.hunk_ranges_for_secondary_change(
+                secondary_changed_range,
+                &this.buffer_snapshot,
+                &snapshot.active_whitespace_modes(),
+            );
+            if hunk_range.is_some() {
+                cx.emit(BufferDiffEvent::DiffChanged(DiffChanged {
+                    changed_range: hunk_range.clone(),
+                    base_text_changed_range: base_range,
+                    extended_range: hunk_range,
+                    base_text_changed: false,
+                }));
+            }
+        }));
         self.secondary_diff = Some(diff);
     }
 
@@ -3472,31 +2661,33 @@ impl BufferDiff {
         let version = buffer.version().clone();
         let snapshot = self.snapshot(cx);
         let full_range = Anchor::min_max_range_for_buffer(buffer.remote_id());
-        let collect_hunks = |use_whitespace_diff_mode: bool| {
-            snapshot
-                .hunks_intersecting_range_for_whitespace(
-                    full_range.clone(),
-                    buffer,
-                    use_whitespace_diff_mode,
-                )
-                .filter(|hunk| {
-                    !((stage && hunk.secondary_status == DiffHunkSecondaryStatus::NoSecondaryHunk)
-                        || (!stage
-                            && hunk.secondary_status == DiffHunkSecondaryStatus::HasSecondaryHunk))
-                })
-                .map(|hunk| {
-                    PendingHunk::new(
-                        hunk.buffer_range,
-                        hunk.diff_base_byte_range,
-                        version.clone(),
-                        sense,
+        let mut hunks: Vec<PendingHunk> = snapshot
+            .active_whitespace_modes()
+            .into_iter()
+            .flat_map(|mode| {
+                snapshot
+                    .hunks_intersecting_range_for_whitespace_filter(
+                        full_range.clone(),
+                        buffer,
+                        WhitespaceDiffFilter::Override(mode),
                     )
-                })
-        };
-        let mut hunks: Vec<PendingHunk> = collect_hunks(false).collect();
-        if snapshot.whitespace_hunks.is_some() {
-            hunks.extend(collect_hunks(true));
-        }
+                    .filter(|hunk| {
+                        !((stage
+                            && hunk.secondary_status == DiffHunkSecondaryStatus::NoSecondaryHunk)
+                            || (!stage
+                                && hunk.secondary_status
+                                    == DiffHunkSecondaryStatus::HasSecondaryHunk))
+                    })
+                    .map(|hunk| {
+                        PendingHunk::new(
+                            hunk.buffer_range,
+                            hunk.diff_base_byte_range,
+                            version.clone(),
+                            sense,
+                        )
+                    })
+            })
+            .collect();
         hunks.sort_by_key(|hunk| {
             (
                 hunk.buffer_range.start.to_offset(buffer),
@@ -3519,26 +2710,26 @@ impl BufferDiff {
         let version = buffer.version().clone();
         let snapshot = self.snapshot(cx);
         let full_range = Anchor::min_max_range_for_buffer(buffer.remote_id());
-        let collect_hunks = |use_whitespace_diff_mode: bool| {
-            snapshot
-                .raw_hunks_intersecting_range_for_whitespace(
-                    full_range.clone(),
-                    buffer,
-                    use_whitespace_diff_mode,
-                )
-                .map(|hunk| {
-                    PendingHunk::new(
-                        hunk.buffer_range,
-                        hunk.diff_base_byte_range,
-                        version.clone(),
-                        PendingSense::Suppress,
+        let mut hunks: Vec<PendingHunk> = snapshot
+            .active_whitespace_modes()
+            .into_iter()
+            .flat_map(|mode| {
+                snapshot
+                    .raw_hunks_intersecting_range_for_whitespace_filter(
+                        full_range.clone(),
+                        buffer,
+                        WhitespaceDiffFilter::Override(mode),
                     )
-                })
-        };
-        let mut hunks: Vec<PendingHunk> = collect_hunks(false).collect();
-        if snapshot.whitespace_hunks.is_some() {
-            hunks.extend(collect_hunks(true));
-        }
+                    .map(|hunk| {
+                        PendingHunk::new(
+                            hunk.buffer_range,
+                            hunk.diff_base_byte_range,
+                            version.clone(),
+                            PendingSense::Suppress,
+                        )
+                    })
+            })
+            .collect();
         hunks.sort_by_key(|hunk| {
             (
                 hunk.buffer_range.start.to_offset(buffer),
@@ -3649,7 +2840,9 @@ impl BufferDiff {
             self.base_text_buffer.read(cx).remote_id()
         );
 
-        let language = base_text_snapshot.language();
+        let language = base_text_snapshot
+            .language()
+            .or(self.settings_language.as_ref());
         let file = self.file.as_ref().or_else(|| base_text_snapshot.file());
         let diff_options = build_diff_options(
             file,
@@ -3668,10 +2861,11 @@ impl BufferDiff {
                 });
         let whitespace_diff_mode = diff_options.whitespace_diff_mode;
         let word_diff_enabled = diff_options.word_diff_options.is_some();
+        let override_modes = self.requested_override_modes(whitespace_diff_mode);
         let buffer_snapshot = buffer.clone();
         let base_text_snapshot = base_text_snapshot.clone();
         let base_text_exists = base_text.is_some();
-        let (unchanged_hunks, unchanged_whitespace) = self
+        let (unchanged_hunks, unchanged_whitespace, unchanged_overrides) = self
             .diff_snapshot
             .as_ref()
             .and_then(|diff_snapshot| {
@@ -3679,8 +2873,13 @@ impl BufferDiff {
                     && diff_snapshot.base_text.version() == base_text_snapshot.version()
                     && diff_snapshot.buffer_snapshot.version() == buffer_snapshot.version()
                     && diff_snapshot.word_diff_enabled == word_diff_enabled
-                    && diff_snapshot.base_text.language().map(|language| language.name())
-                        == base_text_snapshot.language().map(|language| language.name())
+                    && diff_snapshot
+                        .base_text
+                        .language()
+                        .map(|language| language.name())
+                        == base_text_snapshot
+                            .language()
+                            .map(|language| language.name())
                 {
                     let unchanged_whitespace =
                         (diff_snapshot.whitespace_diff_mode == whitespace_diff_mode).then(|| {
@@ -3689,12 +2888,16 @@ impl BufferDiff {
                                 diff_snapshot.alignment_hunks.clone(),
                             )
                         });
-                    Some((Some(diff_snapshot.hunks.clone()), unchanged_whitespace))
+                    Some((
+                        Some(diff_snapshot.hunks.clone()),
+                        unchanged_whitespace,
+                        diff_snapshot.override_diffs.clone(),
+                    ))
                 } else {
                     None
                 }
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, Vec::new()));
 
         cx.background_executor().spawn(async move {
             let hunks = if let Some(unchanged_hunks) = unchanged_hunks {
@@ -3730,17 +2933,228 @@ impl BufferDiff {
                     (None, None)
                 };
 
+            let override_diffs = override_modes
+                .into_iter()
+                .filter_map(|mode| {
+                    if let Some(cached) =
+                        unchanged_overrides.iter().find(|entry| entry.mode == mode)
+                    {
+                        return Some(cached.clone());
+                    }
+                    let (whitespace_hunks, alignment_hunks) = if !base_text_exists {
+                        (hunks.clone(), hunks.clone())
+                    } else if hunks.is_empty() {
+                        (SumTree::new(&buffer), SumTree::new(&buffer))
+                    } else {
+                        let base_text = base_text.as_ref()?;
+                        compute_whitespace_and_alignment_hunks(
+                            base_text,
+                            base_text_snapshot.as_rope(),
+                            &buffer,
+                            &diff_options.with_whitespace_diff_mode(mode),
+                        )
+                    };
+                    Some(WhitespaceModeDiff {
+                        mode,
+                        whitespace_hunks,
+                        alignment_hunks,
+                    })
+                })
+                .collect();
+
             BufferDiffUpdate {
                 hunks,
                 whitespace_diff_mode,
                 word_diff_enabled,
                 whitespace_hunks,
                 alignment_hunks,
+                override_diffs,
                 base_text: base_text_snapshot,
                 base_text_exists,
                 buffer_snapshot,
             }
         })
+    }
+
+    /// Forces `mode` for the viewer, taking precedence over per-file and
+    /// per-language settings. `None` drops the viewer's override.
+    pub fn set_viewer_whitespace_override(
+        &mut self,
+        viewer: AnyWeakEntity,
+        mode: Option<WhitespaceDiffMode>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(secondary_diff) = self.secondary_diff.clone() {
+            secondary_diff.update(cx, |secondary_diff, _| {
+                secondary_diff.store_viewer_override(viewer.clone(), mode);
+            });
+        }
+        let previous_viewer_mode = self.store_viewer_override(viewer, mode);
+        self.owns_overrides |= mode.is_some() || previous_viewer_mode.is_some();
+        if previous_viewer_mode != mode {
+            // The viewer's visible hunks change wholesale, which no hunk
+            // comparison between snapshots reports.
+            let full_range = text::Anchor::min_max_range_for_buffer(self.buffer_id);
+            cx.emit(BufferDiffEvent::DiffChanged(DiffChanged {
+                changed_range: Some(full_range.clone()),
+                base_text_changed_range: Some(0..self.base_text_buffer.read(cx).len()),
+                extended_range: Some(full_range),
+                base_text_changed: false,
+            }));
+        }
+        self.reconcile_whitespace_overrides(cx);
+    }
+
+    fn store_viewer_override(
+        &mut self,
+        viewer: AnyWeakEntity,
+        mode: Option<WhitespaceDiffMode>,
+    ) -> Option<WhitespaceDiffMode> {
+        self.viewer_overrides
+            .retain(|_, (viewer, _)| viewer.upgrade().is_some());
+        let previous = self
+            .viewer_overrides
+            .get(&viewer.entity_id())
+            .map(|(_, mode)| *mode);
+        match mode {
+            Some(mode) => {
+                self.viewer_overrides
+                    .insert(viewer.entity_id(), (viewer, mode));
+            }
+            None => {
+                self.viewer_overrides.remove(&viewer.entity_id());
+            }
+        }
+        previous
+    }
+
+    fn snapshot_has_requested_overrides(&self) -> bool {
+        let Some(snapshot) = self.diff_snapshot.as_ref() else {
+            return true;
+        };
+        let requested = self.requested_override_modes(snapshot.whitespace_diff_mode);
+        requested
+            .iter()
+            .all(|mode| snapshot.has_whitespace_diff_mode(*mode))
+            && snapshot
+                .override_diffs
+                .iter()
+                .all(|entry| requested.contains(&entry.mode))
+    }
+
+    /// The settings a snapshot was computed under, which a settings-driven
+    /// recalculation changes without changing any text version.
+    fn snapshot_settings(&self) -> Option<SnapshotSettings> {
+        self.diff_snapshot.as_ref().map(|snapshot| {
+            (
+                snapshot.whitespace_diff_mode,
+                snapshot.word_diff_enabled,
+                snapshot
+                    .base_text
+                    .language()
+                    .map(|language| language.name()),
+            )
+        })
+    }
+
+    /// Whether no recalculation has landed since `settings` was read, so the
+    /// update, computed from the inputs at that time, is still the newest.
+    fn update_is_newest(
+        &self,
+        update: &BufferDiffUpdate,
+        settings: Option<SnapshotSettings>,
+    ) -> bool {
+        self.diff_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.buffer_snapshot.version() == update.buffer_snapshot.version()
+                && snapshot.base_text.version() == update.base_text.version()
+        }) && self.snapshot_settings() == settings
+    }
+
+    fn update_for_current_inputs(&self, cx: &App) -> Task<BufferDiffUpdate> {
+        let base_text = self.base_text(cx);
+        self.update_diff(
+            self.buffer_snapshot.clone(),
+            &base_text,
+            self.base_text_exists().then(|| Arc::from(base_text.text())),
+            cx,
+        )
+    }
+
+    /// Recalculates until the snapshot holds a diff for every mode a viewer
+    /// requested, so an override survives recalculations that were already
+    /// in flight when it was set. Called after every applied snapshot and
+    /// whenever an override update is discarded as outdated.
+    ///
+    /// The secondary diff is recalculated with this one and applied first,
+    /// so listeners never see the two diffs in different modes.
+    fn reconcile_whitespace_overrides(&mut self, cx: &mut Context<Self>) {
+        if !self.owns_overrides || self.diff_snapshot.is_none() {
+            return;
+        }
+        let secondary_diff = self
+            .secondary_diff
+            .clone()
+            .filter(|secondary| secondary.read(cx).diff_snapshot.is_some());
+        let secondary_satisfied = secondary_diff
+            .as_ref()
+            .is_none_or(|secondary| secondary.read(cx).snapshot_has_requested_overrides());
+        if secondary_satisfied && self.snapshot_has_requested_overrides() {
+            return;
+        }
+
+        let settings = self.snapshot_settings();
+        let secondary_settings = secondary_diff
+            .as_ref()
+            .and_then(|secondary| secondary.read(cx).snapshot_settings());
+        let update = self.update_for_current_inputs(cx);
+        let secondary_update = secondary_diff
+            .as_ref()
+            .map(|secondary| secondary.read(cx).update_for_current_inputs(cx));
+        self.recalculate_override_task = cx.spawn(async move |this, cx| {
+            let update = update.await;
+            let secondary_update = match secondary_update {
+                Some(secondary_update) => Some(secondary_update.await),
+                None => None,
+            };
+            this.update(cx, |this, cx| {
+                let secondary_current = match (&secondary_diff, &secondary_update) {
+                    (Some(secondary), Some(secondary_update)) => secondary
+                        .read(cx)
+                        .update_is_newest(secondary_update, secondary_settings),
+                    _ => true,
+                };
+                if !this.update_is_newest(&update, settings) || !secondary_current {
+                    this.reconcile_whitespace_overrides(cx);
+                    return;
+                }
+                let secondary_changed_range = secondary_diff.zip(secondary_update).and_then(
+                    |(secondary, secondary_update)| {
+                        secondary.update(cx, |secondary, cx| {
+                            secondary.set_snapshot_with_secondary(secondary_update, None, false, cx)
+                        })
+                    },
+                );
+                this.set_snapshot_with_secondary(update, secondary_changed_range, false, cx);
+            })
+            .log_err();
+        });
+    }
+
+    fn requested_override_modes(
+        &self,
+        settings_mode: WhitespaceDiffMode,
+    ) -> Vec<WhitespaceDiffMode> {
+        let mut modes = Vec::new();
+        for (viewer, mode) in self.viewer_overrides.values() {
+            if viewer.upgrade().is_some()
+                && *mode != WhitespaceDiffMode::None
+                && *mode != settings_mode
+                && !modes.contains(mode)
+            {
+                modes.push(*mode);
+            }
+        }
+        modes
     }
 
     pub fn set_snapshot_with_secondary(
@@ -3758,6 +3172,7 @@ impl BufferDiff {
             word_diff_enabled: new_word_diff_enabled,
             whitespace_hunks: new_whitespace_hunks,
             alignment_hunks: new_alignment_hunks,
+            override_diffs: new_override_diffs,
             base_text: new_base_text,
             base_text_exists: new_base_text_exists,
             buffer_snapshot: new_buffer_snapshot,
@@ -3772,6 +3187,7 @@ impl BufferDiff {
                 word_diff_enabled: true,
                 whitespace_hunks: None,
                 alignment_hunks: None,
+                override_diffs: Vec::new(),
                 pending_hunks: SumTree::new(buffer),
                 base_text: new_base_text.clone(),
                 base_text_exists: false,
@@ -3784,6 +3200,7 @@ impl BufferDiff {
             word_diff_enabled: new_word_diff_enabled,
             whitespace_hunks: new_whitespace_hunks,
             alignment_hunks: new_alignment_hunks,
+            override_diffs: new_override_diffs,
             base_text: new_base_text.clone(),
             base_text_exists: new_base_text_exists,
             buffer_snapshot: new_buffer_snapshot.clone(),
@@ -3816,13 +3233,16 @@ impl BufferDiff {
                     old_base_text,
                     &new_base_text,
                 );
-                if old_snapshot.whitespace_diff_mode != new_snapshot.whitespace_diff_mode
-                    || old_snapshot.whitespace_diff_mode != WhitespaceDiffMode::None
-                    || new_snapshot.whitespace_diff_mode != WhitespaceDiffMode::None
-                {
+                let mut non_raw_modes = old_snapshot.active_non_raw_modes();
+                for mode in new_snapshot.active_non_raw_modes() {
+                    if !non_raw_modes.contains(&mode) {
+                        non_raw_modes.push(mode);
+                    }
+                }
+                for mode in non_raw_modes {
                     let whitespace_changed = compare_hunks(
-                        new_snapshot.active_hunks(true),
-                        old_snapshot.active_hunks(true),
+                        new_snapshot.active_hunks_for_mode(mode),
+                        old_snapshot.active_hunks_for_mode(mode),
                         old_buffer_snapshot,
                         buffer,
                         old_base_text,
@@ -3842,6 +3262,33 @@ impl BufferDiff {
                         whitespace_changed.extended_range,
                         buffer,
                     );
+                    if !old_snapshot.has_whitespace_diff_mode(mode)
+                        && old_snapshot.whitespace_diff_mode != WhitespaceDiffMode::None
+                        && old_snapshot.has_whitespace_diff_mode(old_snapshot.whitespace_diff_mode)
+                    {
+                        let cross_mode_changed = compare_hunks(
+                            new_snapshot.active_hunks_for_mode(mode),
+                            old_snapshot.active_hunks_for_mode(old_snapshot.whitespace_diff_mode),
+                            old_buffer_snapshot,
+                            buffer,
+                            old_base_text,
+                            &new_base_text,
+                        );
+                        union_optional_anchor_ranges(
+                            &mut diff_changed.changed_range,
+                            cross_mode_changed.changed_range,
+                            buffer,
+                        );
+                        union_optional_byte_ranges(
+                            &mut diff_changed.base_text_changed_range,
+                            cross_mode_changed.base_text_changed_range,
+                        );
+                        union_optional_anchor_ranges(
+                            &mut diff_changed.extended_range,
+                            cross_mode_changed.extended_range,
+                            buffer,
+                        );
+                    }
                 }
                 diff_changed
             }
@@ -3878,25 +3325,20 @@ impl BufferDiff {
         }
 
         if let Some(secondary_changed_range) = secondary_diff_change {
-            let (raw_hunk_range, raw_base_range) =
-                old_snapshot.range_to_hunk_range(secondary_changed_range.clone(), buffer);
-            union_optional_anchor_ranges(&mut changed_range, raw_hunk_range.clone(), buffer);
-            union_optional_byte_ranges(&mut base_text_changed_range, raw_base_range);
-            union_optional_anchor_ranges(&mut extended_range, raw_hunk_range, buffer);
-
-            if old_snapshot.whitespace_diff_mode != WhitespaceDiffMode::None
-                || new_snapshot.whitespace_diff_mode != WhitespaceDiffMode::None
-            {
-                let (whitespace_hunk_range, whitespace_base_range) = old_snapshot
-                    .range_to_hunk_range_for_whitespace(secondary_changed_range, buffer, true);
-                union_optional_anchor_ranges(
-                    &mut changed_range,
-                    whitespace_hunk_range.clone(),
-                    buffer,
-                );
-                union_optional_byte_ranges(&mut base_text_changed_range, whitespace_base_range);
-                union_optional_anchor_ranges(&mut extended_range, whitespace_hunk_range, buffer);
+            let mut modes = old_snapshot.active_whitespace_modes();
+            for mode in new_snapshot.active_non_raw_modes() {
+                if !modes.contains(&mode) {
+                    modes.push(mode);
+                }
             }
+            let (hunk_range, base_range) = old_snapshot.hunk_ranges_for_secondary_change(
+                secondary_changed_range,
+                buffer,
+                &modes,
+            );
+            union_optional_anchor_ranges(&mut changed_range, hunk_range.clone(), buffer);
+            union_optional_byte_ranges(&mut base_text_changed_range, base_range);
+            union_optional_anchor_ranges(&mut extended_range, hunk_range, buffer);
         }
 
         self.diff_snapshot = Some(new_snapshot);
@@ -3913,6 +3355,7 @@ impl BufferDiff {
         }
         let changed_range = result.changed_range.clone();
         cx.emit(BufferDiffEvent::DiffChanged(result));
+        self.reconcile_whitespace_overrides(cx);
         changed_range
     }
 
@@ -3935,15 +3378,16 @@ impl BufferDiff {
     }
 
     pub fn changed_row_counts(&self) -> (u32, u32) {
-        self.changed_row_counts_for_whitespace(false)
+        self.changed_row_counts_for_whitespace_filter(WhitespaceDiffFilter::Disabled)
     }
 
-    pub fn changed_row_counts_for_whitespace(&self, use_whitespace_diff_mode: bool) -> (u32, u32) {
-        self.diff_snapshot
-            .as_ref()
-            .map_or((0, 0), |diff_snapshot| {
-                diff_snapshot.changed_row_counts_for_whitespace(use_whitespace_diff_mode)
-            })
+    pub fn changed_row_counts_for_whitespace_filter(
+        &self,
+        filter: WhitespaceDiffFilter,
+    ) -> (u32, u32) {
+        self.diff_snapshot.as_ref().map_or((0, 0), |diff_snapshot| {
+            diff_snapshot.changed_row_counts_for_whitespace_filter(filter)
+        })
     }
 
     pub fn snapshot(&self, cx: &App) -> BufferDiffSnapshot {
@@ -3955,6 +3399,7 @@ impl BufferDiff {
                 word_diff_enabled: true,
                 whitespace_hunks: None,
                 alignment_hunks: None,
+                override_diffs: Vec::new(),
                 pending_hunks: SumTree::new(&self.buffer_snapshot),
                 base_text,
                 base_text_exists: false,
@@ -4657,7 +4102,7 @@ mod tests {
 
             let uncommitted_diff = cx.new(|cx| {
                 let mut diff = BufferDiff::new_with_base_text(&example.head_text, &buffer, cx);
-                diff.set_secondary_diff(unstaged_diff);
+                diff.set_secondary_diff(unstaged_diff, cx);
                 diff
             });
 
@@ -4756,7 +4201,7 @@ mod tests {
         let unstaged_diff = cx.new(|cx| BufferDiff::new_with_base_text(&index_text, &buffer, cx));
         let uncommitted_diff = cx.new(|cx| {
             let mut diff = BufferDiff::new_with_base_text(&head_text, &buffer, cx);
-            diff.set_secondary_diff(unstaged_diff);
+            diff.set_secondary_diff(unstaged_diff, cx);
             diff
         });
 
@@ -4796,7 +4241,7 @@ mod tests {
         let unstaged_diff = cx.new(|cx| BufferDiff::new_with_base_text(index_text, &buffer, cx));
         let uncommitted_diff = cx.new(|cx| {
             let mut diff = BufferDiff::new_with_base_text(head_text, &buffer, cx);
-            diff.set_secondary_diff(unstaged_diff);
+            diff.set_secondary_diff(unstaged_diff, cx);
             diff
         });
 
@@ -4833,7 +4278,7 @@ mod tests {
         let unstaged_diff = cx.new(|cx| BufferDiff::new_with_base_text(&index_text, &buffer, cx));
         let uncommitted_diff = cx.new(|cx| {
             let mut diff = BufferDiff::new_with_base_text(&head_text, &buffer, cx);
-            diff.set_secondary_diff(unstaged_diff.clone());
+            diff.set_secondary_diff(unstaged_diff.clone(), cx);
             diff
         });
 
@@ -6071,7 +5516,11 @@ mod tests {
             let range = random_range_in_text(rng, &buffer_lines);
             let points = points_in_range(&range, &buffer_lines);
 
-            let optimized_patch = diff.patch_for_buffer_range(range.clone(), &buffer_snapshot);
+            let optimized_patch = diff.patch_for_buffer_range_for_whitespace_filter(
+                range.clone(),
+                &buffer_snapshot,
+                WhitespaceDiffFilter::FollowSettings,
+            );
             let naive_patch = diff.patch_for_buffer_range_naive(&buffer_snapshot);
 
             for point in points {
@@ -6095,7 +5544,11 @@ mod tests {
             let range = random_range_in_text(rng, &base_lines);
             let points = points_in_range(&range, &base_lines);
 
-            let optimized_patch = diff.patch_for_base_text_range(range.clone(), &buffer_snapshot);
+            let optimized_patch = diff.patch_for_base_text_range_for_whitespace_filter(
+                range.clone(),
+                &buffer_snapshot,
+                WhitespaceDiffFilter::FollowSettings,
+            );
             let naive_patch = diff.patch_for_base_text_range_naive(&buffer_snapshot);
 
             for point in points {
@@ -6138,1612 +5591,15 @@ mod tests {
         cx.run_until_parked();
 
         let snapshot = diff.update(cx, |diff, cx| diff.snapshot(cx));
-        snapshot.buffer_point_to_base_text_range(Point::new(0, 0), &buffer_snapshot);
-        snapshot.buffer_point_to_base_text_range(Point::new(1, 0), &buffer_snapshot);
-    }
-
-    #[gpui::test]
-    async fn test_whitespace_diff_modes_corpus(cx: &mut gpui::TestAppContext) {
-        use gpui::BorrowAppContext as _;
-        use settings::SettingsStore;
-
-        cx.update(|cx| {
-            let store = SettingsStore::new(cx, &settings::default_settings());
-            cx.set_global(store);
-        });
-
-        #[derive(Debug, PartialEq, Eq)]
-        struct HunkExpectation {
-            base_rows: Range<u32>,
-            buffer_rows: Range<u32>,
-            base_words: Vec<String>,
-            buffer_words: Vec<String>,
-        }
-
-        async fn run_case(
-            base_text: Option<&str>,
-            buffer_text: &str,
-            mode: WhitespaceDiffMode,
-            word_diff_enabled: bool,
-            cx: &mut gpui::TestAppContext,
-        ) -> (Vec<HunkExpectation>, BufferDiffSnapshot, text::BufferSnapshot) {
-            let mode_name = match mode {
-                WhitespaceDiffMode::None => "none",
-                WhitespaceDiffMode::TrimWhitespace => "trim_whitespace",
-                WhitespaceDiffMode::IgnoreWhitespace => "ignore_whitespace",
-                WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines => {
-                    "ignore_whitespace_and_empty_lines"
-                }
-            };
-            let user_settings = format!(
-                r#"{{"whitespace_diff_mode": "{mode_name}", "word_diff_enabled": {word_diff_enabled}}}"#
-            );
-            cx.update(|cx| {
-                cx.update_global::<SettingsStore, _>(|store, cx| {
-                    store.set_user_settings(&user_settings, cx).unwrap();
-                });
-            });
-            let buffer = Buffer::new(
-                ReplicaId::LOCAL,
-                BufferId::new(1).unwrap(),
-                buffer_text.to_string(),
-            );
-            let buffer_snapshot = buffer.snapshot();
-            let diff = cx.new(|cx| BufferDiff::new(&buffer_snapshot, None, None, cx));
-            diff.update(cx, |diff, cx| {
-                diff.set_base_text(base_text.map(Arc::from), buffer_snapshot.clone(), cx)
-            })
-            .await;
-            cx.run_until_parked();
-            let diff_snapshot = diff.read_with(cx, |diff, cx| diff.snapshot(cx));
-            let base_rope = base_text.map(Rope::from).unwrap_or_default();
-            let base_str = base_text.unwrap_or_default();
-            let buffer_str = buffer_snapshot.text();
-            let hunks = diff_snapshot
-                .hunks_for_whitespace(&buffer_snapshot, true)
-                .map(|hunk| {
-                    let base_start_row = base_rope
-                        .offset_to_point(hunk.diff_base_byte_range.start)
-                        .row;
-                    let base_end_row =
-                        base_rope.offset_to_point(hunk.diff_base_byte_range.end).row;
-                    let buffer_point_range = hunk.buffer_range.to_point(&buffer_snapshot);
-                    let base_hunk_slice = &base_str[hunk.diff_base_byte_range.clone()];
-                    let base_words = hunk
-                        .base_word_diffs
-                        .iter()
-                        .map(|range| base_hunk_slice[range.clone()].to_string())
-                        .collect();
-                    let buffer_words = hunk
-                        .buffer_word_diffs
-                        .iter()
-                        .map(|range| {
-                            let offset_range = range.to_offset(&buffer_snapshot);
-                            buffer_str[offset_range].to_string()
-                        })
-                        .collect();
-                    HunkExpectation {
-                        base_rows: base_start_row..base_end_row,
-                        buffer_rows: buffer_point_range.start.row..buffer_point_range.end.row,
-                        base_words,
-                        buffer_words,
-                    }
-                })
-                .collect();
-            (hunks, diff_snapshot, buffer_snapshot.clone())
-        }
-
-        // Case 1: leading & trailing whitespace only
-        let before = "    println!(\"hello\");\n";
-        let after = "      println!(\"hello\");  \n";
-        let (hunks, snapshot, _) =
-            run_case(Some(before), after, WhitespaceDiffMode::None, true, cx).await;
-        assert_eq!(hunks.len(), 1);
-        assert_eq!(snapshot.changed_row_counts_for_whitespace(true), (1, 1));
-        for mode in [
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-        ] {
-            let (hunks, snapshot, _) = run_case(Some(before), after, mode, true, cx).await;
-            assert!(hunks.is_empty(), "mode {mode:?} should hide Case 1");
-            assert!(!snapshot.is_empty());
-            assert!(snapshot.is_empty_for_whitespace(true));
-            assert_eq!(snapshot.changed_row_counts_for_whitespace(true), (0, 0));
-        }
-
-        // Case 2: leading/trailing whitespace + code edit on same line
-        let before = "let count = 1;\n";
-        let after = "    let count = 2;  \n";
-        for mode in [
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-        ] {
-            let (hunks, _, _) = run_case(Some(before), after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-            assert_eq!(hunks[0].base_words, vec!["1"]);
-            assert_eq!(hunks[0].buffer_words, vec!["2"]);
-        }
-
-        // Case 3: interior horizontal spaces only
-        let before = "let x = 1;\n";
-        let after = "let x         = 1;\n";
-        for mode in [WhitespaceDiffMode::None, WhitespaceDiffMode::TrimWhitespace] {
-            let (hunks, _, _) = run_case(Some(before), after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-        }
-        for mode in [
-            WhitespaceDiffMode::IgnoreWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-        ] {
-            let (hunks, _, _) = run_case(Some(before), after, mode, true, cx).await;
-            assert!(hunks.is_empty(), "mode {mode:?} should hide Case 3");
-        }
-
-        // Case 4: interior spaces + code edit
-        let before = "let total = price + tax;\n";
-        let after = "let total   =   price + fee;\n";
-        for mode in [
-            WhitespaceDiffMode::IgnoreWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-        ] {
-            let (hunks, _, _) = run_case(Some(before), after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-            assert_eq!(hunks[0].base_words, vec!["tax"]);
-            assert_eq!(hunks[0].buffer_words, vec!["fee"]);
-        }
-
-        // Case 5: single-line word join
-        let before = "let foo bar = 1;\n";
-        let after = "let foobar = 1;\n";
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-        ] {
-            let (hunks, _, _) = run_case(Some(before), after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1, "mode {mode:?} must preserve word boundaries");
-        }
-
-        // Case 6: empty and whitespace-only blank lines
-        let before = "fn a() {\n    return;\n}\n";
-        let after = "fn a() {\n\n   \n    return;\n}\n";
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-        ] {
-            let (hunks, _, _) = run_case(Some(before), after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-            assert_eq!(hunks[0].buffer_rows, 1..3);
-        }
-        let (hunks, _, _) = run_case(
-            Some(before),
-            after,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-            true,
-            cx,
-        )
-        .await;
-        assert!(hunks.is_empty());
-
-        // Case 6b: reverse blank-line removal
-        let case6b_before = "fn a() {}\n\n    \nfn b() {}\n";
-        let case6b_after = "fn a() {}\nfn b() {}\n";
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-        ] {
-            let (hunks, _, _) = run_case(Some(case6b_before), case6b_after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-            assert_eq!(hunks[0].base_rows, 1..3);
-            assert_eq!(hunks[0].buffer_rows, 1..1);
-        }
-        let (hunks, _, _) = run_case(
-            Some(case6b_before),
-            case6b_after,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-            true,
-            cx,
-        )
-        .await;
-        assert!(hunks.is_empty());
-
-        // Case 7: multi-line wrap without code edit
-        let case7_before = "let result = compute(alpha, beta, gamma);\n";
-        let case7_after = "let result = compute(\n    alpha,\n    beta,\n    gamma\n);\n";
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-        ] {
-            let (hunks, _, _) = run_case(Some(case7_before), case7_after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-            assert_eq!(hunks[0].base_rows, 0..1);
-            assert_eq!(hunks[0].buffer_rows, 0..5);
-        }
-        let (hunks, _, _) = run_case(
-            Some(case7_before),
-            case7_after,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-            true,
-            cx,
-        )
-        .await;
-        assert!(hunks.is_empty());
-
-        // Case 7b: leading, interior tabs/spaces, and blank lines combined
-        let before = "fn b() {\n    let x = 1;\n    let y = 2;\n}\n";
-        let after = "\nfn b() {\n\t\tlet\tx=1;\n  \n\t\tlet y  =  2;\n}\n\n";
-        let (hunks, _, _) = run_case(
-            Some(before),
-            after,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-            true,
-            cx,
-        )
-        .await;
-        assert!(hunks.is_empty());
-
-        // Case 8: multi-line word join
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-        ] {
-            let (hunks, _, _) = run_case(Some("foo\nbar\n"), "foobar\n", mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-            assert_eq!(hunks[0].base_rows, 0..2);
-            assert_eq!(hunks[0].buffer_rows, 0..1);
-            assert!(hunks[0].base_words.is_empty());
-            assert!(hunks[0].buffer_words.is_empty());
-        }
-        let (hunks, _, _) = run_case(
-            Some("foo\nbar\n"),
-            "foobar\n",
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-            true,
-            cx,
-        )
-        .await;
-        assert_eq!(hunks.len(), 1);
-        assert_eq!(hunks[0].base_rows, 0..2);
-        assert_eq!(hunks[0].buffer_rows, 0..1);
-        assert_eq!(hunks[0].base_words, vec!["foo", "bar"]);
-        assert_eq!(hunks[0].buffer_words, vec!["foobar"]);
-
-        // Case 9: multi-line wrap with code edit
-        let before = "let result = compute(alpha, beta, gamma);\n";
-        let after = "let result = compute(\n    alpha,\n    delta,\n    gamma\n);\n";
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-        ] {
-            let (hunks, _, _) = run_case(Some(before), after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-            assert_eq!(hunks[0].base_rows, 0..1);
-            assert_eq!(hunks[0].buffer_rows, 0..5);
-            assert!(hunks[0].base_words.is_empty());
-            assert!(hunks[0].buffer_words.is_empty());
-        }
-        let (hunks, _, _) = run_case(
-            Some(before),
-            after,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-            true,
-            cx,
-        )
-        .await;
-        assert_eq!(hunks.len(), 1);
-        assert_eq!(hunks[0].base_rows, 0..1);
-        assert_eq!(hunks[0].buffer_rows, 0..5);
-        assert_eq!(hunks[0].base_words, vec!["beta"]);
-        assert_eq!(hunks[0].buffer_words, vec!["delta"]);
-
-        let stage_whitespace_hunks =
-            |base: &str, current: &str, cx: &mut gpui::TestAppContext| -> String {
-                let buffer = Buffer::new(
-                    ReplicaId::LOCAL,
-                    BufferId::new(2).unwrap(),
-                    current.to_string(),
-                );
-                let buffer_snapshot = buffer.snapshot();
-                let unstaged =
-                    cx.new(|cx| BufferDiff::new_with_base_text(base, &buffer_snapshot, cx));
-                let uncommitted = cx.new(|cx| {
-                    let mut diff = BufferDiff::new_with_base_text(base, &buffer_snapshot, cx);
-                    diff.set_secondary_diff(unstaged.clone());
-                    diff
-                });
-                let unstaged_snapshot = unstaged.read_with(cx, |diff, cx| diff.snapshot(cx));
-                let uncommitted_snapshot =
-                    uncommitted.read_with(cx, |diff, cx| diff.snapshot(cx));
-                let diff_hunks: Vec<_> = uncommitted_snapshot
-                    .hunks_for_whitespace(&buffer_snapshot, true)
-                    .collect();
-                let (edits, _) = uncommitted_snapshot
-                    .compute_uncommitted_index_edits_for_whitespace(
-                        &unstaged_snapshot,
-                        true,
-                        &diff_hunks,
-                        &buffer_snapshot,
-                        true,
-                        true,
-                    );
-                let mut staged = base.to_string();
-                for (range, replacement) in edits.unwrap().into_iter().rev() {
-                    staged.replace_range(range, &replacement);
-                }
-                staged
-            };
-
-        // Case 10: re-indented block containing one edited line
-        let case10_before = "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n";
-        let case10_after =
-            "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\n";
-        let (hunks, _, _) = run_case(
-            Some(case10_before),
-            case10_after,
-            WhitespaceDiffMode::None,
-            true,
-            cx,
-        )
-        .await;
-        assert_eq!(hunks[0].base_rows, 1..4);
-        assert_eq!(hunks[0].buffer_rows, 1..4);
-        for mode in [
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-        ] {
-            let (hunks, _, _) = run_case(Some(case10_before), case10_after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-            assert_eq!(hunks[0].base_rows, 2..3);
-            assert_eq!(hunks[0].buffer_rows, 2..3);
-            assert_eq!(hunks[0].base_words, vec!["2"]);
-            assert_eq!(hunks[0].buffer_words, vec!["20"]);
-
-            assert_eq!(
-                stage_whitespace_hunks(case10_before, case10_after, cx),
-                "fn process() {\n    let a = 1;\n        let b = 20;\n    let c = 3;\n}\n"
-            );
-        }
-
-        // Case 11: line wrap adjacent to edited line
-        let case11_before = "fn run() {\n    let x = foo(a, b);\n    let y = 10;\n}\n";
-        let case11_after =
-            "fn run() {\n    let x = foo(\n        a,\n        b\n    );\n    let y = 20;\n}\n";
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-        ] {
-            let (hunks, _, _) = run_case(Some(case11_before), case11_after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-            assert_eq!(hunks[0].base_rows, 1..3);
-            assert_eq!(hunks[0].buffer_rows, 1..6);
-        }
-        let (hunks, snapshot, buffer_snapshot) = run_case(
-            Some(case11_before),
-            case11_after,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-            true,
-            cx,
-        )
-        .await;
-        assert_eq!(hunks.len(), 1);
-        assert_eq!(hunks[0].base_rows, 2..3);
-        assert_eq!(hunks[0].buffer_rows, 5..6);
-        assert_eq!(hunks[0].base_words, vec!["10"]);
-        assert_eq!(hunks[0].buffer_words, vec!["20"]);
-        let alignment = snapshot
-            .active_alignment_hunks(true)
-            .iter()
-            .map(|hunk| {
-                let base_rope = Rope::from(case11_before);
-                (
-                    base_rope.offset_to_point(hunk.diff_base_byte_range.start)
-                        ..base_rope.offset_to_point(hunk.diff_base_byte_range.end),
-                    hunk.buffer_range.to_point(&buffer_snapshot),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            alignment,
-            vec![
-                (
-                    Point::new(1, 0)..Point::new(2, 0),
-                    Point::new(1, 0)..Point::new(5, 0),
-                ),
-                (
-                    Point::new(2, 0)..Point::new(3, 0),
-                    Point::new(5, 0)..Point::new(6, 0),
-                ),
-            ]
+        snapshot.buffer_point_to_base_text_range_for_whitespace_filter(
+            Point::new(0, 0),
+            &buffer_snapshot,
+            WhitespaceDiffFilter::FollowSettings,
         );
-        assert_eq!(
-            snapshot
-                .patch_for_buffer_range(Point::new(0, 0)..=Point::new(6, 0), &buffer_snapshot)
-                .edits()
-                .len(),
-            2
+        snapshot.buffer_point_to_base_text_range_for_whitespace_filter(
+            Point::new(1, 0),
+            &buffer_snapshot,
+            WhitespaceDiffFilter::FollowSettings,
         );
-        assert_eq!(
-            stage_whitespace_hunks(case11_before, case11_after, cx),
-            "fn run() {\n    let x = foo(a, b);\n    let y = 20;\n}\n"
-        );
-
-        // Case 12: reflow across raw hunk boundary
-        let case12_before = "f(x,\n  x,\n  y);\n";
-        let case12_after = "f(\n  x,\n  x, y);\n";
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-        ] {
-            let (hunks, _, _) = run_case(Some(case12_before), case12_after, mode, true, cx).await;
-            assert_eq!(hunks.len(), 2);
-        }
-        let (hunks, _, _) = run_case(
-            Some(case12_before),
-            case12_after,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-            true,
-            cx,
-        )
-        .await;
-        assert!(hunks.is_empty());
-
-        // Case 13a & 13b: pure insertion & deletion next to a hidden wrap
-        let case13_unwrapped = "f(a, b);\nend();\n";
-        let case13_wrapped = "f(\n  a, b\n);\ncheck();\nend();\n";
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-        ] {
-            let (hunks, _, _) =
-                run_case(Some(case13_unwrapped), case13_wrapped, mode, true, cx).await;
-            assert_eq!(hunks.len(), 1);
-            assert_eq!(hunks[0].base_rows, 0..1);
-            assert_eq!(hunks[0].buffer_rows, 0..4);
-
-            let (hunks_rev, _, _) =
-                run_case(Some(case13_wrapped), case13_unwrapped, mode, true, cx).await;
-            assert_eq!(hunks_rev.len(), 1);
-            assert_eq!(hunks_rev[0].base_rows, 0..4);
-            assert_eq!(hunks_rev[0].buffer_rows, 0..1);
-        }
-        let (hunks_13a, snapshot_13a, buffer_snapshot_13a) = run_case(
-            Some(case13_unwrapped),
-            case13_wrapped,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-            true,
-            cx,
-        )
-        .await;
-        assert_eq!(hunks_13a.len(), 1);
-        assert_eq!(hunks_13a[0].base_rows, 1..1);
-        assert_eq!(hunks_13a[0].buffer_rows, 3..4);
-        assert!(hunks_13a[0].buffer_words.is_empty());
-        let alignment_13a = snapshot_13a
-            .active_alignment_hunks(true)
-            .iter()
-            .map(|hunk| {
-                let base_rope = Rope::from(case13_unwrapped);
-                (
-                    base_rope.offset_to_point(hunk.diff_base_byte_range.start)
-                        ..base_rope.offset_to_point(hunk.diff_base_byte_range.end),
-                    hunk.buffer_range.to_point(&buffer_snapshot_13a),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            alignment_13a,
-            vec![
-                (
-                    Point::new(0, 0)..Point::new(1, 0),
-                    Point::new(0, 0)..Point::new(3, 0),
-                ),
-                (
-                    Point::new(1, 0)..Point::new(1, 0),
-                    Point::new(3, 0)..Point::new(4, 0),
-                ),
-            ]
-        );
-        assert_eq!(
-            snapshot_13a
-                .patch_for_buffer_range(Point::new(0, 0)..=Point::new(4, 0), &buffer_snapshot_13a)
-                .edits()
-                .len(),
-            2
-        );
-        assert_eq!(
-            stage_whitespace_hunks(case13_unwrapped, case13_wrapped, cx),
-            "f(a, b);\ncheck();\nend();\n"
-        );
-
-        let (hunks_13b, _, _) = run_case(
-            Some(case13_wrapped),
-            case13_unwrapped,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-            true,
-            cx,
-        )
-        .await;
-        assert_eq!(hunks_13b.len(), 1);
-        assert_eq!(hunks_13b[0].base_rows, 3..4);
-        assert_eq!(hunks_13b[0].buffer_rows, 1..1);
-        assert!(hunks_13b[0].base_words.is_empty());
-        assert_eq!(
-            stage_whitespace_hunks(case13_wrapped, case13_unwrapped, cx),
-            "f(\n  a, b\n);\nend();\n"
-        );
-
-        // Case 14: tabs + multi-byte UTF-8 + word_diff_enabled = false
-        let case14_before = "\tlet café = 1;\t\n";
-        let case14_after = "    let café = 2;  \n";
-        let (hunks, _, _) = run_case(
-            Some(case14_before),
-            case14_after,
-            WhitespaceDiffMode::TrimWhitespace,
-            true,
-            cx,
-        )
-        .await;
-        assert_eq!(hunks[0].base_words, vec!["1"]);
-        assert_eq!(hunks[0].buffer_words, vec!["2"]);
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-        ] {
-            let (hunks_no_words, _, _) =
-                run_case(Some(case14_before), case14_after, mode, false, cx).await;
-            assert_eq!(hunks_no_words.len(), 1);
-            assert!(hunks_no_words[0].base_words.is_empty());
-            assert!(hunks_no_words[0].buffer_words.is_empty());
-        }
-
-        // Case 15a & 15b: empty created / deleted files
-        for mode in [
-            WhitespaceDiffMode::None,
-            WhitespaceDiffMode::TrimWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespace,
-            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-        ] {
-            let (created_hunks, created_snapshot, created_buffer_snapshot) =
-                run_case(None, "", mode, true, cx).await;
-            assert_eq!(created_hunks.len(), 1);
-            assert_eq!(created_hunks[0].base_rows, 0..0);
-            assert_eq!(created_hunks[0].buffer_rows, 0..0);
-            assert!(!created_snapshot.is_empty());
-            assert!(!created_snapshot.is_empty_for_whitespace(true));
-            let resolved_created: Vec<_> = created_snapshot
-                .hunks_for_whitespace(&created_buffer_snapshot, true)
-                .collect();
-            assert_eq!(resolved_created.len(), 1);
-            assert!(resolved_created[0].is_created_file());
-
-            let (deleted_hunks, deleted_snapshot, _) =
-                run_case(Some(""), "", mode, true, cx).await;
-            assert!(deleted_hunks.is_empty());
-            assert!(deleted_snapshot.is_empty());
-            assert!(deleted_snapshot.is_empty_for_whitespace(true));
-        }
-    }
-
-    #[gpui::test]
-    async fn test_whitespace_diff_cache_reuse_and_dual_invalidation(cx: &mut gpui::TestAppContext) {
-        use gpui::BorrowAppContext as _;
-        use settings::SettingsStore;
-
-        cx.update(|cx| {
-            let store = SettingsStore::new(cx, &settings::default_settings());
-            cx.set_global(store);
-        });
-
-        let base_text = "    println!(\"hello\");\n";
-        let buffer_text = "      println!(\"hello\");  \n";
-        let buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(1).unwrap(),
-            buffer_text.to_string(),
-        );
-        let buffer_snapshot = buffer.snapshot();
-        let diff = cx.new(|cx| BufferDiff::new(&buffer_snapshot, None, None, cx));
-
-        let changed_events = Arc::new(std::sync::Mutex::new(Vec::<DiffChanged>::new()));
-        diff.update(cx, |_, cx| {
-            let changed_events = changed_events.clone();
-            cx.subscribe(&diff, move |_, _, event, _| {
-                if let BufferDiffEvent::DiffChanged(changed) = event {
-                    changed_events.lock().unwrap().push(changed.clone());
-                }
-            })
-            .detach();
-        });
-
-        diff.update(cx, |diff, cx| {
-            diff.set_base_text(Some(Arc::from(base_text)), buffer_snapshot.clone(), cx)
-        })
-        .await;
-        cx.run_until_parked();
-        assert_eq!(
-            diff.read_with(cx, |diff, cx| diff.snapshot(cx).hunks(&buffer_snapshot).count()),
-            1
-        );
-
-        changed_events.lock().unwrap().clear();
-
-        // Switching to TrimWhitespace reuses raw hunks and still fires DiffChanged for filtered hunks.
-        cx.update(|cx| {
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store
-                    .set_user_settings(r#"{"whitespace_diff_mode": "trim_whitespace"}"#, cx)
-                    .unwrap();
-            });
-        });
-        diff.update(cx, |diff, cx| {
-            diff.recalculate_diff_sync(&buffer_snapshot, cx);
-        });
-        cx.run_until_parked();
-
-        {
-            let events = changed_events.lock().unwrap();
-            assert_eq!(events.len(), 1);
-            assert!(events[0].changed_range.is_some());
-            assert!(events[0].base_text_changed_range.is_some());
-        }
-        let snapshot = diff.read_with(cx, |diff, cx| diff.snapshot(cx));
-        assert_eq!(snapshot.hunks(&buffer_snapshot).count(), 1);
-        assert_eq!(
-            snapshot.hunks_for_whitespace(&buffer_snapshot, true).count(),
-            0
-        );
-
-        // Switching back to None reuses raw hunks again and fires DiffChanged so diff views restore excerpts.
-        cx.update(|cx| {
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store
-                    .set_user_settings(r#"{"whitespace_diff_mode": "none"}"#, cx)
-                    .unwrap();
-            });
-        });
-        diff.update(cx, |diff, cx| {
-            diff.recalculate_diff_sync(&buffer_snapshot, cx);
-        });
-        cx.run_until_parked();
-
-        {
-            let events = changed_events.lock().unwrap();
-            assert_eq!(events.len(), 2);
-            assert!(events[1].changed_range.is_some());
-            assert!(events[1].base_text_changed_range.is_some());
-        }
-        let snapshot = diff.read_with(cx, |diff, cx| diff.snapshot(cx));
-        assert_eq!(
-            snapshot.hunks_for_whitespace(&buffer_snapshot, true).count(),
-            1
-        );
-
-        // Toggling word_diff_enabled invalidates cached hunks and updates word diffs.
-        let word_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(2).unwrap(),
-            "let count = 2;\n".to_string(),
-        );
-        let word_snapshot = word_buffer.snapshot();
-        let word_diff = cx.new(|cx| BufferDiff::new(&word_snapshot, None, None, cx));
-        let word_events = Arc::new(std::sync::Mutex::new(Vec::<DiffChanged>::new()));
-        word_diff.update(cx, |_, cx| {
-            let word_events = word_events.clone();
-            cx.subscribe(&word_diff, move |_, _, event, _| {
-                if let BufferDiffEvent::DiffChanged(changed) = event {
-                    word_events.lock().unwrap().push(changed.clone());
-                }
-            })
-            .detach();
-        });
-        word_diff
-            .update(cx, |diff, cx| {
-                diff.set_base_text(Some(Arc::from("let count = 1;\n")), word_snapshot.clone(), cx)
-            })
-            .await;
-        cx.run_until_parked();
-        assert_eq!(
-            word_diff
-                .read_with(cx, |diff, cx| diff
-                    .snapshot(cx)
-                    .hunks(&word_snapshot)
-                    .next()
-                    .unwrap()
-                    .buffer_word_diffs)
-                .len(),
-            1
-        );
-
-        word_events.lock().unwrap().clear();
-        cx.update(|cx| {
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store
-                    .set_user_settings(r#"{"word_diff_enabled": false}"#, cx)
-                    .unwrap();
-            });
-        });
-        word_diff.update(cx, |diff, cx| {
-            diff.recalculate_diff_sync(&word_snapshot, cx);
-        });
-        cx.run_until_parked();
-        {
-            let events = word_events.lock().unwrap();
-            assert_eq!(events.len(), 1);
-            assert!(events[0].changed_range.is_some());
-            assert!(events[0].base_text_changed_range.is_some());
-        }
-        assert!(
-            word_diff
-                .read_with(cx, |diff, cx| diff
-                    .snapshot(cx)
-                    .hunks(&word_snapshot)
-                    .next()
-                    .unwrap()
-                    .buffer_word_diffs)
-                .is_empty()
-        );
-    }
-
-    #[gpui::test]
-    async fn test_ignore_whitespace_and_empty_lines_token_insert_delete_and_alignment(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::BorrowAppContext as _;
-        use settings::SettingsStore;
-
-        cx.update(|cx| {
-            let store = SettingsStore::new(cx, &settings::default_settings());
-            cx.set_global(store);
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store
-                    .set_user_settings(
-                        r#"{"whitespace_diff_mode": "ignore_whitespace_and_empty_lines"}"#,
-                        cx,
-                    )
-                    .unwrap();
-            });
-        });
-
-        // Pure token insertion and deletion on line 5 must stay strictly 5..6 -> 5..6.
-        let base_lines = "\
-line0();
-line1();
-line2();
-line3();
-line4();
-let x = foo(a);
-line6();
-line7();
-";
-        let inserted_token_lines = "\
-line0();
-line1();
-line2();
-line3();
-line4();
-let x = foo(a, b);
-line6();
-line7();
-";
-        let insert_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(1).unwrap(),
-            inserted_token_lines.to_string(),
-        );
-        let insert_snapshot = insert_buffer.snapshot();
-        let insert_diff =
-            cx.new(|cx| BufferDiff::new_with_base_text(base_lines, &insert_snapshot, cx));
-        let insert_hunks: Vec<_> = insert_diff
-            .read_with(cx, |diff, cx| {
-                diff.snapshot(cx)
-                    .hunks_for_whitespace(&insert_snapshot, true)
-                    .collect()
-            });
-        assert_eq!(insert_hunks.len(), 1);
-        assert_eq!(
-            insert_hunks[0].buffer_range.to_point(&insert_snapshot),
-            Point::new(5, 0)..Point::new(6, 0)
-        );
-        let base_rope = Rope::from(base_lines);
-        assert_eq!(
-            base_rope.offset_to_point(insert_hunks[0].diff_base_byte_range.start)
-                ..base_rope.offset_to_point(insert_hunks[0].diff_base_byte_range.end),
-            Point::new(5, 0)..Point::new(6, 0)
-        );
-
-        let deleted_token_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(2).unwrap(),
-            base_lines.to_string(),
-        );
-        let deleted_token_snapshot = deleted_token_buffer.snapshot();
-        let deleted_token_diff = cx.new(|cx| {
-            BufferDiff::new_with_base_text(inserted_token_lines, &deleted_token_snapshot, cx)
-        });
-        let delete_hunks: Vec<_> = deleted_token_diff.read_with(cx, |diff, cx| {
-            diff.snapshot(cx)
-                .hunks_for_whitespace(&deleted_token_snapshot, true)
-                .collect()
-        });
-        assert_eq!(delete_hunks.len(), 1);
-        assert_eq!(
-            delete_hunks[0]
-                .buffer_range
-                .to_point(&deleted_token_snapshot),
-            Point::new(5, 0)..Point::new(6, 0)
-        );
-
-        // Visible pure insertion and deletion immediately above a hidden wrap stay separate in alignment.
-        let before_insert = "f(a, b);\nend();\n";
-        let after_insert = "check();\nf(\n  a, b\n);\nend();\n";
-        let insert_above_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(3).unwrap(),
-            after_insert.to_string(),
-        );
-        let insert_above_snapshot = insert_above_buffer.snapshot();
-        let insert_above_diff = cx.new(|cx| {
-            BufferDiff::new_with_base_text(before_insert, &insert_above_snapshot, cx)
-        });
-        let diff_snapshot = insert_above_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let edits = diff_snapshot
-            .patch_for_buffer_range(Point::new(0, 0)..=Point::new(5, 0), &insert_above_snapshot);
-        assert_eq!(edits.edits().len(), 2);
-        assert_eq!(
-            diff_snapshot.buffer_point_to_base_text_range(Point::new(0, 0), &insert_above_snapshot),
-            Point::new(0, 0)..Point::new(0, 0)
-        );
-
-        // Hidden wrap with changed leading indentation (spaces and tabs) stays separate too.
-        for indented_after in [
-            "check();\n  f(\n  a, b\n);\nend();\n",
-            "check();\n\tf(\n\t\ta, b\n\t);\nend();\n",
-        ] {
-            let indented_buffer = Buffer::new(
-                ReplicaId::LOCAL,
-                BufferId::new(11).unwrap(),
-                indented_after.to_string(),
-            );
-            let indented_snapshot = indented_buffer.snapshot();
-            let indented_diff = cx.new(|cx| {
-                BufferDiff::new_with_base_text(before_insert, &indented_snapshot, cx)
-            });
-            let indented_diff_snapshot = indented_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
-            let indented_edits = indented_diff_snapshot.patch_for_buffer_range(
-                Point::new(0, 0)..=Point::new(5, 0),
-                &indented_snapshot,
-            );
-            assert_eq!(indented_edits.edits().len(), 2);
-            let base_edits = indented_diff_snapshot.patch_for_base_text_range(
-                Point::new(0, 0)..=Point::new(2, 0),
-                &indented_snapshot,
-            );
-            assert_eq!(base_edits.edits().len(), 2);
-        }
-
-        // Hidden blank line below a visible multi-row replacement stays separate too.
-        let before_blank_below = "a();\nb();\nend();\n";
-        let after_blank_below = "ab();\n\nend();\n";
-        let blank_below_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(12).unwrap(),
-            after_blank_below.to_string(),
-        );
-        let blank_below_snapshot = blank_below_buffer.snapshot();
-        let blank_below_diff = cx.new(|cx| {
-            BufferDiff::new_with_base_text(before_blank_below, &blank_below_snapshot, cx)
-        });
-        let blank_below_snap = blank_below_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
-        assert_eq!(
-            blank_below_snap
-                .patch_for_buffer_range(
-                    Point::new(0, 0)..=Point::new(3, 0),
-                    &blank_below_snapshot,
-                )
-                .edits()
-                .len(),
-            2
-        );
-        assert_eq!(
-            blank_below_snap
-                .patch_for_base_text_range(
-                    Point::new(0, 0)..=Point::new(3, 0),
-                    &blank_below_snapshot,
-                )
-                .edits()
-                .len(),
-            2
-        );
-
-        let before_delete = "check();\nf(a, b);\nend();\n";
-        let after_delete = "f(\n  a, b\n);\nend();\n";
-        let delete_above_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(4).unwrap(),
-            after_delete.to_string(),
-        );
-        let delete_above_snapshot = delete_above_buffer.snapshot();
-        let delete_above_diff = cx.new(|cx| {
-            BufferDiff::new_with_base_text(before_delete, &delete_above_snapshot, cx)
-        });
-        let delete_snapshot = delete_above_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let delete_edits = delete_snapshot
-            .patch_for_base_text_range(Point::new(0, 0)..=Point::new(3, 0), &delete_above_snapshot);
-        assert_eq!(delete_edits.edits().len(), 2);
-
-        // Touching non-empty hunk and pure-deletion hunk separated by a hidden blank line stay independent.
-        let head = "foo(1)\n\nlet b = 2;\nc = 3;\n";
-        let worktree = "bar(1)\nc = 3;\n";
-        let touching_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(5).unwrap(),
-            worktree.to_string(),
-        );
-        let touching_snapshot = touching_buffer.snapshot();
-        let unstaged =
-            cx.new(|cx| BufferDiff::new_with_base_text(head, &touching_snapshot, cx));
-        let uncommitted = cx.new(|cx| {
-            let mut diff = BufferDiff::new_with_base_text(head, &touching_snapshot, cx);
-            diff.set_secondary_diff(unstaged.clone());
-            diff
-        });
-        let unstaged_snap = unstaged.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let uncommitted_snap = uncommitted.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let visible_hunks: Vec<_> = uncommitted_snap
-            .hunks_for_whitespace(&touching_snapshot, true)
-            .collect();
-        assert_eq!(visible_hunks.len(), 2);
-        assert_eq!(visible_hunks[0].diff_base_byte_range, 0..7);
-        assert_eq!(visible_hunks[1].diff_base_byte_range, 8..19);
-        assert_eq!(
-            visible_hunks[0].secondary_status,
-            DiffHunkSecondaryStatus::HasSecondaryHunk
-        );
-        assert_eq!(
-            visible_hunks[1].secondary_status,
-            DiffHunkSecondaryStatus::HasSecondaryHunk
-        );
-
-        // Once Hunk 0 is staged (leaving only Hunk 1 in unstaged), secondary statuses stay exact.
-        let staged_hunk0_index = "bar(1)\n\nlet b = 2;\nc = 3;\n";
-        let unstaged_after_0 = cx.new(|cx| {
-            BufferDiff::new_with_base_text(staged_hunk0_index, &touching_snapshot, cx)
-        });
-        let uncommitted_after_0 = cx.new(|cx| {
-            let mut diff = BufferDiff::new_with_base_text(head, &touching_snapshot, cx);
-            diff.set_secondary_diff(unstaged_after_0.clone());
-            diff
-        });
-        let unstaged_after_0_snap = unstaged_after_0.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let uncommitted_after_0_snap =
-            uncommitted_after_0.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let after_0_hunks: Vec<_> = uncommitted_after_0_snap
-            .hunks_for_whitespace(&touching_snapshot, true)
-            .collect();
-        assert_eq!(after_0_hunks.len(), 2);
-        assert_eq!(
-            after_0_hunks[0].secondary_status,
-            DiffHunkSecondaryStatus::NoSecondaryHunk
-        );
-        assert_eq!(
-            after_0_hunks[1].secondary_status,
-            DiffHunkSecondaryStatus::HasSecondaryHunk
-        );
-
-        fn apply_index_edits(text: &str, edits: &[(Range<usize>, Arc<str>)]) -> String {
-            let mut out = text.to_string();
-            for (range, replacement) in edits.iter().rev() {
-                out.replace_range(range.clone(), replacement);
-            }
-            out
-        }
-
-        // Unstaging Hunk 0 must preserve the hidden deleted blank line in the index.
-        let (unstage_deleted_blank_edits, _) = uncommitted_after_0_snap
-            .compute_uncommitted_index_edits_for_whitespace(
-                &unstaged_after_0_snap,
-                false,
-                &after_0_hunks[0..1],
-                &touching_snapshot,
-                true,
-                true,
-            );
-        assert_eq!(
-            apply_index_edits(staged_hunk0_index, &unstage_deleted_blank_edits.unwrap()),
-            head
-        );
-
-        // Unstaging Hunk 0 must also preserve row 0's newline when worktree added a hidden blank line.
-        let added_blank_head = "foo(1)\nlet b = 2;\nc = 3;\n";
-        let added_blank_index = "bar(1)\nlet b = 2;\nc = 3;\n";
-        let added_blank_worktree = "bar(1)\n\nlet b = 2;\nc = 3;\n";
-        let added_blank_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(13).unwrap(),
-            added_blank_worktree.to_string(),
-        );
-        let added_blank_snapshot = added_blank_buffer.snapshot();
-        let added_blank_unstaged = cx.new(|cx| {
-            BufferDiff::new_with_base_text(added_blank_index, &added_blank_snapshot, cx)
-        });
-        let added_blank_uncommitted = cx.new(|cx| {
-            let mut diff =
-                BufferDiff::new_with_base_text(added_blank_head, &added_blank_snapshot, cx);
-            diff.set_secondary_diff(added_blank_unstaged.clone());
-            diff
-        });
-        let added_blank_unstaged_snap =
-            added_blank_unstaged.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let added_blank_uncommitted_snap =
-            added_blank_uncommitted.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let added_blank_hunks: Vec<_> = added_blank_uncommitted_snap
-            .hunks_for_whitespace(&added_blank_snapshot, true)
-            .collect();
-        let (unstage_added_blank_edits, _) = added_blank_uncommitted_snap
-            .compute_uncommitted_index_edits_for_whitespace(
-                &added_blank_unstaged_snap,
-                false,
-                &added_blank_hunks[0..1],
-                &added_blank_snapshot,
-                true,
-                true,
-            );
-        assert_eq!(
-            apply_index_edits(added_blank_index, &unstage_added_blank_edits.unwrap()),
-            added_blank_head
-        );
-
-        // Base text projection for Hunk 0 (0..7) must not pull in Hunk 1 (8..19).
-        assert_eq!(
-            unstaged_snap.base_text_range_for_buffer_range_for_whitespace(
-                visible_hunks[0].buffer_range.clone(),
-                &touching_snapshot,
-                true,
-            ),
-            0..7
-        );
-        // Base text projection for Hunk 1 (7..7) must not pull in Hunk 0 (0..7).
-        assert_eq!(
-            unstaged_snap.base_text_range_for_buffer_range_for_whitespace(
-                visible_hunks[1].buffer_range.clone(),
-                &touching_snapshot,
-                true,
-            ),
-            8..19
-        );
-        // Stage Hunk 0 only.
-        let (edits_0, _) = uncommitted_snap.compute_uncommitted_index_edits_for_whitespace(
-            &unstaged_snap,
-            true,
-            &visible_hunks[0..1],
-            &touching_snapshot,
-            true,
-            true,
-        );
-        assert_eq!(edits_0.unwrap(), vec![(0..7, Arc::from("bar(1)\n"))]);
-
-        // Stage Hunk 1 only.
-        let (edits_1, _) = uncommitted_snap.compute_uncommitted_index_edits_for_whitespace(
-            &unstaged_snap,
-            true,
-            &visible_hunks[1..2],
-            &touching_snapshot,
-            true,
-            true,
-        );
-        assert_eq!(edits_1.unwrap(), vec![(8..19, Arc::from(""))]);
-
-        // Whole-file mark_all_hunks_pending and suppress_all_hunks_pending mark narrowed whitespace hunks too.
-        let case10_head = "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n";
-        let case10_worktree =
-            "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\n";
-        let case10_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(6).unwrap(),
-            case10_worktree.to_string(),
-        );
-        let case10_snapshot = case10_buffer.snapshot();
-        let case10_unstaged =
-            cx.new(|cx| BufferDiff::new_with_base_text(case10_head, &case10_snapshot, cx));
-        let case10_uncommitted = cx.new(|cx| {
-            let mut diff = BufferDiff::new_with_base_text(case10_head, &case10_snapshot, cx);
-            diff.set_secondary_diff(case10_unstaged.clone());
-            diff
-        });
-        case10_uncommitted.update(cx, |diff, cx| {
-            diff.mark_all_hunks_pending(true, &case10_snapshot, cx);
-        });
-        let narrowed = case10_uncommitted.read_with(cx, |diff, cx| {
-            diff.snapshot(cx)
-                .hunks_for_whitespace(&case10_snapshot, true)
-                .next()
-                .unwrap()
-        });
-        assert_eq!(
-            narrowed.secondary_status,
-            DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
-        );
-        case10_unstaged.update(cx, |diff, cx| {
-            diff.suppress_all_hunks_pending(&case10_snapshot, cx);
-        });
-        assert_eq!(
-            case10_unstaged.read_with(cx, |diff, cx| {
-                diff.snapshot(cx)
-                    .hunks_for_whitespace(&case10_snapshot, true)
-                    .count()
-            }),
-            0
-        );
-    }
-
-    #[gpui::test]
-    async fn test_ignore_whitespace_leading_touching_pending_and_eof_monotonicity(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use gpui::BorrowAppContext as _;
-        use settings::SettingsStore;
-
-        fn apply_index_edits(text: &str, edits: &[(Range<usize>, Arc<str>)]) -> String {
-            let mut out = text.to_string();
-            for (range, replacement) in edits.iter().rev() {
-                out.replace_range(range.clone(), replacement);
-            }
-            out
-        }
-
-        cx.update(|cx| {
-            let store = SettingsStore::new(cx, &settings::default_settings());
-            cx.set_global(store);
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store
-                    .set_user_settings(
-                        r#"{"whitespace_diff_mode": "ignore_whitespace_and_empty_lines"}"#,
-                        cx,
-                    )
-                    .unwrap();
-            });
-        });
-
-        // Leading pure-deletion hunk (0..0) touching visible hunk (0..13).
-        let head = "let a = 1;\n\nprefix(foo);\nc = 3;\n";
-        let worktree = "prefix(bar);\nc = 3;\n";
-        let buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(1).unwrap(),
-            worktree.to_string(),
-        );
-        let snapshot = buffer.snapshot();
-        let unstaged = cx.new(|cx| BufferDiff::new_with_base_text(head, &snapshot, cx));
-        let uncommitted = cx.new(|cx| {
-            let mut diff = BufferDiff::new_with_base_text(head, &snapshot, cx);
-            diff.set_secondary_diff(unstaged.clone());
-            diff
-        });
-        let unstaged_snap = unstaged.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let uncommitted_snap = uncommitted.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let visible_hunks: Vec<_> = uncommitted_snap
-            .hunks_for_whitespace(&snapshot, true)
-            .collect();
-        assert_eq!(visible_hunks.len(), 2);
-        assert_eq!(visible_hunks[0].buffer_range.to_offset(&snapshot), 0..0);
-        assert_eq!(visible_hunks[0].diff_base_byte_range, 0..11);
-        assert_eq!(
-            visible_hunks[0].secondary_status,
-            DiffHunkSecondaryStatus::HasSecondaryHunk
-        );
-        assert_eq!(visible_hunks[1].buffer_range.to_offset(&snapshot), 0..13);
-        assert_eq!(visible_hunks[1].diff_base_byte_range, 12..25);
-        assert_eq!(
-            visible_hunks[1].secondary_status,
-            DiffHunkSecondaryStatus::HasSecondaryHunk
-        );
-
-        let (stage_0, _) = uncommitted_snap.compute_uncommitted_index_edits_for_whitespace(
-            &unstaged_snap,
-            true,
-            &visible_hunks[0..1],
-            &snapshot,
-            true,
-            true,
-        );
-        let staged_0_index = apply_index_edits(head, &stage_0.unwrap());
-        assert_eq!(staged_0_index, "\nprefix(foo);\nc = 3;\n");
-
-        // Unstaging Hunk 0 from `staged_0_index` must reconstruct HEAD without duplicating `\n`.
-        let unstaged_after_0 =
-            cx.new(|cx| BufferDiff::new_with_base_text(&staged_0_index, &snapshot, cx));
-        let uncommitted_after_0 = cx.new(|cx| {
-            let mut diff = BufferDiff::new_with_base_text(head, &snapshot, cx);
-            diff.set_secondary_diff(unstaged_after_0.clone());
-            diff
-        });
-        let unstaged_after_0_snap = unstaged_after_0.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let uncommitted_after_0_snap =
-            uncommitted_after_0.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let after_0_hunks: Vec<_> = uncommitted_after_0_snap
-            .hunks_for_whitespace(&snapshot, true)
-            .collect();
-        assert_eq!(
-            after_0_hunks[0].secondary_status,
-            DiffHunkSecondaryStatus::NoSecondaryHunk
-        );
-        assert_eq!(
-            after_0_hunks[1].secondary_status,
-            DiffHunkSecondaryStatus::HasSecondaryHunk
-        );
-        let (unstage_0, _) = uncommitted_after_0_snap
-            .compute_uncommitted_index_edits_for_whitespace(
-                &unstaged_after_0_snap,
-                false,
-                &after_0_hunks[0..1],
-                &snapshot,
-                true,
-                true,
-            );
-        assert_eq!(
-            apply_index_edits(&staged_0_index, &unstage_0.unwrap()),
-            head
-        );
-
-        let (stage_1, _) = uncommitted_snap.compute_uncommitted_index_edits_for_whitespace(
-            &unstaged_snap,
-            true,
-            &visible_hunks[1..2],
-            &snapshot,
-            true,
-            true,
-        );
-        assert_eq!(
-            apply_index_edits(head, &stage_1.unwrap()),
-            "let a = 1;\n\nprefix(bar);\nc = 3;\n"
-        );
-
-        // `set_pending_hunks` must not evict non-overlapping adjacent touching pending hunks.
-        for order in [&[0usize, 1usize][..], &[1, 0]] {
-            let mut snapshot_copy = uncommitted_snap.clone();
-            for &index in order {
-                let hunk = &visible_hunks[index];
-                let (_, pending) = snapshot_copy.compute_uncommitted_index_edits_for_whitespace(
-                    &unstaged_snap,
-                    true,
-                    std::slice::from_ref(hunk),
-                    &snapshot,
-                    true,
-                    true,
-                );
-                snapshot_copy = uncommitted.update(cx, |diff, cx| {
-                    diff.set_pending_hunks(&pending, &snapshot, cx);
-                    diff.snapshot(cx)
-                });
-            }
-            let pending_hunks: Vec<_> = snapshot_copy.hunks_for_whitespace(&snapshot, true).collect();
-            assert_eq!(
-                pending_hunks[0].secondary_status,
-                DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
-            );
-            assert_eq!(
-                pending_hunks[1].secondary_status,
-                DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
-            );
-        }
-
-        // Same `set_pending_hunks` non-eviction guarantee for trailing pure deletion (7..7 after 0..7).
-        let trailing_head = "foo(1)\n\nlet b = 2;\nc = 3;\n";
-        let trailing_worktree = "bar(1)\nc = 3;\n";
-        let trailing_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(2).unwrap(),
-            trailing_worktree.to_string(),
-        );
-        let trailing_snapshot = trailing_buffer.snapshot();
-        let trailing_unstaged =
-            cx.new(|cx| BufferDiff::new_with_base_text(trailing_head, &trailing_snapshot, cx));
-        let trailing_uncommitted = cx.new(|cx| {
-            let mut diff = BufferDiff::new_with_base_text(trailing_head, &trailing_snapshot, cx);
-            diff.set_secondary_diff(trailing_unstaged.clone());
-            diff
-        });
-        let trailing_unstaged_snap = trailing_unstaged.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let trailing_uncommitted_snap =
-            trailing_uncommitted.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let trailing_hunks: Vec<_> = trailing_uncommitted_snap
-            .hunks_for_whitespace(&trailing_snapshot, true)
-            .collect();
-        for order in [&[0usize, 1usize][..], &[1, 0]] {
-            let mut snapshot_copy = trailing_uncommitted_snap.clone();
-            for &index in order {
-                let hunk = &trailing_hunks[index];
-                let (_, pending) = snapshot_copy.compute_uncommitted_index_edits_for_whitespace(
-                    &trailing_unstaged_snap,
-                    true,
-                    std::slice::from_ref(hunk),
-                    &trailing_snapshot,
-                    true,
-                    true,
-                );
-                snapshot_copy = trailing_uncommitted.update(cx, |diff, cx| {
-                    diff.set_pending_hunks(&pending, &trailing_snapshot, cx);
-                    diff.snapshot(cx)
-                });
-            }
-            let pending_hunks: Vec<_> = snapshot_copy
-                .hunks_for_whitespace(&trailing_snapshot, true)
-                .collect();
-            assert_eq!(
-                pending_hunks[0].secondary_status,
-                DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
-            );
-            assert_eq!(
-                pending_hunks[1].secondary_status,
-                DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
-            );
-        }
-
-        // Unstaging a pure deletion over a hidden blank-line deletion in `unstaged` must keep `\n`.
-        let hidden_head = "let a = 1;\n\nlet b = 2;\nc = 3;\n";
-        let hidden_index = "let a = 1;\n\nc = 3;\n";
-        let hidden_worktree = "let a = 1;\nc = 3;\n";
-        let hidden_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(3).unwrap(),
-            hidden_worktree.to_string(),
-        );
-        let hidden_snapshot = hidden_buffer.snapshot();
-        let hidden_unstaged =
-            cx.new(|cx| BufferDiff::new_with_base_text(hidden_index, &hidden_snapshot, cx));
-        let hidden_uncommitted = cx.new(|cx| {
-            let mut diff = BufferDiff::new_with_base_text(hidden_head, &hidden_snapshot, cx);
-            diff.set_secondary_diff(hidden_unstaged.clone());
-            diff
-        });
-        let hidden_unstaged_snap = hidden_unstaged.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let hidden_uncommitted_snap =
-            hidden_uncommitted.read_with(cx, |diff, cx| diff.snapshot(cx));
-        let hidden_hunks: Vec<_> = hidden_uncommitted_snap
-            .hunks_for_whitespace(&hidden_snapshot, true)
-            .collect();
-        assert_eq!(hidden_hunks.len(), 1);
-        let (unstage_hidden_edits, _) = hidden_uncommitted_snap
-            .compute_uncommitted_index_edits_for_whitespace(
-                &hidden_unstaged_snap,
-                false,
-                &hidden_hunks,
-                &hidden_snapshot,
-                true,
-                true,
-            );
-        assert_eq!(
-            apply_index_edits(hidden_index, &unstage_hidden_edits.unwrap()),
-            hidden_head
-        );
-
-        // `IgnoreWhitespace` must stay monotonic vs `TrimWhitespace` on EOF trailing newline only.
-        cx.update(|cx| {
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store
-                    .set_user_settings(r#"{"whitespace_diff_mode": "ignore_whitespace"}"#, cx)
-                    .unwrap();
-            });
-        });
-        let eof_buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(4).unwrap(),
-            "let a = 1;\n".to_string(),
-        );
-        let eof_snapshot = eof_buffer.snapshot();
-        let eof_diff =
-            cx.new(|cx| BufferDiff::new_with_base_text("let a = 1;", &eof_snapshot, cx));
-        assert_eq!(
-            eof_diff.read_with(cx, |diff, cx| diff
-                .snapshot(cx)
-                .hunks_for_whitespace(&eof_snapshot, true)
-                .count()),
-            0
-        );
-    }
-
-    #[gpui::test(iterations = 100)]
-    async fn test_patch_for_range_ignore_whitespace_random(
-        cx: &mut TestAppContext,
-        mut rng: StdRng,
-    ) {
-        use gpui::BorrowAppContext as _;
-        use settings::SettingsStore;
-
-        fn gen_line(rng: &mut StdRng) -> String {
-            match rng.random_range(0..5) {
-                0 => "\n".to_owned(),
-                1 => {
-                    let c = rng.random_range('a'..='z');
-                    format!("    f({c});\n")
-                }
-                2 => {
-                    let c = rng.random_range('a'..='z');
-                    format!("  f(\n    {c}\n  );\n")
-                }
-                _ => {
-                    let c = rng.random_range('A'..='Z');
-                    format!("{c}{c}{c}();\n")
-                }
-            }
-        }
-
-        fn gen_text(rng: &mut StdRng, line_count: usize) -> String {
-            (0..line_count).map(|_| gen_line(rng)).collect()
-        }
-
-        fn random_point_in_text(rng: &mut StdRng, lines: &[&str]) -> Point {
-            if lines.is_empty() {
-                return Point::zero();
-            }
-            let row = rng.random_range(0..lines.len() as u32);
-            let line = lines[row as usize];
-            let col = if line.is_empty() {
-                0
-            } else {
-                rng.random_range(0..=line.len() as u32)
-            };
-            Point::new(row, col)
-        }
-
-        fn random_range_in_text(rng: &mut StdRng, lines: &[&str]) -> RangeInclusive<Point> {
-            let start = random_point_in_text(rng, lines);
-            let end = random_point_in_text(rng, lines);
-            if start <= end {
-                start..=end
-            } else {
-                end..=start
-            }
-        }
-
-        fn points_in_range(range: &RangeInclusive<Point>, lines: &[&str]) -> Vec<Point> {
-            let mut points = Vec::new();
-            for row in range.start().row..=range.end().row {
-                if row as usize >= lines.len() {
-                    points.push(Point::new(row, 0));
-                    continue;
-                }
-                let line = lines[row as usize];
-                let start_col = if row == range.start().row {
-                    range.start().column
-                } else {
-                    0
-                };
-                let end_col = if row == range.end().row {
-                    range.end().column
-                } else {
-                    line.len() as u32
-                };
-                for col in start_col..=end_col {
-                    points.push(Point::new(row, col));
-                }
-            }
-            points
-        }
-
-        cx.update(|cx| {
-            let store = SettingsStore::new(cx, &settings::default_settings());
-            cx.set_global(store);
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store
-                    .set_user_settings(
-                        r#"{"whitespace_diff_mode": "ignore_whitespace_and_empty_lines"}"#,
-                        cx,
-                    )
-                    .unwrap();
-            });
-        });
-
-        let rng = &mut rng;
-        let base_line_count = rng.random_range(4..14);
-        let base_text = gen_text(rng, base_line_count);
-        let initial_line_count = rng.random_range(4..14);
-        let initial_buffer_text = gen_text(rng, initial_line_count);
-        let mut buffer = Buffer::new(
-            ReplicaId::LOCAL,
-            BufferId::new(1).unwrap(),
-            initial_buffer_text.clone(),
-        );
-        let initial_snapshot = buffer.snapshot();
-        let diff_entity =
-            cx.new(|cx| BufferDiff::new_with_base_text(&base_text, &initial_snapshot, cx));
-        let diff = diff_entity.read_with(cx, |diff, cx| diff.snapshot(cx));
-
-        for _ in 0..rng.random_range(1..=4) {
-            let buffer_text = buffer.text();
-            if buffer_text.is_empty() {
-                buffer.edit([(0..0, gen_line(rng))]);
-            } else {
-                let lines: Vec<&str> = buffer_text.lines().collect();
-                let start_row = rng.random_range(0..lines.len());
-                let end_row = rng.random_range(start_row..=lines.len().min(start_row + 3));
-                let start_col = if start_row < lines.len() {
-                    rng.random_range(0..=lines[start_row].len())
-                } else {
-                    0
-                };
-                let end_col = if end_row < lines.len() {
-                    rng.random_range(0..=lines[end_row].len())
-                } else {
-                    0
-                };
-                let start_offset = buffer
-                    .point_to_offset(Point::new(start_row as u32, start_col as u32))
-                    .min(buffer.len());
-                let end_offset = buffer
-                    .point_to_offset(Point::new(end_row as u32, end_col as u32))
-                    .min(buffer.len());
-                let (start, end) = if start_offset <= end_offset {
-                    (start_offset, end_offset)
-                } else {
-                    (end_offset, start_offset)
-                };
-                let new_text = if rng.random_bool(0.3) {
-                    String::new()
-                } else {
-                    let added_line_count = rng.random_range(0..=2);
-                    gen_text(rng, added_line_count)
-                };
-                buffer.edit([(start..end, new_text)]);
-            }
-        }
-
-        let buffer_snapshot = buffer.snapshot();
-        let buffer_text = buffer_snapshot.text();
-        let buffer_lines: Vec<&str> = buffer_text.lines().collect();
-        let base_lines: Vec<&str> = base_text.lines().collect();
-
-        for _ in 0..10 {
-            let range = random_range_in_text(rng, &buffer_lines);
-            let optimized_patch = diff.patch_for_buffer_range(range.clone(), &buffer_snapshot);
-            let naive_patch = diff.patch_for_buffer_range_naive(&buffer_snapshot);
-            for point in points_in_range(&range, &buffer_lines) {
-                assert_eq!(
-                    optimized_patch.edit_for_old_position(point),
-                    naive_patch.edit_for_old_position(point),
-                    "whitespace patch_for_buffer_range mismatch at {point:?} in {range:?}\nbase={base_text:?}\ninit={initial_buffer_text:?}\ncurr={buffer_text:?}"
-                );
-            }
-        }
-
-        for _ in 0..10 {
-            let range = random_range_in_text(rng, &base_lines);
-            let optimized_patch = diff.patch_for_base_text_range(range.clone(), &buffer_snapshot);
-            let naive_patch = diff.patch_for_base_text_range_naive(&buffer_snapshot);
-            for point in points_in_range(&range, &base_lines) {
-                let alignment_points: Vec<_> = diff
-                    .active_alignment_hunks(true)
-                    .iter()
-                    .map(|hunk| {
-                        (
-                            diff.base_text().offset_to_point(hunk.diff_base_byte_range.start)
-                                ..diff.base_text().offset_to_point(hunk.diff_base_byte_range.end),
-                            hunk.buffer_range.to_point(diff.original_buffer_snapshot()),
-                        )
-                    })
-                    .collect();
-                assert_eq!(
-                    optimized_patch.edit_for_old_position(point),
-                    naive_patch.edit_for_old_position(point),
-                    "whitespace patch_for_base_text_range mismatch at {point:?} in {range:?}\nbase={base_text:?}\ninit={initial_buffer_text:?}\ncurr={buffer_text:?}\nalign={alignment_points:?}\nopt={:?}\nnaive={:?}",
-                    optimized_patch.edits(),
-                    naive_patch.edits(),
-                );
-            }
-        }
     }
 }

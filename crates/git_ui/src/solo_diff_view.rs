@@ -3,7 +3,7 @@ use crate::{
     staged_diff::StagedDiffHunkRenderer, unstaged_diff::UnstagedDiffHunkRenderer,
 };
 use anyhow::{Context as _, Result};
-use buffer_diff::DiffHunkSecondaryStatus;
+use buffer_diff::{DiffHunkSecondaryStatus, WhitespaceDiffFilter};
 use editor::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
     EditorSettings, SplittableEditor, ToggleSplitDiff,
@@ -245,7 +245,11 @@ impl SoloDiffView {
         });
 
         let (last_whitespace_diff_mode, had_visible_hunks, diff_subscription) =
-            Self::subscribe_to_diff(&loaded_diff_buffer.diff, cx);
+            Self::subscribe_to_diff(
+                &loaded_diff_buffer.diff,
+                WhitespaceDiffFilter::FollowSettings,
+                cx,
+            );
 
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
         let settings_subscription =
@@ -286,8 +290,13 @@ impl SoloDiffView {
         showing_full_file: bool,
         cx: &mut Context<MultiBuffer>,
     ) -> MultiBuffer {
-        let (ranges, context_line_count) =
-            Self::excerpt_ranges(&display_buffer, &diff, showing_full_file, cx);
+        let (ranges, context_line_count) = Self::excerpt_ranges(
+            &display_buffer,
+            &diff,
+            showing_full_file,
+            WhitespaceDiffFilter::FollowSettings,
+            cx,
+        );
 
         // The capability comes from the worktree buffer rather than the display
         // buffer, so that a view opened on the read-only index buffer can become
@@ -306,13 +315,14 @@ impl SoloDiffView {
         buffer: &Entity<Buffer>,
         diff: &Entity<buffer_diff::BufferDiff>,
         showing_full_file: bool,
+        filter: WhitespaceDiffFilter,
         cx: &App,
     ) -> (Vec<Range<Point>>, u32) {
         if showing_full_file {
             (vec![Point::zero()..buffer.read(cx).max_point()], 0)
         } else {
             (
-                Self::hunk_ranges(buffer, diff, cx),
+                Self::hunk_ranges(buffer, diff, filter, cx),
                 excerpt_context_lines(cx),
             )
         }
@@ -321,16 +331,17 @@ impl SoloDiffView {
     fn hunk_ranges(
         buffer: &Entity<Buffer>,
         diff: &Entity<buffer_diff::BufferDiff>,
+        filter: WhitespaceDiffFilter,
         cx: &App,
     ) -> Vec<Range<Point>> {
         let buffer = buffer.read(cx);
         diff.read(cx)
             .snapshot(cx)
-            .hunks_intersecting_range_for_whitespace(
+            .hunks_intersecting_range_for_whitespace_filter(
                 Anchor::min_for_buffer(buffer.remote_id())
                     ..Anchor::max_for_buffer(buffer.remote_id()),
                 buffer,
-                true,
+                filter,
             )
             .map(|diff_hunk| diff_hunk.buffer_range.to_point(buffer))
             .collect()
@@ -344,8 +355,9 @@ impl SoloDiffView {
     ) {
         let display_buffer = self.loaded_diff_buffer.display_buffer.clone();
         let diff = self.loaded_diff_buffer.diff.clone();
+        let filter = self.editor.read(cx).whitespace_diff_filter();
         let (ranges, context_line_count) =
-            Self::excerpt_ranges(&display_buffer, &diff, showing_full_file, cx);
+            Self::excerpt_ranges(&display_buffer, &diff, showing_full_file, filter, cx);
 
         self.editor.update(cx, |editor, cx| {
             let path = PathKey::for_buffer(&display_buffer, cx);
@@ -554,8 +566,9 @@ impl SoloDiffView {
         let previous_path = PathKey::for_buffer(&self.loaded_diff_buffer.display_buffer, cx);
         let display_buffer = loaded_diff_buffer.display_buffer.clone();
         let diff = loaded_diff_buffer.diff.clone();
+        let filter = self.editor.read(cx).whitespace_diff_filter();
         let (ranges, context_line_count) =
-            Self::excerpt_ranges(&display_buffer, &diff, self.showing_full_file, cx);
+            Self::excerpt_ranges(&display_buffer, &diff, self.showing_full_file, filter, cx);
         let renderer = Self::diff_hunk_renderer_for_diff_base(&diff_base);
         let is_read_only = diff_base == DiffBase::Staged;
 
@@ -588,7 +601,7 @@ impl SoloDiffView {
         });
 
         let (last_whitespace_diff_mode, had_visible_hunks, diff_subscription) =
-            Self::subscribe_to_diff(&loaded_diff_buffer.diff, cx);
+            Self::subscribe_to_diff(&loaded_diff_buffer.diff, filter, cx);
         self.diff_base = diff_base;
         self.loaded_diff_buffer = loaded_diff_buffer;
         self.last_whitespace_diff_mode = last_whitespace_diff_mode;
@@ -600,20 +613,22 @@ impl SoloDiffView {
 
     fn subscribe_to_diff(
         diff: &Entity<buffer_diff::BufferDiff>,
+        filter: WhitespaceDiffFilter,
         cx: &mut Context<Self>,
     ) -> (WhitespaceDiffMode, bool, Subscription) {
         let (last_whitespace_diff_mode, had_visible_hunks) = {
             let snapshot = diff.read(cx).snapshot(cx);
             (
-                snapshot.whitespace_diff_mode(),
-                !snapshot.is_empty_for_whitespace(true),
+                snapshot.effective_whitespace_diff_mode(filter),
+                !snapshot.is_empty_for_whitespace_filter(filter),
             )
         };
         let subscription = cx.subscribe(diff, |this, diff, event, cx| {
             if matches!(event, buffer_diff::BufferDiffEvent::DiffChanged(_)) {
                 let snapshot = diff.read(cx).snapshot(cx);
-                let next_whitespace_diff_mode = snapshot.whitespace_diff_mode();
-                let has_visible_hunks = !snapshot.is_empty_for_whitespace(true);
+                let filter = this.editor.read(cx).whitespace_diff_filter();
+                let next_whitespace_diff_mode = snapshot.effective_whitespace_diff_mode(filter);
+                let has_visible_hunks = !snapshot.is_empty_for_whitespace_filter(filter);
                 let should_refresh = !this.showing_full_file
                     && (next_whitespace_diff_mode != this.last_whitespace_diff_mode
                         || has_visible_hunks != this.had_visible_hunks);
@@ -722,6 +737,10 @@ impl SoloDiffView {
     }
 
     pub(crate) fn is_whitespace_filtering_active(&self, cx: &App) -> bool {
+        if let WhitespaceDiffFilter::Override(mode) = self.editor.read(cx).whitespace_diff_filter()
+        {
+            return mode != WhitespaceDiffMode::None;
+        }
         let buffer = self.loaded_diff_buffer.main_buffer.read(cx);
         let language_name = buffer.language().map(|language| language.name());
         LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx).whitespace_diff_mode
@@ -741,7 +760,9 @@ impl SoloDiffView {
                 .loaded_diff_buffer
                 .diff
                 .read(cx)
-                .changed_row_counts_for_whitespace(true);
+                .changed_row_counts_for_whitespace_filter(
+                    self.editor.read(cx).whitespace_diff_filter(),
+                );
             ((added, deleted) != (0, 0)).then_some((added as usize, deleted as usize))
         } else {
             self.repository
@@ -964,7 +985,8 @@ impl Render for SoloDiffView {
         let has_hidden_whitespace_changes = !self.showing_full_file
             && is_empty
             && !diff_snapshot.is_empty()
-            && diff_snapshot.is_empty_for_whitespace(true);
+            && diff_snapshot
+                .is_empty_for_whitespace_filter(self.editor.read(cx).whitespace_diff_filter());
         if has_hidden_whitespace_changes {
             let focus_handle = self.editor.focus_handle(cx);
             return v_flex()
@@ -979,8 +1001,13 @@ impl Render for SoloDiffView {
                     "No visible changes (whitespace changes are hidden)",
                 ))
                 .child(
-                    Button::new("show-all-changes", "Show All Changes").on_click(|_, _, cx| {
-                        DiffStyleControls::set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
+                    Button::new("show-all-changes", "Show All Changes").on_click({
+                        let editor = self.editor.clone();
+                        move |_, _, cx| {
+                            editor.update(cx, |editor, cx| {
+                                editor.set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
+                            });
+                        }
                     }),
                 )
                 .into_any_element();

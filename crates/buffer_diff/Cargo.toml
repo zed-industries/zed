@@ -16,6 +16,7 @@ doctest = false
 test-support = ["settings", "dep:pretty_assertions"]
 
 [dependencies]
+anyhow.workspace = true
 clock.workspace = true
 imara-diff.workspace = true
 gpui.workspace = true

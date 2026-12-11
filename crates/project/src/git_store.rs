@@ -18,7 +18,7 @@ use askpass::{AskPassDelegate, EncryptedPassword, IKnowWhatIAmDoingAndIHaveReadT
 use async_lock::Semaphore;
 use buffer_diff::{
     BufferDiff, DiffHunk, DiffHunkSecondaryStatus, DiffHunkSelection, DiffOperations, PendingHunk,
-    PendingSense, WhitespaceDiffMode,
+    PendingSense, WhitespaceDiffFilter, WhitespaceDiffMode,
 };
 use client::ProjectId;
 use collections::HashMap;
@@ -251,7 +251,8 @@ fn hunk_selection_matches(
         if hunk_offset.is_empty() {
             return false;
         }
-        return hunk_offset.start < selection_offset.end && selection_offset.start < hunk_offset.end;
+        return hunk_offset.start < selection_offset.end
+            && selection_offset.start < hunk_offset.end;
     }
     if hunk_offset.is_empty() && selection_offset.is_empty() {
         hunk_offset.start == selection_offset.start
@@ -271,10 +272,10 @@ fn selection_has_exact_hunk_match(
     buffer_snapshot: &text::BufferSnapshot,
 ) -> bool {
     snapshot
-        .raw_hunks_intersecting_range_for_whitespace(
+        .raw_hunks_intersecting_range_for_whitespace_filter(
             selection.buffer_range.clone(),
             buffer_snapshot,
-            selection.use_whitespace_diff_mode,
+            selection.whitespace_diff_filter,
         )
         .any(|hunk| {
             hunk.buffer_range.to_offset(buffer_snapshot) == *selection_offset
@@ -567,23 +568,24 @@ impl DiffOperations for GitDiffOperations {
         buffer: Option<Entity<Buffer>>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut App,
-    ) {
-        let result = self.project.update(cx, |project, cx| match self.kind {
-            DiffKind::Unstaged => {
-                let buffer = buffer.context("unstaged diff has no worktree buffer")?;
-                project.stage_hunk_selections(buffer, diff, hunk_selections, cx)
-            }
-            DiffKind::Uncommitted => {
-                let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
-                let secondary_diff = diff
-                    .read(cx)
-                    .secondary_diff()
-                    .context("diff has no unstaged secondary")?;
-                project.stage_hunk_selections(buffer, secondary_diff, hunk_selections, cx)
-            }
-            _ => Ok(()),
-        });
-        result.and_then(|result| result).log_err();
+    ) -> Result<()> {
+        self.project
+            .update(cx, |project, cx| match self.kind {
+                DiffKind::Unstaged => {
+                    let buffer = buffer.context("unstaged diff has no worktree buffer")?;
+                    project.stage_hunk_selections(buffer, diff, hunk_selections, cx)
+                }
+                DiffKind::Uncommitted => {
+                    let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
+                    let secondary_diff = diff
+                        .read(cx)
+                        .secondary_diff()
+                        .context("diff has no unstaged secondary")?;
+                    project.stage_hunk_selections(buffer, secondary_diff, hunk_selections, cx)
+                }
+                _ => Ok(()),
+            })
+            .and_then(|result| result)
     }
 
     fn unstage(
@@ -592,16 +594,19 @@ impl DiffOperations for GitDiffOperations {
         buffer: Option<Entity<Buffer>>,
         hunk_selections: Vec<DiffHunkSelection>,
         cx: &mut App,
-    ) {
-        let result = self.project.update(cx, |project, cx| match self.kind {
-            DiffKind::Staged => project.unstage_staged_hunk_selections(diff, hunk_selections, cx),
-            DiffKind::Uncommitted => {
-                let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
-                project.unstage_uncommitted_hunk_selections(buffer, diff, hunk_selections, cx)
-            }
-            _ => Ok(()),
-        });
-        result.and_then(|result| result).log_err();
+    ) -> Result<()> {
+        self.project
+            .update(cx, |project, cx| match self.kind {
+                DiffKind::Staged => {
+                    project.unstage_staged_hunk_selections(diff, hunk_selections, cx)
+                }
+                DiffKind::Uncommitted => {
+                    let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
+                    project.unstage_uncommitted_hunk_selections(buffer, diff, hunk_selections, cx)
+                }
+                _ => Ok(()),
+            })
+            .and_then(|result| result)
     }
 }
 
@@ -1677,7 +1682,7 @@ impl GitStore {
             .map(|buffer_range| DiffHunkSelection {
                 buffer_range,
                 diff_base_byte_range: 0..0,
-                use_whitespace_diff_mode: false,
+                whitespace_diff_filter: WhitespaceDiffFilter::Disabled,
             })
             .collect();
         self.stage_hunk_selections(buffer, unstaged_diff, selections, cx)
@@ -1700,6 +1705,15 @@ impl GitStore {
             .is_some_and(|file| file.disk_state().exists());
 
         let unstaged_snapshot = unstaged_diff.read(cx).snapshot(cx);
+        if !hunk_selections.iter().all(|selection| {
+            unstaged_snapshot.has_diff_for_whitespace_filter(selection.whitespace_diff_filter)
+        }) {
+            // The view's whitespace mode has not reached the unstaged diff yet;
+            // its raw hunks include changes the view hides.
+            anyhow::bail!(
+                "cannot stage hunks until the unstaged diff has computed the view's whitespace mode"
+            );
+        }
 
         // Decompose: the unstaged hunks the worktree region covers carry the
         // index range directly. Sorting by buffer offset also sorts by index
@@ -1723,10 +1737,10 @@ impl GitStore {
             );
             unstaged_hunks.extend(
                 unstaged_snapshot
-                    .raw_hunks_intersecting_range_for_whitespace(
+                    .raw_hunks_intersecting_range_for_whitespace_filter(
                         selection.buffer_range.clone(),
                         &buffer_snapshot,
-                        selection.use_whitespace_diff_mode,
+                        selection.whitespace_diff_filter,
                     )
                     .filter(|hunk| {
                         hunk_selection_matches(
@@ -1740,10 +1754,10 @@ impl GitStore {
                     }),
             );
             index_footprints.push(
-                unstaged_snapshot.base_text_range_for_buffer_range_for_whitespace(
+                unstaged_snapshot.base_text_range_for_buffer_range_for_whitespace_filter(
                     selection.buffer_range.clone(),
                     &buffer_snapshot,
-                    selection.use_whitespace_diff_mode,
+                    selection.whitespace_diff_filter,
                 ),
             );
         }
@@ -1777,10 +1791,10 @@ impl GitStore {
                 );
                 uncommitted_hunks.extend(
                     uncommitted_snapshot
-                        .hunks_intersecting_range_for_whitespace(
+                        .hunks_intersecting_range_for_whitespace_filter(
                             selection.buffer_range.clone(),
                             &buffer_snapshot,
-                            selection.use_whitespace_diff_mode,
+                            selection.whitespace_diff_filter,
                         )
                         .filter(|hunk| {
                             hunk.secondary_status != DiffHunkSecondaryStatus::NoSecondaryHunk
@@ -1876,7 +1890,7 @@ impl GitStore {
             .map(|buffer_range| DiffHunkSelection {
                 buffer_range,
                 diff_base_byte_range: 0..0,
-                use_whitespace_diff_mode: false,
+                whitespace_diff_filter: WhitespaceDiffFilter::Disabled,
             })
             .collect();
         self.unstage_uncommitted_hunk_selections(buffer, uncommitted_diff, selections, cx)
@@ -1903,9 +1917,11 @@ impl GitStore {
             .secondary_diff()
             .context("diff has no unstaged secondary")?;
 
-        let use_whitespace_diff_mode = hunk_selections
+        let whitespace_diff_filter = hunk_selections
             .iter()
-            .any(|selection| selection.use_whitespace_diff_mode);
+            .map(|selection| selection.whitespace_diff_filter)
+            .find(|filter| filter.is_enabled())
+            .unwrap_or_default();
 
         let mut hunks = Vec::new();
         for selection in &hunk_selections {
@@ -1920,10 +1936,10 @@ impl GitStore {
             );
             hunks.extend(
                 uncommitted_snapshot
-                    .hunks_intersecting_range_for_whitespace(
+                    .hunks_intersecting_range_for_whitespace_filter(
                         selection.buffer_range.clone(),
                         &buffer_snapshot,
-                        selection.use_whitespace_diff_mode,
+                        selection.whitespace_diff_filter,
                     )
                     .filter(|hunk| {
                         hunk_selection_matches(
@@ -1950,13 +1966,13 @@ impl GitStore {
         });
 
         let (index_edits, pending) = uncommitted_snapshot
-            .compute_uncommitted_index_edits_for_whitespace(
+            .compute_uncommitted_index_edits_for_whitespace_filter(
                 unstaged_snapshot,
                 false,
                 &hunks,
                 &buffer_snapshot,
                 file_exists,
-                use_whitespace_diff_mode,
+                whitespace_diff_filter,
             );
         drop(uncommitted_snapshot);
 
@@ -1993,7 +2009,7 @@ impl GitStore {
             .map(|buffer_range| DiffHunkSelection {
                 buffer_range,
                 diff_base_byte_range: 0..0,
-                use_whitespace_diff_mode: false,
+                whitespace_diff_filter: WhitespaceDiffFilter::Disabled,
             })
             .collect();
         self.unstage_staged_hunk_selections(staged_diff, selections, cx)
@@ -2038,10 +2054,10 @@ impl GitStore {
             );
             hunks.extend(
                 staged_snapshot
-                    .hunks_intersecting_range_for_whitespace(
+                    .hunks_intersecting_range_for_whitespace_filter(
                         selection.buffer_range.clone(),
                         &index_snapshot,
-                        selection.use_whitespace_diff_mode,
+                        selection.whitespace_diff_filter,
                     )
                     .filter(|hunk| {
                         hunk_selection_matches(
@@ -2097,8 +2113,11 @@ impl GitStore {
                 let state = diff_state.read(cx);
                 state.language.as_ref().map(|language| language.name())
             };
-            let settings =
-                LanguageSettings::resolve_for_file(buffer_file.as_ref(), language_name.as_ref(), cx);
+            let settings = LanguageSettings::resolve_for_file(
+                buffer_file.as_ref(),
+                language_name.as_ref(),
+                cx,
+            );
             diff_state.update(cx, |state, cx| {
                 if state.file.is_none() && buffer_file.is_some() {
                     state.set_file(buffer_file, cx);
@@ -2197,8 +2216,8 @@ impl GitStore {
                     let unstaged_diff = this
                         .update(cx, |this, cx| this.open_unstaged_diff(buffer.clone(), cx))?
                         .await?;
-                    buffer_diff.update(cx, |buffer_diff, _| {
-                        buffer_diff.set_secondary_diff(unstaged_diff);
+                    buffer_diff.update(cx, |buffer_diff, cx| {
+                        buffer_diff.set_secondary_diff(unstaged_diff, cx);
                     });
 
                     let recalculation = this.update(cx, |this, cx| {
@@ -2502,7 +2521,7 @@ impl GitStore {
                             unstaged_diff
                         };
 
-                        diff.update(cx, |diff, _| diff.set_secondary_diff(unstaged_diff));
+                        diff.update(cx, |diff, cx| diff.set_secondary_diff(unstaged_diff, cx));
                         diff_state.uncommitted_diff = Some(diff.downgrade())
                     }
                     DiffKind::SinceOid(_) => {
@@ -6231,6 +6250,9 @@ impl BufferGitState {
             {
                 new_unstaged_diff = Some(
                     cx.update(|cx| {
+                        unstaged_diff.update(cx, |unstaged_diff, _| {
+                            unstaged_diff.set_settings_language(language.clone());
+                        });
                         unstaged_diff.read(cx).update_diff(
                             buffer.clone(),
                             index_text_snapshot,

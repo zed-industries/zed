@@ -2518,9 +2518,8 @@ mod tests {
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let project_diff = workspace.update_in(cx, |workspace, window, cx| {
             let workspace_entity = cx.entity();
-            let project_diff = cx.new(|cx| {
-                ProjectDiff::new(project.clone(), workspace_entity, window, cx)
-            });
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
             workspace.add_item_to_active_pane(
                 Box::new(project_diff.clone()),
                 None,
@@ -2601,8 +2600,8 @@ mod tests {
         });
 
         // 1. Stage hunk on process.rs row 2..3.
-        let editor = project_diff
-            .read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
+        let editor =
+            project_diff.read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
         let process_row = editor.read_with(cx, |editor, cx| {
             let multibuffer = editor.buffer().read(cx).snapshot(cx);
             multibuffer
@@ -2630,8 +2629,7 @@ mod tests {
             )))
             .await
             .unwrap(),
-            "fn process() {\n    let a = 1;\n        let b = 20;\n    let c = 3;\n}\n"
-                .as_bytes()
+            "fn process() {\n    let a = 1;\n        let b = 20;\n    let c = 3;\n}\n".as_bytes()
         );
         assert_eq!(
             String::from_utf8(fs.read_file_sync("/project/process.rs").unwrap()).unwrap(),
@@ -2856,8 +2854,10 @@ mod tests {
             assert!(diff.diff.read(cx).has_hidden_whitespace_changes(cx));
         });
 
-        cx.update(|_, cx| {
-            editor::DiffStyleControls::set_whitespace_diff_mode(
+        let splittable_editor =
+            project_diff.read_with(cx, |diff, cx| diff.diff.read(cx).editor().clone());
+        splittable_editor.update(cx, |editor, cx| {
+            editor.set_whitespace_diff_mode(
                 language::language_settings::WhitespaceDiffMode::None,
                 cx,
             );
@@ -2874,6 +2874,85 @@ mod tests {
                 .map(|path| path.as_unix_str().to_string())
                 .collect::<Vec<_>>();
             assert_eq!(paths, vec!["whitespace_only.rs".to_string()]);
+        });
+    }
+
+    /// A project setting that filters whitespace must not keep a diff view empty
+    /// after the user picks "Show All Changes" in that view.
+    #[gpui::test]
+    async fn test_whitespace_controls_override_project_settings(cx: &mut TestAppContext) {
+        use language::language_settings::WhitespaceDiffMode;
+
+        init_test(cx);
+
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace"}"#;
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                ".zed": { "settings.json": settings_json },
+                "whitespace_only.rs": "  fn only_space() {}  \n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("whitespace_only.rs", "fn only_space() {}\n".into()),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        });
+        cx.run_until_parked();
+
+        project_diff.read_with(cx, |diff, cx| {
+            assert!(diff.multibuffer(cx).read(cx).is_empty());
+            assert!(diff.diff.read(cx).has_hidden_whitespace_changes(cx));
+        });
+
+        let splittable_editor =
+            project_diff.read_with(cx, |diff, cx| diff.diff.read(cx).editor().clone());
+        splittable_editor.update(cx, |editor, cx| {
+            editor.set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
+        });
+        cx.run_until_parked();
+
+        project_diff.read_with(cx, |diff, cx| {
+            assert!(
+                !diff.multibuffer(cx).read(cx).is_empty(),
+                "Show All Whitespace must win over the project's ignore_whitespace setting"
+            );
+            assert!(!diff.diff.read(cx).has_hidden_whitespace_changes(cx));
+        });
+
+        splittable_editor.update(cx, |editor, cx| {
+            editor.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+        });
+        cx.run_until_parked();
+        project_diff.read_with(cx, |diff, cx| {
+            assert!(diff.multibuffer(cx).read(cx).is_empty());
+            assert!(diff.diff.read(cx).has_hidden_whitespace_changes(cx));
         });
     }
 
@@ -2941,9 +3020,8 @@ mod tests {
 
         let project_diff = workspace.update_in(cx, |workspace, window, cx| {
             let workspace_entity = cx.entity();
-            let project_diff = cx.new(|cx| {
-                ProjectDiff::new(project.clone(), workspace_entity, window, cx)
-            });
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
             workspace.add_item_to_active_pane(
                 Box::new(project_diff.clone()),
                 None,
@@ -2967,8 +3045,8 @@ mod tests {
             assert!(paths.contains(&"z_created_empty.rs".to_string()));
         });
 
-        let editor = project_diff
-            .read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
+        let editor =
+            project_diff.read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
         let hunk_rows = editor.read_with(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             snapshot
@@ -2981,9 +3059,8 @@ mod tests {
         // Select Case 11 narrowed hunk (row 5..6) and Stage -> preserves unwrapped row 1..2 in Index.
         editor.update_in(cx, |editor, window, cx| {
             editor.change_selections(Default::default(), window, cx, |selections| {
-                selections.select_ranges([
-                    Point::new(hunk_rows[0], 0)..Point::new(hunk_rows[0], 0)
-                ]);
+                selections
+                    .select_ranges([Point::new(hunk_rows[0], 0)..Point::new(hunk_rows[0], 0)]);
             });
         });
         cx.focus(&editor);
@@ -3145,9 +3222,8 @@ mod tests {
 
         let project_diff = workspace.update_in(cx, |workspace, window, cx| {
             let workspace_entity = cx.entity();
-            let project_diff = cx.new(|cx| {
-                ProjectDiff::new(project.clone(), workspace_entity, window, cx)
-            });
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
             workspace.add_item_to_active_pane(
                 Box::new(project_diff.clone()),
                 None,
@@ -3205,9 +3281,8 @@ mod tests {
         });
         lhs_editor.update_in(cx, |editor, window, cx| {
             editor.change_selections(Default::default(), window, cx, |selections| {
-                selections.select_ranges([
-                    Point::new(lhs_hunk_row, 0)..Point::new(lhs_hunk_row, 0)
-                ]);
+                selections
+                    .select_ranges([Point::new(lhs_hunk_row, 0)..Point::new(lhs_hunk_row, 0)]);
             });
         });
         cx.focus(&lhs_editor);
@@ -3223,8 +3298,7 @@ mod tests {
             )))
             .await
             .unwrap(),
-            "fn process() {\n    let a = 1;\n        let b = 20;\n    let c = 3;\n}\n"
-                .as_bytes()
+            "fn process() {\n    let a = 1;\n        let b = 20;\n    let c = 3;\n}\n".as_bytes()
         );
 
         // Unstage from Split Diff LHS pane.
@@ -3246,8 +3320,8 @@ mod tests {
             window.dispatch_action(git::Restore.boxed_clone(), cx);
         });
         cx.run_until_parked();
-        let rhs_editor = project_diff
-            .read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
+        let rhs_editor =
+            project_diff.read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
         rhs_editor
             .update_in(cx, |editor, window, cx| {
                 editor.save(SaveOptions::default(), project.clone(), window, cx)

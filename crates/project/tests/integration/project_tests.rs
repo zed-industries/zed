@@ -24934,3 +24934,374 @@ fn lsp_edit(start: (u32, u32), end: (u32, u32), new_text: &str) -> lsp::TextEdit
         new_text: String::from(new_text),
     }
 }
+
+/// The unstaged diff's index text buffer has no language, so it resolves a
+/// per-language whitespace setting from the file's own language. Unstaging a
+/// staged hunk from a diff view that follows settings must restore HEAD's text
+/// in the index, never drop the file from the index.
+#[gpui::test]
+async fn test_unstage_with_language_scoped_whitespace_setting_keeps_index_entry(
+    cx: &mut gpui::TestAppContext,
+) {
+    use buffer_diff::{DiffHunkSelection, WhitespaceDiffFilter};
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"languages": {"JSON": {"whitespace_diff_mode": "ignore_whitespace"}}}"#,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    let head = "{\n\"a\": 1,\n\"b\": 2\n}\n";
+    let index = "{\n\"a\": 9,\n\"b\": 2\n}\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "data.json": index}))
+        .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", head.to_string())],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", index.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    project.read_with(cx, |project, _| project.languages().add(json_lang()));
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/data.json", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let filter = WhitespaceDiffFilter::FollowSettings;
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let (modes, hunks) = uncommitted_diff.read_with(cx, |diff, cx| {
+        let diff_snapshot = diff.snapshot(cx);
+        let modes = (
+            diff_snapshot.whitespace_diff_mode(),
+            diff_snapshot
+                .secondary_diff()
+                .map(|secondary| secondary.whitespace_diff_mode()),
+        );
+        let hunks = diff_snapshot
+            .hunks_for_whitespace_filter(&snapshot, filter)
+            .collect::<Vec<_>>();
+        (modes, hunks)
+    });
+    let index_before = fs
+        .with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("data.json"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap();
+    assert_eq!(modes.0, buffer_diff::WhitespaceDiffMode::IgnoreWhitespace);
+    assert_eq!(
+        modes.1,
+        Some(modes.0),
+        "the unstaged diff must resolve the same whitespace mode as the uncommitted diff"
+    );
+    assert!(index_before.is_some_and(|index| index.contains("\"a\": 9")));
+    let selections = hunks
+        .iter()
+        .map(|hunk| DiffHunkSelection {
+            buffer_range: hunk.buffer_range.clone(),
+            diff_base_byte_range: hunk.diff_base_byte_range.clone(),
+            whitespace_diff_filter: filter,
+        })
+        .collect::<Vec<_>>();
+    project
+        .update(cx, |project, cx| {
+            project.unstage_uncommitted_hunk_selections(
+                buffer.clone(),
+                uncommitted_diff.clone(),
+                selections,
+                cx,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let index_after = fs
+        .with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+            state
+                .index_contents
+                .get(&repo_path("data.json"))
+                .map(|content| String::from_utf8_lossy(content).into_owned())
+        })
+        .unwrap();
+    assert_eq!(
+        index_after.as_deref(),
+        Some(head),
+        "unstaging must restore HEAD's text, not remove data.json from the index"
+    );
+}
+
+fn index_text_of(fs: &FakeFs, path: &str) -> Option<String> {
+    fs.with_git_state(path!("/dir/.git").as_ref(), false, |state| {
+        state
+            .index_contents
+            .get(&repo_path(path))
+            .map(|content| String::from_utf8_lossy(content).into_owned())
+    })
+    .unwrap()
+}
+
+fn hunk_selections_for(
+    diff: &Entity<buffer_diff::BufferDiff>,
+    buffer: &Entity<Buffer>,
+    filter: buffer_diff::WhitespaceDiffFilter,
+    cx: &mut gpui::TestAppContext,
+) -> (
+    Vec<buffer_diff::DiffHunkSecondaryStatus>,
+    Vec<buffer_diff::DiffHunkSelection>,
+) {
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    diff.read_with(cx, |diff, cx| {
+        let hunks = diff
+            .snapshot(cx)
+            .hunks_for_whitespace_filter(&snapshot, filter)
+            .collect::<Vec<_>>();
+        (
+            hunks.iter().map(|hunk| hunk.secondary_status).collect(),
+            hunks
+                .iter()
+                .map(|hunk| buffer_diff::DiffHunkSelection {
+                    buffer_range: hunk.buffer_range.clone(),
+                    diff_base_byte_range: hunk.diff_base_byte_range.clone(),
+                    whitespace_diff_filter: filter,
+                })
+                .collect(),
+        )
+    })
+}
+
+/// Production stage path, end to end: staging from a view that just picked
+/// ignore-whitespace, before the override recalculation lands, must report that
+/// it did nothing and not write the trailing whitespace the view hides into the
+/// index.
+#[gpui::test]
+async fn test_stage_before_override_reaches_unstaged_diff_keeps_index(
+    cx: &mut gpui::TestAppContext,
+) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let head = "foo(1);\nbar();\n";
+    let index = "foo(2);\nbar();\n";
+    let worktree = "foo(2);  \nbar();\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "a.txt": worktree}))
+        .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("a.txt", head.to_string())],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(path!("/dir/.git").as_ref(), &[("a.txt", index.to_string())]);
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/a.txt", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let unstaged_diff = uncommitted_diff
+        .read_with(cx, |diff, _| diff.secondary_diff())
+        .unwrap();
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespace);
+    let viewer = cx.new(|_| ());
+    uncommitted_diff.update(cx, |diff, cx| {
+        diff.set_viewer_whitespace_override(
+            viewer.downgrade().into(),
+            Some(WhitespaceDiffMode::IgnoreWhitespace),
+            cx,
+        );
+    });
+    let (window_statuses, selections) = hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
+    let window_result = project.update(cx, |project, cx| {
+        project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
+    });
+    assert!(
+        window_result.is_err(),
+        "a stage the unstaged diff cannot serve yet must report that it did nothing"
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        window_statuses,
+        [buffer_diff::DiffHunkSecondaryStatus::HasSecondaryHunk]
+    );
+    let index_after_window_stage = index_text_of(&fs, "a.txt");
+    let (settled_statuses, selections) =
+        hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
+    project
+        .update(cx, |project, cx| {
+            project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        settled_statuses,
+        [buffer_diff::DiffHunkSecondaryStatus::NoSecondaryHunk]
+    );
+    let index_after_settled_stage = index_text_of(&fs, "a.txt");
+    assert_eq!(index_after_window_stage.as_deref(), Some(index));
+    assert_eq!(index_after_settled_stage.as_deref(), Some(index));
+}
+
+/// Per-language setting through FollowSettings on the production stage path:
+/// the guard cannot see a FollowSettings disagreement, so this relies on the
+/// unstaged diff resolving the file's language.
+#[gpui::test]
+async fn test_stage_with_language_scoped_whitespace_setting(cx: &mut gpui::TestAppContext) {
+    use buffer_diff::WhitespaceDiffFilter;
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"languages": {"JSON": {"whitespace_diff_mode": "ignore_whitespace"}}}"#,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    let head = "{\n\"a\": 1,\n\"b\": 2\n}\n";
+    let index = "{\n\"a\": 9,\n\"b\": 2\n}\n";
+    let worktree = "{\n\"a\": 9,   \n\"b\": 2\n}\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "data.json": worktree}))
+        .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", head.to_string())],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", index.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    project.read_with(cx, |project, _| project.languages().add(json_lang()));
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/data.json", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let unstaged_diff = uncommitted_diff
+        .read_with(cx, |diff, _| diff.secondary_diff())
+        .unwrap();
+    let modes = uncommitted_diff.read_with(cx, |diff, cx| {
+        let snapshot = diff.snapshot(cx);
+        (
+            snapshot.whitespace_diff_mode(),
+            snapshot
+                .secondary_diff()
+                .map(|secondary| secondary.whitespace_diff_mode()),
+        )
+    });
+    let filter = WhitespaceDiffFilter::FollowSettings;
+    let (_, selections) = hunk_selections_for(&uncommitted_diff, &buffer, filter, cx);
+    project
+        .update(cx, |project, cx| {
+            project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let index_after = index_text_of(&fs, "data.json");
+    assert_eq!(modes.0, buffer_diff::WhitespaceDiffMode::IgnoreWhitespace);
+    assert_eq!(modes.1, Some(modes.0));
+    assert_eq!(index_after.as_deref(), Some(index));
+}
+
+/// When nothing is staged, git_store reuses the unstaged update for the
+/// uncommitted diff, so the uncommitted diff resolves its whitespace mode with
+/// the unstaged diff's language.
+#[gpui::test]
+async fn test_language_scoped_whitespace_setting_when_index_matches_head(
+    cx: &mut gpui::TestAppContext,
+) {
+    use buffer_diff::WhitespaceDiffFilter;
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"languages": {"JSON": {"whitespace_diff_mode": "ignore_whitespace"}}}"#,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    let head = "{\n\"a\": 1,\n\"b\": 2\n}\n";
+    let worktree = "{\n\"a\": 1,   \n\"b\": 2\n}\n";
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/dir", json!({".git": {}, "data.json": worktree}))
+        .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", head.to_string())],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[("data.json", head.to_string())],
+    );
+    let project = Project::test(fs.clone(), ["/dir".as_ref()], cx).await;
+    project.read_with(cx, |project, _| project.languages().add(json_lang()));
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/dir/data.json", cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let uncommitted_diff = project
+        .update(cx, |project, cx| {
+            project.open_uncommitted_diff(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let (mode, visible_hunks) = uncommitted_diff.read_with(cx, |diff, cx| {
+        let diff_snapshot = diff.snapshot(cx);
+        (
+            diff_snapshot.whitespace_diff_mode(),
+            diff_snapshot
+                .hunks_for_whitespace_filter(&snapshot, WhitespaceDiffFilter::FollowSettings)
+                .count(),
+        )
+    });
+    assert_eq!(mode, buffer_diff::WhitespaceDiffMode::IgnoreWhitespace);
+    assert_eq!(visible_hunks, 0);
+}

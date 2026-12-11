@@ -1,5 +1,5 @@
 use anyhow::Result;
-use buffer_diff::BufferDiff;
+use buffer_diff::{BufferDiff, WhitespaceDiffFilter};
 use editor::{
     Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer, MultiBuffer,
     SplittableEditor, multibuffer_context_lines,
@@ -72,7 +72,10 @@ async fn load_entries(
         let diff = build_buffer_diff(&old_buffer, &new_buffer, cx).await?;
         let (last_whitespace_diff_mode, last_word_diff_enabled) = diff.read_with(cx, |diff, cx| {
             let snapshot = diff.snapshot(cx);
-            (snapshot.whitespace_diff_mode(), snapshot.word_diff_enabled())
+            (
+                snapshot.whitespace_diff_mode(),
+                snapshot.word_diff_enabled(),
+            )
         });
 
         all_paths.push(new_path.clone());
@@ -141,11 +144,15 @@ async fn load_entries(
     Ok(entries)
 }
 
-fn entry_excerpt_ranges(entry: &Entry, cx: &App) -> Vec<std::ops::Range<language::Point>> {
+fn entry_excerpt_ranges(
+    entry: &Entry,
+    filter: WhitespaceDiffFilter,
+    cx: &App,
+) -> Vec<std::ops::Range<language::Point>> {
     let snapshot = entry.new_buffer.read(cx).snapshot();
     let diff_snapshot = entry.diff.read(cx).snapshot(cx);
     diff_snapshot
-        .hunks_for_whitespace(&snapshot, true)
+        .hunks_for_whitespace_filter(&snapshot, filter)
         .map(|hunk| hunk.buffer_range.to_point(&snapshot))
         .collect()
 }
@@ -156,7 +163,7 @@ fn register_entry(
     context_lines: u32,
     cx: &mut Context<Workspace>,
 ) {
-    let ranges = entry_excerpt_ranges(entry, cx);
+    let ranges = entry_excerpt_ranges(entry, WhitespaceDiffFilter::FollowSettings, cx);
 
     multibuffer.update(cx, |multibuffer, cx| {
         multibuffer.set_excerpts_for_path(
@@ -290,6 +297,9 @@ impl MultiDiffView {
                 });
             });
 
+        let editor_subscription = cx.observe(&editor, |this, _, cx| {
+            this.recalculate_entries_for_current_settings(cx);
+        });
         let settings_subscription = cx.observe_global::<SettingsStore>(|_, cx| {
             let diff_view = cx.weak_entity();
             // Run after the current SettingsStore notification wave so every Buffer has
@@ -310,7 +320,7 @@ impl MultiDiffView {
             file_count,
             _editor_event_subscription: editor_event_subscription,
             _buffer_language_subscription: buffer_language_subscription,
-            _settings_subscription: settings_subscription,
+            _settings_subscription: Subscription::join(settings_subscription, editor_subscription),
             _recalculate_task: Task::ready(()),
         };
         this.recalculate_entries_for_current_settings(cx);
@@ -318,17 +328,19 @@ impl MultiDiffView {
     }
 
     fn recalculate_entries_for_current_settings(&mut self, cx: &mut Context<Self>) {
+        let filter = self.editor.read(cx).whitespace_diff_filter();
         let mut entries_to_update = Vec::new();
         for entry in &self.entries {
             let buffer = entry.new_buffer.read(cx);
             let language_name = buffer.language().map(|language| language.name());
             let settings = LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx);
-            if settings.whitespace_diff_mode != entry.last_whitespace_diff_mode
+            let whitespace_diff_mode = filter.effective_mode(settings.whitespace_diff_mode);
+            if whitespace_diff_mode != entry.last_whitespace_diff_mode
                 || settings.word_diff_enabled != entry.last_word_diff_enabled
             {
                 entries_to_update.push((
                     entry.clone(),
-                    settings.whitespace_diff_mode,
+                    whitespace_diff_mode,
                     settings.word_diff_enabled,
                 ));
             }
@@ -350,7 +362,11 @@ impl MultiDiffView {
                 });
                 update_task.await;
                 let Ok(()) = diff_view.update(cx, |diff_view, cx| {
-                    let ranges = entry_excerpt_ranges(&entry, cx);
+                    let ranges = entry_excerpt_ranges(
+                        &entry,
+                        diff_view.editor.read(cx).whitespace_diff_filter(),
+                        cx,
+                    );
                     diff_view.editor.update(cx, |editor, cx| {
                         editor.update_excerpts_for_path(
                             entry.path_key.clone(),
