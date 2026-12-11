@@ -733,7 +733,7 @@ pub enum LogSource {
 }
 
 impl LogSource {
-    fn get_args(&self) -> Vec<Cow<'_, str>> {
+    fn get_args(&self) -> Result<Vec<Cow<'_, str>>> {
         let mut args = match self {
             LogSource::All => vec![
                 Cow::Borrowed("--ignore-missing"), // needed in case of unborn HEAD
@@ -742,7 +742,10 @@ impl LogSource {
                 Cow::Borrowed("--tags"),
                 Cow::Borrowed("HEAD"),
             ],
-            LogSource::Branch(branch) => vec![Cow::Borrowed(branch.as_str())],
+            LogSource::Branch(branch) => {
+                ensure_revision_is_not_an_option(branch)?;
+                vec![Cow::Borrowed(branch.as_str())]
+            }
             LogSource::Sha(oid) => vec![Cow::Owned(oid.to_string())],
             LogSource::Path(path) => vec![
                 Cow::Borrowed("--follow"),
@@ -756,7 +759,7 @@ impl LogSource {
         if !matches!(self, LogSource::Path(_)) {
             args.push(Cow::Borrowed("--"));
         }
-        args
+        Ok(args)
     }
 }
 
@@ -3350,7 +3353,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
-            let log_source_args = log_source.get_args();
+            let log_source_args = log_source.get_args()?;
             let mut git_log_command = vec!["log", GRAPH_COMMIT_FORMAT, log_order.as_arg()];
             git_log_command.extend(log_source_args.iter().map(|arg| arg.as_ref()));
             let mut command = git.build_command(&git_log_command);
@@ -3422,7 +3425,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
 
         async move {
-            let log_source_args = log_source.get_args();
+            let log_source_args = log_source.get_args()?;
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
             let hash_query = commit_hash_search_query(search_args.query.as_str())
                 .map(|query| query.to_ascii_lowercase());
@@ -4922,6 +4925,61 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_log_rejects_option_like_branches(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        fs::write(repo_dir.path().join("file.txt"), "contents\n").expect("failed to write file");
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "initial"]);
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let victim_path = repo_dir.path().join("victim.txt");
+        fs::write(&victim_path, "important user data").expect("failed to write victim file");
+        let log_source = LogSource::Branch(format!("--output={}", victim_path.display()).into());
+
+        let expected_error = "revisions cannot start with '-'";
+        let (graph_tx, _graph_rx) = async_channel::unbounded();
+        assert!(
+            repository
+                .initial_graph_data(log_source.clone(), LogOrder::DateOrder, graph_tx)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        let (search_tx, _search_rx) = async_channel::unbounded();
+        assert!(
+            repository
+                .search_commits(
+                    log_source,
+                    SearchCommitArgs {
+                        query: "initial".into(),
+                        case_sensitive: false,
+                    },
+                    search_tx,
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(expected_error)
+        );
+        assert_eq!(
+            fs::read_to_string(&victim_path).expect("failed to read victim file"),
+            "important user data"
+        );
+    }
+
+    #[gpui::test]
     async fn test_load_commit_with_type_changed_file(cx: &mut TestAppContext) {
         disable_git_global_config();
         cx.executor().allow_parking();
@@ -5790,7 +5848,7 @@ mod tests {
             LogSource::Branch("docs/rewrite".into()),
             LogSource::Sha(Oid::from_str("0000000000000000000000000000000000000000").unwrap()),
         ] {
-            let args = source.get_args();
+            let args = source.get_args().unwrap();
             assert_eq!(
                 args.last().map(|arg| arg.as_ref()),
                 Some("--"),
@@ -5799,7 +5857,7 @@ mod tests {
         }
 
         let path_source = LogSource::Path(RepoPath::new("docs/rewrite").unwrap());
-        let path_args = path_source.get_args();
+        let path_args = path_source.get_args().unwrap();
         assert_eq!(
             path_args.iter().filter(|arg| arg.as_ref() == "--").count(),
             1,
