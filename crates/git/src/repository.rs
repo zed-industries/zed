@@ -3042,6 +3042,7 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
         self.executor
             .spawn(async move {
+                ensure_revision_is_not_an_option(&branch)?;
                 let output = git
                     .build_command(&["rev-parse", "--abbrev-ref"])
                     .arg(format!("{branch}@{{push}}"))
@@ -4976,6 +4977,32 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&victim_path).expect("failed to read victim file"),
             "important user data"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_get_push_remote_rejects_option_like_branches(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        assert!(
+            repository
+                .get_push_remote("--since=yesterday".into())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("revisions cannot start with '-'")
         );
     }
 
