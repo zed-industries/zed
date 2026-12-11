@@ -1,6 +1,6 @@
 ---
-title: AI Code Completion in Zed - Zeta, Copilot, Codestral, Mercury Coder
-description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copilot, Codestral, or Mercury Coder. Multi-line predictions as you type.
+title: AI Code Completion in Zed - Zeta, Copilot, Codestral
+description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copilot, or Codestral. Multi-line predictions as you type.
 ---
 
 # Edit Prediction
@@ -8,7 +8,7 @@ description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copi
 Edit Prediction is how Zed's AI code completions work: an LLM predicts the code you want to write.
 As you type, Zed requests predictions from the edit prediction provider, which returns individual or multi-line suggestions you accept by pressing `tab`.
 
-The default provider is [Zeta, an open source model developed by Zed](https://zed.dev/blog/zeta2), but you can also use [other providers](#other-providers) like GitHub Copilot, Mercury Coder, and Codestral.
+The default provider is [Zeta, an open source model developed by Zed](https://zed.dev/blog/zeta2), but you can also use [other providers](#other-providers) like GitHub Copilot and Codestral.
 
 For privacy and training data details, see
 [AI Privacy](./privacy-and-security.md) and
@@ -168,7 +168,6 @@ The default debounce depends on the provider:
 | GitHub Copilot        |   75 ms |
 | Codestral             |  150 ms |
 | Zed                   |    0 ms |
-| Mercury               |    0 ms |
 | Ollama                |    0 ms |
 | OpenAI-compatible API |    0 ms |
 
@@ -275,25 +274,7 @@ Copilot can provide multiple completion alternatives, and these can be navigated
 
 ### Mercury Coder {#mercury-coder}
 
-To use [Mercury Coder](https://www.inceptionlabs.ai/) by Inception Labs as your provider:
-
-1. Open the Settings Editor ({#kb zed::OpenSettings})
-2. Search for "Edit Predictions" and click **Configure Providers**
-3. Find the Mercury section and enter your API key from the
-   [Inception Labs dashboard](https://platform.inceptionlabs.ai/dashboard/api-keys)
-
-Alternatively, click the edit prediction icon in the status bar and select
-**Configure Providers** from the menu.
-
-After adding your API key, Mercury Coder will appear in the provider dropdown in the status bar menu, where you can select it. You can also set it directly in your settings file:
-
-```json [settings]
-{
-  "edit_predictions": {
-    "provider": "mercury"
-  }
-}
-```
+Inception Labs retired the Mercury API. If you had Mercury selected, edit predictions stay off until you choose another provider. Click the edit prediction icon in the status bar or open [Configure Providers](zed://settings/edit_predictions.providers) to choose one.
 
 ### Codestral {#codestral}
 
