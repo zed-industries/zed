@@ -8,6 +8,7 @@ use editor::{
     hover_markdown_style, multibuffer_context_lines,
     scroll::ScrollAnchor,
 };
+use futures::{FutureExt as _, future::Shared};
 use futures_lite::future::yield_now;
 use git::repository::{CommitDetails, RepoPath};
 use git::status::{FileStatus, StatusCode, TrackedStatus};
@@ -35,7 +36,9 @@ use project::{
 use settings::{DiffViewStyle, Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
+    cell::RefCell,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
 };
 use theme::ActiveTheme;
@@ -107,6 +110,10 @@ struct CommitLoadedFile {
     is_deleted: bool,
     last_whitespace_diff_mode: WhitespaceDiffMode,
     last_word_diff_enabled: bool,
+    /// The newest settings recalculation of `diff`, shared by every pane
+    /// showing this file: they share the diff, whose `set_base_text` calls
+    /// must not overlap.
+    recalculation: Rc<RefCell<Option<Shared<Task<()>>>>>,
 }
 
 pub(crate) struct GitBlob {
@@ -547,16 +554,45 @@ impl CommitView {
         self._recalculate_diffs_task = cx.spawn(async move |commit_view, cx| {
             let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
             for (index, file, whitespace_diff_mode, word_diff_enabled) in files_to_update {
-                let (old_text_arc, buffer_snapshot) = cx.update(|cx| {
-                    (
-                        file.old_text.as_deref().map(Arc::<str>::from),
-                        file.buffer.read(cx).snapshot(),
-                    )
-                });
-                let update_task = file.diff.update(cx, |diff, cx| {
-                    diff.set_base_text(old_text_arc, buffer_snapshot.text.clone(), cx)
-                });
-                update_task.await;
+                // Waits out a recalculation another pane started, which may
+                // already give this pane's settings, before starting one.
+                let mut started = false;
+                loop {
+                    let Ok(in_flight) = commit_view.update(cx, |commit_view, cx| {
+                        let mut recalculation = file.recalculation.borrow_mut();
+                        if let Some(task) =
+                            recalculation.as_ref().filter(|task| task.peek().is_none())
+                        {
+                            return Some(task.clone());
+                        }
+                        let filter = commit_view.editor.read(cx).whitespace_diff_filter();
+                        let snapshot = file.diff.read(cx).snapshot(cx);
+                        if started
+                            || (snapshot.effective_whitespace_diff_mode(filter)
+                                == whitespace_diff_mode
+                                && snapshot.word_diff_enabled() == word_diff_enabled)
+                        {
+                            return None;
+                        }
+                        started = true;
+                        let old_text = file.old_text.as_deref().map(Arc::<str>::from);
+                        let buffer_snapshot = file.buffer.read(cx).text_snapshot();
+                        let task = file
+                            .diff
+                            .update(cx, |diff, cx| {
+                                diff.set_base_text(old_text, buffer_snapshot, cx)
+                            })
+                            .shared();
+                        *recalculation = Some(task.clone());
+                        Some(task)
+                    }) else {
+                        return;
+                    };
+                    match in_flight {
+                        Some(task) => task.await,
+                        None => break,
+                    }
+                }
                 let Ok(()) = commit_view.update(cx, |commit_view, cx| {
                     let snapshot = file.buffer.read(cx).snapshot();
                     let ranges = Self::excerpt_ranges_for_file(
@@ -841,6 +877,7 @@ impl CommitView {
                 is_deleted,
                 last_whitespace_diff_mode,
                 last_word_diff_enabled,
+                recalculation: Rc::default(),
             };
             let filter = commit_view.editor.read(cx).whitespace_diff_filter();
             let is_stale = Self::settings_update_for_file(&loaded_file, filter, cx).is_some();
