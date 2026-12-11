@@ -978,6 +978,24 @@ mod tests {
     }
 
     #[test]
+    fn test_from_http_status_maps_deepseek_maximum_context_length_to_prompt_too_large() {
+        let error = LanguageModelCompletionError::from_http_status(
+            String::from("DeepSeek").into(),
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"maximum context length is 1048576 tokens. However, you requested 1048576 tokens (664576 in the messages, 384000 in the completion).","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}"#.to_string(),
+            None,
+        );
+
+        assert!(matches!(
+            error,
+            LanguageModelCompletionError::ProviderRejection {
+                category: ProviderErrorCategory::PromptTooLarge { tokens: None },
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn test_from_http_status_maps_invalid_encrypted_content() {
         let message = r#"{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"The encrypted content is invalid.","param":"input"}}"#;
         let error = LanguageModelCompletionError::from_http_status(
