@@ -2906,20 +2906,20 @@ mod tests {
             commit_view
         });
 
-        let set_mode = |mode: WhitespaceDiffMode, cx: &mut VisualTestContext| {
-            commit_view.update(cx, |view, cx| {
-                view.editor.update(cx, |editor, cx| {
-                    editor.set_whitespace_diff_mode(mode, cx);
+        let set_mode =
+            |view: &Entity<CommitView>, mode: WhitespaceDiffMode, cx: &mut VisualTestContext| {
+                view.update(cx, |view, cx| {
+                    view.editor.update(cx, |editor, cx| {
+                        editor.set_whitespace_diff_mode(mode, cx);
+                    });
                 });
-            });
-            cx.run_until_parked();
+                cx.run_until_parked();
+            };
+        let shown_text = |view: &Entity<CommitView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.multibuffer.read(cx).snapshot(cx).text())
         };
-        let shown_text = |cx: &mut VisualTestContext| {
-            commit_view.read_with(cx, |view, cx| view.multibuffer.read(cx).snapshot(cx).text())
-        };
-
-        let assert_trim_shown = |cx: &mut VisualTestContext| {
-            let text = shown_text(cx);
+        let assert_trim_shown = |view: &Entity<CommitView>, cx: &mut VisualTestContext| {
+            let text = shown_text(view, cx);
             assert!(
                 text.contains("let  a = 1;"),
                 "the spacing change Trim shows is back: {text:?}"
@@ -2931,13 +2931,29 @@ mod tests {
         };
 
         // Chosen before the file loads.
-        set_mode(WhitespaceDiffMode::TrimWhitespace, cx);
-        assert_trim_shown(cx);
+        set_mode(&commit_view, WhitespaceDiffMode::TrimWhitespace, cx);
+        assert_trim_shown(&commit_view, cx);
 
-        set_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
-        assert_eq!(shown_text(cx), "", "Ignore hides every change in the file");
-        set_mode(WhitespaceDiffMode::TrimWhitespace, cx);
-        assert_trim_shown(cx);
+        set_mode(&commit_view, WhitespaceDiffMode::IgnoreWhitespace, cx);
+        assert_eq!(
+            shown_text(&commit_view, cx),
+            "",
+            "Ignore hides every change in the file"
+        );
+        set_mode(&commit_view, WhitespaceDiffMode::TrimWhitespace, cx);
+        assert_trim_shown(&commit_view, cx);
+
+        // A split pane's own mode reaches the shared diff too.
+        set_mode(&commit_view, WhitespaceDiffMode::IgnoreWhitespace, cx);
+        let split = commit_view
+            .update_in(cx, |view, window, cx| view.clone_on_split(None, window, cx))
+            .await
+            .expect("commit views can split");
+        cx.run_until_parked();
+        assert_eq!(shown_text(&split, cx), "");
+        set_mode(&split, WhitespaceDiffMode::TrimWhitespace, cx);
+        assert_trim_shown(&split, cx);
+        assert_eq!(shown_text(&commit_view, cx), "");
     }
 
     #[gpui::test]
