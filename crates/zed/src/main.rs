@@ -43,7 +43,6 @@ use gpui_tokio::Tokio;
 use language::LanguageRegistry;
 use onboarding::{FIRST_OPEN, show_onboarding_view};
 use project_panel::ProjectPanel;
-use prompt_store::PromptBuilder;
 use remote::RemoteConnectionOptions;
 use reqwest_client::ReqwestClient;
 
@@ -131,29 +130,33 @@ fn files_not_created_on_launch(errors: HashMap<io::ErrorKind, Vec<&Path>>) {
     build_application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
-            if let Ok(window) = cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+            let open_window = cx.open_window(gpui::WindowOptions::default(), |_, cx| {
                 cx.new(|_| gpui::Empty)
-            }) {
-                window
-                    .update(cx, |_, window, cx| {
-                        let response = window.prompt(
-                            gpui::PromptLevel::Critical,
-                            message,
-                            Some(&error_details),
-                            &["Exit"],
-                            cx,
-                        );
+            });
+            cx.spawn(async move |cx| {
+                if let Ok(window) = open_window.await {
+                    window
+                        .update(cx, |_, window, cx| {
+                            let response = window.prompt(
+                                gpui::PromptLevel::Critical,
+                                &message,
+                                Some(&error_details),
+                                &["Exit"],
+                                cx,
+                            );
 
-                        cx.spawn_in(window, async move |_, cx| {
-                            response.await?;
-                            cx.update(|_, cx| cx.quit())
+                            cx.spawn_in(window, async move |_, cx| {
+                                response.await?;
+                                cx.update(|_, cx| cx.quit())
+                            })
+                            .detach_and_log_err(cx);
                         })
-                        .detach_and_log_err(cx);
-                    })
-                    .log_err();
-            } else {
-                fail_to_open_window(anyhow::anyhow!("{message}: {error_details}"), cx)
-            }
+                        .log_err();
+                } else {
+                    fail_to_open_window_async(anyhow::anyhow!("{message}: {error_details}"), cx)
+                }
+            })
+            .detach();
         })
 }
 
@@ -690,7 +693,6 @@ fn main() {
         web_search_providers::init(app_state.client.clone(), app_state.user_store.clone(), cx);
         snippet_provider::init(cx);
         edit_prediction_registry::init(app_state.client.clone(), app_state.user_store.clone(), cx);
-        let prompt_builder = PromptBuilder::load(app_state.fs.clone(), stdout_is_a_pty(), cx);
         project::AgentRegistryStore::init_global(
             cx,
             app_state.fs.clone(),
@@ -698,7 +700,6 @@ fn main() {
         );
         agent_ui::init(
             app_state.fs.clone(),
-            prompt_builder,
             app_state.languages.clone(),
             is_new_install,
             false,

@@ -70,7 +70,7 @@ use cloud_api_types::Plan;
 use collections::HashMap;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
-use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
+use feature_flags::{AcpBetaFeatureFlag, CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 
 use fs::Fs;
 use futures::FutureExt as _;
@@ -4117,13 +4117,6 @@ impl AgentPanel {
         }
     }
 
-    pub fn visible_terminal_view(&self) -> Option<&Entity<TerminalView>> {
-        match self.visible_surface() {
-            VisibleSurface::Terminal(terminal_view) => Some(terminal_view),
-            _ => None,
-        }
-    }
-
     fn toggle_terminal_thread_search(
         &mut self,
         _: &crate::ToggleSearch,
@@ -5703,6 +5696,50 @@ impl AgentPanel {
         }
     }
 
+    fn fork_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conversation_view) = self.active_conversation_view() else {
+            return;
+        };
+        let conversation_view = conversation_view.read(cx);
+        let Some(thread) = conversation_view.root_thread(cx) else {
+            return;
+        };
+        let agent = conversation_view.agent_key().clone();
+        let thread = thread.read(cx);
+        let connection = thread.connection().clone();
+        let session_id = thread.session_id().clone();
+        let cursor_id = thread.fork_cursor_at_end();
+        let title = thread.title();
+        let work_dirs = thread
+            .work_dirs()
+            .cloned()
+            .unwrap_or_else(|| self.project.read(cx).default_path_list(cx));
+        let fork = connection.fork_session(
+            session_id,
+            cursor_id,
+            self.project.clone(),
+            work_dirs.clone(),
+            cx,
+        );
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| match fork.await {
+            Ok(session_id) => this.update_in(cx, |this, window, cx| {
+                this.external_thread_by_session(
+                    agent,
+                    session_id,
+                    Some(work_dirs),
+                    title,
+                    true,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+            }),
+            Err(error) => workspace.update(cx, |workspace, cx| workspace.show_error(error, cx)),
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn render_panel_options_menu(
         &self,
         _window: &mut Window,
@@ -5738,6 +5775,15 @@ impl AgentPanel {
         let has_thread_messages = conversation_view.as_ref().is_some_and(|conversation_view| {
             conversation_view.read(cx).has_user_submitted_prompt(cx)
         });
+
+        let can_fork_thread = cx.has_flag::<AcpBetaFeatureFlag>()
+            && conversation_view.as_ref().is_some_and(|conversation_view| {
+                conversation_view
+                    .read(cx)
+                    .root_thread(cx)
+                    .is_some_and(|thread| thread.read(cx).connection().supports_fork_session())
+            });
+        let agent_panel = cx.weak_entity();
 
         let has_auth_methods = match &self.base_view {
             BaseView::AgentThread { conversation_view } => {
@@ -5811,6 +5857,17 @@ impl AgentPanel {
                                                 });
                                             }
                                         }
+                                    });
+                                }
+
+                                if can_fork_thread {
+                                    let agent_panel = agent_panel.clone();
+                                    menu = menu.entry("Fork Thread", None, move |window, cx| {
+                                        agent_panel
+                                            .update(cx, |agent_panel, cx| {
+                                                agent_panel.fork_thread(window, cx)
+                                            })
+                                            .log_err();
                                     });
                                 }
 
@@ -6390,7 +6447,7 @@ impl AgentPanel {
         }
 
         let has_configured_non_zed_providers = LanguageModelRegistry::read_global(cx)
-            .visible_providers()
+            .providers()
             .iter()
             .any(|provider| {
                 provider.is_authenticated(cx)
@@ -8892,6 +8949,41 @@ mod tests {
         send_message(panel, cx);
 
         (session_id, thread_id)
+    }
+
+    #[gpui::test]
+    async fn test_fork_thread_opens_a_fork_at_the_end_cursor(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        let source_session_id = active_session_id(&panel, &cx);
+        connection.set_next_prompt_updates(vec![
+            acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new("done".into()).message_id("reply"),
+            ),
+            acp::SessionUpdate::CursorUpdate(
+                acp::CursorUpdate::new("end")
+                    .capabilities(
+                        acp::CursorCapabilities::new().fork(acp::CursorForkCapabilities::new()),
+                    )
+                    .anchor(acp::CursorAnchor::AgentMessage(
+                        acp::CursorMessageAnchor::new("reply", acp::CursorAnchorPosition::After),
+                    )),
+            ),
+        ]);
+        send_message(&panel, &mut cx);
+
+        panel.update_in(&mut cx, |panel, window, cx| panel.fork_thread(window, cx));
+        cx.run_until_parked();
+
+        assert_eq!(
+            connection.fork_session_calls(),
+            vec![(source_session_id.clone(), Some("end".into()))]
+        );
+        assert_eq!(
+            active_session_id(&panel, &cx),
+            format!("{source_session_id}-fork").into()
+        );
     }
 
     #[gpui::test]

@@ -42,7 +42,7 @@ fn toolbar_category(
 
     let category = option.category.as_ref()?;
     match (&option.kind, category) {
-        (acp::SessionConfigKind::Select(_), Model | ThoughtLevel | Mode)
+        (acp::SessionConfigKind::Select(_), Model | ThoughtLevel | Mode | Speed)
             if count_config_options(option) > 0 =>
         {
             Some(category)
@@ -71,7 +71,7 @@ fn split_config_options(
         return (options, Vec::new());
     }
 
-    let toolbar = [Speed, ThoughtLevel, Mode, Model]
+    let toolbar = [Mode, Speed, Model, ThoughtLevel]
         .iter()
         .filter_map(|category| {
             let index = options
@@ -173,7 +173,8 @@ impl ConfigOptionsView {
             .config_options()
             .into_iter()
             .find(|option| {
-                toolbar_category(option) == Some(&acp::SessionConfigOptionCategory::Speed)
+                option.category == Some(acp::SessionConfigOptionCategory::Speed)
+                    && matches!(option.kind, acp::SessionConfigKind::Boolean(_))
             })
         else {
             return;
@@ -491,13 +492,13 @@ impl ConfigOptionSelector {
     ) -> Self {
         let read_only = config_options.is_read_only();
         let is_response_control = !read_only
-            && matches!(
-                toolbar_category(&option),
-                Some(
-                    acp::SessionConfigOptionCategory::Speed
-                        | acp::SessionConfigOptionCategory::ThoughtLevel
-                )
-            );
+            && match toolbar_category(&option) {
+                Some(acp::SessionConfigOptionCategory::Speed) => {
+                    matches!(option.kind, acp::SessionConfigKind::Boolean(_))
+                }
+                Some(acp::SessionConfigOptionCategory::ThoughtLevel) => true,
+                _ => false,
+            };
         let (picker_handle, picker) =
             if !read_only && matches!(&option.kind, acp::SessionConfigKind::Select(_)) {
                 let picker = build_config_option_picker(
@@ -1443,10 +1444,10 @@ mod tests {
                 .map(|option| option.config_id.to_string())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(toolbar), ["fast-mode", "effort", "mode", "model"]);
+        assert_eq!(ids(toolbar), ["mode", "speed-select", "model", "effort"]);
         assert_eq!(
             ids(overflow),
-            ["extra-mode", "another-model", "speed-select", "tools"]
+            ["extra-mode", "another-model", "fast-mode", "tools"]
         );
     }
 
@@ -1511,6 +1512,33 @@ mod tests {
                 .is_some_and(|handle| handle.is_deployed())
         });
         assert!(effort_picker_deployed);
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+
+        config_options.replace_options(vec![
+            acp::SessionConfigOption::select(
+                "speed",
+                "Response Speed",
+                "standard",
+                vec![
+                    acp::SessionConfigSelectOption::new("standard", "Standard"),
+                    acp::SessionConfigSelectOption::new("quick", "Quick"),
+                ],
+            )
+            .category(acp::SessionConfigOptionCategory::Speed),
+        ]);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ICON-Filter").is_none());
+        let speed = cx.debug_bounds("model-controls").expect("speed selector");
+        cx.simulate_click(speed.center(), Modifiers::default());
+        draw_menu_frames(cx);
+        cx.dispatch_action(menu::SelectLast);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            config_options.set_values.borrow().last(),
+            Some(&("speed".into(), acp::SessionConfigOptionValue::id("quick"))),
+        );
     }
 
     #[gpui::test]
@@ -2197,7 +2225,11 @@ mod tests {
                 .w_full()
                 .justify_between()
                 .child(h_flex().children(self.options.read(cx).response_controls(cx)))
-                .child(self.options.clone())
+                .child(
+                    h_flex()
+                        .debug_selector(|| "model-controls".into())
+                        .child(self.options.clone()),
+                )
         }
     }
 
