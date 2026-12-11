@@ -28147,6 +28147,200 @@ fn test_highlighted_ranges(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_background_highlights_batched_anchor_resolution(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    for multibuffer in [false, true] {
+        let editor = cx.add_window(|window, cx| {
+            let text = "\tα😀 abcdefghij\n\tsecond line\n";
+            let buffer = if multibuffer {
+                let range = Point::zero()..Point::new(2, 0);
+                MultiBuffer::build_multi([(text, vec![range.clone()]), (text, vec![range])], cx)
+            } else {
+                MultiBuffer::build_simple(text, cx)
+            };
+            build_editor(buffer, window, cx)
+        });
+
+        editor
+            .update(cx, |editor, _, cx| {
+                let buffer = editor.buffer.read(cx).snapshot(cx);
+                let text = buffer.text();
+                let offsets = text
+                    .char_indices()
+                    .map(|(offset, _)| MultiBufferOffset(offset))
+                    .collect::<Vec<_>>();
+                let length = offsets.len();
+                let mut ranges = [
+                    (0, 1),
+                    (1, 3),
+                    (2, 6),
+                    (6, 6),
+                    (7, 7),
+                    (8, 10),
+                    (10, 12),
+                    (12, length - 8),
+                    (length - 10, length - 4),
+                    (length - 2, length - 2),
+                ]
+                .map(|(start, end)| {
+                    buffer.anchor_before(offsets[start])..buffer.anchor_after(offsets[end])
+                });
+                ranges[0].start = Anchor::Min;
+                ranges[4] = buffer.anchor_after(offsets[7])..buffer.anchor_before(offsets[7]);
+                ranges.last_mut().expect("fixture ranges").end = Anchor::Max;
+                editor.splice_inlays(
+                    &[],
+                    vec![
+                        inlays::Inlay::mock_hint(0, ranges[1].start, "hint"),
+                        inlays::Inlay::mock_hint(1, ranges[2].end, "hint"),
+                    ],
+                    cx,
+                );
+                let color = |index: &usize, _: &Theme| {
+                    if index.is_multiple_of(2) {
+                        Hsla::red()
+                    } else {
+                        Hsla::green()
+                    }
+                };
+                editor.highlight_background(HighlightKey::ProjectSearchView, &ranges, color, cx);
+                let display_snapshot = &editor.display_snapshot(cx);
+                let theme = cx.theme();
+                for query in [
+                    Anchor::Min..Anchor::Max,
+                    buffer.anchor_before(offsets[4])..buffer.anchor_before(offsets[length - 5]),
+                    buffer.anchor_before(offsets[8])..buffer.anchor_before(offsets[10]),
+                    Anchor::Max..Anchor::Max,
+                ] {
+                    let expected = ranges
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, range)| {
+                            range.end.cmp(&query.start, &buffer).is_gt()
+                                && range.start.cmp(&query.end, &buffer).is_lt()
+                        })
+                        .map(|(index, range)| {
+                            (
+                                range.start.to_display_point(display_snapshot)
+                                    ..range.end.to_display_point(display_snapshot),
+                                color(&index, theme),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        editor.background_highlights_in_range(query, display_snapshot, theme),
+                        expected,
+                    );
+                }
+                assert_eq!(
+                    editor.background_highlights_in_range(
+                        buffer.anchor_after(offsets[6])..buffer.anchor_before(offsets[8]),
+                        display_snapshot,
+                        theme,
+                    ),
+                    vec![(
+                        ranges[4].start.to_display_point(display_snapshot)
+                            ..ranges[4].end.to_display_point(display_snapshot),
+                        color(&4, theme),
+                    )],
+                );
+            })
+            .unwrap();
+    }
+}
+
+#[gpui::test]
+async fn test_background_highlights_in_deleted_diff_text_after_edit(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("ˇaaa\nbbb\nccc\n");
+    cx.set_head_text("aaa\nDEL\nccc\n");
+    cx.update_editor(|editor, _, cx| {
+        editor.set_expand_all_diff_hunks(cx);
+    });
+    cx.run_until_parked();
+
+    let ranges = cx.update_editor(|editor, _, cx| {
+        let buffer = editor.buffer.read(cx).snapshot(cx);
+        assert_eq!(buffer.text(), "aaa\nDEL\nbbb\nccc\n");
+        let ranges = [
+            Point::new(0, 2)..Point::new(0, 3),
+            Point::new(1, 1)..Point::new(1, 2),
+        ]
+        .map(|range| buffer.anchor_after(range.start)..buffer.anchor_before(range.end));
+        editor.highlight_background(
+            HighlightKey::ProjectSearchView,
+            &ranges,
+            |_, _| Hsla::red(),
+            cx,
+        );
+        ranges
+    });
+
+    cx.update_buffer(|buffer, cx| buffer.edit([(0..4, "")], None, cx));
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, _, cx| {
+        let display_snapshot = editor.display_snapshot(cx);
+        let buffer = display_snapshot.buffer_snapshot();
+        assert_eq!(buffer.text(), "aaa\nDEL\nbbb\nccc\n");
+        let anchors = ranges.iter().flat_map(|range| [&range.start, &range.end]);
+        assert!(
+            anchors
+                .clone()
+                .zip(anchors.skip(1))
+                .all(|(previous, next)| previous.cmp(next, buffer).is_lt())
+        );
+        assert_eq!(
+            ranges
+                .each_ref()
+                .map(|range| range.start.to_point(buffer)..range.end.to_point(buffer)),
+            [
+                Point::new(2, 0)..Point::new(2, 0),
+                Point::new(1, 1)..Point::new(1, 2),
+            ],
+        );
+        assert_eq!(
+            buffer.summaries_for_anchors::<Point, _>(
+                ranges.iter().flat_map(|range| [&range.start, &range.end])
+            ),
+            ranges
+                .iter()
+                .flat_map(|range| [range.start.to_point(buffer), range.end.to_point(buffer)])
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            buffer.summaries_for_anchors::<MultiBufferOffset, _>(
+                ranges.iter().flat_map(|range| [&range.start, &range.end])
+            ),
+            ranges
+                .iter()
+                .flat_map(|range| [range.start.to_offset(buffer), range.end.to_offset(buffer)])
+                .collect::<Vec<_>>(),
+        );
+        let expected = ranges
+            .iter()
+            .map(|range| {
+                (
+                    range.start.to_display_point(&display_snapshot)
+                        ..range.end.to_display_point(&display_snapshot),
+                    Hsla::red(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            editor.background_highlights_in_range(
+                Anchor::Min..Anchor::Max,
+                &display_snapshot,
+                cx.theme(),
+            ),
+            expected,
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_copy_highlight_json(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
