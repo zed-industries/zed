@@ -26,8 +26,7 @@ use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
 use chrono::{DateTime, Utc};
 use editor::Editor;
 use feature_flags::{
-    AcpBetaFeatureFlag, AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag,
-    FeatureFlagAppExt as _,
+    AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
 use gpui::{
     Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
@@ -3779,7 +3778,7 @@ impl Sidebar {
             return;
         };
         let agent = Agent::from(metadata.agent_id.clone());
-        if agent.is_native() || !cx.has_flag::<AcpBetaFeatureFlag>() {
+        if agent.is_native() {
             return;
         }
         let workspace =
@@ -8248,6 +8247,21 @@ impl WorkspaceSidebar for Sidebar {
 
     fn cycle_thread(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.cycle_thread_impl(forward, window, cx);
+    }
+
+    fn import_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An open switcher may be previewing another workspace, and its
+        // focus-loss handler would switch back once the modal takes focus,
+        // hiding the modal. Dismiss it first so it restores the original
+        // workspace and focus, then open the modal there.
+        if let Some(thread_switcher) = self.thread_switcher.clone() {
+            thread_switcher.update(cx, |thread_switcher, cx| thread_switcher.dismiss(cx));
+            cx.defer_in(window, |this, window, cx| {
+                this.show_thread_import_modal("action", window, cx);
+            });
+            return;
+        }
+        self.show_thread_import_modal("action", window, cx);
     }
 
     fn serialized_state(&self, _cx: &App) -> Option<String> {

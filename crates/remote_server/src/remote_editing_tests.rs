@@ -43,7 +43,6 @@ use lsp::{
     CompletionContext, CompletionResponse, CompletionTriggerKind, DEFAULT_LSP_REQUEST_TIMEOUT,
     LanguageServerId, LanguageServerName,
 };
-use node_runtime::NodeRuntime;
 #[cfg(not(windows))]
 use project::{
     AgentId,
@@ -529,7 +528,6 @@ async fn test_remote_telemetry_event_forwarding(
 
     let (opts, server_session, _) = RemoteClient::fake_server(cx, server_cx);
     let http_client = Arc::new(BlockedHttpClient);
-    let node_runtime = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(cx.executor()));
     let proxy = Arc::new(ExtensionHostProxy::new());
     server_cx.update(HeadlessProject::init);
@@ -539,7 +537,10 @@ async fn test_remote_telemetry_event_forwarding(
                 session: server_session.clone(),
                 fs: server_fs.clone(),
                 http_client,
-                node_runtime,
+                managed_resources: HeadlessProject::create_managed_resources(
+                    server_session.clone(),
+                    cx,
+                ),
                 languages,
                 extension_host_proxy: proxy,
                 startup_time: std::time::Instant::now(),
@@ -7626,10 +7627,471 @@ async fn test_log_store_keys_remote_events_by_primary_kind_on_supplementary_id_c
     });
 }
 
+#[gpui::test]
+async fn managed_resource_approvals_reach_the_client(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use managed_resources::{
+        ExecutionBillRoot, ManagedResource, ManagedResourceCommand, NpmResourceId,
+        ResourceAccessError, ResourceAcquisition, ResourceExecutionBill, ResourceId,
+    };
+
+    struct ManagementProbe;
+    impl ManagedResource for ManagementProbe {
+        type Key = String;
+        type Context = ();
+        type CommandKind = managed_resources::NpmCommandKind;
+        fn context(_: &mut gpui::App) -> gpui::Task<anyhow::Result<std::rc::Rc<()>>> {
+            gpui::Task::ready(Ok(std::rc::Rc::new(())))
+        }
+        fn id(key: &String) -> ResourceId {
+            ResourceId::Npm {
+                payload: NpmResourceId { name: key.clone() },
+            }
+        }
+        async fn obtain(
+            _: &String,
+            _: &(),
+            _: managed_resources::AuthorizeResourceCommand,
+        ) -> anyhow::Result<ResourceAcquisition<Self>> {
+            Ok(ResourceAcquisition::RequiresAction(Box::new(|| {
+                async { anyhow::bail!("management attempt reached") }.boxed_local()
+            })))
+        }
+    }
+    impl ManagedResourceCommand<Self> for ManagementProbe {
+        type Output = ();
+        fn command_kind(&self) -> managed_resources::NpmCommandKind {
+            managed_resources::NpmCommandKind::Run
+        }
+        fn permission_command(&self) -> managed_resources::ResourceCommand {
+            panic!("management did not return a resource")
+        }
+        async fn run(self, _: &Self, _: &gpui::BackgroundExecutor) {
+            panic!("management did not return a resource")
+        }
+    }
+
+    let fs = FakeFs::new(server_cx.executor());
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let store = headless.read_with(server_cx, |project, _| project.managed_resources.clone());
+    cx.update(|cx| theme_settings::init(theme::LoadThemes::JustBase, cx));
+    let (workspace, cx) = cx
+        .add_window_view(|window, cx| workspace::Workspace::test_new(project.clone(), window, cx));
+    for (settings, answer, denied) in [
+        (r#"{}"#, None, false),
+        (
+            r#"{"experimental":{"permissions":{"management":"ask"}}}"#,
+            Some("Deny"),
+            true,
+        ),
+        (
+            r#"{"experimental":{"permissions":{"management":"ask"}}}"#,
+            Some("Allow"),
+            false,
+        ),
+        (
+            r#"{"experimental":{"permissions":{"default":"allowed","resources":[{"resource":"npm","management":"ask"}]}}}"#,
+            Some("Deny"),
+            true,
+        ),
+        (
+            r#"{"experimental":{"permissions":{"management":"never"}}}"#,
+            None,
+            true,
+        ),
+    ] {
+        server_cx.update_global(|store: &mut SettingsStore, cx| {
+            store
+                .set_server_settings(settings, cx)
+                .expect("server settings");
+        });
+        server_cx.run_until_parked();
+        let mut task = store.update(server_cx, |store, cx| {
+            store.execute_command::<ManagementProbe, _>(
+                "remote-runtime".into(),
+                Rc::new(()),
+                ResourceExecutionBill {
+                    root: ExecutionBillRoot::Extension {
+                        id: "remote-extension".into(),
+                    },
+                    reasoning: vec!["Install dependencies".into()],
+                    source: None,
+                },
+                ManagementProbe,
+                cx,
+            )
+        });
+        if let Some(answer) = answer {
+            cx.run_until_parked();
+            assert!(
+                (&mut task).now_or_never().is_none(),
+                "must wait for the client"
+            );
+            assert!(!cx.has_pending_prompt());
+            workspace.read_with(cx, |workspace, _| {
+                assert_eq!(workspace.notification_views().len(), 1)
+            });
+            let bounds = cx.debug_bounds(answer).expect("approval button");
+            cx.simulate_click(
+                gpui::point(bounds.left() + gpui::px(12.), bounds.center().y),
+                gpui::Modifiers::none(),
+            );
+        }
+        let result = task.await;
+        if denied {
+            assert!(matches!(result, Err(ResourceAccessError::Denied)));
+        } else {
+            assert!(
+                matches!(result, Err(ResourceAccessError::Obtain(_))),
+                "approval must reach the deferred management attempt"
+            );
+        }
+        assert!(!cx.has_pending_prompt());
+    }
+}
+
+#[gpui::test]
+async fn ssh_always_approvals_use_desktop_user_settings(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use managed_resources::{
+        ExecutionBillRoot, ManagedResource, ManagedResourceCommand, NpmResourceId,
+        ResourceAcquisition, ResourceCommand, ResourceExecutionBill, ResourceId,
+        ResourcePermission, ResourcePermissionRequest, RunNpmSubcommand,
+    };
+
+    struct InstallProbe;
+    impl ManagedResource for InstallProbe {
+        type Key = String;
+        type Context = ();
+        type CommandKind = managed_resources::NpmCommandKind;
+        fn context(_: &mut gpui::App) -> gpui::Task<anyhow::Result<Rc<()>>> {
+            gpui::Task::ready(Ok(Rc::new(())))
+        }
+        fn id(key: &String) -> ResourceId {
+            ResourceId::Npm {
+                payload: NpmResourceId { name: key.clone() },
+            }
+        }
+        async fn obtain(
+            _: &String,
+            _: &(),
+            _: managed_resources::AuthorizeResourceCommand,
+        ) -> anyhow::Result<ResourceAcquisition<Self>> {
+            Ok(ResourceAcquisition::Ready {
+                resource: Self,
+                action: None,
+            })
+        }
+    }
+    impl ManagedResourceCommand<Self> for InstallProbe {
+        type Output = bool;
+        fn command_kind(&self) -> managed_resources::NpmCommandKind {
+            managed_resources::NpmCommandKind::Install
+        }
+        fn permission_command(&self) -> ResourceCommand {
+            ResourceCommand::RunNpmSubcommand(RunNpmSubcommand {
+                directory: Some("/remote/project".into()),
+                subcommand: "install".into(),
+                args: vec!["example-server@1.2.3".into()],
+            })
+        }
+        async fn run(self, _: &Self, _: &gpui::BackgroundExecutor) -> bool {
+            true
+        }
+    }
+
+    let server_fs = FakeFs::new(server_cx.executor());
+    let approvals = Arc::new(AtomicUsize::new(0));
+    let (project, headless) = init_test_with_connection_config(&server_fs, cx, server_cx, {
+        let approvals = approvals.clone();
+        move |options, cx| {
+            remote::MockConnection::intercept_messages(
+                options,
+                cx,
+                |_| {},
+                move |envelope| {
+                    if matches!(
+                        &envelope.payload,
+                        Some(proto::envelope::Payload::ResourceApprovalRequest(_))
+                    ) {
+                        approvals.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+        }
+    })
+    .await;
+    let initial_settings =
+        r#"{"proxy":"http://desktop:1234","experimental":{"permissions":{"default":"prompt"}}}"#;
+    cx.update_global(|settings: &mut SettingsStore, cx| {
+        settings.set_user_settings(initial_settings, cx)
+    })
+    .expect("initial desktop settings");
+    server_cx
+        .update_global(|settings: &mut SettingsStore, cx| {
+            settings.set_server_settings(
+                r#"{"experimental":{"permissions":{"management":"never"}}}"#,
+                cx,
+            )
+        })
+        .expect("management-only host override");
+    cx.update(|cx| theme_settings::init(theme::LoadThemes::JustBase, cx));
+    let session = headless.read_with(server_cx, |project, _| project.session.clone());
+    let client_fs = project.read_with(cx, |project, _| project.fs().clone());
+    client_fs
+        .create_dir(paths::settings_file().parent().expect("settings directory"))
+        .await
+        .expect("create settings directory");
+    client_fs
+        .atomic_write(paths::settings_file().clone(), initial_settings.into())
+        .await
+        .expect("initial user settings");
+    let (workspace, cx) = cx
+        .add_window_view(|window, cx| workspace::Workspace::test_new(project.clone(), window, cx));
+
+    for (index, (management, answer, allowed)) in [
+        (false, "Allow", true),
+        (false, "Deny", false),
+        (false, "Allow Always", true),
+        (false, "Deny Always", false),
+        (true, "Allow Always", true),
+        (true, "Deny Always", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("remote-runtime-{index}");
+        let resource = ResourceId::Npm {
+            payload: NpmResourceId { name: name.clone() },
+        };
+        let bill = ResourceExecutionBill {
+            root: ExecutionBillRoot::LanguageServer {
+                name: "remote-server".into(),
+            },
+            reasoning: vec!["Install the remote language server".into()],
+            source: None,
+        };
+        let request = if management {
+            ResourcePermissionRequest::Manage { resource, bill }
+        } else {
+            ResourcePermissionRequest::ExecuteCommand {
+                resource,
+                command: ResourceCommand::RunNpmSubcommand(RunNpmSubcommand {
+                    directory: Some("/remote/project".into()),
+                    subcommand: "install".into(),
+                    args: vec!["example-server@1.2.3".into()],
+                }),
+                bill,
+            }
+        };
+        let before = client_fs
+            .load(paths::settings_file())
+            .await
+            .expect("user settings");
+        let mut response = session
+            .request(proto::ResourceApprovalRequest {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                request_json: serde_json::to_string(&request).expect("serialize request"),
+            })
+            .boxed_local();
+        assert!((&mut response).now_or_never().is_none());
+        cx.run_until_parked();
+        assert!((&mut response).now_or_never().is_none());
+        assert!(!cx.has_pending_prompt());
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.notification_views().len(), 1)
+        });
+        let bounds = cx.debug_bounds(answer).expect("approval button");
+        let position = if answer.ends_with("Always") {
+            bounds.center()
+        } else {
+            gpui::point(bounds.left() + px(12.), bounds.center().y)
+        };
+        cx.simulate_click(position, gpui::Modifiers::none());
+        assert_eq!(response.await.expect("approval response").allowed, allowed);
+        cx.run_until_parked();
+        assert_eq!(approvals.load(Ordering::SeqCst), index + 1);
+        let saved = client_fs
+            .load(paths::settings_file())
+            .await
+            .expect("saved user settings");
+        if !answer.ends_with("Always") {
+            assert_eq!(saved, before, "one-shot decisions must not persist");
+            continue;
+        }
+        let saved: serde_json::Value = serde_json::from_str(&saved).expect("settings JSON");
+        assert_eq!(saved["proxy"], "http://desktop:1234");
+        let rule = saved["experimental"]["permissions"]["resources"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .find(|rule| rule["resource"]["payload"]["name"] == name)
+            .expect("remembered resource");
+        if management {
+            assert_eq!(
+                rule["management"],
+                if allowed { "automatic" } else { "never" }
+            );
+        } else {
+            assert_eq!(
+                rule["commands"],
+                serde_json::json!([{"command":"install","permission":if allowed {"allowed"} else {"denied"}}])
+            );
+        }
+        assert!(
+            !server_fs.is_file(paths::settings_file()).await,
+            "desktop approvals must not write a host settings file"
+        );
+        if !management && answer == "Allow Always" {
+            let store =
+                headless.read_with(server_cx, |project, _| project.managed_resources.clone());
+            assert_eq!(
+                store.read_with(server_cx, |store, _| store
+                    .permissions()
+                    .into_content()
+                    .default),
+                Some(ResourcePermission::Prompt),
+                "retry must rely on the remembered rule, not an allow-by-default policy"
+            );
+            assert_eq!(
+                store.read_with(server_cx, |store, _| store
+                    .permission(&InstallProbe::id(&name))),
+                Some(ResourcePermission::Denied),
+                "host management override must remain in force"
+            );
+            let requests_before = approvals.load(Ordering::SeqCst);
+            let mut retry = store.update(server_cx, |store, cx| {
+                store.execute_command::<InstallProbe, _>(
+                    name.clone(),
+                    Rc::new(()),
+                    ResourceExecutionBill {
+                        root: ExecutionBillRoot::LanguageServer {
+                            name: "remote-server".into(),
+                        },
+                        reasoning: vec!["Retry installation".into()],
+                        source: None,
+                    },
+                    InstallProbe,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                approvals.load(Ordering::SeqCst),
+                requests_before,
+                "remembered Install must not send another approval RPC"
+            );
+            assert!(
+                workspace.read_with(cx, |workspace, _| workspace.notification_views().is_empty())
+            );
+            assert!(
+                (&mut retry)
+                    .now_or_never()
+                    .expect("retry must not await approval")
+                    .expect("remembered Install permission"),
+                "host command must execute"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+async fn managed_resource_snapshots_use_server_settings(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use managed_resources::{NpmResourceId, ResourceId, ResourcePermission, StateUpdated};
+
+    let fs = FakeFs::new(server_cx.executor());
+    let (_project, headless) = init_test(&fs, cx, server_cx).await;
+    let store = headless.read_with(server_cx, |project, _| project.managed_resources.clone());
+    fs.create_dir(paths::settings_file().parent().expect("settings directory"))
+        .await
+        .expect("create settings directory");
+    let initial = r#"{"proxy":"http://remote:1234","experimental":{"permissions":{"default":"allowed","resources":[]}}}"#;
+    fs.insert_file(paths::settings_file(), initial.as_bytes().to_vec())
+        .await;
+    server_cx.update_global(|settings: &mut SettingsStore, cx| {
+        settings
+            .set_server_settings(initial, cx)
+            .expect("server settings");
+    });
+    server_cx.run_until_parked();
+    let user_settings = server_cx.read(|cx| {
+        serde_json::to_value(cx.global::<SettingsStore>().raw_user_settings())
+            .expect("user settings")
+    });
+    let id = ResourceId::Npm {
+        payload: NpmResourceId {
+            name: "remote-runtime".into(),
+        },
+    };
+    assert_eq!(
+        store.read_with(server_cx, |store, _| store.permission(&id)),
+        Some(ResourcePermission::Allowed)
+    );
+    store.update(server_cx, |store, cx| {
+        store.set_permission(id.clone(), ResourcePermission::Denied, cx)
+    });
+    server_cx.run_until_parked();
+    let persisted: serde_json::Value = serde_json::from_str(
+        &fs.load(paths::settings_file())
+            .await
+            .expect("persisted settings"),
+    )
+    .expect("valid settings");
+    assert_eq!(persisted["proxy"], "http://remote:1234");
+    assert_eq!(
+        persisted["experimental"]["permissions"],
+        serde_json::to_value(store.read_with(server_cx, |store, _| store.permissions()))
+            .expect("snapshot")
+    );
+    server_cx.read(|cx| {
+        assert_eq!(
+            serde_json::to_value(cx.global::<SettingsStore>().raw_user_settings())
+                .expect("user settings"),
+            user_settings,
+            "server writes must not overwrite client user settings"
+        )
+    });
+
+    let updates = Rc::new(RefCell::new(0));
+    let _subscription = server_cx.update(|cx| {
+        cx.subscribe(&store, {
+            let updates = updates.clone();
+            move |_, _: &StateUpdated, _| *updates.borrow_mut() += 1
+        })
+    });
+    server_cx.update_global(|settings: &mut SettingsStore, cx| {
+        settings
+            .set_server_settings(initial, cx)
+            .expect("external server edit");
+    });
+    server_cx.run_until_parked();
+    assert_eq!(
+        store.read_with(server_cx, |store, _| store.permission(&id)),
+        Some(ResourcePermission::Allowed)
+    );
+    assert_eq!(*updates.borrow(), 0, "incoming snapshots must not echo");
+}
+
 pub async fn init_test(
     server_fs: &Arc<FakeFs>,
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
+) -> (Entity<Project>, Entity<HeadlessProject>) {
+    init_test_with_connection_config(server_fs, cx, server_cx, |_, _| {}).await
+}
+
+async fn init_test_with_connection_config(
+    server_fs: &Arc<FakeFs>,
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+    configure: impl FnOnce(&remote::RemoteConnectionOptions, &mut gpui::App),
 ) -> (Entity<Project>, Entity<HeadlessProject>) {
     let server_fs = server_fs.clone();
     cx.update(|cx| {
@@ -7641,18 +8103,18 @@ pub async fn init_test(
     init_logger();
 
     let (opts, ssh_server_client, _) = RemoteClient::fake_server(cx, server_cx);
+    cx.update(|cx| configure(&opts, cx));
     let http_client = Arc::new(BlockedHttpClient);
-    let node_runtime = NodeRuntime::unavailable();
     let languages = Arc::new(LanguageRegistry::new(cx.executor()));
     let proxy = Arc::new(ExtensionHostProxy::new());
     server_cx.update(HeadlessProject::init);
     let headless = server_cx.new(|cx| {
         HeadlessProject::new(
             crate::HeadlessAppState {
-                session: ssh_server_client,
+                session: ssh_server_client.clone(),
                 fs: server_fs.clone(),
                 http_client,
-                node_runtime,
+                managed_resources: HeadlessProject::create_managed_resources(ssh_server_client, cx),
                 languages,
                 extension_host_proxy: proxy,
                 startup_time: std::time::Instant::now(),
@@ -7726,7 +8188,7 @@ fn build_project(ssh: Entity<RemoteClient>, cx: &mut TestAppContext) -> Entity<P
         )
     });
 
-    let node = NodeRuntime::unavailable();
+    let node = cx.new(|_| managed_resources::ManagedResourceStore::default());
     let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
     let languages = Arc::new(LanguageRegistry::test(cx.executor()));
     let fs = FakeFs::new(cx.executor());
