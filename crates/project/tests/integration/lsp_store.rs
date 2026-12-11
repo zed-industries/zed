@@ -540,6 +540,174 @@ async fn test_open_buffer_for_symbol_after_source_worktree_removed(cx: &mut Test
 }
 
 #[gpui::test]
+async fn test_symbols_survive_source_worktree_removal_mid_request(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({ "foo.txt": "" }))
+        .await;
+    fs.insert_tree(path!("/external"), json!({ "bar.rs": "", "baz.rs": "" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+
+    let bar_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/external/bar.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let bar_handle = project.update(cx, |project, cx| {
+        project.register_buffer_with_language_servers(&bar_buffer, cx)
+    });
+    cx.run_until_parked();
+
+    let bar_worktree_id =
+        bar_buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    project.read_with(cx, |project, cx| {
+        let worktree = project.worktree_for_id(bar_worktree_id, cx).unwrap();
+        assert!(!worktree.read(cx).is_visible());
+        assert!(worktree.read(cx).is_single_file());
+        assert!(
+            project
+                .lsp_store()
+                .read(cx)
+                .has_language_server_seed_for_worktree(bar_worktree_id)
+        );
+    });
+
+    let fake_server = fake_servers.next().await.unwrap();
+    fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| async move {
+        Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+            #[allow(deprecated)]
+            lsp::SymbolInformation {
+                name: "Bar".into(),
+                location: lsp::Location {
+                    uri: lsp::Uri::from_file_path(path!("/external/bar.rs")).unwrap(),
+                    range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 1)),
+                },
+                kind: lsp::SymbolKind::CONSTANT,
+                tags: None,
+                container_name: None,
+                deprecated: None,
+            },
+            #[allow(deprecated)]
+            lsp::SymbolInformation {
+                name: "Baz".into(),
+                location: lsp::Location {
+                    uri: lsp::Uri::from_file_path(path!("/external/baz.rs")).unwrap(),
+                    range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 1)),
+                },
+                kind: lsp::SymbolKind::CONSTANT,
+                tags: None,
+                container_name: None,
+                deprecated: None,
+            },
+        ])))
+    });
+    cx.run_until_parked();
+
+    let server_id = project.read_with(cx, |project, cx| {
+        project
+            .lsp_store()
+            .read(cx)
+            .language_server_statuses()
+            .next()
+            .unwrap()
+            .0
+    });
+    let baz_uri = Uri::from_file_path(path!("/external/baz.rs")).unwrap();
+    let baz_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_via_lsp(baz_uri, server_id, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let baz_worktree_id =
+        baz_buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    project.read_with(cx, |project, cx| {
+        let worktree = project.worktree_for_id(baz_worktree_id, cx).unwrap();
+        assert!(!worktree.read(cx).is_visible());
+        assert!(worktree.read(cx).is_single_file());
+        assert!(
+            project
+                .lsp_store()
+                .read(cx)
+                .has_language_server_seed_for_worktree(baz_worktree_id)
+        );
+    });
+
+    project.read_with(cx, |project, cx| {
+        let lsp_store = project.lsp_store().read(cx);
+        assert_eq!(lsp_store.language_server_statuses().count(), 1);
+    });
+
+    // Search symbols to retrieve the original source worktree ID.
+    let symbols = project
+        .update(cx, |project, cx| {
+            project
+                .lsp_store()
+                .update(cx, |lsp_store, cx| lsp_store.symbols("", cx))
+        })
+        .await
+        .unwrap();
+    assert_eq!(symbols.len(), 2);
+    let symbol = &symbols[0];
+    let source_worktree_id = symbol.source_worktree_id;
+
+    let (other_worktree_id, buffer_to_close) = if source_worktree_id == bar_worktree_id {
+        (baz_worktree_id, bar_buffer)
+    } else {
+        (bar_worktree_id, baz_buffer)
+    };
+
+    // Create symbols task and remove the source worktree mid-request.
+    // `symbols` picks the source and sends the server requests synchronously,
+    // so the requests are already pending when the worktree is removed.
+    let symbols_task = project.update(cx, |project, cx| {
+        project
+            .lsp_store()
+            .update(cx, |lsp_store, cx| lsp_store.symbols("", cx))
+    });
+
+    let weak_worktree = project.read_with(cx, |project, cx| {
+        project
+            .worktree_for_id(source_worktree_id, cx)
+            .unwrap()
+            .downgrade()
+    });
+    project.update(cx, |project, cx| {
+        if source_worktree_id == bar_worktree_id {
+            drop(bar_handle);
+        }
+        drop(buffer_to_close);
+        project.remove_worktree(source_worktree_id, cx);
+    });
+    cx.run_until_parked();
+    assert!(weak_worktree.upgrade().is_none());
+
+    let symbols = symbols_task.await.unwrap();
+    assert_eq!(symbols.len(), 2);
+
+    project.read_with(cx, |project, cx| {
+        assert!(
+            symbols
+                .iter()
+                .all(|symbol| symbol.source_worktree_id == other_worktree_id)
+        );
+        assert!(project.worktree_for_id(other_worktree_id, cx).is_some());
+        let lsp_store = project.lsp_store().read(cx);
+        assert!(lsp_store.language_server_statuses().count() == 1)
+    });
+}
+
+#[gpui::test]
 async fn test_open_buffer_via_lsp_case_variant_no_duplicate(cx: &mut TestAppContext) {
     init_test(cx);
     cx.executor().allow_parking();

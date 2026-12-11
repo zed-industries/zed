@@ -9455,6 +9455,24 @@ impl LspStore {
         }
     }
 
+    fn registered_worktree_for_server(
+        &self,
+        server_id: LanguageServerId,
+        cx: &App,
+    ) -> Option<Entity<Worktree>> {
+        let local_lsp_store = self.as_local()?;
+        let worktree_store = local_lsp_store.worktree_store.read(cx);
+        local_lsp_store
+            .language_server_ids
+            .iter()
+            .filter(|(_, server)| server_id == server.id)
+            .filter_map(|(seed, _)| worktree_store.worktree_for_id(seed.worktree_id, cx))
+            .min_by_key(|worktree| {
+                let worktree = worktree.read(cx);
+                (Reverse(worktree.is_visible()), worktree.id())
+            })
+    }
+
     pub fn symbols(&self, query: &str, cx: &mut Context<Self>) -> Task<Result<Vec<Symbol>>> {
         let language_registry = self.languages.clone();
 
@@ -9504,8 +9522,8 @@ impl LspStore {
 
             // A server can be registered under several worktrees. Use a visible worktree as a
             // symbol's source where possible: invisible single-file worktrees can be dropped while
-            // cached symbols are still in use. `open_buffer_for_symbol` rejects symbols with a
-            // non-existent source worktree.
+            // cached symbols are still in use. If the source worktree is removed mid-request,
+            // another live worktree registered with the same server is chosen.
             let mut source_worktree_by_server = BTreeMap::new();
             for (seed, state) in local.language_server_ids.iter() {
                 let Some(worktree_handle) = self
@@ -9631,6 +9649,14 @@ impl LspStore {
                 let mut symbols = Vec::new();
                 for result in responses {
                     let core_symbols = this.update(cx, |this, cx| {
+                        let Some(source_worktree) = result
+                            .worktree
+                            .upgrade()
+                            .or_else(|| this.registered_worktree_for_server(result.server_id, cx))
+                        else {
+                            return Vec::new();
+                        };
+                        let source_worktree_id = source_worktree.read(cx).id();
                         result
                             .lsp_symbols
                             .into_iter()
@@ -9638,8 +9664,6 @@ impl LspStore {
                                 |(symbol_name, symbol_kind, symbol_location, container_name)| {
                                     let abs_path: Arc<Path> =
                                         symbol_location.uri.to_file_path().ok()?.into();
-                                    let source_worktree = result.worktree.upgrade()?;
-                                    let source_worktree_id = source_worktree.read(cx).id();
 
                                     let path = if let Some((tree, rel_path)) =
                                         this.worktree_store.read(cx).find_worktree(&abs_path, cx)
