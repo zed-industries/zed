@@ -186,11 +186,11 @@ struct BufferGitState {
     /// the operation count that prompted the write.
     hunk_staging_operation_count: usize,
     hunk_staging_operation_count_as_of_write: usize,
-    /// The newest hunk staging write and the operation count it carries. Every
-    /// write carries all of the file's pending edits, so an earlier write the
-    /// repository skipped for a later one, or that failed with a later one
-    /// still to run, takes this write's outcome.
-    latest_index_write: Option<(usize, IndexWriteOutcome)>,
+    /// The newest hunk staging write, with the operation count and the pending
+    /// index edits it carries. An earlier write the repository skipped for it,
+    /// or that failed with it still to run, takes its outcome only if it still
+    /// carries every edit the earlier write did.
+    latest_index_write: Option<(usize, IndexWriteOutcome, PendingIndexEdits)>,
 
     head_text: Option<Arc<str>>,
     index_text: Option<Arc<str>>,
@@ -203,7 +203,7 @@ struct BufferGitState {
     /// buffer is only fast-forwarded when a recalculation settles, which clears
     /// this state in the same update), so byte offsets stay valid for the whole
     /// window.
-    pending_index_edits: Option<Vec<(Range<usize>, Arc<str>)>>,
+    pending_index_edits: PendingIndexEdits,
     oid_texts: HashMap<git::Oid, Arc<str>>,
     head_text_buffer: WeakEntity<Buffer>,
     index_text_buffer: WeakEntity<Buffer>,
@@ -217,6 +217,25 @@ struct BufferGitState {
 }
 
 type IndexWriteOutcome = Shared<oneshot::Receiver<Result<(), Arc<anyhow::Error>>>>;
+
+/// Replacements of index text ranges, or `None` to remove the file from the
+/// index.
+type PendingIndexEdits = Option<Vec<(Range<usize>, Arc<str>)>>;
+
+/// Whether `later` still holds every edit of `earlier`. An edit is the same
+/// only if it is the same allocation, so an edit replaced by a later one with
+/// equal text, such as unstaging and staging a hunk again, does not count.
+fn carries_index_edits(later: &PendingIndexEdits, earlier: &PendingIndexEdits) -> bool {
+    match (later, earlier) {
+        (None, None) => true,
+        (Some(later), Some(earlier)) => earlier.iter().all(|(range, text)| {
+            later.iter().any(|(later_range, later_text)| {
+                later_range == range && Arc::ptr_eq(later_text, text)
+            })
+        }),
+        _ => false,
+    }
+}
 
 fn pending_hunks(
     hunks: &[DiffHunk],
@@ -3670,12 +3689,15 @@ impl GitStore {
         }
     }
 
-    /// Writes `new_index_text` for the buffer's file, resolving once Git has
-    /// written it. Each write carries every pending edit of the file, so when a
-    /// later write of the file is already queued, this write's outcome is that
-    /// one's. Otherwise a failed write clears the buffer's pending staging state
-    /// and reports `GitStoreEvent::IndexWriteError` whether or not the returned
-    /// task is awaited.
+    /// Writes `new_index_text`, built from the file's pending index edits,
+    /// resolving once Git has written it. When this write fails or is skipped
+    /// with a later write of the file already queued, nothing is rolled back,
+    /// since the later write carries every edit still pending, and this
+    /// write's outcome is the later one's if that still carries this write's
+    /// edits, or an error if a later change replaced them. Otherwise a failed
+    /// write clears the buffer's pending staging state and reports
+    /// `GitStoreEvent::IndexWriteError` whether or not the returned task is
+    /// awaited.
     fn write_index_text_for_buffer_id(
         &mut self,
         buffer_id: BufferId,
@@ -3685,10 +3707,14 @@ impl GitStore {
         let Some(diff_state) = self.diffs.get(&buffer_id).cloned() else {
             return Task::ready(Err(anyhow!("failed to find git state for buffer")));
         };
-        let hunk_staging_operation_count = diff_state.update(cx, |diff_state, _| {
-            diff_state.hunk_staging_operation_count += 1;
-            diff_state.hunk_staging_operation_count
-        });
+        let (hunk_staging_operation_count, carried_edits) =
+            diff_state.update(cx, |diff_state, _| {
+                diff_state.hunk_staging_operation_count += 1;
+                (
+                    diff_state.hunk_staging_operation_count,
+                    diff_state.pending_index_edits.clone(),
+                )
+            });
         let Some((repo, path)) = self.repository_and_path_for_buffer_id(buffer_id, cx) else {
             return Task::ready(Err(anyhow!("buffer is not in a git repository")));
         };
@@ -3715,7 +3741,11 @@ impl GitStore {
         let (outcome_sender, outcome_receiver) = oneshot::channel();
         let outcome: IndexWriteOutcome = outcome_receiver.shared();
         diff_state.update(cx, |diff_state, _| {
-            diff_state.latest_index_write = Some((hunk_staging_operation_count, outcome.clone()));
+            diff_state.latest_index_write = Some((
+                hunk_staging_operation_count,
+                outcome.clone(),
+                carried_edits.clone(),
+            ));
         });
         cx.spawn(async move |this, cx| {
             let error = match cx.background_spawn(recv).await {
@@ -3726,35 +3756,42 @@ impl GitStore {
                 Ok(Err(error)) => Some(error),
                 Err(Canceled) => None,
             };
+            let replaced = || {
+                Arc::new(anyhow!(
+                    "another change to the file replaced the index write"
+                ))
+            };
             // Whether Git skipped this write for the later one or this write
             // failed with the later one still to run, the later one carries
-            // this write's edits, so rolling them back here would drop edits
-            // made since.
+            // every edit still pending, so rolling them back here would drop
+            // edits made since. It wrote this write's edits only if no later
+            // change replaced them, such as unstaging the hunk this staged.
             let later_write = this
                 .read_with(cx, |this, cx| {
-                    let (count, outcome) = this
+                    let (count, outcome, later_edits) = this
                         .diffs
                         .get(&buffer_id)?
                         .read(cx)
                         .latest_index_write
                         .clone()?;
-                    (count > hunk_staging_operation_count).then_some(outcome)
+                    (count > hunk_staging_operation_count)
+                        .then(|| (outcome, carries_index_edits(&later_edits, &carried_edits)))
                 })
                 .ok()
                 .flatten();
-            if let Some(later_write) = later_write {
-                let outcome = later_write.await.unwrap_or_else(|_| {
-                    Err(Arc::new(anyhow!("the later index write was dropped")))
-                });
+            if let Some((later_write, carries_this_write)) = later_write {
+                let outcome = if carries_this_write {
+                    later_write.await.unwrap_or_else(|_| {
+                        Err(Arc::new(anyhow!("the later index write was dropped")))
+                    })
+                } else {
+                    Err(error.map_or_else(replaced, Arc::new))
+                };
                 outcome_sender.send(outcome).ok();
                 return;
             }
             let Some(error) = error else {
-                outcome_sender
-                    .send(Err(Arc::new(anyhow!(
-                        "another change to the file replaced the index write"
-                    ))))
-                    .ok();
+                outcome_sender.send(Err(replaced())).ok();
                 return;
             };
             let message = format!("{error:#}");
@@ -6068,7 +6105,7 @@ impl BufferGitState {
         }
     }
 
-    fn insert_pending_index_edits(&mut self, edits: Option<Vec<(Range<usize>, Arc<str>)>>) {
+    fn insert_pending_index_edits(&mut self, edits: PendingIndexEdits) {
         match edits {
             None => {
                 self.pending_index_edits = None;
