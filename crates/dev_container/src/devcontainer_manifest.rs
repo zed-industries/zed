@@ -6175,6 +6175,28 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
         assert_eq!(commands.len(), 1);
     }
 
+    #[gpui::test]
+    async fn test_runs_string_initialize_command_in_host_shell(cx: &mut TestAppContext) {
+        let json = r#"{"image": "image", "initializeCommand": "touch marker"}"#;
+        let (dependencies, mut manifest) =
+            init_default_devcontainer_manifest(cx, json).await.unwrap();
+        manifest.parse_nonremote_vars().unwrap();
+
+        let result = manifest.check_for_existing_devcontainer().await;
+
+        assert!(matches!(result, Err(DevContainerError::DockerNotAvailable)));
+        #[cfg(not(target_os = "windows"))]
+        let (program, args) = ("/bin/sh".to_string(), ["-c", "touch marker"]);
+        #[cfg(target_os = "windows")]
+        let (program, args) = (
+            std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string()),
+            ["/S", "/C", "\"touch marker\""],
+        );
+        let commands = dependencies.command_runner.commands_by_program(&program);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].args, args);
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
     async fn test_spawns_devcontainer_with_docker_compose_and_podman(cx: &mut TestAppContext) {
