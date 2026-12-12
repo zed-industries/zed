@@ -9598,11 +9598,48 @@ fn test_duplicate_line(cx: &mut TestAppContext) {
         assert_eq!(
             display_ranges(editor, cx),
             vec![
-                DisplayPoint::new(DisplayRow(0), 1)..DisplayPoint::new(DisplayRow(1), 1),
-                DisplayPoint::new(DisplayRow(2), 2)..DisplayPoint::new(DisplayRow(3), 1),
+                DisplayPoint::new(DisplayRow(1), 1)..DisplayPoint::new(DisplayRow(2), 1),
+                DisplayPoint::new(DisplayRow(3), 1)..DisplayPoint::new(DisplayRow(4), 1),
             ]
         );
     });
+}
+
+#[gpui::test]
+async fn test_duplicate_selection_moves_with_original_text(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.set_state("one «twoˇ» three");
+    cx.update_editor(|editor, window, cx| {
+        editor.duplicate_selection(&DuplicateSelection, window, cx)
+    });
+    cx.assert_editor_state("one two«twoˇ» three");
+
+    cx.set_state("«ˇone» two");
+    cx.update_editor(|editor, window, cx| {
+        editor.duplicate_selection(&DuplicateSelection, window, cx)
+    });
+    cx.assert_editor_state("one«ˇone» two");
+
+    cx.set_state("a «b\ncˇ» d\ne");
+    cx.update_editor(|editor, window, cx| {
+        editor.duplicate_selection(&DuplicateSelection, window, cx)
+    });
+    cx.assert_editor_state("a b\nc«b\ncˇ» d\ne");
+
+    cx.set_state("«oneˇ» «twoˇ» «threeˇ»");
+    cx.update_editor(|editor, window, cx| {
+        editor.duplicate_selection(&DuplicateSelection, window, cx)
+    });
+    cx.assert_editor_state("one«oneˇ» two«twoˇ» three«threeˇ»");
+
+    cx.set_state("«oneˇ»«twoˇ»");
+    cx.update_editor(|editor, window, cx| {
+        editor.duplicate_selection(&DuplicateSelection, window, cx)
+    });
+    cx.assert_editor_state("one«oneˇ»two«twoˇ»");
 }
 
 #[gpui::test]
