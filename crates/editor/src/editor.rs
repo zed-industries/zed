@@ -104,7 +104,7 @@ pub use edit_prediction_types::EditPredictionRequestTrigger;
 pub use editor_settings::{
     CompletionDetailAlignment, CompletionMenuItemKind, CurrentLineHighlight, DiffViewStyle,
     DocumentColorsRenderMode, EditorSettings, EditorSettingsScrollbarProxy, OpenResultsIn,
-    ScrollBeyondLastLine, ScrollbarAxes, SearchSettings, ShowMinimap,
+    ScrollBeyondLastLine, ScrollbarAxes, SearchSettings, ShowMinimap, WhitespaceDiffMode,
     ui_scrollbar_settings_from_raw,
 };
 pub use element::{
@@ -132,7 +132,11 @@ pub use multi_buffer::{
     MultiBufferOffset, MultiBufferOffsetUtf16, MultiBufferSnapshot, PathKey, RowInfo, ToOffset,
     ToPoint,
 };
-pub use split::{DiffStyleControls, SplittableEditor, ToggleSplitDiff};
+pub use split::{
+    CycleWhitespaceDiffMode, DiffStyleControls, SplittableEditor, ToggleSplitDiff,
+    WhitespaceDiffModeIgnore, WhitespaceDiffModeIgnoreEmptyLines, WhitespaceDiffModeNone,
+    WhitespaceDiffModeTrim,
+};
 pub use split_editor_view::SplitEditorView;
 pub use text::Bias;
 

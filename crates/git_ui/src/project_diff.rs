@@ -27,7 +27,7 @@ use project::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::GitDiffBaseSetting;
+use settings::{GitDiffBaseSetting, SettingsStore};
 use std::any::{Any, TypeId};
 use std::sync::Arc;
 use ui::{DiffStat, Divider, Tooltip, prelude::*};
@@ -693,7 +693,9 @@ pub struct ProjectDiffToolbar {
 }
 
 impl ProjectDiffToolbar {
-    pub fn new(workspace: &Workspace, _: &mut Context<Self>) -> Self {
+    pub fn new(workspace: &Workspace, cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
         Self {
             project_diff: None,
             workspace: workspace.weak_handle(),
@@ -777,8 +779,10 @@ impl Render for ProjectDiffToolbar {
         let button_states = project_diff.read(cx).button_states(cx);
         let review_count = project_diff.read(cx).total_review_comment_count(cx);
 
-        let (additions, deletions) = project_diff.read(cx).calculate_changed_lines(cx);
-        let is_multibuffer_empty = project_diff.read(cx).multibuffer(cx).read(cx).is_empty();
+        let diff = project_diff.read(cx);
+        let (additions, deletions) = diff.calculate_changed_lines(cx);
+        let is_multibuffer_empty = diff.multibuffer(cx).read(cx).is_empty();
+        let whitespace_filtering_active = diff.diff.read(cx).is_whitespace_filtering_active(cx);
 
         let stage_all_button_width = rems(5.);
 
@@ -875,11 +879,16 @@ impl Render for ProjectDiffToolbar {
             .when(
                 button_states.unstage_all && !button_states.stage_all,
                 |this| {
+                    let unstage_all_tooltip = if whitespace_filtering_active {
+                        "Unstage All Changes (Including Filtered Whitespace)"
+                    } else {
+                        "Unstage All Changes"
+                    };
                     this.child(
                         Button::new("unstage-all", "Unstage All")
                             .width(stage_all_button_width)
                             .tooltip(Tooltip::for_action_title_in(
-                                "Unstage All Changes",
+                                unstage_all_tooltip,
                                 &UnstageAll,
                                 &focus_handle,
                             ))
@@ -892,12 +901,17 @@ impl Render for ProjectDiffToolbar {
             .when(
                 !button_states.unstage_all || button_states.stage_all,
                 |this| {
+                    let stage_all_tooltip = if whitespace_filtering_active {
+                        "Stage All Changes (Including Filtered Whitespace)"
+                    } else {
+                        "Stage All Changes"
+                    };
                     this.child(
                         Button::new("stage-all", "Stage All")
                             .width(stage_all_button_width)
                             .disabled(!button_states.stage_all)
                             .tooltip(Tooltip::for_action_title_in(
-                                "Stage All Changes",
+                                stage_all_tooltip,
                                 &StageAll,
                                 &focus_handle,
                             ))
@@ -957,6 +971,7 @@ mod tests {
     use db::indoc;
     use editor::test::editor_test_context::{EditorTestContext, assert_state_with_diff};
     use gpui::{TestAppContext, VisualTestContext};
+    use language::OffsetRangeExt as _;
     use multi_buffer::PathKey;
     use project::{FakeFs, git_store::MAX_CONCURRENT_OBJECT_READS};
     use serde_json::json;
@@ -2436,5 +2451,1206 @@ mod tests {
         cx.dispatch_action(editor::actions::MoveToBeginning);
 
         cx.assert_excerpts_with_selections(&format!("[EXCERPT]\nˇ{git_contents}"));
+    }
+
+    #[gpui::test]
+    async fn test_whitespace_diff_project_diff_case_10_11_13a_15b_and_empty_state(
+        cx: &mut TestAppContext,
+    ) {
+        use language::{OffsetRangeExt as _, Point};
+        use project::Fs as _;
+
+        init_test(cx);
+
+        // Case 10: Stage, Unstage (settled & optimistic), and Restore on narrowed row 2..3
+        let case10_head = indoc! {"
+            fn process() {
+                let a = 1;
+                let b = 2;
+                let c = 3;
+            }
+        "};
+        let case10_worktree = indoc! {"
+            fn process() {
+                    let a = 1;
+                    let b = 20;
+                    let c = 3;
+            }
+        "};
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "process.rs": case10_worktree,
+                "whitespace_only.rs": "  fn only_space() {}  \n",
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("process.rs", case10_head.into()),
+                ("whitespace_only.rs", "fn only_space() {}\n".into()),
+                ("deleted_empty.rs", "".into()),
+            ],
+            "deadbeef",
+        );
+        fs.set_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("process.rs", case10_head.into()),
+                ("whitespace_only.rs", "fn only_space() {}\n".into()),
+                ("deleted_empty.rs", "".into()),
+            ],
+        );
+        let repo = fs
+            .open_repo(Path::new(path!("/project/.git")), Some("git".as_ref()))
+            .unwrap();
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff = cx.new(|cx| {
+                ProjectDiff::new(project.clone(), workspace_entity, window, cx)
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        });
+        cx.run_until_parked();
+
+        // In default `None` mode, all 3 files appear and process.rs shows rows 1..4.
+        project_diff.read_with(cx, |diff, cx| {
+            let paths = diff
+                .diff
+                .read(cx)
+                .excerpt_paths(cx)
+                .into_iter()
+                .map(|path| path.as_unix_str().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                vec![
+                    "deleted_empty.rs".to_string(),
+                    "process.rs".to_string(),
+                    "whitespace_only.rs".to_string()
+                ]
+            );
+            assert!(!diff.diff.read(cx).has_hidden_whitespace_changes(cx));
+        });
+
+        // Switch to `TrimWhitespace`: whitespace_only.rs disappears, deleted_empty.rs stays visible (Case 15b),
+        // and process.rs narrows to row 2..3.
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(language::language_settings::WhitespaceDiffMode::TrimWhitespace);
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        project_diff.read_with(cx, |diff, cx| {
+            let paths = diff
+                .diff
+                .read(cx)
+                .excerpt_paths(cx)
+                .into_iter()
+                .map(|path| path.as_unix_str().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                vec!["deleted_empty.rs".to_string(), "process.rs".to_string()]
+            );
+            let multibuffer_snapshot = diff.multibuffer(cx).read(cx).snapshot(cx);
+            let process_hunks: Vec<_> = multibuffer_snapshot.diff_hunks().collect();
+            assert_eq!(process_hunks.len(), 1);
+            let buffer = diff
+                .editor(cx)
+                .read(cx)
+                .rhs_editor()
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .all_buffers()
+                .into_iter()
+                .find(|b| {
+                    b.read(cx)
+                        .file()
+                        .is_some_and(|f| f.path().as_unix_str() == "process.rs")
+                })
+                .unwrap();
+            let point_range = process_hunks[0]
+                .buffer_range
+                .to_point(&buffer.read(cx).snapshot());
+            assert_eq!(point_range, Point::new(2, 0)..Point::new(3, 0));
+        });
+
+        // 1. Stage hunk on process.rs row 2..3.
+        let editor = project_diff
+            .read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
+        let process_row = editor.read_with(cx, |editor, cx| {
+            let multibuffer = editor.buffer().read(cx).snapshot(cx);
+            multibuffer
+                .diff_hunks()
+                .next()
+                .expect("process.rs hunk should be visible")
+                .row_range
+                .start
+                .0
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(process_row, 0)..Point::new(process_row, 0)]);
+            });
+        });
+        cx.focus(&editor);
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            "fn process() {\n    let a = 1;\n        let b = 20;\n    let c = 3;\n}\n"
+                .as_bytes()
+        );
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync("/project/process.rs").unwrap()).unwrap(),
+            case10_worktree
+        );
+
+        // 2a. Unstage and settle, then test Stage -> Unstage before Stage index write settles.
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            case10_head.as_bytes()
+        );
+
+        let process_staged =
+            "fn process() {\n    let a = 1;\n        let b = 20;\n    let c = 3;\n}\n";
+        fs.pause_events();
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| {
+                editor
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .diff_hunks()
+                    .next()
+                    .unwrap()
+                    .status
+                    .secondary
+            }),
+            buffer_diff::DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
+        );
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            process_staged.as_bytes()
+        );
+
+        // Immediately dispatch Unstage before Stage's index write settles.
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| {
+                editor
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .diff_hunks()
+                    .next()
+                    .unwrap()
+                    .status
+                    .secondary
+            }),
+            buffer_diff::DiffHunkSecondaryStatus::SecondaryHunkAdditionPending
+        );
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            case10_head.as_bytes()
+        );
+        fs.unpause_events_and_flush();
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            case10_head.as_bytes()
+        );
+
+        // 2b. Stage and settle, then test Unstage -> re-Stage before Unstage settles.
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            process_staged.as_bytes()
+        );
+
+        fs.pause_events();
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| {
+                editor
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .diff_hunks()
+                    .next()
+                    .unwrap()
+                    .status
+                    .secondary
+            }),
+            buffer_diff::DiffHunkSecondaryStatus::SecondaryHunkAdditionPending
+        );
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            case10_head.as_bytes()
+        );
+
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| {
+                editor
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .diff_hunks()
+                    .next()
+                    .unwrap()
+                    .status
+                    .secondary
+            }),
+            buffer_diff::DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
+        );
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            process_staged.as_bytes()
+        );
+        fs.unpause_events_and_flush();
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            process_staged.as_bytes()
+        );
+
+        // Restore row 2..3 from staged state (Case 10 #3): Index reverts row 2..3 to HEAD and Worktree keeps re-indented a & c!
+        cx.update(|window, cx| {
+            window.dispatch_action(git::Restore.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        editor
+            .update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            case10_head.as_bytes()
+        );
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync("/project/process.rs").unwrap()).unwrap(),
+            "fn process() {\n        let a = 1;\n    let b = 2;\n        let c = 3;\n}\n"
+        );
+
+        // Remove process.rs & deleted_empty.rs changes so ONLY whitespace_only.rs remains:
+        // DiffMultibuffer reports `has_hidden_whitespace_changes(cx) == true` and `Show All Changes`
+        // (`set_whitespace_diff_mode(None)`) brings `whitespace_only.rs` back!
+        fs.save(
+            Path::new(path!("/project/process.rs")),
+            &case10_head.into(),
+            language::LineEnding::Unix,
+        )
+        .await
+        .unwrap();
+        fs.set_head_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("process.rs", case10_head.into()),
+                ("whitespace_only.rs", "fn only_space() {}\n".into()),
+            ],
+            "deadbeef",
+        );
+        fs.set_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("process.rs", case10_head.into()),
+                ("whitespace_only.rs", "fn only_space() {}\n".into()),
+            ],
+        );
+        cx.run_until_parked();
+
+        project_diff.read_with(cx, |diff, cx| {
+            assert!(diff.multibuffer(cx).read(cx).is_empty());
+            assert!(diff.diff.read(cx).has_hidden_whitespace_changes(cx));
+        });
+
+        cx.update(|_, cx| {
+            editor::DiffStyleControls::set_whitespace_diff_mode(
+                language::language_settings::WhitespaceDiffMode::None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        project_diff.read_with(cx, |diff, cx| {
+            assert!(!diff.multibuffer(cx).read(cx).is_empty());
+            let paths = diff
+                .diff
+                .read(cx)
+                .excerpt_paths(cx)
+                .into_iter()
+                .map(|path| path.as_unix_str().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(paths, vec!["whitespace_only.rs".to_string()]);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_whitespace_diff_project_diff_case_11_and_13a(cx: &mut TestAppContext) {
+        use language::Point;
+        use project::Fs as _;
+
+        init_test(cx);
+
+        let case11_head = indoc! {"
+            fn run() {
+                let x = foo(a, b);
+                let y = 10;
+            }
+        "};
+        let case11_worktree = indoc! {"
+            fn run() {
+                let x = foo(
+                    a,
+                    b
+                );
+                let y = 20;
+            }
+        "};
+        let case13_head = "f(a, b);\nend();\n";
+        let case13_worktree = "f(\n  a, b\n);\ncheck();\nend();\n";
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "a_case11.rs": case11_worktree,
+                "b_case13.rs": case13_worktree,
+                "z_created_empty.rs": "",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("a_case11.rs", case11_head.into()),
+                ("b_case13.rs", case13_head.into()),
+            ],
+        );
+        let repo = fs
+            .open_repo(Path::new(path!("/project/.git")), Some("git".as_ref()))
+            .unwrap();
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode = Some(
+                        language::language_settings::WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+                    );
+                });
+            });
+        });
+
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff = cx.new(|cx| {
+                ProjectDiff::new(project.clone(), workspace_entity, window, cx)
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        });
+        cx.run_until_parked();
+
+        // Empty created file stays visible under IgnoreWhitespaceAndEmptyLines (Case 15a).
+        project_diff.read_with(cx, |diff, cx| {
+            let paths = diff
+                .diff
+                .read(cx)
+                .excerpt_paths(cx)
+                .into_iter()
+                .map(|path| path.as_unix_str().to_string())
+                .collect::<Vec<_>>();
+            assert!(paths.contains(&"z_created_empty.rs".to_string()));
+        });
+
+        let editor = project_diff
+            .read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
+        let hunk_rows = editor.read_with(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            snapshot
+                .diff_hunks()
+                .map(|h| h.row_range.start.0)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(hunk_rows.len(), 3);
+
+        // Select Case 11 narrowed hunk (row 5..6) and Stage -> preserves unwrapped row 1..2 in Index.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([
+                    Point::new(hunk_rows[0], 0)..Point::new(hunk_rows[0], 0)
+                ]);
+            });
+        });
+        cx.focus(&editor);
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "a_case11.rs"
+            )))
+            .await
+            .unwrap(),
+            "fn run() {\n    let x = foo(a, b);\n    let y = 20;\n}\n".as_bytes()
+        );
+
+        // Standalone Unstage Hunk reverts Index to `let y = 10;` while leaving wrapped Worktree at `let y = 20;`.
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "a_case11.rs"
+            )))
+            .await
+            .unwrap(),
+            case11_head.as_bytes()
+        );
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync("/project/a_case11.rs").unwrap()).unwrap(),
+            case11_worktree
+        );
+
+        // Re-stage then Restore Case 11 hunk -> Index reverts to HEAD and Worktree keeps wrapped call.
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.dispatch_action(git::Restore.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        editor
+            .update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "a_case11.rs"
+            )))
+            .await
+            .unwrap(),
+            case11_head.as_bytes()
+        );
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync("/project/a_case11.rs").unwrap()).unwrap(),
+            "fn run() {\n    let x = foo(\n        a,\n        b\n    );\n    let y = 10;\n}\n"
+        );
+
+        // Select Case 13a hunk ("check();") and Stage -> preserves unwrapped call in Index.
+        let case13_row = editor.read_with(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            snapshot
+                .diff_hunks()
+                .find(|hunk| {
+                    snapshot
+                        .buffer_for_id(hunk.buffer_id)
+                        .and_then(|buffer| buffer.file())
+                        .is_some_and(|file| file.path().as_unix_str() == "b_case13.rs")
+                })
+                .unwrap()
+                .row_range
+                .start
+                .0
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(case13_row, 0)..Point::new(case13_row, 0)]);
+            });
+        });
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "b_case13.rs"
+            )))
+            .await
+            .unwrap(),
+            "f(a, b);\ncheck();\nend();\n".as_bytes()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_whitespace_diff_split_lhs_git_actions_and_project_settings(
+        cx: &mut TestAppContext,
+    ) {
+        use language::Point;
+        use project::Fs as _;
+
+        init_test(cx);
+
+        let head = indoc! {"
+            fn process() {
+                let a = 1;
+                let b = 2;
+                let c = 3;
+            }
+        "};
+        let worktree = indoc! {"
+            fn process() {
+                    let a = 1;
+                    let b = 20;
+                    let c = 3;
+            }
+        "};
+
+        let settings_json = r#"{"whitespace_diff_mode": "trim_whitespace"}"#;
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                ".zed": {
+                    "settings.json": settings_json,
+                },
+                "process.rs": worktree,
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("process.rs", head.into()),
+            ],
+        );
+        let repo = fs
+            .open_repo(Path::new(path!("/project/.git")), Some("git".as_ref()))
+            .unwrap();
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                });
+            });
+        });
+
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff = cx.new(|cx| {
+                ProjectDiff::new(project.clone(), workspace_entity, window, cx)
+            });
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        });
+        cx.run_until_parked();
+
+        // Per-project `.zed/settings.json` narrows `process.rs` to row 2..3 even when global mode is `None`.
+        let lhs_editor = project_diff.read_with(cx, |diff, cx| {
+            assert!(diff.diff.read(cx).is_whitespace_filtering_active(cx));
+            let multibuffer = diff.multibuffer(cx).read(cx).snapshot(cx);
+            let hunks: Vec<_> = multibuffer.diff_hunks().collect();
+            assert_eq!(hunks.len(), 1);
+            let buffer = diff
+                .editor(cx)
+                .read(cx)
+                .rhs_editor()
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .all_buffers()
+                .into_iter()
+                .find(|b| {
+                    b.read(cx)
+                        .file()
+                        .is_some_and(|f| f.path().as_unix_str() == "process.rs")
+                })
+                .unwrap();
+            assert_eq!(
+                hunks[0].buffer_range.to_point(&buffer.read(cx).snapshot()),
+                Point::new(2, 0)..Point::new(3, 0)
+            );
+            diff.editor(cx)
+                .read(cx)
+                .lhs_editor()
+                .cloned()
+                .expect("split diff should have an LHS editor")
+        });
+
+        let lhs_hunk_row = lhs_editor.read_with(cx, |editor, cx| {
+            editor
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .diff_hunks()
+                .next()
+                .expect("LHS should expose the narrowed hunk")
+                .row_range
+                .start
+                .0
+        });
+        lhs_editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([
+                    Point::new(lhs_hunk_row, 0)..Point::new(lhs_hunk_row, 0)
+                ]);
+            });
+        });
+        cx.focus(&lhs_editor);
+
+        // Stage from Split Diff LHS pane.
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            "fn process() {\n    let a = 1;\n        let b = 20;\n    let c = 3;\n}\n"
+                .as_bytes()
+        );
+
+        // Unstage from Split Diff LHS pane.
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "process.rs"
+            )))
+            .await
+            .unwrap(),
+            head.as_bytes()
+        );
+
+        // Restore from Split Diff LHS pane.
+        cx.update(|window, cx| {
+            window.dispatch_action(git::Restore.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        let rhs_editor = project_diff
+            .read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());
+        rhs_editor
+            .update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync("/project/process.rs").unwrap()).unwrap(),
+            "fn process() {\n        let a = 1;\n    let b = 2;\n        let c = 3;\n}\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_split_lhs_pure_insertion_restore_and_readonly_guard(cx: &mut TestAppContext) {
+        use language::Point;
+        use project::Fs as _;
+
+        init_test(cx);
+
+        let head = "f(a, b);\nend();\nmodify_me();\n";
+        let worktree = "check();\nf(\n  a, b\n);\nend();\nmodified();\n";
+        let settings_json = r#"{"whitespace_diff_mode": "ignore_whitespace_and_empty_lines"}"#;
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                ".zed": {
+                    "settings.json": settings_json,
+                },
+                "wrapped.rs": worktree,
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                (".zed/settings.json", settings_json.into()),
+                ("wrapped.rs", head.into()),
+            ],
+        );
+        let repo = fs
+            .open_repo(Path::new(path!("/project/.git")), Some("git".as_ref()))
+            .unwrap();
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                });
+            });
+        });
+
+        let project_diff = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_entity = cx.entity();
+            let project_diff =
+                cx.new(|cx| ProjectDiff::new(project.clone(), workspace_entity, window, cx));
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        });
+        cx.run_until_parked();
+
+        let (lhs_editor, rhs_editor) = project_diff.read_with(cx, |diff, cx| {
+            let splittable = diff.editor(cx).read(cx);
+            (
+                splittable
+                    .lhs_editor()
+                    .cloned()
+                    .expect("split diff should have an LHS editor"),
+                splittable.rhs_editor().clone(),
+            )
+        });
+
+        // Hunk 0 is a pure insertion at LHS row 0 (`check();\n`). `git::Restore` on LHS restores it.
+        lhs_editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(0, 0)..Point::new(0, 0)]);
+            });
+        });
+        cx.focus(&lhs_editor);
+        cx.update(|window, cx| {
+            window.dispatch_action(git::Restore.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            rhs_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "f(\n  a, b\n);\nend();\nmodified();\n"
+        );
+
+        // Re-insert `check();\n` via RHS, then place cursor on unchanged row 1 (`end();`) on LHS
+        // and dispatch `git::RestoreFile`: both the pure insertion at row 0 and Hunk 1 must restore.
+        rhs_editor.update_in(cx, |editor, _window, cx| {
+            editor.edit([(Point::new(0, 0)..Point::new(0, 0), "check();\n")], cx);
+        });
+        rhs_editor
+            .update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        lhs_editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(1, 0)..Point::new(1, 0)]);
+            });
+        });
+        cx.focus(&lhs_editor);
+        cx.update(|window, cx| {
+            window.dispatch_action(git::RestoreFile::default().boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            rhs_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "f(\n  a, b\n);\nend();\nmodify_me();\n"
+        );
+
+        // Re-insert both changes, then run `git::RestoreAndNext` on LHS at row 0:
+        // it must remove `check();\n` and move cursor to the second hunk (`modify_me();`).
+        let wrapped_buffer = rhs_editor.read_with(cx, |editor, cx| {
+            editor
+                .buffer()
+                .read(cx)
+                .all_buffers()
+                .into_iter()
+                .find(|buffer| {
+                    buffer
+                        .read(cx)
+                        .file()
+                        .is_some_and(|file| file.path().as_unix_str() == "wrapped.rs")
+                })
+                .unwrap()
+        });
+        wrapped_buffer.update(cx, |buffer, cx| {
+            buffer.set_text(worktree, cx);
+        });
+        rhs_editor
+            .update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        lhs_editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(0, 0)..Point::new(0, 0)]);
+            });
+        });
+        cx.focus(&lhs_editor);
+        cx.update(|window, cx| {
+            window.dispatch_action(git::RestoreAndNext.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            rhs_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "f(\n  a, b\n);\nend();\nmodified();\n"
+        );
+        let cursor_after_restore_and_next = lhs_editor.update(cx, |editor, cx| {
+            editor
+                .selections
+                .newest::<Point>(&editor.display_snapshot(cx))
+                .head()
+        });
+        assert!(cursor_after_restore_and_next.row > 0);
+
+        // Open read-only `StagedDiff` in Split mode after staging `modified();`.
+        rhs_editor
+            .update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let stage_row = rhs_editor.read_with(cx, |editor, cx| {
+            editor
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .diff_hunks()
+                .next()
+                .unwrap()
+                .row_range
+                .start
+                .0
+        });
+        rhs_editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(stage_row, 0)..Point::new(stage_row, 0)]);
+            });
+        });
+        cx.focus(&rhs_editor);
+        cx.update(|window, cx| {
+            window.dispatch_action(ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        // Also modify the first line in staged index so `StagedDiff` has a second hunk to guard against cursor jump.
+        fs.set_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[(
+                "wrapped.rs",
+                "check_staged();\nf(a, b);\nend();\nmodified();\n".into(),
+            )],
+        );
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            StagedDiff::deploy_at(workspace, None, window, cx);
+        });
+        cx.run_until_parked();
+
+        let staged_lhs = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .expect("StagedDiff should be active")
+                .act_as::<DiffMultibuffer>(cx)
+                .expect("StagedDiff should expose DiffMultibuffer")
+                .read(cx)
+                .editor()
+                .read(cx)
+                .lhs_editor()
+                .cloned()
+                .expect("StagedDiff in Split mode should have an LHS editor")
+        });
+
+        let expected_index = repo
+            .load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "wrapped.rs",
+            )))
+            .await
+            .unwrap();
+        staged_lhs.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(0, 0)..Point::new(0, 0)]);
+            });
+        });
+        let cursor_before_readonly_restore = staged_lhs.update(cx, |editor, cx| {
+            editor
+                .selections
+                .newest::<Point>(&editor.display_snapshot(cx))
+                .head()
+        });
+        cx.focus(&staged_lhs);
+        cx.update(|window, cx| {
+            window.dispatch_action(git::Restore.boxed_clone(), cx);
+            window.dispatch_action(git::RestoreAndNext.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        // Read-only Split Diff LHS must neither mutate index/worktree nor advance cursor on RestoreAndNext.
+        assert_eq!(
+            repo.load_index_text(git::repository::RepoPath::from_rel_path(rel_path(
+                "wrapped.rs"
+            )))
+            .await
+            .unwrap(),
+            expected_index
+        );
+        assert_eq!(
+            staged_lhs.update(cx, |editor, cx| {
+                editor
+                    .selections
+                    .newest::<Point>(&editor.display_snapshot(cx))
+                    .head()
+            }),
+            cursor_before_readonly_restore
+        );
+    }
+
+    #[gpui::test]
+    async fn test_solo_diff_filtered_diff_stat(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let mixed_head = "fn process() {\n    let a = 1;\n    let b = 2;\n}\n";
+        let mixed_worktree = "fn process() {\n        let a = 1;\n        let b = 20;\n}\n";
+        let ws_only_head = "fn ws() {}\n";
+        let ws_only_worktree = "    fn ws() {}  \n";
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "mixed.rs": mixed_worktree,
+                "ws_only.rs": ws_only_worktree,
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("mixed.rs", mixed_head.into()),
+                ("ws_only.rs", ws_only_head.into()),
+            ],
+        );
+
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("project should have a repository")
+        });
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let (mixed_entry, ws_entry) = repository.read_with(cx, |repository, _cx| {
+            let mixed_status = repository
+                .status_for_path(&git::repository::RepoPath::from_rel_path(rel_path(
+                    "mixed.rs",
+                )))
+                .unwrap();
+            let mixed = crate::git_panel::GitStatusEntry {
+                repo_path: mixed_status.repo_path.clone(),
+                status: mixed_status.status,
+                staging: git::status::StageStatus::Unstaged,
+                diff_stat: mixed_status.diff_stat,
+            };
+            let ws_status = repository
+                .status_for_path(&git::repository::RepoPath::from_rel_path(rel_path(
+                    "ws_only.rs",
+                )))
+                .unwrap();
+            let ws_only = crate::git_panel::GitStatusEntry {
+                repo_path: ws_status.repo_path.clone(),
+                status: ws_status.status,
+                staging: git::status::StageStatus::Unstaged,
+                diff_stat: ws_status.diff_stat,
+            };
+            (mixed, ws_only)
+        });
+
+        let mixed_solo = cx
+            .update(|window, cx| {
+                crate::solo_diff_view::SoloDiffView::open_or_focus(
+                    mixed_entry,
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let ws_solo = cx
+            .update(|window, cx| {
+                crate::solo_diff_view::SoloDiffView::open_or_focus(
+                    ws_entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        // Raw mode reports unfiltered repo diff stats (`FakeGitRepository::diff_stat` reports 4/4 for 4-line `mixed.rs` and 1/1 for 1-line `ws_only.rs`).
+        assert_eq!(
+            mixed_solo.read_with(cx, |view, cx| view.toolbar_diff_stat(cx)),
+            Some((4, 4))
+        );
+        assert_eq!(
+            ws_solo.read_with(cx, |view, cx| view.toolbar_diff_stat(cx)),
+            Some((1, 1))
+        );
+
+        // Switching to `TrimWhitespace` updates filtered stats (+1 -1 and None when all hidden).
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(settings::WhitespaceDiffMode::TrimWhitespace);
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            mixed_solo.read_with(cx, |view, cx| view.toolbar_diff_stat(cx)),
+            Some((1, 1))
+        );
+        assert_eq!(
+            ws_solo.read_with(cx, |view, cx| view.toolbar_diff_stat(cx)),
+            None
+        );
     }
 }

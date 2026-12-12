@@ -810,10 +810,47 @@ pub struct LanguageSettingsContent {
     ///
     /// Default: true
     pub word_diff_enabled: Option<bool>,
+    /// How whitespace differences are handled in dedicated diff views.
+    ///
+    /// Default: none
+    pub whitespace_diff_mode: Option<WhitespaceDiffMode>,
     /// Whether to use tree-sitter bracket queries to detect and colorize the brackets in the editor.
     ///
     /// Default: false
     pub colorize_brackets: Option<bool>,
+}
+
+/// How whitespace differences are handled in diff views.
+///
+/// Default: none
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::Display,
+    strum::EnumIter,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WhitespaceDiffMode {
+    /// Treat all whitespace as significant.
+    #[default]
+    None,
+    /// Ignore leading and trailing spaces or tabs on each line.
+    TrimWhitespace,
+    /// Ignore whitespace differences anywhere within lines.
+    IgnoreWhitespace,
+    /// Ignore all whitespace differences, empty lines, and line splits/joins.
+    IgnoreWhitespaceAndEmptyLines,
 }
 
 /// Controls how whitespace should be displayedin the editor.

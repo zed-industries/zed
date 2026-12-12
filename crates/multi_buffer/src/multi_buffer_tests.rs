@@ -8025,3 +8025,197 @@ impl File for TestFile {
         false
     }
 }
+
+#[gpui::test]
+async fn test_multi_buffer_use_whitespace_diff_mode(cx: &mut TestAppContext) {
+    use gpui::BorrowAppContext as _;
+
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        cx.set_global(store);
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.all_languages.defaults.whitespace_diff_mode =
+                    Some(buffer_diff::WhitespaceDiffMode::IgnoreWhitespace);
+            });
+        });
+    });
+
+    let base_text = "fn process() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n";
+    let buffer_text =
+        "fn process() {\n        let a = 1;\n        let b = 20;\n        let c = 3;\n}\n";
+    let buffer = cx.new(|cx| Buffer::local(buffer_text, cx));
+    let diff = cx.new(|cx| {
+        BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx)
+    });
+    cx.run_until_parked();
+
+    let regular_multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
+        multibuffer.add_diff(diff.clone(), cx);
+        multibuffer
+    });
+    let diff_multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(buffer.clone(), cx);
+        multibuffer.set_use_whitespace_diff_mode(true, cx);
+        multibuffer.add_diff(diff.clone(), cx);
+        multibuffer
+    });
+
+    // Regular buffers always keep raw hunks (`use_whitespace_diff_mode == false`).
+    regular_multibuffer.read_with(cx, |multibuffer, cx| {
+        assert!(!multibuffer.use_whitespace_diff_mode());
+        let snapshot = multibuffer.snapshot(cx);
+        let hunks: Vec<_> = snapshot.diff_hunks().collect();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(
+            hunks[0].row_range,
+            MultiBufferRow(1)..MultiBufferRow(4)
+        );
+    });
+
+    // Dedicated diff buffers (`use_whitespace_diff_mode == true`) show narrowed whitespace hunks.
+    diff_multibuffer.update(cx, |multibuffer, cx| {
+        assert!(multibuffer.use_whitespace_diff_mode());
+        multibuffer.expand_diff_hunks(vec![Anchor::Min..Anchor::Max], cx);
+        let snapshot = multibuffer.snapshot(cx);
+        let hunks: Vec<_> = snapshot.diff_hunks().collect();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(
+            hunks[0].row_range,
+            MultiBufferRow(2)..MultiBufferRow(4)
+        );
+        multibuffer.check_invariants(cx);
+    });
+
+    // Toggling back to raw mode immediately restores the unfiltered hunks.
+    diff_multibuffer.update(cx, |multibuffer, cx| {
+        multibuffer.set_use_whitespace_diff_mode(false, cx);
+        multibuffer.expand_diff_hunks(vec![Anchor::Min..Anchor::Max], cx);
+        let snapshot = multibuffer.snapshot(cx);
+        let hunks: Vec<_> = snapshot.diff_hunks().collect();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(
+            hunks[0].row_range,
+            MultiBufferRow(1)..MultiBufferRow(7)
+        );
+        multibuffer.check_invariants(cx);
+    });
+
+    // Only hidden whitespace hunks: `has_diff_hunks()` is false and `diff_hunk_before` skips them.
+    let hidden_only_base = "    let a = 1;\n    let b = 2;\n";
+    let hidden_only_text = "        let a = 1;\n        let b = 2;\n";
+    let hidden_only_buffer = cx.new(|cx| Buffer::local(hidden_only_text, cx));
+    let hidden_only_diff = cx.new(|cx| {
+        BufferDiff::new_with_base_text(
+            hidden_only_base,
+            &hidden_only_buffer.read(cx).text_snapshot(),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let hidden_only_multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(hidden_only_buffer.clone(), cx);
+        multibuffer.set_use_whitespace_diff_mode(true, cx);
+        multibuffer.add_diff(hidden_only_diff.clone(), cx);
+        multibuffer
+    });
+    hidden_only_multibuffer.read_with(cx, |multibuffer, cx| {
+        let snapshot = multibuffer.snapshot(cx);
+        assert!(!snapshot.has_diff_hunks());
+        assert_eq!(snapshot.diff_hunk_before(Point::new(2, 0)), None);
+    });
+    let hidden_only_raw = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(hidden_only_buffer, cx);
+        multibuffer.add_diff(hidden_only_diff, cx);
+        multibuffer
+    });
+    hidden_only_raw.read_with(cx, |multibuffer, cx| {
+        assert!(multibuffer.snapshot(cx).has_diff_hunks());
+    });
+
+    // Visible hunk with hidden whitespace hunks both inside and outside context:
+    // `diff_hunk_before` skips hidden hunks and `has_diff_hunks()` is true on normal and inverted MultiBuffers.
+    let nav_base = "\
+    line0();
+    line1();
+    line2();
+    line3();
+    line4();
+    let a = 1;
+    let b = 2;
+    let c = 3;
+    line8();
+    line9();
+    line10();
+    line11();
+    line12();
+";
+    let nav_text = "\
+        line0();
+    line1();
+    line2();
+    line3();
+    line4();
+        let a = 1;
+        let b = 20;
+        let c = 3;
+    line8();
+    line9();
+    line10();
+    line11();
+        line12();
+";
+    let nav_buffer = cx.new(|cx| Buffer::local(nav_text, cx));
+    let nav_diff = cx.new(|cx| {
+        BufferDiff::new_with_base_text(nav_base, &nav_buffer.read(cx).text_snapshot(), cx)
+    });
+    cx.run_until_parked();
+
+    let nav_multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(nav_buffer.clone(), cx);
+        multibuffer.set_use_whitespace_diff_mode(true, cx);
+        multibuffer.add_diff(nav_diff.clone(), cx);
+        multibuffer
+    });
+    nav_multibuffer.read_with(cx, |multibuffer, cx| {
+        let snapshot = multibuffer.snapshot(cx);
+        assert!(snapshot.has_diff_hunks());
+        let visible_hunks: Vec<_> = snapshot.diff_hunks().collect();
+        assert_eq!(visible_hunks.len(), 1);
+        assert_eq!(
+            visible_hunks[0].row_range,
+            MultiBufferRow(6)..MultiBufferRow(7)
+        );
+        assert_eq!(
+            snapshot.diff_hunk_before(Point::new(13, 0)),
+            Some(MultiBufferRow(6))
+        );
+        assert_eq!(
+            snapshot.diff_hunk_before(Point::new(8, 0)),
+            Some(MultiBufferRow(6))
+        );
+        assert_eq!(snapshot.diff_hunk_before(Point::new(6, 0)), None);
+    });
+
+    let nav_base_buffer = nav_diff.read_with(cx, |diff, _| diff.base_text_buffer().clone());
+    let nav_inverted = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::singleton(nav_base_buffer, cx);
+        multibuffer.set_use_whitespace_diff_mode(true, cx);
+        multibuffer.add_inverted_diff(nav_diff, nav_buffer, cx);
+        multibuffer
+    });
+    nav_inverted.read_with(cx, |multibuffer, cx| {
+        let snapshot = multibuffer.snapshot(cx);
+        assert!(snapshot.has_diff_hunks());
+        assert_eq!(
+            snapshot.diff_hunk_before(Point::new(13, 0)),
+            Some(MultiBufferRow(6))
+        );
+        assert_eq!(
+            snapshot.diff_hunk_before(Point::new(8, 0)),
+            Some(MultiBufferRow(6))
+        );
+        assert_eq!(snapshot.diff_hunk_before(Point::new(6, 0)), None);
+    });
+}

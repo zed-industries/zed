@@ -9,10 +9,13 @@ use collections::HashMap;
 use fs::Fs;
 use gpui::{
     Action, AnyElement, Entity, EventEmitter, Focusable, Font, Pixels, Subscription, WeakEntity,
-    canvas, prelude::*,
+    actions, canvas, prelude::*,
 };
 
-use language::{Buffer, Capability, HighlightedText};
+use language::{
+    Buffer, Capability, HighlightedText,
+    language_settings::{LanguageSettings, WhitespaceDiffMode},
+};
 use multi_buffer::{
     Anchor, AnchorRangeExt as _, BufferOffset, ExcerptRange, ExpandExcerptDirection, MultiBuffer,
     MultiBufferPoint, MultiBufferSnapshot, PathKey,
@@ -27,7 +30,7 @@ use crate::{
     element::SplitSide,
     split_editor_view::{SplitEditorState, SplitEditorView},
 };
-use ui::{Toggleable as _, Tooltip, prelude::*, render_modifiers};
+use ui::{ContextMenu, IconPosition, PopoverMenu, TintColor, Toggleable as _, Tooltip, prelude::*, render_modifiers};
 use workspace::{
     ActivatePaneLeft, ActivatePaneRight, Item, ToolbarItemLocation, Workspace,
     item::{ItemBufferKind, ItemEvent, SaveOptions, TabContentParams},
@@ -401,6 +404,22 @@ fn patch_for_excerpt(
 #[action(namespace = editor)]
 pub struct ToggleSplitDiff;
 
+actions!(
+    editor,
+    [
+        /// Shows all whitespace changes in diffs.
+        WhitespaceDiffModeNone,
+        /// Ignores leading and trailing horizontal whitespace in diffs.
+        WhitespaceDiffModeTrim,
+        /// Ignores all horizontal whitespace differences in diffs.
+        WhitespaceDiffModeIgnore,
+        /// Ignores all horizontal whitespace, empty lines, and token-preserving wraps in diffs.
+        WhitespaceDiffModeIgnoreEmptyLines,
+        /// Cycles through whitespace diff filtering modes.
+        CycleWhitespaceDiffMode,
+    ]
+);
+
 /// Unified/split diff view toggle buttons, shared by the toolbars of every
 /// diff view (project diff, branch diff, solo diff) so they can't drift apart.
 #[derive(gpui::IntoElement)]
@@ -408,9 +427,65 @@ pub struct DiffStyleControls {
     splittable_editor: Entity<SplittableEditor>,
 }
 
+const WHITESPACE_DIFF_MODES: [(WhitespaceDiffMode, &str); 4] = [
+    (WhitespaceDiffMode::None, "Show All Whitespace"),
+    (
+        WhitespaceDiffMode::TrimWhitespace,
+        "Trim Leading & Trailing Whitespace",
+    ),
+    (WhitespaceDiffMode::IgnoreWhitespace, "Ignore Whitespace"),
+    (
+        WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+        "Ignore Whitespace & Empty Lines",
+    ),
+];
+
 impl DiffStyleControls {
     pub fn new(splittable_editor: Entity<SplittableEditor>) -> Self {
         Self { splittable_editor }
+    }
+
+    fn whitespace_diff_mode_action(mode: WhitespaceDiffMode) -> Box<dyn Action> {
+        match mode {
+            WhitespaceDiffMode::None => WhitespaceDiffModeNone.boxed_clone(),
+            WhitespaceDiffMode::TrimWhitespace => WhitespaceDiffModeTrim.boxed_clone(),
+            WhitespaceDiffMode::IgnoreWhitespace => WhitespaceDiffModeIgnore.boxed_clone(),
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines => {
+                WhitespaceDiffModeIgnoreEmptyLines.boxed_clone()
+            }
+        }
+    }
+
+    fn whitespace_diff_mode_label(mode: WhitespaceDiffMode) -> &'static str {
+        WHITESPACE_DIFF_MODES
+            .iter()
+            .find(|(candidate, _)| *candidate == mode)
+            .map(|(_, label)| *label)
+            .unwrap_or("Show All Whitespace")
+    }
+
+    fn current_whitespace_diff_mode(
+        splittable_editor: &Entity<SplittableEditor>,
+        cx: &App,
+    ) -> WhitespaceDiffMode {
+        splittable_editor.read(cx).current_whitespace_diff_mode(cx)
+    }
+
+    pub fn set_whitespace_diff_mode(mode: WhitespaceDiffMode, cx: &mut App) {
+        update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+            settings.project.all_languages.defaults.whitespace_diff_mode = Some(mode);
+        });
+    }
+
+    fn next_whitespace_diff_mode(mode: WhitespaceDiffMode) -> WhitespaceDiffMode {
+        match mode {
+            WhitespaceDiffMode::None => WhitespaceDiffMode::TrimWhitespace,
+            WhitespaceDiffMode::TrimWhitespace => WhitespaceDiffMode::IgnoreWhitespace,
+            WhitespaceDiffMode::IgnoreWhitespace => {
+                WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
+            }
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines => WhitespaceDiffMode::None,
+        }
     }
 
     fn set_diff_view_style(
@@ -445,8 +520,51 @@ impl RenderOnce for DiffStyleControls {
             IconName::DiffSplit
         };
 
+        let whitespace_diff_mode = Self::current_whitespace_diff_mode(&self.splittable_editor, cx);
+        let is_filtering_whitespace = whitespace_diff_mode != WhitespaceDiffMode::None;
+        let focus_handle = self.splittable_editor.read(cx).focus_handle(cx);
+
         h_flex()
             .gap_1()
+            .child(
+                PopoverMenu::new("whitespace-diff-mode")
+                    .trigger_with_tooltip(
+                        IconButton::new("whitespace-diff-mode", IconName::Space)
+                            .icon_size(IconSize::Small)
+                            .when(is_filtering_whitespace, |button| {
+                                button
+                                    .style(ButtonStyle::Tinted(TintColor::Accent))
+                                    .icon_color(Color::Accent)
+                            }),
+                        move |_window, cx| {
+                            Tooltip::with_meta(
+                                "Whitespace Diff Mode",
+                                Some(&CycleWhitespaceDiffMode),
+                                Self::whitespace_diff_mode_label(whitespace_diff_mode),
+                                cx,
+                            )
+                        },
+                    )
+                    .menu(move |window, cx| {
+                        let focus_handle = focus_handle.clone();
+                        Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                            menu = menu.context(focus_handle.clone());
+                            for (mode, label) in WHITESPACE_DIFF_MODES {
+                                menu = menu.toggleable_entry(
+                                    label,
+                                    whitespace_diff_mode == mode,
+                                    IconPosition::Start,
+                                    Some(Self::whitespace_diff_mode_action(mode)),
+                                    move |_, cx| {
+                                        Self::set_whitespace_diff_mode(mode, cx);
+                                    },
+                                );
+                            }
+                            menu
+                        }))
+                    })
+                    .anchor(gpui::Anchor::TopLeft),
+            )
             .child(
                 IconButton::new("diff-style-unified", IconName::DiffUnified)
                     .icon_size(IconSize::Small)
@@ -608,6 +726,9 @@ impl SplittableEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        rhs_multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.set_use_whitespace_diff_mode(true, cx);
+        });
         let rhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(rhs_multibuffer.clone(), Some(project.clone()), window, cx);
@@ -648,8 +769,8 @@ impl SplittableEditor {
                 let diff_view_style = EditorSettings::get_global(cx).diff_view_style;
                 if this.diff_view_style() != diff_view_style {
                     this.toggle_split(&ToggleSplitDiff, window, cx);
-                    cx.notify();
                 }
+                cx.notify();
             }),
             // Either editor can outlive this one and the other editor. A scroll anchor set by the
             // other side can't be converted once that side's display map is released.
@@ -718,6 +839,7 @@ impl SplittableEditor {
                 MultiBuffer::new(Capability::ReadOnly)
             };
             multibuffer.set_all_diff_hunks_expanded(cx);
+            multibuffer.set_use_whitespace_diff_mode(true, cx);
             multibuffer
         });
 
@@ -1029,6 +1151,43 @@ impl SplittableEditor {
                 }
             }
         }
+    }
+
+    fn set_whitespace_diff_mode(
+        &mut self,
+        mode: WhitespaceDiffMode,
+        cx: &mut Context<Self>,
+    ) {
+        DiffStyleControls::set_whitespace_diff_mode(mode, cx);
+    }
+
+    fn current_whitespace_diff_mode(&self, cx: &App) -> WhitespaceDiffMode {
+        let buffer = self
+            .focused_editor()
+            .read(cx)
+            .active_buffer(cx)
+            .filter(|buffer| buffer.read(cx).file().is_some())
+            .or_else(|| self.rhs_editor().read(cx).active_buffer(cx));
+        if let Some(buffer) = buffer {
+            let buffer = buffer.read(cx);
+            let language_name = buffer.language().map(|language| language.name());
+            return LanguageSettings::resolve(Some(buffer), language_name.as_ref(), cx)
+                .whitespace_diff_mode;
+        }
+        LanguageSettings::resolve(None, None, cx).whitespace_diff_mode
+    }
+
+    fn cycle_whitespace_diff_mode(
+        &mut self,
+        _: &CycleWhitespaceDiffMode,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.current_whitespace_diff_mode(cx);
+        DiffStyleControls::set_whitespace_diff_mode(
+            DiffStyleControls::next_whitespace_diff_mode(current),
+            cx,
+        );
     }
 
     fn intercept_toggle_breakpoint(
@@ -2291,6 +2450,19 @@ impl Render for SplittableEditor {
         div()
             .id("splittable-editor")
             .on_action(cx.listener(Self::toggle_split))
+            .on_action(cx.listener(|this, _: &WhitespaceDiffModeNone, _, cx| {
+                this.set_whitespace_diff_mode(WhitespaceDiffMode::None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &WhitespaceDiffModeTrim, _, cx| {
+                this.set_whitespace_diff_mode(WhitespaceDiffMode::TrimWhitespace, cx);
+            }))
+            .on_action(cx.listener(|this, _: &WhitespaceDiffModeIgnore, _, cx| {
+                this.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+            }))
+            .on_action(cx.listener(|this, _: &WhitespaceDiffModeIgnoreEmptyLines, _, cx| {
+                this.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
+            }))
+            .on_action(cx.listener(Self::cycle_whitespace_diff_mode))
             .on_action(cx.listener(Self::activate_pane_left))
             .on_action(cx.listener(Self::activate_pane_right))
             .on_action(cx.listener(Self::intercept_toggle_breakpoint))
@@ -6601,5 +6773,115 @@ mod tests {
             editor.is_some(),
             "SplittableEditor should be able to act as Editor"
         );
+    }
+
+    #[gpui::test]
+    async fn test_split_diff_whitespace_mode_alignment_and_actions(cx: &mut gpui::TestAppContext) {
+        use super::{CycleWhitespaceDiffMode, WhitespaceDiffModeIgnoreEmptyLines};
+        use language::language_settings::{LanguageSettings, WhitespaceDiffMode};
+        use rope::Point;
+        use text::OffsetRangeExt as _;
+        use unindent::Unindent as _;
+
+        let base_text = "fn run() {\n    let x = foo(a, b);\n    let y = 10;\n}\n";
+        let current_text =
+            "fn run() {\n    let x = foo(\n        a,\n        b\n    );\n    let y = 20;\n}\n";
+
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        cx.update(|_, cx| {
+            let fs = FakeFs::new(cx.background_executor().clone());
+            <dyn fs::Fs>::set_global(fs, cx);
+        });
+        let workspace = editor.read_with(cx, |editor, _| editor.workspace.upgrade().unwrap());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        let (buffer, diff) = buffer_with_diff(base_text, current_text, cx);
+        cx.run_until_parked();
+
+        editor.update(cx, |editor, cx| {
+            let path = PathKey::for_buffer(&buffer, cx);
+            editor.update_excerpts_for_path(
+                path,
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        // Initially in WhitespaceDiffMode::None, the whole 1..6 hunk has spacers after 1..3.
+        editor.read_with(cx, |editor, cx| {
+            let multibuffer_snapshot = editor.rhs_editor().read(cx).buffer().read(cx).snapshot(cx);
+            let hunks: Vec<_> = multibuffer_snapshot.diff_hunks().collect();
+            assert_eq!(hunks.len(), 1);
+            assert_eq!(
+                hunks[0].buffer_range.to_point(&buffer.read(cx).snapshot()),
+                Point::new(1, 0)..Point::new(6, 0)
+            );
+        });
+
+        // Switch via actions: first cycle `None -> TrimWhitespace`, then directly to `IgnoreWhitespaceAndEmptyLines`.
+        cx.focus(&editor);
+        cx.dispatch_action(CycleWhitespaceDiffMode);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| LanguageSettings::resolve(None, None, cx).whitespace_diff_mode),
+            WhitespaceDiffMode::TrimWhitespace
+        );
+
+        cx.dispatch_action(WhitespaceDiffModeIgnoreEmptyLines);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| LanguageSettings::resolve(None, None, cx).whitespace_diff_mode),
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
+        );
+
+        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+        diff.update(cx, |diff, cx| {
+            diff.recalculate_diff_sync(&buffer_snapshot, cx);
+        });
+        cx.run_until_parked();
+
+        assert_split_content(
+            &editor,
+            "
+            § <no file>
+            § -----
+            fn run() {
+                let x = foo(
+                    a,
+                    b
+                );
+                let y = 20;
+            }"
+            .unindent(),
+            "
+            § <no file>
+            § -----
+            fn run() {
+                let x = foo(a, b);
+            § spacer
+            § spacer
+            § spacer
+                let y = 10;
+            }"
+            .unindent(),
+            cx,
+        );
+
+        editor.update(cx, |editor, cx| {
+            let multibuffer_snapshot = editor.rhs_editor().read(cx).buffer().read(cx).snapshot(cx);
+            let hunks: Vec<_> = multibuffer_snapshot.diff_hunks().collect();
+            assert_eq!(hunks.len(), 1);
+            assert_eq!(
+                hunks[0].buffer_range.to_point(&buffer.read(cx).snapshot()),
+                Point::new(5, 0)..Point::new(6, 0)
+            );
+            editor.check_invariants(true, cx);
+        });
     }
 }

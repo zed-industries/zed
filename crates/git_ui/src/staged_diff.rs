@@ -19,7 +19,7 @@ use project::{
     git_store::diff_buffer_list::{DiffBase, DiffBufferList},
     project_settings::ProjectSettings,
 };
-use settings::Settings;
+use settings::{Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
     ops::Range,
@@ -488,7 +488,9 @@ pub struct StagedDiffToolbar {
 }
 
 impl StagedDiffToolbar {
-    pub fn new(workspace: &Workspace, _: &mut Context<Self>) -> Self {
+    pub fn new(workspace: &Workspace, cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
         Self {
             staged_diff: None,
             workspace: workspace.weak_handle(),
@@ -576,6 +578,7 @@ impl Render for StagedDiffToolbar {
         let diff = staged_diff.read(cx).diff.read(cx);
         let (additions, deletions) = diff.calculate_changed_lines(cx);
         let is_multibuffer_empty = diff.multibuffer().read(cx).is_empty();
+        let whitespace_filtering_active = diff.is_whitespace_filtering_active(cx);
 
         h_flex()
             .my_neg_1()
@@ -651,17 +654,22 @@ impl Render for StagedDiffToolbar {
                     }),
             )
             .child(Divider::vertical())
-            .child(
+            .child({
+                let unstage_all_tooltip = if whitespace_filtering_active {
+                    "Unstage All Changes (Including Filtered Whitespace)"
+                } else {
+                    "Unstage All Changes"
+                };
                 Button::new("unstage-all", "Unstage All")
                     .width(rems_from_px(80_f32))
                     .disabled(!button_states.unstage_all)
                     .tooltip(Tooltip::for_action_title_in(
-                        "Unstage All Changes",
+                        unstage_all_tooltip,
                         &UnstageAll,
                         &focus_handle,
                     ))
-                    .on_click(cx.listener(|this, _, window, cx| this.unstage_all(window, cx))),
-            )
+                    .on_click(cx.listener(|this, _, window, cx| this.unstage_all(window, cx)))
+            })
             .child(Divider::vertical())
             .child(
                 Button::new("commit", "Commit")
@@ -1035,5 +1043,125 @@ mod tests {
                 DiffBase::Staged
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_whitespace_diff_staged_diff_case_10_unstage_and_case_15b(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let committed_contents = r#"
+            fn process() {
+                let a = 1;
+                let b = 2;
+                let c = 3;
+            }
+        "#
+        .unindent();
+        let staged_contents = r#"
+            fn process() {
+                let a = 1;
+                    let b = 20;
+                let c = 3;
+            }
+        "#
+        .unindent();
+        let worktree_contents = r#"
+            fn process() {
+                    let a = 1;
+                    let b = 20;
+                    let c = 3;
+            }
+        "#
+        .unindent();
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "process.rs": worktree_contents,
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("process.rs", committed_contents.clone()),
+                ("deleted_empty.rs", "".into()),
+            ],
+            "deadbeef",
+        );
+        fs.set_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("process.rs", staged_contents)],
+        );
+        let repo = fs
+            .open_repo(path!("/project/.git").as_ref(), Some("git".as_ref()))
+            .unwrap();
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.whitespace_diff_mode =
+                        Some(language::language_settings::WhitespaceDiffMode::IgnoreWhitespace);
+                });
+            });
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                StagedDiff::deploy_at(workspace, None, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let staged_diff = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<StagedDiff>(cx).unwrap()
+        });
+        staged_diff.read_with(cx, |staged_diff, cx| {
+            let paths = staged_diff
+                .diff
+                .read(cx)
+                .excerpt_paths(cx)
+                .into_iter()
+                .map(|path| path.as_unix_str().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                vec!["deleted_empty.rs".to_string(), "process.rs".to_string()]
+            );
+        });
+
+        let editor = staged_diff.read_with(cx, |diff, cx| {
+            diff.diff.read(cx).editor().read(cx).rhs_editor().clone()
+        });
+        let process_row = editor.read_with(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            snapshot.diff_hunks().next().unwrap().row_range.start.0
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(process_row, 0)..Point::new(process_row, 0)]);
+            });
+        });
+        cx.focus(&editor);
+        cx.update(|window, cx| {
+            window.dispatch_action(git::ToggleStaged.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            repo.load_index_text(RepoPath::from_rel_path(rel_path("process.rs")))
+                .await
+                .unwrap(),
+            committed_contents.as_bytes()
+        );
     }
 }

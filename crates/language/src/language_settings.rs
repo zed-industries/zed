@@ -20,7 +20,8 @@ pub use settings::{
     EditPredictionDataCollectionChoice, EditPredictionPromptFormatContent, EditPredictionProvider,
     EditPredictionsMode, FormatOnSave, Formatter, FormatterList, InlayHintKind,
     LanguageSettingsContent, LineEndingSetting, LspInsertMode, REST_OF_LANGUAGE_SERVERS,
-    RewrapBehavior, ShowWhitespaceSetting, SoftWrap, SoftWrapIndent, WordsCompletionMode,
+    RewrapBehavior, ShowWhitespaceSetting, SoftWrap, SoftWrapIndent, WhitespaceDiffMode,
+    WordsCompletionMode,
 };
 use settings::{RegisterSetting, Settings, SettingsLocation, SettingsStore, merge_from::MergeFrom};
 use shellexpand;
@@ -181,6 +182,10 @@ pub struct LanguageSettings {
     ///
     /// Default: `true`
     pub word_diff_enabled: bool,
+    /// How whitespace differences are handled in dedicated diff views.
+    ///
+    /// Default: `WhitespaceDiffMode::None`
+    pub whitespace_diff_mode: WhitespaceDiffMode,
     /// Whether to use tree-sitter bracket queries to detect and colorize the brackets in the editor.
     pub colorize_brackets: bool,
 }
@@ -355,6 +360,18 @@ impl LanguageSettings {
         }
 
         Self::resolve_uncached(buffer, override_language, cx)
+    }
+
+    pub fn resolve_for_file(
+        file: Option<&Arc<dyn File>>,
+        override_language: Option<&LanguageName>,
+        cx: &App,
+    ) -> Arc<LanguageSettings> {
+        let location = file.map(|file| SettingsLocation {
+            worktree_id: file.worktree_id(cx),
+            path: file.path().as_ref(),
+        });
+        AllLanguageSettings::get(location, cx).language(location, override_language, cx)
     }
 
     pub(crate) fn resolve_uncached(
@@ -923,6 +940,7 @@ impl settings::Settings for AllLanguageSettings {
                 },
                 debuggers: settings.debuggers.unwrap(),
                 word_diff_enabled: settings.word_diff_enabled.unwrap(),
+                whitespace_diff_mode: settings.whitespace_diff_mode.unwrap(),
             }
         }
 

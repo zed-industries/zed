@@ -669,6 +669,7 @@ impl VsCodeSettings {
                         .collect()
                 }),
             word_diff_enabled: None,
+            whitespace_diff_mode: None,
         }
     }
 
