@@ -167,6 +167,8 @@ members = [
     "crates/recent_projects",
     "crates/release_channel",
     "crates/remote",
+    "crates/remote_agent_tools",
+    "crates/remote_mount",
     "crates/remote_connection",
     "crates/remote_server",
     "crates/repl",
@@ -428,6 +430,8 @@ proxy_handshake = { path = "crates/proxy_handshake" }
 recent_projects = { path = "crates/recent_projects" }
 release_channel = { path = "crates/release_channel" }
 remote = { path = "crates/remote" }
+remote_agent_tools = { path = "crates/remote_agent_tools" }
+remote_mount = { path = "crates/remote_mount" }
 remote_connection = { path = "crates/remote_connection" }
 remote_server = { path = "crates/remote_server" }
 repl = { path = "crates/repl" }
@@ -541,6 +545,7 @@ async-recursion = "1.0.0"
 async-tar = "0.7"
 async-task = "4.8.0"
 async-trait = "0.1"
+nfsserve = "0.10"
 async-tungstenite = "0.33"
 async_zip = { version = "0.0.18", features = ["deflate", "deflate64"] }
 aws-config = { version = "1.13.3", default-features = false, features = [
