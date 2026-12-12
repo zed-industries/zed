@@ -2,8 +2,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use editor::scroll::ScrollOffset;
-use editor::{Anchor, AnchorRangeExt, Editor, scroll::Autoscroll};
-use editor::{MultiBufferOffset, RowHighlightOptions, SelectionEffects};
+use editor::{Anchor, Editor, scroll::Autoscroll};
+use editor::{RowHighlightOptions, SelectionEffects};
 use fuzzy_nucleo::StringMatch;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
@@ -360,19 +360,21 @@ impl PickerDelegate for OutlineViewDelegate {
             let _ = this.update(cx, |this, cx| {
                 this.delegate.matches = matches;
                 let selected_index = if is_query_empty {
-                    let (buffer, cursor_offset) =
-                        this.delegate.active_editor.update(cx, |editor, cx| {
-                            let snapshot = editor.display_snapshot(cx);
-                            let cursor_offset = editor
-                                .selections
-                                .newest::<MultiBufferOffset>(&snapshot)
-                                .head();
-                            (snapshot.buffer().clone(), cursor_offset)
-                        });
+                    let (buffer, cursor) = this.delegate.active_editor.update(cx, |editor, cx| {
+                        (
+                            editor.buffer().read(cx).snapshot(cx),
+                            editor.selections.newest_anchor().head(),
+                        )
+                    });
                     // With an empty query, match indices are item indices.
+                    // Anchors are compared, as for breadcrumbs, to keep the side of a
+                    // boundary that the head of a selection is on.
                     containing_chain(
                         &this.delegate.outline.items,
-                        |range| range.to_offset(&buffer).contains(&cursor_offset),
+                        |range| {
+                            range.start.cmp(&cursor, &buffer).is_le()
+                                && range.end.cmp(&cursor, &buffer).is_ge()
+                        },
                         |left, right| left.cmp(right, &buffer),
                     )
                     .last()
@@ -494,6 +496,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use editor::{AnchorRangeExt as _, MultiBufferOffset};
     use futures::stream::StreamExt as _;
     use gpui::{Modifiers, TestAppContext, UpdateGlobal, VisualTestContext};
     use indoc::indoc;
@@ -840,11 +843,16 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
 
-        // The picker and the breadcrumbs treat a symbol's end as outside of it.
-        for (column, expected) in [(9, "target"), (10, "Actual")] {
+        // A caret at a symbol's end is outside of it, but a selection ending there is not.
+        for (tail, head, expected) in [
+            (9, 9, "target"),
+            (10, 10, "Actual"),
+            (0, 10, "target"),
+            (10, 0, "target"),
+        ] {
             editor.update_in(cx, |editor, window, cx| {
                 editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                    s.select_ranges([rope::Point::new(7, column)..rope::Point::new(7, column)])
+                    s.select_ranges([rope::Point::new(7, tail)..rope::Point::new(7, head)])
                 });
             });
             cx.run_until_parked();
@@ -856,7 +864,7 @@ mod tests {
             assert_eq!(
                 breadcrumbs.flatten().as_deref(),
                 Some(expected),
-                "breadcrumbs at column {column}"
+                "breadcrumbs for selection {tail}..{head}"
             );
 
             let outline_view = open_outline_view(&workspace, cx);
@@ -868,7 +876,7 @@ mod tests {
                 .text
                 .clone()
             });
-            assert_eq!(selected, expected, "picker at column {column}");
+            assert_eq!(selected, expected, "picker for selection {tail}..{head}");
             cx.dispatch_action(menu::Cancel);
             cx.run_until_parked();
         }

@@ -13,6 +13,8 @@ pub struct Outline<T> {
     pub items: Vec<OutlineItem<T>>,
     /// Candidates contain the full path of each item, used for matching.
     candidates: Vec<StringMatchCandidate>,
+    /// Each item's own text, so that an ancestor cannot absorb a single word's match.
+    leaf_candidates: Vec<StringMatchCandidate>,
     /// leaf_offsets stores the byte offset within that full path where the
     /// item's own text starts. Anything before this offset is ancestor
     /// path text used purely as match context.
@@ -157,6 +159,7 @@ impl<T: Eq + Hash> Outline<T> {
     pub fn new(items: Vec<OutlineItem<T>>) -> Self {
         let mut seen_declarations = HashSet::default();
         let mut candidates = Vec::with_capacity(items.len());
+        let mut leaf_candidates = Vec::with_capacity(items.len());
         let mut leaf_offsets = Vec::with_capacity(items.len());
         let mut path_text = String::new();
         let mut path_stack = Vec::new();
@@ -174,12 +177,14 @@ impl<T: Eq + Hash> Outline<T> {
             path_text.push_str(&item.text);
             path_stack.push(path_text.len());
             candidates.push(StringMatchCandidate::new(id, &path_text));
+            leaf_candidates.push(StringMatchCandidate::from_shared(id, item.text.clone()));
         }
 
         let duplicate_declarations = items.len() - seen_declarations.len();
         Self {
             items,
             candidates,
+            leaf_candidates,
             leaf_offsets,
             duplicate_declarations,
         }
@@ -221,23 +226,9 @@ impl<T: Eq + Hash> Outline<T> {
         if query.is_empty() {
             return Vec::new();
         }
-        // A declaration repeated under several parents may occupy several of the best matches.
-        // Fetching that many extra guarantees the best distinct declarations are all included.
-        let mut matches = fuzzy_nucleo::match_strings_async(
-            &self.candidates,
-            query,
-            StringMatchOptions {
-                max_results: MaxResults::Limit(
-                    MAX_OUTLINE_SEARCH_RESULTS.saturating_add(self.duplicate_declarations),
-                ),
-                ..Default::default()
-            },
-            executor,
-        )
-        .await;
-        // Single-atom queries (no whitespace) require *all* matched chars to
-        // land in the leaf — typing "drop" should only surface leaves that
-        // actually contain "drop", not items whose ancestor path happens to.
+        // Single-atom queries (no whitespace) match each item's own text,
+        // typing "drop" should only surface leaves that actually contain
+        // "drop", not items whose ancestor path happens to.
         //
         // Multi-atom queries (whitespace-separated) use the ancestor path
         // for scoping. Rows whose entire match landed in an ancestor are
@@ -246,35 +237,61 @@ impl<T: Eq + Hash> Outline<T> {
         // picker's score-based auto-select skips them so they never steal
         // focus from a row with real highlights.
         let single_atom = !query.contains(char::is_whitespace);
-        let mut seen_declarations = HashSet::default();
-        matches.retain_mut(|string_match| {
-            if seen_declarations.len() == MAX_OUTLINE_SEARCH_RESULTS.get() {
-                return false;
+        let (candidates, max_results) = if single_atom {
+            // Every leaf match highlights its item, so fetching one extra per repeat is
+            // enough to include the best distinct declarations.
+            (
+                &self.leaf_candidates,
+                MaxResults::Limit(
+                    MAX_OUTLINE_SEARCH_RESULTS.saturating_add(self.duplicate_declarations),
+                ),
+            )
+        } else {
+            // Any number of context-only rows can outrank a row with highlights.
+            (&self.candidates, MaxResults::All)
+        };
+        let mut matches = fuzzy_nucleo::match_strings_async(
+            candidates,
+            query,
+            StringMatchOptions {
+                max_results,
+                ..Default::default()
+            },
+            executor,
+        )
+        .await;
+
+        if !single_atom {
+            for string_match in &mut matches {
+                let leaf_offset = self.leaf_offsets[string_match.candidate_id];
+                string_match
+                    .positions
+                    .retain(|position| *position >= leaf_offset);
+                for position in &mut string_match.positions {
+                    *position -= leaf_offset;
+                }
             }
-            let item = &self.items[string_match.candidate_id];
-            let leaf_offset = self.leaf_offsets[string_match.candidate_id];
-            let total = string_match.positions.len();
+            // Stable, so that rows with highlights and rows kept as context each stay ranked.
+            matches.sort_by_key(|string_match| string_match.positions.is_empty());
+        }
+        if self.duplicate_declarations > 0 {
+            let mut seen_declarations = HashSet::default();
+            matches.retain(|string_match| {
+                seen_declarations.len() < MAX_OUTLINE_SEARCH_RESULTS.get()
+                    && seen_declarations
+                        .insert(declaration_key(&self.items[string_match.candidate_id]))
+            });
+        }
+        matches.truncate(MAX_OUTLINE_SEARCH_RESULTS.get());
+
+        for string_match in &mut matches {
             string_match
-                .positions
-                .retain(|position| *position >= leaf_offset);
-            let kept = string_match.positions.len();
-            if single_atom && kept != total {
-                return false;
-            }
-            // A higher-scoring path may have matched only the parent, so only
-            // reserve the declaration once the path passes the leaf check.
-            if self.duplicate_declarations > 0 && !seen_declarations.insert(declaration_key(item)) {
-                return false;
-            }
-            if kept == 0 {
+                .string
+                .clone_from(&self.items[string_match.candidate_id].text);
+            if string_match.positions.is_empty() {
                 string_match.score = 0.0;
             }
-            for position in &mut string_match.positions {
-                *position -= leaf_offset;
-            }
-            string_match.string.clone_from(&item.text);
-            true
-        });
+        }
 
         matches.sort_unstable_by_key(|m| m.candidate_id);
         expand_tree(|i| self.items[i].depth, matches)
@@ -680,6 +697,119 @@ mod tests {
 
         let matches = outline.search("foo", cx.executor()).await;
         assert_eq!(matched_texts(&outline, &matches), ["Foo", "getFoo"]);
+    }
+
+    #[gpui::test]
+    async fn test_single_word_search_matches_item_text_before_the_result_cap(
+        cx: &mut TestAppContext,
+    ) {
+        let outline = Outline::new(vec![
+            test_item(0, 0, 1, "class Demo"),
+            test_item(1, 1, 1, "def __init__"),
+            test_item(2, 2, 1, "value"),
+            test_item(2, 3, 1, "getinit"),
+        ]);
+        let matches = outline.search("init", cx.executor()).await;
+        assert_eq!(
+            matched_texts(&outline, &matches),
+            ["def __init__", "getinit"]
+        );
+        assert_eq!(
+            matches
+                .iter()
+                .find(|entry| entry.candidate_id() == 3)
+                .and_then(|entry| entry.as_match())
+                .map(|string_match| string_match.positions.as_slice()),
+            Some([3, 4, 5, 6].as_slice())
+        );
+
+        let mut items = vec![test_item(0, 0, 1, "Foo")];
+        items.extend((1..=99).map(|row| test_item(1, row, 1, &format!("bar{row}"))));
+        items.push(test_item(0, 100, 19, "f________o________o"));
+        let outline = Outline::new(items);
+        let matches = outline.search("foo", cx.executor()).await;
+        assert_eq!(
+            matched_texts(&outline, &matches),
+            ["Foo", "f________o________o"]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_search_prefers_a_direct_match_over_a_context_only_duplicate(
+        cx: &mut TestAppContext,
+    ) {
+        let outline = Outline::new(vec![
+            test_item(0, 0, 3, "FooBar"),
+            test_item(1, 5, 6, "getbar"),
+            test_item(0, 1, 3, "Foo"),
+            test_item(1, 5, 6, "getbar"),
+        ]);
+
+        let matches = outline.search("foo bar", cx.executor()).await;
+        assert_eq!(
+            matches
+                .iter()
+                .map(|entry| (
+                    entry.candidate_id(),
+                    entry
+                        .as_match()
+                        .map(|string_match| string_match.positions.clone())
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (0, Some(vec![0, 1, 2, 3, 4, 5])),
+                (2, None),
+                (3, Some(vec![3, 4, 5])),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_search_caps_context_only_matches_before_direct_matches(cx: &mut TestAppContext) {
+        for (repeats_leaf, context_count) in [
+            (true, 0),
+            (true, 98),
+            (true, 99),
+            (true, 150),
+            (false, 99),
+            (false, 150),
+        ] {
+            let mut items = vec![test_item(0, 0, 3, "FooBar")];
+            if repeats_leaf {
+                items.push(test_item(1, 5, 6, "getbar"));
+            }
+            items.extend(
+                (1..=context_count).map(|index| test_item(1, 20 + index, 1, &format!("x{index}"))),
+            );
+            let parent = items.len();
+            items.push(test_item(0, 1, 3, "Foo"));
+            items.push(test_item(1, 5, 6, "getbar"));
+            let outline = Outline::new(items);
+
+            let entries = outline.search("foo bar", cx.executor()).await;
+            let case = format!("repeats_leaf: {repeats_leaf}, context_count: {context_count}");
+            let (direct, context): (Vec<_>, Vec<_>) = entries
+                .iter()
+                .filter_map(OutlineSearchEntry::as_match)
+                .partition(|string_match| !string_match.positions.is_empty());
+            assert_eq!(
+                direct
+                    .iter()
+                    .map(|string_match| (string_match.candidate_id, string_match.positions.clone()))
+                    .collect::<Vec<_>>(),
+                [(0, vec![0, 1, 2, 3, 4, 5]), (parent + 1, vec![3, 4, 5])],
+                "{case}"
+            );
+            assert_eq!(context.len(), (context_count as usize).min(98), "{case}");
+            assert!(
+                context.iter().all(|string_match| string_match.score == 0.0),
+                "{case}"
+            );
+            assert!(
+                entries.is_sorted_by_key(|entry| entry.candidate_id()),
+                "{case}"
+            );
+        }
     }
 
     #[gpui::test]
