@@ -53361,17 +53361,45 @@ async fn test_stage_and_next_moves_only_after_the_index_write(cx: &mut TestAppCo
     cx.run_until_parked();
     cx.assert_editor_state("one\nˇTWO\nthree\nFOUR\nfive\nSIX\n");
     assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
+
+    // Pressed on FOUR while TWO's write is pending, and FOUR stops being a
+    // change before its turn: nothing is staged and the cursor stays, rather
+    // than moving past FOUR as if it had been staged.
+    move_cursor_to(&mut cx, Point::new(1, 3));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    move_cursor_to(&mut cx, Point::new(3, 4));
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.set_head_text("one\ntwo\nthree\nFOUR\nfive\nsix\n");
+    assert_eq!(staged_base_ranges(&writes), [4..8]);
+    finish_write(&writes, 0, Ok(()));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nFOURˇ\nfive\nSIX\n");
+    assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
+
+    // A press where there is no change to stage still moves to the next one.
+    cx.update_editor(|editor, window, cx| editor.stage_and_next(&::git::StageAndNext, window, cx));
+    cx.run_until_parked();
+    cx.assert_editor_state("one\nTWO\nthree\nFOUR\nfive\nˇSIX\n");
+    assert_eq!(staged_base_ranges(&writes), Vec::<Range<usize>>::new());
 }
 
-/// A press queued behind another write keeps its target: if that hunk's file
-/// leaves the view before the press runs, nothing is saved, staged or moved,
-/// rather than acting where the press's position now falls in the next file,
-/// and if it leaves while the press saves it, nothing is staged or moved.
-/// A press made after the file left acts where its cursor is drawn.
+/// A press queued behind another write keeps the hunk it was drawn on: if
+/// that hunk's file leaves the view before the press runs, nothing is saved,
+/// staged or moved, rather than acting where the press's position now falls
+/// in the next file, and if it leaves while the press saves it, nothing is
+/// staged or moved. That holds for a press made while its cursor was already
+/// drawn on a file that took the place of one that left. A press made after
+/// the file left acts where its cursor is drawn.
 #[gpui::test]
 async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
-    for leaves_during_save in [false, true] {
+    for (pressed_after_its_file_left, leaves_during_save) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let case = format!(
+            "pressed after its file left: {pressed_after_its_file_left}, \
+             leaves during save: {leaves_during_save}"
+        );
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/root"),
@@ -53379,31 +53407,41 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
                 "a.txt": "a0\nA1\na2\n",
                 "b.txt": "b0\nB1\nb2\n",
                 "c.txt": "c0\nc1\nc2\n",
+                "d.txt": "d0\nd1\nd2\n",
             }),
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let path_of = |index: usize| {
+            let name = ["a.txt", "b.txt", "c.txt", "d.txt"][index];
+            format!("{}/{name}", path!("/root"))
+        };
         let mut buffers = Vec::new();
-        for name in ["a.txt", "b.txt", "c.txt"] {
-            let path = format!("{}/{name}", path!("/root"));
+        for index in 0..4 {
             buffers.push(
                 project
-                    .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                    .update(cx, |project, cx| {
+                        project.open_local_buffer(path_of(index), cx)
+                    })
                     .await
                     .unwrap(),
             );
         }
-        // The file after the one that leaves has unsaved edits, which a save
-        // would write to disk.
+        // Each file after the first has unsaved edits: the press saves the
+        // file it acts on before staging, and a save of the wrong file would
+        // write its edits to disk.
+        buffers[1].update(cx, |buffer, cx| {
+            let end = buffer.len();
+            buffer.edit([(end..end, "b3\n")], None, cx)
+        });
         buffers[2].update(cx, |buffer, cx| buffer.edit([(0..1, "C")], None, cx));
-        if leaves_during_save {
-            // The press saves its file before staging, so give it edits to write.
-            buffers[1].update(cx, |buffer, cx| {
-                let end = buffer.len();
-                buffer.edit([(end..end, "b3\n")], None, cx)
-            });
-        }
-        let bases = ["a0\na1\na2\n", "b0\nb1\nb2\n", "c0\nc1\nc2\n"];
+        buffers[3].update(cx, |buffer, cx| buffer.edit([(0..1, "D")], None, cx));
+        let bases = [
+            "a0\na1\na2\n",
+            "b0\nb1\nb2\n",
+            "c0\nc1\nc2\n",
+            "d0\nd1\nd2\n",
+        ];
         let multibuffer = cx.new(|cx| {
             let mut multibuffer = MultiBuffer::new(ReadWrite);
             for (index, buffer) in buffers.iter().enumerate() {
@@ -53454,39 +53492,57 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
                 .map(|(diff_id, range, _)| (*diff_id, range.clone()))
                 .collect::<Vec<_>>()
         };
-        let press_stage_and_next_on = |line: &str, cx: &mut VisualTestContext| {
+        let move_cursor_to = |line: &str, cx: &mut VisualTestContext| {
             editor.update_in(cx, |editor, window, cx| {
                 let text = editor.text(cx);
                 let row = text[..text.find(line).unwrap()].matches('\n').count() as u32;
                 editor.change_selections(Default::default(), window, cx, |selections| {
                     selections.select_ranges([Point::new(row, 0)..Point::new(row, 0)]);
                 });
+            });
+        };
+        let press_stage_and_next = |cx: &mut VisualTestContext| {
+            editor.update_in(cx, |editor, window, cx| {
                 editor.stage_and_next(&::git::StageAndNext, window, cx);
+            });
+        };
+        let remove_file = |index: usize, cx: &mut VisualTestContext| {
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.remove_excerpts(PathKey::sorted(index as u64), cx);
             });
         };
         let selections = |cx: &mut VisualTestContext| {
             editor.update(cx, |editor, _| editor.selections.disjoint_anchors_arc())
         };
 
-        press_stage_and_next_on("A1", cx);
-        press_stage_and_next_on("B1", cx);
+        move_cursor_to("A1", cx);
+        press_stage_and_next(cx);
+        move_cursor_to("B1", cx);
+        // The file the queued press acts on, and the one after it.
+        let (target, next) = if pressed_after_its_file_left {
+            // The cursor stays anchored in b.txt, drawn at the start of c.txt.
+            remove_file(1, cx);
+            (2, 3)
+        } else {
+            (1, 2)
+        };
+        press_stage_and_next(cx);
         cx.run_until_parked();
-        assert_eq!(written(&writes), [(diff_ids[0], 3..6)]);
+        assert_eq!(written(&writes), [(diff_ids[0], 3..6)], "{case}");
 
         let (_, _, finish_a) = writes.lock().remove(0);
-        let remove_b = |cx: &mut VisualTestContext| {
-            multibuffer.update(cx, |multibuffer, cx| {
-                multibuffer.remove_excerpts(PathKey::sorted(1), cx);
-            });
-        };
         if leaves_during_save {
             finish_a.send(Ok(())).unwrap();
-            while fs.read_file_sync(path!("/root/b.txt")).unwrap() != b"b0\nB1\nb2\nb3\n" {
-                assert!(cx.executor().tick(), "the queued press saves b.txt");
+            let target_text = buffers[target].read_with(cx, |buffer, _| buffer.text());
+            while fs.read_file_sync(path_of(target)).unwrap() != target_text.as_bytes() {
+                assert!(
+                    cx.executor().tick(),
+                    "the queued press saves its file ({case})"
+                );
             }
-            remove_b(cx);
+            remove_file(target, cx);
         } else {
-            remove_b(cx);
+            remove_file(target, cx);
             finish_a.send(Ok(())).unwrap();
         }
         let pressed_at = selections(cx);
@@ -53494,31 +53550,29 @@ async fn test_queued_stage_and_next_skips_a_file_that_left_the_view(cx: &mut Tes
         assert_eq!(
             written(&writes),
             Vec::<(EntityId, Range<usize>)>::new(),
-            "nothing is staged (leaves during save: {leaves_during_save})"
+            "nothing is staged ({case})"
         );
         assert!(
-            buffers[2].read_with(cx, |buffer, _| buffer.is_dirty()),
-            "the next file's edits stay unsaved (leaves during save: {leaves_during_save})"
+            buffers[next].read_with(cx, |buffer, _| buffer.is_dirty()),
+            "the next file's edits stay unsaved ({case})"
         );
         assert_eq!(
-            fs.load(path!("/root/c.txt").as_ref()).await.unwrap(),
-            "c0\nc1\nc2\n"
+            fs.load(path_of(next).as_ref()).await.unwrap(),
+            bases[next],
+            "the next file on disk is unchanged ({case})"
         );
         assert_eq!(
             selections(cx),
             pressed_at,
-            "the cursor stays where it was (leaves during save: {leaves_during_save})"
+            "the cursor stays where it was ({case})"
         );
 
-        editor.update_in(cx, |editor, window, cx| {
-            editor.stage_and_next(&::git::StageAndNext, window, cx);
-        });
+        press_stage_and_next(cx);
         cx.run_until_parked();
         assert_eq!(
             written(&writes),
-            [(diff_ids[2], 0..3)],
-            "a press made after the file left stages the hunk its cursor is drawn on \
-             (leaves during save: {leaves_during_save})"
+            [(diff_ids[next], 0..3)],
+            "a press made after the file left stages the hunk its cursor is drawn on ({case})"
         );
     }
 }

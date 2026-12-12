@@ -6,8 +6,8 @@ use ::git::{
     status::FileStatus,
 };
 use buffer_diff::{
-    BufferDiff, DiffHunkSelection, DiffHunkStatus, DiffHunkStatusKind, WhitespaceDiffFilter,
-    WhitespaceModePending,
+    BufferDiff, DiffHunkSelection, DiffHunkStatus, DiffHunkStatusKind, DiffOperations,
+    WhitespaceDiffFilter, WhitespaceModePending,
 };
 use project::git_store::Repository;
 
@@ -24,6 +24,21 @@ struct ResolvedDiffHunks {
     buffer: Option<Entity<Buffer>>,
     hunks: Vec<ResolvedDiffHunk>,
     whitespace_diff_filter: WhitespaceDiffFilter,
+}
+
+/// The operations that stage, or unstage, the hunks of `diff`, if it has any.
+fn hunk_write_operations(
+    diff: &Entity<BufferDiff>,
+    stage: bool,
+    cx: &App,
+) -> Option<Arc<dyn DiffOperations>> {
+    diff.read(cx).operations().filter(|operations| {
+        if stage {
+            operations.supports_staging()
+        } else {
+            operations.supports_unstaging()
+        }
+    })
 }
 
 fn diff_hunk_selections(
@@ -154,10 +169,28 @@ pub(super) struct PendingSelectedHunkStage {
     /// Numbered so a finished press can tell whether a later one replaced it.
     id: usize,
     pressed_at: Arc<[Selection<Anchor>]>,
-    /// The selections the press left after writing and moving on, with
-    /// whether the view showed all of them then, or `None` when its write
-    /// failed or the selections moved before it finished.
-    left_at: Shared<Task<Option<(Arc<[Selection<Anchor>]>, bool)>>>,
+    /// The selections the press left after writing and moving on, or `None`
+    /// when it wrote nothing, its write failed or the selections moved before
+    /// it finished.
+    left_at: Shared<Task<Option<Arc<[Selection<Anchor>]>>>>,
+}
+
+/// What a selected-hunk stage or unstage acts on: the selections, their
+/// ranges anchored where the view drew them when the target was taken, and
+/// whether those ranges then held a hunk Git could write.
+struct HunkStageTarget {
+    selections: Arc<[Selection<Anchor>]>,
+    ranges: Vec<Range<Anchor>>,
+    has_hunks_to_write: bool,
+}
+
+/// What staging or unstaging the hunks in some ranges came to.
+enum RangesWrite {
+    /// The view stopped showing the ranges, so nothing was saved or written.
+    LeftView,
+    /// The ranges held no hunk that Git could stage or unstage.
+    NothingToWrite,
+    Written,
 }
 
 #[derive(Clone)]
@@ -278,6 +311,40 @@ impl Editor {
                     .is_none_or(|text_anchor| buffer.anchor_in_excerpt(text_anchor).is_some())
             })
         })
+    }
+
+    /// Anchors each selection where the view draws it now. The anchors of a
+    /// selection whose file already left the view fall on whichever file the
+    /// view shows in its place, and that can change before a queued stage
+    /// runs.
+    fn hunk_stage_target(
+        &self,
+        stage: bool,
+        selections: Arc<[Selection<Anchor>]>,
+        cx: &App,
+    ) -> HunkStageTarget {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let ranges: Vec<_> = selections
+            .iter()
+            .map(|selection| {
+                let range = selection.range();
+                if Self::are_ranges_shown([range.clone()], &snapshot) {
+                    range
+                } else {
+                    snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end)
+                }
+            })
+            .collect();
+        let hunks = self.diff_hunks_in_ranges(&ranges, &snapshot).collect();
+        let has_hunks_to_write = self
+            .resolve_diff_hunks(hunks, cx)
+            .iter()
+            .any(|hunks| hunk_write_operations(&hunks.diff, stage, cx).is_some());
+        HunkStageTarget {
+            selections,
+            ranges,
+            has_hunks_to_write,
+        }
     }
 
     pub fn diff_hunks_in_ranges<'a>(
@@ -1747,18 +1814,18 @@ impl Editor {
         }
     }
 
-    /// Resolves once every change is written. An error means some hunks were
-    /// not staged or unstaged.
+    /// Resolves once every change is written, to whether there was any to
+    /// write. An error means some hunks were not staged or unstaged.
     pub fn apply_stage_or_unstage(
         &mut self,
         stage: bool,
         hunks: Vec<MultiBufferDiffHunk>,
         _window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
+    ) -> Task<Result<bool>> {
         let hunks = self.resolve_diff_hunks(hunks, cx);
         if hunks.is_empty() {
-            return Task::ready(Ok(()));
+            return Task::ready(Ok(false));
         }
         if let Some(target) = self.diff_hunk_action_target.clone() {
             return target
@@ -1775,20 +1842,15 @@ impl Editor {
         stage: bool,
         hunks: Vec<ResolvedDiffHunks>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
+    ) -> Task<Result<bool>> {
         if let Err(error) = self.refuse_until_whitespace_mode_ready(&hunks, cx) {
             return Task::ready(Err(error.into()));
         }
         let mut writes = Vec::new();
         for hunks in hunks {
-            let Some(operations) = hunks.diff.read(cx).operations() else {
+            let Some(operations) = hunk_write_operations(&hunks.diff, stage, cx) else {
                 continue;
             };
-            if (stage && !operations.supports_staging())
-                || (!stage && !operations.supports_unstaging())
-            {
-                continue;
-            }
             let selections = diff_hunk_selections(&hunks.hunks, hunks.whitespace_diff_filter);
             writes.push(if stage {
                 operations.stage(hunks.diff, hunks.buffer, selections, cx)
@@ -1796,6 +1858,7 @@ impl Editor {
                 operations.unstage(hunks.diff, hunks.buffer, selections, cx)
             });
         }
+        let wrote = !writes.is_empty();
         cx.background_spawn(async move {
             let mut first_error = None;
             for result in futures::future::join_all(writes).await {
@@ -1803,7 +1866,7 @@ impl Editor {
                     first_error.get_or_insert(error);
                 }
             }
-            first_error.map_or(Ok(()), Err)
+            first_error.map_or(Ok(wrote), Err)
         })
     }
 
@@ -2203,10 +2266,10 @@ impl Editor {
         cx.background_spawn(async move { write.await.map(|_| ()) })
     }
 
-    /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to whether it
-    /// wrote. With `require_shown`, ranges the view no longer shows, before
-    /// the save or after it, are neither saved nor written: their anchors now
-    /// fall on another file.
+    /// Like [`Self::stage_or_unstage_diff_hunks`], resolving to what it came
+    /// to. With `require_shown`, ranges the view no longer shows, before the
+    /// save or after it, are neither saved nor written: their anchors now fall
+    /// on another file.
     fn stage_or_unstage_diff_hunks_while_shown(
         &mut self,
         stage: bool,
@@ -2214,12 +2277,12 @@ impl Editor {
         require_shown: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Task<Result<bool>> {
+    ) -> Task<Result<RangesWrite>> {
         let left_view = move |snapshot: &MultiBufferSnapshot, ranges: &[Range<Anchor>]| {
             require_shown && !Self::are_ranges_shown(ranges.iter().cloned(), snapshot)
         };
         if left_view(&self.buffer.read(cx).snapshot(cx), &ranges) {
-            return Task::ready(Ok(false));
+            return Task::ready(Ok(RangesWrite::LeftView));
         }
         let save = self.save_buffers_for_ranges_if_needed(&ranges, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -2227,11 +2290,17 @@ impl Editor {
             this.update_in(cx, |this, window, cx| {
                 let snapshot = this.buffer.read(cx).snapshot(cx);
                 if left_view(&snapshot, &ranges) {
-                    return Task::ready(Ok(false));
+                    return Task::ready(Ok(RangesWrite::LeftView));
                 }
                 let hunks = this.diff_hunks_in_ranges(&ranges, &snapshot).collect();
                 let write = this.apply_stage_or_unstage(stage, hunks, window, cx);
-                cx.background_spawn(async move { write.await.map(|()| true) })
+                cx.background_spawn(async move {
+                    Ok(if write.await? {
+                        RangesWrite::Written
+                    } else {
+                        RangesWrite::NothingToWrite
+                    })
+                })
             })?
             .await
         })
@@ -2377,8 +2446,11 @@ impl Editor {
     /// selections moved before the write finished. A call made while an
     /// earlier one is still writing runs after it: repeated with the
     /// selections unchanged, it acts from where that one moves them and is
-    /// dropped if that one failed or did not move; made elsewhere, it acts
-    /// where it was made, or not at all if the view no longer shows that.
+    /// dropped if that one wrote nothing or did not move; made elsewhere, it
+    /// acts on what the view drew under the selections when it was made, or
+    /// not at all if the view no longer shows that. A hunk that is gone by
+    /// the time a call acts is not written and skips `then`, while a call
+    /// made where there was no hunk still runs it.
     pub fn stage_or_unstage_selected_hunks_then(
         &mut self,
         stage: bool,
@@ -2387,12 +2459,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let pressed_at = self.selections.disjoint_anchors_arc();
-        // A selection whose excerpt was already gone when pressed acts where
-        // it is drawn; only a target the view stops showing later is dropped.
-        let pressed_at_shown = Self::are_ranges_shown(
-            pressed_at.iter().map(|selection| selection.range()),
-            &self.buffer.read(cx).snapshot(cx),
-        );
+        let pressed_target = self.hunk_stage_target(stage, pressed_at.clone(), cx);
         let previous = self.pending_selected_hunk_stage.take();
         // Each call clears the field when it finishes unless a newer call
         // replaced it, so the field only ever holds unfinished work.
@@ -2403,51 +2470,54 @@ impl Editor {
             let pressed_at = pressed_at.clone();
             async move |this, cx| {
                 let left_at = async {
-                    let (target, target_shown, repeated) = match previous {
+                    let repeated_from = match previous {
                         Some(previous) if previous.pressed_at == pressed_at => {
-                            let (target, target_shown) = previous.left_at.await?;
-                            (target, target_shown, true)
+                            Some(previous.left_at.await?)
                         }
                         Some(previous) => {
                             previous.left_at.await;
-                            (pressed_at, pressed_at_shown, false)
+                            None
                         }
-                        None => (pressed_at, pressed_at_shown, false),
+                        None => None,
                     };
-                    let write = this
+                    let (target, write) = this
                         .update_in(cx, |this, window, cx| {
-                            // A repeat's target is where the earlier press
-                            // moved; moving away from it since cancels it.
-                            if repeated && this.selections.disjoint_anchors_arc() != target {
-                                return None;
-                            }
-                            let ranges = target.iter().map(|selection| selection.range());
-                            Some(this.stage_or_unstage_diff_hunks_while_shown(
+                            let target = match repeated_from {
+                                // A repeat acts from where the earlier press
+                                // moved; moving away from it since cancels it.
+                                Some(left_at) => {
+                                    if this.selections.disjoint_anchors_arc() != left_at {
+                                        return None;
+                                    }
+                                    this.hunk_stage_target(stage, left_at, cx)
+                                }
+                                None => pressed_target,
+                            };
+                            let write = this.stage_or_unstage_diff_hunks_while_shown(
                                 stage,
-                                ranges.collect(),
-                                target_shown,
+                                target.ranges.clone(),
+                                true,
                                 window,
                                 cx,
-                            ))
+                            );
+                            Some((target, write))
                         })
                         .log_err()
                         .flatten()?;
-                    // A target the view stopped showing wrote nothing, and
-                    // moving from it would start from another file.
-                    if !write.await.log_err()? {
-                        return None;
+                    // Moving on from a target the view stopped showing would
+                    // start from another file, and moving on from a hunk that
+                    // went away unwritten would pass it by as if written.
+                    match write.await.log_err()? {
+                        RangesWrite::Written => {}
+                        RangesWrite::NothingToWrite if !target.has_hunks_to_write => {}
+                        RangesWrite::NothingToWrite | RangesWrite::LeftView => return None,
                     }
                     this.update_in(cx, |this, window, cx| {
-                        if this.selections.disjoint_anchors_arc() != target {
+                        if this.selections.disjoint_anchors_arc() != target.selections {
                             return None;
                         }
                         then(this, window, cx);
-                        let left_at = this.selections.disjoint_anchors_arc();
-                        let shown = Self::are_ranges_shown(
-                            left_at.iter().map(|selection| selection.range()),
-                            &this.buffer.read(cx).snapshot(cx),
-                        );
-                        Some((left_at, shown))
+                        Some(this.selections.disjoint_anchors_arc())
                     })
                     .log_err()
                     .flatten()
