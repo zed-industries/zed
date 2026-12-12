@@ -2377,8 +2377,10 @@ impl MultiBuffer {
             Some(text::Anchor::min_max_range_for_buffer(buffer_id)),
             cx,
         );
-        self.diffs
+        let replaced = self
+            .diffs
             .insert(buffer_id, DiffState::new(diff.clone(), cx));
+        Self::release_diff(replaced, cx);
         let filter = self.whitespace_diff_filter();
         self.sync_whitespace_override(&diff, filter, cx);
     }

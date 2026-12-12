@@ -916,7 +916,7 @@ mod tests {
     use collections::HashMap;
     use editor::test::editor_test_context::assert_state_with_diff;
     use git::status::{FileStatus, TrackedStatus, UnmergedStatus, UnmergedStatusCode};
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
     use project::FakeFs;
     use serde_json::json;
     use settings::{DiffViewStyle, SettingsStore};
@@ -1367,5 +1367,132 @@ mod tests {
             );
             assert_eq!(diff.diff.read(cx).calculate_changed_lines(cx), (1, 1));
         });
+    }
+
+    /// A file whose diff the Branch Diff replaces, as when the branch is
+    /// rebased onto a newer base, stops getting the view's whitespace mode on
+    /// the diff the view no longer shows, which stays open while something
+    /// else holds it.
+    #[gpui::test]
+    async fn test_branch_diff_stops_applying_its_whitespace_mode_to_a_replaced_diff(
+        cx: &mut TestAppContext,
+    ) {
+        use buffer_diff::BufferDiff;
+        use language::language_settings::WhitespaceDiffMode;
+
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        // Choosing a mode in the view saves it as the default for other views.
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+        });
+        // The project's own settings show every whitespace change, so the
+        // default the view saves does not reach a.txt, and only the view asks
+        // its diff for the mode it hides whitespace with.
+        let show_all_settings = r#"{"whitespace_diff_mode": "none"}"#;
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                ".zed": { "settings.json": show_all_settings },
+                "a.txt": "ONE\n    two\n",
+                "b.txt": "b\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("a.txt", "one\ntwo\n".into()),
+                ("b.txt", "b\n".into()),
+                (".zed/settings.json", show_all_settings.into()),
+            ],
+        );
+        fs.set_merge_base_content_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("a.txt", "one\ntwo\n".into()),
+                ("b.txt", "b\n".into()),
+                (".zed/settings.json", show_all_settings.into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff = cx
+            .update(|window, cx| {
+                BranchDiff::new_with_default_branch(project.clone(), workspace, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let splittable_editor = diff.read_with(cx, |diff, cx| diff.editor(cx).clone());
+        splittable_editor.update(cx, |editor, cx| {
+            editor.set_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace, cx);
+        });
+        cx.run_until_parked();
+
+        let a_buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/a.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let a_buffer_id = a_buffer.read_with(cx, |buffer, _| buffer.remote_id());
+        let shown_diff = |cx: &mut VisualTestContext| {
+            splittable_editor.read_with(cx, |editor, cx| {
+                editor
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .diff_for(a_buffer_id)
+            })
+        };
+        let computes_ignore = |diff: &Entity<BufferDiff>, cx: &mut VisualTestContext| {
+            diff.read_with(cx, |diff, cx| {
+                diff.snapshot(cx)
+                    .has_whitespace_diff_mode(WhitespaceDiffMode::IgnoreWhitespace)
+            })
+        };
+        let replaced_diff = shown_diff(cx).expect("the view shows the real change in a.txt");
+        assert!(
+            computes_ignore(&replaced_diff, cx),
+            "the view's mode reaches the diff it shows"
+        );
+
+        // A rebase onto a newer base: the change is committed and the merge
+        // base moves. FakeFs numbers merge base objects by position, so
+        // listing a.txt second gives it another object id.
+        fs.set_merge_base_content_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("b.txt", "b\n".into()),
+                ("a.txt", "zero\none\ntwo\n".into()),
+                (".zed/settings.json", show_all_settings.into()),
+            ],
+        );
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("a.txt", "ONE\n    two\n".into()),
+                ("b.txt", "b\n".into()),
+                (".zed/settings.json", show_all_settings.into()),
+            ],
+        );
+        cx.run_until_parked();
+        let new_diff = shown_diff(cx).expect("the view still shows a.txt");
+        assert_ne!(
+            new_diff.entity_id(),
+            replaced_diff.entity_id(),
+            "the rebase gives a.txt another diff"
+        );
+        assert!(computes_ignore(&new_diff, cx));
+        assert!(
+            !computes_ignore(&replaced_diff, cx),
+            "the diff the view stopped showing no longer computes its mode"
+        );
     }
 }

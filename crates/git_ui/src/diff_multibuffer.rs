@@ -45,7 +45,7 @@ use ztracing::instrument;
 const MAX_CONCURRENT_BUFFER_LOADS: usize = 16;
 
 struct BufferSubscriptions {
-    _diff: Entity<BufferDiff>,
+    diff: Entity<BufferDiff>,
     display_buffer: Entity<Buffer>,
     _diff_subscription: Subscription,
     _conflict_set: Option<Entity<ConflictSet>>,
@@ -191,7 +191,7 @@ impl DiffMultibuffer {
         let filter = self.whitespace_diff_filter(cx);
         self.multibuffer.read(cx).is_empty()
             && self.buffer_subscriptions.values().any(|subscription| {
-                let snapshot = subscription._diff.read(cx).snapshot(cx);
+                let snapshot = subscription.diff.read(cx).snapshot(cx);
                 !snapshot.is_empty() && snapshot.is_empty_for_whitespace_filter(filter)
             })
     }
@@ -210,7 +210,7 @@ impl DiffMultibuffer {
         settings.whitespace_diff_mode != WhitespaceDiffMode::None
             || self.buffer_subscriptions.values().any(|subscription| {
                 subscription
-                    ._diff
+                    .diff
                     .read(cx)
                     .snapshot(cx)
                     .whitespace_diff_mode()
@@ -514,16 +514,26 @@ impl DiffMultibuffer {
                 }
             })
         });
-        self.buffer_subscriptions.insert(
+        let replaced = self.buffer_subscriptions.insert(
             repo_path,
             BufferSubscriptions {
-                _diff: diff.clone(),
+                diff: diff.clone(),
                 display_buffer: display_buffer.clone(),
                 _diff_subscription: diff_subscription,
                 _conflict_set: conflict_set.clone(),
                 _conflict_set_subscription: conflict_set_subscription,
             },
         );
+        // A diff this view stops showing may still be open elsewhere, and a
+        // tracked one would keep deciding the mode the view names for files
+        // it hides.
+        if let Some(replaced) = replaced
+            && replaced.diff.entity_id() != diff.entity_id()
+        {
+            self.editor.update(cx, |editor, cx| {
+                editor.untrack_diff_for_whitespace_override(&replaced.diff, cx);
+            });
+        }
 
         let snapshot = display_buffer.read(cx).snapshot();
         let diff_snapshot = diff.read(cx).snapshot(cx);
@@ -694,8 +704,11 @@ impl DiffMultibuffer {
 
             this.editor.update(cx, |editor, cx| {
                 for (path, buffer_id) in previous_paths {
-                    if let Some(repo_path) = repo_path_by_display_id.get(&buffer_id) {
-                        this.buffer_subscriptions.remove(repo_path);
+                    if let Some(removed) = repo_path_by_display_id
+                        .get(&buffer_id)
+                        .and_then(|repo_path| this.buffer_subscriptions.remove(repo_path))
+                    {
+                        editor.untrack_diff_for_whitespace_override(&removed.diff, cx);
                     }
                     editor.rhs_editor().update(cx, |editor, cx| {
                         conflict_view::buffers_removed(editor, &[buffer_id], cx);
@@ -706,8 +719,15 @@ impl DiffMultibuffer {
                 }
             });
 
-            this.buffer_subscriptions
-                .retain(|repo_path, _| live_repo_paths.contains(repo_path));
+            let departed = this
+                .buffer_subscriptions
+                .extract_if(|repo_path, _| !live_repo_paths.contains(repo_path))
+                .collect::<Vec<_>>();
+            this.editor.update(cx, |editor, cx| {
+                for (_, subscription) in departed {
+                    editor.untrack_diff_for_whitespace_override(&subscription.diff, cx);
+                }
+            });
 
             (entries, list_was_loading)
         })?;

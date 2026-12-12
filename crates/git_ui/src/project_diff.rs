@@ -2959,7 +2959,9 @@ mod tests {
     /// A Project Diff whose remaining changes are all hidden by their file's
     /// own whitespace setting takes its mode from the files it still holds:
     /// Cycle moves on from the remaining file's mode, not from the user
-    /// default or a mix with a file that left the diff.
+    /// default or a mix with a file that left the diff, even while that
+    /// file's diff stays open elsewhere, as an editor showing the file keeps
+    /// it open.
     #[gpui::test]
     async fn test_hidden_whitespace_mode_follows_the_files_left_in_the_diff(
         cx: &mut TestAppContext,
@@ -3024,6 +3026,18 @@ mod tests {
             assert!(diff.multibuffer(cx).read(cx).is_empty());
             assert!(diff.diff.read(cx).has_hidden_whitespace_changes(cx));
         });
+        let a_buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/trim/a.rs"), cx)
+            })
+            .await
+            .unwrap();
+        let a_diff = project
+            .update(cx, |project, cx| {
+                project.open_uncommitted_diff(a_buffer.clone(), cx)
+            })
+            .await
+            .unwrap();
 
         fs.set_head_and_index_for_repo(
             Path::new(path!("/project/.git")),
@@ -3050,6 +3064,7 @@ mod tests {
             ),
             "Cycle moves on from the Ignore of the one file left"
         );
+        drop((a_buffer, a_diff));
     }
 
     /// With every change hidden as whitespace, the diff shows an empty-state
